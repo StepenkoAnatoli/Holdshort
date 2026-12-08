@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -170,6 +170,33 @@ class OnboardingPath(unittest.TestCase):
             self.assertEqual(rc, 1, "missing bash must be a clean refusal (exit 1), not a crash")
             self.assertIn("bash", err.getvalue(),
                           "the refusal must name the missing shell, not emit a traceback")
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): with a global core.hooksPath set, the
+    # NOTE line's em dash raised UnicodeEncodeError out of print() after the hook was wired, so the wiring that had
+    # worked reported a crash (and setup_machine.sh died at "install_hooks")
+    def test_a_global_hooks_path_note_prints_on_an_ascii_console(self):
+        c = _fresh_clone(self.bare)
+        try:
+            global_cfg = c["tmp"] / "global-gitconfig"
+            global_cfg.write_text("[core]\n\thooksPath = /machine/hooks\n", encoding="utf-8")
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            buf = io.BytesIO()
+            console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+            try:
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_cfg)}), redirect_stdout(console):
+                    rc = ih.main()
+                    console.flush()
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn(b"install_hooks: NOTE \\u2014 global core.hooksPath is '/machine/hooks'; this repo now "
+                          b"overrides it with .githooks (repo-local wins).\n", buf.getvalue())
+            self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
 

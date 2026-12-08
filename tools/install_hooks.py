@@ -36,6 +36,21 @@ def git(args: list[str], cwd: Path = None) -> subprocess.CompletedProcess:
                           text=True, env=os.environ)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main() -> int:
     if not (REPO_ROOT / ".git").is_dir():
         print("install_hooks: not a git repository — nothing to wire", file=sys.stderr)
@@ -61,8 +76,8 @@ def main() -> int:
     #    but tells the operator where the machine's global hooks come from).
     g = git(["config", "--global", "core.hooksPath"], cwd=REPO_ROOT)
     if g.returncode == 0 and g.stdout.strip():
-        print(f"install_hooks: NOTE — global core.hooksPath is {g.stdout.strip()!r}; "
-              "this repo now overrides it with .githooks (repo-local wins).")
+        _say(f"install_hooks: NOTE — global core.hooksPath is {g.stdout.strip()!r}; "
+             "this repo now overrides it with .githooks (repo-local wins).")
 
     # 3) Hook must be bash-parseable and bash must exist.
     try:
@@ -76,8 +91,8 @@ def main() -> int:
         print(f"install_hooks: hook script syntax check failed:\n{probe.stderr}", file=sys.stderr)
         return 1
 
-    print("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
-          "Every commit now runs the full regression gate on this clone.")
+    _say("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
+         "Every commit now runs the full regression gate on this clone.")
     return 0
 
 

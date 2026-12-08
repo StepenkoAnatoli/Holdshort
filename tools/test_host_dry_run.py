@@ -122,6 +122,18 @@ class HostDryRun(unittest.TestCase):
             self.assertNotIn("HOLDSHORT_BRIEF.json", out.stdout)
             self.assertEqual(len(report["proofs"]), 5)
 
+    # D5 ----------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the PROVED line's em dash raised
+    # UnicodeEncodeError out of print(), so a proof that held exited 1 with none of its proofs printed.
+    # PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_d5_proves_on_an_ascii_console(self):
+        r = subprocess.run([sys.executable, str(TOOL)], capture_output=True, text=True, timeout=180,
+                           env=dict(os.environ, PYTHONIOENCODING="ascii"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("host_dry_run: PROVED \\u2014 P1"), r.stdout)
+        for proof in ("P1", "P2", "P3", "P4", "P5"):
+            self.assertIn(proof, r.stdout, f"{proof} missing from:\n{r.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

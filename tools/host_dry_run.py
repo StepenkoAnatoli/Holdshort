@@ -241,6 +241,21 @@ def run(root: Path, env: dict) -> dict:
                        "P5 cleanup done, 2 accepted outcomes"]}
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Prove the two-worker host lifecycle collision-free.")
     ap.add_argument("--keep", type=Path, default=None, help="retain the tree under DIR")
@@ -253,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         except DryRunFailed as e:
             print(f"host_dry_run: FAILED — {e}", file=sys.stderr)
             return 1
-        print(f"host_dry_run: PROVED at {root}: " + "; ".join(report["proofs"]))
+        _say(f"host_dry_run: PROVED at {root}: " + "; ".join(report["proofs"]))
         return 0
     with tempfile.TemporaryDirectory(prefix="host-dry-run-") as td:
         root = Path(td)
@@ -262,8 +277,8 @@ def main(argv: list[str] | None = None) -> int:
         except DryRunFailed as e:
             print(f"host_dry_run: FAILED — {e}", file=sys.stderr)
             return 1
-    print("host_dry_run: PROVED — " + "; ".join(report["proofs"]))
-    print(f"host_dry_run: task ids {report['task_ids'][0]}, {report['task_ids'][1]}")
+    _say("host_dry_run: PROVED — " + "; ".join(report["proofs"]))
+    _say(f"host_dry_run: task ids {report['task_ids'][0]}, {report['task_ids'][1]}")
     return 0
 
 

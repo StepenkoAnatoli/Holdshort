@@ -147,6 +147,21 @@ def check(repo: Path, launch_dir: Path, isolation: str, *,
     return {"launch": "allowed", "dir": str(launch_resolved), "branch": branch or None}
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Refuse isolated-worker starts outside their worktree.")
     ap.add_argument("--repo", type=Path, required=True, help="main checkout of the repo")
@@ -170,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     except FailClosed as e:
         print(f"guard_launch: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
-    print(f"guard_launch: ALLOWED — {report['reason'] if 'reason' in report else report['dir']}")
+    _say(f"guard_launch: ALLOWED — {report['reason'] if 'reason' in report else report['dir']}")
     return 0
 
 
