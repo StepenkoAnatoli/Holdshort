@@ -56,8 +56,8 @@ AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash, or an "issued"/"consumed"
-# record of under 200 bytes; 16 MiB holds about a quarter of a million dispatches. Past either bound the ledger is
-# refused, never read on. The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at
+# record of under 200 bytes. 16 MiB holds about 79,000 dispatches: each takes 212 bytes of the auth ledger (and 65
+# of the ledger). Past either bound the ledger is refused, never read on. The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at
 # most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
 LEDGER_LINE_MAX = 1024
