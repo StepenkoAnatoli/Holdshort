@@ -580,7 +580,7 @@ QDRIVER = ("import importlib.util, sys\n"
 
 class Helpers(Base):
     def quarantine_root(self) -> Path:
-        root = self.dir / "quarantine-root"
+        root = Path(os.path.realpath(self.dir)) / "quarantine-root"  # resolved: the walk refuses a symlinked temp base
         root.mkdir(exist_ok=True)
         return root
 

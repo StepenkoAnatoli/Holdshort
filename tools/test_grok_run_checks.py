@@ -61,7 +61,9 @@ FAILING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self
 class Base(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
-        self.dir = Path(self._td.name)
+        # only the harness's own temp base is resolved (macOS reaches /tmp and /var through symlinks, which the
+        # quarantine walk refuses); the symlinks a test builds stay as built (GPT on 7519b31)
+        self.dir = Path(os.path.realpath(self._td.name))
         self.ws = self.dir / "ws"
         (self.ws / "tests").mkdir(parents=True)
         self.state = self.dir / "state"
@@ -694,6 +696,22 @@ class WatchdogExit(Base):
         check = rec["evidence"]["checks"][0]
         self.assertEqual((code, check["status"], check["cleanup"]), (1, "cleanup-unverified", "unreadable"), check)
 
+    def test_q17_a_home_with_a_double_slash_anchor_is_refused(self):
+        # GPT on 7519b31: pathlib keeps "//" as a distinct anchor while the walk opens "/", so the overlap checks and
+        # the directory opened could disagree
+        from types import SimpleNamespace
+        from unittest import mock
+        home = self.dir / "home"
+        home.mkdir(mode=0o700)
+        RC.TEST_QUARANTINE_ROOT = None
+        with mock.patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir="/" + str(home))):
+            code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+        self.assertEqual(list(home.iterdir()), [])
+        RC.TEST_QUARANTINE_ROOT = "/" + str(self.qroot)
+        code, rec = self.run_main(0)
+        self.assertEqual((code, rec), (2, None))
+
     # Two invocations on the same workspace, each in its own process and with its own state directory. A readiness
     # barrier starts both main() calls together, and the fake supervise() of whichever check starts first waits until the
     # other invocation has either started its own check or finished (been refused), so the two lock attempts always
@@ -796,6 +814,25 @@ class WatchdogExit(Base):
             sys.argv, RC.HERE, RC._lock_workspace = argv, here, real_lock
             os.chdir(cwd)
         self.assertEqual(Path(seen.read_text()).resolve(), self.ws.resolve())
+
+
+class SymlinkedTempDir(unittest.TestCase):
+    """GPT on 7519b31, P3: where the temp directory itself is reached through a symlink (macOS: /tmp, /var), the
+    quarantine walk's refusal must not stop the outcome tests, nor let the symlink cases pass for the wrong component.
+    Base resolves only its own temp base; the symlinks the tests build stay as built."""
+
+    def test_s1_the_outcome_tests_hold_under_a_symlinked_temp_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            real = Path(td) / "real-tmp"
+            real.mkdir()
+            alias = Path(td) / "alias-tmp"
+            alias.symlink_to(real)
+            env = dict(os.environ, TMPDIR=str(alias))
+            p = subprocess.run([sys.executable, str(Path(__file__).resolve()), "-k", "test_q2_", "-k", "test_q5_",
+                                "-k", "test_q14_", "-k", "test_q17_"], capture_output=True, text=True, timeout=300,
+                               env=env)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("Ran 4 tests", p.stderr)
 
 
 @unittest.skipIf(RC.fcntl is None or os.name != "posix", "flock and the POSIX keeper only")

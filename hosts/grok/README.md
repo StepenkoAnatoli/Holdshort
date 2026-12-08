@@ -274,8 +274,9 @@ opt-in OpenRouter real mode described below.
       move `openrouter.TEST_STATE_ROOT`). Without a password-database
       entry nothing runs (exit 2); `$HOME` is never used. The home is used
       exactly as the password database gives it, never resolved, so a
-      home reached through a symlink (for example `/home -> /var/home`) or
-      a path with `..` is refused (exit 2). The path is walked from `/`,
+      home reached through a symlink (for example `/home -> /var/home`), a
+      path with `..`, or one that starts with exactly `//` is refused
+      (exit 2). The path is walked from `/`,
       every component opened without following symlinks.
       Above the home, each must be owned by root or this user and not
       writable by group or others unless sticky. The home and everything

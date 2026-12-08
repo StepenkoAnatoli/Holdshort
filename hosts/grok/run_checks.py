@@ -354,8 +354,10 @@ def _quarantine_location() -> tuple[Path, tuple[str, ...]] | str:
         except (ImportError, KeyError):
             return f"user {os.getuid()} has no home in the password database"
         why, parts = f"user {os.getuid()}'s home in the password database", (".local", "state", *QUARANTINE_PARTS)
-    if not base or not os.path.isabs(base) or ".." in Path(base).parts:
-        return f"{why} ({base!r}) is not an absolute path without '..'"
+    # exactly one root: pathlib keeps a leading "//" as its own anchor while the walk opens "/", and the overlap checks
+    # and the walk must name the same directories (GPT on 7519b31)
+    if not base or Path(base).anchor != "/" or ".." in Path(base).parts:
+        return f"{why} ({base!r}) is not an absolute path from '/' without '..'"
     return Path(base), parts
 
 
