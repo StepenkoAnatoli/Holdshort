@@ -2759,33 +2759,38 @@ class GroupIdReuse(unittest.TestCase):
     def test_b3_record_retries_stop_at_the_scans_deadline(self):
         # A record whose open keeps failing while /proc still lists its pid is opened again after a fresh listing;
         # past the scans' deadline it is unreadable, with no retry or listing more: a slow listing held one scan until
-        # case()'s 120 s timeout, and B3 ended with an error instead of skipping (GPT's thirty-seventh review)
+        # case()'s 120 s timeout, and B3 ended with an error instead of skipping (GPT's thirty-seventh review).
+        # The clock is the test's own, moved 2 by each listing and by nothing else, so no pause of this process changes
+        # what is checked: with real sleeps and a real clock, a test process stopped for a second during the first
+        # listing took the right path past the deadline and failed (14 of 50 runs stopped so; the break test of
+        # 360fb6d; GPT's fortieth review)
         import types
-        listings = []
+        now, listings = [0], []
 
         def listdir(path):  # a slow listing (very many processes) that still holds pid 7
-            listings.append(path)
-            time.sleep(0.2)
+            listings.append(now[0])
+            now[0] += 2
             return ["7"]
 
         def refused(path, *args, **kwargs):  # its record's open fails, as one racing an exec can
             raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
-        ns = {"os": types.SimpleNamespace(listdir=listdir), "time": time, "open": refused}
+        clock = types.SimpleNamespace(monotonic=lambda: now[0])
+        ns = {"os": types.SimpleNamespace(listdir=listdir), "time": clock, "open": refused}
         ns["read_all"] = self.reuse_def("read_all", {"os": os, "errno": errno})
         live_members = self.reuse_def("live_members", ns)
-        start = time.monotonic()
-        found, why = live_members(7, set(), start + 1)
-        self.assertLess(time.monotonic() - start, 5, f"{len(listings)} listings")
+        # The deadline at 10: the scan's listing at 0, then one after each failed open at 2, 4, 6 and 8; at 10 no retry
+        found, why = live_members(7, set(), 10)
+        self.assertEqual(listings, [0, 2, 4, 6, 8], why)
         self.assertEqual(found, [])
         self.assertIn("/proc could not show processes [7]", why or "")
         self.assertIn("though /proc still lists it, and the scan's 10 s ran out", why or "")
         # A record whose first open fails after the deadline makes no listing to tell whether it is gone, and is
-        # unreadable: here the first listing ends past a deadline 0.1 s away. Without that branch the record was listed
+        # unreadable: here the first listing ends past a deadline at 1. Without that branch the record was listed
         # again; made to take the record as gone, the session read as empty with pid 7 unseen (the break test of
         # 29e724b, H1; GPT's thirty-ninth review)
-        listings.clear()
-        found, why = live_members(7, set(), time.monotonic() + 0.1)
-        self.assertEqual(len(listings), 1, why)
+        now[0], listings[:] = 0, []
+        found, why = live_members(7, set(), 1)
+        self.assertEqual(listings, [0], why)
         self.assertEqual(found, [])
         self.assertIn("/proc could not show processes [7] (the first: /proc/7/status could not be opened", why or "")
         self.assertIn("and the scan's 10 s ran out", why or "")
