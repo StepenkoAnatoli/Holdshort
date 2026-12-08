@@ -535,6 +535,16 @@ After GPT's forty-first review of #179 (test code only):
     SIGKILL is bounded: with waitid answering EINTR and the kill refused, the case ended and the child held case()'s
     pipes until its 120 s timeout (F3)
   - no_child_left reads the answer after its 100th reap: exactly 100 ended children made B3 skip (F4)
+
+After GPT's forty-second review of #179 (test code only):
+  - the asking child ends with status 3, before it asks, when it cannot close a standard descriptor (any error but
+    EBADF), and the case reports that: with close(1) refused as well, the child kept case()'s stdout and held
+    case() to its 120 s timeout (R42-1)
+  - the preflight's test bounds each outcome from below too, and checks a child that answers within the limit is not
+    killed: deadlines taken as already past passed it (R42-2)
+  - the read test's feeder writes through a descriptor of its own, which it alone closes, and the test requires both
+    of its threads to end: a feeder still writing past the test's wait wrote through the end the test had released
+    (R42-3)
 """
 from __future__ import annotations
 
