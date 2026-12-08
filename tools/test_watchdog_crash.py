@@ -2176,7 +2176,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         return None
 
     def no_child_left(reaps=100):  # why the case cannot show it has no child, or None; it reaps its ended children
-        for _ in range(reaps):
+        # At most REAPS of them, each after the answer that showed it, and the answer after the last reap is read too:
+        # with exactly 100 ended children, the 100th reap was taken for a 101st child and B3 skipped (GPT's forty-first
+        # review)
+        for reaped in range(reaps + 1):
             try:
                 ended_child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except ChildProcessError:  # ECHILD: no child, as required
@@ -2186,8 +2189,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             if ended_child is None:
                 return ("waitid with P_ALL answered that it has a child that has not ended (or made that answer up), "
                         "though both of its children are reaped")
+            if reaped == reaps:
+                return f"waitid with P_ALL still answered that it has an ended child after {reaps} were reaped"
             os.waitpid(ended_child.si_pid, 0)  # one it did not start as B3's: reaped, as the cleanup reaps one
-        return f"waitid with P_ALL still answered that it has an ended child after {reaps} were reaped"
     if not he._become_subreaper():
         out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
     else:
@@ -2954,6 +2958,40 @@ class GroupIdReuse(unittest.TestCase):
         why, at, kills = ask((0, 0), dies=False)  # SIGKILL sent, the child not seen to end
         self.assertIn("not seen to end within 5 s of SIGKILL: it may run on", why)
         self.assertLess(at, 10.1)
+
+    @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
+    def test_b3_preflight_reaps_up_to_100_ended_children(self):
+        # B3's case reaps its own ended children (a startup hook's, say) before it requires "no child" (no_child_left),
+        # up to 100, and reads the answer after the last reap: exactly 100 such children leave no child, and 101 are
+        # reported (GPT's forty-first review: the 100th reap was taken for a 101st child). Here waitid and waitpid are
+        # the test's own
+        import types
+
+        def check(answers):  # (why, the pids reaped); ANSWERS are waitid's, in order: a pid (ended), "live", ECHILD
+            answers, reaped = list(answers), []
+
+            def waitid(idtype, ident, options):
+                self.assertEqual((idtype, options), (os.P_ALL, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+                answer = answers.pop(0)
+                if answer == "echild":
+                    raise ChildProcessError(errno.ECHILD, "No child processes")
+                if answer == "refused":
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                return None if answer == "live" else types.SimpleNamespace(si_pid=answer)
+
+            def waitpid(pid, flags):
+                reaped.append(pid)
+                return pid, 0
+            fake_os = types.SimpleNamespace(waitid=waitid, waitpid=waitpid, P_ALL=os.P_ALL, WEXITED=os.WEXITED,
+                                            WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT)
+            return self.reuse_def("no_child_left", {"os": fake_os})(), reaped
+        self.assertEqual(check(["echild"]), (None, []))
+        self.assertEqual(check([*range(1000, 1100), "echild"]), (None, list(range(1000, 1100))))
+        why, reaped = check([*range(1000, 1101), "echild"])
+        self.assertEqual(reaped, list(range(1000, 1100)))
+        self.assertIn("still answered that it has an ended child after 100 were reaped", why or "")
+        self.assertIn("has a child that has not ended", check([1000, "live"])[0] or "")
+        self.assertIn("was refused (PermissionError", check(["refused"])[0] or "")
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
