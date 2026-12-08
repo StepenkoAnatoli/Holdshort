@@ -513,6 +513,19 @@ After the break test of #179 at 29e724b (its contract probes on that delta; test
     fails past the deadline (no second listing): a bound in reads, none or a larger one, and that branch deleted or
     made to take the record as gone, all passed them (H1, H3; GPT's thirty-ninth review)
   - the docstring of run_bounded counts a subreaper made before the child among what bounds the setsid limit (H5)
+
+After GPT's fortieth reviews of #179 and the break test of #179 at 360fb6d (test code only):
+  - the deadline test runs on a clock of its own, moved by its listings: with real sleeps, a test process stopped
+    for a second during its first listing failed it (14 of 50 runs stopped so; GPT's P3)
+  - the case asks waitid with P_ALL first in a child of its own, given 5 s: a policy that ended its caller on that
+    call (SIGSYS) ended the case (GPT's review for the owner), and a made-up EINTR, which CPython retries, held it
+    until case()'s timeout (H3). It then reaps a child of its own that has ended before it requires "no child": a
+    startup hook's ended child made B3 skip where the cleanup would have reaped it and verified (H4)
+  - a refused waitid with P_PID leaves a child's exit unseen, reported as its group's state is: it ended the case,
+    and B3 failed "1 != 0" (H1)
+  - the read test requires EFBIG before the end of file: a bound applied only at the end of file passed it (H2)
+  - run_bounded's docstring states the made-up EINTR limit, and its subreaper wording and the notes above are made
+    exact (GPT's review for the owner)
 """
 from __future__ import annotations
 
