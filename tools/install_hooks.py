@@ -25,6 +25,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / ".githooks" / "pre-commit"
+# git (a core.hooksPath value) and bash (a syntax error naming the hook) write paths as raw bytes. Decoding them
+# with the locale codec and strict errors (text=True) raised UnicodeDecodeError for a path that is not ASCII under
+# an ASCII locale (LC_ALL=C with PYTHONUTF8=0), or not UTF-8 under any locale. The filesystem encoding with
+# surrogateescape is how Python itself decodes a path (os.fsdecode): it never raises, and the str maps back to
+# the same bytes.
+PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
 
 
 def git(args: list[str], cwd: Path = None) -> subprocess.CompletedProcess:
@@ -33,7 +39,7 @@ def git(args: list[str], cwd: Path = None) -> subprocess.CompletedProcess:
     # not in the dev repo a def-time default would keep touching. env is
     # inherited so GIT_CONFIG_GLOBAL/SYSTEM isolation in tests propagates.
     return subprocess.run(["git", *args], cwd=cwd or REPO_ROOT, capture_output=True,
-                          text=True, env=os.environ)
+                          env=os.environ, **PATH_TEXT)
 
 
 def _say(text: str = "", **kw) -> None:
@@ -81,7 +87,7 @@ def main() -> int:
 
     # 3) Hook must be bash-parseable and bash must exist.
     try:
-        probe = subprocess.run(["bash", "-n", str(HOOK)], capture_output=True, text=True)
+        probe = subprocess.run(["bash", "-n", str(HOOK)], capture_output=True, **PATH_TEXT)
     except FileNotFoundError:
         print("install_hooks: `bash` not found on PATH — the tracked pre-commit gate is a "
               "bash script, so it cannot be verified or run here; install bash (e.g. Git for "
