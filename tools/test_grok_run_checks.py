@@ -894,6 +894,40 @@ class BreakTest1e4bd27(Base):
         _shutil.rmtree(self.ws)
         self.assertEqual(self.main_with(fake, "--brief", str(brief), "--state-dir", str(self.state)), 2)
 
+    def test_b3_a_workspace_swapped_for_a_symlink_after_the_checks_is_refused(self):
+        # H8: the overlap checks ran on the resolved path, then the workspace path was opened again, following a
+        # symlink put there in between (here to an ancestor of the state directory)
+        fake, calls = self.fake_host()
+        brief = self.brief("python3 -m unittest")
+        real_lock = RC._lock_workspace
+
+        def swap_then_lock(ws):
+            os.rename(self.ws, self.dir / "ws-away")
+            os.symlink(self.dir, self.ws)
+            return real_lock(ws)
+        RC._lock_workspace = swap_then_lock
+        try:
+            code = self.main_with(fake, "--brief", str(brief), "--state-dir", str(self.state))
+        finally:
+            RC._lock_workspace = real_lock
+        self.assertEqual(code, 2)
+        self.assertFalse(calls.exists(), "a check ran in a directory that holds the state directory")
+        # a real directory moved to the workspace's path in between: not the directory that was checked
+        os.unlink(self.ws)
+        os.rename(self.dir / "ws-away", self.ws)
+
+        def replace_then_lock(ws):
+            os.rename(self.ws, self.dir / "ws-away2")
+            (self.ws / "tests").mkdir(parents=True)
+            return real_lock(ws)
+        RC._lock_workspace = replace_then_lock
+        try:
+            code = self.main_with(fake, "--brief", str(brief), "--state-dir", str(self.state))
+        finally:
+            RC._lock_workspace = real_lock
+        self.assertEqual(code, 2)
+        self.assertFalse(calls.exists(), "a check ran in a directory that replaced the checked workspace")
+
 
 class SymlinkedTempDir(unittest.TestCase):
     """GPT on 7519b31, P3: where the temp directory itself is reached through a symlink (macOS: /tmp, /var), the

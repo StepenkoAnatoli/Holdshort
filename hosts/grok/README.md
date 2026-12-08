@@ -253,7 +253,9 @@ opt-in OpenRouter real mode described below.
       id, which the judge requires. So runs sharing a state directory never
       read each other's evidence. The record carries `run-id`. For the
       whole invocation it holds an exclusive `flock` on the workspace
-      directory itself, whatever the state directory, so two invocations
+      directory itself, whatever the state directory (opened without
+      following a symlink, and refused unless it is the directory the
+      evidence-path checks were made on), so two invocations
       never run checks in one workspace at once: the second is refused
       (exit 2) before any check runs, rather than queued. The same locked
       descriptor goes to each check's `host_watchdog` (`--hold-fd`) and on

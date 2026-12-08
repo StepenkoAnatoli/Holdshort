@@ -354,7 +354,9 @@ def _lock_workspace(ws: Path) -> int | str | None:
     if fcntl is None:
         return -1
     try:
-        fd = os.open(ws, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # not inheritable: the checks never hold it
+        # not inheritable (the checks never hold it); ws is already resolved, so a symlink here was put there since
+        # the checks and is refused (break test, H8)
+        fd = os.open(ws, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:  # missing, not a directory, not readable: a refusal, never a traceback (break test, H7)
         return f"the workspace {ws} cannot be opened ({exc.strerror})"
     try:
@@ -555,6 +557,10 @@ def main() -> int:
     # the checks run workspace code with /work writable: evidence the host writes (logs, watchdog state, the outcome)
     # must live outside it, or that code could plant a symlink the host then writes through (GPT P1)
     ws = Path(brief["workspace"]).resolve()
+    try:
+        checked = os.stat(ws)  # the directory the checks below are about; the lock must be this one (break test, H8)
+    except OSError:
+        checked = None  # the lock's open reports it
     location = _quarantine_location()
     if isinstance(location, str):
         print(f"refusing: no trusted quarantine directory: {location}", file=sys.stderr)
@@ -575,6 +581,11 @@ def main() -> int:
         print(f"refusing: the quarantine directory: {qfd}", file=sys.stderr)
         return 2
     lock = _lock_workspace(ws)
+    if isinstance(lock, int) and lock >= 0:
+        held = os.fstat(lock)
+        if checked is None or (held.st_dev, held.st_ino) != (checked.st_dev, checked.st_ino):
+            os.close(lock)
+            lock = f"the workspace {ws} changed between its checks and its lock"
     if isinstance(lock, str):
         os.close(qfd)
         print(f"refusing: {lock}", file=sys.stderr)
