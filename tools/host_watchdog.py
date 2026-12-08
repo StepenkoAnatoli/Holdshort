@@ -80,22 +80,33 @@ def safe_print(value, *, file=None):
     A line the stream can hold prints unchanged, so a UTF-8 console sees no change. Under an ASCII locale with Python's
     UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) stdout raised UnicodeEncodeError on an em dash, and stderr (Python's fixed
     backslashreplace) printed a non-ASCII path given on the command line as \\udcXX escapes, a name that is not the
-    file's. Such a line is written to the stream's bytes: the path's own bytes, and backslash escapes for the rest."""
+    file's. Such a line is written to the stream's bytes: the path's own bytes, and backslash escapes for the rest.
+    Whether the stream can hold the line is asked of its own encoding with errors="strict", so a lone surrogate never
+    passes as printable, under UTF-8 either. The text layer is flushed before the bytes are written and the bytes after,
+    so the lines stay in order on a pipe. A stream with an encoding but no bytes underneath (a wrapper) gets the line
+    with backslash escapes for all it cannot hold; one with no encoding (StringIO) or none at all (sys.stdout is None
+    under pythonw) is printed to as before."""
     stream = sys.stdout if file is None else file
     text = sanitize(str(value))
     encoding = getattr(stream, "encoding", None)
-    buffer = getattr(stream, "buffer", None)
-    if encoding and buffer is not None:
+    if encoding:
         try:
-            text.encode(encoding)
-        except UnicodeEncodeError:
-            line = text + "\n"
-            if os.name == "nt":  # what the text layer would have done: sys.stdout and sys.stderr write \n as \r\n
-                line = line.replace("\n", os.linesep)
-            stream.flush()
-            buffer.write(line.encode(encoding, "host_watchdog.console"))
-            buffer.flush()
-            return
+            text.encode(encoding, "strict")
+        except (UnicodeEncodeError, LookupError):
+            buffer = getattr(stream, "buffer", None)
+            try:
+                if buffer is not None:
+                    line = text + "\n"
+                    if os.name == "nt":  # what the text layer would have done: sys.stdout and sys.stderr write \r\n
+                        line = line.replace("\n", os.linesep)
+                    data = line.encode(encoding, "host_watchdog.console")
+                    stream.flush()
+                    buffer.write(data)
+                    buffer.flush()
+                    return
+                text = text.encode(encoding, "backslashreplace").decode(encoding)
+            except LookupError:  # an encoding Python does not know: ASCII escapes are safe for any console
+                text = text.encode("ascii", "backslashreplace").decode("ascii")
     print(text, file=stream)
 
 

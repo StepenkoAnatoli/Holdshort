@@ -718,6 +718,13 @@ PROBE = ("import json, sys; sys.path.insert(0, sys.argv[1]); import host_executi
          "print(json.dumps({'rc': r.returncode, 'out': r.stdout, 'err': r.stderr}))")
 
 
+# safe_print in a child: plain, non-ASCII, a surrogate-escaped path (b"\xff" is never valid, so every POSIX Python holds
+# it as \udcff), plain; on stdout and stderr, both pipes (block-buffered, so an unflushed text layer shows as disorder)
+SAFE_PRINT = ("import os, sys; sys.path.insert(0, sys.argv[1]); import host_watchdog as wd\n"
+              "for f in (sys.stdout, sys.stderr):\n"
+              "    for line in ('one', 'two \\N{EM DASH} \\N{CJK UNIFIED IDEOGRAPH-65E5}', 'path ' + os.fsdecode(b'st\\xff'), 'three'):\n"
+              "        wd.safe_print(line, file=f)\n")
+
 def in_locale(argv: list, settings: dict, **kw) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
     env.update(settings)
@@ -776,6 +783,56 @@ class AsciiLocale(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             self.assertIn(b"task caf\xc3\xa9 completed", done.stdout)
             self.assertEqual(done.stderr, b"")
+
+    def test_l4_escaped_lines_keep_their_order_among_plain_ones_on_an_ascii_pipe(self):
+        done = in_locale([sys.executable, "-c", SAFE_PRINT, str(REPO / "tools")], ASCII_LOCALE)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        expected = b"one\ntwo \\u2014 \\u65e5\npath st\xff\nthree\n"
+        self.assertEqual(done.stdout, expected)
+        self.assertEqual(done.stderr, expected)
+
+    def test_l5_a_utf8_console_gets_the_same_bytes_and_a_lone_surrogate_is_never_printable(self):
+        # a UTF-8 console as en_US.UTF-8 gives one: strict stdout (C.UTF-8 alone gets surrogateescape from Python, and
+        # not every machine has en_US.UTF-8); stderr keeps its fixed backslashreplace
+        utf8 = {"LC_ALL": "C.UTF-8", "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8:strict"}
+        seen = in_locale([sys.executable, "-c", "import sys; print(sys.stdout.encoding, sys.stdout.errors, "
+                          "sys.stderr.encoding, sys.stderr.errors)"], utf8)
+        self.assertEqual(seen.stdout.split(), [b"utf-8", b"strict", b"utf-8", b"backslashreplace"], seen.stderr)
+        done = in_locale([sys.executable, "-c", SAFE_PRINT, str(REPO / "tools")], utf8)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        # the non-ASCII line exactly as print() wrote it before; the path as its own bytes, where stdout raised
+        # UnicodeEncodeError (strict) and stderr printed \udcff (backslashreplace)
+        expected = "one\ntwo \N{EM DASH} \N{CJK UNIFIED IDEOGRAPH-65E5}\n".encode("utf-8") + b"path st\xff\nthree\n"
+        self.assertEqual(done.stdout, expected)
+        self.assertEqual(done.stderr, expected)
+
+
+class ConsoleStreams(unittest.TestCase):
+    """safe_print on streams that are not a console's: no bytes underneath, no encoding, or no stream at all."""
+
+    def test_l6_a_stream_without_bytes_gets_escapes_and_nothing_raises(self):
+        class AsciiWrapper:  # a text stream with an encoding and no .buffer, which raises on what it cannot hold
+            encoding = "ascii"
+
+            def __init__(self):
+                self.parts = []
+
+            def write(self, s):
+                self.parts.append(s.encode("ascii").decode("ascii"))
+                return len(s)
+
+            def flush(self):
+                pass
+
+        wrapper = AsciiWrapper()
+        wd.safe_print("a \N{EM DASH} b " + "st\udcff", file=wrapper)
+        self.assertEqual("".join(wrapper.parts), "a \\u2014 b st\\udcff\n")
+        plain = io.StringIO()  # no encoding: printed to as before
+        wd.safe_print("a \N{EM DASH} b", file=plain)
+        self.assertEqual(plain.getvalue(), "a \N{EM DASH} b\n")
+        with patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):  # pythonw
+            wd.safe_print("a \N{EM DASH} b")
+            wd.safe_print("a \N{EM DASH} b", file=sys.stderr)
 
 
 if __name__ == "__main__":
