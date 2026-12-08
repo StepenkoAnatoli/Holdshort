@@ -275,46 +275,58 @@ def _canon(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _names_locked(path: Path, st) -> bool:
+    try:
+        now = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
+
+
 @contextlib.contextmanager
-def _flocked(path: Path, distinct_from: int | None = None):
+def _flocked(*paths: Path):
+    """Lock each ledger file and yield its verified descriptor (one path: the descriptor; several: a tuple in the order
+    of paths). Scan and append through it, never by name (GPT on 8a875d0)."""
     try:
         import fcntl
     except ImportError as exc:
         raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
     # The lock is on the ledger file itself, not on a separate "<ledger>.lock" (break test of 46fa979): a lock file
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
-    # the same hash. After the flock the path must still name the locked file (it may have been rotated between
-    # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
-    # distinct_from: a descriptor this process already holds locked. The file opened here must not be that file under
-    # another name (a hard link): a second open file description would wait forever for the flock this process holds
-    # through the first (GPT on 1d5ac28, F2), so that is refused before the flock.
+    # the same hash. After the locks each path must still name its locked file (it may have been rotated between
+    # the open and the flock); otherwise the locks are dropped and taken again on the files the paths now name.
+    # Several files are locked in one order for every caller, by (device, inode), never by role: two dispatches whose
+    # ledger and auth ledger are the same two files with the roles reversed (hard links) would otherwise each hold one
+    # and wait forever for the other (GPT on 26570ad, 3). The same file under two of the names is refused before any
+    # flock: a second open file description would wait forever for this process's own lock (GPT on 1d5ac28, F2).
     for _ in range(LOCK_ATTEMPTS):
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        fds, sts = [], []
         try:
-            st = os.fstat(fd)
-            prob = _ledger_file_problem(st, path)
-            if prob:
-                raise OSError(prob)
-            if distinct_from is not None:
-                held = os.fstat(distinct_from)
-                if (held.st_dev, held.st_ino) == (st.st_dev, st.st_ino):
+            for path in paths:
+                fds.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600))
+                st = os.fstat(fds[-1])
+                prob = _ledger_file_problem(st, path)
+                if prob:
+                    raise OSError(prob)
+                if any((s.st_dev, s.st_ino) == (st.st_dev, st.st_ino) for s in sts):
                     raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
                                   "it); refusing")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+                sts.append(st)
+            locked = []
             try:
-                now = os.stat(path, follow_symlinks=False)
-            except FileNotFoundError:
-                now = None
-            if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-                try:
-                    yield fd  # the verified, locked file: scan and append through it, never by name (GPT on 8a875d0)
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                return
-            fcntl.flock(fd, fcntl.LOCK_UN)
+                for i in sorted(range(len(fds)), key=lambda i: (sts[i].st_dev, sts[i].st_ino)):
+                    fcntl.flock(fds[i], fcntl.LOCK_EX)
+                    locked.append(i)
+                if all(_names_locked(path, st) for path, st in zip(paths, sts)):
+                    yield fds[0] if len(fds) == 1 else tuple(fds)
+                    return
+            finally:
+                for i in reversed(locked):
+                    fcntl.flock(fds[i], fcntl.LOCK_UN)
         finally:
-            os.close(fd)
-    raise OSError(f"ledger {path.name} kept being replaced while it was locked; refusing")
+            for fd in fds:
+                os.close(fd)
+    raise OSError(f"ledger {paths[0].name} kept being replaced while it was locked; refusing")
 
 
 def _ledger_file_problem(st, path: Path):
@@ -423,12 +435,12 @@ def _auth_ledger(ledger: Path) -> Path:
 
 
 def _reserve(path: Path, h: str) -> bool:
-    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (the
-    ledger's, then the auth ledger's: the only order either is taken in together) it counts what earlier
+    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (taken
+    together by _flocked, in (device, inode) order) it counts what earlier
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path), distinct_from=ledger_fd) as auth_fd:
+    with _flocked(path, _auth_ledger(path)) as (ledger_fd, auth_fd):
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over

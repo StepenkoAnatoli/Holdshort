@@ -2764,7 +2764,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 class GPTReview7da420c(OwnerDecisions46fa979):
     """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
-    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10)."""
+    q5-q7), a723774 (Convos #77: q8, q9) and 26570ad (Convos #79: q10, q11)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -3035,6 +3035,53 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q11_two_ledger_pairs_with_their_roles_reversed_do_not_deadlock(self):
+        # GPT on 26570ad, 3: two configurations can name the same two files with the ledger and auth ledger roles
+        # reversed (hard links). Each reservation took its own ledger first and waited forever for the other's.
+        import fcntl
+        import os
+        import threading
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_265_q11")
+        x = self.dir / "q11-x.txt"
+        for f in (x, x.with_name(x.name + ".auth")):
+            os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        y = self.dir / "q11-y.txt"
+        try:
+            os.link(x.with_name(x.name + ".auth"), y)  # y's ledger is x's auth ledger
+            os.link(x, y.with_name(y.name + ".auth"))  # and y's auth ledger is x's ledger
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        barrier = threading.Barrier(2)
+        real = fcntl.flock
+        mine = threading.local()
+
+        def flock(fd, op):
+            real(fd, op)
+            if op == fcntl.LOCK_EX and not getattr(mine, "first", False):
+                mine.first = True
+                try:  # both hold their first lock before either takes its second
+                    barrier.wait(timeout=2)
+                except threading.BrokenBarrierError:
+                    pass
+        box = {}
+
+        def run(name, ledger, h):
+            try:
+                box[name] = D._reserve(ledger, h)
+            except OSError as e:
+                box[name] = e
+        with mock.patch.object(fcntl, "flock", flock):
+            threads = [threading.Thread(target=run, args=("x", x, "a" * 64), daemon=True),
+                       threading.Thread(target=run, args=("y", y, "b" * 64), daemon=True)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(15)
+        self.assertFalse(any(th.is_alive() for th in threads), "two reservations deadlocked")
+        # the pairs are inconsistent: whichever reserves first wins; the other finds a foreign auth record
+        self.assertEqual(sorted(type(v).__name__ for v in box.values()), ["OSError", "bool"])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
