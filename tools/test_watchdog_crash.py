@@ -2089,19 +2089,57 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # EAGAIN or EIO (so that it took /proc for another PID namespace's), made B3 fail where it should skip (the break
     # test of 652c581, H1 and H3). So did one that refused waitid with P_ALL: _has_children's PermissionError ended the
     # case, and B3 failed "1 != 0"; one that answered it with 0 made the cleanup report "failed" (the break test of
-    # 29e724b, H2). Here both children are reaped and none is started yet, so the kernel's answer is "no child"
-    # (ECHILD). The runner checks this after what the probe showed of the filter, which still fails B3 on its own
+    # 29e724b, H2). The runner checks this after what the probe showed of the filter, which still fails B3 on its own.
+    # The call is first made by a child of the case's own, which has no child and ends at once, given 5 s: a policy
+    # that ends its caller on that call (SIGSYS, from SECCOMP_RET_TRAP or a kill) ended the case before it could say so
+    # (GPT's review of 360fb6d), and one that answers it with a made-up EINTR, which CPython retries without end, held
+    # the case until case()'s 120 s timeout (the break test of 360fb6d, H3). Then the case asks itself: both of its
+    # children are reaped, and a child it has that has ended (a startup hook's, say) is reaped here, as the cleanup
+    # reaps one, before "no child" (ECHILD) is required; such a child made B3 skip where the cleanup would have reaped
+    # it and verified (the break test of 360fb6d, H4)
     if not he._become_subreaper():
         out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
     else:
+        asker = os.fork()
+        if asker == 0:  # asks, and ends whatever the answer; only how it ended counts
+            try:
+                os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except BaseException:
+                pass
+            finally:
+                os._exit(0)
+        status, asked_by = None, time.monotonic() + 5
+        while status is None and time.monotonic() < asked_by:
+            pid, st = os.waitpid(asker, os.WNOHANG)
+            if pid:
+                status = st
+            else:
+                time.sleep(0.01)
+        if status is None:
+            os.kill(asker, signal.SIGKILL)
+            os.waitpid(asker, 0)
+            out["cleanup_unusable"] = ("waitid with P_ALL, whose answer the cleanup rests on, did not return in 5 s "
+                                       "in the child that asked it (a made-up EINTR, which CPython retries, holds it)")
+        elif os.WIFSIGNALED(status):
+            out["cleanup_unusable"] = ("waitid with P_ALL, whose answer the cleanup rests on, ended the child that "
+                                       f"asked it by signal {os.WTERMSIG(status)}")
+    for _ in range(100):
+        if "cleanup_unusable" in out:
+            break
         try:
-            os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            out["cleanup_unusable"] = ("waitid with P_ALL answered that it has a child, though both of its children "
-                                       "are reaped and none is started yet")
-        except ChildProcessError:  # ECHILD: no child, as expected
-            pass
+            ended_child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:  # ECHILD: no child, as required
+            break
         except OSError as e:
             out["cleanup_unusable"] = f"waitid with P_ALL, whose answer the cleanup rests on, was refused ({e!r})"
+            break
+        if ended_child is None:
+            out["cleanup_unusable"] = ("waitid with P_ALL answered that it has a child that has not ended (or made "
+                                       "that answer up), though both of its children are reaped")
+            break
+        os.waitpid(ended_child.si_pid, 0)  # an ended child it did not start as B3's: reaped, as the cleanup reaps one
+    else:
+        out["cleanup_unusable"] = "waitid with P_ALL still answered that it has an ended child after 100 were reaped"
     if "cleanup_unusable" in out:
         print(json.dumps(out))
         sys.exit(0)
