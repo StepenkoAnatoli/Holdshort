@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import decimal
 import functools
 import hashlib
 import http.client
@@ -68,6 +69,7 @@ import re
 import sys
 import time
 import types
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -231,6 +233,49 @@ NEEDS = {
 }
 
 
+def _positive_number(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _str(value) -> bool:
+    return type(value) is str and value != ""
+
+
+# the transport: everything dispatch.py reads from it, in the shape it reads it. Without this entry a transport of
+# another version was loaded unchecked and cached, and a missing CHAT_TIMEOUT_S was an AttributeError outside the
+# refusal path (GPT round 24, F3)
+NEEDS["openrouter.py"] = {
+    "BudgetError": ("an Exception subclass", _exception_type),
+    "RecheckRefused": ("an Exception subclass", _exception_type),
+    "CHAT_TIMEOUT_S": ("a positive number", _positive_number),
+    "STOP_AT_USD": ("a positive number", _positive_number),
+    "MICRO": ("a positive int", _positive_int),
+    "PRICE_MARGIN": ("a number", lambda v: not isinstance(v, bool) and isinstance(v, (int, float, decimal.Decimal)) and v > 0),
+    "EXPECTED_PROVIDER": ("a non-empty string", _str),
+    "KEY_ENV": ("a non-empty string", _str),
+    "OPENROUTER_BASE": ("a non-empty string", _str),
+    "REQUEST_LOG_NAME": ("a non-empty string", _str),
+    "budget_problem": ("a synchronous function of (ledger, worst, stop_at)", _accepts(None, None, None)),
+    "chat": ("a synchronous function of (body, price, ledger=, request_log=, kind=, label=, stop_at=, deadline_at=, "
+             "recheck=)", _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None,
+                                   deadline_at=None, recheck=None)),
+    "choice_error": ("a synchronous function of (reply)", _accepts(None)),
+    "content_of": ("a synchronous function of (reply)", _accepts(None)),
+    "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
+    "has_key": ("a synchronous function of ()", _accepts()),
+    "ledger_files": ("a synchronous function of (ledger)", _accepts(None)),
+    "live_price_problem": ("a synchronous function of (model, price)", _accepts(None, None)),
+    "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
+    "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
+    "prompt_tokens_estimate": ("a synchronous function of (body)", _accepts(None)),
+    "provider_error": ("a synchronous function of (reply)", _accepts(None)),
+    "snapshot_problem": ("a synchronous function of (prices, model)", _accepts(None, None)),
+    "spend_ledger_problem": ("a synchronous function of (given)", _accepts(None)),
+    "spent_usd": ("a synchronous function of (ledger)", _accepts(None)),
+    "worst_case_micro": ("a synchronous function of (prompt_est, max_tokens, price)", _accepts(None, None, None)),
+}
+
+
 _MODULES: dict = {}
 
 
@@ -325,7 +370,7 @@ def _canon(obj) -> bytes:
 
 
 @contextlib.contextmanager
-def _flocked(path: Path):
+def _flocked(path: Path, distinct_from: int | None = None):
     try:
         import fcntl
     except ImportError as exc:
@@ -334,6 +379,9 @@ def _flocked(path: Path):
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
     # the same hash. After the flock the path must still name the locked file (it may have been rotated between
     # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
+    # distinct_from: a descriptor this process already holds locked. The file opened here must not be that file under
+    # another name (a hard link): a second open file description would wait forever for the flock this process holds
+    # through the first (GPT on 1d5ac28, F2), so that is refused before the flock.
     for _ in range(LOCK_ATTEMPTS):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
         try:
@@ -341,6 +389,11 @@ def _flocked(path: Path):
             prob = _ledger_file_problem(st, path)
             if prob:
                 raise OSError(prob)
+            if distinct_from is not None:
+                held = os.fstat(distinct_from)
+                if (held.st_dev, held.st_ino) == (st.st_dev, st.st_ino):
+                    raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
+                                  "it); refusing")
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 now = os.stat(path, follow_symlinks=False)
@@ -469,7 +522,7 @@ def _reserve(path: Path, h: str) -> bool:
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path)) as auth_fd:
+    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path), distinct_from=ledger_fd) as auth_fd:
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
@@ -595,12 +648,89 @@ NEEDS[WATCHDOG_FILE] = {
     "load_state": ("a synchronous function of (path, task_id)", _accepts(None, None)),
     "timeout_problem": ("a synchronous function of (timeout)", _accepts(None)),
     "state_write_problem": ("a synchronous function of (path)", _accepts(None)),
+    "supervisor_paths": ("a synchronous function of (state)", _accepts(None)),
+    "SIBLING_PREFIX": ("a str", lambda v: type(v) is str and v != ""),
+    "SIBLING_SUFFIX": ("a str", lambda v: type(v) is str and v != ""),
     "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
     "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
 }
 
 
-def supervisor_problem(state_dir: Path, task_id: str, timeout):
+def _name_key(name: str) -> str:
+    """A file name as a case-insensitive or normalising filesystem compares it: Unicode decomposition (NFD), then case
+    folding."""
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one is absent: compare where they would be
+        return _name_key(os.path.realpath(a)) == _name_key(os.path.realpath(b))
+
+
+def _one_place(a: Path, b: Path) -> bool:
+    """Whether a and b can name the same file: the same existing file (os.path.samefile, so another name for it, such
+    as a hard link, counts) or, when either is absent, the same directory and the same name under _name_key (a
+    case-insensitive or normalising filesystem would make them one). Conservative: on a case-sensitive filesystem two
+    names that differ only in case count too while either is absent."""
+    if os.path.lexists(a) and os.path.lexists(b):
+        try:
+            return os.path.samefile(a, b)
+        except OSError:  # a dangling link: compare the names
+            pass
+    return _same_dir(a.parent, b.parent) and _name_key(a.name) == _name_key(b.name)
+
+
+def _ledger_clash(wd, state: Path, ledger: Path):
+    """Why the replay ledger (or its auth ledger) is one of the supervisor's files for this state, or None (GPT on
+    a723774, F2: a ledger naming the absent watchdog-state.json was created there by the reservation, and the
+    watchdog then refused a "state" holding a decision hash, after the decision was burned). Compared with every path
+    the watchdog creates or replaces (wd.supervisor_paths: the state, its lock, the default escalation packages) by
+    _one_place, and with the names of its temporary files (wd.SIBLING_PREFIX ... wd.SIBLING_SUFFIX in the state's
+    directory)."""
+    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    for led in (ledger, _auth_ledger(ledger)):
+        for own in wd.supervisor_paths(state):
+            if _one_place(led, own):
+                return (f"the ledger file {led} is the supervisor's {own.name} in {state.parent} (the same file or the "
+                        "same name); keep the ledger apart from the --state-dir's supervisor files")
+        key = _name_key(led.name)
+        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(led.parent, state.parent):
+            return (f"the ledger file {led} is named like the supervisor's temporary files in {state.parent}; keep the "
+                    "ledger apart from the --state-dir's supervisor files")
+    return None
+
+
+def _real_files_clash(wd, state: Path, paths):
+    """Why one of real mode's own files (the spend ledger, its head and lock, the request log) is one of the
+    supervisor's files for this state, or None: the same comparison _ledger_clash makes for the replay ledger (#185,
+    GPT on a723774, F2), applied to the files real mode writes beside it (the coordinator on the merge of 26570ad: a
+    request log named watchdog-state.json was appended to where the watchdog keeps its state)."""
+    prefix, suffix = _name_key(wd.SIBLING_PREFIX), _name_key(wd.SIBLING_SUFFIX)
+    for f in paths:
+        f = Path(f)
+        for own in wd.supervisor_paths(state):
+            if _one_place(f, own):
+                return (f"real mode's file {f} is the supervisor's {own.name} in {state.parent} (the same file or the "
+                        "same name); keep the spend ledger and the request log apart from the --state-dir's supervisor "
+                        "files")
+        key = _name_key(f.name)
+        if key.startswith(prefix) and key.endswith(suffix) and _same_dir(f.parent, state.parent):
+            return (f"real mode's file {f} is named like the supervisor's temporary files in {state.parent}; keep the "
+                    "spend ledger and the request log apart from the --state-dir's supervisor files")
+    return None
+
+
+def real_supervisor_problem(args):
+    """_real_files_clash for this real dispatch's spend ledger files and request log, before the decision is used."""
+    wd = _load("host_watchdog", WATCHDOG_FILE)
+    OR = _load("grok_openrouter", "openrouter.py")
+    return _real_files_clash(wd, args.state_dir / WATCHDOG_STATE,
+                             [*OR.ledger_files(Path(args.spend_ledger)), Path(args.request_log)])
+
+
+def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | None = None):
     """Why the supervisor (tools/host_watchdog.py) would not start the child for this task in this state directory,
     or None. Checked before the decision is reserved, with the watchdog's own lock and state validation, so that a
     busy lock (another dispatch on the same --state-dir), a directory it cannot write, a state of another task, a
@@ -620,15 +750,20 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     - the state directory: created (parents too), as the lock and save_state would create it, and probed with an
       exclusively created, uniquely named file that is removed (this dispatcher's dispatch-<nonce> directories go
       there too);
-    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent; it stays, empty,
-      as the watchdog leaves it;
-    - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
-      not a directory; in a sticky directory, owned as rename requires);
-    - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
-      never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
-      absent created exclusively and removed;
-    - the directory opened read-only and flushed, as save_state flushes it on POSIX, and <state>.tmp flushed
-      (state_write_problem; GPT on d081534, F2: a directory that opens can still refuse an fsync).
+    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent and opens it
+      without blocking and never through a link, refusing anything but a regular file (GPT on 1d5ac28, F3: a FIFO
+      there blocked the open; GPT on a723774, F4: a dangling link there had its target created); it stays, empty, as
+      the watchdog leaves it;
+    - <state>: read with the watchdog's load_state, opened without blocking and refused unless a regular file (F3);
+      replaced by save_state's rename (checked by state_write_problem: not a directory; in a sticky directory, owned
+      as rename requires);
+    - save_state's temporary file: a new, uniquely and shortly named (".hs-<16 hex>.tmp") owner-only sibling created
+      exclusively (GPT on 1d5ac28, F1: the fixed <state>.tmp was opened with truncation, so a hard link there was
+      written through; GPT on a723774, F1 and F3: mode and name length); state_write_problem creates one with the same
+      function, flushes it and removes it. No existing file is opened for it, so nothing already in the directory can
+      block it or be written through;
+    - the directory opened read-only and flushed, as save_state flushes it on POSIX (state_write_problem; GPT on
+      d081534, F2: a directory that opens can still refuse an fsync).
     state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
     (performing it would replace the state); the I/O limits of the write itself (a full disk or quota, or an I/O
     error while it writes or flushes, can still fail the watchdog's save); the escalation package
@@ -636,7 +771,10 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     launch are refused above, and after a launch the send has happened).
     The lock is released before the reservation: a dispatch that takes it in between still makes this one's watchdog
     stop, after the reservation, and the paths can change in between. That race remains, as #187's
-    supervisor_problem() states for the same check."""
+    supervisor_problem() states for the same check.
+
+    ledger: the replay ledger. It and its auth ledger must not be any of those files (_ledger_clash; GPT on a723774,
+    F2): the reservation would write a decision hash into a file the watchdog then reads or replaces."""
     if os.path.lexists(state_dir) and not state_dir.is_dir():
         return f"--state-dir {state_dir} exists and is not a directory"
     tools = str(HERE.parents[1] / "tools")
@@ -655,6 +793,10 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
         if len(shown_timeout) > 40:
             shown_timeout = f"a number of {len(shown_timeout)} characters"
         return f"{prob} (got --timeout {shown_timeout}); the supervisor would refuse to run the child"
+    if ledger is not None:
+        clash = _ledger_clash(wd, state_dir / WATCHDOG_STATE, ledger)
+        if clash:
+            return clash
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
@@ -1051,17 +1193,27 @@ def finish_reason(reply):
     return f if isinstance(f, str) else None
 
 
+def _transport_or_none():
+    try:
+        return _load("grok_openrouter", "openrouter.py")
+    except OSError:
+        return None
+
+
 def choice_error(reply) -> bool:
-    """True when any choice of the reply carries an "error" that is not null, even an empty one. OpenRouter reports a
-    provider failure inside a 200 reply this way, next to partial content and finish_reason "error"; content beside an
-    error is never a success nor INCOMPLETE (the coordinator on 5ae13ae; as _provider_error in the calibration)."""
-    choices = reply.get("choices") if isinstance(reply, dict) else None
-    return isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") is not None for c in choices)
+    """True when any choice of the reply carries an "error" that is not null, even an empty one: the transport's own
+    choice_error(), so this and the spend ledger's settlement read a reply the same way (GPT round 24, F1). Content
+    beside an error is never a success nor INCOMPLETE (the coordinator on 5ae13ae). A transport that cannot be loaded
+    makes every reply an error (fail closed)."""
+    OR = _transport_or_none()
+    return True if OR is None else OR.choice_error(reply)
 
 
 def reply_error(reply) -> bool:
-    """True when the reply carries an error object at the top level or on a choice, even an empty one."""
-    return (isinstance(reply, dict) and reply.get("error") is not None) or choice_error(reply)
+    """True when the reply carries an error object at the top level or on a choice, even an empty one: the transport's
+    provider_error(), the predicate settlement() uses (GPT round 24, F1). Fail closed when it cannot be loaded."""
+    OR = _transport_or_none()
+    return True if OR is None else OR.provider_error(reply)
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -1211,8 +1363,8 @@ def main(argv=None) -> int:
         return send_child(argv)
     ap = _parser()
     args = ap.parse_args(argv)
-    if args.timeout is None:
-        args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
+    if args.timeout is None and not args.real_openrouter:
+        args.timeout = MOCK_TIMEOUT_S
     # an earlier success's files go before any check can refuse this attempt. They are hygiene, not the guarantee:
     # apply_files.py applies a reply only under the decision its binding names (GPT review of ee8183b)
     clear_problem = _clear_content(args.state_dir) if args.real_openrouter else None
@@ -1223,6 +1375,9 @@ def main(argv=None) -> int:
 
     try:
         brief = dec = None
+        if args.timeout is None:  # real mode's default, inside the refusal path: loading the transport can fail (an
+            # OSError, refused below), never a traceback (GPT round 24, F3)
+            args.timeout = _load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30
         why = real_timeout_problem(args) if args.real_openrouter else None
         if why is None:
             brief, dec, why = verify(args)
@@ -1235,7 +1390,9 @@ def main(argv=None) -> int:
             except ValueError as exc:  # a secret-shaped or non-UTF-8 source
                 why = str(exc)
         if why is None:
-            why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout)
+            why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout, ledger=args.ledger)
+        if why is None and args.real_openrouter:  # real mode's own files too (the coordinator on the merge of 26570ad)
+            why = real_supervisor_problem(args)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used

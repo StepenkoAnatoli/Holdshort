@@ -56,7 +56,10 @@ opt-in OpenRouter real mode described below.
   partly written (every later read then refuses until it is repaired). A
   reservation that cannot be written refuses with a ledger error, nothing
   sent. A request log that is not a regular file (a FIFO, say) refuses at once
-  instead of blocking. A transport failure of any type settles the call at
+  instead of blocking. Before the decision is used, a spend ledger file or a
+  request log that is one of the supervisor's files in `--state-dir` (its
+  state, lock, escalation packages, or a name like its temporary files) is
+  refused, as #185 refuses it for the replay ledger. A transport failure of any type settles the call at
   its worst case. An abandoned log worker writes through its own duplicate of the
   log's descriptor, so a late line can only land in the request log. A single local ledger write or fsync
   that the kernel blocks cannot be interrupted from Python; the watchdog is the
@@ -137,9 +140,16 @@ opt-in OpenRouter real mode described below.
     does the usage in an HTTP error body (its first 12 KiB). Bytes already read
     are kept for this whatever error ends the read. Every diagnostic is stored
     as valid UTF-8, at most 4096 characters, including the whole refusal and
-    response error messages. An HTTP error body cut short keeps its billing
-    evidence too. Token costs, the per-request fee and the worst-case
-    reservation are computed exactly (integers and fractions) and rounded up; only a short string `id`, `model` and
+    response error messages: every refusal (`BudgetError`, `LedgerError`,
+    `RecheckRefused`) leaves the transport's public functions through one
+    boundary that normalises its whole message, keeping both ends. An HTTP
+    error body cut short keeps its billing evidence too. A 200 reply that
+    carries a provider error (at the top level or on a choice) settles at no
+    less than the worst case, whatever its usage says: settlement and the
+    dispatch verdict use the same predicate (`provider_error()`). Token costs,
+    the per-request fee and the worst-case reservation are computed exactly
+    (integers and fractions) and rounded up, and `max_tokens_within()` returns
+    exactly the largest `max_tokens` whose worst case fits; only a short string `id`, `model` and
     `provider` from the reply go into the ledger. The mock keeps a caller-chosen `--ledger` (required
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
@@ -282,7 +292,10 @@ opt-in OpenRouter real mode described below.
       a reported
       model or provider other than the decision's, or a choice without a
       message object with string content is neither a success nor INCOMPLETE
-      (exit 5).
+      (exit 5). The transport's interface is checked when it is loaded, like
+      the other siblings', and real mode's default `--timeout` is computed
+      inside the refusal path: a transport of another version is refused
+      (exit 3), never a traceback.
     - A reply cut off at `max_tokens` (`finish_reason: "length"`) with a
       message is INCOMPLETE, not UNVERIFIED: not a success (owner decision,
       #192's convention, kept when this branch became #187's head). Its true

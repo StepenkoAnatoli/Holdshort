@@ -1874,9 +1874,16 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
         rc, published, _r, settled = self.publish(self.body({"prompt_tokens": 10, "completion_tokens": 5,
                                                              "cost": 10 ** 400}))
         self.assertEqual((rc, published["label"]), (0, "invalid-run"))
+        # the body carries a choice error, so since #187's round 24 (F1, provider_error()) the label names it; the
+        # settlement is the worst case either way
         self.assertEqual({e["cost-source"] for e in settled},
-                         {"tokens x bound price (usage.cost invalid): kept at worst case"})
+                         {"the reply carries a provider error: kept at worst case"})
         self.assertEqual([e["cost-micro"] for e in settled], [e["worst-case-micro"] for e in settled])
+        # and the same cost in a reply with no error: an invalid usage.cost proves nothing, kept at the worst case
+        OR = load("or_g5_cost", GROK / "openrouter.py")
+        self.assertEqual(OR.settlement(200, {"usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 10 ** 400}},
+                                       {"input-per-mtok": 2.0, "output-per-mtok": 3.0}, 77, 10, True),
+                         (77, "tokens x bound price (usage.cost invalid): kept at worst case"))
 
     def test_g5_a_key_limit_too_large_for_a_float_is_refused_cleanly(self):
         """Before any request: GET /key's limit as an int too large for a float raised OverflowError (a traceback, not
