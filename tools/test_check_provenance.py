@@ -14,6 +14,11 @@
   P10. changed files whose names begin or end in whitespace (or hold a CR) match --permitted exactly
   P11. a worktree whose path holds a line separator (CR, U+2028) is proved
   P12. a file moved from outside --permitted to inside it is a VIOLATION naming its old path (rename detection off)
+  P13. the branch is found whatever the repository's color, column and sort settings; a branch below it is not it
+  P14. a gitlink moved outside --permitted is a VIOLATION though .gitmodules says `ignore = all`; one inside is PROVED
+  P15. the same with diff.ignoreSubmodules=all in the repository's config
+  P16. diff.relative=true narrows nothing, from the root or from a subdirectory given as --repo
+  P17. a tag named as the branch does not stand in for it
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -72,6 +77,10 @@ def _git(cwd: Path, *args: str, env: dict):
 
 # An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
 C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+# A repository's own display settings for `git branch`, all valid config: color escapes around each name, several
+# names to a line, reverse order. `always` applies when git writes to a pipe.
+DISPLAY_CONFIG = (("color.branch", "always"), ("color.ui", "always"), ("column.ui", "always"),
+                  ("branch.sort", "-refname"))
 
 
 def _as_given(parent: Path, name: str) -> None:
@@ -312,6 +321,91 @@ class Provenance(unittest.TestCase):
                 with self.assertRaises(cp.Violation) as refused:
                     cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
                 self.assertIn(f"['secret/x-{renames}.txt']", str(refused.exception))
+
+    # P13 ---------------------------------------------------------------------
+    # The branch was looked up with `git branch --list`, which is human output: with a repository's color.branch or
+    # color.ui set to always, the name came wrapped in color escapes ("+ \x1b[36msr/...\x1b[m" for a branch checked
+    # out in a worktree, as a worker's is), so it never compared equal and an existing branch FAILED CLOSED as
+    # absent. for-each-ref prints the full ref name in a fixed format no config changes. Its pattern also matches the
+    # refs below the name, so each line is compared exactly: a branch sr/<id>/ghost/below is not sr/<id>/ghost.
+    def test_p13_the_branch_is_found_whatever_the_display_config(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        _git(self.repo, "branch", "sr/b4e0d2e3/other", env=self.env)
+        for key, value in DISPLAY_CONFIG:
+            _git(self.repo, "config", key, value, env=self.env)
+        report = cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(self.wt))
+        self.assertEqual(report["files"], ["src/keep.py"])
+        _git(self.repo, "branch", "sr/a3f9c1d2/ghost/below", env=self.env)
+        with self.assertRaises(cp.FailClosed) as absent:
+            cp.check(self.repo, task_id=TASK, branch="sr/a3f9c1d2/ghost", permitted=["src/"])
+        self.assertIn("absent", str(absent.exception))
+
+    def _gitlinks_moved(self, *paths: str, gitmodules: str = ""):
+        """main gains a gitlink at each of `paths` (and `gitmodules` as its .gitmodules); the branch, reset to main,
+        moves each gitlink to another commit. No submodule repository is needed: a gitlink is an index entry."""
+        first = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        if gitmodules:
+            (self.repo / ".gitmodules").write_text(gitmodules)
+            _git(self.repo, "add", ".gitmodules", env=self.env)
+        for path in paths:
+            _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{first},{path}", env=self.env)
+        _git(self.repo, "commit", "-qm", "gitlinks", env=self.env)
+        second = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+        for path in paths:
+            _git(self.wt, "update-index", "--add", "--cacheinfo", f"160000,{second},{path}", env=self.env)
+        _git(self.wt, "commit", "-qm", "move the gitlinks", env=self.env)
+
+    def _assert_gitlinks_listed(self):
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+        self.assertIn("['vendor/lib']", str(refused.exception))
+        self.assertEqual(cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/", "vendor/"])["files"],
+                         ["src/lib", "vendor/lib"])
+
+    # P14 ---------------------------------------------------------------------
+    # Every diff command honours a submodule's `ignore` setting from .gitmodules (or .git/config) unless told
+    # otherwise: with `ignore = all` the changed gitlinks were left out of `git diff --name-only`, so a branch that
+    # moved a submodule outside --permitted was PROVED. The diff is taken with --ignore-submodules=none.
+    def test_p14_a_gitlink_moved_outside_permitted_is_a_violation_though_gitmodules_ignores_it(self):
+        self._gitlinks_moved("src/lib", "vendor/lib", gitmodules=(
+            '[submodule "lib"]\n\tpath = vendor/lib\n\turl = ./lib\n\tignore = all\n'
+            '[submodule "src-lib"]\n\tpath = src/lib\n\turl = ./src-lib\n\tignore = all\n'))
+        self._assert_gitlinks_listed()
+
+    # P15 ---------------------------------------------------------------------
+    # `git diff` also reads diff.ignoreSubmodules from the repository's config; with `all` it left changed gitlinks
+    # out the same way. diff-tree, the plumbing command the diff is now taken with, reads none of the diff UI config.
+    def test_p15_a_gitlink_moved_outside_permitted_is_a_violation_though_config_ignores_it(self):
+        self._gitlinks_moved("src/lib", "vendor/lib")
+        _git(self.repo, "config", "diff.ignoreSubmodules", "all", env=self.env)
+        self._assert_gitlinks_listed()
+
+    # P16 ---------------------------------------------------------------------
+    # With diff.relative=true, `git diff` run in a subdirectory lists only the changes under it, relative to it: with
+    # --repo naming the checkout's src/, a branch that changed only billing.py was PROVED with no files changed.
+    # From the root the setting changes nothing (a guard). diff-tree does not read it and names paths from the root.
+    def test_p16_diff_relative_narrows_nothing(self):
+        _git(self.repo, "config", "diff.relative", "true", env=self.env)
+        self._commit("billing.py", "outside\n")
+        for repo in (self.repo, self.repo / "src"):
+            with self.subTest(repo=repo):
+                with self.assertRaises(cp.Violation) as refused:
+                    cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+                self.assertIn(": ['billing.py']", str(refused.exception))
+
+    # P17 ---------------------------------------------------------------------
+    # The tip was resolved from the branch's short name, and git resolves a short name to refs/tags/<name> before
+    # refs/heads/<name>: a tag named as the branch, on an in-scope commit, stood in for the branch, so its later
+    # out-of-scope commit was PROVED. The tip is read from refs/heads/<branch>.
+    def test_p17_a_tag_named_as_the_branch_does_not_stand_in_for_it(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        _git(self.wt, "tag", BRANCH, env=self.env)
+        self._commit("billing.py", "outside\n")
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+        self.assertIn(": ['billing.py']", str(refused.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

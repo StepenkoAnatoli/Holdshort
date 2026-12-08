@@ -68,7 +68,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
 def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEXT) -> str | bytes:
     """git's output decoded with `text`, or its raw bytes when `text` is None.
 
-    `branch --list`, `diff --name-only -z` and `worktree list` write ref names and paths as raw bytes: read as
+    `for-each-ref`, `diff-tree --name-only -z` and `worktree list` write ref names and paths as raw bytes: read as
     Python reads a path (task_ids.GIT_PATH_TEXT), a non-ASCII or non-UTF-8 name never fails to decode. The paths
     are taken as bytes and split on git's own terminator before they are decoded (task_ids.git_records,
     git_lines), so each compares exactly with the --permitted prefixes and --worktree it is checked against,
@@ -110,22 +110,31 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if branch != want or not slug:
         raise Violation(f"branch {branch!r} is not sr/<task-id>/<slug> for task {task_id!r} "
                         f"(want sr/{task_id}/<slug>)")
-    branches = _must(repo, "branch", "--list", branch, what="branch lookup", text=None)
-    # `git branch` marks the current worktree's branch with `*` and any branch checked
-    # out in a linked worktree with `+` — git_branch_names drops that marker column.
-    if branch not in ti.git_branch_names(branches):
+    # for-each-ref prints full ref names in a fixed format; `git branch --list` is human output, which a repository's
+    # color.branch or color.ui (always) wraps in color escapes, so an existing branch read as absent. The pattern
+    # also matches the refs below the branch: the name is compared exactly (task_ids.git_ref_names).
+    refs = _must(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}", what="branch lookup",
+                 text=None)
+    if branch not in ti.git_ref_names(refs):
         raise FailClosed(f"branch {branch!r} absent — nothing to prove provenance of")
     base_sha = _must(repo, "rev-parse", "--verify", base, what="base resolve").strip()
-    tip = _must(repo, "rev-parse", "--verify", branch, what="branch resolve").strip()
+    # The branch's own ref: git resolves a short name to refs/tags/<name> before refs/heads/<name>, so a tag named as
+    # the branch stood in for it.
+    tip = _must(repo, "rev-parse", "--verify", f"refs/heads/{branch}", what="branch resolve").strip()
     mb = _must(repo, "merge-base", base_sha, tip, what="merge-base").strip()
     if mb != base_sha:
         raise Violation(f"base {base!r} is not an ancestor of {branch!r} — "
                         f"re-homing the diff base hides provenance")
-    # --no-renames: with rename detection (diff.renames, on by default) `--name-only` lists only a renamed file's
-    # new path, so a file moved from outside --permitted to inside it was proved and the deletion went unseen. Each
-    # side of a rename (or copy) is listed as its own path.
-    touched = sorted(ti.git_records(_must(repo, "diff", "--name-only", "--no-renames", "-z", f"{mb}..{tip}",
-                                          what="diff", text=None)))
+    # diff-tree is plumbing: it reads none of the diff UI config `git diff` does (diff.renames, diff.relative,
+    # diff.ignoreSubmodules), and names each path from the root wherever --repo is in the checkout. Under
+    # diff.relative `git diff` in a subdirectory listed only the changes below it. --ignore-submodules=none overrides
+    # a submodule's `ignore` in .gitmodules or .git/config, which every diff command honours: with `ignore = all` a
+    # changed gitlink was left out, so a branch that moved a submodule outside --permitted was proved.
+    # --no-renames keeps rename detection off (`git diff` turned it on through diff.renames): with it `--name-only`
+    # listed only a renamed file's new path, so a file moved from outside --permitted to inside it was proved and the
+    # deletion went unseen. Each side of a rename (or copy) is listed as its own path.
+    touched = sorted(ti.git_records(_must(repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
+                                          "--ignore-submodules=none", mb, tip, what="diff", text=None)))
     offenders = [f for f in touched
                  if not any(f == p or f.startswith(p.rstrip("/") + "/") for p in permitted)]
     if offenders:

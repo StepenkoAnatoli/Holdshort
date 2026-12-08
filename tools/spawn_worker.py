@@ -67,10 +67,10 @@ class Refused(RuntimeError):
 
 
 def _git(cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
-    # Paths, ref names (`branch --merged`, `status --porcelain`) and git's messages, which echo commit subjects
+    # Paths, ref names (`for-each-ref --merged`, `status --porcelain`) and git's messages, which echo commit subjects
     # ("HEAD is now at ... <subject>"), are kept as raw bytes and read as Python reads a path where they are read:
-    # never a decode error on a legitimate repository, and a ref split from `branch --merged` exactly
-    # (task_ids.git_branch_names), so it compares equal only to the ref it names.
+    # never a decode error on a legitimate repository, and a ref split from `for-each-ref` exactly
+    # (task_ids.git_ref_names), so it compares equal only to the ref it names.
     try:
         return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120)
     except OSError as e:
@@ -212,14 +212,21 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     (path / BRIEF_FILENAME).unlink(missing_ok=True)  # environment, never branch content
     # Never destroy evidence: after retracting an UNTRACKED brief a clean worktree is
     # empty-status. Anything else is uncommitted worker output (or a committed brief —
-    # the harness bug host_dry_run documents) and refuses closed for the operator.
-    dirt = _must(path, "status", "--porcelain", env=env, what="worktree status").decode(**ti.GIT_PATH_TEXT)
+    # the harness bug host_dry_run documents) and refuses closed for the operator. Untracked files and submodules are
+    # listed as git lists them by default, whatever the repository's config: status.showUntrackedFiles=no hid
+    # untracked output from this check and from `worktree remove`'s own, and the worktree was removed with it.
+    dirt = _must(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+                 env=env, what="worktree status").decode(**ti.GIT_PATH_TEXT)
     if dirt.strip():
         raise FailClosed(f"worktree {path} has uncommitted content after brief retraction "
                          f"({dirt.strip()[:200]}) — commit or stash it before cleanup")
     _must(repo, "worktree", "remove", str(path), env=env, what=f"worktree remove {task_id}")
-    merged = _must(repo, "branch", "--merged", base, env=env, what="merged list")
-    is_merged = branch in ti.git_branch_names(merged)
+    # for-each-ref prints full ref names in a fixed format; `git branch --merged` is human output, which a
+    # repository's color.branch or color.ui (always) wraps in color escapes, so a merged branch read as unmerged.
+    # The pattern also matches the refs below the branch: the name is compared exactly.
+    merged = _must(repo, "for-each-ref", "--format=%(refname)", f"--merged={base}", f"refs/heads/{branch}",
+                   env=env, what="merged list")
+    is_merged = branch in ti.git_ref_names(merged)
     branch_deleted = False
     if is_merged:
         _must(repo, "branch", "-d", branch, env=env, what=f"branch delete {branch}")

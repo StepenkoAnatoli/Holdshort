@@ -13,6 +13,8 @@
   S12. spawn and cleanup work on a non-ASCII repo, subject and branch in an ASCII locale (a C-locale
        child); uncommitted work under a non-ASCII name still fails closed there
   S13. cleanup does not take another merged branch whose name only strips or splits to the worker's for it
+  S14. cleanup reads a merged branch as merged whatever the repository's color, column and sort settings
+  S15. cleanup keeps uncommitted output that the repository's status.showUntrackedFiles=no hides from status
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -71,6 +73,10 @@ def _git(cwd: Path, *args: str, env: dict):
 
 # An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
 C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+# A repository's own display settings for `git branch`, all valid config: color escapes around each name, several
+# names to a line, reverse order. `always` applies when git writes to a pipe.
+DISPLAY_CONFIG = (("color.branch", "always"), ("color.ui", "always"), ("column.ui", "always"),
+                  ("branch.sort", "-refname"))
 
 
 def _c_locale(env: dict) -> dict:
@@ -312,6 +318,38 @@ class SpawnWorker(unittest.TestCase):
                 self.assertNotIn(task_id, json.loads(self.reg.read_text())["workers"])
                 kept = _git(self.repo, "rev-parse", "--verify", "-q", rec["branch"], env=self.env)
                 self.assertTrue(kept.stdout.strip(), "the abandoned worker's branch is kept")
+
+    # S14 ---------------------------------------------------------------------
+    # cleanup parsed `git branch --merged`, which is human output: with a repository's color.branch or color.ui set
+    # to always each name came wrapped in color escapes (and column.ui=always put several names on a line), so the
+    # worker's merged branch never compared equal to its name. cleanup refused it as unmerged after the worktree was
+    # already removed, and kept the branch and the registry entry. for-each-ref --merged prints full ref names in a
+    # fixed format no config changes.
+    def test_s14_cleanup_reads_a_merged_branch_whatever_the_display_config(self):
+        _git(self.repo, "branch", "sr/b4e0d2e3/other", env=self.env)
+        for key, value in DISPLAY_CONFIG:
+            _git(self.repo, "config", key, value, env=self.env)
+        rec = self._spawn(task_id="a3f9c1d2")
+        self._commit_and_merge(Path(rec["path"]), rec["branch"])
+        done = sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertEqual((done["branch_deleted"], done["abandoned"]), (True, False), done)
+        gone = _git(self.repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{rec['branch']}", env=self.env)
+        self.assertEqual(gone.stdout, "")
+        self.assertNotIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
+
+    # S15 ---------------------------------------------------------------------
+    # A repository's status.showUntrackedFiles=no hid untracked files from `git status --porcelain`, and from the
+    # cleanliness check `git worktree remove` makes itself: cleanup saw a clean worktree and removed it with the
+    # worker's uncommitted output in it. The status is taken with git's default listing of untracked files.
+    def test_s15_cleanup_keeps_output_that_status_config_hides(self):
+        _git(self.repo, "config", "status.showUntrackedFiles", "no", env=self.env)
+        rec = self._spawn(task_id="a3f9c1d2")
+        (Path(rec["path"]) / "unsaved.txt").write_text("uncommitted work\n")
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertIn("uncommitted content", str(refused.exception))
+        self.assertTrue((Path(rec["path"]) / "unsaved.txt").is_file(), "the uncommitted work must survive")
+        self.assertIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
 
 
 if __name__ == "__main__":

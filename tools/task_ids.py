@@ -14,8 +14,8 @@ specification, executable:
     of entropy) — enough that accidental collision is negligible once the
     uniqueness check runs, cheap enough to read on a branch name.
   * Uniqueness: an id is unique only against the live scope — the host registry,
-    `git worktree list` paths, `git branch --list 'sr/<id>/*'`, and known ledger
-    task ids. `ensure_unique` retries minting (bounded, default 32 tries) and
+    `git worktree list` paths, the branches under `refs/heads/sr/<id>/`, and known
+    ledger task ids. `ensure_unique` retries minting (bounded, default 32 tries) and
     fails closed when the scope is exhausted or unreachable, instead of handing
     two workers the same checkout.
   * Derivation (fixed, so every host builds the same names from one id):
@@ -106,10 +106,13 @@ def git_records(out: bytes) -> list[str]:
     return [record.decode(**GIT_PATH_TEXT) for record in out.split(b"\0") if record]
 
 
-def git_branch_names(out: bytes) -> list[str]:
-    """The branch names `git branch` lists: each line is a two-column marker ("* " the current branch, "+ " one
-    checked out in another worktree, "  " any other) followed by the name."""
-    return [line[2:].decode(**GIT_PATH_TEXT) for line in out.split(b"\n") if line]
+def git_ref_names(out: bytes, prefix: str = "refs/heads/") -> list[str]:
+    """The names `for-each-ref --format=%(refname)` lists under `prefix`, the prefix removed. Each line is one full
+    ref name (a ref name holds no "\\n"), in a fixed format no config changes. `git branch` is human output: a
+    repository's color.branch or color.ui (always) wraps each name in color escapes, and column.ui (always) puts
+    several names on one line. for-each-ref's pattern also matches the refs below it (refs/heads/x matches
+    refs/heads/x/y): a caller compares each name exactly."""
+    return [line[len(prefix):] for line in git_lines(out) if line.startswith(prefix)]
 
 
 def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
@@ -131,11 +134,11 @@ def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
                 name = Path(line[len("worktree "):]).name
                 if valid(name):
                     taken.add(name)
-        br = subprocess.run(["git", "branch", "--list", "sr/*/*"], cwd=repo_root,
+        br = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/heads/sr/"], cwd=repo_root,
                             capture_output=True, timeout=60)
         if br.returncode != 0:
-            raise ScopeUnreachable(f"git branch --list failed: {br.stderr.decode(**GIT_PATH_TEXT).strip()}")
-        for name in git_branch_names(br.stdout):
+            raise ScopeUnreachable(f"git for-each-ref failed: {br.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        for name in git_ref_names(br.stdout):
             parts = name.split("/")
             if len(parts) >= 3 and parts[0] == "sr" and valid(parts[1]):
                 taken.add(parts[1])

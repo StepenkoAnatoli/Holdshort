@@ -11,6 +11,7 @@
   T8. collect_taken and --mint read a non-ASCII path and branch in an ASCII locale (a C-locale child)
   T9. collect_taken reads a worktree path that holds a line separator (CR, U+2028)
   T10. collect_taken reads a branch checked out in another worktree (git marks it "+ ")
+  T11. collect_taken reads every sr/<id>/ branch whatever the repository's color, column and sort settings
 Run as part of the regression gate (tools/run_regression.py).
 """
 from __future__ import annotations
@@ -72,6 +73,10 @@ NOT_UTF8 = b"r\xe9po"
 NON_ASCII_UTF8 = "r\u00e9po".encode("utf-8")
 # An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
 C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+# A repository's own display settings for `git branch`, all valid config: color escapes around each name, several
+# names to a line, reverse order. `always` applies when git writes to a pipe.
+DISPLAY_CONFIG = (("color.branch", "always"), ("color.ui", "always"), ("column.ui", "always"),
+                  ("branch.sort", "-refname"))
 
 
 def _named(parent: Path, raw: bytes) -> Path:
@@ -245,6 +250,24 @@ class TaskIds(unittest.TestCase):
             repo = _repo_with_live_ids(tmp, env, b"sr/b4e0/work")
             _git(repo, "worktree", "add", "-b", "sr/c5d1/work", str(tmp / "elsewhere"), env=env)
             self.assertIn("c5d1", ti.collect_taken(repo, set(), set()))
+
+    # T11 ---------------------------------------------------------------------
+    # collect_taken parsed `git branch --list`, which is human output: with a repository's color.branch or color.ui
+    # set to always, each name came wrapped in color escapes, and with column.ui=always several names shared a line.
+    # A branch checked out in another worktree then read as "\x1b[36msr/...", and names after the first on a line
+    # were lost, so those ids were not seen as taken. The scope is read with for-each-ref's full ref names, a fixed
+    # format no config changes.
+    def test_t11_collect_taken_reads_branches_whatever_the_display_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo = _repo_with_live_ids(tmp, env, b"sr/b4e0/work")
+            _git(repo, "worktree", "add", "-b", "sr/c5d1/work", str(tmp / "elsewhere"), env=env)
+            _git(repo, "branch", "sr/d6e2/work", env=env)
+            for key, value in DISPLAY_CONFIG:
+                _git(repo, "config", key, value, env=env)
+            taken = ti.collect_taken(repo, set(), set())
+            self.assertTrue({"a3f9", "b4e0", "c5d1", "d6e2"} <= taken, taken)
 
 
 if __name__ == "__main__":
