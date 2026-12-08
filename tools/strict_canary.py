@@ -22,12 +22,18 @@ the end, on every path:
    head is then *behind* `main` while still carrying a commit `main` lacks — a
    plain ancestor head cannot be used, because GitHub refuses to open a pull
    request with no commits between base and head.
+   The new branch ref is read until it is seen at the base before the marker
+   is written on it, and again until it names the marker commit; the compare
+   below names that commit rather than the branch.
 2. Put a green `regression-gate` check run on that head SHA. This precondition
    is what makes the probe mean anything: the refusal must not be explainable as
    "the required check never reported". The check run is created through the API
    by this tool rather than by CI — events authored by `GITHUB_TOKEN` do not
    start workflow runs, so CI cannot be relied on here — and its output text says
-   plainly that it is synthetic and not gate evidence.
+   plainly that it is synthetic and not gate evidence. The read-back polls the
+   commit's `regression-gate` runs (every page, filter=all) until the run with
+   the id the POST returned is listed green on that head; another green run of
+   the same name does not count.
 3. Assert the head really is behind `main` (compare API) and that GitHub reports
    the pull request as `behind` (the stale state itself).
 4. Attempt the merge. Strict mode must refuse it — HTTP 405, the status the
@@ -39,7 +45,13 @@ the end, on every path:
    obstacle). That separates "staleness was refused" from "this token cannot
    merge anything", which is the failure mode that would make a refusal
    meaningless.
-6. Close the pull request and delete the branch.
+6. Close the pull request and delete the branch. When a create's response was
+   lost (a transport failure, or a 5xx), the object is looked up instead of
+   created again: the branch by its exact ref, deleted only while it points at
+   the base this run created it from; the pull request by head, closed only
+   when its head, base and title are this run's. Anything else at those names
+   is left in place and reported. Synthetic check runs cannot be deleted; they
+   stay on the throwaway commits, which no branch reaches once it is deleted.
 
 The probe never merges on purpose: every path stops at the merge being
 *attempted*. A 2xx from that attempt is treated as a protection regression — the
@@ -53,7 +65,9 @@ Exit status
 1  the probe ran and the verdict is not PASS: a refusal with an unexpected
    status, a state that never becomes `behind`, a merge that succeeds, or a
    cleanup that fails. An inconclusive canary must never read as a passing one.
-2  misconfiguration — no token at all.
+2  misconfiguration — no token at all, a --timeout or --poll-interval that is
+   not finite and positive (it could not bound a wait), or a GITHUB_RUN_ID or
+   GITHUB_RUN_ATTEMPT that is not a positive integer. Nothing is called.
 3  the environment refuses a step the probe needs (token scopes, or a repository
    policy such as `can_approve_pull_request_reviews=false`, which blocks
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
@@ -75,11 +89,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API_ROOT = "https://api.github.com"
@@ -113,6 +130,13 @@ STATE_MERGEABLE = (STATE_CLEAN, STATE_UNSTABLE)
 #: token cannot merge at all, which makes any refusal meaningless — an
 #: inconclusive probe, not a pass.
 MERGE_REFUSED_STATUS = 405
+
+#: The read-back lists the head's `regression-gate` runs page by page to find the
+#: one the probe created (filter=all: not only the latest run of the name). A
+#: head carries a handful at most; the page cap only bounds a listing that never
+#: ends.
+CHECK_RUN_PAGE_SIZE = 100
+CHECK_RUN_MAX_PAGES = 10
 
 SYNTHETIC_DISCLOSURE = (
     "Synthetic check run created by tools/strict_canary.py. It is NOT gate "
@@ -149,6 +173,52 @@ def _decode(raw: bytes):
         return {}
 
 
+def _check_runs(payload) -> list[dict]:
+    """The object entries of a check-runs listing. A listing whose `check_runs`
+    is not an array, and any entry that is not an object, count as nothing
+    listed: a malformed body must not raise past the probe's verdict."""
+    runs = _field(payload, "check_runs")
+    if not isinstance(runs, list):
+        return []
+    return [run for run in runs if isinstance(run, dict)]
+
+
+def default_run_id(environ=os.environ) -> str:
+    """The label for this run's throwaway branch and pull request.
+
+    In Actions it is `<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>`, so a re-run attempt
+    of the same workflow run gets its own branch and a branch an earlier attempt
+    left behind cannot make it fail with 422 (owner decision on break-test H6,
+    2026-12-08). Both must be positive integers in ASCII digits; anything else
+    raises ValueError (the CLI exits 2). A missing or empty GITHUB_RUN_ATTEMPT
+    is attempt 1 (a local run that sets only the run id; Actions sets both).
+    Without GITHUB_RUN_ID the label is the UTC time to the second, and
+    GITHUB_RUN_ATTEMPT is not used."""
+    run_id = environ.get("GITHUB_RUN_ID")
+    if not run_id:
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    attempt = environ.get("GITHUB_RUN_ATTEMPT") or "1"
+    for name, value in (("GITHUB_RUN_ID", run_id), ("GITHUB_RUN_ATTEMPT", attempt)):
+        if not (value.isascii() and value.isdigit() and int(value) > 0):
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return f"{run_id}-{attempt}"
+
+
+def polling_error(poll_timeout, poll_interval) -> str | None:
+    """Why these polling arguments cannot bound a wait, or None. Every wait
+    ends at a deadline of now + poll_timeout, so both must be finite and
+    positive: an infinite or NaN timeout never reaches its deadline, and a zero
+    or negative interval spins. No floor or ceiling is imposed beyond that: a
+    very small interval or a very large timeout is the operator's choice
+    (owner decision on break-test H5, 2026-12-08)."""
+    for name, value in (("timeout", poll_timeout), ("poll interval", poll_interval)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"the {name} must be a number, got {value!r}"
+        if not math.isfinite(value) or value <= 0:
+            return f"the {name} must be finite and positive, got {value!r}"
+    return None
+
+
 def _field(payload, key: str, default=None):
     """Read `key` from a JSON object; arrays and error bodies simply yield the
     default, so callers never assume the shape they hoped for."""
@@ -180,9 +250,21 @@ class GitHub:
             with self._opener(request, timeout=self._timeout) as response:
                 return response.status, _decode(response.read())
         except urllib.error.HTTPError as exc:
-            return exc.code, _decode(exc.read())
+            # The status was received; an error body that cannot be read is
+            # decoded as empty rather than losing the status.
+            try:
+                raw = exc.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""
+            return exc.code, _decode(raw)
         except urllib.error.URLError as exc:
             raise TransportError(f"{method} {path}: {exc.reason}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            # urllib wraps only failures while sending the request; waiting for
+            # or reading the response raises TimeoutError, RemoteDisconnected,
+            # a reset or IncompleteRead as they are. They are transport failures
+            # too, so the probe still reaches a verdict and cleanup goes on.
+            raise TransportError(f"{method} {path}: {type(exc).__name__}: {exc}") from exc
 
 
 def marker_text(run_id: str) -> str:
@@ -231,11 +313,12 @@ class StrictCanary:
         sleep=time.sleep,
         monotonic=time.monotonic,
     ):
+        problem = polling_error(poll_timeout, poll_interval)
+        if problem:
+            raise ValueError(problem)
         self.api = api
         self.repo = repo
-        self.run_id = run_id or os.environ.get("GITHUB_RUN_ID") or time.strftime(
-            "%Y%m%dT%H%M%SZ", time.gmtime()
-        )
+        self.run_id = run_id or default_run_id()
         self.branch = f"canary/strict-probe-{self.run_id}"
         self.poll_timeout = poll_timeout
         self.poll_interval = poll_interval
@@ -251,6 +334,10 @@ class StrictCanary:
         self.pr_url: str | None = None
         self.head: str | None = None
         self.branch_created = False
+        # Set when a create's outcome is unknown (its response was lost in
+        # transit, or a 5xx came back): cleanup then looks the object up.
+        self.branch_create_unknown: str | None = None  # the base it was created from
+        self.pr_create_unknown = False
         self.blocked = False
 
     # ---------------------------------------------------------------- plumbing
@@ -266,6 +353,10 @@ class StrictCanary:
         if not condition:
             raise ProbeError(message)
 
+    def _pause(self, deadline: float) -> None:
+        """Sleep one poll interval, but never past the deadline."""
+        self._sleep(max(0.0, min(self.poll_interval, deadline - self._monotonic())))
+
     def _wait_state(self, accept: set[str], what: str) -> str:
         deadline = self._monotonic() + self.poll_timeout
         last = "unknown"
@@ -277,7 +368,7 @@ class StrictCanary:
                 return last
             if self._monotonic() >= deadline:
                 return last
-            self._sleep(self.poll_interval)
+            self._pause(deadline)
 
     # ------------------------------------------------------------------ probe
 
@@ -304,7 +395,9 @@ class StrictCanary:
     def _probe(self) -> None:
         tip, base = self._pick_base()
         self._create_branch(base)
+        self._wait_branch_visible(base)
         self._create_marker_commit()
+        self._wait_marker_on_branch()
         self._assert_behind(tip)
         self._synthetic_green_check(self.head, "pre-merge")
         self._open_pr(base)
@@ -338,7 +431,7 @@ class StrictCanary:
         if status == 200 and isinstance(runs, dict):
             entries = [
                 f"{run.get('name')}={run.get('status')}/{run.get('conclusion')}"
-                for run in (runs.get("check_runs") or [])
+                for run in _check_runs(runs)
             ]
             bits.append("checks on head: " + (", ".join(entries) if entries else "none"))
         else:
@@ -366,11 +459,18 @@ class StrictCanary:
         return tip, base
 
     def _create_branch(self, base: str) -> None:
-        status, payload = self.api.call(
-            "POST",
-            f"/repos/{self.repo}/git/refs",
-            {"ref": f"refs/heads/{self.branch}", "sha": base},
-        )
+        try:
+            status, payload = self.api.call(
+                "POST",
+                f"/repos/{self.repo}/git/refs",
+                {"ref": f"refs/heads/{self.branch}", "sha": base},
+            )
+        except TransportError:
+            # The branch may exist although no answer came back.
+            self.branch_create_unknown = base
+            raise
+        if status >= 500:
+            self.branch_create_unknown = base
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot create the throwaway branch (HTTP {status}): the token needs "
@@ -397,13 +497,60 @@ class StrictCanary:
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
 
-    def _assert_behind(self, tip: str) -> None:
-        status, compare = self.api.call(
-            "GET", f"/repos/{self.repo}/compare/main...{self.branch}"
+    def _wait_ref(self, expected: str) -> object:
+        """Read the throwaway branch ref until it names `expected`, within
+        poll_timeout, and return the last sha seen (None for no ref). A 404
+        means the ref is not visible yet and is waited for; any other non-200
+        fails at once. Only reads: a write is never retried."""
+        path = f"/repos/{self.repo}/git/ref/heads/{self.branch}"
+        deadline = self._monotonic() + self.poll_timeout
+        while True:
+            status, ref = self.api.call("GET", path)
+            self._require(status in (200, 404), f"GET git/ref/heads/{self.branch} -> HTTP {status}")
+            seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
+            if seen == expected or self._monotonic() >= deadline:
+                return seen
+            self._pause(deadline)
+
+    def _wait_branch_visible(self, base: str) -> None:
+        """The marker PUT resolves the branch by name, so a ref that was created
+        but is not visible yet would fail that write. Wait for the ref to be
+        seen at the base it was created from before writing on it."""
+        seen = self._wait_ref(base)
+        self._require(
+            seen == base,
+            f"branch {self.branch} never resolved to the base {base[:7]} within "
+            f"{self.poll_timeout:g}s after it was created (last seen "
+            f"{str(seen)[:7] if seen else 'no ref'}); the marker was not written",
         )
-        self._require(status == 200, f"GET compare/main...{self.branch} -> HTTP {status}")
-        behind = compare.get("behind_by", 0)
-        ahead = compare.get("ahead_by", 0)
+        self._step("branch-visible", f"{self.branch} -> {base[:7]}")
+
+    def _wait_marker_on_branch(self) -> None:
+        """Wait until the throwaway branch ref names the marker commit. The
+        contents PUT answers with the commit, which proves the commit, not what
+        the next read of the ref sees; the pull request is opened from the ref,
+        so it must be seen to point there."""
+        seen = self._wait_ref(self.head)
+        self._require(
+            seen == self.head,
+            f"branch {self.branch} never pointed at the marker commit {self.head[:7]} within "
+            f"{self.poll_timeout:g}s (last seen {str(seen)[:7] if seen else 'no ref'})",
+        )
+        self._step("marker-on-branch", f"{self.branch} -> {self.head[:7]}")
+
+    def _assert_behind(self, tip: str) -> None:
+        # Compare the marker commit itself, not the branch name: the commit is
+        # what the PUT returned and what the ref was just seen to point at.
+        status, compare = self.api.call(
+            "GET", f"/repos/{self.repo}/compare/main...{self.head}"
+        )
+        self._require(status == 200, f"GET compare/main...{self.head[:7]} -> HTTP {status}")
+        behind = _field(compare, "behind_by", 0)
+        ahead = _field(compare, "ahead_by", 0)
+        if not isinstance(behind, int) or isinstance(behind, bool):
+            behind = 0
+        if not isinstance(ahead, int) or isinstance(ahead, bool):
+            ahead = 0
         self._require(
             behind >= 1 and ahead >= 1,
             f"throwaway head is not stale-with-a-commit (behind_by={behind}, ahead_by={ahead})",
@@ -429,32 +576,92 @@ class StrictCanary:
                 "a required check that never reported"
             )
         self._require(200 <= status < 300, f"POST check-runs -> HTTP {status}: {payload}")
+        run_id = _field(payload, "id")
+        self._require(
+            isinstance(run_id, int) and not isinstance(run_id, bool),
+            f"POST check-runs -> HTTP {status} but the response carried no id ({payload}): the "
+            "read-back could not tell this probe's run from any other",
+        )
+        created_head = _field(payload, "head_sha")
+        self._require(
+            created_head == head,
+            f"POST check-runs created run {run_id} on {str(created_head)[:7]}, not on {head[:7]}",
+        )
 
-        status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{head}/check-runs")
-        self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
-        green = [
-            run
-            for run in (runs.get("check_runs") or [])
-            if run.get("name") == CHECK_NAME and run.get("conclusion") == "success"
-        ]
+        # The commit's check-runs list is eventually consistent: read straight
+        # after the POST it can still miss the new run (run 47914928250 failed
+        # here twice on 2026-12-07, pre-merge and post-refresh). Poll it, as
+        # _wait_state does, and give up only once poll_timeout has passed.
+        deadline = self._monotonic() + self.poll_timeout
+        while True:
+            green = self._find_created_run(head, run_id, deadline)
+            if green or self._monotonic() >= deadline:
+                break
+            self._pause(deadline)
         self._require(
             bool(green),
             f"no green {CHECK_NAME} check run on {head[:7]} after creating one — the probe "
             "would not be able to tell a stale refusal from a missing check",
         )
-        self._step(f"green-check({label})", f"{len(green)}x {CHECK_NAME}=success on {head[:7]}")
+        self._step(f"green-check({label})", f"check run {run_id} {CHECK_NAME}=success on {head[:7]}")
+
+    def _find_created_run(self, head: str, run_id: int, deadline: float) -> list[dict]:
+        """One pass over the head's `regression-gate` runs, page by page, for
+        the run this probe created. Only that run counts: another green run of
+        the same name on the head (a stale one, another workflow's) proves
+        nothing about this POST. A short page ends the listing; at most
+        CHECK_RUN_MAX_PAGES are read. A non-200 page fails at once.
+
+        The first page is always read; no later page is asked for once the
+        deadline has passed, so a scan overruns the deadline by at most the
+        one request in flight. That request is not bounded in wall-clock time:
+        the client's 30 s default is a socket timeout, applied to each blocking
+        operation (the connect, each read) separately. A request that hits it
+        is a transport failure."""
+        name = urllib.parse.quote(CHECK_NAME, safe="")
+        for page in range(1, CHECK_RUN_MAX_PAGES + 1):
+            if page > 1 and self._monotonic() >= deadline:
+                return []
+            status, runs = self.api.call(
+                "GET",
+                f"/repos/{self.repo}/commits/{head}/check-runs?check_name={name}"
+                f"&filter=all&per_page={CHECK_RUN_PAGE_SIZE}&page={page}",
+            )
+            self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
+            green = [
+                run
+                for run in _check_runs(runs)
+                if run.get("id") == run_id
+                and run.get("name") == CHECK_NAME
+                and run.get("head_sha") == head
+                and run.get("status") == "completed"
+                and run.get("conclusion") == "success"
+            ]
+            if green:
+                return green
+            listed = _field(runs, "check_runs")
+            if not isinstance(listed, list) or len(listed) < CHECK_RUN_PAGE_SIZE:
+                return []
+        return []
 
     def _open_pr(self, base: str) -> None:
-        status, payload = self.api.call(
-            "POST",
-            f"/repos/{self.repo}/pulls",
-            {
-                "title": pr_title(self.run_id),
-                "head": self.branch,
-                "base": "main",
-                "body": pr_body(self.run_id, self.branch, self.head, base),
-            },
-        )
+        try:
+            status, payload = self.api.call(
+                "POST",
+                f"/repos/{self.repo}/pulls",
+                {
+                    "title": pr_title(self.run_id),
+                    "head": self.branch,
+                    "base": "main",
+                    "body": pr_body(self.run_id, self.branch, self.head, base),
+                },
+            )
+        except TransportError:
+            # The pull request may be open although no answer came back.
+            self.pr_create_unknown = True
+            raise
+        if status >= 500:
+            self.pr_create_unknown = True
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot open the throwaway pull request (HTTP {status}): either the token lacks "
@@ -527,7 +734,7 @@ class StrictCanary:
             new_head = _field(_field(pr, "head", {}) or {}, "sha") or self.head
             if new_head != self.head or self._monotonic() >= deadline:
                 break
-            self._sleep(self.poll_interval)
+            self._pause(deadline)
         self._require(
             new_head != self.head,
             f"update-branch answered HTTP {status} but the head never moved from {self.head[:7]} "
@@ -538,7 +745,58 @@ class StrictCanary:
         self.head = new_head
         return new_head
 
+    def _reconcile_lost_creates(self) -> None:
+        """Find what a create whose response was lost may have made. Nothing is
+        created again. The branch name is unique to this run, so the branch is
+        taken as this run's only while it still points at the base it was
+        created from (the marker is written only after a successful create);
+        the pull request only when it is open with this run's head, base and
+        title. Anything else at those names is left in place and reported."""
+        if self.branch_create_unknown and not self.branch_created:
+            status, ref = self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
+            seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
+            if status == 200 and seen == self.branch_create_unknown:
+                self.branch_created = True
+                self.cleanup.append(f"branch {self.branch} found after its create response was lost")
+            elif status == 404:
+                self.cleanup.append(f"branch {self.branch} not found after its create response was lost")
+            else:
+                self.cleanup_failed = True
+                self._fail(
+                    f"cleanup failed: {self.branch} could not be attributed after its create "
+                    f"response was lost (HTTP {status}, at {str(seen)[:7] if seen else 'unknown'}, "
+                    f"created from {self.branch_create_unknown[:7]}); left in place — delete it "
+                    "by hand if it is a canary branch"
+                )
+        if self.pr_create_unknown and self.pr is None:
+            owner = self.repo.split("/", 1)[0]
+            head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
+            status, pulls = self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+            ours = [
+                pull for pull in (pulls if status == 200 and isinstance(pulls, list) else [])
+                if isinstance(pull, dict)
+                and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
+                and _field(_field(pull, "base", {}) or {}, "ref") == "main"
+                and _field(pull, "title") == pr_title(self.run_id)
+                and isinstance(_field(pull, "number"), int)
+            ]
+            if len(ours) == 1:
+                self.pr = ours[0]["number"]
+                self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
+            elif status == 200:
+                self.cleanup.append(
+                    f"no pull request of this run found after its create response was lost "
+                    f"({len(ours)} matching)"
+                )
+            else:
+                self.cleanup_failed = True
+                self._fail(
+                    f"cleanup failed: looking up the pull request after its create response was "
+                    f"lost -> HTTP {status}; deleting the branch closes any pull request it heads"
+                )
+
     def _cleanup(self) -> None:
+        self._reconcile_lost_creates()
         if self.pr is not None:
             status, payload = self._quiet("PATCH", f"/repos/{self.repo}/pulls/{self.pr}", {"state": "closed"})
             self.cleanup.append(f"close PR #{self.pr}: HTTP {status}")
@@ -588,12 +846,32 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Self-prove the strict-mode stale-base refusal.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO),
                         help="owner/name (default: $GITHUB_REPOSITORY or the canonical repo)")
-    parser.add_argument("--run-id", default=None, help="label for the throwaway branch/PR")
+    parser.add_argument("--run-id", default=None,
+                        help="label for the throwaway branch/PR (default: "
+                             "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT, or the UTC time outside Actions)")
     parser.add_argument("--timeout", type=float, default=240.0,
-                        help="seconds to wait for each mergeable_state transition")
-    parser.add_argument("--poll-interval", type=float, default=5.0)
+                        help="seconds to wait at each poll: the new branch, the marker commit on it, "
+                             "a synthetic check run to be listed, a mergeable_state transition, or the "
+                             "refreshed head. A request in flight at the deadline is not cut short; "
+                             "the client's 30 s socket timeout applies to each blocking operation of "
+                             "a request (the connect, each read), not to the request as a whole")
+    parser.add_argument("--poll-interval", type=float, default=5.0,
+                        help="seconds between polls. --timeout and --poll-interval must be finite "
+                             "and positive; no other floor or ceiling is imposed (owner decision)")
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)
+
+    problem = polling_error(args.timeout, args.poll_interval)
+    if problem:
+        print(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
+        return 2
+    run_id = args.run_id
+    if run_id is None:
+        try:
+            run_id = default_run_id()
+        except ValueError as exc:
+            print(f"strict-canary: {exc} — refusing to start", file=sys.stderr)
+            return 2
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -603,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
     canary = StrictCanary(
         GitHub(token, api_root=args.api_root),
         args.repo,
-        run_id=args.run_id,
+        run_id=run_id,
         poll_timeout=args.timeout,
         poll_interval=args.poll_interval,
     )
