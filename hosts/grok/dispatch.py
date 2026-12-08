@@ -489,11 +489,12 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout):
     watchdog's own exit 3 came after the reservation and the issued authorization, under the code that means
     "refused, no process started"). The watchdog's other refusals before it launches are covered too (GPT on
     8a875d0), through its own predicates: a --timeout that is not a finite positive number (timeout_problem, given
-    the value as the watchdog parses it: route.supervise passes str(timeout), read with float(); GPT on 7da420c, F2)
-    and a spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
-    uses). Its remaining ones cannot arise from what route.supervise passes: an empty --task-id (always
-    "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags (none passed), no
-    command (always the child).
+    the value as the watchdog parses it: route.supervise passes str(timeout), read with float(); GPT on 7da420c, F2;
+    it also refuses a timeout longer than host_execution.TIMEOUT_MAX_S, the longest wait the executor can make on
+    every platform; GPT on d081534, F1) and a spent repair allowance with no repair pending (repair_exhausted, at the
+    default allowance route.supervise uses). Its remaining ones cannot arise from what route.supervise passes: an
+    empty --task-id (always "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags
+    (none passed), no command (always the child).
 
     The paths the watchdog creates or replaces before it launches, each checked here (GPT on 7da420c, F1: a random
     sibling was probed while the watchdog writes a fixed one):

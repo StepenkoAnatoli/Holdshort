@@ -714,7 +714,7 @@ class SupervisorPreflight(unittest.TestCase):
         for bad in (0, -5, 10 ** 400, -(10 ** 400), float("inf"), float("-inf"), float("nan"), None, "30"):
             with self.subTest(bad=bad if not isinstance(bad, int) or abs(bad) < 10 ** 20 else "10**400"):
                 self.assertEqual(wd.timeout_problem(bad), "--timeout must be > 0")
-        for good in (30, 0.5, 10 ** 300, float("1" + "0" * 300)):
+        for good in (30, 0.5):  # 10**300 is finite but longer than the executor can wait: refused, by the next test
             self.assertIsNone(wd.timeout_problem(good))
         r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
                          "--timeout", "1" + "0" * 400, cmd=[sys.executable, "-c", "pass"])
@@ -835,6 +835,52 @@ class SupervisorPreflight(unittest.TestCase):
                 else:
                     self.assertIn(expect, p)
                 self.assertTrue(stat.S_ISREG(real_lstat(s).st_mode))
+
+    def test_the_timeout_bound_is_the_longest_wait_the_executor_makes_on_every_platform(self):
+        # GPT on d081534, F1: a finite --timeout such as 10**300 passed the predicate, and the supervisor's wait for it
+        # (select.select on POSIX, after the reservation and the issued authorization) could not represent it
+        import math
+        import select
+        import socket
+        import threading
+        he = wd.host_execution
+        bound = he.TIMEOUT_MAX_S
+        self.assertEqual(bound, 0xFFFFFFFE // 1000 - math.ceil(he.GRACE_S))  # Windows' longest wait less one grace
+        self.assertEqual(bound, 4294965)
+        self.assertIsNone(wd.timeout_problem(bound))  # the bound itself is accepted
+        self.assertIsNone(wd.timeout_problem(30))
+        for over in (math.nextafter(bound, math.inf), bound + 1, 10 ** 300, 1e300):
+            with self.subTest(over=over if over < 1e10 else "10**300"):
+                self.assertIn(f"--timeout must be at most {bound} seconds", wd.timeout_problem(over))
+        # the preflight's verdict for 1e300 against an isolated select, on a local socket pair that is already readable
+        a, b = socket.socketpair()
+        try:
+            b.send(b"x")
+            with self.assertRaises((OverflowError, ValueError, OSError)):
+                select.select([a], [], [], 1e300)
+            # every wait the executor makes for the longest accepted timeout takes it on this platform, without
+            # blocking: select (POSIX, timeout plus one grace period), a finished thread's join (both)
+            self.assertEqual(select.select([a], [], [], bound + he.GRACE_S)[0], [a])
+        finally:
+            a.close()
+            b.close()
+        t = threading.Thread(target=lambda: None)
+        t.start()
+        t.join(bound + he.GRACE_S)
+        self.assertFalse(t.is_alive())
+        if wd.os.name == "nt":  # Popen.wait: WaitForSingleObject in milliseconds, at most 0xFFFFFFFE
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            while p.poll() is None:
+                pass
+            p.returncode = None  # make wait() ask Windows again, with the longest timeout
+            self.assertEqual(p.wait(timeout=bound + he.GRACE_S), 0)
+            with self.assertRaises(OverflowError):  # 2**32 milliseconds: the limit is real here
+                p.returncode = None
+                p.wait(timeout=4294967.296)
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", str(bound + 1), cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
+        self.assertIn(f"--timeout must be at most {bound} seconds", r.stderr)
 
 
 if __name__ == "__main__":

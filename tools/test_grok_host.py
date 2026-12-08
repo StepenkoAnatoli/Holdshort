@@ -2763,7 +2763,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's review of 7da420c (Convos #71): F1 (P2), F2 (P3)."""
+    """GPT's reviews of 7da420c (Convos #71: q1, q2) and d081534 (Convos #73: q3)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2835,7 +2835,24 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 why = D.supervisor_problem(st, "general-task", bad)
                 self.assertIsNotNone(why)
                 self.assertIn("--timeout", why)
-        self.assertIsNone(D.supervisor_problem(st, "general-task", 10 ** 300))  # finite as a float: accepted
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_q3_a_timeout_longer_than_the_executor_can_wait_is_refused_before_the_reservation(self):
+        # GPT on d081534, F1: q2 accepted 10**300; the supervisor's wait for it could not be represented, after the
+        # reservation and the issued authorization. The bound is the executor's (tools/host_execution.TIMEOUT_MAX_S).
+        D = _load(DISPATCH, "grok_dispatch_gpt_d08_q3")
+        bound = 4294965
+        brief = self.own_brief("q3")
+        h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+        st = self.dir / "st"
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--timeout", str(bound + 1)])
+        self.assert_refused_before_reservation(out, rc, t, h, st, f"--timeout must be at most {bound} seconds")
+        st.mkdir(exist_ok=True)
+        for over in (bound + 1, 10 ** 300, 1e300):
+            with self.subTest(over=over if over < 1e10 else "10**300"):
+                self.assertIn(f"at most {bound} seconds", D.supervisor_problem(st, "general-task", over))
+        for ok in (bound, 30, 1):  # the bound itself and any timeout anyone would use: accepted
+            self.assertIsNone(D.supervisor_problem(st, "general-task", ok))
         self.assertEqual(self.mock.requests(), [])
 
 

@@ -144,13 +144,19 @@ def _nonnegative_finite(value: Any) -> bool:
 
 
 def timeout_problem(timeout: Any) -> str | None:
-    """The --timeout refusal: a duration that is not a finite, positive number. Shared with dispatchers that check
-    before they commit to a run (hosts/grok/dispatch.py supervisor_problem)."""
+    """The --timeout refusal: a duration that is not a finite, positive number, or one longer than the executor can
+    wait out (host_execution.TIMEOUT_MAX_S). Shared with dispatchers that check before they commit to a run
+    (hosts/grok/dispatch.py supervisor_problem)."""
     try:
         ok = math.isfinite(timeout) and timeout > 0
     except (TypeError, OverflowError):  # OverflowError: an int outside float range (main's own value is a float)
         ok = False
-    return None if ok else "--timeout must be > 0"
+    if not ok:
+        return "--timeout must be > 0"
+    if timeout > host_execution.TIMEOUT_MAX_S:
+        return (f"--timeout must be at most {host_execution.TIMEOUT_MAX_S} seconds (about 49.7 days): the longest wait "
+                "the executor can make on every platform")
+    return None
 
 
 def repair_exhausted(state: dict, allowance: int) -> bool:
@@ -453,8 +459,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.task_id.strip():
         safe_print("host_watchdog: FAIL-CLOSED — --task-id must be nonempty", file=sys.stderr)
         return 3
-    if timeout_problem(args.timeout):
-        safe_print("host_watchdog: FAIL-CLOSED — --timeout must be > 0", file=sys.stderr)
+    timeout_refused = timeout_problem(args.timeout)
+    if timeout_refused:
+        safe_print(f"host_watchdog: FAIL-CLOSED — {timeout_refused}", file=sys.stderr)
         return 3
     if args.allowance not in (0, REPAIR_ALLOWANCE_DEFAULT):
         safe_print("host_watchdog: FAIL-CLOSED — --allowance must be 0 or 1 (R01/R02/R03)", file=sys.stderr)
