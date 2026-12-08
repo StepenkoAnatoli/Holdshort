@@ -1721,15 +1721,19 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             cut = start > 0 or len(data) != size - start or os.fstat(fd).st_size != size
             return (CUT if cut else "") + data.decode(errors="replace"), cut
 
-        def read_all(f):  # a /proc file's content; a read that returns nothing at all (None: EAGAIN) is an error
-            # CPython's read of a file opened without buffering limits returns None, not an error, when the first
-            # read(2) answers EAGAIN: an outer filter that answered reads of 8192 bytes so made proc_blind's parse
-            # raise AttributeError, the case ended, and B3 failed with "1 != 0" where it should skip (the break test
-            # of 8462ad0, H3). As an OSError it is handled where the other read errors are
-            data = f.read()
-            if data is None:
-                raise BlockingIOError(errno.EAGAIN, f"{f.name}: the read returned nothing (EAGAIN)")
-            return data
+        def read_all(f):  # a /proc file's whole content, read to its end: a read(2) that returns 0 bytes
+            # Read with os.read, never with the file's own read of everything: that returned None when the first read(2)
+            # answered EAGAIN, so proc_blind's parse raised AttributeError, the case ended, and B3 failed with "1 != 0"
+            # where it should skip (the break test of 8462ad0, H3); and it returned what it had when a later read(2)
+            # answered EAGAIN, so a record cut short read as the whole of it (GPT's thirty-seventh review). os.read
+            # raises BlockingIOError there instead, an OSError handled where the other read errors are
+            chunks = []
+            for _ in range(1024):  # at most 64 MiB, in reads of 64 KiB
+                chunk = os.read(f.fileno(), 65536)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+            raise OSError(errno.EFBIG, f"{f.name}: no end of file within 64 MiB")
 
         # Both fail closed: a /proc that cannot be read or parsed is one that cannot show the group empty, never an
         # empty listing, and never an error that ends this case (GPT's twenty-first review: a refused read of
