@@ -8,6 +8,11 @@
   G5. non-worktree isolation (`none`) launches in place by design (exit 0)
   G6. unreadable repo fails CLOSED (exit 2), never "allowed"
   G7. task-id without branch (or garbage id) is REFUSED, not half-checked
+  G10. a repository under a directory whose name is not UTF-8 is judged, not crashed on (any locale)
+  G11. a repository under a non-ASCII directory is judged in an ASCII locale (a C-locale child)
+  G12. a repository, worktree and git directory whose names begin or end in whitespace are judged
+  G13. a repository under a directory whose name holds a line separator (CR, U+2028) is judged
+  G14. a worktree on a branch that only strips to the worker's branch is REFUSED
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -62,6 +67,24 @@ def _git(cwd: Path, *args: str, env: dict):
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
     return proc
+
+
+# An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+
+
+def _as_given(parent: Path, name: str) -> None:
+    """A skip where the OS does not keep a directory `name` exactly as given: Windows drops a trailing space or dot
+    from a name, and refuses control characters such as "\\r"."""
+    probe = parent / name
+    try:
+        probe.mkdir()
+        kept = name in os.listdir(parent)
+        probe.rmdir()
+    except (UnicodeError, OSError) as e:
+        raise unittest.SkipTest(f"this platform cannot name a directory {name!r} ({e!r})")
+    if not kept:
+        raise unittest.SkipTest(f"this platform does not keep the name {name!r} as given")
 
 
 class GuardLaunch(unittest.TestCase):
@@ -181,6 +204,87 @@ class GuardLaunch(unittest.TestCase):
         none = self._run(*self._base(self.repo, "none"), env=env)
         self.assertEqual(none.returncode, 0, none.stdout + none.stderr)
         self.assertIn("guard_launch: ALLOWED \\u2014 isolation 'none' launches in place by design", none.stdout)
+
+    def _judge_under(self, raw: bytes, env: dict, repo_name: str = "repo", wt_name: str = "wt",
+                     git_dir: str = "") -> None:
+        """A repo and its task worktree under tmp/<raw>: the worktree is ALLOWED, the main checkout REFUSED. With
+        `git_dir`, the repository's git directory is tmp/<raw>/<git_dir> (`init --separate-git-dir`)."""
+        try:
+            parent = self.tmp / os.fsdecode(raw)
+            parent.mkdir()
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
+        for name in (repo_name, wt_name, git_dir):
+            if name:
+                _as_given(parent, name)
+        repo, wt = parent / repo_name, parent / wt_name
+        separate = ["--separate-git-dir", str(parent / git_dir)] if git_dir else []
+        _git(parent, "init", "-q", "-b", "main", *separate, str(repo), env=self.env)
+        _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "seed",
+             env=self.env)
+        _git(repo, "worktree", "add", "-b", BRANCH, str(wt), "main", env=self.env)
+
+        def run(d: Path) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--dir", str(d),
+                                   "--isolation", "worktree+branch", "--task-id", TASK, "--branch", BRANCH],
+                                  capture_output=True, timeout=120, env=env)
+
+        allowed = run(wt)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        self.assertIn(b"guard_launch: ALLOWED", allowed.stdout)
+        refused = run(repo)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn(b"main checkout", refused.stderr)
+        self.assertNotIn(b"Traceback", refused.stderr)
+
+    # G10 ---------------------------------------------------------------------
+    # git writes paths as raw bytes. guard_launch read `rev-parse`, `worktree list` and `branch --show-current`
+    # with the locale codec and strict errors, so a repository under a directory whose name is not UTF-8
+    # (b"r\xe9po", a Latin-1 e-acute) raised UnicodeDecodeError in every locale: the dedicated worktree exited 1,
+    # the REFUSED code, so `guard_launch ... && launch-agent-here` never launched a legitimate worker.
+    def test_g10_a_repository_whose_path_is_not_utf8_is_judged(self):
+        self._judge_under(b"r\xe9po", self.env)
+
+    # G11 ---------------------------------------------------------------------
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 directory name
+    # such as "répo" is not ASCII, and the same decode refused every launch there. The child runs in that locale
+    # whatever this one is, on a name the macOS filesystem can hold.
+    def test_g11_a_non_ascii_repository_is_judged_in_an_ascii_locale(self):
+        env = dict(self.env, **C_LOCALE)
+        env.pop("PYTHONIOENCODING", None)
+        self._judge_under("r\u00e9po".encode("utf-8"), env)
+
+    # G12 ---------------------------------------------------------------------
+    # git ends each path it prints with "\n" alone, and guard_launch stripped every one it read, which also removed
+    # whitespace that is part of the name. The main checkout of a repository in "repo " read as "repo", which is not
+    # the launch directory, so it was refused as a foreign checkout, not as the main one; and with its git directory
+    # in "repo.git " (`init --separate-git-dir`), the repository's own linked worktree read as foreign and was
+    # REFUSED, so `guard_launch ... && launch-agent-here` never launched the worker.
+    def test_g12_names_that_begin_or_end_in_whitespace_are_judged(self):
+        self._judge_under(b"edge", self.env, repo_name="repo ", wt_name=" wt ")
+        self._judge_under(b"edge-git-dir", self.env, repo_name="repo ", wt_name=" wt ", git_dir="repo.git ")
+
+    # G13 ---------------------------------------------------------------------
+    # guard_launch read git's output in text mode, which turns a "\r" into "\n", and split `worktree list` with
+    # str.splitlines(), which also splits at "\u2028" (and "\x85", "\x0b", ...): under a directory whose name holds
+    # one of these, the entry of the repository's own linked worktree was split mid-path, so the worktree was "not
+    # in this repo's worktree list" and REFUSED.
+    def test_g13_a_path_that_holds_a_line_separator_is_judged(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw):
+                self._judge_under(raw, self.env)
+
+    # G14 ---------------------------------------------------------------------
+    # `branch --show-current` was stripped too, and str.strip() removes characters a ref name may end in, such as a
+    # no-break space (U+00A0: git refuses only ASCII spaces and control characters in a ref name). A worktree on
+    # "<the worker's branch><U+00A0>", another branch, read as the worker's branch and was ALLOWED.
+    def test_g14_a_worktree_on_a_branch_that_strips_to_the_workers_is_refused(self):
+        other = self.tmp / "wt-other"
+        subprocess.run(["git", "worktree", "add", "-b", os.fsdecode(BRANCH.encode("ascii") + b"\xc2\xa0"),
+                        str(other), "main"], cwd=self.repo, env=self.env, capture_output=True, check=True)
+        r = self._run(*self._base(other), "--task-id", TASK, "--branch", BRANCH)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("right worktree area, wrong task", r.stderr)
 
 
 if __name__ == "__main__":

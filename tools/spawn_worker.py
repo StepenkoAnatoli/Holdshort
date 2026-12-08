@@ -67,18 +67,31 @@ class Refused(RuntimeError):
 
 
 def _git(cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    # Paths, ref names (`for-each-ref --merged`, `status --porcelain`) and git's messages, which echo commit subjects
+    # ("HEAD is now at ... <subject>"), are kept as raw bytes and read as Python reads a path where they are read:
+    # never a decode error on a legitimate repository, and a ref split from `for-each-ref` exactly
+    # (task_ids.git_ref_names), so it compares equal only to the ref it names.
     try:
-        return subprocess.run(["git", *args], cwd=cwd, env=env,
-                              capture_output=True, text=True, timeout=120)
+        return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 
 
-def _must(cwd: Path, *args: str, env: dict | None, what: str) -> str:
+def _must(cwd: Path, *args: str, env: dict | None, what: str) -> bytes:
     proc = _git(cwd, *args, env=env)
     if proc.returncode != 0:
-        raise FailClosed(f"{what} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        raise FailClosed(f"{what} failed (exit {proc.returncode}): "
+                         f"{proc.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
     return proc.stdout
+
+
+def _revision(repo: Path, name: str, env: dict | None) -> str:
+    """`name` as git is to be given it (task_ids.unambiguous_revision); FailClosed when git could read it two ways:
+    a tag `main` at a worker's tip stood in for the branch main, so the unmerged branch read as merged."""
+    try:
+        return ti.unambiguous_revision(name, lambda *args: _git(repo, *args, env=env))
+    except ValueError as e:
+        raise FailClosed(f"base {e}") from e
 
 
 def load_registry(path: Path) -> dict:
@@ -205,17 +218,25 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     if rec is None:
         raise Refused(f"no registry entry for {task_id!r} — refusing blind cleanup")
     path, branch = Path(rec["path"]), rec["branch"]
+    merged_into = _revision(repo, base, env)  # before anything is removed
     (path / BRIEF_FILENAME).unlink(missing_ok=True)  # environment, never branch content
     # Never destroy evidence: after retracting an UNTRACKED brief a clean worktree is
     # empty-status. Anything else is uncommitted worker output (or a committed brief —
-    # the harness bug host_dry_run documents) and refuses closed for the operator.
-    dirt = _must(path, "status", "--porcelain", env=env, what="worktree status")
+    # the harness bug host_dry_run documents) and refuses closed for the operator. Untracked files and submodules are
+    # listed as git lists them by default, whatever the repository's config: status.showUntrackedFiles=no hid
+    # untracked output from this check and from `worktree remove`'s own, and the worktree was removed with it.
+    dirt = _must(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+                 env=env, what="worktree status").decode(**ti.GIT_PATH_TEXT)
     if dirt.strip():
         raise FailClosed(f"worktree {path} has uncommitted content after brief retraction "
                          f"({dirt.strip()[:200]}) — commit or stash it before cleanup")
     _must(repo, "worktree", "remove", str(path), env=env, what=f"worktree remove {task_id}")
-    merged = _must(repo, "branch", "--merged", base, env=env, what="merged list")
-    is_merged = branch in [b.strip().lstrip("*+ ") for b in merged.splitlines()]
+    # for-each-ref prints full ref names in a fixed format; `git branch --merged` is human output, which a
+    # repository's color.branch or color.ui (always) wraps in color escapes, so a merged branch read as unmerged.
+    # The pattern also matches the refs below the branch: the name is compared exactly.
+    merged = _must(repo, "for-each-ref", "--format=%(refname)", f"--merged={merged_into}", f"refs/heads/{branch}",
+                   env=env, what="merged list")
+    is_merged = branch in ti.git_ref_names(merged)
     branch_deleted = False
     if is_merged:
         _must(repo, "branch", "-d", branch, env=env, what=f"branch delete {branch}")

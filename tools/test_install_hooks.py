@@ -12,7 +12,11 @@ Pins the contract that makes "fresh clone enforces by default" true:
      because the tracked gate is a bash script that cannot run without it,
   6. the hook runs the gate on a machine where only `python3` exists (no bare
      `python`), and refuses the commit — rather than passing it — when no
-     interpreter is present at all.
+     interpreter is present at all,
+  7. a global core.hooksPath, or a clone path, whose bytes are not UTF-8 is
+     reported, not crashed on (git's output is read as the OS names paths),
+  8. an effective core.hooksPath that only strips to ".githooks" (".githooks ")
+     is refused: git looks for hooks in that other directory.
 
 Run as part of the regression gate (tools/run_regression.py). Uses a throwaway
 git clone + isolated env so the developer's own repo/global config is never
@@ -197,6 +201,90 @@ class OnboardingPath(unittest.TestCase):
             self.assertIn(b"install_hooks: NOTE \\u2014 global core.hooksPath is '/machine/hooks'; this repo now "
                           b"overrides it with .githooks (repo-local wins).\n", buf.getvalue())
             self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    # git writes a config value as raw bytes. install_hooks read `git config --global core.hooksPath` with the
+    # locale codec and strict errors, so a machine whose global hooks path is not ASCII (LC_ALL=C with PYTHONUTF8=0)
+    # or not UTF-8 (any locale; here b"h\xe9oks", a Latin-1 e-acute) raised UnicodeDecodeError after the hook was
+    # wired: wiring that worked reported a crash. A config value is no file name, so this runs on every platform.
+    def test_a_global_hooks_path_that_is_not_utf8_is_noted_not_crashed(self):
+        c = _fresh_clone(self.bare)
+        try:
+            global_cfg = c["tmp"] / "global-gitconfig"
+            global_cfg.write_bytes(b"[core]\n\thooksPath = /machine/h\xe9oks\n")
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            buf = io.BytesIO()
+            console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+            try:
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_cfg)}), redirect_stdout(console):
+                    rc = ih.main()
+                    console.flush()
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn(b"install_hooks: NOTE \\u2014 global core.hooksPath is '/machine/h\\udce9oks'; this repo "
+                          b"now overrides it with .githooks (repo-local wins).\n", buf.getvalue())
+            self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    # `bash -n` names the hook by its path in a syntax error, and install_hooks read that stderr with the locale
+    # codec and strict errors: in a clone whose path is not UTF-8 (b"r\xe9po"; any locale) the refusal of a broken
+    # hook became a UnicodeDecodeError traceback instead of the exit-1 refusal that names the hook.
+    def test_an_unparseable_hook_in_a_clone_whose_path_is_not_utf8_is_refused_cleanly(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            try:
+                dst = tmp / os.fsdecode(b"r\xe9po")
+                dst.mkdir()
+            except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+                self.skipTest(f"this platform cannot name a directory b'r\\xe9po' ({e!r})")
+            subprocess.run(["git", "clone", "-q", str(self.bare), str(dst)], check=True)
+            hook = dst / ".githooks" / "pre-commit"
+            hook.write_text("fi fi ( ( syntax garbage", encoding="utf-8")
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT, ih.HOOK = dst, hook
+            err = io.StringIO()
+            try:
+                with redirect_stderr(err):
+                    rc = ih.main()
+            finally:
+                ih.REPO_ROOT = orig
+            self.assertEqual(rc, 1, err.getvalue())
+            self.assertIn("install_hooks: hook script syntax check failed:", err.getvalue())
+            self.assertIn(str(hook), err.getvalue(), "bash names the hook by the same path the tool holds")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # git ends the value it prints with "\n" alone. install_hooks stripped the effective core.hooksPath, which also
+    # removed the whitespace it ends in, after text mode had turned a "\r" in it into "\n": with ".githooks " in
+    # effect (here from the environment's command-line config, which outranks the repo-local value just set) it
+    # claimed the gate was wired, while git looks for hooks in ".githooks " and runs no gate at all.
+    def test_an_effective_hooks_path_that_only_strips_to_githooks_is_refused(self):
+        c = _fresh_clone(self.bare)
+        try:
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            try:
+                for value in (".githooks ", ".githooks\t", ".githooks\r"):
+                    with self.subTest(value=value):
+                        err = io.StringIO()
+                        override = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                                    "GIT_CONFIG_VALUE_0": value}
+                        with mock.patch.dict(os.environ, override), redirect_stderr(err):
+                            rc = ih.main()
+                        self.assertEqual(rc, 1, err.getvalue())
+                        self.assertIn(f"install_hooks: effective hooksPath is {value!r}, not .githooks",
+                                      err.getvalue())
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
 

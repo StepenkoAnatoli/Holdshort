@@ -53,17 +53,21 @@ class Refused(RuntimeError):
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    # `rev-parse`, `worktree list` and `branch --show-current` write paths and ref names as raw bytes: they are
+    # kept as bytes, split on git's own terminator and read as Python reads a path (task_ids.git_path, git_lines),
+    # so a non-ASCII or non-UTF-8 repository never fails to decode (which refused the launch) and each compares
+    # exactly with the --dir and --branch it is checked against, whitespace at either end of a name included.
     try:
-        return subprocess.run(["git", *args], cwd=cwd, capture_output=True,
-                              text=True, timeout=120)
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
 
 
-def _must(cwd: Path, *args: str, what: str) -> str:
+def _must(cwd: Path, *args: str, what: str) -> bytes:
     proc = _git(cwd, *args)
     if proc.returncode != 0:
-        raise FailClosed(f"{what} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        raise FailClosed(f"{what} failed (exit {proc.returncode}): "
+                         f"{proc.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
     return proc.stdout
 
 
@@ -97,13 +101,13 @@ def check(repo: Path, launch_dir: Path, isolation: str, *,
         return {"launch": "allowed", "reason": f"isolation {isolation!r} launches in place by design"}
     try:
         launch_resolved = launch_dir.resolve()
-        repo_top = Path(_must(repo, "rev-parse", "--show-toplevel",
-                              what="repo top-level").strip()).resolve()
+        repo_top = Path(ti.git_path(_must(repo, "rev-parse", "--show-toplevel",
+                                          what="repo top-level"))).resolve()
     except FailClosed as e:
         raise FailClosed(f"repo unreadable ({e})") from e
     try:
-        dir_git = _must(launch_resolved, "rev-parse", "--absolute-git-dir",
-                        what="launch-dir git dir").strip()
+        dir_git = ti.git_path(_must(launch_resolved, "rev-parse", "--absolute-git-dir",
+                                    what="launch-dir git dir"))
     except FailClosed:
         raise Refused(f"launch dir {launch_dir} is inside no git worktree — refusing to "
                       f"start an isolated worker with no branch and no provenance")
@@ -112,8 +116,8 @@ def check(repo: Path, launch_dir: Path, isolation: str, *,
                       f"worker must start inside its dedicated linked worktree, never main")
     # A linked worktree's gitdir lives under <repo>/.git/worktrees/<name>; the main
     # checkout's is <repo>/.git itself. Anything else (submodule, foreign repo) refuses.
-    main_git = Path(_must(repo, "rev-parse", "--absolute-git-dir",
-                          what="repo git dir").strip()).resolve()
+    main_git = Path(ti.git_path(_must(repo, "rev-parse", "--absolute-git-dir",
+                                      what="repo git dir"))).resolve()
     git_path = Path(dir_git).resolve()
     try:
         git_path.relative_to(main_git / "worktrees")
@@ -121,7 +125,7 @@ def check(repo: Path, launch_dir: Path, isolation: str, *,
         raise Refused(f"launch dir's git metadata ({git_path}) is not a linked worktree of "
                       f"{repo_top} — refusing (submodule? foreign checkout?)") from None
     listed = _must(repo, "worktree", "list", "--porcelain", what="worktree list")
-    here = [ln.split(None, 1)[1] for ln in listed.splitlines() if ln.startswith("worktree ")]
+    here = [ln[len("worktree "):] for ln in ti.git_lines(listed) if ln.startswith("worktree ")]
     if str(launch_resolved) not in [str(Path(h).resolve()) for h in here]:
         raise Refused(f"launch dir {launch_resolved} not in this repo's worktree list — "
                       f"stale or foreign checkout, refusing")
@@ -135,8 +139,8 @@ def check(repo: Path, launch_dir: Path, isolation: str, *,
             raise Refused(f"task id invalid: {e}") from e
         if branch != want or not slug:
             raise Refused(f"branch {branch!r} is not sr/<task-id>/<slug> for {task_id!r}")
-        current = _must(launch_resolved, "branch", "--show-current",
-                        what="worktree branch").strip()
+        current = ti.git_path(_must(launch_resolved, "branch", "--show-current",
+                                    what="worktree branch"))
         if current != branch:
             raise Refused(f"worktree is on {current!r}, not the worker's {branch!r} — "
                           f"right worktree area, wrong task")

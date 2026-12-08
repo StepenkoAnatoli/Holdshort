@@ -31,6 +31,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / ".githooks" / "pre-commit"
 EXPECTED_MODE = "100755"
+# git writes paths and config values (core.hooksPath) as raw bytes. Decoding them with the locale codec and strict
+# errors (text=True) raised UnicodeDecodeError for a value that is not ASCII under an ASCII locale (LC_ALL=C with
+# PYTHONUTF8=0), or not UTF-8 under any locale, so this gate check crashed instead of naming the problem. The
+# filesystem encoding with surrogateescape is how Python itself decodes a path (os.fsdecode): it never raises.
+PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
 
 
 def _on_ci(env: dict | None = None) -> bool:
@@ -40,7 +45,7 @@ def _on_ci(env: dict | None = None) -> bool:
 def tracked_mode(root: Path) -> str | None:
     """Mode git has for the hook in `root`, or None if untracked/unreadable."""
     out = subprocess.run(["git", "ls-files", "-s", "--", ".githooks/pre-commit"],
-                         cwd=root, capture_output=True, text=True)
+                         cwd=root, capture_output=True, **PATH_TEXT)
     if out.returncode != 0:
         return None
     line = out.stdout.strip()
@@ -48,10 +53,14 @@ def tracked_mode(root: Path) -> str | None:
 
 
 def local_config_value(key: str, root: Path) -> str | None:
-    """Repo-local config only (a global value must never count as wiring)."""
-    out = subprocess.run(["git", "config", "--local", "--get", key],
-                         cwd=root, capture_output=True, text=True)
-    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+    """Repo-local config only (a global value must never count as wiring).
+
+    The value is read as the bytes git holds, and only git's "\\n" after it is removed. .strip() also removed the
+    whitespace a value may end in, so a core.hooksPath of ".githooks " (a directory with no hooks in it: git runs no
+    gate) read as ".githooks" and passed; text mode turned a "\\r" in it into "\\n", with the same result."""
+    out = subprocess.run(["git", "config", "--local", "--get", key], cwd=root, capture_output=True)
+    value = (out.stdout[:-1] if out.stdout.endswith(b"\n") else out.stdout).decode(**PATH_TEXT)
+    return value if out.returncode == 0 and value else None
 
 
 def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
@@ -98,6 +107,21 @@ def wiring_problems(root: Path | None = None) -> list[str]:
     return wiring_problems_for(r, ci=_on_ci())
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def parse_args(argv: list[str] | None = None):
     import argparse
     ap = argparse.ArgumentParser(description="Verify the pre-commit gate is wired on this checkout.")
@@ -109,13 +133,13 @@ def parse_args(argv: list[str] | None = None):
 def main(root: Path | None = None) -> int:
     problems = wiring_problems(root)
     if problems:
-        print("hook_wiring: FAIL — pre-commit gate is NOT enforcing on this checkout:")
+        _say("hook_wiring: FAIL — pre-commit gate is NOT enforcing on this checkout:")
         for p in problems:
-            print(f"  - {p}")
-        print("  fix: python tools/install_hooks.py   (repo-local core.hooksPath=.githooks)")
+            _say(f"  - {p}")
+        _say("  fix: python tools/install_hooks.py   (repo-local core.hooksPath=.githooks)")
         return 1
     cfg = ON_CI_SCOPE if _on_ci() else LOCAL_SCOPE
-    print(f"hook_wiring: OK ({cfg} verified)")
+    _say(f"hook_wiring: OK ({cfg} verified)")
     return 0
 
 

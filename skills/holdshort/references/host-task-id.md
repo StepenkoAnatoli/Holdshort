@@ -34,7 +34,8 @@ An id is unique only against the live scope at spawn time:
 - the host registry's task ids,
 - known Outcome-Ledger task ids,
 - live worktree directory names (`git worktree list`) matching the §1 format,
-- live branches matching `sr/<hex>/*` (`git branch --list`).
+- live branches matching `sr/<hex>/*` (`git for-each-ref refs/heads/sr/`: full ref names,
+  in a format no repository config changes).
 
 `ensure_unique` retries minting (default 32 tries) against that scope. An unreadable
 scope or an exhausted retry budget fails closed (`ScopeUnreachable`) — the host spawns

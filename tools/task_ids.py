@@ -14,8 +14,8 @@ specification, executable:
     of entropy) — enough that accidental collision is negligible once the
     uniqueness check runs, cheap enough to read on a branch name.
   * Uniqueness: an id is unique only against the live scope — the host registry,
-    `git worktree list` paths, `git branch --list 'sr/<id>/*'`, and known ledger
-    task ids. `ensure_unique` retries minting (bounded, default 32 tries) and
+    `git worktree list` paths, the branches under `refs/heads/sr/<id>/`, and known
+    ledger task ids. `ensure_unique` retries minting (bounded, default 32 tries) and
     fails closed when the scope is exhausted or unreachable, instead of handing
     two workers the same checkout.
   * Derivation (fixed, so every host builds the same names from one id):
@@ -78,6 +78,80 @@ class ScopeUnreachable(RuntimeError):
     """The uniqueness scope could not be read — fail closed, do not mint blind."""
 
 
+# git writes paths and ref names as the raw bytes the filesystem and the ref store hold. Decoding them with the
+# locale codec and strict errors (text=True) raised UnicodeDecodeError on a legitimate repository: any non-ASCII
+# path or branch under an ASCII locale (LC_ALL=C with PYTHONUTF8=0), and a path whose bytes are not UTF-8 under
+# every locale. The filesystem encoding with surrogateescape is how Python itself decodes a path (os.fsdecode):
+# it never raises, and the str maps back to the same bytes, so it compares equal to what Path and os.listdir give.
+GIT_PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
+
+
+# git's output is split on git's own terminators, as raw bytes, before any name is decoded. Text mode turned a "\r"
+# inside a path into "\n"; str.splitlines() also split at "\x0b", "\x0c", "\x1c"-"\x1e", "\x85", "\u2028" and
+# "\u2029"; and .strip() removed the whitespace a name may begin or end with ("repo ", " notes.md"). A path or ref
+# may hold any of these, so each changed the name it was compared with. git ends a line with "\n" alone, on Windows
+# too (it sets its standard streams to binary mode).
+def git_path(out: bytes) -> str:
+    """The one path or ref git printed on a line of its own (`rev-parse --show-toplevel`): its "\\n" removed."""
+    return (out[:-1] if out.endswith(b"\n") else out).decode(**GIT_PATH_TEXT)
+
+
+def git_lines(out: bytes) -> list[str]:
+    """Each "\\n"-terminated line of git's output (`worktree list --porcelain`), decoded as a path."""
+    return [line.decode(**GIT_PATH_TEXT) for line in out.split(b"\n")]
+
+
+def git_records(out: bytes) -> list[str]:
+    """Each NUL-terminated record of git's `-z` output, decoded as a path; only empty records are dropped."""
+    return [record.decode(**GIT_PATH_TEXT) for record in out.split(b"\0") if record]
+
+
+def git_ref_names(out: bytes, prefix: str = "refs/heads/") -> list[str]:
+    """The names `for-each-ref --format=%(refname)` lists under `prefix`, the prefix removed. Each line is one full
+    ref name (a ref name holds no "\\n"), in a fixed format no config changes. `git branch` is human output: a
+    repository's color.branch or color.ui (always) wraps each name in color escapes, and column.ui (always) puts
+    several names on one line. for-each-ref's pattern also matches the refs below it (refs/heads/x matches
+    refs/heads/x/y): a caller compares each name exactly."""
+    return [line[len(prefix):] for line in git_lines(out) if line.startswith(prefix)]
+
+
+# A name git may also read as an object id: 4 hex digits (its shortest abbreviation) to 64 (a full SHA-256 id).
+HEX_NAME = re.compile(r"[0-9a-fA-F]{4,64}")
+
+
+def unambiguous_revision(name: str, run) -> str:
+    """`name`, a revision a caller gave (a --base, a merge commit), as it is to be handed to git: the full name of the
+    one ref or object it names, or `name` itself when it names neither (HEAD).
+
+    git reads a name as the first of these refs that exists (gitrevisions(7)): `name` itself when it is a full ref
+    name, refs/<name>, refs/tags/<name>, refs/heads/<name>, refs/remotes/<name>, refs/remotes/<name>/HEAD. A hex name
+    is also an object id, read before the refs when it is a full id and after them when abbreviated. So a tag `main`
+    stood in for the branch main, and a tag named as a commit's abbreviated id for that commit. Raises ValueError,
+    naming the readings, when `name` has more than one: a full id that is also a ref's name is refused too. Also
+    when `name` is a revision expression (`main~1`), whose names git reads the same way, or git cannot list the
+    refs. `run(*args)` runs git and returns its CompletedProcess, stdout and stderr as bytes."""
+    if run("check-ref-format", "--allow-onelevel", name).returncode != 0:
+        raise ValueError(f"{name!r} is not a ref name or a commit id: name the ref, or give the commit id")
+    candidates = ([name] if name.startswith("refs/") else []) + [
+        f"refs/{name}", f"refs/tags/{name}", f"refs/heads/{name}", f"refs/remotes/{name}", f"refs/remotes/{name}/HEAD"]
+    listed = run("for-each-ref", "--format=%(refname)", *candidates)
+    if listed.returncode != 0:
+        raise ValueError(f"{name!r} cannot be looked up: for-each-ref failed (exit {listed.returncode}): "
+                         f"{listed.stderr.decode(**GIT_PATH_TEXT).strip()}")
+    refs = set(git_lines(listed.stdout))  # a pattern also lists the refs below it: only exact names count
+    readings = [ref for ref in candidates if ref in refs]
+    if HEX_NAME.fullmatch(name):
+        objects = run("rev-parse", f"--disambiguate={name}")
+        if objects.returncode != 0:
+            raise ValueError(f"{name!r} cannot be looked up: rev-parse --disambiguate failed "
+                             f"(exit {objects.returncode}): {objects.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        readings += [oid for oid in git_lines(objects.stdout) if oid]
+    if len(readings) > 1:
+        shown = ", ".join(readings[:4]) + (", ..." if len(readings) > 4 else "")
+        raise ValueError(f"{name!r} is ambiguous ({shown}): name the ref in full")
+    return readings[0] if readings else name
+
+
 def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
                   ledger_ids: set[str] | None = None) -> set[str]:
     """Task ids already in use: registry + ledger + live worktrees/branches.
@@ -89,20 +163,20 @@ def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
     taken: set[str] = set(registry_ids or set()) | set(ledger_ids or set())
     try:
         wt = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo_root,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, timeout=60)
         if wt.returncode != 0:
-            raise ScopeUnreachable(f"git worktree list failed: {wt.stderr.strip()}")
-        for line in wt.stdout.splitlines():
+            raise ScopeUnreachable(f"git worktree list failed: {wt.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        for line in git_lines(wt.stdout):
             if line.startswith("worktree "):
-                name = Path(line.split(None, 1)[1]).name
+                name = Path(line[len("worktree "):]).name
                 if valid(name):
                     taken.add(name)
-        br = subprocess.run(["git", "branch", "--list", "sr/*/*"], cwd=repo_root,
-                            capture_output=True, text=True, timeout=60)
+        br = subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/heads/sr/"], cwd=repo_root,
+                            capture_output=True, timeout=60)
         if br.returncode != 0:
-            raise ScopeUnreachable(f"git branch --list failed: {br.stderr.strip()}")
-        for line in br.stdout.splitlines():
-            parts = line.strip().lstrip("* ").split("/")
+            raise ScopeUnreachable(f"git for-each-ref failed: {br.stderr.decode(**GIT_PATH_TEXT).strip()}")
+        for name in git_ref_names(br.stdout):
+            parts = name.split("/")
             if len(parts) >= 3 and parts[0] == "sr" and valid(parts[1]):
                 taken.add(parts[1])
     except OSError as e:

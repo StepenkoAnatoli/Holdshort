@@ -8,6 +8,21 @@
   P5. a missing branch fails CLOSED (exit 2) — absence is never "clean"
   P6. a rebased base (base not an ancestor) is a VIOLATION — diff re-homing caught
   P7. --worktree verifies the live checkout binding; a stale path is a VIOLATION
+  P8. a repository path and a changed file whose names are not UTF-8 are proved, matched exactly
+      against --permitted, and printed on a strict UTF-8 console (any locale)
+  P9. a non-ASCII repository, file and merge subject are proved in an ASCII locale (a C-locale child)
+  P10. changed files whose names begin or end in whitespace (or hold a CR) match --permitted exactly
+  P11. a worktree whose path holds a line separator (CR, U+2028) is proved
+  P12. a file moved from outside --permitted to inside it is a VIOLATION naming its old path (rename detection off)
+  P13. the branch is found whatever the repository's color, column and sort settings; a branch below it is not it
+  P14. a gitlink moved outside --permitted is a VIOLATION though .gitmodules says `ignore = all`; one inside is PROVED
+  P15. the same with diff.ignoreSubmodules=all in the repository's config
+  P16. diff.relative=true narrows nothing, from the root or from a subdirectory given as --repo
+  P17. a tag named as the branch does not stand in for it
+  P18. a --base git can read two ways (a tag `main`, a tag named as an abbreviated or full commit id) or a revision
+       expression fails CLOSED (exit 2)
+  P19. a base named in full, a remote-tracking name, or a commit id no ref is named as still proves
+  P20. a --merge-commit git can read two ways fails CLOSED
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -62,6 +77,26 @@ def _git(cwd: Path, *args: str, env: dict):
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
     return proc
+
+
+# An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+# A repository's own display settings for `git branch`, all valid config: color escapes around each name, several
+# names to a line, reverse order. `always` applies when git writes to a pipe.
+DISPLAY_CONFIG = (("color.branch", "always"), ("color.ui", "always"), ("column.ui", "always"),
+                  ("branch.sort", "-refname"))
+
+
+def _as_given(parent: Path, name: str) -> None:
+    """parent/name, a file created; a skip where the OS does not keep that name exactly as given: Windows drops a
+    trailing space or dot from a name, and refuses control characters such as "\\r"."""
+    try:
+        (parent / name).write_text("doc\n")
+        kept = name in os.listdir(parent)
+    except (UnicodeError, OSError) as e:
+        raise unittest.SkipTest(f"this platform cannot name a file {name!r} ({e!r})")
+    if not kept:
+        raise unittest.SkipTest(f"this platform does not keep the name {name!r} as given")
 
 
 class Provenance(unittest.TestCase):
@@ -166,6 +201,269 @@ class Provenance(unittest.TestCase):
         stale = self._run("--permitted", "src/", "--worktree", str(self.tmp / "nope"))
         self.assertEqual(stale.returncode, 1)
         self.assertIn("VIOLATION", stale.stderr)
+
+    def _merged_work_under(self, raw_dir: bytes, raw_file: bytes, subject: bytes):
+        """A repo and its task worktree under tmp/<raw_dir>; the branch adds src/<raw_file> and is merged into an
+        integration branch (main stays the base) by a merge commit whose subject is `subject`. Returns (repo,
+        worktree, file name, merge sha)."""
+        try:
+            parent = self.tmp / os.fsdecode(raw_dir)
+            parent.mkdir()
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a directory {raw_dir!r} ({e!r})")
+        repo, wt = parent / "repo", parent / "wt"
+        _git(parent, "init", "-q", "-b", "main", str(repo), env=self.env)
+        _git(repo, "config", "user.email", "t@t", env=self.env)
+        _git(repo, "config", "user.name", "t", env=self.env)
+        (repo / "src").mkdir()
+        (repo / "src" / "keep.py").write_text("base\n")
+        _git(repo, "add", ".", env=self.env)
+        _git(repo, "commit", "-qm", "seed", env=self.env)
+        _git(repo, "worktree", "add", "-b", BRANCH, str(wt), "main", env=self.env)
+        name = "src/" + os.fsdecode(raw_file)
+        (wt / name).write_text("work\n")
+        _git(wt, "add", ".", env=self.env)
+        _git(wt, "commit", "-qm", "work", env=self.env)
+        _git(repo, "checkout", "-q", "-b", "integration", env=self.env)
+        _git(repo, "merge", "--no-ff", "-m", os.fsdecode(subject), BRANCH, env=self.env)
+        merge = _git(repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        return repo, wt, name, merge
+
+    # P8 ----------------------------------------------------------------------
+    # git writes paths as raw bytes. check_provenance read `diff --name-only -z` and `worktree list` with the
+    # locale codec and strict errors, so a changed file or repository path whose name is not UTF-8
+    # (b"caf\xe9", a Latin-1 e-acute) raised UnicodeDecodeError in every locale: an in-scope diff could not be
+    # proved. Read as Python reads a path, the name compares exactly with a --permitted prefix given on the
+    # command line, an out-of-scope one is still a VIOLATION, and the PROVED line that names it prints on a
+    # strict UTF-8 console (macOS) with the byte escaped.
+    def test_p8_names_that_are_not_utf8_are_proved_and_matched_exactly(self):
+        repo, wt, name, merge = self._merged_work_under(b"r\xe9po", b"caf\xe9.py", b"merge work")
+        report = cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(wt),
+                          merge_commit=merge)
+        self.assertEqual(report["files"], [name])
+        self.assertEqual(cp.check(repo, task_id=TASK, branch=BRANCH, permitted=[name])["files"], [name])
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/caf"])
+        self.assertIn(repr(name), str(refused.exception))
+        r = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK, "--branch", BRANCH,
+                            "--permitted", "src/", "--worktree", str(wt)],
+                           capture_output=True, timeout=120, env=dict(self.env, PYTHONIOENCODING="utf-8"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, b"check_provenance: PROVED sr/a3f9c1d2/auth-refactor touches only ['src/']: "
+                                   b"src/caf\\udce9.py\n")
+
+    # P9 ----------------------------------------------------------------------
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 repository path,
+    # file name or merge subject ("répo", "café") is not ASCII, and the same decode crashed every check there.
+    # The child runs in that locale whatever this one is, on names the macOS filesystem can hold.
+    def test_p9_non_ascii_names_and_merge_subject_are_proved_in_an_ascii_locale(self):
+        utf8 = lambda text: text.encode("utf-8")  # noqa: E731
+        repo, wt, name, merge = self._merged_work_under(utf8("r\u00e9po"), utf8("caf\u00e9.py"),
+                                                        utf8("merge caf\u00e9 \u2014 done"))
+        env = dict(self.env, **C_LOCALE)
+        env.pop("PYTHONIOENCODING", None)
+        r = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK, "--branch", BRANCH,
+                            "--permitted", "src/", "--worktree", str(wt), "--merge-commit", merge],
+                           capture_output=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(b"check_provenance: PROVED", r.stdout)
+        if sys.platform.startswith("linux"):  # glibc's C console writes a surrogate-escaped name's own bytes
+            self.assertIn(os.fsencode(name), r.stdout)
+        out_of_scope = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK,
+                                       "--branch", BRANCH, "--permitted", "docs/"],
+                                      capture_output=True, timeout=120, env=env)
+        self.assertEqual(out_of_scope.returncode, 1, out_of_scope.stdout + out_of_scope.stderr)
+        self.assertIn(b"VIOLATION", out_of_scope.stderr)
+        self.assertNotIn(b"Traceback", out_of_scope.stderr)
+
+    # P10 ---------------------------------------------------------------------
+    # git ends each `diff --name-only -z` record with NUL alone. check_provenance read the diff in text mode, which
+    # turns a "\r" in a name into "\n", and stripped every name, which also removed whitespace that is part of it:
+    # documents named " lead.md" and "trail.md " that --permitted names exactly were refused, and "README.md " (a
+    # file of its own) read as "README.md", so with only "README.md" permitted it passed unseen.
+    def test_p10_names_with_edge_whitespace_are_matched_exactly(self):
+        names = [" lead.md", "trail.md ", "line\rbreak.md"]
+        for name in names:
+            _as_given(self.wt, name)
+        self._commit("src/keep.py", "base\nchange\n")
+        self.assertEqual(cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/", *names])["files"],
+                         sorted([*names, "src/keep.py"]))
+        _as_given(self.wt, "README.md ")
+        self._commit("src/keep.py", "base\nchange\nagain\n")
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/", *names, "README.md"])
+        self.assertIn(": ['README.md ']", str(refused.exception))
+
+    # P11 ---------------------------------------------------------------------
+    # `worktree list` was read in text mode (a "\r" in a path became "\n") and split with str.splitlines(), which
+    # also splits at "\u2028" (and "\x85", "\x0b", ...): the entry of a worktree under a directory whose name holds
+    # one of these was split mid-path, so the live --worktree claim was "not listed", a VIOLATION.
+    def test_p11_a_worktree_whose_path_holds_a_line_separator_is_proved(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw):
+                repo, wt, name, _ = self._merged_work_under(raw, b"work.py", b"merge work")
+                report = cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(wt))
+                self.assertEqual((report["files"], report["worktree"]), ([name], str(wt)))
+
+
+    # P12 ---------------------------------------------------------------------
+    # `git diff --name-only` detects renames (diff.renames, on by default since git 2.9) and then lists only a
+    # renamed file's new path: a branch that moved a file from outside --permitted to inside it was PROVED, and the
+    # deletion outside the scope went unseen. The diff is taken with --no-renames, so the old path is listed too.
+    # Copies are covered by the same option (diff.renames=copies); a copy deletes nothing, so its new path suffices.
+    def test_p12_a_file_moved_into_scope_is_a_violation_naming_its_old_path(self):
+        for renames in ("true", "copies"):
+            with self.subTest(diff_renames=renames):
+                _git(self.repo, "config", "diff.renames", renames, env=self.env)
+                (self.repo / "secret").mkdir(exist_ok=True)
+                (self.repo / "secret" / f"x-{renames}.txt").write_text(f"outside the scope ({renames})\n" * 8)
+                _git(self.repo, "add", ".", env=self.env)
+                _git(self.repo, "commit", "-qm", f"seed secret ({renames})", env=self.env)
+                _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+                _git(self.wt, "mv", f"secret/x-{renames}.txt", f"src/x-{renames}.txt", env=self.env)
+                _git(self.wt, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "move in", env=self.env)
+                with self.assertRaises(cp.Violation) as refused:
+                    cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+                self.assertIn(f"['secret/x-{renames}.txt']", str(refused.exception))
+
+    # P13 ---------------------------------------------------------------------
+    # The branch was looked up with `git branch --list`, which is human output: with a repository's color.branch or
+    # color.ui set to always, the name came wrapped in color escapes ("+ \x1b[36msr/...\x1b[m" for a branch checked
+    # out in a worktree, as a worker's is), so it never compared equal and an existing branch FAILED CLOSED as
+    # absent. for-each-ref prints the full ref name in a fixed format no config changes. Its pattern also matches the
+    # refs below the name, so each line is compared exactly: a branch sr/<id>/ghost/below is not sr/<id>/ghost.
+    def test_p13_the_branch_is_found_whatever_the_display_config(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        _git(self.repo, "branch", "sr/b4e0d2e3/other", env=self.env)
+        for key, value in DISPLAY_CONFIG:
+            _git(self.repo, "config", key, value, env=self.env)
+        report = cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(self.wt))
+        self.assertEqual(report["files"], ["src/keep.py"])
+        _git(self.repo, "branch", "sr/a3f9c1d2/ghost/below", env=self.env)
+        with self.assertRaises(cp.FailClosed) as absent:
+            cp.check(self.repo, task_id=TASK, branch="sr/a3f9c1d2/ghost", permitted=["src/"])
+        self.assertIn("absent", str(absent.exception))
+
+    def _gitlinks_moved(self, *paths: str, gitmodules: str = ""):
+        """main gains a gitlink at each of `paths` (and `gitmodules` as its .gitmodules); the branch, reset to main,
+        moves each gitlink to another commit. No submodule repository is needed: a gitlink is an index entry."""
+        first = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        if gitmodules:
+            (self.repo / ".gitmodules").write_text(gitmodules)
+            _git(self.repo, "add", ".gitmodules", env=self.env)
+        for path in paths:
+            _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{first},{path}", env=self.env)
+        _git(self.repo, "commit", "-qm", "gitlinks", env=self.env)
+        second = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+        for path in paths:
+            _git(self.wt, "update-index", "--add", "--cacheinfo", f"160000,{second},{path}", env=self.env)
+        _git(self.wt, "commit", "-qm", "move the gitlinks", env=self.env)
+
+    def _assert_gitlinks_listed(self):
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+        self.assertIn("['vendor/lib']", str(refused.exception))
+        self.assertEqual(cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/", "vendor/"])["files"],
+                         ["src/lib", "vendor/lib"])
+
+    # P14 ---------------------------------------------------------------------
+    # Every diff command honours a submodule's `ignore` setting from .gitmodules (or .git/config) unless told
+    # otherwise: with `ignore = all` the changed gitlinks were left out of `git diff --name-only`, so a branch that
+    # moved a submodule outside --permitted was PROVED. The diff is taken with --ignore-submodules=none.
+    def test_p14_a_gitlink_moved_outside_permitted_is_a_violation_though_gitmodules_ignores_it(self):
+        self._gitlinks_moved("src/lib", "vendor/lib", gitmodules=(
+            '[submodule "lib"]\n\tpath = vendor/lib\n\turl = ./lib\n\tignore = all\n'
+            '[submodule "src-lib"]\n\tpath = src/lib\n\turl = ./src-lib\n\tignore = all\n'))
+        self._assert_gitlinks_listed()
+
+    # P15 ---------------------------------------------------------------------
+    # `git diff` also reads diff.ignoreSubmodules from the repository's config; with `all` it left changed gitlinks
+    # out the same way. diff-tree, the plumbing command the diff is now taken with, reads none of the diff UI config.
+    def test_p15_a_gitlink_moved_outside_permitted_is_a_violation_though_config_ignores_it(self):
+        self._gitlinks_moved("src/lib", "vendor/lib")
+        _git(self.repo, "config", "diff.ignoreSubmodules", "all", env=self.env)
+        self._assert_gitlinks_listed()
+
+    # P16 ---------------------------------------------------------------------
+    # With diff.relative=true, `git diff` run in a subdirectory lists only the changes under it, relative to it: with
+    # --repo naming the checkout's src/, a branch that changed only billing.py was PROVED with no files changed.
+    # From the root the setting changes nothing (a guard). diff-tree does not read it and names paths from the root.
+    def test_p16_diff_relative_narrows_nothing(self):
+        _git(self.repo, "config", "diff.relative", "true", env=self.env)
+        self._commit("billing.py", "outside\n")
+        for repo in (self.repo, self.repo / "src"):
+            with self.subTest(repo=repo):
+                with self.assertRaises(cp.Violation) as refused:
+                    cp.check(repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+                self.assertIn(": ['billing.py']", str(refused.exception))
+
+    # P17 ---------------------------------------------------------------------
+    # The tip was resolved from the branch's short name, and git resolves a short name to refs/tags/<name> before
+    # refs/heads/<name>: a tag named as the branch, on an in-scope commit, stood in for the branch, so its later
+    # out-of-scope commit was PROVED. The tip is read from refs/heads/<branch>.
+    def test_p17_a_tag_named_as_the_branch_does_not_stand_in_for_it(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        _git(self.wt, "tag", BRANCH, env=self.env)
+        self._commit("billing.py", "outside\n")
+        with self.assertRaises(cp.Violation) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+        self.assertIn(": ['billing.py']", str(refused.exception))
+
+    # P18 ---------------------------------------------------------------------
+    # --base was resolved by its short name. git reads a name as the first ref of it that exists, refs/tags/<name>
+    # before refs/heads/<name>, and an abbreviated commit id only after the refs: a tag `main` at the branch's tip
+    # stood in for the branch main, the merge-base was the tip, and a branch with an out-of-scope change was PROVED
+    # with no files changed (exit 0). A tag named as main's abbreviated id, or a revision expression on the name
+    # (main~0), did the same. A name git can read two ways now fails closed, and so does an expression. A full commit
+    # id that is also a ref's name is refused too: git would take the commit, but the rule is one reading or none.
+    def test_p18_an_ambiguous_base_fails_closed(self):
+        main = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        self._commit("billing.py", "outside\n")
+        _git(self.wt, "tag", "main", env=self.env)
+        r = self._run("--permitted", "src/")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("FAIL-CLOSED", r.stderr)
+        self.assertIn("base 'main' is ambiguous (refs/tags/main, refs/heads/main): name the ref in full", r.stderr)
+        with self.assertRaises(cp.FailClosed) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base="main~0")
+        self.assertIn("base 'main~0' is not a ref name or a commit id", str(refused.exception))
+        for base in (main[:12], main):
+            with self.subTest(base=base):
+                _git(self.wt, "tag", base, env=self.env)
+                with self.assertRaises(cp.FailClosed) as refused:
+                    cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base=base)
+                self.assertIn(f"base {base!r} is ambiguous (refs/tags/{base}, {main})", str(refused.exception))
+
+    # P19 ---------------------------------------------------------------------
+    # With a tag `main` in place, the ways to name the base unambiguously still prove a legitimate branch: the full
+    # ref name, a remote-tracking name that only refs/remotes/<name> holds, and a commit id, full or abbreviated,
+    # that no ref is named as.
+    def test_p19_a_base_named_in_full_or_by_commit_id_still_proves(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        main = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", main, env=self.env)
+        _git(self.wt, "tag", "main", env=self.env)
+        for base in ("refs/heads/main", "origin/main", main, main[:12]):
+            with self.subTest(base=base):
+                report = cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base=base)
+                self.assertEqual(report["files"], ["src/keep.py"])
+
+    # P20 ---------------------------------------------------------------------
+    # --merge-commit was resolved by its name the same way: a tag named as a commit's abbreviated id, on a commit that
+    # holds the branch, stood in for a commit that does not hold it, and the merge claim was PROVED.
+    def test_p20_an_ambiguous_merge_commit_fails_closed(self):
+        self._commit("src/keep.py", "base\nchange\n")
+        tree = _git(self.repo, "rev-parse", "main^{tree}", env=self.env).stdout.strip()
+        other = _git(self.repo, "commit-tree", tree, "-p", "main", "-m", "not a merge of the branch",
+                     env=self.env).stdout.strip()
+        with self.assertRaises(cp.Violation):
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], merge_commit=other[:12])
+        _git(self.wt, "tag", other[:12], env=self.env)
+        with self.assertRaises(cp.FailClosed) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], merge_commit=other[:12])
+        self.assertIn(f"merge commit {other[:12]!r} is ambiguous (refs/tags/{other[:12]}, {other})",
+                      str(refused.exception))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ Invariants under test (each a real failure mode):
   W9. a malformed baseline is fatal (exit 2)
   W10. --on-new receives the digest (and the class/store) in its environment, never the value
   W11. the loop's scan policy is pure and correct for each trigger
+  W15. tools/ci_watcher_once_proof.py reads a watcher console that writes a path's own bytes
+  W16. a failed CI proof is reported, not crashed, on an ASCII console
 
 Every subprocess runs against an isolated EMPTY baseline (created in setUpClass), never
 `tools/app_db_secrets_baseline.json`: the tracked baseline grows as token-shaped text is
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -38,11 +41,14 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "watch_app_db_secrets.py"
 CHECK = REPO / "tools" / "check_app_db_secrets.py"
+PROOF = REPO / "tools" / "ci_watcher_once_proof.py"
 
 
 def _load(name: str, path: Path):
@@ -424,6 +430,47 @@ class Watcher(unittest.TestCase):
             self.assertIn("r\udce9po", store)
             self.assertIn("r\\udce9po", logged)
             self.assertEqual(recorded.get("alerts"), 1)
+
+    # W15 ------------------------------------------------------------------
+    # tools/ci_watcher_once_proof.py (CI's watcher-once-proof job) read the watcher's console with the locale codec and
+    # strict errors. A console that writes a surrogate-escaped path back as its own bytes (Python's UTF-8 mode, a
+    # C.UTF-8 locale) did so for a store under a directory whose name is not UTF-8 (b"r\xe9po", a Latin-1 e-acute),
+    # so the proof raised UnicodeDecodeError on a watcher that had alerted correctly. PYTHONUTF8=1 gives the proof
+    # and its watcher that console in any locale; TMPDIR puts the proof's synthetic store under the name.
+    def test_w15_the_ci_proof_reads_a_console_that_writes_a_paths_own_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                tmp = Path(td) / os.fsdecode(b"r\xe9po")
+                tmp.mkdir()
+            except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+                self.skipTest(f"this platform cannot name a directory b'r\\xe9po' ({e!r})")
+            env = dict(os.environ, PYTHONUTF8="1", TMPDIR=str(tmp))
+            env.pop("PYTHONIOENCODING", None)
+            r = subprocess.run([sys.executable, str(PROOF)], capture_output=True, timeout=240, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(),
+                         b"watcher-once-proof: PASS (dirty alerted exit 1 with digests only; clean silent exit 0)")
+
+    # W16 ------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the proof's FAIL line holds an em dash,
+    # so print() raised UnicodeEncodeError and a failed proof died with a traceback instead of saying what failed. The
+    # watcher is replaced by one that exits 0 on the dirty store, which the proof must report.
+    def test_w16_a_failed_ci_proof_is_reported_on_an_ascii_console(self):
+        proof = _load("ciproof", PROOF)
+
+        def silent_watcher(cmd, **kw):
+            for flag in ("--state", "--log"):
+                if flag in cmd:
+                    Path(cmd[cmd.index(flag) + 1]).write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        buf = io.BytesIO()
+        console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+        with mock.patch.object(proof.subprocess, "run", side_effect=silent_watcher), redirect_stdout(console):
+            rc = proof.main()
+            console.flush()
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertEqual(buf.getvalue(), b"watcher-once-proof: FAIL \\u2014 dirty store exited 0, want 1\n\n\n")
 
     # W11 ------------------------------------------------------------------
     def test_w11_scan_policy_is_pure_and_correct(self):

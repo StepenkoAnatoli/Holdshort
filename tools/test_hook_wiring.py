@@ -9,7 +9,12 @@ Pins the contract that "fresh clone enforces by default" stays checkable:
   * a worktree-present hook covers config + exec-bit checks jointly,
   * CI view (GITHUB_ACTIONS=true) checks only tracked mode — not config,
     because bare CI checkouts have no wiring by design,
-  * CI view still fails on a tracked-mode regression (e.g. 100644).
+  * CI view still fails on a tracked-mode regression (e.g. 100644),
+  * a hooksPath whose bytes are not UTF-8 is named as wrong, not crashed on,
+    and the FAIL report prints on an ASCII console (LC_ALL=C) and on a
+    strict UTF-8 one,
+  * a hooksPath that only strips to ".githooks" (".githooks ") is a FAIL:
+    git looks for hooks in that other directory.
 
 Tests manipulate a real fake repo root under a temp dir; the module under
 test takes roots as parameters so no repo state of the developer machine
@@ -71,6 +76,10 @@ def _stage_hook(root: Path, mode: str = "100755") -> None:
     chmod_flag = "+x" if mode == "100755" else "-x"
     subprocess.run(["git", "update-index", f"--chmod={chmod_flag}",
                     ".githooks/pre-commit"], cwd=root, check=True)
+
+
+# An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
 
 
 class HookWiring(unittest.TestCase):
@@ -190,6 +199,79 @@ class HookWiring(unittest.TestCase):
                        cwd=self.root, check=True)
         probs = chw.wiring_problems_for(self.root, ci=True)
         self.assertTrue(any("not tracked by git" in p for p in probs), probs)
+
+    # --- names git writes as raw bytes ---------------------------------------
+
+    # git writes a config value as raw bytes. local_config_value read it with the locale codec and strict errors,
+    # so a repo-local core.hooksPath that is not ASCII (LC_ALL=C with PYTHONUTF8=0) or not UTF-8 (any locale; here
+    # b"h\xe9oks", a Latin-1 e-acute) raised UnicodeDecodeError: the gate's first check crashed instead of naming
+    # the wrong value. The config file is written directly, so this runs on every platform.
+    def test_a_hooks_path_that_is_not_utf8_is_named_not_crashed(self):
+        with open(self.root / ".git" / "config", "ab") as cfg:
+            cfg.write(b"[core]\n\thooksPath = h\xe9oks\n")
+        probs = chw.wiring_problems_for(self.root, ci=False)
+        self.assertIn("repo-local core.hooksPath is 'h\\udce9oks', expected '.githooks'", probs)
+
+    # git ends a config value it prints with "\n" alone. local_config_value stripped it, which also removed the
+    # whitespace the value ends in, after text mode had turned a "\r" in it into "\n": a repo-local core.hooksPath of
+    # ".githooks " read as ".githooks" and passed, while git looks for hooks in ".githooks " and runs no gate at all.
+    def test_a_hooks_path_that_only_strips_to_githooks_fails(self):
+        cfg = self.root / ".git" / "config"
+        base = cfg.read_bytes()
+        for value in (b".githooks ", b".githooks\t", b".githooks\r"):
+            with self.subTest(value=value):
+                cfg.write_bytes(base + b'[core]\n\thooksPath = "' + value + b'"\n')
+                probs = chw.wiring_problems_for(self.root, ci=False)
+                self.assertIn(f"repo-local core.hooksPath is {value.decode('ascii')!r}, expected '.githooks'", probs)
+
+    def _unwired_without_hook(self, raw: bytes) -> Path:
+        try:
+            root = Path(self.tmp.name) / os.fsdecode(raw)
+            root.mkdir()
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
+        _init_git_repo(root)
+        _write_hook_exec(root)
+        _stage_hook(root)
+        hook = root / ".githooks" / "pre-commit"
+        hook.unlink()
+        return hook
+
+    def _cli(self, root: Path, env: dict) -> subprocess.CompletedProcess:
+        env = dict(env)
+        env.pop("GITHUB_ACTIONS", None)  # the local view is under test, as above
+        return subprocess.run([sys.executable, str(TOOLS / "check_hook_wiring.py"), "--root", str(root)],
+                              capture_output=True, timeout=60, env=env)
+
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the FAIL report's em dashes raised
+    # UnicodeEncodeError out of print(), so an unwired checkout exited 1 with a traceback and none of its problems
+    # named. The child runs in that locale whatever this one is, in a repo under "répo".
+    def test_the_fail_report_prints_in_an_ascii_locale(self):
+        hook = self._unwired_without_hook("r\u00e9po".encode("utf-8"))
+        env = dict(os.environ, **C_LOCALE)
+        env.pop("PYTHONIOENCODING", None)
+        r = self._cli(hook.parent.parent, env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertIn(b" missing from the worktree (deleted after wiring?)\n", r.stdout)
+        if sys.platform != "win32":  # LC_ALL=C does not make Python's console ASCII on Windows
+            self.assertIn(b"hook_wiring: FAIL \\u2014 pre-commit gate is NOT enforcing on this checkout:\n", r.stdout)
+            self.assertIn(b"  - repo-local core.hooksPath is unset \\u2014 run `python tools/install_hooks.py`",
+                          r.stdout)
+        if sys.platform.startswith("linux"):  # glibc's C console writes a surrogate-escaped path's own bytes
+            self.assertIn(b"  - " + os.fsencode(hook) + b" missing from the worktree", r.stdout)
+
+    # A strict UTF-8 console (macOS; PYTHONIOENCODING=utf-8 here): a repo whose path is not UTF-8 (b"r\xe9po")
+    # reaches Python as the surrogate escape \udce9, which print() could not encode, so the report died on the
+    # missing hook's line.
+    def test_the_fail_report_prints_on_a_strict_utf8_console(self):
+        hook = self._unwired_without_hook(b"r\xe9po")
+        r = self._cli(hook.parent.parent, dict(os.environ, PYTHONIOENCODING="utf-8"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertIn(b"hook_wiring: FAIL \xe2\x80\x94 pre-commit gate is NOT enforcing on this checkout:\n", r.stdout)
+        self.assertIn(b"  - " + str(hook).encode("utf-8", "backslashreplace") + b" missing from the worktree",
+                      r.stdout)
 
 
 if __name__ == "__main__":

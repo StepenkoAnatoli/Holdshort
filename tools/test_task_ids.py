@@ -7,11 +7,17 @@
   T4. uniqueness: ensure_unique avoids the taken set; exhausts fail-closed
   T5. collect_taken sees live worktrees and sr/<id>/ branches in a temp repo
   T6. CLI: --validate / --branch / --mint contracts
+  T7. collect_taken reads a worktree path and a branch whose bytes are not UTF-8 (any locale)
+  T8. collect_taken and --mint read a non-ASCII path and branch in an ASCII locale (a C-locale child)
+  T9. collect_taken reads a worktree path that holds a line separator (CR, U+2028)
+  T10. collect_taken reads a branch checked out in another worktree (git marks it "+ ")
+  T11. collect_taken reads every sr/<id>/ branch whatever the repository's color, column and sort settings
 Run as part of the regression gate (tools/run_regression.py).
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -58,6 +64,51 @@ def _git(cwd: Path, *args: str, env: dict):
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
     return proc
+
+
+# The names the OS hands back for these bytes: the real characters where the filesystem encoding holds them,
+# surrogate escapes where it does not. b"r\xe9po" is a Latin-1 e-acute, which is not UTF-8, so no locale
+# decodes it strictly; "répo" is UTF-8, which an ASCII locale cannot decode strictly.
+NOT_UTF8 = b"r\xe9po"
+NON_ASCII_UTF8 = "r\u00e9po".encode("utf-8")
+# An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+# A repository's own display settings for `git branch`, all valid config: color escapes around each name, several
+# names to a line, reverse order. `always` applies when git writes to a pipe.
+DISPLAY_CONFIG = (("color.branch", "always"), ("color.ui", "always"), ("column.ui", "always"),
+                  ("branch.sort", "-refname"))
+
+
+def _named(parent: Path, raw: bytes) -> Path:
+    """parent / the OS name for `raw`, created; a skip where the filesystem cannot hold that name (APFS refuses
+    bytes that are not UTF-8, and Windows' filesystem encoding cannot name them)."""
+    try:
+        path = parent / os.fsdecode(raw)
+        path.mkdir()
+    except (UnicodeError, OSError) as e:
+        raise unittest.SkipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
+    return path
+
+
+def _c_locale(env: dict) -> dict:
+    env = dict(env, **C_LOCALE)
+    env.pop("PYTHONIOENCODING", None)
+    return env
+
+
+def _repo_with_live_ids(parent: Path, env: dict, branch: bytes) -> Path:
+    """A repo at parent/main with worktree .sr-worktrees/a3f9 and the extra branch `branch` (task id b4e0)."""
+    repo = parent / "main"
+    _git(parent, "init", "-q", "-b", "main", str(repo), env=env)
+    _git(repo, "config", "user.email", "t@t", env=env)
+    _git(repo, "config", "user.name", "t", env=env)
+    (repo / "f.txt").write_text("x")
+    _git(repo, "add", ".", env=env)
+    _git(repo, "commit", "-qm", "init", env=env)
+    _git(repo, "worktree", "add", "-b", "sr/a3f9/auth-refactor",
+         str(parent / ".sr-worktrees" / "a3f9"), env=env)
+    _git(repo, "branch", os.fsdecode(branch), env=env)
+    return repo
 
 
 class TaskIds(unittest.TestCase):
@@ -137,6 +188,86 @@ class TaskIds(unittest.TestCase):
         b = subprocess.run([sys.executable, str(TOOL), "--branch", "a3f9", "Auth Refactor!!"],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(b.stdout.strip(), "sr/a3f9/auth-refactor")
+
+    # T7 ----------------------------------------------------------------------
+    # git writes paths and ref names as raw bytes. collect_taken decoded them with the locale codec and strict
+    # errors, so a worktree path or branch whose bytes are not UTF-8 raised UnicodeDecodeError in every locale:
+    # the uniqueness scope of a legitimate repository read as broken (spawn_worker and host_dry_run crashed,
+    # --mint failed closed). These bytes fail in any locale.
+    def test_t7_collect_taken_reads_a_path_and_branch_that_are_not_utf8(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo = _repo_with_live_ids(_named(tmp, NOT_UTF8), env, b"sr/b4e0/caf\xe9")
+            taken = ti.collect_taken(repo, set(), set())
+            self.assertTrue({"a3f9", "b4e0"} <= taken, taken)
+
+    # T8 ----------------------------------------------------------------------
+    # The same scope under an ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0), where an
+    # ordinary UTF-8 name such as "répo" or "café" is not ASCII: the child process runs in that locale whatever
+    # this one is, and its macOS filesystem can hold these names.
+    def test_t8_collect_taken_and_mint_read_non_ascii_names_in_an_ascii_locale(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo = _repo_with_live_ids(_named(tmp, NON_ASCII_UTF8), env, "sr/b4e0/caf\u00e9".encode("utf-8"))
+            child = ("import importlib.util, json, sys; from pathlib import Path; "
+                     "spec = importlib.util.spec_from_file_location('tids_c', sys.argv[1]); "
+                     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                     "print(json.dumps(sorted(m.collect_taken(Path(sys.argv[2]), set(), set()))))")
+            r = subprocess.run([sys.executable, "-c", child, str(TOOL), str(repo)],
+                               capture_output=True, timeout=60, env=_c_locale(env))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue({"a3f9", "b4e0"} <= set(json.loads(r.stdout)), r.stdout)
+            mint = subprocess.run([sys.executable, str(TOOL), "--mint", "--repo", str(repo)],
+                                  capture_output=True, timeout=60, env=_c_locale(env))
+            self.assertEqual(mint.returncode, 0, mint.stdout + mint.stderr)
+            self.assertTrue(ti.valid(mint.stdout.decode("ascii").strip()), mint.stdout)
+
+    # T9 ----------------------------------------------------------------------
+    # `worktree list` was read in text mode, which turns a "\r" in a path into "\n", and split with
+    # str.splitlines(), which also splits at "\u2028" (and "\x85", "\x0b", ...): the entry of a worktree under a
+    # directory whose name holds one of these was split mid-path, so its id was not seen as taken (here a detached
+    # worktree, which no branch names) and could be minted again.
+    def test_t9_collect_taken_reads_a_worktree_path_that_holds_a_line_separator(self):
+        for raw in (b"line\rsep", "line\u2028sep".encode("utf-8")):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                env = _isolated_env(tmp)
+                parent = _named(tmp, raw)
+                repo = _repo_with_live_ids(parent, env, b"sr/b4e0/work")
+                _git(repo, "worktree", "add", "--detach", str(parent / ".sr-worktrees" / "c5d1"), env=env)
+                self.assertIn("c5d1", ti.collect_taken(repo, set(), set()))
+
+    # T10 ---------------------------------------------------------------------
+    # `git branch` marks a branch checked out in another worktree with "+ ", and the branch list was read with
+    # line.strip().lstrip("* "), which kept the "+": such a branch (every live worker's) never read as sr/<id>/...,
+    # so its id counted as taken only when a worktree directory happened to be named by it.
+    def test_t10_collect_taken_reads_a_branch_checked_out_in_another_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo = _repo_with_live_ids(tmp, env, b"sr/b4e0/work")
+            _git(repo, "worktree", "add", "-b", "sr/c5d1/work", str(tmp / "elsewhere"), env=env)
+            self.assertIn("c5d1", ti.collect_taken(repo, set(), set()))
+
+    # T11 ---------------------------------------------------------------------
+    # collect_taken parsed `git branch --list`, which is human output: with a repository's color.branch or color.ui
+    # set to always, each name came wrapped in color escapes, and with column.ui=always several names shared a line.
+    # A branch checked out in another worktree then read as "\x1b[36msr/...", and names after the first on a line
+    # were lost, so those ids were not seen as taken. The scope is read with for-each-ref's full ref names, a fixed
+    # format no config changes.
+    def test_t11_collect_taken_reads_branches_whatever_the_display_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo = _repo_with_live_ids(tmp, env, b"sr/b4e0/work")
+            _git(repo, "worktree", "add", "-b", "sr/c5d1/work", str(tmp / "elsewhere"), env=env)
+            _git(repo, "branch", "sr/d6e2/work", env=env)
+            for key, value in DISPLAY_CONFIG:
+                _git(repo, "config", key, value, env=env)
+            taken = ti.collect_taken(repo, set(), set())
+            self.assertTrue({"a3f9", "b4e0", "c5d1", "d6e2"} <= taken, taken)
 
 
 if __name__ == "__main__":
