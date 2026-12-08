@@ -251,12 +251,12 @@ disable, and no API reads plugin settings, so:
 - a cell whose provider-reported `usage.cost` is above its list-rate charge by
   more than rounding ($0.000001 plus one part in a million) settles at the
   reported figure (spend basis `provider-reported-over-list`, cost check
-  `over-list`), is kept unscored, and stops the profile;
+  `over-list`), is kept unscored, and stops every OpenRouter profile of the run;
 - a sent cell with no reported cost (an answer without `usage.cost`, an HTTP
   error answer, a connection cut after sending, or a call interrupted and found
   on resume) is unreconciled (cost check `unknown`, reason
   `provider-cost-unknown`): its spend is the list-rate figure or the kept
-  reservation, which may understate a charge, so the profile stops pending
+  reservation, which may understate a charge, so every OpenRouter profile of the run stops pending
   reconciliation against OpenRouter's activity log. An HTTP status means the
   request was sent, and OpenRouter's pricing FAQ says an erroring attempt "is
   not charged for its model tokens" but "auxiliary services that already ran,
@@ -267,11 +267,23 @@ How spend is bounded, honestly: the admission bound is the runner's own. Before
 each call it reserves the call's worst case at the row's list rates against the
 authorization's allowance, and the plugin disables and the owner's statement
 are there so nothing outside the row's pricing is billed. After the call the
-reported cost is reconciled, and the profile stops on any excess or unknown
-cost. The residual risk is an auxiliary charge the reservation does not model
-(a plugin that ran despite the statement, say): it is caught after the call
-that incurred it, and bounded beforehand only by the key's credit limit, a
-backstop that can itself be overshot.
+reported cost is reconciled. An excess (`over-list`) or unknown cost stops every
+OpenRouter profile of the run, not only the one that incurred it: they share the
+key and the authorization's allowance, which may then be understated. The cell's
+end is journaled before the shared ledger settles it; if the run stops between
+the two, the next reservation against that authorization, from any run, first
+settles that reserve from the journaled end (a `reconciled` settle line), so a
+charge above the reservation reaches the allowance before anything more is
+admitted.
+
+The residual risk is an auxiliary charge the reservation does not model (a
+plugin that ran despite the statement, say). Nothing bounds it before the call:
+the runner learns of it only from the call's reported cost, afterwards. The
+key's credit limit is a backstop, not a pre-send bound on that charge:
+OpenRouter checks a request's estimate against the key's remaining credit, but
+its own measured example overshot a limit before refusing. What the backstop
+gives is a ceiling on how far such charges, together, can run past the
+allowance before OpenRouter refuses the key.
 
 A reply that shows a tool or search anyway (an output item other than a message or
 reasoning, or a nonzero web-search or server-tool counter in `usage`, such as

@@ -137,6 +137,10 @@ _TOKEN_RUN = re.compile(r"[A-Za-z0-9_.:/+@-]+")
 # a router cell's provider-cost check: `ok`, or one of these, which stop the profile (Fable review S2-1, S3-1)
 ROUTER_COST_STOPS = {"unknown": "provider-cost-unknown", "over-ceiling": "provider-cost-over-ceiling",
                      "over-list": "provider-cost-over-list"}
+# A priced OpenRouter cost check that stops the whole provider, not only the profile: its spend may be understated
+# (unknown) or shows a charge the row does not bound (over-list), and every profile of the provider shares the key and
+# the allowance. A router's cost stops stay profile-scoped: its reservation is its declared per-call ceiling.
+SHARED_ALLOWANCE_STOPS = ("unknown", "over-list")
 # A priced OpenRouter cell whose reported usage.cost exceeds its list-rate charge by more than this (absolute USD plus a
 # relative share, for rounding) was billed for something the row does not bound: it settles at the reported figure.
 OVER_LIST_TOLERANCE_USD = 1e-6
@@ -568,14 +572,25 @@ class AuthorizationLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         return os.fdopen(_open_private(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND), "a+", encoding="utf-8")
 
-    def reserve(self, record: dict, run_id: str, cell_id: str, usd, current: Optional[Callable] = None) -> tuple:
+    def reserve(self, record: dict, run_id: str, cell_id: str, usd, current: Optional[Callable] = None,
+                journal_end: Optional[Callable] = None) -> tuple:
         """(nonce, None) once the next call's worst case is charged, or (None, the totals that
         refuse it) with nothing written. `settle` names the nonce. `current`, when given, is called
         inside the lock, after the scan and before anything is written, and raises when the record
-        may no longer be charged (GPT on 747c557, F1): nothing is written then."""
+        may no longer be charged (GPT on 747c557, F1): nothing is written then.
+
+        `journal_end(run_id, cell_id)`, when given, returns that run's journaled end for a cell or
+        None. A run journals a cell's end before it settles it, so a stop between the two leaves a
+        reserve unsettled although its true spend is known. Before the totals are taken, every such
+        reserve, of any run, is settled from its journaled end (marked `reconciled`), so a charge
+        above the reservation reaches the shared allowance before anything more is admitted (GPT
+        round 7 of #195, F1). It is idempotent: a settled nonce is never settled again."""
         with self._open() as handle:
             _lock(handle)
-            totals = self.totals(self._read(handle))
+            events = self._read(handle)
+            if journal_end is not None:
+                events += self._reconcile(handle, events, journal_end)
+            totals = self.totals(events)
             if current is not None:
                 current()
             allowance = record["spend_allowance_usd"]
@@ -586,6 +601,24 @@ class AuthorizationLedger:
             self._append(handle, {"event": "reserve", "run_id": run_id, "cell_id": cell_id, "nonce": nonce,
                                   "calls": 1, "usd": usd})
         return nonce, None
+
+    def _reconcile(self, handle, events: list, journal_end: Callable) -> list:
+        settled = {e["nonce"] for e in events if e["event"] == "settle" and e.get("nonce")}
+        written = []
+        for event in events:
+            nonce = event.get("nonce")
+            if event["event"] != "reserve" or not nonce or nonce in settled:
+                continue
+            end = journal_end(event.get("run_id"), event.get("cell_id"))
+            if end is None:
+                continue  # no end journaled (a call cut off mid-flight): the reservation stays charged in full
+            spent = _settled(end)
+            line = {"event": "settle", "run_id": event.get("run_id"), "cell_id": event.get("cell_id"),
+                    "nonce": nonce, "calls": spent["calls"], "usd": spent["usd"], "reconciled": True}
+            self._append(handle, line)
+            written.append({**self.identity, **line})
+            settled.add(nonce)
+        return written
 
     def settle(self, run_id: str, cell_id: str, nonce: str, calls: int, usd) -> None:
         with self._open() as handle:
@@ -1195,6 +1228,20 @@ class Runner:
             raise
         return self.export()
 
+    def _journal_end(self, run_id, cell_id) -> Optional[dict]:
+        """A run's journaled end for a cell, or None: this run's from memory, another's from its journal in the
+        private root (unreadable or corrupt counts as none, so its reservation stays charged in full)."""
+        if type(run_id) is not str or type(cell_id) is not str:
+            return None
+        if run_id == self.run_id:
+            return self.journal.ends().get(cell_id)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,79}", run_id):
+            return None
+        try:
+            return Journal(self.private_root / run_id / "journal.jsonl", guard=self._guard).ends().get(cell_id)
+        except (RunRefused, OSError):
+            return None
+
     def ledger(self, provider: str, record: dict) -> AuthorizationLedger:
         return AuthorizationLedger(self.private_root, provider, self.manifest["manifest_sha256"],
                                    record["approved_at"], self._guard)
@@ -1207,7 +1254,13 @@ class Runner:
             if event["event"] != "end":
                 continue
             provider = event["provider"]
-            if answered_cell(event):
+            profile = self.profiles.get(event.get("profile_id"))
+            if (provider not in stops and profile is not None and self._reconciled(profile)
+                    and self._cost_check_of(event) in SHARED_ALLOWANCE_STOPS):
+                # an unreconciled or over-list cost: the provider's other profiles share the key and the
+                # authorization's allowance, which may be understated, so all of them stop (GPT round 7 of #195)
+                stops[provider] = event
+            elif answered_cell(event):
                 answered.add(provider)
             elif (event.get("http_status") in STOP_HTTP_STATUSES and provider not in answered
                   and provider not in stops):
@@ -1270,10 +1323,16 @@ class Runner:
                 continue
             stopped = self._provider_stops().get(profile["provider"])
             if stopped is not None:
-                self._end(base, "refused", "provider-stopped",
-                          f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
-                          "before any of its cells was answered (a rejected key, missing credit or access); the "
-                          "provider is stopped for this run and this cell was not sent")
+                check = self._cost_check_of(stopped)
+                if check in SHARED_ALLOWANCE_STOPS:
+                    why = (f"{profile['provider']} reported {ROUTER_COST_STOPS[check]} on {stopped['cell_id']}; its "
+                           "profiles share the key and the authorization's allowance, so the provider is stopped "
+                           "pending reconciliation and this cell was not sent")
+                else:
+                    why = (f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
+                           "before any of its cells was answered (a rejected key, missing credit or access); the "
+                           "provider is stopped for this run and this cell was not sent")
+                self._end(base, "refused", "provider-stopped", why)
                 continue
             profile_stop = self._profile_stops().get(profile["profile_id"])
             if profile_stop is not None:
@@ -1335,7 +1394,8 @@ class Runner:
                 ledger = self.ledger(profile["provider"], record)
                 try:  # the same record, checked again inside the ledger lock: waiting for it can outlive the record
                     nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"],
-                                                  current=lambda: self.check_record(profile, record, self.wall_fn()))
+                                                  current=lambda: self.check_record(profile, record, self.wall_fn()),
+                                                  journal_end=self._journal_end)
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
                               f"the authorization no longer passed when the spend ledger was locked: {error}")

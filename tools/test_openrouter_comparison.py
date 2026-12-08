@@ -556,8 +556,8 @@ class OpenRouterRun(Temp):
         self.assertEqual(sent[0]["reason_code"], "provider-cost-over-list")
         self.assertIsNone(sent[0]["score"])
         refused = [c for c in cells if not c["sent"]]
-        self.assertTrue(refused and all(c["reason_code"] == "profile-stopped" for c in refused))
-        self.assertIn("above its list-rate charge", refused[0]["reason"])
+        self.assertTrue(refused and all(c["reason_code"] == "provider-stopped" for c in refused))
+        self.assertIn("provider-cost-over-list", refused[0]["reason"])  # stopped at provider scope (round 7)
 
     def test_a_reported_cost_within_rounding_of_the_list_charge_is_ordinary(self):
         def respond(body):
@@ -698,6 +698,68 @@ class OpenRouterRun(Temp):
                                                                                                   "ws-test"}},
                                                     private_task_set=False), [])
 
+    # -- the shared allowance (GPT round 7 of #195)
+
+    @staticmethod
+    def over_list(body):
+        doc = or_doc(model=body["model"], provider="DeepSeek" if body["model"].startswith("deepseek") else "OpenAI",
+                     selected="DeepSeek" if body["model"].startswith("deepseek") else "OpenAI")
+        doc["usage"]["cost"] = 0.5  # far above any reservation: a charge the row does not bound
+        return doc
+
+    def ledger_events(self, fx):
+        files = list((fx.private / rn.LEDGER_DIR).glob("openrouter-*.jsonl"))
+        self.assertEqual(len(files), 1, files)
+        return [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+
+    def test_a_charge_journaled_but_not_settled_is_reconciled_before_the_next_admission(self):
+        """The end is journaled before the ledger settles it. A stop between the two left the shared ledger at the
+        smaller reservation; the next reservation against the authorization, from any run, now settles it from the
+        journaled end first (GPT round 7 of #195, F1)."""
+        fx = build(self, profiles=[or_profile()], respond=self.over_list)
+        with mock.patch.object(rn.AuthorizationLedger, "settle", side_effect=SystemExit("killed between writes")):
+            with self.assertRaises(SystemExit):
+                fx.runner(run_id="mc-run-a").run()
+        events = self.ledger_events(fx)
+        self.assertEqual([e["event"] for e in events], ["reserve"])
+        reserved = events[0]["usd"]
+        self.assertLess(reserved, 0.5)
+        self.assertLess(rn.AuthorizationLedger.totals(events)["usd"], 0.5)  # understated before reconciliation
+        # another run against the same authorization: its first reservation reconciles run a's cell first
+        fx.http["openrouter"].respond = lambda body: or_doc(model=body["model"])
+        fx.runner(run_id="mc-run-b").run()
+        events = self.ledger_events(fx)
+        settles = [e for e in events if e["event"] == "settle" and e["run_id"] == "mc-run-a"]
+        self.assertEqual(len(settles), 1)
+        self.assertEqual((settles[0]["usd"], settles[0]["nonce"]), (0.5, events[0]["nonce"]))
+        self.assertTrue(settles[0].get("reconciled"))
+        self.assertLess(events.index(settles[0]), next(i for i, e in enumerate(events)
+                                                       if e["event"] == "reserve" and e["run_id"] == "mc-run-b"))
+        # idempotent: a second reconciliation writes nothing more for run a
+        fx.evidence = fx.evidence.parent / "evidence-c"  # a third run needs evidence of its own
+        fx.runner(run_id="mc-run-c").run()
+        self.assertEqual(len([e for e in self.ledger_events(fx)
+                              if e["event"] == "settle" and e["run_id"] == "mc-run-a"]), 1)
+
+    def test_an_unreconciled_or_over_list_cost_stops_every_profile_on_the_authorization(self):
+        """Profiles on one provider share its key and its authorization's allowance: an unknown or over-list cost
+        stops all of them pending reconciliation, not just the one that incurred it (GPT round 7 of #195, F2)."""
+        def no_cost(body):
+            doc = self.over_list(body)
+            del doc["usage"]["cost"]
+            return doc
+        for respond, check in ((no_cost, "unknown"), (self.over_list, "over-list")):
+            with self.subTest(check=check):
+                fx = build(self, profiles=[or_profile(), deepseek_profile()], respond=respond)
+                fx.runner().run()
+                cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+                first = next(i for i, c in enumerate(cells) if c["provider_cost_check"] == check)
+                self.assertEqual([c["sent"] for c in cells[:first + 1]], [True] * (first + 1))
+                rest = cells[first + 1:]
+                self.assertEqual({c["profile_id"] for c in rest}, {"or-luna", "or-deepseek"})
+                self.assertTrue(all(not c["sent"] and c["reason_code"] == "provider-stopped" for c in rest), rest[0])
+                self.assertIn(rn.ROUTER_COST_STOPS[check], rest[0]["reason"])
+
     # -- unknown cost (GPT round 5 of #195, F3)
 
     def or_crash_then_resume(self, exc):
@@ -725,7 +787,7 @@ class OpenRouterRun(Temp):
         self.assertEqual(cells[0]["status"], "interrupted")
         self.assertEqual(cells[0]["provider_cost_check"], "unknown")
         self.assertEqual(cells[0]["spend"]["basis"], "reservation-kept-usage-unknown")
-        self.assertTrue(cells[1:] and all(c["reason_code"] == "profile-stopped" for c in cells[1:]))
+        self.assertTrue(cells[1:] and all(c["reason_code"] == "provider-stopped" for c in cells[1:]))
         self.assertTrue(all("provider-cost-unknown" in c["reason"] for c in cells[1:]))
 
     def test_an_answer_without_a_reported_cost_is_unreconciled_and_stops_the_profile(self):
@@ -740,7 +802,7 @@ class OpenRouterRun(Temp):
         self.assertEqual(len(sent), 1)
         self.assertEqual((sent[0]["provider_cost_check"], sent[0]["reason_code"], sent[0]["score"]),
                          ("unknown", "provider-cost-unknown", None))
-        self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in cells if not c["sent"]))
+        self.assertTrue(all(c["reason_code"] == "provider-stopped" for c in cells if not c["sent"]))
 
     def test_a_connection_lost_after_sending_is_unreconciled_and_stops_the_profile(self):
         import urllib.error
@@ -750,7 +812,7 @@ class OpenRouterRun(Temp):
         sent = [c for c in cells if c["sent"]]
         self.assertEqual(len(sent), 1)
         self.assertEqual((sent[0]["reason_code"], sent[0]["provider_cost_check"]), ("connection", "unknown"))
-        self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in cells if not c["sent"]))
+        self.assertTrue(all(c["reason_code"] == "provider-stopped" for c in cells if not c["sent"]))
 
     def test_an_http_error_answer_without_a_cost_is_unreconciled_and_stops_the_profile(self):
         """An HTTP status means the request was sent. OpenRouter's pricing FAQ: an erroring attempt "is not charged for
@@ -764,7 +826,7 @@ class OpenRouterRun(Temp):
                 sent = [c for c in cells if c["sent"]]
                 self.assertEqual(len(sent), 1)
                 self.assertEqual((sent[0]["reason_code"], sent[0]["provider_cost_check"]), ("http-error", "unknown"))
-                self.assertTrue(all(c["reason_code"] == "profile-stopped" and "provider-cost-unknown" in c["reason"]
+                self.assertTrue(all(c["reason_code"] == "provider-stopped" and "provider-cost-unknown" in c["reason"]
                                     for c in cells if not c["sent"]))
 
     def test_a_call_refused_before_sending_is_not_an_unknown_cost(self):
