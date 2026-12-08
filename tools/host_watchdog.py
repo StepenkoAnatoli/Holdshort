@@ -705,6 +705,19 @@ def _run_locked(args, cmd: list[str]) -> int:
     return 1
 
 
+def package_path(state: Path, status: str) -> Path:
+    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status."""
+    return state.with_name(f"{state.stem}.{status}.json")
+
+
+def supervisor_paths(state: Path) -> list[Path]:
+    """The fixed paths the supervisor creates or replaces for this state: the state, its lock and the default
+    escalation packages (status "blocked" or "needs-human"). Its other files are new siblings named SIBLING_PREFIX +
+    16 hex + SIBLING_SUFFIX in the state's directory, created exclusively. For a dispatcher that must keep its own
+    files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT on a723774, F2)."""
+    return [state, _TaskLock(state).path, package_path(state, "blocked"), package_path(state, "needs-human")]
+
+
 def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
     state["terminal_reason"] = reason
     state["repair_pending"] = False
@@ -713,7 +726,7 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
                         decision_path=args.decision, reason=reason, state=state,
                         diff_ref=args.diff_ref, pr_url=args.pr_url, log_tail=log_tail,
                         human_requested=args.human_requested)
-    out = args.escalation_out or args.state.with_name(f"{args.state.stem}.{pkg['status']}.json")
+    out = args.escalation_out or package_path(args.state, pkg["status"])
     out.parent.mkdir(parents=True, exist_ok=True)
     # replaced, never opened: a FIFO there would block the write, a link would be written through (GPT on 1d5ac28)
     _write_replacing(out, json.dumps(pkg, indent=2) + "\n", durable=False)

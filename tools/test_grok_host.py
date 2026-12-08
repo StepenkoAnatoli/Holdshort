@@ -2763,7 +2763,8 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4) and 1d5ac28 (Convos #75: q5-q7)."""
+    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4), 1d5ac28 (Convos #75:
+    q5-q7) and a723774 (Convos #77: q8)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2934,6 +2935,57 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--state-dir", str(st)])
                 self.assert_refused_before_reservation(out, rc, t, h, st, "not a regular file")
         self.assertEqual(self.mock.requests(), [])
+
+    def test_q8_a_ledger_that_is_one_of_the_supervisors_files_is_refused_before_the_reservation(self):
+        # GPT on a723774, F2: the ledger and the state directory were accepted independently. A ledger naming the
+        # (absent) watchdog-state.json was created there by the reservation, and the watchdog then refused to start on
+        # a "state" that held a decision hash: the decision was burned before a predictable refusal.
+        import os
+        D = _load(DISPATCH, "grok_dispatch_gpt_a72_q8")
+        cases = {"the state": "watchdog-state.json", "the lock": "watchdog-state.json.lock",
+                 "the default report": "watchdog-state.blocked.json",
+                 "the state, in other case": "WATCHDOG-STATE.JSON",
+                 "a supervisor temporary file": ".hs-0123456789abcdef.tmp"}
+        for n, (label, name) in enumerate(cases.items()):
+            with self.subTest(label):
+                st = self.dir / f"q8-st-{n}"
+                st.mkdir()
+                ledger = st / name
+                t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief(f"q8-{n}"))
+                                             + ["--state-dir", str(st), "--ledger", str(ledger)])
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, out)
+                self.assertIn("REFUSED: ", out)
+                self.assertIn("the supervisor's", out)
+                self.assertFalse(os.path.lexists(ledger))  # nothing reserved
+                self.assertFalse(os.path.lexists(ledger.with_name(ledger.name + ".auth")))  # nothing issued
+                self.assertEqual(list(st.glob("dispatch-*")), [])
+        # an existing state under another name (a hard link) is the same file
+        st = self.dir / "q8-st-link"
+        st.mkdir()
+        state = st / "watchdog-state.json"
+        state.write_text(json.dumps({"task_id": "grok-dispatch-general-task", "attempts": 0, "repairs_used": 0,
+                                     "history": []}))
+        os.chmod(state, 0o600)
+        before = state.read_bytes()
+        ledger = self.dir / "q8-linked-ledger.txt"
+        try:
+            os.link(state, ledger)
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q8-link"))
+                                     + ["--state-dir", str(st), "--ledger", str(ledger)])
+        self.assertEqual(rc, 3, out)
+        self.assertIn("the supervisor's", out)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(self.mock.requests(), [])
+        # control: a ledger of its own in the same directory is used
+        st = self.dir / "q8-st-ok"
+        st.mkdir()
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q8-ok"))
+                                     + ["--state-dir", str(st), "--ledger", str(st / "ledger.txt")])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.mock.requests()), 1)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
