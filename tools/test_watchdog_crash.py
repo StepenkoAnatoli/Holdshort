@@ -1779,8 +1779,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             with open("/proc/sys/kernel/ns_last_pid", "rb") as f:
                 return int(read_all(f))
 
-        def live_members(sid, seen):  # the session's live processes from /proc (a zombie is not one), with those in
-            # SEEN still live wherever they are, and why the answer may be short
+        def live_members(sid, seen, deadline):  # the session's live processes from /proc (a zombie is not one), with
+            # those in SEEN still live wherever they are, and why the answer may be short. A record's retries, and the
+            # listings they make, stop at DEADLINE, the scans' own: the record is then unreadable. Without that, a slow
+            # listing and a record whose open kept failing held one scan past 120 s, and B3 ended with case()'s
+            # timeout instead of skipping (GPT's thirty-seventh review)
             try:
                 names = os.listdir("/proc")
             except OSError as e:
@@ -1830,10 +1833,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         # process running (the break test of 8462ad0, H4). Still listed, it is opened again, and one
                         # that keeps failing is unreadable
                         last, gone = None, False
-                        for _ in range(100):
+                        for attempt in range(100):
+                            if attempt and time.monotonic() >= deadline:  # no retry past the scans' deadline
+                                raise ValueError(f"/proc/{name}/status {last}, and the scan's 10 s ran out")
                             try:
                                 f = open(f"/proc/{name}/status", "rb")
                             except (FileNotFoundError, ProcessLookupError) as e:
+                                if time.monotonic() >= deadline:  # nor a listing to tell whether it is gone
+                                    raise ValueError(f"/proc/{name}/status could not be opened ({e!r}), and the "
+                                                     "scan's 10 s ran out") from None
                                 try:
                                     listed = name in os.listdir("/proc")
                                 except OSError as again:
@@ -1906,7 +1914,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # the group and forked a child onto its pid between the zombie's stat and status reads; B3 passed both
             # times). An empty scan counts only when this namespace gave out no pid while it ran (ns_last_pid the
             # same before and after): then every process alive at its end was listed, under the pid it was read by.
-            # The deadline bounds the retries: it is read between scans, so the wait is at most 10 s and one scan
+            # The deadline bounds the retries: it is read between scans, and a record's retries within a scan stop at
+            # it too, so the wait is at most 10 s and one scan, which past it makes no retry and no listing again
             deadline = time.monotonic() + 10
             seen = set()  # every process seen live in the session after the kill: it counts while it lives
             # The first read error any scan met (a process's record, the listing or the counter) is kept to the end: a
@@ -1925,7 +1934,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     before = last_pid()
                 except (OSError, ValueError) as e:
                     before, counter = None, e
-                members, unknown = live_members(child.pid, seen)
+                members, unknown = live_members(child.pid, seen, deadline)
                 seen.update(members)
                 try:
                     settled = before is not None and last_pid() == before
