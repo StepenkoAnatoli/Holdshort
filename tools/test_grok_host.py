@@ -2494,6 +2494,46 @@ class BreakTest46fa979(GPTReview6067c87):
         self.assertIn("Supervised send failed: rc=2", out)
         self.assertNotIn("No request sent", out)
 
+    def test_b2_removing_lock_files_while_a_reservation_is_held_does_not_allow_a_second(self):
+        # H2: the lock was "<ledger>.lock", a file with no data; removing it while held (as stale) let a second
+        # dispatch lock a new one and reserve the same hash. The lock is now on the ledger file itself.
+        import os
+        import threading
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_bt46f_b2")
+        L = self.dir / "b2-ledger.txt"
+        h = "ab" * 32
+        real_scan, scanned, go, res = D._ledger_scan, threading.Event(), threading.Event(), {}
+
+        def scan(path, *a, **k):
+            r = real_scan(path, *a, **k)
+            if threading.current_thread().name == "A" and path == L and not scanned.is_set():
+                scanned.set()
+                go.wait(20)
+            return r
+        with mock.patch.object(D, "_ledger_scan", scan):
+            a = threading.Thread(target=lambda: res.__setitem__("A", D._reserve(L, h)), name="A")
+            a.start()
+            self.assertTrue(scanned.wait(20))
+            for stale in self.dir.glob("b2-ledger.txt*.lock"):  # a cleanup removes every lock file it finds
+                os.unlink(stale)
+            b = threading.Thread(target=lambda: res.__setitem__("B", D._reserve(L, h)), name="B")
+            b.start()
+            b.join(1)
+            self.assertTrue(b.is_alive(), "the second reservation must wait for the first")
+            go.set()
+            a.join(20)
+            b.join(20)
+        self.assertEqual((res.get("A"), res.get("B")), (True, False))
+        self.assertEqual(L.read_text().split(), [h])
+
+    def test_b2b_a_ledger_that_is_not_a_regular_file_is_refused_at_the_lock(self):
+        D = _load(DISPATCH, "grok_dispatch_bt46f_b2b")
+        d = self.dir / "b2b-dir"
+        d.mkdir()
+        with self.assertRaises(OSError):
+            D._reserve(d, "ab" * 32)
+
     # end of BreakTest46fa979
 
 

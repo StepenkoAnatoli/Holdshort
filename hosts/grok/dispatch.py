@@ -60,6 +60,7 @@ O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
 LEDGER_LINE_MAX = 1024
+LOCK_ATTEMPTS = 8
 # Capacity (GPT on 8734a32 and eb817e9): every reservation is a durable line in the ledger, and each later writes
 # at most one "issued" and one "consumed" line to the auth ledger. _reserve() counts, under both writer locks,
 # the bytes still owed to earlier reservations (reserved but not issued: issued + consumed; issued but not
@@ -275,13 +276,31 @@ def _flocked(path: Path):
         import fcntl
     except ImportError as exc:
         raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
-    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    # The lock is on the ledger file itself, not on a separate "<ledger>.lock" (break test of 46fa979): a lock file
+    # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
+    # the same hash. After the flock the path must still name the locked file (it may have been rotated between
+    # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
+    for _ in range(LOCK_ATTEMPTS):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"ledger {path.name} is not a regular file; refusing")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                now = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                now = None
+            if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                return
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    raise OSError(f"ledger {path.name} kept being replaced while it was locked; refusing")
 
 
 def _ledger_entry(raw: bytes, path: Path) -> list[str]:
