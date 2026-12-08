@@ -874,9 +874,24 @@ class SupervisorPreflight(unittest.TestCase):
                 pass
             p.returncode = None  # make wait() ask Windows again, with the longest timeout
             self.assertEqual(p.wait(timeout=bound + he.GRACE_S), 0)
-            with self.assertRaises(OverflowError):  # 2**32 milliseconds: the limit is real here
-                p.returncode = None
-                p.wait(timeout=4294967.296)
+            # beyond the limit the wait is not honoured: for a process still running, a wait of 2**32 milliseconds is
+            # refused (OverflowError) or ends at once (TimeoutExpired: the count wraps), where an honoured one would
+            # block for 49.7 days. CI's Windows runner did not refuse the value (run 48028514355 on 6ec6bbb).
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            box = {}
+
+            def over():
+                try:
+                    live.wait(timeout=4294967.296)
+                    box["r"] = "returned"
+                except Exception as e:  # recorded, asserted below
+                    box["r"] = type(e).__name__
+            th = threading.Thread(target=over, daemon=True)
+            th.start()
+            th.join(15)
+            live.kill()
+            live.wait()
+            self.assertIn(box.get("r"), ("OverflowError", "TimeoutExpired"), "a wait beyond the limit was honoured")
         r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
                          "--timeout", str(bound + 1), cmd=[sys.executable, "-c", "pass"])
         self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
