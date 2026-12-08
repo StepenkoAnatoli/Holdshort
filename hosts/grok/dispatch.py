@@ -275,7 +275,7 @@ def _canon(obj) -> bytes:
 
 
 @contextlib.contextmanager
-def _flocked(path: Path):
+def _flocked(path: Path, distinct_from: int | None = None):
     try:
         import fcntl
     except ImportError as exc:
@@ -284,6 +284,9 @@ def _flocked(path: Path):
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
     # the same hash. After the flock the path must still name the locked file (it may have been rotated between
     # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
+    # distinct_from: a descriptor this process already holds locked. The file opened here must not be that file under
+    # another name (a hard link): a second open file description would wait forever for the flock this process holds
+    # through the first (GPT on 1d5ac28, F2), so that is refused before the flock.
     for _ in range(LOCK_ATTEMPTS):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
         try:
@@ -291,6 +294,11 @@ def _flocked(path: Path):
             prob = _ledger_file_problem(st, path)
             if prob:
                 raise OSError(prob)
+            if distinct_from is not None:
+                held = os.fstat(distinct_from)
+                if (held.st_dev, held.st_ino) == (st.st_dev, st.st_ino):
+                    raise OSError(f"ledger {path.name} is the same file as the ledger locked with it (another name for "
+                                  "it); refusing")
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 now = os.stat(path, follow_symlinks=False)
@@ -419,7 +427,7 @@ def _reserve(path: Path, h: str) -> bool:
     reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
     when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
     started."""
-    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path)) as auth_fd:
+    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path), distinct_from=ledger_fd) as auth_fd:
         # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
         # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
         # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over

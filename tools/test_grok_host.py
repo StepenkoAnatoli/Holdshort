@@ -2763,7 +2763,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
 
 class GPTReview7da420c(OwnerDecisions46fa979):
-    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4) and 1d5ac28 (Convos #75: q5)."""
+    """GPT's reviews of 7da420c (Convos #71: q1, q2), d081534 (Convos #73: q3, q4) and 1d5ac28 (Convos #75: q5, q6)."""
 
     def assert_refused_before_reservation(self, out, rc, t, h, st, expect):
         self.assertFalse(t.is_alive())
@@ -2879,6 +2879,43 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertEqual(rc, 0, out)
         self.assertEqual(other.read_bytes(), b"another file\n")
         self.assertEqual(len(self.mock.requests()), 1)
+
+    def test_q6_a_ledger_and_auth_ledger_that_are_one_file_are_refused_promptly(self):
+        # GPT on 1d5ac28, F2: with the auth ledger a hard link to the ledger, the second open (another open file
+        # description) waited forever for the flock this process already held through the first
+        import os
+        import threading
+        D = _load(DISPATCH, "grok_dispatch_gpt_1d5_q6")
+        ledger = self.dir / "q6-ledger.txt"
+        fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        try:
+            os.link(ledger, ledger.with_name(ledger.name + ".auth"))
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        box = {}
+
+        def go():
+            try:
+                box["r"] = D._reserve(ledger, "a" * 64)
+            except OSError as e:
+                box["e"] = e
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(10)
+        self.assertFalse(th.is_alive(), "the second lock waited on this process's own")
+        self.assertIn("is the same file as", str(box.get("e")))
+        self.assertEqual(ledger.read_bytes(), b"")
+        # end to end, with the run's own ledger
+        brief = self.own_brief("q6")
+        h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+        fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+        os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief))
+        self.assert_refused_before_reservation(out, rc, t, h, self.dir / "st", "is the same file as")
+        self.assertEqual(self.ledger.read_bytes(), b"")
+        self.assertEqual(self.mock.requests(), [])
 
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
