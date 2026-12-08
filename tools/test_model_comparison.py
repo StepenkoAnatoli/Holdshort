@@ -1345,6 +1345,49 @@ class RunnerReview(Temp):
         with self.assertRaises(rn.RunRefused):
             rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
 
+    def _work_tree_only_git_dir_names(self, raw: bytes) -> tuple[Path, Path]:
+        """tmp/<raw>/home with a priv directory, and a bare repository whose core.worktree is that home: only
+        GIT_DIR makes it a work tree, so the guard has to ask git (`rev-parse --show-toplevel`)."""
+        if shutil.which("git") is None:
+            self.skipTest("git is not installed")
+        try:
+            home = self.tmp / os.fsdecode(raw) / "home"
+            (home / "priv").mkdir(parents=True)
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
+        bare = self.tmp / "dotfiles.git"
+        clean = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+        import subprocess
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=clean)
+        for name, value in (("core.bare", "false"), ("core.worktree", str(home))):
+            subprocess.run(["git", "--git-dir", str(bare), "config", name, value], check=True, env=clean)
+        rn._GIT_CHECKED.clear()
+        return home, bare
+
+    # git writes the work tree's path as raw bytes. _git_toplevel read it with the locale codec and strict errors,
+    # so a work tree whose path is not UTF-8 (b"r\xe9po", a Latin-1 e-acute; any locale) raised UnicodeDecodeError
+    # out of guard_private_dir instead of refusing the private directory inside it.
+    def test_a_git_dir_work_tree_whose_path_is_not_utf8_refuses(self):
+        home, bare = self._work_tree_only_git_dir_names(b"r\xe9po")
+        with self.assertRaises(rn.RunRefused):
+            rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
+
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 path such as
+    # "répo" is not ASCII, and the same decode crashed the guard there. The child runs in that locale whatever
+    # this one is.
+    def test_a_git_dir_work_tree_with_a_non_ascii_path_refuses_in_an_ascii_locale(self):
+        home, bare = self._work_tree_only_git_dir_names("r\u00e9po".encode("utf-8"))
+        child = ("import sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+                 "import comparison_runner as rn\n"
+                 "try:\n    rn.guard_private_dir(Path(sys.argv[2]), {'GIT_DIR': sys.argv[3]})\n"
+                 "except rn.RunRefused:\n    print('refused')\nelse:\n    print('allowed')\n")
+        env = dict(os.environ, LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+        env.pop("PYTHONIOENCODING", None)
+        import subprocess
+        r = subprocess.run([sys.executable, "-c", child, str(TOOLS), str(home / "priv"), str(bare)],
+                           capture_output=True, timeout=120, env=env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, b"refused"), r.stderr)
+
     def test_a_deleted_run_dir_rerun_is_charged_again(self):
         fx = self.openai_only()
         fx.write_record("openai", max_calls=11)
