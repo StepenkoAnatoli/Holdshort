@@ -2069,14 +2069,28 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         out["probe_cleanup_refused"] = f"its probe child ended with {rc}, but {refused}: what it left may run on"
         print(json.dumps(out))
         sys.exit(0)
-    # The cleanup under test is the subreaper's: without one, _terminate_posix and _cleanup_after_exit take the path
-    # that needs no scan, which cannot clean up after a command it had to reap, and report "failed". So the case
-    # requires one, as a prerequisite: an outer policy that refused PR_SET_CHILD_SUBREAPER, or that answered the
-    # 8192-byte reads host_execution makes of /proc with EAGAIN or EIO (so that it took /proc for another PID
-    # namespace's), made B3 fail where it should skip (the break test of 652c581, H1 and H3). The runner checks this
-    # after what the probe showed of the filter, which still fails B3 on its own
+    # The cleanup under test is the subreaper's, and it shows an empty tree only on the kernel's answer that the case
+    # has no child (waitid with P_ALL: host_execution._has_children). Without a subreaper, _terminate_posix and
+    # _cleanup_after_exit take the path that needs no scan, which cannot clean up after a command it had to reap, and
+    # report "failed". So the case requires both, as prerequisites, and is unusable without either. An outer policy
+    # that refused PR_SET_CHILD_SUBREAPER, or that answered the 8192-byte reads host_execution makes of /proc with
+    # EAGAIN or EIO (so that it took /proc for another PID namespace's), made B3 fail where it should skip (the break
+    # test of 652c581, H1 and H3). So did one that refused waitid with P_ALL: _has_children's PermissionError ended the
+    # case, and B3 failed "1 != 0"; one that answered it with 0 made the cleanup report "failed" (the break test of
+    # 29e724b, H2). Here both children are reaped and none is started yet, so the kernel's answer is "no child"
+    # (ECHILD). The runner checks this after what the probe showed of the filter, which still fails B3 on its own
     if not he._become_subreaper():
-        out["no_subreaper"] = he._why_no_subreaper()
+        out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
+    else:
+        try:
+            os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            out["cleanup_unusable"] = ("waitid with P_ALL answered that it has a child, though both of its children "
+                                       "are reaped and none is started yet")
+        except ChildProcessError:  # ECHILD: no child, as expected
+            pass
+        except OSError as e:
+            out["cleanup_unusable"] = f"waitid with P_ALL, whose answer the cleanup rests on, was refused ({e!r})"
+    if "cleanup_unusable" in out:
         print(json.dumps(out))
         sys.exit(0)
     # The cleanup's commands get none of case()'s pipes: a `true` found first on PATH, in a directory a child could
@@ -2634,9 +2648,10 @@ class GroupIdReuse(unittest.TestCase):
                    f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
                    f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
                    f"refuse or handle pidfd_send_signal before seccomp: {r}")
-               # and the case a subreaper, whose cleanup B3 checks (the break test of 652c581, H1 and H3)
-               or (r.get("no_subreaper")
-                   and f"B3's case could not become a subreaper, whose cleanup B3 checks: {r['no_subreaper']}: {r}"))
+               # and the cleanup's own prerequisites: a subreaper, and the kernel's answer on the case's children (the
+               # break tests of 652c581, H1 and H3, and of 29e724b, H2)
+               or (r.get("cleanup_unusable")
+                   and f"B3's case cannot run the cleanup B3 checks: {r['cleanup_unusable']}: {r}"))
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
