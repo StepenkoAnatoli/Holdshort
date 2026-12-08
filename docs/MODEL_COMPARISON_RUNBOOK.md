@@ -306,7 +306,11 @@ over-list cost, so its unsettled reservation holds the OpenRouter allowance at
 once rather than after the stale window. A readable journal counts as trusted
 only if every row is a journal record (an object with a string `event`, and a
 string `cell_id` on a start or end); one row that is not makes recovery
-unavailable, never "no end recorded".
+unavailable, never "no end recorded". The run's own journal and the ledger are checked
+the same way as they are loaded: a row that is not a journal record, or a
+ledger line that is not a ledger record (an int call count, finite non-negative
+dollars), refuses the resume or the reservation and names its line, and is kept
+as found.
 
 The residual risk is an auxiliary charge the reservation does not model (a
 plugin that ran despite the statement, say). Nothing bounds it before the call:

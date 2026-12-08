@@ -457,10 +457,14 @@ class Journal:
         events = []
         for number, line in enumerate(text.splitlines(), 1):
             try:
-                events.append(json.loads(line))
+                event = json.loads(line)
             except ValueError:
                 raise RunRefused(f"run journal line {number} is corrupt; it is kept as found and the run "
                                  "cannot resume") from None
+            if not _journal_record(event):  # before anything reads it (GPT round 12 of #195, F2)
+                raise RunRefused(f"run journal line {number} is not a journal record; it is kept as found and the "
+                                 "run cannot resume")
+            events.append(event)
         self.events = events
 
     @contextlib.contextmanager
@@ -539,6 +543,9 @@ class AuthorizationLedger:
             except ValueError:
                 raise RunRefused(f"authorization ledger {self.path.name} line {number} is corrupt; it is kept "
                                  "as found and no further call is charged to this authorization") from None
+            if not _ledger_record(event):  # before the totals read it (GPT round 12 of #195, F2)
+                raise RunRefused(f"authorization ledger {self.path.name} line {number} is not a ledger record; it "
+                                 "is kept as found and no further call is charged to this authorization")
             if {k: event.get(k) for k in self.identity} != self.identity:
                 raise RunRefused(f"authorization ledger {self.path.name} line {number} names another "
                                  "authorization")
@@ -781,10 +788,80 @@ def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float
 
 
 def _journal_record(event) -> bool:
-    """A row a journal can hold: an object with a string event; a start or end also names its cell by a string."""
+    """A row a journal can hold: an object with a string event. A start or end also names its cell by a string;
+    a start carries its cell and reservation objects, an end a spend object or none, and a run-start its manifest
+    digest, mode and start time as strings."""
     if not isinstance(event, dict) or type(event.get("event")) is not str:
         return False
-    return event["event"] not in ("start", "end") or type(event.get("cell_id")) is str
+    kind = event["event"]
+    if kind in ("start", "end") and type(event.get("cell_id")) is not str:
+        return False
+    if kind == "start":
+        return isinstance(event.get("cell"), dict) and isinstance(event.get("reservation"), dict)
+    if kind == "end":
+        spend = event.get("spend")
+        if type(event.get("sequence")) is not int:
+            return False
+        if spend is None:
+            return True
+        if not isinstance(spend, dict):
+            return False
+        usd = spend.get("usd")
+        try:
+            usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
+        except OverflowError:
+            usd_ok = False
+        return usd_ok and all(spend.get(k) is None or (type(spend.get(k)) is int and spend[k] >= 0)
+                              for k in ("input_tokens", "output_tokens"))
+    if kind == "run-start":
+        return all(type(event.get(k)) is str for k in ("manifest_sha256", "mode", "started_at"))
+    return True
+
+
+def _ledger_record(event) -> bool:
+    """A line a ledger can hold: an object with a string event; a reserve or settle has an int call count and a
+    finite non-negative dollar figure, or none."""
+    if not isinstance(event, dict) or type(event.get("event")) is not str:
+        return False
+    if event["event"] in ("reserve", "settle"):
+        usd = event.get("usd")
+        try:
+            usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
+        except OverflowError:
+            usd_ok = False
+        return type(event.get("calls")) is int and event["calls"] >= 0 and usd_ok
+    return True
+
+
+# The journal keeps at most this many characters of a cell's reason. A refusal puts its guidance first and its
+# variable context (run, profile and cell ids) last, and only the context is shortened (GPT round 12 of #195, F1).
+REASON_LIMIT = 300
+
+
+def _fit(guidance: str, context: str) -> str:
+    room = REASON_LIMIT - len(guidance)
+    if len(context) > room:
+        context = context[:max(room - 1, 0)] + "…"
+    return guidance + context
+
+
+def hold_refusal(provider: str, hold: dict) -> str:
+    """The refusal of a reservation while the authorization's allowance is held."""
+    remedy = ("a cost hold: reconcile with the provider's activity log, then re-approve the authorization (a new "
+              "approved_at)" if hold["durable"] else
+              f"recomputed each reservation; {hold['clears']}, else reconcile and re-approve")
+    return _fit(f"{provider} allowance on hold, nothing more charged ({remedy}). Cause: ", hold["why"])
+
+
+def provider_stop_reason(provider: str, stopped: dict, check) -> str:
+    """Why a provider is stopped for the run: a shared-allowance cost check, or an early HTTP refusal."""
+    if check in SHARED_ALLOWANCE_STOPS:
+        return _fit(f"{provider} reported {ROUTER_COST_STOPS[check]}; its profiles share the key and the "
+                    "authorization's allowance, so the provider is stopped pending reconciliation and this cell was "
+                    "not sent. On: ", str(stopped.get("cell_id")))
+    return _fit(f"{provider} returned HTTP {stopped.get('http_status')} before any of its cells was answered (a "
+                "rejected key, missing credit or access); the provider is stopped for this run and this cell was not "
+                "sent. On: ", str(stopped.get("cell_id")))
 
 
 def _well_formed_end(end) -> bool:
@@ -1083,7 +1160,7 @@ class Runner:
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
-                 "reason": None if reason is None else str(reason)[:300]}
+                 "reason": None if reason is None else str(reason)[:REASON_LIMIT]}
         self.journal.append(event)
         return event
 
@@ -1444,8 +1521,8 @@ class Runner:
         else:
             why = (f"returned HTTP {stopped['http_status']} before any of its cells was answered (a bad or "
                    "unsupported model id, a malformed request, or a rate limit or exhausted quota)")
-        return (f"{profile_id} {why} on {stopped['cell_id']}; the profile is stopped for this run and this cell "
-                "was not sent")
+        return _fit(f"the profile is stopped for this run and this cell was not sent: it {why}. Profile, then cell: ",
+                    f"{profile_id} on {stopped.get('cell_id')}")
 
     def _run_cells(self, ends, totals, run_start) -> None:
         stop = None
@@ -1464,16 +1541,8 @@ class Runner:
                 continue
             stopped = self._provider_stops().get(profile["provider"])
             if stopped is not None:
-                check = self._cost_check_of(stopped)
-                if check in SHARED_ALLOWANCE_STOPS:
-                    why = (f"{profile['provider']} reported {ROUTER_COST_STOPS[check]} on {stopped['cell_id']}; its "
-                           "profiles share the key and the authorization's allowance, so the provider is stopped "
-                           "pending reconciliation and this cell was not sent")
-                else:
-                    why = (f"{profile['provider']} returned HTTP {stopped['http_status']} on {stopped['cell_id']} "
-                           "before any of its cells was answered (a rejected key, missing credit or access); the "
-                           "provider is stopped for this run and this cell was not sent")
-                self._end(base, "refused", "provider-stopped", why)
+                self._end(base, "refused", "provider-stopped",
+                          provider_stop_reason(profile["provider"], stopped, self._cost_check_of(stopped)))
                 continue
             profile_stop = self._profile_stops().get(profile["profile_id"])
             if profile_stop is not None:
@@ -1546,14 +1615,7 @@ class Runner:
                               f"the authorization no longer passed when the spend ledger was locked: {error}")
                     continue
                 if spent is not None and spent.get("hold"):
-                    hold = spent["hold"]
-                    remedy = ("a cost hold: reconcile with the provider's activity log, then re-approve the "
-                              "authorization (a new approved_at)" if hold["durable"] else
-                              f"recomputed each reservation; {hold['clears']}, else reconcile and re-approve")
-                    # kept within the 300 characters the journal keeps of a reason
-                    self._end(base, "refused", "authorization-hold",
-                              f"{profile['provider']} allowance on hold, nothing more charged: {hold['why']} "
-                              f"({remedy})")
+                    self._end(base, "refused", "authorization-hold", hold_refusal(profile["provider"], spent["hold"]))
                     continue
                 if spent is not None:
                     self._end(base, "refused", "authorization-allowance",

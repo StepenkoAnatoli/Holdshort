@@ -1005,6 +1005,88 @@ class OpenRouterRun(Temp):
         self.assertIn("re-approve", held["reason"])
         self.assertNotIn("clears once", held["reason"])
 
+    LONG_RUN = "r" + "1" * 79                 # the longest valid run id (80 characters)
+    LONG_PROFILE = "p" + "2" * 99              # the longest valid profile id (100 characters)
+
+    def test_a_refusal_keeps_its_whole_remedy_at_the_longest_ids(self):
+        """Every refusal that goes through the 300-character cap keeps its guidance whole: the variable context
+        (run, profile and cell ids) is what gets shortened (GPT round 12 of #195, F1)."""
+        cell = f"{self.LONG_RUN}--{self.LONG_PROFILE}--canonical--r10"
+        holds = [{"why": f"{cell} reported unknown cost", "durable": True},
+                 {"why": f"{cell} is unsettled and its run's journal could not be read or trusted", "durable": False,
+                  "clears": "clears once that journal reads and reconciles"},
+                 {"why": f"{cell} was reserved and has no journaled end (its run stopped mid-call)", "durable": False,
+                  "clears": "clears once that run resumes and settles it"}]
+        for hold in holds:
+            text = rn.hold_refusal("openrouter", hold)
+            self.assertLessEqual(len(text), rn.REASON_LIMIT)
+            remedy = ("reconcile with the provider's activity log, then re-approve the authorization (a new "
+                      "approved_at)" if hold["durable"] else f"{hold['clears']}, else reconcile and re-approve")
+            self.assertIn(remedy, text)
+        for check in ("unknown", "over-list"):
+            text = rn.provider_stop_reason("openrouter", {"cell_id": cell, "provider_cost_check": check}, check)
+            self.assertLessEqual(len(text), rn.REASON_LIMIT)
+            self.assertIn("stopped pending reconciliation and this cell was not sent", text)
+            self.assertIn(rn.ROUTER_COST_STOPS[check], text)
+        text = rn.provider_stop_reason("openrouter", {"cell_id": cell, "http_status": 402}, None)
+        self.assertLessEqual(len(text), rn.REASON_LIMIT)
+        self.assertIn("the provider is stopped for this run and this cell was not sent", text)
+        for stopped in ({"identity_check": "mismatch"}, {"provider_cost_check": "over-list"},
+                        {"provider_cost_check": "over-ceiling"}, {"provider_cost_check": "unknown"},
+                        {"http_status": 404}):
+            text = rn.Runner._profile_stop_reason(self.LONG_PROFILE, {**stopped, "cell_id": cell})
+            self.assertLessEqual(len(text), rn.REASON_LIMIT)
+            self.assertIn("the profile is stopped for this run and this cell was not sent", text)
+
+    def test_a_hold_refused_at_the_longest_ids_keeps_its_remedy(self):
+        """The same, through a run: an unreadable journal's hold with an 80-character run id and a 100-character
+        profile id (GPT round 12 of #195, F1)."""
+        fx = build(self, profiles=[or_profile(self.LONG_PROFILE, row="or-luna")])
+        self.crash_mid_call(fx, self.LONG_RUN)
+
+        def unreadable(runner, run_id):
+            raise OSError("transient")
+        with mock.patch.object(rn.Runner, "_read_other_journal", unreadable):
+            fx.runner(run_id="r" + "2" * 79).run()
+        reason = fx.cells()[0]["reason"]
+        self.assertIn("clears once that journal reads and reconciles, else reconcile and re-approve", reason)
+
+    def test_a_row_that_is_not_a_journal_record_refuses_the_resume_with_its_line(self):
+        """This run's own journal is validated row by row when it is loaded, so a resume over a row that is not a
+        journal record refuses with the line number instead of failing on it later (GPT round 12 of #195, F2)."""
+        for bad in (None, [], "x", 3, {}, {"event": 7}, {"event": "end"}, {"event": "start", "cell_id": "c"},
+                    {"event": "end", "cell_id": "c", "sequence": 1, "spend": {"usd": "0.5"}},
+                    {"event": "end", "cell_id": "c", "sequence": "1", "spend": None},
+                    {"event": "run-start", "mode": "live"}):
+            with self.subTest(row=repr(bad)):
+                fx = build(self, profiles=[or_profile()])
+                fx.runner(live=False).run()
+                path = fx.private / "mc-test-run" / "journal.jsonl"
+                lines = path.read_text(encoding="utf-8").splitlines()
+                lines.insert(1, json.dumps(bad))
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(rn.RunRefused, "journal line 2"):
+                    fx.runner(live=False).run()
+
+    def test_a_ledger_line_that_is_not_a_ledger_record_refuses_with_its_line(self):
+        """The authorization ledger is validated the same way: a line that is not a ledger record refuses the
+        reservation with its line number rather than failing inside the totals (GPT round 12 of #195, F2)."""
+        for bad in (None, [], "x", {"event": 7}, {"event": "reserve", "calls": "1", "usd": 0.1},
+                    {"event": "settle", "calls": 1, "usd": "0.5"}, {"event": "settle", "calls": 1, "usd": float("inf")}):
+            with self.subTest(row=repr(bad)):
+                fx = build(self, profiles=[or_profile()])
+                fx.runner(run_id="mc-run-a").run()
+                files = list((fx.private / rn.LEDGER_DIR).glob("openrouter-*.jsonl"))
+                first = json.loads(files[0].read_text(encoding="utf-8").splitlines()[0])
+                identity = {k: first[k] for k in ("provider", "manifest_sha256", "approved_at")}
+                row = {**identity, **bad} if isinstance(bad, dict) else bad
+                with open(files[0], "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row) + "\n")
+                count = len(files[0].read_text(encoding="utf-8").splitlines())
+                fx.evidence = fx.evidence.parent / "evidence-b"
+                with self.assertRaisesRegex(rn.RunRefused, f"line {count}"):
+                    fx.runner(run_id="mc-run-b").run()
+
     def test_a_journaled_number_beyond_float_range_is_malformed(self):
         """math.isfinite raises OverflowError on a huge integer; the validator calls such an end malformed (GPT round 9
         of #195, P3)."""
