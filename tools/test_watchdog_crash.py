@@ -526,6 +526,15 @@ After GPT's fortieth reviews of #179 and the break test of #179 at 360fb6d (test
   - the read test requires EFBIG before the end of file: a bound applied only at the end of file passed it (H2)
   - run_bounded's docstring states the made-up EINTR limit, and its subreaper wording and the notes above are made
     exact (GPT's review for the owner)
+
+After GPT's forty-first review of #179 (test code only):
+  - the read test holds the pipe's write end itself and watches each read for an end of file: 64 MiB and then the
+    end of file are read whole, and one byte more is EFBIG with no end of file read. A bound a byte too large passed
+    the test, and the feeder's thread's life did not show that EFBIG came before the end of file (F1, F2)
+  - the asking child (ask_in_child) holds none of case()'s pipes, a refused kill of it is reported, and the wait after
+    SIGKILL is bounded: with waitid answering EINTR and the kill refused, the case ended and the child held case()'s
+    pipes until its 120 s timeout (F3)
+  - no_child_left reads the answer after its 100th reap: exactly 100 ended children made B3 skip (F4)
 """
 from __future__ import annotations
 
@@ -1697,7 +1706,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         its own children are reaped (the break test of 29e724b, H5: it said "only a PID namespace or a cgroup").
         A policy that answers a call CPython retries with a made-up EINTR (waitid, read: PEP 475) makes that call spin:
         the case then ends at case()'s 120 s timeout, and B3 with an error, never a pass (the break test of 360fb6d,
-        H3). Only the cleanup's waitid with P_ALL is asked first in a child given 5 s, so there it is a skip.
+        H3). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and 5 s more,
+        so there it is a skip; a child whose kill is refused, or not seen to take effect, may run on, and the skip says
+        so (GPT's forty-first review).
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
@@ -2125,7 +2136,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # test of 652c581, H1 and H3). So did one that refused waitid with P_ALL: _has_children's PermissionError ended the
     # case, and B3 failed "1 != 0"; one that answered it with 0 made the cleanup report "failed" (the break test of
     # 29e724b, H2). The runner checks this after what the probe showed of the filter, which still fails B3 on its own.
-    # The call is first made by a child of the case's own, which has no child and ends at once, given 5 s: a policy
+    # The call is first made by a child of the case's own, which has no child and ends at once, given 5 s and then
+    # SIGKILL and 5 s more (ask_in_child), a refused kill and a child not seen to end reported, not raised: a policy
     # that ends its caller on that call (SIGSYS, from SECCOMP_RET_TRAP or a kill) ended the case before it could say so
     # (GPT's review of 360fb6d), and one that answers it with a made-up EINTR, which CPython retries without end, held
     # the case until case()'s 120 s timeout (the break test of 360fb6d, H3). Then the case asks itself: both of its
