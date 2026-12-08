@@ -566,6 +566,12 @@ After GPT's forty-fourth review and the break test of #179 at e9c2101 (test code
   - a child not seen to end is said to be so: it was "ended with None" (H4)
   - the child test refuses fstat with EPERM too, and a signal that ends the asking child is said to come during the
     preflight, not from waitid, which it may not have reached (GPT's forty-fourth review, points 4 and 5)
+
+After GPT's forty-fifth review of #179 (test code only):
+  - a wait for the asking child that answers ECHILD sends no signal: the child is no longer the case's, and its pid
+    may name another process; it was sent SIGKILL as after a refused wait (P2)
+  - ended_by's limit is stated as a heuristic, not a bound in wall time, and the preflight test covers late polls: each
+    poll 0.3 s late made the nominal 5 s about 16 s (P3)
 """
 from __future__ import annotations
 
