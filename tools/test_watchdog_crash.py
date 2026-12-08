@@ -2208,26 +2208,37 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             finally:
                 os._exit(code)
 
-        def ended_by(deadline):  # the asker's wait status once it has ended (it is then reaped), or None at DEADLINE
+        def ended_by(seconds):  # the asker's wait status once it has ended (it is then reaped), or None after SECONDS
+            # SECONDS of this process's own polling: a gap of more than 0.1 s between two polls is time this process
+            # did not run (stopped, frozen, in a paused VM) and counts as 0.1 s. Stopped with the asker for 6 s as the
+            # asker started, the case polled first on SIGCONT, took the 5 s as gone, and killed a healthy asker: B3
+            # skipped, 10 of 10 (the break test of e9c2101, H3)
+            waited, last = 0.0, time.monotonic()
             while True:
                 pid, status = os.waitpid(asker, os.WNOHANG)
                 if pid:
                     return status
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                waited, last = waited + min(now - last, 0.1), now
+                if waited >= seconds:
                     return None
                 time.sleep(0.01)
         try:
-            status = ended_by(time.monotonic() + limit)
+            status = ended_by(limit)
             if status is None:
                 why = (f"waitid with P_ALL, whose answer the cleanup rests on, did not return in {limit} s in the "
-                       "child that asked it (a made-up EINTR, which CPython retries, holds it)")
+                       "child that asked it (as when a made-up EINTR, which CPython retries, holds it)")
                 try:
                     os.kill(asker, signal.SIGKILL)
                 except OSError as e:
                     return f"{why}, and the kill of that child was refused ({e!r}): it may run on"
-                if ended_by(time.monotonic() + limit) is None:
+                status = ended_by(limit)
+                if status is None:
                     return f"{why}, and that child was not seen to end within {limit} s of SIGKILL: it may run on"
-                return why
+                if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL:
+                    return why
+                # it ended before SIGKILL reached it, and how it ended counts, as below: the status reaped after the
+                # kill was taken as the kill's, a normal end too (the break test of e9c2101, H3)
         except OSError as e:  # the wait for the asker refused: how it ends cannot be seen
             try:
                 os.kill(asker, signal.SIGKILL)
@@ -3002,10 +3013,14 @@ class GroupIdReuse(unittest.TestCase):
         # Nor does it end early: the child is given the whole limit, and the limit after SIGKILL, before it is killed
         # or reported; deadlines taken as already past passed upper bounds alone (GPT's forty-second review). A refused
         # fork, or a refused wait for the child, is reported too: either ended the case (the break test of e9c2101, H1)
+        # And the limit is this process's own polling time: a stop of it is not counted, and a child that ends normally
+        # before the kill reaches it is not taken as killed (the break test of e9c2101, H3: a 6 s stop as the child
+        # started made B3 skip)
         import types
 
-        def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None):
-            now, kills = [0.0], []  # returns (why, the clock at the end, the kills sent)
+        def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None, stall=0,
+                after_kill=None):  # (why, the clock at the end, the kills sent)
+            now, kills, polls = [0.0], [], []
 
             def fork():
                 if fork_error:
@@ -3016,8 +3031,11 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual((pid, flags), (42, os.WNOHANG), "a wait that blocks, or not the asker's")
                 if wait_error:
                     raise wait_error
+                if not polls:  # STALL s pass before the first poll: this process was stopped with the child
+                    now[0] += stall
+                polls.append(now[0])
                 if kills:
-                    return (42, signal.SIGKILL) if dies else (0, 0)
+                    return after_kill or ((42, signal.SIGKILL) if dies else (0, 0))
                 return answer if now[0] >= answer_at else (0, 0)
 
             def kill(pid, sig):
@@ -3054,6 +3072,13 @@ class GroupIdReuse(unittest.TestCase):
             why, at, kills = ask((42, 0), fork_error=error)  # refused, or no memory for a copy (strict overcommit)
             self.assertIn(f"the child that was to ask waitid with P_ALL could not be started ({error!r})", why or "")
             self.assertEqual((at, kills), (0.0, []))
+        why, at, kills = ask((42, 0), stall=6, answer_at=6.5)  # 6 s stopped, then it answers: not killed
+        self.assertEqual((why, kills), (None, []))
+        self.assertTrue(6.5 <= at < 6.6, at)
+        why, at, kills = ask((0, 0), after_kill=(42, 0))  # it ended normally before SIGKILL reached it
+        self.assertEqual((why, kills), (None, [(42, signal.SIGKILL)]))
+        why, _, _ = ask((0, 0), after_kill=(42, 3 << 8))  # it ended with status 3 before SIGKILL reached it
+        self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
         why, at, kills = ask((42, 0), wait_error=PermissionError(errno.EPERM, "Operation not permitted"))
         self.assertIn("ended could not be seen (its wait was refused: PermissionError", why or "")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
