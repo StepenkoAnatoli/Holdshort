@@ -518,6 +518,8 @@ class F06_Identity(Base):
                 self.assertEqual(r["cost-usd"], r["worst-case-usd"])
                 bp, pp, dp, _ = self.decided()
                 self.used.unlink(missing_ok=True)
+                self.used.with_name(self.used.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                shutil.rmtree(self.dir / "state", ignore_errors=True)  # each case its own watchdog state (#185)
                 rc, rec, _, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=payload))
                 self.assertNotEqual(rc, 0)
                 self.assertEqual(len(rec.calls), 1)
@@ -636,6 +638,8 @@ class F12_IncompleteReply(Base):
                 mutate(doc)
                 bp, pp, dp, _ = self.decided()
                 self.used.unlink(missing_ok=True)
+                self.used.with_name(self.used.name + ".auth").unlink(missing_ok=True)  # #185: the pair
+                shutil.rmtree(self.dir / "state", ignore_errors=True)  # each case its own watchdog state (#185)
                 before = 0.0
                 rc, rec, D, OR = self.dispatch(bp, pp, dp, rec=Recorder(payload=doc))
                 self.assertEqual(len(rec.calls), 1)
@@ -1377,8 +1381,9 @@ class GPT5_ReviewOfE0d53ff(Base):
         # JSONL to a ledger's inode. Every protected file is linked from outside the state directory and given as the log
         aliases = self.dir / "aliases"
         aliases.mkdir(mode=0o700)
+        # #185 (46fa979) locks the replay ledger and its .auth on the files themselves: no .lock files exist to alias
         for i, name in enumerate(("spend.jsonl", "spend.jsonl.head", "spend.jsonl.lock", "decisions-used.txt",
-                                  "decisions-used.txt.lock", "decisions-used.txt.auth", "decisions-used.txt.auth.lock")):
+                                  "decisions-used.txt.auth")):
             with self.subTest(name):
                 self.use_state_root(self.dir / f"root-{i}")  # each case on its own fresh ledgers
                 bp, pp, dp, _ = self.decided()

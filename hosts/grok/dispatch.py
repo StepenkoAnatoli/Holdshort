@@ -53,23 +53,26 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import functools
 import hashlib
 import http.client
 import secrets
 import stat
 import importlib.util
+import inspect
 import ipaddress
 import json
 import math
 import os
+import re
 import sys
 import time
+import types
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DECISION_MAX_BYTES = 64 * 1024
 SOURCE_MAX_BYTES = 64 * 1024
 MIN_COMPLETION_TOKENS = 2000
 MOCK_TIMEOUT_S = 30
@@ -87,16 +90,167 @@ OUTPUT_CONTRACT = (
     "After the blocks, add at most three lines of summary.")
 
 
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+# Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash, or an "issued"/"consumed"
+# record of under 200 bytes. 16 MiB holds about 79,000 dispatches: each takes 212 bytes of the auth ledger (and 65
+# of the ledger). Past either bound the ledger is refused, never read on. The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at
+# most REFUSAL_REASON_MAX characters, so the parent reads both back within explicit limits.
+LEDGER_MAX_BYTES = 16 * 1024 * 1024
+LEDGER_LINE_MAX = 1024
+LOCK_ATTEMPTS = 8
+HEX32 = re.compile(r"[0-9a-f]{32}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+# Capacity (GPT on 8734a32 and eb817e9; break test of 46fa979): every reservation is a durable line in the ledger,
+# and each later writes at most one "issued" and one "consumed" line to the auth ledger. _reserve() matches, under
+# both writer locks, each reservation to its issued record and each issued nonce to its consumed record, counts
+# the bytes still owed (reserved but not issued: issued + consumed; issued but not consumed: consumed) and admits a
+# new one only if the auth ledger plus all of that plus its own lines stays within LEDGER_MAX_BYTES. An auth
+# ledger with a record that matches nothing in the ledger is refused. So a dispatch once reserved never fails for room. A reservation that never completes
+# (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
+ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
+CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
+RESPONSE_MAX_BYTES = 1024 * 1024
+REFUSAL_REASON_MAX = 4096
+REFUSAL_MAX_BYTES = 64 * 1024
+
+
+def _positive_int(value) -> bool:
+    return type(value) is int and value > 0
+
+
+def _exception_type(value) -> bool:
+    return isinstance(value, type) and issubclass(value, Exception)
+
+
+CALL_LAYERS_MAX = 64
+
+
+def _call_layers(value):
+    """Every object calling value goes through: value, then (in any order and nesting) a functools.partial's func,
+    a __wrapped__ (functools.wraps), a bound method's __func__, a functools.partialmethod's func (also reached from
+    the unbound method it creates, and from a __call__ that is one), and the __call__ its type defines in Python for any
+    object that is not a class (a functools.partial subclass included: GPT on bde1039). A class is a layer but is
+    not walked into. None for a cycle or more than CALL_LAYERS_MAX layers (GPT on 8734a32)."""
+    # Depth-first with "active" (on the current path) and "done" (fully walked) sets (GPT on eb817e9): a layer
+    # reached twice, such as a partial whose .func and .__wrapped__ are the same function, is walked once; only a
+    # layer that reaches itself again while still active is a cycle. Every layer is kept alive in `layers`, so
+    # its id() stays unique during the walk.
+    layers, active, done = [], set(), set()
+
+    def inner(v) -> list:
+        found = []
+        if isinstance(v, functools.partial):
+            found.append(v.func)
+        if inspect.ismethod(v):
+            found.append(v.__func__)
+        if inspect.getattr_static(v, "__wrapped__", None) is not None:
+            found.append(getattr(v, "__wrapped__"))
+        if isinstance(v, functools.partialmethod):
+            found.append(v.func)
+        # the unbound method functools makes for a partialmethod points back to it (named _partialmethod before 3.13,
+        # __partialmethod__ from 3.13); before 3.13, inspect does not see through it (GPT on 6067c87)
+        for marker in ("__partialmethod__", "_partialmethod"):
+            pm = inspect.getattr_static(v, marker, None)
+            if isinstance(pm, functools.partialmethod):
+                found.append(pm.func)
+        if not isinstance(v, type):
+            call = inspect.getattr_static(type(v), "__call__", None)
+            # a __call__ written in Python (or a class assigned as __call__); not a builtin slot such as
+            # function.__call__ or functools.partial.__call__ (read statically, these are wrapper descriptors)
+            if isinstance(call, functools.partialmethod):  # walk the function it invokes, not only its wrapper
+                found.append(call.func)
+            if call is not None and not isinstance(call, (types.WrapperDescriptorType, types.MethodWrapperType)):
+                found.append(getattr(type(v), "__call__"))
+        return [x for x in found if x is not None]
+
+    def walk(v) -> bool:
+        if id(v) in done:
+            return True
+        if id(v) in active or len(layers) >= CALL_LAYERS_MAX:  # a cycle, or too many layers
+            return False
+        active.add(id(v))
+        layers.append(v)
+        if not all(walk(x) for x in inner(v)):
+            return False
+        active.discard(id(v))
+        done.add(id(v))
+        return True
+    return layers if walk(value) else None
+
+
+def _synchronous(value) -> bool:
+    """False unless calling value runs a synchronous function at every layer (GPT on 7e9564d, 8734a32 and bde1039):
+    False for an async def, generator or async generator function at any layer _call_layers() finds, for a class at
+    any layer (calling it constructs an instance: partial(cls), a wraps chain or a __call__ that reaches a class),
+    and for layers that cycle or nest past CALL_LAYERS_MAX. A wrapper that hides an async function without
+    __wrapped__ cannot be seen here; the siblings are trusted code of this checkout, and this check is for
+    versions, not for disguise."""
+    layers = _call_layers(value)
+    if layers is None:
+        return False
+    return not any(isinstance(t, type) or inspect.iscoroutinefunction(t) or inspect.isgeneratorfunction(t)
+                   or inspect.isasyncgenfunction(t) for t in layers)
+
+
+def _accepts(*args, **kwargs):
+    """A check that a value is a synchronous callable that takes the arguments dispatch.py passes it. A class is
+    not accepted (GPT on eb817e9): calling it constructs an instance, and the helper contracts are functions whose
+    results dispatch uses (a supervise class would make its "exit code" an object)."""
+    def check(value) -> bool:
+        if isinstance(value, type) or not callable(value) or not _synchronous(value):
+            return False
+        try:
+            inspect.signature(value).bind(*args, **kwargs)
+        except (TypeError, ValueError):  # ValueError: no signature to check
+            return False
+        return True
+    return check
+
+
+# What dispatch.py uses from each sibling, and how: a sibling of another version is refused at load, inside the
+# refusal path, not met later as an AttributeError or a TypeError (H3 added br.DECISION_MAX_BYTES; GPT on bfd78ba
+# and 9d89e01). This checks the interface, not the behaviour: a sibling is still trusted code of this checkout.
+NEEDS = {
+    "route.py": {"load_host_policy": ("a synchronous function of (path)", _accepts(None)),
+                 "supervise": ("a synchronous function of (command, task_id, state, timeout)", _accepts(None, None, None, None)),
+                 "POLICY_MAX_BYTES": ("a positive int", _positive_int)},
+    "brief_route.py": {"BriefError": ("an Exception subclass", _exception_type),
+                       "BRIEF_MAX_BYTES": ("a positive int", _positive_int),
+                       "DECISION_MAX_BYTES": ("a positive int", _positive_int),
+                       "binding_hash": ("a synchronous function of (brief, policy, decision)", _accepts(None, None, None)),
+                       "canonical": ("a synchronous function of (value)", _accepts(None)),
+                       "decide": ("a synchronous function of (brief, policy) and of (brief, policy, now=)",
+                                  lambda v: _accepts(None, None)(v) and _accepts(None, None, now=None)(v)),
+                       "load_brief": ("a synchronous function of (path)", _accepts(None)),
+                       "load_json_bounded": ("a synchronous function of (path, what, max_bytes)", _accepts(None, None, None))},
+}
+
+
 _MODULES: dict = {}
 
 
 def _load(name: str, file: str):
-    if name not in _MODULES:
+    """Load a sibling module once per (name, path): real mode and its tests share one loaded module of each sibling
+    (#187: the transport's OPENER_FACTORY, a test's supervise), and a sibling at another path (#185's tests point HERE
+    at a modified copy) is loaded afresh and checked. Any failure (ImportError, SyntaxError, an error or SystemExit raised while it runs,
+    a module without what NEEDS lists, or with it in another shape) is an OSError, so the parent and the child refuse through their existing
+    OSError paths instead of a traceback or a silent exit. KeyboardInterrupt is not caught: an interrupt stays one."""
+    key = (name, str(HERE / file))
+    if key in _MODULES:
+        return _MODULES[key]
+    try:
         spec = importlib.util.spec_from_file_location(name, HERE / file)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        _MODULES[name] = module
-    return _MODULES[name]
+        unusable = [f"it lacks {attr}" if not hasattr(module, attr) else f"{attr} is not {want}"
+                    for attr, (want, ok) in NEEDS.get(file, {}).items()
+                    if not hasattr(module, attr) or not ok(getattr(module, attr))]
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - re-raised as the one type both callers handle
+        raise OSError(f"cannot load {file}: {type(exc).__name__}: {exc}") from exc
+    if unusable:
+        raise OSError(f"cannot load {file}: {'; '.join(unusable)} (a version this dispatcher cannot use)")
+    _MODULES[key] = module
+    return module
 
 
 def shown(text) -> str:
@@ -132,49 +286,229 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _file_sha(path: Path, what: str, limit: int) -> str:
+    """sha256 of the regular file at path, read as brief_route and route.py read it: O_NONBLOCK (a FIFO swapped in
+    does not block the open), the descriptor's own fstat(), and never more than limit + 1 bytes. Anything else is
+    an OSError, which both callers turn into a refusal (GPT on 9d89e01: these reads were unbounded)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{what} is not a regular file: {path}")
+        digest, left = hashlib.sha256(), limit + 1
+        while left:
+            chunk = os.read(fd, min(left, 1 << 16))
+            if not chunk:
+                break
+            digest.update(chunk)
+            left -= len(chunk)
+        if not left:
+            raise OSError(f"{what} exceeds {limit} bytes: {path}")
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _file_shas(args) -> tuple[str, str]:
+    """The brief's and the policy's file hashes, each within its loader's bound."""
+    route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
+    return (_file_sha(args.brief, "brief", br.BRIEF_MAX_BYTES),
+            _file_sha(args.policy, "policy", route.POLICY_MAX_BYTES))
+
+
+def _canon(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 @contextlib.contextmanager
 def _flocked(path: Path):
     try:
         import fcntl
     except ImportError as exc:
         raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
-    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    # The lock is on the ledger file itself, not on a separate "<ledger>.lock" (break test of 46fa979): a lock file
+    # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
+    # the same hash. After the flock the path must still name the locked file (it may have been rotated between
+    # the open and the flock); otherwise the lock is dropped and taken again on the file the path now names.
+    for _ in range(LOCK_ATTEMPTS):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            prob = _ledger_file_problem(st, path)
+            if prob:
+                raise OSError(prob)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                now = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                now = None
+            if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+                try:
+                    yield fd  # the verified, locked file: scan and append through it, never by name (GPT on 8a875d0)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                return
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    raise OSError(f"ledger {path.name} kept being replaced while it was locked; refusing")
+
+
+def _ledger_file_problem(st, path: Path):
+    """Why a ledger (or auth ledger) file is not trusted, or None (break test of 46fa979, H5): it must be a regular
+    file of this user that group and others cannot write, the same rule _read_private applies to the hand-off
+    files. Another user who owns or can write it could truncate it (a replay) or plant records."""
+    if not stat.S_ISREG(st.st_mode):
+        return f"ledger {path.name} is not a regular file; refusing"
+    if (hasattr(os, "getuid") and st.st_uid != os.getuid()) or st.st_mode & 0o022:
+        return (f"ledger {path.name} is not this user's own file, or group or others can write it (owner uid "
+                f"{st.st_uid}, mode {stat.S_IMODE(st.st_mode):o}); refusing")
+    return None
+
+
+def _ledger_entry(raw: bytes, path: Path) -> list[str]:
+    if len(raw) > LEDGER_LINE_MAX:
+        raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        return raw.decode("utf-8").split()
+    except UnicodeDecodeError:
+        raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
+
+
+def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | None = None) -> int:
+    """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
+    (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
+    by the ledger (GPT on 8734a32: blank lines were kept as empty entries). A regular file only (never through a
+    symlink, O_NONBLOCK so a FIFO does not block the open), never past LEDGER_MAX_BYTES, no line over
+    LEDGER_LINE_MAX, valid UTF-8 throughout. Anything else is an OSError, which every caller turns into a refusal.
+    terminated=True also refuses a last line without its newline (GPT on eb817e9): an interrupted write leaves one,
+    and the next append would join it to the new record.
+    fd: a descriptor _flocked() verified and holds; the scan then reads it (from offset 0, os.pread) instead of
+    opening the path, so it reads the locked file even if the path is renamed or replaced meanwhile (GPT on
+    8a875d0). Without fd (verify()'s advisory check, outside the lock) the path is opened and read."""
+    own = fd is None
+    if own:
+        try:
+            fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)  # never through a symlink (OSError)
+        except FileNotFoundError:
+            return 0
+    pending, total = b"", 0
+
+    def entry(raw: bytes) -> None:
+        parts = _ledger_entry(raw, path)
+        if parts and visit is not None:
+            visit(parts)
+    try:
+        prob = _ledger_file_problem(os.fstat(fd), path)
+        if prob:
+            raise OSError(prob)
+        while True:
+            chunk = os.read(fd, 1 << 16) if own else os.pread(fd, 1 << 16, total)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > LEDGER_MAX_BYTES:
+                raise OSError(f"ledger {path.name} exceeds {LEDGER_MAX_BYTES} bytes; refusing")
+            start, data = 0, pending + chunk
+            while True:
+                end = data.find(b"\n", start)
+                if end < 0:
+                    break
+                entry(data[start:end])
+                start = end + 1
+            pending = data[start:]
+            if len(pending) > LEDGER_LINE_MAX:  # a line still growing past the bound: stop reading
+                raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
+        if terminated and pending:
+            raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+        entry(pending)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-
-def _ledger_lines(path: Path) -> list[list[str]]:
-    try:
-        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)  # never through a symlink (OSError)
-    except FileNotFoundError:
-        return []
-    with os.fdopen(fd, "rb") as fh:
-        text = fh.read().decode("utf-8")
-    return [line.split() for line in text.splitlines() if line.strip()]
+        if own:
+            os.close(fd)
+    return total
 
 
 def _ledger_has(path: Path, h: str) -> bool:
-    return any(parts[:1] == [h] for parts in _ledger_lines(path))
+    found = []
+    _ledger_scan(path, lambda parts: found or (parts[:1] == [h] and found.append(True)))
+    return bool(found)
 
 
-def _append_line(path: Path, line: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+def _append_line(path: Path, line: str, fd: int) -> None:
+    """Append one line through fd, the descriptor _flocked() verified and holds (opened O_APPEND), never by name: the
+    record goes to the locked file even if the path is renamed or replaced meanwhile (GPT on 8a875d0). Never takes
+    the ledger past LEDGER_MAX_BYTES (it is then refused, not written), so a later read is never refused for an
+    append this process made. A ledger whose last line has no newline is refused, not appended to: the new record
+    would be joined to it (GPT on eb817e9)."""
+    data = (line + "\n").encode("utf-8")
+    st = os.fstat(fd)
+    prob = _ledger_file_problem(st, path)
+    if prob:
+        raise OSError(prob)
+    if st.st_size + len(data) > LEDGER_MAX_BYTES:
+        raise OSError(f"ledger {path.name} is full ({st.st_size} bytes; the bound is {LEDGER_MAX_BYTES}); refusing")
+    if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+        raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+    view = memoryview(data)
+    while view:  # O_APPEND: each write goes to the end of the locked file
+        view = view[os.write(fd, view):]
+    os.fsync(fd)
+
+
+def _auth_ledger(ledger: Path) -> Path:
+    return ledger.with_name(ledger.name + ".auth")
 
 
 def _reserve(path: Path, h: str) -> bool:
-    """Atomically check and record the decision hash. False when it was already used."""
-    with _flocked(path):
-        if _ledger_has(path, h):
+    """Atomically check and record the decision hash. False when it was already used. Under both writer locks (the
+    ledger's, then the auth ledger's: the only order either is taken in together) it counts what earlier
+    reservations still owe the auth ledger (see Capacity above) and refuses (OSError) before recording anything
+    when this dispatch would not fit: a full ledger refuses here, never after the hash is reserved or the child
+    started."""
+    with _flocked(path) as ledger_fd, _flocked(_auth_ledger(path)) as auth_fd:
+        # Read the auth ledger first: which decisions were issued (by nonce), and which nonces were consumed. Every
+        # record must be one this dispatcher writes, in the order it writes them; anything else means the auth
+        # ledger is not this ledger's, and the accounting below could not hold (break test of 46fa979: counts over
+        # whole files let a rotated ledger's old issued lines hide a new reservation's debt). Memory is bounded by
+        # the auth ledger's 16 MiB: at most one set entry per 42-byte record.
+        issued, consumed, issued_decisions = {}, set(), set()
+
+        def auth_entry(parts):
+            # one issuance per reservation: a second issued record for the same decision, under another nonce, is
+            # one this dispatcher never writes (issue() runs once per reservation; GPT on 8a875d0)
+            if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
+                    and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
+                issued[parts[1]] = parts[2]
+                issued_decisions.add(parts[2])
+            elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
+                consumed.add(parts[1])
+            else:
+                raise OSError(f"auth ledger {_auth_ledger(path).name} has a record this dispatcher did not write "
+                              f"(or wrote twice): {' '.join(parts)[:80]!r}; refusing")
+        auth_size = _ledger_scan(_auth_ledger(path), auth_entry, terminated=True, fd=auth_fd)
+        issued_for = set(issued.values())
+        found, matched, unissued = [], set(), [0]
+
+        def ledger_entry(parts):
+            if parts[:1] == [h]:
+                found.append(True)
+            if parts[0] in issued_for and parts[0] not in matched:
+                matched.add(parts[0])
+            else:  # reserved, not issued yet (or a line that is not a reservation): it may still owe both lines
+                unissued[0] += 1
+        size = _ledger_scan(path, ledger_entry, terminated=True, fd=ledger_fd)
+        if found:
             return False
-        _append_line(path, h)
+        if matched != issued_for:
+            raise OSError(f"auth ledger {_auth_ledger(path).name} records issues for decisions that are not reserved "
+                          f"in {path.name} (was the ledger replaced without its .auth?); refusing")
+        owed = (unissued[0] * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES)
+                + (len(issued) - len(consumed)) * CONSUMED_LINE_BYTES)
+        if size + len(h) + 1 > LEDGER_MAX_BYTES or \
+                auth_size + owed + ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES > LEDGER_MAX_BYTES:
+            raise OSError(f"ledger {path.name} is full for new dispatches (ledger {size} bytes; auth ledger {auth_size} "
+                          f"bytes plus {owed} owed to earlier reservations; the bound is {LEDGER_MAX_BYTES}): start "
+                          f"a new ledger file")
+        _append_line(path, h, ledger_fd)
     return True
 
 
@@ -247,6 +581,113 @@ def real_policy_problem(policy: dict):
     return None
 
 
+WATCHDOG_STATE = "watchdog-state.json"
+
+
+WATCHDOG_FILE = str(HERE.parents[1] / "tools" / "host_watchdog.py")
+NEEDS[WATCHDOG_FILE] = {
+    "_TaskLock": ("a class", lambda v: isinstance(v, type)),
+    "load_state": ("a synchronous function of (path, task_id)", _accepts(None, None)),
+    "timeout_problem": ("a synchronous function of (timeout)", _accepts(None)),
+    "state_write_problem": ("a synchronous function of (path)", _accepts(None)),
+    "repair_exhausted": ("a synchronous function of (state, allowance)", _accepts(None, None)),
+    "REPAIR_ALLOWANCE_DEFAULT": ("an int", lambda v: type(v) is int and v >= 0),
+}
+
+
+def supervisor_problem(state_dir: Path, task_id: str, timeout):
+    """Why the supervisor (tools/host_watchdog.py) would not start the child for this task in this state directory,
+    or None. Checked before the decision is reserved, with the watchdog's own lock and state validation, so that a
+    busy lock (another dispatch on the same --state-dir), a directory it cannot write, a state of another task, a
+    stopped task or an interrupted attempt refuses with exit 3 and starts no process (break test of 46fa979, H4: the
+    watchdog's own exit 3 came after the reservation and the issued authorization, under the code that means
+    "refused, no process started"). The watchdog's other refusals before it launches are covered too (GPT on
+    8a875d0), through its own predicates: a --timeout that is not a finite positive number (timeout_problem, given
+    the value as the watchdog parses it: route.supervise passes str(timeout), read with float(); GPT on 7da420c, F2)
+    and a spent repair allowance with no repair pending (repair_exhausted, at the default allowance route.supervise
+    uses). Its remaining ones cannot arise from what route.supervise passes: an empty --task-id (always
+    "grok-dispatch-<task>"), --allowance, call or cash limits, gate/non-goal/high-risk flags (none passed), no
+    command (always the child).
+
+    The paths the watchdog creates or replaces before it launches, each checked here (GPT on 7da420c, F1: a random
+    sibling was probed while the watchdog writes a fixed one):
+    - the state directory: created (parents too), as the lock and save_state would create it, and probed with an
+      exclusively created, uniquely named file that is removed (this dispatcher's dispatch-<nonce> directories go
+      there too);
+    - <state>.lock: taken and released with the watchdog's own _TaskLock, which creates it if absent; it stays, empty,
+      as the watchdog leaves it;
+    - <state>: read with the watchdog's load_state; replaced by save_state's rename (checked by state_write_problem:
+      not a directory; in a sticky directory, owned as rename requires);
+    - <state>.tmp: save_state's temporary file, by state_write_problem: a regular file or absent (never followed,
+      never opened if it is a FIFO or device), opened for writing as save_state opens it but not truncated, and when
+      absent created exclusively and removed;
+    - the directory opened read-only, as save_state flushes it on POSIX (state_write_problem).
+    state_write_problem runs under the lock, as the watchdog saves under it. Not checked, and why: the rename itself
+    (performing it would replace the state); the space a write needs (a full disk can still fail the watchdog's
+    save); the escalation package <state stem>.<status>.json, which the watchdog writes only when it stops a task (the
+    stops it would make before a launch are refused above, and after a launch the send has happened).
+    The lock is released before the reservation: a dispatch that takes it in between still makes this one's watchdog
+    stop, after the reservation, and the paths can change in between. That race remains, as #187's
+    supervisor_problem() states for the same check."""
+    if os.path.lexists(state_dir) and not state_dir.is_dir():
+        return f"--state-dir {state_dir} exists and is not a directory"
+    tools = str(HERE.parents[1] / "tools")
+    sys.path.insert(0, tools)  # the watchdog imports its sibling modules from its own directory, as when it runs
+    try:
+        wd = _load("host_watchdog", WATCHDOG_FILE)
+    finally:
+        sys.path.remove(tools)
+    try:  # the value as the watchdog reads it: route.supervise passes str(timeout), and its --timeout is float()
+        shown_timeout = str(timeout)
+        seen = float(shown_timeout)
+    except (TypeError, ValueError):  # ValueError also for an int too long for str()
+        shown_timeout, seen = "a value that is not a number", None
+    prob = wd.timeout_problem(seen)
+    if prob:
+        if len(shown_timeout) > 40:
+            shown_timeout = f"a number of {len(shown_timeout)} characters"
+        return f"{prob} (got --timeout {shown_timeout}); the supervisor would refuse to run the child"
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
+        os.unlink(probe)
+    except OSError as exc:
+        return f"--state-dir {state_dir} is not writable ({exc.strerror or exc}); the supervisor could not keep its state"
+    lock = wd._TaskLock(state_dir / WATCHDOG_STATE)
+    got = lock.acquire()
+    if got != lock.OK:
+        return (f"the supervisor lock in {state_dir} is held by another dispatch; wait for it or use another --state-dir"
+                if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
+    try:
+        # #187 (GPT on ee8183b): a regular temp file is only ever left by an interrupted save (the watchdog writes it
+        # under this lock and renames it): remove it, so a read-only leftover neither burns the decision nor stops the
+        # dispatch. Anything else there (a symlink, a FIFO) is left for state_write_problem to refuse
+        tmp = state_dir / (WATCHDOG_STATE + ".tmp")
+        if os.path.lexists(tmp) and stat.S_ISREG(os.lstat(tmp).st_mode):
+            try:
+                tmp.unlink()
+            except OSError as exc:
+                return f"{tmp} is left from an interrupted save and cannot be removed ({exc.strerror or exc})"
+        state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
+        cannot_save = wd.state_write_problem(state_dir / WATCHDOG_STATE)  # under the lock, as the watchdog saves
+    except SystemExit as exc:
+        return f"{exc} (use a separate --state-dir for each task)"
+    finally:
+        lock.release()
+    if cannot_save:
+        return f"the supervisor could not save its state before it starts the child: {cannot_save}"
+    if state.get("terminal_reason"):
+        return (f"the supervisor has stopped task {task_id} in {state_dir} ({state['terminal_reason']}); "
+                "use a new --state-dir")
+    if "in_flight" in state:
+        return f"an earlier attempt for {task_id} in {state_dir} was interrupted; reconcile it or use a new --state-dir"
+    if wd.repair_exhausted(state, wd.REPAIR_ALLOWANCE_DEFAULT):
+        return (f"the supervisor's repair allowance for {task_id} in {state_dir} is spent (R01/R02/R03); "
+                "use a new --state-dir")
+    return None
+
+
 def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | None]:
     """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason).
 
@@ -279,7 +720,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     except br.BriefError as exc:
         return None, None, f"brief unusable (Gate 1): {exc}"
     try:
-        given = br.load_json_bounded(args.decision, "decision", DECISION_MAX_BYTES)
+        given = br.load_json_bounded(args.decision, "decision", br.DECISION_MAX_BYTES)
     except br.BriefError as exc:
         return None, None, f"no valid decision: {exc}"
     fresh = br.decide(brief, policy)
@@ -414,14 +855,21 @@ def _write_private(path: Path, data: bytes) -> None:
 
 
 def _read_private(path: Path, limit: int = 4 * 1024 * 1024) -> bytes:
-    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
             raise OSError(f"{path.name} is not a private regular file (0600, owned by this user)")
-        data = os.read(fd, limit + 1)
+        chunks, left = [], limit + 1  # a read loop: one os.read() may return less than asked
+        while left:
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        data = b"".join(chunks)
         if len(data) > limit:
-            raise OSError(f"{path.name} is too large")
+            raise OSError(f"{path.name} exceeds {limit} bytes")
         return data
     finally:
         os.close(fd)
@@ -437,12 +885,10 @@ def _private_dir_problem(d: Path):
     return None
 
 
-def _canon(obj) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-
-def issue(args, dec: dict, body: dict, price: dict | None) -> Path:
-    """Create the private directory, the hashed hand-off files and an issued, single-use authorization."""
+def issue(args, dec: dict, body: dict, price: dict | None = None) -> Path:
+    """Create the private directory, the hashed hand-off files and an issued, single-use authorization.
+    Called only after the decision hash was reserved in the ledger."""
+    brief_sha, policy_sha = _file_shas(args)  # first: a refused read leaves no private directory behind
     args.state_dir.mkdir(parents=True, exist_ok=True)
     nonce = secrets.token_hex(16)
     priv = args.state_dir / f"dispatch-{nonce}"
@@ -454,7 +900,7 @@ def issue(args, dec: dict, body: dict, price: dict | None) -> Path:
            "created-at": datetime.datetime.now(datetime.timezone.utc).timestamp(), "ttl-s": AUTH_TTL_S,
            "base-url": args.base_url, "brief": str(args.brief.resolve()), "policy": str(args.policy.resolve()),
            "decision": str(args.decision.resolve()), "ledger": str(args.ledger.resolve()),
-           "brief-file-sha256": _sha(args.brief.read_bytes()), "policy-file-sha256": _sha(args.policy.read_bytes()),
+           "brief-file-sha256": brief_sha, "policy-file-sha256": policy_sha,
            "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes)}
     if args.real_openrouter:
         price_bytes = _canon(price)
@@ -464,74 +910,85 @@ def issue(args, dec: dict, body: dict, price: dict | None) -> Path:
                     "stop-at-usd": args.policy_doc["allowances"]["stop-at-usd"], "max-tokens": body["max_tokens"]})
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
-    auth_ledger = args.ledger.with_name(args.ledger.name + ".auth")
-    with _flocked(auth_ledger):
-        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}")
+    auth_ledger = _auth_ledger(args.ledger)
+    with _flocked(auth_ledger) as auth_fd:
+        _append_line(auth_ledger, f"issued {nonce} {dec['decision-sha256']} {_sha(auth_bytes)}", auth_fd)
     return priv / "auth.json"
 
 
 def _consume(auth_ledger: Path, nonce: str, decision: str, auth_sha: str):
-    with _flocked(auth_ledger):
-        lines = _ledger_lines(auth_ledger)
-        if ["issued", nonce, decision, auth_sha] not in lines:
+    with _flocked(auth_ledger) as auth_fd:
+        issued, consumed = ["issued", nonce, decision, auth_sha], ["consumed", nonce]
+        seen = set()
+        _ledger_scan(auth_ledger, lambda parts: seen.add(tuple(parts)) if parts in (issued, consumed) else None,
+                     fd=auth_fd)
+        if tuple(issued) not in seen:
             return "authorization was not issued by a dispatching parent"
-        if ["consumed", nonce] in lines:
+        if tuple(consumed) in seen:
             return "authorization already used (single use)"
-        _append_line(auth_ledger, f"consumed {nonce}")
+        _append_line(auth_ledger, f"consumed {nonce}", auth_fd)
     return None
 
 
 def child_verify(auth_path: Path):
-    """(args, brief, dec, body, price, None) when the child may send, else (..., reason)."""
+    """(args, brief, dec, body, price, None, True) when the child may send, else (None, None, None, None, None,
+    reason, consumed): consumed says whether this child consumed the authorization before it refused. Only a child
+    that did is the one that could have sent, so only its refusal may be reported as "no request sent" (break test of
+    46fa979: a second child refused at _consume wrote that record after the consuming child had sent)."""
     none = (None,) * 5
+    consumed = False
     priv = auth_path.parent
     prob = _private_dir_problem(priv)
     if prob:
-        return (*none, prob)
+        return (*none, prob, consumed)
     try:
         auth_bytes = _read_private(auth_path, 64 * 1024)
         auth = json.loads(auth_bytes)
         if not isinstance(auth, dict) or auth.get("schema") != AUTH_SCHEMA or priv.name != f"dispatch-{auth.get('nonce')}":
-            return (*none, "not a dispatch authorization for this directory")
+            return (*none, "not a dispatch authorization for this directory", consumed)
+        if auth.get("mode") not in ("mock", "real"):
+            return (*none, "an authorization of an unknown mode", consumed)
         ledger = Path(auth["ledger"])
-        prob = _consume(ledger.with_name(ledger.name + ".auth"), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
+        prob = _consume(_auth_ledger(ledger), auth["nonce"], auth["decision-sha256"], _sha(auth_bytes))
         if prob:
-            return (*none, prob)
+            return (*none, prob, consumed)
+        consumed = True
         age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(auth["created-at"])
         if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
-            return (*none, "authorization expired")
+            return (*none, "authorization expired", consumed)
         real = auth["mode"] == "real"
         args = argparse.Namespace(real_openrouter=real, base_url=auth["base-url"], brief=Path(auth["brief"]),
                                   policy=Path(auth["policy"]), decision=Path(auth["decision"]), ledger=ledger,
                                   spend_ledger=Path(auth["spend-ledger"]) if real else None,
                                   request_log=Path(auth["request-log"]) if real else None)
-        if _sha(args.brief.read_bytes()) != auth["brief-file-sha256"] or _sha(args.policy.read_bytes()) != auth["policy-file-sha256"]:
-            return (*none, "brief or policy changed after the parent verified them")
+        if _file_shas(args) != (auth["brief-file-sha256"], auth["policy-file-sha256"]):
+            return (*none, "brief or policy changed after the parent verified them", consumed)
+        # Gates 1-5 again at the real time, same profile, immediately before the send (gates.md binding item 3)
         brief, dec, why = verify(args, child=True)
         if why:
-            return (*none, why)
+            return (*none, why, consumed)
         if dec["decision-sha256"] != auth["decision-sha256"]:
-            return (*none, "decision differs from the authorized one")
+            return (*none, "decision differs from the authorized one", consumed)
         payload_bytes = _read_private(priv / "payload.json")
         if _sha(payload_bytes) != auth["payload-sha256"]:
-            return (*none, "payload changed after authorization")
+            return (*none, "payload changed after authorization", consumed)
         price = None
         if real:
             body, price, why = real_plan(args, brief, dec, live_check=False)
             if why:
-                return (*none, why)
+                return (*none, why, consumed)
             if body["max_tokens"] != auth["max-tokens"] or auth["stop-at-usd"] != args.policy_doc["allowances"]["stop-at-usd"]:
-                return (*none, "max_tokens or stop-at differ from what the policy gives now")
+                return (*none, "max_tokens or stop-at differ from what the policy gives now", consumed)
             price_bytes = _read_private(priv / "price.json")
             if _sha(price_bytes) != auth["price-sha256"] or json.loads(price_bytes) != price:
-                return (*none, "price file changed or differs from the policy price")
+                return (*none, "price file changed or differs from the policy price", consumed)
         else:
             body = payload_for(brief, dec)
         if _canon(body) != payload_bytes:
-            return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision")
-        return args, brief, dec, body, price, None
+            return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision", consumed)
+        return args, brief, dec, body, price, None, consumed
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return (*none, f"authorization unusable: {type(exc).__name__}: {exc}")
+        return (*none, f"authorization unusable: {type(exc).__name__}: {exc}", consumed)
 
 
 REFUSAL_FILE = "child-refusal.json"
@@ -606,6 +1063,8 @@ def _report_refusal(priv: Path, why: str) -> None:
     if _private_dir_problem(priv):
         return
     try:
+        if len(why) > REFUSAL_REASON_MAX:  # the parent reads the record back within REFUSAL_MAX_BYTES
+            why = why[:REFUSAL_REASON_MAX] + " [truncated]"
         _write_private(priv / REFUSAL_FILE, json.dumps({"refused-in-child": why}).encode("utf-8"))
     except OSError:
         pass
@@ -615,10 +1074,12 @@ def _child_refusal(priv: Path):
     """The child's refusal, only when no child sent (there is no response.json)."""
     if (priv / "response.json").exists():
         return None
-    try:
-        r = json.loads((priv / REFUSAL_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if not os.path.lexists(priv / REFUSAL_FILE):
         return None
+    try:
+        r = json.loads(_read_private(priv / REFUSAL_FILE, REFUSAL_MAX_BYTES).decode("utf-8"))
+    except (OSError, ValueError) as exc:  # a refusal record that cannot be read is still a refusal
+        return f"its refusal record is unreadable: {exc}"
     why = r.get("refused-in-child") if isinstance(r, dict) else None
     return why if isinstance(why, str) else None
 
@@ -637,10 +1098,11 @@ def send_child(argv) -> int:
     # child_verify() runs verify(child=True): Gates 1-5 again at the real time, same profile required, immediately
     # before the send (gates.md binding item 3), so time spent after the parent's check cannot carry a passed deadline
     # or an expired fingerprint through
-    args, brief, dec, body, price, why = child_verify(auth_path)
+    args, brief, dec, body, price, why, consumed = child_verify(auth_path)
     if why:
         print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
-        _report_refusal(auth_path.parent, why)
+        if consumed:  # a child that did not consume this authorization cannot speak for the one that did
+            _report_refusal(auth_path.parent, why)
         return REFUSED
     response = auth_path.parent / "response.json"
     if args.real_openrouter:
@@ -679,7 +1141,7 @@ def send_child(argv) -> int:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
     try:
         with opener.open(req, timeout=10) as resp:
-            data = resp.read(1024 * 1024)
+            data = resp.read(RESPONSE_MAX_BYTES)
             status = resp.status
     except (OSError, ValueError, http.client.HTTPException) as exc:  # BadStatusLine, a bad chunk: not OSError
         _write_private(response, json.dumps({"transport-error": f"{type(exc).__name__}: {exc}"}).encode())
@@ -754,9 +1216,12 @@ def main(argv=None) -> int:
             except ValueError as exc:  # a secret-shaped or non-UTF-8 source
                 why = str(exc)
         if why is None:
-            why = supervisor_problem(args.state_dir, dec["task-id"])
+            why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout)
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
+        if why is None:  # after the reservation: a failure here refuses and the hash stays used
+            route = _load("grok_route", "route.py")
+            auth = issue(args, dec, body, price)  # the body and price planned before the reservation (real or mock)
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
@@ -764,13 +1229,6 @@ def main(argv=None) -> int:
         print("No request sent; no process started.")
         return REFUSED
 
-    route = _load("grok_route", "route.py")
-    try:
-        auth = issue(args, dec, body, price)
-    except OSError as exc:
-        print(shown(f"REFUSED: the hand-off could not be prepared ({type(exc).__name__}: {exc})"))
-        print("No request sent; no process started (the decision hash stays recorded as used).")
-        return REFUSED
     mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
           flush=True)
@@ -789,7 +1247,7 @@ def main(argv=None) -> int:
         print(f"Supervised send failed: the child left no record (watchdog rc={rc})")
         return NO_RECORD_RC
     try:
-        reply = json.loads(response.read_text(encoding="utf-8"))
+        reply = json.loads(_read_private(response, RESPONSE_MAX_BYTES).decode("utf-8"))
     except (OSError, ValueError) as exc:
         print(shown(f"Response unreadable: {exc}"))
         return 4
@@ -843,61 +1301,6 @@ def _replace_private(out: Path, data: bytes) -> None:
     except OSError:
         os.unlink(tmp)
         raise
-
-
-WATCHDOG_STATE = "watchdog-state.json"
-
-
-def supervisor_problem(state_dir: Path, task_id: str):
-    """Why the supervisor would not start the child for this task in this state directory, or None. Checked before
-    the decision is reserved, with the watchdog's own state validation: a state directory of another task, one whose
-    task the watchdog has stopped, or an interrupted attempt never burns a decision (break test of 3d215f8, H5); nor
-    does a directory the watchdog cannot write or lock (GPT review of 2dcf97f). The lock is released before the
-    reservation, so a dispatch that takes it in between still makes this one's watchdog refuse: that race remains."""
-    if os.path.lexists(state_dir) and not state_dir.is_dir():
-        return f"--state-dir {state_dir} exists and is not a directory"
-    tools = str(HERE.parents[1] / "tools")
-    sys.path.insert(0, tools)  # the watchdog imports its sibling modules from its own directory, as when it runs
-    try:
-        wd = _load("host_watchdog", str(Path(tools) / "host_watchdog.py"))
-    finally:
-        sys.path.remove(tools)
-    # the watchdog must be able to keep its state there and take its lock: a directory it cannot write, a lock it
-    # cannot create, or a lock another supervisor holds would stop it before the child starts (GPT review of 2dcf97f)
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
-        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
-        os.unlink(probe)
-    except OSError as exc:
-        return f"--state-dir {state_dir} is not writable ({exc.strerror or exc}); the supervisor could not keep its state"
-    tmp = state_dir / (WATCHDOG_STATE + ".tmp")  # host_watchdog.save_state() writes it with open(): it follows a link
-    if os.path.lexists(tmp) and (tmp.is_symlink() or not tmp.is_file()):
-        return f"{tmp} is a symlink or not a regular file; the supervisor would write its state through it"
-    lock = wd._TaskLock(state_dir / WATCHDOG_STATE)
-    got = lock.acquire()
-    if got != lock.OK:
-        return (f"the supervisor lock in {state_dir} is held by another dispatch; wait for it or use another --state-dir"
-                if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
-    try:
-        # a regular temp file is only ever left by an interrupted save (the watchdog writes it under this lock and
-        # renames it): remove it, or the next save may fail on it (mode 0400) after the decision is used (GPT, ee8183b)
-        if os.path.lexists(tmp):
-            try:
-                tmp.unlink()
-            except OSError as exc:
-                return f"{tmp} is left from an interrupted save and cannot be removed ({exc.strerror or exc})"
-        state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
-    except SystemExit as exc:
-        return f"{exc} (use a separate --state-dir for each task)"
-    finally:
-        lock.release()
-    if state.get("terminal_reason"):
-        return (f"the supervisor has stopped task {task_id} in {state_dir} ({state['terminal_reason']}); "
-                "use a new --state-dir")
-    if "in_flight" in state:
-        return f"an earlier attempt for {task_id} in {state_dir} was interrupted; reconcile it or use a new --state-dir"
-    return None
 
 
 def _publish_bundle(priv: Path, dec: dict, data: bytes):
