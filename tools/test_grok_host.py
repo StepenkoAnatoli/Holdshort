@@ -2571,6 +2571,50 @@ class BreakTest46fa979(GPTReview6067c87):
     # end of BreakTest46fa979
 
 
+class OwnerDecisions46fa979(BreakTest46fa979):
+    """The owner's decisions on the break test of 46fa979 (H4-H7)."""
+
+    def test_o4_a_supervisor_that_would_not_start_refuses_before_the_reservation(self):
+        # H4: the watchdog's own exit 3 (busy lock, a state of another task) came after the reservation and the issued
+        # authorization, under the code documented as "refused, no process started"
+        import fcntl
+        import os
+        D = _load(DISPATCH, "grok_dispatch_owner_o4")
+        cases = {"busy lock": "is held by another dispatch", "another task's state": "use a separate --state-dir"}
+        for label, expect in cases.items():
+            with self.subTest(label):
+                brief = self.own_brief(f"o4-{label.replace(' ', '-')}")
+                h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
+                st = self.dir / "st"
+                st.mkdir(exist_ok=True)
+                state = st / "watchdog-state.json"
+                lock = None
+                if label == "busy lock":  # another dispatch's watchdog holds the state lock
+                    lock = os.open(state.with_name(state.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                else:
+                    state.write_text(json.dumps({"task_id": "grok-dispatch-some-other-task", "attempts": 0,
+                                                 "repairs_used": 0, "history": []}))
+                try:
+                    t, rc, out = self.run_parent(D, self.dispatch_args(brief))
+                finally:
+                    if lock is not None:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        os.close(lock)
+                    state.unlink(missing_ok=True)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, 3, out)
+                self.assertIn("REFUSED: ", out)
+                self.assertIn(expect, out)
+                self.assertIn("No request sent; no process started.", out)
+                self.assertNotIn("Dispatching", out)
+                self.assertNotIn(h, self.ledger.read_text() if self.ledger.exists() else "")  # not reserved
+                self.assertEqual(list(st.glob("dispatch-*")), [])  # nothing issued
+        self.assertEqual(self.mock.requests(), [])
+
+    # end of OwnerDecisions46fa979
+
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
@@ -2602,6 +2646,10 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPT
              GPTReviewBde1039, GPTReview6067c87):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(BreakTest46fa979, _name, None)
+for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
+             GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(OwnerDecisions46fa979, _name, None)
 
 
 if __name__ == "__main__":

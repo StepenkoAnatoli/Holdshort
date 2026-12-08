@@ -445,6 +445,52 @@ def _reserve(path: Path, h: str) -> bool:
     return True
 
 
+WATCHDOG_STATE = "watchdog-state.json"
+
+
+def supervisor_problem(state_dir: Path, task_id: str):
+    """Why the supervisor (tools/host_watchdog.py) would not start the child for this task in this state directory,
+    or None. Checked before the decision is reserved, with the watchdog's own lock and state validation, so that a
+    busy lock (another dispatch on the same --state-dir), a directory it cannot write, a state of another task, a
+    stopped task or an interrupted attempt refuses with exit 3 and starts no process (break test of 46fa979, H4: the
+    watchdog's own exit 3 came after the reservation and the issued authorization, under the code that means
+    "refused, no process started"). The lock is released before the reservation: a dispatch that takes it in between
+    still makes this one's watchdog stop, after the reservation. That race remains, as #187's supervisor_problem()
+    states for the same check."""
+    if os.path.lexists(state_dir) and not state_dir.is_dir():
+        return f"--state-dir {state_dir} exists and is not a directory"
+    tools = str(HERE.parents[1] / "tools")
+    sys.path.insert(0, tools)  # the watchdog imports its sibling modules from its own directory, as when it runs
+    try:
+        wd = _load("host_watchdog", str(Path(tools) / "host_watchdog.py"))
+    finally:
+        sys.path.remove(tools)
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        probe = state_dir / f".dispatch-write-check-{secrets.token_hex(8)}"
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600))
+        os.unlink(probe)
+    except OSError as exc:
+        return f"--state-dir {state_dir} is not writable ({exc.strerror or exc}); the supervisor could not keep its state"
+    lock = wd._TaskLock(state_dir / WATCHDOG_STATE)
+    got = lock.acquire()
+    if got != lock.OK:
+        return (f"the supervisor lock in {state_dir} is held by another dispatch; wait for it or use another --state-dir"
+                if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
+    try:
+        state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
+    except SystemExit as exc:
+        return f"{exc} (use a separate --state-dir for each task)"
+    finally:
+        lock.release()
+    if state.get("terminal_reason"):
+        return (f"the supervisor has stopped task {task_id} in {state_dir} ({state['terminal_reason']}); "
+                "use a new --state-dir")
+    if "in_flight" in state:
+        return f"an earlier attempt for {task_id} in {state_dir} was interrupted; reconcile it or use a new --state-dir"
+    return None
+
+
 def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | None]:
     """Return (brief, decision, None) when dispatch may proceed, else (None, None, reason).
 
@@ -724,6 +770,8 @@ def main(argv=None) -> int:
 
     try:
         brief, dec, why = verify(args)
+        if why is None:
+            why = supervisor_problem(args.state_dir, dec["task-id"])
         if why is None and not _reserve(args.ledger, dec["decision-sha256"]):
             why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used
@@ -739,7 +787,7 @@ def main(argv=None) -> int:
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)"),
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
-                         f"grok-dispatch-{dec['task-id']}", args.state_dir / "watchdog-state.json", args.timeout)
+                         f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout)
     response = auth.parent / "response.json"
     refused = _child_refusal(auth.parent)
     if refused is not None:
