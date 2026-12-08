@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import decimal
 import functools
 import hashlib
 import http.client
@@ -228,6 +229,48 @@ NEEDS = {
                                   lambda v: _accepts(None, None)(v) and _accepts(None, None, now=None)(v)),
                        "load_brief": ("a synchronous function of (path)", _accepts(None)),
                        "load_json_bounded": ("a synchronous function of (path, what, max_bytes)", _accepts(None, None, None))},
+}
+
+
+def _positive_number(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _str(value) -> bool:
+    return type(value) is str and value != ""
+
+
+# the transport: everything dispatch.py reads from it, in the shape it reads it. Without this entry a transport of
+# another version was loaded unchecked and cached, and a missing CHAT_TIMEOUT_S was an AttributeError outside the
+# refusal path (GPT round 24, F3)
+NEEDS["openrouter.py"] = {
+    "BudgetError": ("an Exception subclass", _exception_type),
+    "RecheckRefused": ("an Exception subclass", _exception_type),
+    "CHAT_TIMEOUT_S": ("a positive number", _positive_number),
+    "STOP_AT_USD": ("a positive number", _positive_number),
+    "MICRO": ("a positive int", _positive_int),
+    "PRICE_MARGIN": ("a number", lambda v: not isinstance(v, bool) and isinstance(v, (int, float, decimal.Decimal)) and v > 0),
+    "EXPECTED_PROVIDER": ("a non-empty string", _str),
+    "KEY_ENV": ("a non-empty string", _str),
+    "OPENROUTER_BASE": ("a non-empty string", _str),
+    "REQUEST_LOG_NAME": ("a non-empty string", _str),
+    "budget_problem": ("a synchronous function of (ledger, worst, stop_at)", _accepts(None, None, None)),
+    "chat": ("a synchronous function of (body, price, ledger=, request_log=, kind=, label=, stop_at=, deadline_at=, "
+             "recheck=)", _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None,
+                                   deadline_at=None, recheck=None)),
+    "choice_error": ("a synchronous function of (reply)", _accepts(None)),
+    "content_of": ("a synchronous function of (reply)", _accepts(None)),
+    "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
+    "has_key": ("a synchronous function of ()", _accepts()),
+    "live_price_problem": ("a synchronous function of (model, price)", _accepts(None, None)),
+    "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
+    "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
+    "prompt_tokens_estimate": ("a synchronous function of (body)", _accepts(None)),
+    "provider_error": ("a synchronous function of (reply)", _accepts(None)),
+    "snapshot_problem": ("a synchronous function of (prices, model)", _accepts(None, None)),
+    "spend_ledger_problem": ("a synchronous function of (given)", _accepts(None)),
+    "spent_usd": ("a synchronous function of (ledger)", _accepts(None)),
+    "worst_case_micro": ("a synchronous function of (prompt_est, max_tokens, price)", _accepts(None, None, None)),
 }
 
 
@@ -1051,17 +1094,27 @@ def finish_reason(reply):
     return f if isinstance(f, str) else None
 
 
+def _transport_or_none():
+    try:
+        return _load("grok_openrouter", "openrouter.py")
+    except OSError:
+        return None
+
+
 def choice_error(reply) -> bool:
-    """True when any choice of the reply carries an "error" that is not null, even an empty one. OpenRouter reports a
-    provider failure inside a 200 reply this way, next to partial content and finish_reason "error"; content beside an
-    error is never a success nor INCOMPLETE (the coordinator on 5ae13ae; as _provider_error in the calibration)."""
-    choices = reply.get("choices") if isinstance(reply, dict) else None
-    return isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") is not None for c in choices)
+    """True when any choice of the reply carries an "error" that is not null, even an empty one: the transport's own
+    choice_error(), so this and the spend ledger's settlement read a reply the same way (GPT round 24, F1). Content
+    beside an error is never a success nor INCOMPLETE (the coordinator on 5ae13ae). A transport that cannot be loaded
+    makes every reply an error (fail closed)."""
+    OR = _transport_or_none()
+    return True if OR is None else OR.choice_error(reply)
 
 
 def reply_error(reply) -> bool:
-    """True when the reply carries an error object at the top level or on a choice, even an empty one."""
-    return (isinstance(reply, dict) and reply.get("error") is not None) or choice_error(reply)
+    """True when the reply carries an error object at the top level or on a choice, even an empty one: the transport's
+    provider_error(), the predicate settlement() uses (GPT round 24, F1). Fail closed when it cannot be loaded."""
+    OR = _transport_or_none()
+    return True if OR is None else OR.provider_error(reply)
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -1211,8 +1264,8 @@ def main(argv=None) -> int:
         return send_child(argv)
     ap = _parser()
     args = ap.parse_args(argv)
-    if args.timeout is None:
-        args.timeout = (_load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30) if args.real_openrouter else MOCK_TIMEOUT_S
+    if args.timeout is None and not args.real_openrouter:
+        args.timeout = MOCK_TIMEOUT_S
     # an earlier success's files go before any check can refuse this attempt. They are hygiene, not the guarantee:
     # apply_files.py applies a reply only under the decision its binding names (GPT review of ee8183b)
     clear_problem = _clear_content(args.state_dir) if args.real_openrouter else None
@@ -1223,6 +1276,9 @@ def main(argv=None) -> int:
 
     try:
         brief = dec = None
+        if args.timeout is None:  # real mode's default, inside the refusal path: loading the transport can fail (an
+            # OSError, refused below), never a traceback (GPT round 24, F3)
+            args.timeout = _load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30
         why = real_timeout_problem(args) if args.real_openrouter else None
         if why is None:
             brief, dec, why = verify(args)

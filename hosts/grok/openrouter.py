@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import functools
 import hashlib
 import http.client
 import json
@@ -454,14 +455,18 @@ def worst_case_micro(prompt_est: int, max_tokens: int, price: dict) -> int:
 
 
 def max_tokens_within(budget_micro: int, prompt_est: int, price: dict) -> int:
-    left = budget_micro - math.ceil((prompt_est * Fraction(_rate(price, "input-per-mtok")) + _request_micro(price))
-                                    * Fraction(PRICE_MARGIN))
-    if left <= 0:
+    """The largest max_tokens whose worst case fits budget_micro, exactly. worst_case_micro(n) is ceil((fixed + n x
+    output price) x margin), and budget_micro is an integer, so it fits exactly when (fixed + n x output price) x
+    margin <= budget_micro: n = floor((budget / margin - fixed) / output price), with the fixed cost (prompt and
+    request fee) subtracted exactly, never rounded up first (GPT round 24, F4: 1,998 where 2,000 fitted)."""
+    fixed = prompt_est * Fraction(_rate(price, "input-per-mtok")) + _request_micro(price)
+    room = Fraction(budget_micro) / Fraction(PRICE_MARGIN) - fixed
+    if room <= 0:
         return 0
-    n = math.floor(left / (Fraction(_rate(price, "output-per-mtok")) * Fraction(PRICE_MARGIN)))
-    while n > 0 and worst_case_micro(prompt_est, n, price) > budget_micro:
+    n = math.floor(room / Fraction(_rate(price, "output-per-mtok")))
+    while n > 0 and worst_case_micro(prompt_est, n, price) > budget_micro:  # never taken: exact above; a guard only
         n -= 1
-    return n
+    return max(n, 0)
 
 
 def usd_to_micro(usd) -> int:
@@ -928,11 +933,26 @@ def _proven_cost(parsed: dict, price: dict):
     return computed, "tokens x bound price (usage.cost was lower)", complete
 
 
+def choice_error(reply) -> bool:
+    """True when any choice of the reply carries an "error" that is not null, even an empty one. OpenRouter reports a
+    provider failure inside a 200 reply this way, next to partial content (the coordinator on 5ae13ae)."""
+    choices = reply.get("choices") if isinstance(reply, dict) else None
+    return isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") is not None for c in choices)
+
+
+def provider_error(reply) -> bool:
+    """True when the reply carries an error object at the top level or on a choice, even an empty one. The one
+    predicate for "this reply failed": settlement() books such a reply at no less than the worst case, and
+    dispatch.py's reply_error() is this function, so the two can never disagree (GPT round 24, F1)."""
+    return (isinstance(reply, dict) and reply.get("error") is not None) or choice_error(reply)
+
+
 def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, identity_ok: bool):
     """(cost_micro, source): never below what the reply proves was used; unknown => worst case.
 
-    A reply from another model or provider, or one whose usage is only partly readable, is never booked below the
-    worst case, nor below what its readable usage proves (break tests of e761da9 via #191 and of 4addb7d)."""
+    A reply from another model or provider, one whose usage is only partly readable, or one that carries a provider
+    error (provider_error(): at the top level or on a choice, GPT round 24, F1) is never booked below the worst case,
+    nor below what its readable usage proves (break tests of e761da9 via #191 and of 4addb7d)."""
     if status != 200 or not isinstance(parsed, dict):
         # urllib passes every 2xx: a 2xx other than 200 is never a success, but the usage it carries still proves
         # cost, so it settles at max(worst case, that proof) (break test of 9a2da56, H2)
@@ -941,9 +961,11 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
             return proven, f"HTTP {status}: its readable usage proves more than the worst case"
         return worst_micro, f"HTTP {status} or unreadable reply: kept at worst case"
     proven, why, complete = _proven_cost(parsed, price)
-    if identity_ok and complete:
+    failed = provider_error(parsed)
+    if identity_ok and complete and not failed:
         return proven, why
-    label = "model or provider is not the requested one" if not identity_ok else why
+    label = ("model or provider is not the requested one" if not identity_ok
+             else "the reply carries a provider error" if failed else why)
     if proven is not None and proven > worst_micro:
         return proven, f"{label}: {why}, above the worst case"
     return worst_micro, f"{label}: kept at worst case"
@@ -1059,6 +1081,38 @@ def _diag(text) -> str:
         return text.encode("utf-8", "backslashreplace").decode("utf-8")[:DIAG_KEEP_CHARS]
     except BaseException:  # noqa: BLE001
         return "(a diagnostic that cannot be shown)"
+
+
+def _outward_text(text) -> str:
+    """A refusal's whole message as it leaves this module: valid UTF-8 (a lone surrogate, as in a filesystem path,
+    becomes its backslash escape) and at most DIAG_KEEP_CHARS characters, both ends kept: the start says what was
+    refused and the end what stays charged or that nothing was sent (GPT round 24, F2). Never raises."""
+    try:
+        s = text if type(text) is str else str(text)
+        s = s.encode("utf-8", "backslashreplace").decode("utf-8")
+    except BaseException:  # noqa: BLE001
+        return "(a refusal that cannot be shown)"
+    if len(s) <= DIAG_KEEP_CHARS:
+        return s
+    half = DIAG_KEEP_CHARS // 2
+    return s[:DIAG_KEEP_CHARS - half] + s[-half:]
+
+
+def _outward(fn):
+    """The one outward boundary: a BudgetError (LedgerError, RecheckRefused) raised by fn, from any raise site, leaves
+    with its message normalised whole by _outward_text(); its type, attributes and cause are unchanged. Applied to every
+    public function below (OUTWARD), so a new raise site cannot bypass it (GPT round 24, F2)."""
+    @functools.wraps(fn)
+    def outward(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except BudgetError as exc:
+            try:
+                exc.args = (_outward_text(exc.args[0] if len(exc.args) == 1 else exc),)
+            except BaseException:  # noqa: BLE001 - an exception whose args cannot be set keeps its own
+                pass
+            raise
+    return outward
 
 
 def _exc_text(exc) -> str:
@@ -1653,3 +1707,14 @@ def content_of(response: dict | None) -> str:
         return response["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         return ""
+
+
+# every public function that can raise a BudgetError: its refusals leave through _outward() (GPT round 24, F2). locked()
+# is a context manager whose errors are raised inside the public functions that use it, which are listed here.
+OUTWARD = ("budget_problem", "chat", "ensure_parent", "ensure_state_dir", "fixed_path_problem", "live_price_problem",
+           "live_prices", "max_tokens_within", "own_file_problem", "prompt_tokens_estimate", "read_ledger", "reserve",
+           "same_file_problem", "settle", "snapshot_problem", "spend_ledger_path", "spend_ledger_problem", "spent_micro",
+           "spent_usd", "state_dir", "worst_case_micro")
+for _name in OUTWARD:
+    globals()[_name] = _outward(globals()[_name])
+del _name

@@ -4441,9 +4441,13 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
     PROOF = {"none": 0, "low": 1_000, "high": 7_000_000}
 
     @staticmethod
-    def _doc(usage):
-        d = {"id": "g", "model": MODEL, "provider": "xAI",
+    def _doc(usage, error_at=None, model=MODEL):
+        d = {"id": "g", "model": model, "provider": "xAI",
              "choices": [{"message": {"content": "partial content"}, "finish_reason": "stop"}]}
+        if error_at == "top":  # OpenRouter's provider error inside a 200 reply (GPT round 24, F1)
+            d["error"] = {"code": 502, "message": "upstream provider error"}
+        elif error_at == "choice":
+            d["choices"][0]["error"] = {"code": 502, "message": "upstream provider error"}
         if usage is not None:
             d = {"usage": usage, **d}  # usage first, so a cut after it leaves it complete
         return json.dumps(d).encode()
@@ -4522,8 +4526,42 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
             lambda: http.client.RemoteDisconnected("closed"), "none"
         yield "reset before the reply", None, None, None, lambda: ConnectionResetError(104, "reset"), "none"
         yield "an unexpected exception in the transport", None, None, None, lambda: RuntimeError("x"), "none"
+        # a complete, decodable 200 reply with the right identity and complete usage, carrying a provider error at the
+        # top or on a choice: never a success, never below the worst case (GPT round 24, F1)
+        for where in ("top", "choice"):
+            for u in ("low", "exact", "high"):
+                yield f"200 provider error on {where}, usage {u}", 200, [self._doc(self.USAGE[u], where)], None, None, u
+            yield f"200 provider error on {where}, another model, usage low", 200, \
+                [self._doc(self.USAGE["low"], where, model="other-model")], None, None, "low"
+
+    record = GPT11_ReviewOf7d7e519.record
+    attempt = GPT11_ReviewOf7d7e519.attempt
+    brief_file = GPT11_ReviewOf7d7e519.brief_file
+    dec = GPT11_ReviewOf7d7e519.dec
+
+    def _worst(self):
+        """The reservation of this body and price, from one ordinary call in its own state root."""
+        self.use_state_root(self.dir / "inv-probe")
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = self._opener(200, [self._doc(self.USAGE["low"])], None, None)
+        return self._chat(OR)["worst-case-micro"]
+
+    def _verdict(self, i, r):
+        """dispatch.py's verdict on the record the child would write for r: the exit code, and whether the success
+        content file apply_files.py takes was published (an UNVERIFIED or INCOMPLETE file is never applied)."""
+        D = load("dispatch.py")
+        st = self.dir / f"inv-st-{i}"
+        resp = self.attempt(st, "a", {})
+        resp.write_bytes(D._real_record_bytes(r))
+        dec, _ = self.dec("a")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = D.report_real(SimpleNamespace(state_dir=st), 0, resp, dec)
+        return rc, (st / "response-content.txt").exists(), buf.getvalue()
 
     def test_no_incomplete_or_error_reply_is_success_or_settles_below_the_floor(self):
+        worst = self._worst()
+        self.USAGE = dict(self.USAGE, exact={"prompt_tokens": 1, "completion_tokens": 1, "cost": worst / 1_000_000})
+        self.PROOF = dict(self.PROOF, exact=worst)
         n = 0
         for i, (name, status, pieces, end_error, open_error, proof) in enumerate(self._cases()):
             with self.subTest(name):
@@ -4532,13 +4570,18 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
                 OR.OPENER_FACTORY = self._opener(status, pieces or [], end_error, open_error)
                 r = self._chat(OR)
                 n += 1
-                self.assertFalse(r["identity-ok"], "an incomplete or error reply counted as success")
-                self.assertTrue(r["status"] != 200 or r["response"] is None, "a 200 non-reply was kept")
+                if "provider error" not in name:  # a transport failure: no reply is kept as a reply
+                    self.assertFalse(r["identity-ok"], "an incomplete or error reply counted as success")
+                    self.assertTrue(r["status"] != 200 or r["response"] is None, "a 200 non-reply was kept")
                 self.assertTrue(r["settled"])
+                self.assertEqual(r["worst-case-micro"], worst)
                 self.assertGreaterEqual(r["cost-micro"], r["worst-case-micro"], "settled below the worst case")
                 self.assertGreaterEqual(r["cost-micro"], self.PROOF[proof], "settled below its proven usage")
-                self.assertEqual(r["cost-micro"], OR.spent_micro(self.spend))
-        self.assertEqual(n, 49)  # every shape above ran
+                self.assertEqual(r["cost-micro"], OR.spent_micro(self.spend), "the ledger holds another amount")
+                rc, published, out = self._verdict(i, r)
+                self.assertNotEqual(rc, 0, f"dispatch reported a success: {out}")
+                self.assertFalse(published, f"a content file was published: {out}")
+        self.assertEqual(n, 57)  # every shape above ran
 
 
 class Coord24_IntegrationOf49553a3(Base):
@@ -4611,6 +4654,162 @@ class Coord24_IntegrationOf49553a3(Base):
     def test_the_bound_holds_any_reply_the_transport_keeps(self):
         D, OR = load("dispatch.py"), load("openrouter.py")
         self.assertGreaterEqual(D.REAL_RECORD_MAX_BYTES, 6 * OR.MAX_REPLY_BYTES)
+
+
+class GPT24_ReviewOf6060cfb(Base):
+    """GPT round 24 on 6060cfb: a 200 reply with a provider error and complete low usage settled below the worst case
+    (F1); some outward refusals were not normalised whole (F2); the transport was loaded unchecked and the real-mode
+    timeout default was looked up outside the refusal path (F3); max_tokens_within rounded the fixed cost up first (F4)."""
+
+    BODY = GPT14_ReviewOfC2554df.BODY
+    PRICE5 = GPT14_ReviewOfC2554df.PRICE5
+    _chat = GPT18_ReviewOfBccc39a._chat
+
+    def _safe(self, OR, text):
+        text.encode("utf-8")  # strict
+        self.assertLessEqual(len(text), OR.DIAG_KEEP_CHARS)
+
+    def test_f1_settlement_and_dispatch_share_one_failure_predicate(self):
+        OR, D = load("openrouter.py"), load("dispatch.py")
+        ok = {"choices": [{"message": {"content": "x"}, "finish_reason": "stop"}]}
+        shapes = [None, [], "x", {}, ok, dict(ok, error=None), dict(ok, error={}), dict(ok, error="x"),
+                  {"choices": [{"error": None}]}, {"choices": [{"error": {}}]}, {"choices": ["x", {"error": 0}]},
+                  {"choices": "x", "error": None}]
+        for shape in shapes:
+            with self.subTest(shape):
+                self.assertIs(D.reply_error(shape), OR.provider_error(shape))
+        self.assertTrue(OR.provider_error(dict(ok, error={})))
+        self.assertFalse(OR.provider_error(ok))
+
+    def test_f1_a_provider_error_with_low_complete_usage_settles_at_the_worst_case(self):
+        for where in ("top", "choice"):
+            with self.subTest(where):
+                self.use_state_root(self.dir / f"f1-{where}")
+                doc = reply(usage={"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001})
+                if where == "top":
+                    doc["error"] = {"code": 502}
+                else:
+                    doc["choices"][0]["error"] = {"code": 502}
+                OR = load("openrouter.py")
+                OR.OPENER_FACTORY = Recorder(payload=doc).factory
+                r = self._chat(OR)
+                self.assertTrue(r["identity-ok"])
+                self.assertGreater(r["worst-case-micro"], 1_000)
+                self.assertEqual(r["cost-micro"], r["worst-case-micro"], "settled at the low usage")
+                self.assertEqual(OR.spent_micro(self.spend), r["worst-case-micro"])
+
+    def test_f2_a_reservation_write_failure_is_normalised_whole(self):
+        OR = load("openrouter.py")
+        rec = Recorder(payload=reply())
+        OR.OPENER_FACTORY = rec.factory
+        OR.reserve = lambda *a, **k: (_ for _ in ()).throw(OSError(5, "io \ud800 " + "r" * 5000))
+        with self.assertRaises(OR.LedgerError) as cm:
+            self._chat(OR)
+        self._safe(OR, str(cm.exception))
+        self.assertIn("nothing sent", str(cm.exception))  # the end of the message is kept
+        self.assertEqual(rec.calls, [])
+
+    def test_f2_a_path_bearing_ledger_refusal_is_normalised_whole(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        OR.same_file_problem = lambda *a, **k: "request log /x/\udcff" + "p" * 10000 + " is a ledger file"
+        with self.assertRaises(OR.BudgetError) as cm:
+            self._chat(OR)
+        self._safe(OR, str(cm.exception))
+
+    def test_f2_a_request_log_that_is_the_ledger_under_a_surrogate_name_is_refused_as_utf8(self):
+        OR = load("openrouter.py")
+        OR.OPENER_FACTORY = Recorder(payload=reply()).factory
+        self._chat(OR)  # creates the spend ledger
+        alias = self.spend.parent / "log-\udcff.jsonl"
+        os.link(self.spend, alias)
+        with self.assertRaises(OR.BudgetError) as cm:
+            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=alias, kind="t", label="t")
+        self._safe(OR, str(cm.exception))
+
+    def test_f2_every_public_function_that_raises_a_refusal_goes_through_the_boundary(self):
+        import ast
+        OR = load("openrouter.py")
+        tree = ast.parse((GROK / "openrouter.py").read_text())
+        outward = {"BudgetError", "LedgerError", "RecheckRefused"}
+        raising = set()
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                for sub in ast.walk(node):
+                    exc = sub.exc if isinstance(sub, ast.Raise) else None
+                    exc = exc.func if isinstance(exc, ast.Call) else exc
+                    if isinstance(exc, ast.Name) and exc.id in outward:
+                        raising.add(node.name)
+        self.assertTrue(raising)
+        self.assertLessEqual(raising - {"locked"}, set(OR.OUTWARD))  # locked() raises inside the listed functions
+        for name in OR.OUTWARD:
+            self.assertTrue(hasattr(getattr(OR, name), "__wrapped__"), name)
+
+    def _grok_copy(self, edit, name="copy"):
+        """hosts/grok copied with openrouter.py edited, and dispatch.py loaded from the copy."""
+        root = self.dir / name
+        shutil.copytree(GROK, root / "hosts" / "grok")
+        orp = root / "hosts" / "grok" / "openrouter.py"
+        orp.write_text(edit(orp.read_text()))
+        spec = importlib.util.spec_from_file_location("grok_rf_copy_dispatch", root / "hosts" / "grok" / "dispatch.py")
+        D = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(D)
+        return D
+
+    def _real_main_default_timeout(self, D):
+        st = self.dir / "st24"
+        st.mkdir(mode=0o700)
+        x = str(self.dir / "absent.json")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = D.main(["--brief", x, "--policy", x, "--decision", x, "--base-url", "http://127.0.0.1:9",
+                         "--state-dir", str(st), "--real-openrouter"])
+        return rc, buf.getvalue()
+
+    def test_f3_a_transport_without_chat_timeout_is_refused_at_the_default_timeout(self):
+        D = self._grok_copy(lambda t: t.replace("CHAT_TIMEOUT_S", "_CHAT_WAIT_S"))
+        rc, out = self._real_main_default_timeout(D)
+        self.assertEqual(rc, D.REFUSED, out)
+        self.assertIn("CHAT_TIMEOUT_S", out)
+
+    def test_f3_a_transport_that_fails_to_load_is_refused_at_the_default_timeout(self):
+        D = self._grok_copy(lambda t: t + "\nraise RuntimeError('broken transport')\n")
+        rc, out = self._real_main_default_timeout(D)
+        self.assertEqual(rc, D.REFUSED, out)
+        self.assertIn("cannot load openrouter.py", out)
+
+    def test_f3_the_transport_interface_is_checked_at_load(self):
+        for attr in ("chat", "content_of", "provider_error", "worst_case_micro", "EXPECTED_PROVIDER", "BudgetError"):
+            with self.subTest(attr):
+                D = self._grok_copy(lambda t, a=attr: t.replace(f"\ndef {a}(", f"\ndef _gone_{a}(")
+                                    .replace(f"\nclass {a}(", f"\nclass _Gone{a}(")
+                                    .replace(f"\n{a} = ", f"\n_gone_{a} = "), name=f"copy-{attr}")
+                with self.assertRaises(OSError) as cm:
+                    D._load("grok_openrouter", "openrouter.py")
+                self.assertIn(attr, str(cm.exception))
+        self.assertIn("openrouter.py", load("dispatch.py").NEEDS)
+
+    def test_f4_max_tokens_within_reaches_a_plan_that_fits_at_the_minimum(self):
+        OR = load("openrouter.py")
+        price = {"input-per-mtok": 0.1, "output-per-mtok": 0.1001, "request-usd": 0}
+        self.assertEqual(OR.worst_case_micro(1, 2000, price), 251)
+        n = OR.max_tokens_within(251, 1, price)
+        self.assertGreaterEqual(n, 2000)
+        self.assertLessEqual(OR.worst_case_micro(1, n, price), 251)
+        self.assertGreater(OR.worst_case_micro(1, n + 1, price), 251)  # the largest that fits
+
+    def test_f4_max_tokens_within_is_the_largest_fit_over_many_prices(self):
+        import random
+        OR = load("openrouter.py")
+        rnd = random.Random(24)
+        for _ in range(300):
+            price = {"input-per-mtok": rnd.choice([0.1, 0.2, 1.3, 3]), "output-per-mtok": rnd.choice([0.1001, 0.5, 15]),
+                     "request-usd": rnd.choice([0, 0.0001, 0.003])}
+            est, budget = rnd.randrange(0, 5000), rnd.randrange(1, 200000)
+            n = OR.max_tokens_within(budget, est, price)
+            with self.subTest(price=price, est=est, budget=budget):
+                if n > 0:
+                    self.assertLessEqual(OR.worst_case_micro(est, n, price), budget)
+                self.assertGreater(OR.worst_case_micro(est, n + 1, price), budget)
 
 
 if __name__ == "__main__":
