@@ -5427,6 +5427,21 @@ sys.exit(d.main(rest))
             D._reserve(self.ledger, "c" * 64, "read-only-task")
         self.assertEqual(self.mock.requests(), [])
 
+    def test_q59_a_refusal_after_consumption_survives_an_unreadable_replacement(self):
+        # GPT on e7a606e, F2: the refusal's second decode of auth.json caught no RecursionError, so over-nested
+        # replacement bytes raised before the refusal note was written. The fix of F1 removes that read (9c3ef38);
+        # these pin it: the original reason survives, nothing is sent, and the exit matches the recorded closure
+        for n, (label, replacement) in enumerate((("nested past the decoder's limit", b"[" * 16384),
+                                                  ("not UTF-8", b"\xff\xfe{"), ("removed", None))):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q59-{n}-ledger.txt"
+                D, auths, decs, briefs = self.two_handoffs(f"q59-{n}")
+                rc, b_nonce, note = self.refuse_after_consumption_with(D, auths, briefs, replacement)
+                self.assertIn("brief or policy changed", note)
+                self.assertEqual(self.ledger_view().outcomes, {self.hash_of(decs["a"]): "closed"})
+                self.assertEqual(rc, D.CLOSED_BEFORE_SEND)  # the closure is recorded, and the exit says so
+                self.assertEqual(self.mock.requests(), [])
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)
