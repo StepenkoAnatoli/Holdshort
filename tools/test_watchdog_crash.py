@@ -647,6 +647,9 @@ After GPT's forty-ninth review of #179 (test code only):
     runner closes every descriptor it opened; the reaper's report is cut to fit a pipe's smallest buffer and written
     without waiting (GPT's fiftieth review, F2: the wait after the kill had no bound, and a refused kill left the
     timeout's branch)
+  - B3's reaper sets SIGCHLD to its default before it starts the case, and reports whether it was ignored: started by
+    a runner that ignored SIGCHLD, its children were released at their exit, its teardown's SIGKILL reached a process
+    that took one's pid, and the case's status read 0 (the break test of 1a06ad7, H1)
 """
 from __future__ import annotations
 
@@ -2654,10 +2657,11 @@ def capped(report, keep=50, size=10, chars=300):
     return json.dumps(out).encode() + b"\n"
 
 
-def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
+def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic, sigchld_ignored=None):
     report_fd, limit, case = int(argv[1]), float(argv[2]), argv[3:]
     report = {"unavailable": None, "error": None, "dumpable": None, "proc_owner": None, "case": None, "stalled": False,
-              "reaped": [], "pending": [], "refused": {}, "unreadable": {}, "no_children": False}
+              "reaped": [], "pending": [], "refused": {}, "unreadable": {}, "no_children": False,
+              "sigchld_ignored": sigchld_ignored}
     try:
         if prctl is None:
             libc = ctypes.CDLL(None, use_errno=True)
@@ -2722,7 +2726,12 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    # SIGCHLD at its default before anything else, as B3's case sets its own: a launcher's SIG_IGN survives exec, and
+    # with it the kernel releases each child of this reaper as it ends, so a pid it signals could name another process,
+    # and Popen reads the case's lost status as 0 (the break test of 1a06ad7, H1)
+    ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    main(sys.argv, sigchld_ignored=ignored)
 '''
 
 B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
@@ -3587,6 +3596,35 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((len(sent["reaped"]), sent["reaped_count"], len(sent["refused"]), sent["refused_count"],
                           sent["unreadable_count"], sent["no_children"]), (50, 100000, 10, 1000, 1000, False))
         self.assertIn("still B3's reaper's children", self.b3_reaper_report(b"\n".join(lines), 0)["unresolved"])
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_b3_reaper_keeps_its_children_whatever_sigchld_it_inherits(self):
+        # B3's reaper, started by a runner that ignores SIGCHLD (a launcher's SIG_IGN survives exec) and by one that
+        # does not: it sets SIGCHLD to its default first, so its children stay its own until it reaps them. A stand-in
+        # case leaves a sleeper in a session of its own, then ends by SIGSYS, as a trap ends B3's case: the reaper
+        # reports -31 and reaps the sleeper (the break test of 1a06ad7, H1: with SIGCHLD ignored, the case's status
+        # read 0, and the kernel released each child at its exit, so a teardown kill could reach a process that took
+        # its pid)
+        stand_in = ("import os, signal, subprocess\n"
+                    "p = subprocess.Popen(['sleep', '20'], start_new_session=True)\n"
+                    "print(p.pid, flush=True)\n"
+                    "os.kill(os.getpid(), signal.SIGSYS)\n")
+        original = signal.getsignal(signal.SIGCHLD)
+        try:
+            for disposition in (signal.SIG_IGN, signal.SIG_DFL):
+                signal.signal(signal.SIGCHLD, disposition)
+                reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
+                signal.signal(signal.SIGCHLD, original)
+                if reaper.get("unavailable"):
+                    self.skipTest(reaper["unavailable"])
+                sleeper = int(output.split()[0])
+                self.assertEqual((reaper["case"], reaper["sigchld_ignored"]),
+                                 (-int(signal.SIGSYS), disposition == signal.SIG_IGN), reaper)
+                self.assertIn(sleeper, reaper["reaped"], reaper)
+                self.assertEqual((reaper["no_children"], reaper["unresolved"]), (True, None), reaper)
+                self.assertTrue(self.b3_verdict({}, None, reaper, output)[1].startswith("B3's case ended with -31, not 0"))
+        finally:
+            signal.signal(signal.SIGCHLD, original)
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
