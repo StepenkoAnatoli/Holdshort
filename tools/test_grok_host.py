@@ -3180,7 +3180,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             aside(L)
             with self.assertRaisesRegex(OSError, "not a complete pair"):
                 D._reserve(L, other, tj(other))
-            os.unlink(L)
+            self.assertFalse(os.path.lexists(L))  # the refusal creates nothing (GPT on bd4bff0, F8)
             os.rename(L.with_name(L.name + ".old"), L)
             auth = issue(L, "full", g)
             doc = json.loads(auth.read_bytes())
@@ -3854,6 +3854,55 @@ sys.exit(d.main(sys.argv[1:]))
                 self.assertEqual(list(st.glob("dispatch-*")), [])
         self.assertEqual(self.mock.requests(), [])
         self.assertIn("Legacy and full ledgers", (GROK / "README.md").read_text(encoding="utf-8"))
+
+    def test_q29b_a_missing_partner_is_left_missing(self):
+        # GPT on bd4bff0, F8: the lock opened both files with O_CREAT, so a legacy pair missing one file got an empty
+        # one created before the pair was validated and refused; the missing path is now left missing. q29 keeps the
+        # legacy writer's real empty companion
+        import shutil
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        cases = {  # label: (legacy fixture, the file removed from it)
+            "a legacy ledger without its auth ledger": ("issued-consumed", ".auth"),
+            "a legacy auth ledger without its ledger": ("issued-consumed", ""),
+            "a reservation-only legacy ledger without its auth ledger": ("reserved-only", ".auth"),
+            "a generation-bound ledger without its auth ledger": (None, ".auth"),
+            "a generation-bound auth ledger without its ledger": (None, ""),
+        }
+        for n, (label, (fixture, gone)) in enumerate(cases.items()):
+            with self.subTest(label):
+                if fixture:
+                    self.ledger = self.legacy_copy(fixture)
+                    shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))
+                    self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
+                else:
+                    (self.dir / f"q29b-{n}").mkdir()
+                    self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
+                    for f in (self.ledger, self.ledger.with_name("ledger.txt.auth")):
+                        f.write_text(GEN_LINE)
+                        os.chmod(f, 0o600)
+                missing = self.ledger.with_name("ledger.txt" + gone)
+                missing.unlink()
+                kept = self.ledger.with_name("ledger.txt" + (".auth" if gone == "" else ""))
+                before = kept.read_bytes()
+                p, st = self.dispatch(brief, dec, state=f"q29b-{n}")
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn("not a complete pair", p.stdout)
+                self.assertIn(f"{missing} does not exist", p.stdout)
+                self.assertIn("No request sent; no process started.", p.stdout)
+                self.assertFalse(os.path.lexists(missing))  # left missing
+                self.assertEqual(kept.read_bytes(), before)
+                self.assertFalse((st / "watchdog-state.json").exists())
+        # control: a new pair (both missing), and a pair whose present file is empty, are created as before
+        for n, pre in enumerate(("", ".auth")):
+            with self.subTest(f"control {n}"):
+                self.ledger = self.dir / f"q29b-new-{n}.txt"
+                if pre:
+                    self.ledger.with_name(self.ledger.name + pre).touch(0o600)
+                p, st = self.dispatch(brief, self.decision_for(brief), state=f"q29b-new-{n}")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertTrue(self.ledger.read_text().startswith("generation "))
+        self.assertEqual(len(self.mock.requests()), 2)
 
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"

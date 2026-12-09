@@ -344,12 +344,37 @@ def _flocked(*paths: Path):
     # ledger and auth ledger are the same two files with the roles reversed (hard links) would otherwise each hold one
     # and wait forever for the other (GPT on 26570ad, 3). The same file under two of the names is refused before any
     # flock: a second open file description would wait forever for this process's own lock (GPT on 1d5ac28, F2).
+    # A missing file is created only for a new pair: when every file that exists is empty. Beside a file that holds
+    # records it is refused and left missing, before anything is created or validated (GPT on bd4bff0, F8): the pair
+    # is incomplete, whatever its format.
+    flags = os.O_RDWR | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK
     for _ in range(LOCK_ATTEMPTS):
         fds, sts, locked, held = [], [], [], False
         try:
+            slots, missing = [], []
             for path in paths:
-                fds.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600))
-                st = os.fstat(fds[-1])
+                try:
+                    fd = os.open(path, flags)
+                except FileNotFoundError:
+                    slots.append(None)
+                    missing.append(path)
+                    continue
+                fds.append(fd)
+                slots.append(fd)
+            if missing:
+                held_records = [path for path, fd in zip(paths, slots) if fd is not None and os.fstat(fd).st_size]
+                if held_records:
+                    raise OSError(f"ledger files {', '.join(map(str, paths))} are not a complete pair: "
+                                  f"{', '.join(map(str, missing))} does not exist beside "
+                                  f"{', '.join(map(str, held_records))}, which holds records (the two files are created, "
+                                  "kept and moved aside together); nothing created; refusing")
+                for i, path in enumerate(paths):
+                    if slots[i] is None:
+                        slots[i] = os.open(path, flags | os.O_CREAT, 0o600)
+                        fds.append(slots[i])
+            fds[:] = slots
+            for path, fd in zip(paths, fds):
+                st = os.fstat(fd)
                 prob = _ledger_file_problem(st, path)
                 if prob:
                     raise OSError(prob)
