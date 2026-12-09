@@ -59,7 +59,8 @@ AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash and its task id, or an
-# "issued"/"consumed"/"outcome" record, each at most 327 bytes. 16 MiB holds about 31,000 dispatches: each claims 539
+# "issued"/"consumed"/"outcome"/"committed" record, each at most 327 bytes. 16 MiB holds about 28,800 dispatches: each
+# claims 582
 # bytes of the auth ledger (and at most 194 of the ledger). Past either bound the ledger is refused, never read on.
 # The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at most REFUSAL_REASON_MAX
 # characters, so the parent reads both back within explicit limits.
@@ -70,7 +71,8 @@ HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID, a decision's task-id (q26 pins it)
 # Capacity (GPT on 8734a32 and eb817e9; break test of 46fa979): every reservation is a durable line in the ledger,
-# and each later writes at most one "issued", one "consumed" and one "outcome" line (OUTCOME_LINE_BYTES at most) to the
+# and each later writes at most one "issued", one "consumed", one "outcome" (OUTCOME_LINE_BYTES at most) and one
+# "committed" line to the
 # auth ledger. _reserve() matches, under both writer locks, each reservation to its issued record and each issued nonce
 # to its consumed and outcome records, counts the bytes still owed (reserved but not issued: all three; issued but
 # neither consumed nor resolved: consumed + outcome; consumed but unresolved: outcome) and admits a new one only if the
@@ -93,6 +95,12 @@ RESPONSE_MAX_BYTES = 1024 * 1024
 OUTCOME_CLASSES = ("closed", "completed", "unverified", "length")
 OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + len("unverified") + 1 + 3 + 1 + 64 + 1
                       + len(str(RESPONSE_MAX_BYTES)) + 1 + 1 + 1 + 1 + 1)
+# An outcome counts only with its commit marker, "committed <nonce>", appended under the same locks after the outcome's
+# own flush succeeded (GPT on 31ce96a, F1): a line whose flush failed can stay visible, and a later flush that
+# succeeds proves nothing about it (on Linux a failed fsync can drop the dirty pages and report a later fsync clean:
+# "fsyncgate"). So an outcome without its marker never releases a task, and is never completed later: its dispatch
+# stays unresolved for manual recovery. A marker whose own flush fails can only be lost by a crash, which fails closed.
+COMMITTED_LINE_BYTES = len("committed ") + 32 + 1
 REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance route.supervise runs under (a test pins it)
 # Job identity and resolution (owner decisions 2026-12-08, after the double-send check of c5e4566: a policy edit gave the
 # same job a new decision hash, and after a lost response the watchdog's repair sent it again). A ledger reservation is
@@ -522,12 +530,14 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex decision> <64 hex auth.json sha256>" (a new
     nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
     "outcome ..." (see Job identity: an issued nonce not resolved before, its decision and task id as issued and
-    reserved, a "closed" one before or without its consumption, any other only after it). Every issued decision must be
+    reserved, a "closed" one before or without its consumption, any other only after it) and "committed <nonce>" (its
+    outcome's commit marker, once, after the outcome). Every issued decision must be
     reserved in the ledger. Anything else
     is an OSError: the pair is not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per
     line of the 16 MiB files."""
     auth_path = _auth_ledger(path)
     issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
+    committed = set()
     agen, lgen = [], []
 
     def generation(name, parts, box):
@@ -552,6 +562,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         elif _outcome_ok(parts, issued, consumed, outcomes):
             outcomes[parts[1]] = types.SimpleNamespace(decision=parts[2], task=parts[3], cls=parts[4], status=parts[5],
                                                        sha256=parts[6], length=parts[7])
+        elif len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed:
+            committed.add(parts[1])
         else:
             raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
                           f"{' '.join(parts)[:80]!r}; refusing")
@@ -593,7 +605,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
                       "(was the ledger replaced without its .auth?); refusing")
     return types.SimpleNamespace(generation=lgen[0], reserved=reserved, jobs=jobs, issued=issued, consumed=consumed,
-                                 outcomes=outcomes, ledger_size=ledger_size, auth_size=auth_size)
+                                 outcomes=outcomes, committed=committed, ledger_size=ledger_size, auth_size=auth_size)
 
 
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -628,10 +640,12 @@ def _job_problem(pair, job: str, path: Path):
     since_completed = 0
     for d in pair.jobs.get(job, []):
         n = nonce_of.get(d)
-        o = pair.outcomes.get(n) if n is not None else None
+        o = pair.outcomes.get(n) if n is not None and n in pair.committed else None
         if o is None:
             unknown = n is not None and n in pair.consumed
             state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
+                     "recorded with an outcome whose commit marker is missing (its flush failed or was interrupted, so "
+                     "the record is not known to be durable)" if n in pair.outcomes else
                      "issued and not yet used (a child may still send it)" if not unknown else
                      "used by a child, with no terminal outcome recorded: its request may have been sent (the outcome "
                      "is unknown)")
@@ -688,7 +702,7 @@ def _reserve(path: Path, h: str, job: str):
             _append_line(path, f"generation {gen}", ledger_fd)
             _sync_dir(path.parent)
             pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
-                                         closed=set(), ledger_size=GENERATION_LINE_BYTES,
+                                         outcomes={}, committed=set(), ledger_size=GENERATION_LINE_BYTES,
                                          auth_size=GENERATION_LINE_BYTES)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
             os.fsync(auth_fd)
@@ -705,9 +719,12 @@ def _reserve(path: Path, h: str, job: str):
         unissued = len(pair.reserved - {d for d, _ in pair.issued.values()})
         unconsumed = len([n for n in pair.issued if n not in pair.consumed and n not in pair.outcomes])
         unresolved = len([n for n in pair.consumed if n not in pair.outcomes])
-        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES)
-                + unconsumed * (CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES) + unresolved * OUTCOME_LINE_BYTES)
-        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES
+        uncommitted = len([n for n in pair.outcomes if n not in pair.committed])
+        resolution = OUTCOME_LINE_BYTES + COMMITTED_LINE_BYTES
+        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + resolution)
+                + unconsumed * (CONSUMED_LINE_BYTES + resolution) + unresolved * resolution
+                + uncommitted * COMMITTED_LINE_BYTES)
+        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + resolution
         if pair.ledger_size + len(line) + 1 > LEDGER_MAX_BYTES or \
                 pair.auth_size + owed + own > LEDGER_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full for new dispatches (ledger {pair.ledger_size} bytes; auth "
@@ -1075,8 +1092,9 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
 
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
                     status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False) -> bool:
-    """Append the dispatch's terminal outcome under both locks, flushed (see Job identity and resolution): True when it
-    is recorded (now, or the same record before). "closed" closes the authorization for good, so it can never be
+    """Append the dispatch's terminal outcome under both locks, flushed, then its commit marker once that flush
+    succeeded (see Job identity and resolution, COMMITTED_LINE_BYTES): True when it is recorded and committed (now, or
+    the same record before). An outcome found without its marker is never committed later: False. "closed" closes the authorization for good, so it can never be
     consumed: the child that consumed it (consumed_here) may close it when it refuses before sending; any other caller
     (the parent) only one that no child consumed, since a consuming child may have sent. Any other class needs the
     consumption. False when another outcome is recorded, a consuming child may have sent, or the pair no longer has the
@@ -1086,15 +1104,18 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation or pair.issued.get(nonce) != (decision, auth_sha):
             return False
-        if nonce in pair.outcomes:
+        if nonce in pair.outcomes:  # recorded before: it counts only if committed, and is never committed later
             o = pair.outcomes[nonce]
-            return (o.cls, o.status, o.sha256, o.length) == (cls, status, digest, length)
+            return (nonce in pair.committed
+                    and (o.cls, o.status, o.sha256, o.length) == (cls, status, digest, length))
         if cls == "closed" and nonce in pair.consumed and not consumed_here:
             return False  # a child consumed it and may have sent
         if cls != "closed" and nonce not in pair.consumed:
             return False  # a response needs its consumption
         task = next(t for t, ds in pair.jobs.items() if decision in ds)  # the task it was reserved for
         _append_line(auth_path, _outcome_line(nonce, decision, task, cls, status, digest, length), auth_fd)
+        # reached only when the outcome's own flush succeeded: its commit marker (see COMMITTED_LINE_BYTES)
+        _append_line(auth_path, f"committed {nonce}", auth_fd)
     return True
 
 

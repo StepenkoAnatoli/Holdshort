@@ -268,7 +268,12 @@ supervision. It does not call the xAI API and does not perform live routing.
   outcome records stay as the history.
   - Terminal outcomes (`outcome <nonce> <decision> <task id> <class> <http
     status> <response sha256> <length> <request id> <cost>` in
-    `<ledger>.auth`, appended and flushed under both locks, never removed):
+    `<ledger>.auth`, appended and flushed under both locks, never removed;
+    it counts only once its commit marker `committed <nonce>` follows it,
+    appended after the outcome's own flush succeeded, because a line whose
+    flush failed can stay visible and a later flush that succeeds proves
+    nothing (Linux "fsyncgate"); an outcome without its marker leaves the
+    dispatch unresolved for manual recovery):
     `closed` (the authorization closed for good before any request: by the
     child that used it and refused, or by the parent for one no child used),
     `completed` (HTTP 200, the whole body, a valid chat completion, marked

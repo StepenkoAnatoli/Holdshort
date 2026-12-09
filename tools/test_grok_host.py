@@ -2273,9 +2273,9 @@ class GPTReview8734a32(GPTReview7e9564d):
         # three completed dispatches and one reserved, not issued
         auth = write_pair(ledger, "".join(R(h) + "\n" for _, h in done) + R("ab" * 32) + "\n",
                           "".join(f"issued {n} {h} {'d4' * 32}\nconsumed {n}\n" for n, h in done))
-        # what the reserved one owes (issued, consumed, outcome: 539), the three consumed ones' outcome records (327
-        # each, not yet recorded), and this dispatch's own lines
-        room = auth.stat().st_size + 539 + 3 * 327 + 539
+        # what the reserved one owes (issued, consumed, outcome, marker: 582), the three consumed ones' outcome records
+        # and markers (370 each, not yet recorded), and this dispatch's own lines
+        room = auth.stat().st_size + 582 + 3 * 370 + 582
         before = (ledger.read_bytes(), auth.read_bytes())
         brief = self.own_brief("c1")
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
@@ -2294,15 +2294,16 @@ class GPTReview8734a32(GPTReview7e9564d):
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c2")
         ledger = self.dir / "c2-ledger.txt"  # a new pair: its generation, issued, consumed and outcome auth bytes
         t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief("c2")), ledger),
-                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 327)])
+                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370)])
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, 0, out)
         auth = ledger.with_name(ledger.name + ".auth")
         # generation, issued, consumed and its completed outcome, within the room the reservation kept for it
         lines = auth.read_text().splitlines()
-        self.assertEqual([line.split()[0] for line in lines], ["generation", "issued", "consumed", "outcome"])
-        self.assertEqual(lines[-1].split()[4], "completed")
-        self.assertLessEqual(len(auth.read_bytes()), len(GEN_LINE) + 170 + 42 + 327)
+        self.assertEqual([line.split()[0] for line in lines],
+                         ["generation", "issued", "consumed", "outcome", "committed"])
+        self.assertEqual(lines[-2].split()[4], "completed")
+        self.assertLessEqual(len(auth.read_bytes()), len(GEN_LINE) + 170 + 42 + 370)
 
     def test_c3_no_append_takes_a_ledger_past_its_hard_bound(self):
         from unittest import mock
@@ -2381,10 +2382,10 @@ class GPTReviewEb817e9(GPTReview8734a32):
         consumed = f"consumed {n1}\n"
         self.assertEqual((len(issued), len(consumed)), (170, 42))
         g = len(GEN_LINE)  # the auth ledger's generation record
-        o = D.OUTCOME_LINE_BYTES  # 327: the longest outcome record
-        self.assertEqual(o, 327)
-        each = 170 + 42 + o  # what each dispatch owes until written: issued, consumed, its outcome (Job identity)
-        outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 10 - -\n"
+        o = D.OUTCOME_LINE_BYTES + D.COMMITTED_LINE_BYTES  # 327 + 43: the longest outcome record and its marker
+        self.assertEqual(o, 370)
+        each = 170 + 42 + o  # what each dispatch owes until written: issued, consumed, its outcome and marker
+        outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 10 - -\ncommitted {n1}\n"
         cases = {  # label: (ledger, auth ledger, bytes needed for one more reservation)
             "two admissions before any auth write": (R(h1) + "\n", "", g + each + each),
             "issued, not yet consumed": (R(h1) + "\n", issued, g + 170 + 42 + o + each),
@@ -3157,7 +3158,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         # the admitted one issues and is consumed within the bound
         L = self.dir / "q10-full.txt"
         A = L.with_name(L.name + ".auth")
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 327):
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370):
             g = D._reserve(L, h, tj(h))
             with self.assertRaisesRegex(OSError, "is full for new dispatches"):
                 D._reserve(L, other, tj(other))
@@ -4224,9 +4225,11 @@ sys.exit(d.main(rest))
         from types import SimpleNamespace
         led = [line.split() for line in self.ledger.read_text().splitlines()[1:]]
         auth = [line.split() for line in self.ledger.with_name(self.ledger.name + ".auth").read_text().splitlines()[1:]]
-        outcomes = {p[2]: p[4] for p in auth if p[0] == "outcome"}
+        committed = {p[1] for p in auth if p[0] == "committed"}  # an outcome counts only with its commit marker
+        outcomes = {p[2]: p[4] for p in auth if p[0] == "outcome" and p[1] in committed}
         return SimpleNamespace(reserved=[tuple(p) for p in led], issued={p[1]: p[2] for p in auth if p[0] == "issued"},
                                consumed={p[1] for p in auth if p[0] == "consumed"}, outcomes=outcomes,
+                               uncommitted=[p[2] for p in auth if p[0] == "outcome" and p[1] not in committed],
                                unresolved=sorted({t for h, t in led if h not in outcomes}))
 
     def watchdog_view(self, state: str) -> dict:
@@ -4421,6 +4424,34 @@ sys.exit(d.main(rest))
         self.assertEqual(p.returncode, 3, p.stdout)
         self.assertEqual(len(posts()), 1)
 
+        # GPT on 31ce96a, F1: the whole outcome line is written and then its flush fails. The line stays visible, but
+        # it is not known to be durable (a later flush proves nothing: fsyncgate), so it must never release the task
+        self.ledger = self.dir / "q44-flush-ledger.txt"
+        first, policy = self.repair_decision(brief, "q44-flush-original")
+        D = _load(DISPATCH, "grok_dispatch_q44_flush")
+        real = D._append_line
+
+        def written_then_flush_fails(path, line, fd):
+            if line.startswith("outcome ") and " closed " not in line:
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-flush-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", written_then_flush_fails)])
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("its outcome could not be recorded", out)
+        auth = self.ledger.with_name(self.ledger.name + ".auth").read_text()
+        self.assertIn(" completed 200 ", auth)  # the line is there, its flush failed
+        before = len(posts())
+        for state in ("q44-flush-retry", "q44-flush-retry-2"):  # every later admission stays blocked
+            second, policy2 = self.repair_decision(brief, f"{state}-decision")
+            p = self.run_dispatch(brief, second, policy2, url, state)
+            self.assertEqual(p.returncode, 3, p.stdout)
+            self.assertIn("job blocked", p.stdout)
+        self.assertEqual(len(posts()), before)
+        self.assertEqual(self.ledger_view().unresolved, ["general-task"])
+
     @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
     def test_q45_the_watchdogs_grant_never_admits_without_the_ledgers_record(self):
         # the child exits 7 (a complete, unverified response), so the supervisor grants its repair; the parent dies
@@ -4471,9 +4502,24 @@ sys.exit(d.main(rest))
                     D._reserve(ledger, "9" * 64, tj("9" * 64))
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
         good = self.dir / "q46-good.txt"  # control: the same records, in order, are admitted
-        write_pair(good, R(h1) + "\n", issued + f"consumed {n1}\n" + ok)
+        write_pair(good, R(h1) + "\n", issued + f"consumed {n1}\n" + ok + f"committed {n1}\n")
         self.assertTrue(D._reserve(good, "9" * 64, tj("9" * 64)))
         self.assertTrue(D._reserve(good, "8" * 64, tj(h1)))  # and the resolved task is released
+        # GPT on 31ce96a, F1: an outcome without its commit marker never releases its task
+        pending = self.dir / "q46-uncommitted.txt"
+        write_pair(pending, R(h1) + "\n", issued + f"consumed {n1}\n" + ok)
+        self.assertTrue(D._reserve(pending, "9" * 64, tj("9" * 64)))  # another task is admitted
+        with self.assertRaisesRegex(OSError, "commit marker is missing"):
+            D._reserve(pending, "8" * 64, tj(h1))
+        for n, (label, auth_text) in enumerate({  # and a marker that this dispatcher would not write fails closed
+                "a marker before its outcome": issued + f"consumed {n1}\ncommitted {n1}\n" + ok,
+                "a marker twice": issued + f"consumed {n1}\n" + ok + f"committed {n1}\ncommitted {n1}\n",
+                "a marker for another nonce": issued + f"consumed {n1}\n" + ok + f"committed {'d4' * 16}\n"}.items()):
+            with self.subTest(label):
+                ledger = self.dir / f"q46-marker-{n}.txt"
+                write_pair(ledger, R(h1) + "\n", auth_text)
+                with self.assertRaisesRegex(OSError, "did not write"):
+                    D._reserve(ledger, "9" * 64, tj("9" * 64))
 
     def test_q47_the_repair_allowance_is_counted_since_the_last_completed_outcome(self):
         D = _load(DISPATCH, "grok_dispatch_q47")
@@ -4487,9 +4533,9 @@ sys.exit(d.main(rest))
                 led += f"{h} {task}\n"
                 auth += f"issued {n} {h} {'e5' * 32}\n"
                 if cls == "closed":
-                    auth += f"outcome {n} {h} {task} closed - - - - -\n"
+                    auth += f"outcome {n} {h} {task} closed - - - - -\ncommitted {n}\n"
                 else:
-                    auth += f"consumed {n}\noutcome {n} {h} {task} {cls} 200 {'f6' * 32} 10 - -\n"
+                    auth += f"consumed {n}\noutcome {n} {h} {task} {cls} 200 {'f6' * 32} 10 - -\ncommitted {n}\n"
             write_pair(ledger, led, auth)
             return ledger
         for classes, admitted in ((["closed"], True), (["unverified"], True), (["length"], True),
@@ -4512,7 +4558,8 @@ sys.exit(d.main(rest))
         h1, n1 = "a1" * 32, "c3" * 16
         ledger = self.dir / "q48.txt"
         auth = write_pair(ledger, R(h1) + "\n", f"issued {n1} {h1} {'e5' * 32}\nconsumed {n1}\n")
-        need = auth.stat().st_size + D.OUTCOME_LINE_BYTES + 170 + 42 + D.OUTCOME_LINE_BYTES
+        resolution = D.OUTCOME_LINE_BYTES + D.COMMITTED_LINE_BYTES
+        need = auth.stat().st_size + resolution + 170 + 42 + resolution
         with mock.patch.object(D, "LEDGER_MAX_BYTES", need - 1):
             with self.assertRaisesRegex(OSError, "is full for new dispatches"):
                 D._reserve(ledger, "9" * 64, tj("9" * 64))
