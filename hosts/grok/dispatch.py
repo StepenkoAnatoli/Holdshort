@@ -361,6 +361,11 @@ def _flocked(*paths: Path):
                     continue
                 fds.append(fd)
                 slots.append(fd)
+                # each opened file is checked by its descriptor before any lock: a blocking flock on an unsafe file
+                # another process holds would otherwise wait before the refusal (GPT on 2a5f51f, 1)
+                prob = _ledger_file_problem(os.fstat(fd), path)
+                if prob:
+                    raise OSError(prob)
             if missing:
                 held_records = [(path, fd) for path, fd in zip(paths, slots)
                                 if fd is not None and os.fstat(fd).st_size]

@@ -3996,6 +3996,36 @@ sys.exit(d.main(sys.argv[1:]))
             D._reserve(ledger, "3" * 64, tj("3" * 64))
         self.assertFalse(os.path.lexists(auth))
 
+    def test_q29d_an_unsafe_file_beside_a_missing_partner_is_refused_before_any_lock(self):
+        # GPT on 2a5f51f, 1: with the partner missing, the populated file was locked (a blocking flock) before its
+        # owner and mode were checked, so a group-writable ledger that another process held locked kept the dispatcher
+        # waiting before it could say the file is unsafe. The file checks now come first: no flock is called
+        import fcntl
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_2a5_q29d")
+        for n, gone in enumerate((".auth", "")):
+            with self.subTest(missing="auth ledger" if gone else "ledger"):
+                ledger = self.dir / f"q29d-{n}" / "ledger.txt"
+                ledger.parent.mkdir()
+                for f in (ledger, ledger.with_name("ledger.txt.auth")):
+                    f.write_text(GEN_LINE)
+                    os.chmod(f, 0o600)
+                missing = ledger.with_name("ledger.txt" + gone)
+                kept = ledger.with_name("ledger.txt" + (".auth" if gone == "" else ""))
+                missing.unlink()
+                os.chmod(kept, 0o620)  # group-writable, and holding records
+                calls = []
+                with mock.patch.object(fcntl, "flock", lambda fd, op: calls.append(op)):
+                    with self.assertRaisesRegex(OSError, "group or others can write it"):
+                        D._reserve(ledger, "4" * 64, tj("4" * 64))
+                self.assertEqual(calls, [])  # refused before any lock, so no holder can make it wait
+                self.assertFalse(os.path.lexists(missing))
+                self.assertEqual(kept.read_text(), GEN_LINE)
+        # control: the same file, owner-only, is still refused as an incomplete pair, under its lock
+        os.chmod(kept, 0o600)
+        with self.assertRaisesRegex(OSError, "not a complete pair"):
+            D._reserve(ledger, "4" * 64, tj("4" * 64))
+
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
