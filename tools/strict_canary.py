@@ -362,6 +362,7 @@ class StrictCanary:
         self.cleanup: list[str] = []
         self.failure: str | None = None
         self.merged = False
+        self.check_attempted = False  # a synthetic green check may be on the head
         self.cleanup_failed = False
         self.pr: int | None = None
         self.pr_url: str | None = None
@@ -662,6 +663,7 @@ class StrictCanary:
         self._step("head-is-stale", f"behind_by={behind}, ahead_by={ahead}, head={self.head[:7]}")
 
     def _synthetic_green_check(self, head: str, label: str) -> None:
+        self.check_attempted = True  # set before the POST: a lost answer may still have made one
         status, payload = self.api.call(
             "POST",
             f"/repos/{self.repo}/check-runs",
@@ -916,8 +918,10 @@ class StrictCanary:
             if not 200 <= status < 300:
                 self.cleanup_failed = True
                 self._fail(
-                    f"cleanup failed: deleting {self.branch} -> HTTP {status} {payload} — a stale "
-                    "head with a green check must not be left behind"
+                    f"cleanup failed: deleting {self.branch} -> HTTP {status} {payload} — "
+                    + ("a stale head with a green check must not be left behind"
+                       if self.check_attempted else
+                       "no green check was placed yet, but the throwaway branch is left behind")
                 )
 
     def _quiet_get(self, path: str) -> tuple[int, object]:

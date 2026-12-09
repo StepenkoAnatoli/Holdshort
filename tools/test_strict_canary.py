@@ -1702,6 +1702,19 @@ class BreakTestA0e2a0b(unittest.TestCase):
                 self.assertIn("check --api-root and the runner's network", canary.failure)
                 self.assertNotIn("once GitHub answers", canary.failure)
 
+    def test_h6_cleanup_message_claims_a_green_check_only_once_one_was_posted(self):
+        api = FlakyReads("/git/ref/heads/", None, 503, delete_status=503)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("POST", "/check-runs"), [])
+        self.assertNotIn("green check must not", canary.failure)
+        self.assertIn("no green check was placed yet", canary.failure)
+
+        api = FakeApi(merge_status=422, delete_status=503)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
 
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
