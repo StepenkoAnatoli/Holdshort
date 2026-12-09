@@ -306,7 +306,11 @@ supervision. It does not call the xAI API and does not perform live routing.
     directory; the parent requires that signal and its digests, re-reads
     both files, checks them against each other, classifies the response as
     the child did, and appends the outcome under both locks. Files that look
-    complete without the signal record nothing. A parent that stops after the response is saved and before
+    complete without the signal record nothing. The signal there and
+    matching is the one completion point for both: the child's exit follows
+    the same check, so a failure after it (the signal's own flush, the final
+    directory flush) leaves both reporting the response, and one before it,
+    or a torn signal, leaves both reporting an unknown outcome. A parent that stops after the response is saved and before
     the record is durable leaves the task blocked: recovery may reconcile it
     by hand, never by sending again.
   - Repairs: after a `closed`, `unverified` or `length` outcome one repair

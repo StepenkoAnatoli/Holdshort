@@ -3980,6 +3980,24 @@ if mode == "fail-dir-flush":  # the response directory's flush fails, after both
     def no_flush(path):
         raise OSError(5, "Input/output error")
     d._sync_dir = no_flush
+if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
+    real_sync, calls = d._sync_dir, []
+    def second_fails(path):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError(5, "Input/output error")
+        return real_sync(path)
+    d._sync_dir = second_fails
+if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
+    real_write = d._write_private
+    def write(path, data):
+        if path.name != d.EVIDENCE_FILE:
+            return real_write(path, data)
+        if mode == "marker-write-fails":
+            raise OSError(28, "No space left on device")
+        real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])
+        raise OSError(5, "Input/output error")
+    d._write_private = write
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
     d._file_shas = lambda args: ("0" * 64, "0" * 64)
 if mode == "refuse-close-fails":
@@ -4865,6 +4883,30 @@ sys.exit(d.main(rest))
                 second, policy2 = self.repair_decision(brief, f"q53-{n}-repair")
                 self.assertEqual(self.run_dispatch(brief, second, policy2, url, f"q53-{n}-fresh").returncode, 3)
                 self.assertEqual(len(posts()), 1)
+
+    def test_q54_the_child_and_the_parent_share_one_completion_point(self):
+        # GPT on bd4bff0, F4: with only the final directory flush failing, after the completion signal was readable,
+        # the child exited 5 (unknown) while the parent recorded "completed" and exited 0. The completion point is now
+        # one rule for both: the completion signal is there and matches both files
+        brief = self.fix / "brief-general.json"
+        for n, (mode, complete) in enumerate((("fail-final-dir-flush", True), ("marker-flush-fails", True),
+                                              ("marker-write-fails", False), ("marker-torn", False))):
+            with self.subTest(mode=mode):
+                self.ledger = self.dir / f"q54-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server()
+                first, policy = self.repair_decision(brief, f"q54-{n}-original")
+                t, rc, out = self.scripted_parent(f"q54-{n}", brief, first, policy, f"q54-{n}-state", mode, url=url)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(posts()), 1)
+                wd, v = self.watchdog_view(f"q54-{n}-state"), self.ledger_view()
+                if complete:  # both sides: completed
+                    self.assertEqual((rc, wd["last"], wd["terminal"]), (0, "success", None), out)
+                    self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "completed"}, []))
+                else:  # both sides: unresolved
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("the outcome is unknown", out)
+                    self.assertIn("outcome unknown", wd["terminal"])
+                    self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

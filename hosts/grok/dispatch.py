@@ -1393,6 +1393,15 @@ def send_child(argv) -> int:
                        json.dumps({"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}).encode("utf-8"))
         _sync_dir(auth_path.parent)
     except OSError:
+        pass  # the completion point below decides, as it does for the parent
+    # one completion point for the child and the parent (GPT on bd4bff0, F4): the completion signal is there and matches
+    # both files, which were flushed with their directory before it was written; a failure after that point (the
+    # signal's own flush, the final directory flush) does not undo it, and a failure before it, or a torn signal, never
+    # reaches it. The exit follows the same evidence and classification the parent records.
+    try:
+        data, meta = _published_evidence(auth_path.parent)
+        cls, _ = classify(meta, data)
+    except (OSError, ValueError, TypeError, RecursionError):
         return SEND_UNRESOLVED
     return 0 if cls == "completed" else RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
 
@@ -1447,6 +1456,24 @@ def main(argv=None) -> int:
     return _complete(args, dec, auth, generation, rc)
 
 
+def _published_evidence(priv: Path):
+    """(response bytes, metadata) when the child's evidence reached the completion point, else a ValueError or OSError:
+    response.json and response-meta.json, and the completion signal holding both files' sha256 (EVIDENCE_FILE). The one
+    check the child (its exit) and the parent (the outcome record) both apply (GPT on bd4bff0, F4); a torn or missing
+    signal fails it."""
+    data = _read_private(priv / "response.json", RESPONSE_MAX_BYTES + 1)
+    meta_bytes = _read_private(priv / META_FILE, 64 * 1024)
+    if not os.path.lexists(priv / EVIDENCE_FILE):
+        raise ValueError("the child did not finish publishing it (no completion signal)")
+    signal = _strict_json(_read_private(priv / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+    if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
+        raise ValueError("the response files do not match the child's completion signal")
+    meta = _strict_json(meta_bytes.decode("utf-8"))
+    if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
+        raise ValueError("the response does not match its metadata")
+    return data, meta
+
+
 def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
     """After the supervised child: record the dispatch's terminal outcome when the evidence shows one, and report it
     (see Job identity and resolution). An authorization no child consumed is closed for good (nothing was or can be
@@ -1473,16 +1500,7 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
         return rc or SEND_UNRESOLVED
     try:
-        data = _read_private(auth.parent / "response.json", RESPONSE_MAX_BYTES + 1)
-        meta_bytes = _read_private(auth.parent / META_FILE, 64 * 1024)
-        if not os.path.lexists(auth.parent / EVIDENCE_FILE):
-            raise ValueError("the child did not finish publishing it (no completion signal)")
-        signal = _strict_json(_read_private(auth.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
-        if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
-            raise ValueError("the response files do not match the child's completion signal")
-        meta = _strict_json(meta_bytes.decode("utf-8"))
-        if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
-            raise ValueError("the response does not match its metadata")
+        data, meta = _published_evidence(auth.parent)
         cls, why = classify(meta, data)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         cls, why = None, f"no readable response artifact ({exc})"
