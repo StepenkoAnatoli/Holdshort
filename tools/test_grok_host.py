@@ -4209,6 +4209,17 @@ sys.exit(d.main(rest))
                     self.send(200, {"mock": True, "choices": [choice, dict(choice, index=1, error={"code": 502})]})
                 elif how == "no-choices":
                     self.send(200, {"mock": True, "choices": []})
+                elif how == "null-finish":
+                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason=None)]})
+                elif how == "no-finish":
+                    self.send(200, {"mock": True, "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
+                elif how == "deep":  # nesting far past the decoder's recursion limit, well under the size cap
+                    data = b'{"mock": true, "choices": ' + b"[" * 200000 + b"]" * 200000 + b"}"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                 elif how == "finish-error":
                     self.send(200, {"mock": True, "choices": [dict(choice, finish_reason="error")]})
                 else:
@@ -4671,6 +4682,40 @@ sys.exit(d.main(rest))
         p = self.run_dispatch(brief, second, policy2, url, "q51-fresh")
         self.assertEqual(p.returncode, 3, p.stdout)
         self.assertEqual(len(posts()), 1)
+
+    def test_q52_an_explicit_null_finish_reason_or_a_deep_body_blocks(self):
+        # GPT on 31ce96a, F3: an explicit "finish_reason": null was taken as absent (completed), and a deeply nested
+        # body under the byte cap raised RecursionError in the child and the parent instead of being unresolved
+        D = _load(DISPATCH, "grok_dispatch_q52")
+        ok = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "x"}}
+
+        def classify(body: bytes):
+            meta = {"status": 200, "content-length": str(len(body)), "received": len(body), "error": None}
+            return D.classify(meta, body)[0]
+        omitted = {k: v for k, v in ok.items() if k != "finish_reason"}
+        self.assertEqual(classify(json.dumps({"mock": True, "choices": [omitted]}).encode()), "completed")  # absent: ok
+        self.assertIsNone(classify(json.dumps({"mock": True, "choices": [dict(ok, finish_reason=None)]}).encode()))
+        deep = b'{"mock": true, "choices": ' + b"[" * 200000 + b"]" * 200000 + b"}"
+        self.assertLess(len(deep), D.RESPONSE_MAX_BYTES)
+        self.assertIsNone(classify(deep))  # no RecursionError
+        brief = self.fix / "brief-general.json"
+        for n, (reply, sends, released) in enumerate((("no-finish", 1, True), ("null-finish", 1, False),
+                                                       ("deep", 1, False))):
+            with self.subTest(reply=reply):
+                self.ledger = self.dir / f"q52-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server(reply)
+                first, policy = self.repair_decision(brief, f"q52-{n}-original")
+                p = self.run_dispatch(brief, first, policy, url, f"q52-{n}-state")
+                self.assertNotIn("Traceback", p.stdout + p.stderr)
+                self.assertEqual(len(posts()), sends)
+                v = self.ledger_view()
+                if released:
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(v.unresolved, [])
+                else:
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("the outcome is unknown", p.stdout)
+                    self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

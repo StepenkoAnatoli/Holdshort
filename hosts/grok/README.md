@@ -285,9 +285,9 @@ supervision. It does not call the xAI API and does not perform live routing.
     choice carries an `error`; anything else (no choices, two, an error at
     either level) leaves the dispatch unresolved. finish_reason is a closed
     set: `stop` or absent is a completion (`completed` or `unverified`),
-    `length` is `length`, and every other value (`error`,
-    `content_filter`, `tool_calls`, anything unknown) leaves the dispatch
-    unresolved.
+    `length` is `length`, and every other value (an explicit `null`,
+    `error`, `content_filter`, `tool_calls`, anything unknown) leaves the
+    dispatch unresolved, as does a body nested past the JSON decoder's limit.
   - Everything else leaves the dispatch unresolved and its task id blocked:
     a lost connection, a timeout, a killed child, a truncated or malformed
     body, a 200 carrying an error, any other status (502 and 504 included),

@@ -1205,7 +1205,7 @@ def classify(meta: dict, data: bytes):
         return None, f"a truncated or unframed response ({len(data)} bytes of {declared})"
     try:
         reply = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):  # nesting past the decoder's limit is malformed too
         return None, "a malformed response body"
     if not isinstance(reply, dict) or "error" in reply:
         return None, "a 200 response carrying an error (its execution is not known to have ended)"
@@ -1216,16 +1216,18 @@ def classify(meta: dict, data: bytes):
     if not isinstance(choice, dict) or "error" in choice:  # an error inside the choice is a provider error too
         return None, "a 200 response whose choice carries an error (its execution is not known to have ended)"
     try:
-        content, finish = choice["message"]["content"], choice.get("finish_reason")
+        content, finish = choice["message"]["content"], choice.get("finish_reason", "stop")  # absent: as "stop"
     except (KeyError, TypeError, AttributeError):
         return None, "not a chat completion"
+    if finish is None:  # an explicit null is not an absent field (GPT on 31ce96a, F3)
+        return None, "a choice with an explicit null finish_reason"
     if not isinstance(content, str):
         return None, "not a chat completion"
     if finish == "error":
         return None, "a choice that ended in an error (finish_reason error)"
     if finish == "length":
         return "length", "a valid completion cut at its token limit"
-    if finish not in (None, "stop"):
+    if finish != "stop":
         return None, f"an unrecognised finish_reason {str(finish)[:40]!r}"
     if reply.get("mock") is not True:
         return "unverified", "a complete response that fails local verification (not marked MOCK)"
