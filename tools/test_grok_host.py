@@ -4678,6 +4678,73 @@ sys.exit(d.main(rest))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len(posts()), before + 1)
 
+        # GPT on ee48513, F1: the parent's own closure of an authorization no child used (the supervisor returns
+        # without running the child) fails partway. Its report must say what the ledger then holds, as the response
+        # path does: a committed closure admits a fresh decision; a closure not written, or written without its marker,
+        # leaves the task blocked
+        def no_child(name, f, real_load):
+            m = real_load(name, f)
+            if f == "route.py":
+                m.supervise = lambda cmd, *a, **k: 1
+            return m
+
+        def closed_marker_fails(path, line, fd):
+            if line.startswith("committed "):
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+
+        def closed_not_written(path, line, fd):
+            if line.startswith("outcome ") and " closed " in line:
+                raise OSError(28, "No space left on device")
+            return real(path, line, fd)
+
+        def closed_flush_fails(path, line, fd):
+            if line.startswith("outcome ") and " closed " in line:
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        for n, (fault, admitted) in enumerate(((closed_marker_fails, True), (closed_not_written, False),
+                                               (closed_flush_fails, False))):
+            with self.subTest(closure=fault.__name__):
+                self.ledger = self.dir / f"q44-closure-{n}-ledger.txt"
+                first, policy = self.repair_decision(brief, f"q44-closure-{n}")
+                D = _load(DISPATCH, f"grok_dispatch_q44_closure_{n}")
+                real = D._append_line
+                real_load = D._load
+                args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                        "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q44-closure-{n}-state")]
+                before = len(posts())
+                t, rc, out = self.run_parent(D, args, [
+                    mock.patch.object(D, "_append_line", fault),
+                    mock.patch.object(D, "_load", lambda name, f: no_child(name, f, real_load))])
+                self.assertFalse(t.is_alive())
+                self.assertNotEqual(rc, 0, out)
+                self.assertEqual(len(posts()), before)  # no child ran: nothing sent
+                self.assertNotIn("could not be read", out)
+                v = self.ledger_view()
+                self.assertEqual(v.consumed, set())
+                if admitted:
+                    self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "closed"}, []))
+                    self.assertIn("the ledger now records it as closed (closed: no child used the authorization, no "
+                                  "request sent)", out)
+                    self.assertIn("task general-task passes the ledger's job checks for a fresh decision", out)
+                    self.assertNotIn("stays unresolved", out)
+                else:
+                    self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+                    self.assertIn("the authorization could not be closed", out)
+                    self.assertIn("no child used it, so no request was sent", out)
+                    self.assertIn("task general-task stays unresolved", out)
+                second, policy2 = self.repair_decision(brief, f"q44-closure-{n}-next")
+                p = self.run_dispatch(brief, second, policy2, url, f"q44-closure-{n}-retry")
+                if admitted:  # as printed: a fresh decision is admitted and sends
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(len(posts()), before + 1)
+                else:
+                    self.assertEqual(p.returncode, 3, p.stdout)
+                    self.assertIn("job blocked", p.stdout)
+                    self.assertEqual(len(posts()), before)
+
     @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
     def test_q45_the_watchdogs_grant_never_admits_without_the_ledgers_record(self):
         # the child exits 7 (a complete, unverified response), so the supervisor grants its repair; the parent dies

@@ -1549,10 +1549,25 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
     try:
         auth_bytes = _read_private(auth, 64 * 1024)
         nonce, auth_sha = json.loads(auth_bytes)["nonce"], _sha(auth_bytes)
-        closed = _record_outcome(args.ledger, generation, nonce, h, auth_sha, "closed")
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the ledger could not be read: {exc}). "
-                    f"Task {task} stays unresolved in this ledger pair (see hosts/grok/README.md)"))
+        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read: "
+                    f"{exc}): whether task {task} is resolved is not known; check the ledger before any retry (see "
+                    "hosts/grok/README.md)"))
+        return rc or SEND_UNRESOLVED
+    try:
+        closed = _record_outcome(args.ledger, generation, nonce, h, auth_sha, "closed")
+    except OSError as exc:
+        # the closure failed partway (a write, a flush or the lock release): report what the ledger now holds, from
+        # the same snapshot as the response path (GPT on ee48513, F1)
+        st = _ledger_state(args.ledger, generation, nonce, task)
+        report = _recorded_report(rc, task, "the authorization's closure", exc, st)
+        if report is None:
+            report = (f"Supervised send failed: rc={rc}; the authorization could not be closed ({exc}): "
+                      + ("no child used it, so no request was sent" if not st.consumed else
+                         "a child used it: its request may have reached the endpoint (the outcome is unknown)")
+                      + f"; task {task} stays unresolved in this ledger pair"
+                      + (f": {st.blocked}" if st.blocked else " (see hosts/grok/README.md)"))
+        print(shown(report))
         return rc or SEND_UNRESOLVED
     refused = _child_refusal(auth.parent)
     if refused is not None:
