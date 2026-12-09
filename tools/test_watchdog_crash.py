@@ -617,6 +617,20 @@ After the owner's decision of 2026-12-09 on B3's scope, after a brainstorm with 
     returned. What it sweeps does not decide B3, and is named in a failure or a skip: failing B3 for it failed 20
     runs that pass, where B3's own children left processes, running (the setsid limit) or ended and not reaped
   - B3's docstring states the boundary in GPT's wording
+
+After GPT's forty-ninth review of #179 (test code only):
+  - B3's case runs under a reaper of its own (B3_REAPER), which the runner starts with -I: it makes itself a subreaper
+    and starts the case as its only child, so each of its children is the case or one of the case's descendants. It
+    signals them only once /proc is shown to be its own PID view, bounds the case (120 s, then SIGKILL to its own
+    direct child) and its teardown (10 s, checked before each kill), and reports what it reaped, what was still its
+    child at that deadline and the kills refused, apart. The runner's sweep took any new child of the runner's for
+    B3's, in whatever /proc it read: a child the runner started after its snapshot was killed (F1); took a teardown
+    not done for one done (F2); and set and cleared the runner's own subreaper setting, whatever it had been: set
+    before B3, it was cleared after (F3)
+  - an unresolved teardown (a child pending at the reaper's deadline, a refused kill, a reaper that failed, reported
+    nothing or did not end, or case()'s pipes still held once it ended) fails B3, after any failure before it; a
+    refused PR_SET_CHILD_SUBREAPER, or another PID view, skips B3 or fails it with HOLDSHORT_REQUIRE_SECCOMP=1, in B3
+    and in the reaper's own test alike
 """
 from __future__ import annotations
 
@@ -1789,26 +1803,26 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         A policy that answers a call CPython retries with a made-up EINTR (waitid, read: PEP 475) makes that call spin:
         the case then ends at case()'s 120 s timeout, and B3 fails as inconclusive, after any trap-control or cleanup
         failure the case reported before that stall, never passes (the break test of 360fb6d, H3; the owner's decision
-        of 2026-12-09). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and
-        5 s more. That preflight skips B3 only on an identified unavailable prerequisite (a refusal with an errno from
-        a named call, or the child ended by SIGSYS, a seccomp trap's); an inconclusive one (no acknowledgement, the
-        budget spent, an unexpected exit, signal or answer) fails B3 and says what was seen (the owner's decision of
+        of 2026-12-09). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and 5
+        s more. That preflight skips B3 only on an identified unavailable prerequisite (a refusal with an errno from a
+        named call, or the child ended by SIGSYS, a seccomp trap's); an inconclusive one (no acknowledgement, the budget
+        spent, an unexpected exit, signal or answer) fails B3 and says what was seen (the owner's decision of
         2026-12-09, after a brainstorm with GPT). A child whose kill is refused, or not seen to take effect, or whose
         wait answers a made-up ECHILD, may run on past this case: B3's reaper, a subreaper that starts the case as its
         only child, gets back what the case leaves and ends and reaps it once the case ends (GPT's forty-first and
-        forty-ninth reviews; the break test of e1f3223, H4; it ran on after B3 returned). A policy that ends its caller (SIGSYS from
-        SECCOMP_RET_TRAP, or a kill) on any other call this case makes ends the case too, as one on kill(2) does, and
-        B3 fails (-31), never passes: waitid matched by its number alone, which the case first makes to see the
-        control end (only a policy on waitid with P_ALL reaches the preflight, which asks that call in a child), and
+        forty-ninth reviews; the break test of e1f3223, H4; it ran on after B3 returned). A policy that ends its caller
+        (SIGSYS from SECCOMP_RET_TRAP, or a kill) on any other call this case makes ends the case too, as one on kill(2)
+        does, and B3 fails (-31), never passes: waitid matched by its number alone, which the case first makes to see
+        the control end (only a policy on waitid with P_ALL reaches the preflight, which asks that call in a child), and
         the fork of that child (the break test of e9c2101, H1 and H2: they said only kill(2)). A fork of that child
-        answered with a made-up 0, which starts no child, fails B3 as inconclusive (the break test of e1f3223, H3).
-        That child's exit 0 counts only with a byte it sets, once waitid has
-        returned, in a page it shares with the case, which the case reads from memory after reaping it, with no call
-        that a policy could hold (GPT's forty-seventh review: an at-fork hook that ended it with 0 before it asked
-        passed the preflight; GPT's forty-eighth review: a pipe's read, retried on a made-up EINTR, held the case to
-        its timeout). Code that runs in the case's own interpreter, as an at-fork hook does in that child before it
-        asks, can set that byte itself, as it can make up any answer: the preflight then passes, and the case's own
-        waitid with P_ALL, trapped, ends the case, so B3 fails (-31), never passes.
+        answered with a made-up 0, which starts no child, fails B3 as inconclusive (the break test of e1f3223, H3). That
+        child's exit 0 counts only with a byte it sets, once waitid has returned, in a page it shares with the case,
+        which the case reads from memory after reaping it, with no call that a policy could hold (GPT's forty-seventh
+        review: an at-fork hook that ended it with 0 before it asked passed the preflight; GPT's forty-eighth review: a
+        pipe's read, retried on a made-up EINTR, held the case to its timeout). Code that runs in the case's own
+        interpreter, as an at-fork hook does in that child before it asks, can set that byte itself, as it can make up
+        any answer: the preflight then passes, and the case's own waitid with P_ALL, trapped, ends the case, so B3 fails
+        (-31), never passes.
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
