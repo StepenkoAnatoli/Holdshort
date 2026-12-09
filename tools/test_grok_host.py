@@ -4195,6 +4195,17 @@ sys.exit(d.main(rest))
                     self.send(int(how), {"error": {"message": "upstream unavailable"}})
                 elif how == "error200":
                     self.send(200, {"error": {"message": "provider failure", "code": 500}})
+                elif how in ("choice-error", "choice-error-unfinished"):  # an error inside the only choice
+                    bad = dict(choice, error={"code": 502, "message": "upstream"})
+                    if how == "choice-error-unfinished":
+                        del bad["finish_reason"]
+                    self.send(200, {"mock": True, "choices": [bad]})
+                elif how == "two-choices":  # the second choice carries an error
+                    self.send(200, {"mock": True, "choices": [choice, dict(choice, index=1, error={"code": 502})]})
+                elif how == "no-choices":
+                    self.send(200, {"mock": True, "choices": []})
+                elif how == "finish-error":
+                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason="error")]})
                 else:
                     self.send(200, {"mock": True, "choices": [choice]})
 
@@ -4546,6 +4557,46 @@ sys.exit(d.main(rest))
                 self.assertNotIn(f"consumed {nonce}", auth)
                 wins["parent"] += 1
         self.assertEqual(sum(wins.values()), 30)
+
+    def test_q50_an_error_inside_a_choice_or_a_choice_count_other_than_one_blocks(self):
+        # the coordinator on 31ce96a: classify() read only a top-level "error" and only choices[0], so a 200 whose only
+        # choice carried an error, or whose second choice did, was "completed" and released the task id
+        brief = self.fix / "brief-general.json"
+        for n, reply in enumerate(("choice-error", "choice-error-unfinished", "two-choices", "no-choices",
+                                   "finish-error")):
+            with self.subTest(reply=reply):
+                self.ledger = self.dir / f"q50-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server(reply)
+                first, policy = self.repair_decision(brief, f"q50-{n}-original")
+                p = self.run_dispatch(brief, first, policy, url, f"q50-{n}-state")
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("the outcome is unknown", p.stdout)
+                self.assertEqual(len(posts()), 1)
+                v = self.ledger_view()
+                self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))  # held, no outcome record
+                self.assertIn("outcome unknown", self.watchdog_view(f"q50-{n}-state")["terminal"])
+                second, policy2 = self.repair_decision(brief, f"q50-{n}-repair")
+                p = self.run_dispatch(brief, second, policy2, url, f"q50-{n}-fresh")
+                self.assertEqual(p.returncode, 3, p.stdout)
+                self.assertEqual(len(posts()), 1)
+        # and classify() itself, on the same bodies: none is a terminal class
+        D = _load(DISPATCH, "grok_dispatch_q50")
+        ok = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "x"}}
+        bodies = {"an error in the only choice": [dict(ok, error={"code": 502})],
+                  "an error in a choice without finish_reason": [{"index": 0, "message": ok["message"],
+                                                                  "error": {"code": 502}}],
+                  "a second choice with an error": [ok, dict(ok, index=1, error={"code": 502})],
+                  "two clean choices": [ok, dict(ok, index=1)],
+                  "no choices": [], "finish_reason error": [dict(ok, finish_reason="error")],
+                  "choices not a list": {"0": ok}}
+        for label, choices in bodies.items():
+            with self.subTest(body=label):
+                data = json.dumps({"mock": True, "choices": choices}).encode()
+                meta = {"status": 200, "content-length": str(len(data)), "received": len(data), "error": None}
+                self.assertIsNone(D.classify(meta, data)[0])
+        data = json.dumps({"mock": True, "choices": [ok]}).encode()  # control: one clean choice is complete
+        self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
+                                     "error": None}, data)[0], "completed")
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

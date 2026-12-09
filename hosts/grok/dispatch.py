@@ -1183,13 +1183,20 @@ def classify(meta: dict, data: bytes):
         return None, "a malformed response body"
     if not isinstance(reply, dict) or "error" in reply:
         return None, "a 200 response carrying an error (its execution is not known to have ended)"
+    choices = reply.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:  # exactly one choice (the coordinator on 31ce96a)
+        return None, "not a chat completion with exactly one choice"
+    choice = choices[0]
+    if not isinstance(choice, dict) or "error" in choice:  # an error inside the choice is a provider error too
+        return None, "a 200 response whose choice carries an error (its execution is not known to have ended)"
     try:
-        choice = reply["choices"][0]
         content, finish = choice["message"]["content"], choice.get("finish_reason")
-    except (KeyError, IndexError, TypeError, AttributeError):
+    except (KeyError, TypeError, AttributeError):
         return None, "not a chat completion"
     if not isinstance(content, str):
         return None, "not a chat completion"
+    if finish == "error":
+        return None, "a choice that ended in an error (finish_reason error)"
     if finish == "length":
         return "length", "a valid completion cut at its token limit"
     if finish not in (None, "stop"):
