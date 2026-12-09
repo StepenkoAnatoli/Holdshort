@@ -676,6 +676,9 @@ After GPT's forty-ninth review of #179 (test code only):
     launcher left, with a control under a launcher that ignores and blocks both; and the SIGCHLD test's stand-in
     makes SIGSYS deliverable before it ends by it (GPT's fifty-second review, F3: a launcher that ignored SIGINT made
     the SIGINT row fail with nothing wrong)
+  - the reaper's real own_view check compares its answer under a name that is not UTF-8 with its answer before the
+    rename, and counts only a rename shown done, as the census's real test now does for its sleeper (GPT's
+    fifty-second review, F4: it expected None on any Linux, and an unperformed rename passed it)
 """
 from __future__ import annotations
 
@@ -3350,11 +3353,6 @@ class GroupIdReuse(unittest.TestCase):
         def undecodable(path):
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
         self.assertIn("cannot be read (UnicodeDecodeError", own_view(undecodable, getpid=lambda: 7))
-        if LINUX:  # its own status read for real, under a name that is not UTF-8 (the class of 1a06ad7's H2)
-            named = subprocess.run([sys.executable, "-I", "-c", B3_REAPER.split('\nif __name__ == "__main__":')[0]
-                                    + "\nctypes.CDLL(None).prctl(15, b'\\xffx', 0, 0, 0)\nprint(repr(own_view()))\n"],
-                                   capture_output=True, text=True, timeout=60, check=False)
-            self.assertEqual((named.stdout, named.returncode), ("None\n", 0), named.stderr)
         stats = {"10": "10 (sh) S 7 10 10", "11": "11 (python3) S 99 11 11",  # 11: new, but not the reaper's child
                  "12": "12 (sleep) Z 7 12 12",  # ended and not reaped: still its child
                  "13": FileNotFoundError(errno.ENOENT, "gone"),  # ended and reaped between the listing and its read
@@ -3805,21 +3803,54 @@ class GroupIdReuse(unittest.TestCase):
         finally:
             signal.signal(signal.SIGCHLD, original)
 
+    @unittest.skipUnless(LINUX, "/proc is Linux")
+    def test_b3_reaper_reads_its_own_status_under_any_name(self):
+        # B3's reaper's own_view, run for real in a process that renames itself to a name that is not UTF-8 (its
+        # /proc/self/status shows the name as it is): it answers as it did before the rename, whatever that answer is
+        # (None in its own PID view, a reason in another's), and the rename is shown done before it counts (GPT's
+        # fifty-second review, F4: the check expected None on any Linux, and did not see that the name changed)
+        code = (B3_REAPER.split('\nif __name__ == "__main__":')[0]
+                + "\nbefore = own_view()\n"
+                  "rc = ctypes.CDLL(None, use_errno=True).prctl(15, b'\\xffx', 0, 0, 0)\n"
+                  "name = [line for line in open('/proc/self/status', 'rb').read().splitlines()\n"
+                  "        if line.startswith(b'Name:')]\n"
+                  "print(json.dumps({'before': before, 'rc': rc, 'errno': ctypes.get_errno(),\n"
+                  "                  'renamed': name == [b'Name:\\t\\xffx'], 'after': own_view()}))\n")
+        ran = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60,
+                             check=False)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        seen = json.loads(ran.stdout)
+        if not (seen["rc"] == 0 and seen["renamed"]):  # the rename was not done: nothing here is shown
+            self.skipTest(f"this process could not take a name that is not UTF-8 ({seen}): own_view's real read of "
+                          "such a name is not exercised here")
+        self.assertEqual(seen["after"], seen["before"], seen)
+
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_reaper_reads_any_name_proc_shows(self):
         # A process's name (comm) is any 15 bytes, and /proc/<pid>/stat shows it as they are. A stand-in for B3's case
         # leaves a sleeper in a session of its own whose name is not UTF-8: B3's reaper still reaps it, and ends with
         # no child left (the break test of 1a06ad7, H2: its census read stat as UTF-8 text and raised, so the
         # teardown ended and the sleeper ran on; any process in its PID view with such a name was enough)
+        named = ("import ctypes, time\n"  # the sleeper: renamed, and saying what its stat shows (GPT's fifty-second
+                 "rc = ctypes.CDLL(None).prctl(15, b'\\xffleft', 0, 0, 0)\n"  # review, F4's class: a rename refused
+                 "stat = open('/proc/self/stat', 'rb').read()\n"  # left it ASCII, and the test passed unexercised)
+                 "print(rc, stat[stat.index(b'(') + 1:stat.rindex(b')')].hex(), flush=True)\n"
+                 "time.sleep(20)\n")
         stand_in = ("import subprocess, sys\n"
-                    "p = subprocess.Popen([sys.executable, '-c', 'import ctypes, time; ctypes.CDLL(None).prctl(15, "
-                    "b\"\\\\xffleft\", 0, 0, 0); print(1, flush=True); time.sleep(20)'], stdout=subprocess.PIPE, "
-                    "stdin=subprocess.DEVNULL, start_new_session=True)\n"
-                    "p.stdout.readline(); p.stdout.close(); print(p.pid, flush=True)\n")
-        reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
+                    "p = subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdout=subprocess.PIPE, "
+                    "stdin=subprocess.DEVNULL, start_new_session=True, text=True)\n"
+                    "line = p.stdout.readline()\n"
+                    "p.stdout.close()\n"
+                    "print(p.pid, line.strip(), flush=True)\n")
+        reaper, output = self.b3_reap([sys.executable, "-c", stand_in, named], limit=30)
         if reaper.get("unavailable"):
             self.skipTest(reaper["unavailable"])
-        sleeper = int(output.split()[0])
+        sleeper, rc, name = output.split()[:3]
+        sleeper = int(sleeper)
+        if (rc, bytes.fromhex(name)) != ("0", b"\xffleft"):  # its teardown was still checked below; skipped after
+            self.assertIn(sleeper, reaper["reaped"], reaper)
+            self.skipTest(f"the sleeper could not take a name that is not UTF-8 (prctl {rc}, stat shows "
+                          f"{bytes.fromhex(name)!r}): the census's read of such a name is not exercised here")
         self.assertEqual((reaper["error"], reaper["case"], reaper["no_children"], reaper["unresolved"]),
                          (None, 0, True, None), reaper)
         self.assertIn(sleeper, reaper["reaped"], reaper)
