@@ -492,18 +492,30 @@ def _abs(text_lines_b: list[bytes], line: int, col: int) -> int:
     return sum(len(x) + 1 for x in text_lines_b[:line - 1]) + col
 
 
+def _statement_span(text: str, line: int) -> tuple[int, int]:
+    """The lines of the simple statement that starts on line (a script's statement for a line inside a script), or
+    (line, line)."""
+    tree = ast.parse(text)
+    for first, _, code, stree in scripts(text, tree):
+        for node in ast.walk(stree):
+            if isinstance(node, ast.stmt) and node.lineno + first - 1 == line and not hasattr(node, "body"):
+                return line, node.end_lineno + first - 1
+    for node in ast.walk(tree):
+        if isinstance(node, ast.stmt) and node.lineno == line and not hasattr(node, "body"):
+            return line, node.end_lineno
+    return line, line
+
+
 def mutate(text: str, act: Act) -> str:
-    if not act.site:
-        lines = text.split("\n")
-        first = lines[act.first - 1]
-        indent = first[:len(first) - len(first.lstrip())]
-        lines[act.first - 1:act.last] = [indent + (act.removal or "pass")]
-        return "\n".join(lines)
     lines = text.split("\n")
-    if act.removal:  # an explicit removal replaces the statement's first line
-        first = lines[act.first - 1]
-        indent = first[:len(first) - len(first.lstrip())]
-        lines[act.first - 1] = indent + act.removal
+    first = lines[act.first - 1]
+    indent = first[:len(first) - len(first.lstrip())]
+    if not act.site:  # the marked lines, or the whole statement a one-line marker starts, become the removal
+        last = act.last if act.last > act.first else _statement_span(text, act.first)[1]
+        lines[act.first - 1:last] = [indent + (act.removal or "pass")]
+        return "\n".join(lines)
+    if act.removal:  # an explicit removal replaces the statement the marker is on
+        lines[act.first - 1:_statement_span(text, act.first)[1]] = [indent + act.removal]
         return "\n".join(lines)
     data = text.encode("utf-8")
     blines = data.split(b"\n")
@@ -526,7 +538,7 @@ def mutate(text: str, act: Act) -> str:
     m = re.match(r"^(\s*)([\w.\[\]\"']+)\s*=\s*(.+?)(\s*#.*)?$", lines[act.first - 1])
     if not m:
         raise SystemExit(f"{act.file}:{act.first}: site {act.id}: no removal can be derived")
-    lines[act.first - 1] = f"{m.group(1)}{m.group(2)} = {m.group(2)}"
+    lines[act.first - 1:_statement_span(text, act.first)[1]] = [f"{m.group(1)}{m.group(2)} = {m.group(2)}"]
     return "\n".join(lines)
 
 
@@ -563,7 +575,11 @@ def run_harness(tree: Path, names: list[str], trace: bool, timeout: int) -> dict
         (trace_dir / "site" / "sitecustomize.py").write_text(SITECUSTOMIZE, encoding="utf-8")
         cmd += ["--trace-dir", str(trace_dir)]
     cmd += names
+    # no bytecode is written or reused: each mutant tree is a fresh copy without __pycache__, and with
+    # PYTHONDONTWRITEBYTECODE no cached .pyc (validated only by a whole-second mtime and the size) can stand in for a
+    # mutated source in this run or a later one (the coordinator, from #187's runner)
     env = {k: v for k, v in os.environ.items() if k not in ("OPENROUTER_API_KEY", "PYTHONPATH")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
         p = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -616,7 +632,10 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
             copy_tree(snapshot, tree)
             src = tree / act.file
             before = src.read_text(encoding="utf-8")
-            mutated = mutate(before, act)
+            try:
+                mutated = mutate(before, act)
+            except (SystemExit, Exception) as e:  # no removal could be derived: reported, never red
+                return act, cases, "INVALID", [("-", ("HARNESS", f"mutation: {e}"))]
             problem = compiles(mutated)
             if problem is None and _script_count(mutated) != _script_count(before):
                 problem = "an embedded script no longer parses"

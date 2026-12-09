@@ -74,7 +74,7 @@ def PARENT_KEEPS_AUTH(D):
     completion (closing an authorization its child never used; dispatch Job identity and resolution) is left out, as
     the child is still to run."""
     from unittest import mock
-    return mock.patch.object(D, "_complete", lambda *a, **k: 0)
+    return mock.patch.object(D, "_complete", lambda *a, **k: 0)  # site parent-keeps-auth/complete act
 
 
 _MSG = b'"message": {"role": "assistant", "content": "x"}'
@@ -659,7 +659,7 @@ class BreakTest(Dispatch):
         import threading
         hits = []
 
-        class Trap(http.server.BaseHTTPRequestHandler):
+        class Trap(http.server.BaseHTTPRequestHandler):  # site b2r/trap tripwire
             def log_message(self, *a):
                 pass
 
@@ -668,7 +668,7 @@ class BreakTest(Dispatch):
                 self.send_response(200)
                 self.end_headers()
 
-        class Redirect(http.server.BaseHTTPRequestHandler):
+        class Redirect(http.server.BaseHTTPRequestHandler):  # site b2r/redirect-server owned
             def log_message(self, *a):
                 pass
 
@@ -997,7 +997,7 @@ class BreakTest993(Base):
         args = ["--brief", str(FIX / "brief-general.json"), "--policy", str(POLICY), "--decision", str(self.dir / "d.json"),
                 "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"), "--state-dir", str(self.dir / "st")]
         out = io.StringIO()
-        with mock.patch.object(D, "_load", broken), contextlib.redirect_stdout(out):
+        with mock.patch.object(D, "_load", broken), contextlib.redirect_stdout(out):  # site k3/load act
             rc = D.main(args)
         self.assertEqual(rc, 3, out.getvalue())
         self.assertIn("REFUSED: PermissionError", out.getvalue())
@@ -1031,10 +1031,11 @@ class BreakTest993(Base):
                 return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 10,
                                        int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
             return st
-        with mock.patch.object(Path, "stat", stale):
+        with mock.patch.object(Path, "stat", stale):  # site k5/stat act
             with self.assertRaises(BR.BriefError) as cm:
                 BR.load_json_bounded(path, "brief", BR.BRIEF_MAX_BYTES)
         self.assertIn("exceeds", str(cm.exception))
+        self.assertIn("bytes read", str(cm.exception))  # past the stale stat: the bounded read refused it (F2)
         small = self.write("k5-ok.json", read("brief-general.json"))
         self.assertEqual(BR.load_json_bounded(small, "brief", BR.BRIEF_MAX_BYTES)["taskId"], "general-task")
 
@@ -1198,9 +1199,9 @@ def patched(name, file):
             p = Path({str(policy)!r}); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3
             p.write_text(json.dumps(pol))  # act g5/policy-write write
             return sup(*a, **k)
-        m.supervise = supervise
+        m.supervise = supervise  # site g5/supervise act
     return m
-d._load = patched
+d._load = patched  # site g5/load act
 sys.exit(d.main(sys.argv[1:]))
 """)
         cmd = [sys.executable, str(script), "--brief", str(brief), "--policy", str(policy), "--decision", str(dec),
@@ -1452,7 +1453,7 @@ class BreakTest742(Dispatch):
                         str(self.dir / "d.json"), "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"),
                         "--state-dir", str(self.dir / "st")]
                 out = io.StringIO()
-                with mock.patch.object(D, "HERE", root / "hosts" / "grok"), contextlib.redirect_stdout(out):
+                with mock.patch.object(D, "HERE", root / "hosts" / "grok"), contextlib.redirect_stdout(out):  # site h2/here act
                     rc = D.main(args)
                 self.assertEqual(rc, 3, out.getvalue())
                 self.assertIn(f"REFUSED: OSError: cannot load ", out.getvalue())
@@ -1480,13 +1481,13 @@ class BreakTest742(Dispatch):
 
         def small():
             m = real()
-            m.DECISION_MAX_BYTES = 1024
+            m.DECISION_MAX_BYTES = 1024  # site h3b/limit act
             return m
         policy, err = R.load_host_policy(self.policy)
         self.assertIsNone(err)
         out_file = self.dir / "too-big.decision.json"
         out = io.StringIO()
-        with mock.patch.object(R, "_brief_module", small), contextlib.redirect_stdout(out):
+        with mock.patch.object(R, "_brief_module", small), contextlib.redirect_stdout(out):  # site h3b/module act
             rc = R.run_brief(policy, self.fix / "brief-general.json", out_file)
         self.assertEqual(rc, 0, out.getvalue())  # 46fa979 break test, H6: decide() blocks it; nothing is written
         self.assertIn("Route:             blocked", out.getvalue())
@@ -1530,6 +1531,7 @@ class BreakTest742(Dispatch):
         # GPT on 742a375 (P3), and on bfd78ba (P3): count every byte the loader asks for and gets, across all its
         # reads (os.read returns short chunks here), including files whose stat() size understates them (procfs
         # reports 0), so the over-limit case reaches the read instead of stopping at the size check
+        import contextlib
         import os
         from unittest import mock
         reads = []
@@ -1541,6 +1543,7 @@ class BreakTest742(Dispatch):
             return got
 
         def understated(self_, *a, **k):
+            understated_for.append(self_)  # what the loader asked: the witness that it saw this stat
             st = real_stat(self_, *a, **k)
             return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0,
                                    int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
@@ -1557,13 +1560,17 @@ class BreakTest742(Dispatch):
                             if not path.exists():
                                 path.write_bytes(self.padded(base, size, multibyte))
                             reads.clear()
-                            with mock.patch.object(os, "read", short_read), \
-                                    mock.patch.object(Path, "stat", understated if stale else real_stat):
+                            understated_for = []
+                            with contextlib.ExitStack() as stack:
+                                stack.enter_context(mock.patch.object(os, "read", short_read))  # site k5b/read act
+                                if stale:  # a size of 0, as procfs reports it (GPT on 8f6150e, F2: only where it acts)
+                                    stack.enter_context(mock.patch.object(Path, "stat", understated))  # site k5b/stat act
                                 if ok:
                                     self.assertIn("pad", BR.load_json_bounded(path, what, limit))
                                 else:
                                     with self.assertRaisesRegex(BR.BriefError, f"more than {limit} bytes read"):
                                         BR.load_json_bounded(path, what, limit)
+                            self.assertEqual(path in understated_for, stale)
                             got = 0
                             for asked, returned in reads:  # never asks for more than the bound has left
                                 self.assertLessEqual(asked, limit + 1 - got, reads[:3])
@@ -1582,14 +1589,15 @@ class BreakTest742(Dispatch):
         def load_capturing(name, file):
             m = real(name, file)
             if file == "route.py":
-                m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0
+                m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0  # site k3b/supervise act
             return m
         brief = self.fix / "brief-general.json"
         args = ["--brief", str(brief), "--policy", str(self.policy), "--decision", str(self.decision_for(brief)),
                 "--base-url", self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "st")]
         with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()), \
-                PARENT_KEEPS_AUTH(D):
+                PARENT_KEEPS_AUTH(D):  # site k3b/load-capturing act
             D.main(args)
+        self.assertIn("cmd", captured, "the supervisor was replaced: it recorded the child's command and ran nothing")
         auth = Path(captured["cmd"][-1])
 
         def broken(name, file):
@@ -1597,7 +1605,7 @@ class BreakTest742(Dispatch):
                 raise PermissionError(13, "Permission denied\n\x1b[2J", file)  # act k3b/raise raise
             return real(name, file)
         err = io.StringIO()
-        with mock.patch.object(D, "_load", broken), contextlib.redirect_stderr(err):
+        with mock.patch.object(D, "_load", broken), contextlib.redirect_stderr(err):  # site k3b/load-broken act
             rc = D.main(captured["cmd"][2:])
         self.assertEqual(rc, D.CLOSED_BEFORE_SEND, err.getvalue())  # consumed, refused and closed before any request
         self.assertIn("REFUSED in child", err.getvalue())
@@ -1657,7 +1665,7 @@ class GPTReviewBfd78ba(Dispatch):
             with self.subTest(label):
                 here = self.tree(f"g1a-{label}", file, edit)
                 out = io.StringIO()
-                with mock.patch.object(D, "HERE", here), contextlib.redirect_stdout(out):
+                with mock.patch.object(D, "HERE", here), contextlib.redirect_stdout(out):  # site g1a/here act
                     rc = D.main(self.dispatch_args())
                 self.assertEqual(rc, 3, out.getvalue())
                 self.assertIn(f"REFUSED: OSError: cannot load {file}", out.getvalue())
@@ -1677,17 +1685,18 @@ class GPTReviewBfd78ba(Dispatch):
                 def load_capturing(name, f):
                     m = real(name, f)
                     if f == "route.py":
-                        m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0
+                        m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0  # site g1b/supervise act
                     return m
                 b = json.loads((self.fix / "brief-general.json").read_text())
                 b["objective"] += f" ({label})"  # a decision of its own: each is used once
                 with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()), \
-                        PARENT_KEEPS_AUTH(D):
+                        PARENT_KEEPS_AUTH(D):  # site g1b/load-capturing act
                     D.main(self.dispatch_args(self.write(f"g1b-{label}.json", b)))
+                self.assertIn("cmd", captured, "the supervisor was replaced: it recorded the child's command and ran nothing")
                 auth = Path(captured["cmd"][-1])
                 here = self.tree(f"g1b-{label}", file, edit)
                 err = io.StringIO()
-                with mock.patch.object(D, "HERE", here), contextlib.redirect_stderr(err):
+                with mock.patch.object(D, "HERE", here), contextlib.redirect_stderr(err):  # site g1b/here act
                     rc = D.main(captured["cmd"][2:])
                 self.assertEqual(rc, D.CLOSED_BEFORE_SEND, err.getvalue())  # consumed, refused, closed
                 self.assertIn("REFUSED in child", err.getvalue())
@@ -1712,7 +1721,7 @@ class GPTReviewBfd78ba(Dispatch):
         args = self.dispatch_args(brief)
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
         out = io.StringIO()
-        with mock.patch.object(D, "_load", second_route_load_fails), contextlib.redirect_stdout(out):
+        with mock.patch.object(D, "_load", second_route_load_fails), contextlib.redirect_stdout(out):  # site g1c/load act
             rc = D.main(args)
         self.assertEqual(rc, 3, out.getvalue())
         self.assertIn("REFUSED: OSError: cannot load route.py", out.getvalue())
@@ -1734,21 +1743,23 @@ class GPTReviewBfd78ba(Dispatch):
         real_stat = Path.stat
 
         def checked_before_the_swap(self_, *a, **k):  # stat() saw a regular file; the open finds the FIFO
+            seen.append(self_)  # what the loader asked: the witness that it saw this stat (GPT on 8f6150e, F2)
             return real_stat(regular if self_ == fifo else self_, *a, **k)
-        result = {}
+        result, seen = {}, []
 
         def load():
             try:
                 BR.load_json_bounded(fifo, "brief", BR.BRIEF_MAX_BYTES)
             except BR.BriefError as exc:
                 result["err"] = str(exc)
-        with mock.patch.object(Path, "stat", checked_before_the_swap):
+        with mock.patch.object(Path, "stat", checked_before_the_swap):  # site g2a/stat act
             t = threading.Thread(target=load, daemon=True)
             t.start()
             t.join(10)
         if t.is_alive():  # release the blocked open before failing
             os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
             self.fail("load_json_bounded blocked opening a FIFO")
+        self.assertIn(fifo, seen)  # the check passed on the stale stat; the open then found the FIFO
         self.assertIn("brief is not a regular file", result.get("err", ""))
 
     def test_g2b_a_symlink_loop_is_unreadable_not_missing(self):
@@ -1779,13 +1790,17 @@ class GPTReviewBfd78ba(Dispatch):
             with self.subTest(bound=bound):
                 def at(m_bound=bound):
                     m = real()
-                    m.DECISION_MAX_BYTES = m_bound
+                    m.DECISION_MAX_BYTES = m_bound  # site g4/limit act
+                    used.append(m.DECISION_MAX_BYTES)  # the bound the run used (GPT on 8f6150e, F2)
                     return m
+                used = []
                 target = self.dir / f"g4-{bound}.json"
                 printed = io.StringIO()
-                with mock.patch.object(R, "_brief_module", at), contextlib.redirect_stdout(printed):
+                with mock.patch.object(R, "_brief_module", at), contextlib.redirect_stdout(printed):  # site g4/module act
                     rc = R.run_brief(policy, brief, target)
                 self.assertEqual(rc, 0)
+                self.assertTrue(used)
+                self.assertEqual(set(used), {bound})
                 if ok:
                     self.assertEqual(target.read_bytes(), first.read_bytes())
                 else:  # 46fa979 break test, H6: one byte over is blocked by decide(), not refused by the writer
@@ -1867,7 +1882,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
                 b = json.loads((self.fix / "brief-general.json").read_text())
                 b["objective"] += f" (f1a-{label})"  # a decision of its own: each is used at most once
                 out = io.StringIO()
-                with mock.patch.object(D, "HERE", here), contextlib.redirect_stdout(out):
+                with mock.patch.object(D, "HERE", here), contextlib.redirect_stdout(out):  # site f1a/here act
                     rc = D.main(self.dispatch_args(self.write(f"f1a-{label}.json", b)))
                 self.assertEqual(rc, 3, out.getvalue())
                 self.assertIn(f"REFUSED: OSError: cannot load {file}: ", out.getvalue())
@@ -1885,14 +1900,15 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         def load_capturing(name, f):
             m = real(name, f)
             if f == "route.py":
-                m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0
+                m.supervise = lambda cmd, *a, **k: captured.setdefault("cmd", cmd) and 0  # site captured_child/supervise act
             return m
         b = json.loads((self.fix / "brief-general.json").read_text())
         b["objective"] += f" ({label})"  # a decision of its own: each is used once
         brief = self.write(f"{label}.json", b)
         with mock.patch.object(D, "_load", load_capturing), contextlib.redirect_stdout(io.StringIO()), \
-                PARENT_KEEPS_AUTH(D):
+                PARENT_KEEPS_AUTH(D):  # site captured_child/load act
             D.main(self.dispatch_args(brief))
+        self.assertIn("cmd", captured, "the supervisor was replaced: it recorded the child's command and ran nothing")
         return D, captured["cmd"][2:], Path(captured["cmd"][-1]), brief
 
     def run_child(self, D, argv, here=None):
@@ -1905,7 +1921,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         def go():
             with contextlib.ExitStack() as stack:
                 if here is not None:
-                    stack.enter_context(mock.patch.object(D, "HERE", here))
+                    stack.enter_context(mock.patch.object(D, "HERE", here))  # site run_child/here act
                 stack.enter_context(contextlib.redirect_stderr(err))
                 box["rc"] = D.main(argv)
         t = threading.Thread(target=go, daemon=True)
@@ -1941,7 +1957,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         out, box = io.StringIO(), {}
 
         def go():
-            with mock.patch.object(D, "_reserve", reserve_then_swap), contextlib.redirect_stdout(out):
+            with mock.patch.object(D, "_reserve", reserve_then_swap), contextlib.redirect_stdout(out):  # site swap_after_reservation/reserve act
                 box["rc"] = D.main(self.dispatch_args(brief))
         t = threading.Thread(target=go, daemon=True)
         t.start()
@@ -2048,13 +2064,17 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
 
         def at_its_size():
             m = real_module()
-            m.DECISION_MAX_BYTES = n
+            m.DECISION_MAX_BYTES = n  # site f3/limit act
+            used.append(m.DECISION_MAX_BYTES)  # the bound the run used (GPT on 8f6150e, F2)
             return m
+        used = []
         target, probe = self.dir / "f3-windows.json", self.dir / "f3-probe.txt"
         with mock.patch.object(Path, "write_text", as_on_windows), mock.patch.object(R, "_brief_module", at_its_size), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()):  # site f3/write-text act; site f3/module act
             self.assertEqual(R.run_brief(policy, brief, target), 0)
             probe.write_text("a\nb")
+        self.assertTrue(used)
+        self.assertEqual(set(used), {n})  # the bound was the decision's own size: one byte more would be refused
         self.assertEqual(probe.read_bytes(), b"a\r\nb")  # the translation was in force (GPT on 680fb49)
         self.assertEqual(target.read_bytes(), first.read_bytes())
         self.assertLessEqual(target.stat().st_size, n)
@@ -2117,7 +2137,9 @@ class GPTReview7e9564d(GPTReview9d89e01):
                 D = _load(DISPATCH, f"grok_dispatch_gpt_7e9_l2_{label.replace('-', '_')}")
                 ledger = self.dir / f"ledger-{label}.txt"
                 ledger.write_bytes(content)
-                patches = [mock.patch.object(D, k, v, create=True) for k, v in bounds.items()]
+                patches = []
+                if bounds:  # only the row that has a bound of its own (GPT on 8f6150e, F2)
+                    patches = [mock.patch.object(D, k, v, create=True) for k, v in bounds.items()]  # site l2/bounds act
                 t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief(f"l2-{label}")), ledger),
                                              patches)
                 self.assertFalse(t.is_alive())
@@ -2131,7 +2153,8 @@ class GPTReview7e9564d(GPTReview9d89e01):
         ledger = self.dir / "ledger-at-bound.txt"
         line = ("cd" * 32 + "\n").encode()
         ledger.write_bytes(line * 64)  # 4160 bytes
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(line) * 64, create=True):
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(line) * 64, create=True):  # site l3/bound act
+            self.assertEqual(D.LEDGER_MAX_BYTES, len(line) * 64)  # the ledger is exactly at the bound in force (F2)
             entries = []
             self.assertEqual(D._ledger_scan(ledger, entries.append), len(line) * 64)
             self.assertEqual(len(entries), 64)
@@ -2149,9 +2172,9 @@ class GPTReview7e9564d(GPTReview9d89e01):
                 def supervise(cmd, *a, **k):
                     D._write_private(Path(cmd[-1]).parent / name, data)
                     return rc
-                m.supervise = supervise
+                m.supervise = supervise  # site parent_with_child_record/supervise act
             return m
-        return self.run_parent(D, self.dispatch_args(self.own_brief(label)), [mock.patch.object(D, "_load", load)])
+        return self.run_parent(D, self.dispatch_args(self.own_brief(label)), [mock.patch.object(D, "_load", load)])  # site parent_with_child_record/load act
 
     def test_r1_an_oversized_response_is_unreadable_not_read(self):
         # a child that consumed its authorization and left a response over the bound (with metadata claiming it whole):
@@ -2175,9 +2198,9 @@ class GPTReview7e9564d(GPTReview9d89e01):
                         {"status": 200, "content-length": str(len(data)), "received": len(data),
                          "sha256": D._sha(data), "error": None}).encode())
                     return 0
-                m.supervise = supervise
+                m.supervise = supervise  # site r1/supervise act
             return m
-        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("r1")), [mock.patch.object(D, "_load", load)])
+        t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("r1")), [mock.patch.object(D, "_load", load)])  # site r1/load act
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, D.SEND_UNRESOLVED, out[-500:])
         self.assertIn("the outcome is unknown (no readable response artifact (response.json exceeds 1048577 bytes))",
@@ -2259,7 +2282,7 @@ class GPTReview8734a32(GPTReview7e9564d):
         for _ in range(100):
             deep = functools.wraps(deep)(lambda *x, **k: None)
         looped = functools.wraps(sync)(lambda *x: None)
-        looped.__wrapped__ = looped
+        looped.__wrapped__ = looped  # site s1/looped owned
         not_synchronous = {
             "partial(wraps(async))": functools.partial(wa),
             "object.__call__ = wraps(async)": WrapsCall(),
@@ -2315,7 +2338,7 @@ class GPTReview8734a32(GPTReview7e9564d):
         brief = self.own_brief("c1")
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
         t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(brief), ledger),
-                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", room - 1)])  # one byte short
+                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", room - 1)])  # one byte short  # site c1/bound act
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, 3, out)
         self.assertIn(f"REFUSED: OSError: ledger {ledger.name} is full for new dispatches", out)
@@ -2328,8 +2351,14 @@ class GPTReview8734a32(GPTReview7e9564d):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c2")
         ledger = self.dir / "c2-ledger.txt"  # a new pair: its generation, issued, consumed and outcome auth bytes
+        bound, seen, real_reserve = len(GEN_LINE) + 170 + 42 + 370, [], D._reserve
+
+        def reserve(*a, **k):
+            seen.append(D.LEDGER_MAX_BYTES)  # the bound the reservation saw (GPT on 8f6150e, F2)
+            return real_reserve(*a, **k)
         t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief("c2")), ledger),
-                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370)])
+                                     [mock.patch.object(D, "LEDGER_MAX_BYTES", bound),  # site c2/bound act
+                                      mock.patch.object(D, "_reserve", reserve)])  # site c2/reserve instrument
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, 0, out)
         auth = ledger.with_name(ledger.name + ".auth")
@@ -2339,13 +2368,14 @@ class GPTReview8734a32(GPTReview7e9564d):
                          ["generation", "issued", "consumed", "outcome", "committed"])
         self.assertEqual(lines[-2].split()[4], "completed")
         self.assertLessEqual(len(auth.read_bytes()), len(GEN_LINE) + 170 + 42 + 370)
+        self.assertEqual(seen, [bound])
 
     def test_c3_no_append_takes_a_ledger_past_its_hard_bound(self):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_873_c3")
         ledger = self.dir / "c3-ledger.txt"
         ledger.write_text("ab" * 32 + "\n")  # 65 bytes
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", 130, create=True), D._flocked(ledger) as fd:
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", 130, create=True), D._flocked(ledger) as fd:  # site c3/bound act
             D._append_line(ledger, "cd" * 32, fd)  # 130: at the bound
             with self.assertRaisesRegex(OSError, "c3-ledger.txt is full"):
                 D._append_line(ledger, "x", fd)
@@ -2368,10 +2398,10 @@ class GPTReviewEb817e9(GPTReview8734a32):
         shared = functools.update_wrapper(functools.partial(sync), sync)  # .func and .__wrapped__ are both sync
         wrapper = functools.wraps(sync)(lambda *args: sync(*args))
         diamond = functools.partial(wrapper)
-        diamond.__wrapped__ = wrapper  # .func and .__wrapped__ are the same wrapper, which wraps sync
+        diamond.__wrapped__ = wrapper  # .func and .__wrapped__ are the same wrapper, which wraps sync  # site w1/diamond owned
         shared_async = functools.update_wrapper(functools.partial(a), a)
         looped = functools.wraps(sync)(lambda *x: None)
-        looped.__wrapped__ = looped
+        looped.__wrapped__ = looped  # site w1/looped owned
 
         class Helper:
             def __init__(self, path):
@@ -2433,7 +2463,8 @@ class GPTReviewEb817e9(GPTReview8734a32):
                 with self.subTest(label=label, bound=bound):
                     ledger = self.dir / f"k1-{abs(hash((label, bound)))}.txt"
                     write_pair(ledger, ledger_text, auth_text)
-                    with mock.patch.object(D, "LEDGER_MAX_BYTES", bound):
+                    with mock.patch.object(D, "LEDGER_MAX_BYTES", bound):  # site k1/bound act
+                        self.assertEqual(D.LEDGER_MAX_BYTES, bound)  # the bound in force (GPT on 8f6150e, F2)
                         if ok:
                             self.assertTrue(D._reserve(ledger, h2, tj(h2)))
                         else:
@@ -2567,7 +2598,7 @@ class BreakTest46fa979(GPTReview6067c87):
         D = _load(DISPATCH, "grok_dispatch_bt46f_b1")
         got, release, posts = threading.Event(), threading.Event(), []
 
-        class Slow(http.server.BaseHTTPRequestHandler):
+        class Slow(http.server.BaseHTTPRequestHandler):  # site b1/server owned
             def do_POST(self):
                 posts.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 got.set()
@@ -2596,15 +2627,16 @@ class BreakTest46fa979(GPTReview6067c87):
                     seen["second"] = (second.returncode, second.stderr)
                     seen["auth"] = Path(cmd[-1])
                     return 2
-                m.supervise = supervise
+                m.supervise = supervise  # site b1/supervise act
             return m
         args = self.dispatch_args(self.own_brief("b1"))
         args[args.index("--base-url") + 1] = f"http://127.0.0.1:{server.server_address[1]}"
         try:
-            t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+            t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site b1/load act
         finally:
             release.set()
             server.shutdown()
+        self.assertIn("got", seen, "the supervisor was replaced: it killed the child after its request")
         self.assertTrue(seen["got"])
         self.assertEqual(seen["wait"], -__import__("signal").SIGKILL)  # killed, not ended some other way
         self.assertEqual(len(posts), 1)
@@ -2632,7 +2664,7 @@ class BreakTest46fa979(GPTReview6067c87):
                 scanned.set()
                 go.wait(20)
             return r
-        with mock.patch.object(D, "_ledger_scan", scan):
+        with mock.patch.object(D, "_ledger_scan", scan):  # site b2/scan act
             a = threading.Thread(target=lambda: res.__setitem__("A", D._reserve(L, h, tj(h))), name="A")
             a.start()
             self.assertTrue(scanned.wait(20))
@@ -2738,6 +2770,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         # again; ledgers now follow _read_private's rule (this user's own file, not writable by group or others).
         # "Owned by another user" is the target file's st_uid seen as another uid (os.fstat wrapped for that inode
         # only), not a chown: the CI runner is not root (GPT on 8a875d0, F3). The group/others modes are real.
+        import contextlib
         import os
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_owner_o5")
@@ -2760,16 +2793,20 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
                 def fstat(fd):
                     st = real_fstat(fd)
-                    if foreign and (st.st_dev, st.st_ino) == tid:
+                    if (st.st_dev, st.st_ino) == tid:
+                        faked.append(fd)  # the code asked about the target: the witness that it saw this owner
                         return os.stat_result(tuple(st)[:4] + (os.getuid() + 1,) + tuple(st)[5:10])
                     return st
-                before = (ledger.read_bytes(), auth.read_bytes())
-                with mock.patch.object(os, "fstat", fstat):
+                before, faked = (ledger.read_bytes(), auth.read_bytes()), []
+                with contextlib.ExitStack() as stack:
+                    if foreign:  # only where another owner is the case (GPT on 8f6150e, F2)
+                        stack.enter_context(mock.patch.object(os, "fstat", fstat))  # site o5/fstat act
                     with self.assertRaisesRegex(OSError, f"ledger {target.name} is not this user's own file, or group "
                                                          "or others can write it"):
                         D._reserve(ledger, "c" * 64, tj("c" * 64))
                     with self.assertRaisesRegex(OSError, "is not this user's own file"):  # verify()'s unlocked check
                         D._ledger_has(target, h1)
+                self.assertEqual(bool(faked), foreign)
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
         ok = self.dir / "o5-ok.txt"  # control: this user's own 0644 ledger is used
         write_pair(ok, R(h1) + "\n", "")
@@ -2859,7 +2896,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
                 fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.close(fd)  # act-end o8/rotate
             return real_scan(path, *a, **k)
-        with mock.patch.object(D, "_ledger_scan", scan):
+        with mock.patch.object(D, "_ledger_scan", scan):  # site o8/scan-1 act
             # the locked file still holds h_old: a replay is refused
             self.assertFalse(D._reserve(ledger, h_old, tj(h_old)))
         self.assertTrue(rotated.exists(), "the ledger was rotated inside both locks")  # the act's witness (F5)
@@ -2867,8 +2904,9 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         self.assertEqual(ledger.read_text(), "")  # nothing went into the file now at the path
         os.unlink(ledger)
         os.rename(rotated, ledger)
-        with mock.patch.object(D, "_ledger_scan", scan):
+        with mock.patch.object(D, "_ledger_scan", scan):  # site o8/scan-2 act
             self.assertTrue(D._reserve(ledger, h, tj(h)))
+        self.assertTrue(rotated.exists(), "the ledger was rotated inside both locks")
         self.assertEqual(reservations(rotated), [h_old, h])  # appended to the locked (now renamed) file
         self.assertEqual(ledger.read_text(), "")
 
@@ -2975,7 +3013,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             if stat.S_ISDIR(os.fstat(fd).st_mode) and os.path.samestat(os.fstat(fd), os.stat(st)):
                 raise OSError(errno.EINVAL, "Invalid argument")  # act q4/raise raise
             return real(fd)
-        t, rc, out = self.run_parent(D, self.dispatch_args(brief), patches=[mock.patch.object(os, "fsync", fsync)])
+        t, rc, out = self.run_parent(D, self.dispatch_args(brief), patches=[mock.patch.object(os, "fsync", fsync)])  # site q4/fsync act
         self.assert_refused_before_reservation(out, rc, t, h, st, "cannot be flushed")
         self.assertEqual(self.mock.requests(), [])
 
@@ -3199,7 +3237,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         with self.subTest("the capacity bound"):
             L = self.dir / "q10-full.txt"
             A = L.with_name(L.name + ".auth")
-            with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370):
+            with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370):  # site q10/bound act
                 g = D._reserve(L, h, tj(h))
                 with self.assertRaisesRegex(OSError, "is full for new dispatches"):
                     D._reserve(L, other, tj(other))
@@ -3238,7 +3276,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         def flock(fd, op):
             real(fd, op)
             if op == fcntl.LOCK_EX and not getattr(mine, "first", False):
-                mine.first = True
+                mine.first = True  # site q11/first owned
                 try:  # both hold their first lock before either takes its second
                     barrier.wait(timeout=2)
                 except threading.BrokenBarrierError:
@@ -3250,7 +3288,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 box[name] = D._reserve(ledger, h, tj(h))
             except OSError as e:
                 box[name] = e
-        with mock.patch.object(fcntl, "flock", flock):
+        with mock.patch.object(fcntl, "flock", flock):  # site q11/flock act
             threads = [threading.Thread(target=run, args=("x", x, "a" * 64), daemon=True),
                        threading.Thread(target=run, args=("y", y, "b" * 64), daemon=True)]
             for th in threads:
@@ -3304,16 +3342,17 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             def flush(self):
                 pass
         failures = []  # each failure observed where it left the stream (GPT on 680fb49)
-        Broken.write = observed(failures, "stderr.write", Broken.write)
+        Broken.write = observed(failures, "stderr.write", Broken.write)  # site q13/broken-write owned
         consumed = SimpleNamespace(ledger=self.dir / "q13-absent" / "ledger.txt", generation="0" * 32, nonce="f" * 32,
                                    decision="0" * 64, auth_sha="0" * 64)  # the consumed identity (GPT on e7a606e, F1)
         refused = (None, None, None, None, "authorization expired", consumed)
-        with mock.patch.object(D, "child_verify", lambda p: refused), mock.patch.object(sys, "stderr", Broken()):
+        with mock.patch.object(D, "child_verify", lambda p: refused), mock.patch.object(sys, "stderr", Broken()):  # site q13/verify act; site q13/stderr act
             try:
                 rc = D.send_child(["--send-child", str(priv / "auth.json")])
             except OSError:
                 rc = None
         self.assertEqual(failures, [("stderr.write", 1, 5)])  # the stream did fail, once
+        self.assertTrue((priv / D.REFUSAL_FILE).exists(), "no refusal note")
         self.assertEqual(json.loads((priv / D.REFUSAL_FILE).read_text())["refused-in-child"], "authorization expired")
         self.assertEqual(rc, D.REFUSED)
 
@@ -3344,7 +3383,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             return real_import(name, globals, locals, fromlist, level)
         st = self.dir / "q15-st"
         t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q15")) + ["--state-dir", str(st)],
-                                     patches=[mock.patch.object(builtins, "__import__", no_fcntl_here)])
+                                     patches=[mock.patch.object(builtins, "__import__", no_fcntl_here)])  # site q15/import act
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, 3, out)
         self.assertIn("cross-process locking (fcntl.flock) is unavailable", out)
@@ -3379,7 +3418,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         new = run / "new" / "deeper"  # as the dispatcher's mkdir(parents=True) creates it
         new.mkdir(parents=True)
         ledger = new / "ledger.txt"
-        with mock.patch.object(os, "fsync", fsync):
+        with mock.patch.object(os, "fsync", fsync):  # site q16b/fsync-record-1 instrument
             self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
         for d in (new, run / "new", run):  # each name on the way published in its parent
             self.assertIn(ident(d), flushed, d)
@@ -3394,18 +3433,18 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             return real(fd)
         for attempt in range(2):
             with self.subTest(attempt=attempt):
-                with mock.patch.object(os, "fsync", no_run_flush):
+                with mock.patch.object(os, "fsync", no_run_flush):  # site q16b/fsync-fails act
                     with self.assertRaisesRegex(OSError, "Input/output error"):
                         D._reserve(ledger2, "b" * 64, tj("b" * 64))
                 self.assertEqual(reservations(ledger2), [])
         flushed.clear()
-        with mock.patch.object(os, "fsync", fsync):
+        with mock.patch.object(os, "fsync", fsync):  # site q16b/fsync-record-2 instrument
             self.assertTrue(D._reserve(ledger2, "b" * 64, tj("b" * 64)))
         for d in (ledger2.parent, run / "new", run):
             self.assertIn(ident(d), flushed, d)
         self.assertEqual(reservations(ledger2), ["b" * 64])
         flushed.clear()
-        with mock.patch.object(os, "fsync", fsync):  # a pair with a reservation: no new names to publish
+        with mock.patch.object(os, "fsync", fsync):  # a pair with a reservation: no new names to publish  # site q16b/fsync-record-3 instrument
             self.assertTrue(D._reserve(ledger2, "c" * 64, tj("c" * 64)))
         self.assertEqual(flushed, [])
 
@@ -3425,14 +3464,14 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         sub = self.dir / "q16-ledgers"
         sub.mkdir()
         ledger = sub / "ledger.txt"
-        with mock.patch.object(os, "fsync", fsync):
+        with mock.patch.object(os, "fsync", fsync):  # site q16/fsync-record-1 instrument
             self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
         def squeezed(ev):  # the directory flushes run together: the ledger's and those on the way to it (q16b)
             return [e for i, e in enumerate(ev) if not (e == "dir" and i and ev[i - 1] == "dir")]
         # both generation records, then the directories, then the reservation itself
         self.assertEqual(squeezed(events), ["file", "file", "dir", "file"])
         events.clear()
-        with mock.patch.object(os, "fsync", fsync):
+        with mock.patch.object(os, "fsync", fsync):  # site q16/fsync-record-2 instrument
             self.assertTrue(D._reserve(ledger, "b" * 64, tj("b" * 64)))
         self.assertEqual(events, ["file"])  # an existing pair: no new names to publish
 
@@ -3448,13 +3487,13 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         for attempt in range(3):  # a directory that never flushes: every attempt refuses, nothing is reserved
             with self.subTest(attempt=attempt):
                 events.clear()
-                with mock.patch.object(os, "fsync", no_dir_flush):
+                with mock.patch.object(os, "fsync", no_dir_flush):  # site q16/fsync-fails act
                     with self.assertRaisesRegex(OSError, "Input/output error"):
                         D._reserve(unflushed, "c" * 64, tj("c" * 64))
                 self.assertEqual(events, ["file", "file", "dir failed"])  # both records, then the directory again
                 self.assertEqual(reservations(unflushed), [])
         events.clear()
-        with mock.patch.object(os, "fsync", fsync):  # the directory flushes again: the first reservation goes in
+        with mock.patch.object(os, "fsync", fsync):  # the directory flushes again: the first reservation goes in  # site q16/fsync-record-3 instrument
             self.assertTrue(D._reserve(unflushed, "c" * 64, tj("c" * 64)))
         self.assertEqual(squeezed(events), ["file", "file", "dir", "file"])
         self.assertEqual(reservations(unflushed), ["c" * 64])
@@ -3468,7 +3507,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             if path == half:
                 raise OSError(28, "No space left on device")  # act q16/append-raise raise
             return real_append(path, line, fd)
-        with mock.patch.object(D, "_append_line", append):
+        with mock.patch.object(D, "_append_line", append):  # site q16/append act
             with self.assertRaisesRegex(OSError, "No space left"):
                 D._reserve(half, "d" * 64, tj("d" * 64))
         half_auth = half.with_name(half.name + ".auth")
@@ -3505,7 +3544,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             if op == fcntl.LOCK_UN and "consumed " in self.ledger.with_name(self.ledger.name + ".auth").read_text():
                 raise OSError(5, "Input/output error")  # act q17/unlock-raise raise
             return real(fd, op)
-        with mock.patch.object(fcntl, "flock", flock):
+        with mock.patch.object(fcntl, "flock", flock):  # site q17/flock act
             try:
                 rc = D.send_child(["--send-child", str(auth)])
             except OSError:
@@ -3531,7 +3570,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             if not failed:
                 failed.append(fd)
                 raise OSError(5, "Input/output error")  # act q18/close-raise raise
-        with mock.patch.object(os, "close", close):
+        with mock.patch.object(os, "close", close):  # site q18/close act
             with self.assertRaisesRegex(OSError, "Input/output error"):
                 D._reserve(ledger, "a" * 64, tj("a" * 64))
         self.assertEqual(len(closed), 2)  # both descriptors closed, and the failed one never again
@@ -3588,7 +3627,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                     real_close(fd)  # released, then reported as failed
                     if probes.pop(fd, None) is not None:
                         raise exc  # act q20/close-raise raise
-                with mock.patch.object(os, "open", opener), mock.patch.object(os, "close", close):
+                with mock.patch.object(os, "open", opener), mock.patch.object(os, "close", close):  # site q20/open instrument; site q20/close act
                     if isinstance(exc, OSError):
                         problem = D.supervisor_problem(sd, "general-task", 30)
                         self.assertIsInstance(problem, str)
@@ -3605,7 +3644,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_c55_q21")
         sd = self.dir / "q21-state"
-        with mock.patch.object(D, "WATCHDOG_STATE", "work.blocked.c35b8a9e4d122e8c.json"):
+        with mock.patch.object(D, "WATCHDOG_STATE", "work.blocked.c35b8a9e4d122e8c.json"):  # site q21/state-name act
             problem = D.supervisor_problem(sd, "general-task", 30)
         self.assertIsInstance(problem, str)
         self.assertIn("named like a default escalation report", problem)
@@ -3619,12 +3658,13 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_c55_q22")
         sd = self.dir / "q22-state"
-        with mock.patch.object(os, "pathconf", lambda p, n: 33, create=True):
+        with mock.patch.object(os, "pathconf", lambda p, n: 33, create=True):  # site q22/limit-33 act
             problem = D.supervisor_problem(sd, "general-task", 30)
         self.assertIsInstance(problem, str)
         self.assertIn("too short for its default escalation report", problem)
         self.assertFalse(sd.exists())
-        with mock.patch.object(os, "pathconf", lambda p, n: 34, create=True):
+        with mock.patch.object(os, "pathconf", lambda p, n: 34, create=True):  # site q22/limit-34 act
+            self.assertEqual(os.pathconf(self.dir, "PC_NAME_MAX"), 34)  # the limit in force (GPT on 8f6150e, F2)
             self.assertIsNone(D.supervisor_problem(sd, "general-task", 30))
 
     # Job identity (owner decision 2026-12-08, after the double-send check of c5e4566): the task id is the job; a job
@@ -3639,7 +3679,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         import threading
         log = self.dir / f"server-{len(list(self.dir.glob('server-*')))}.jsonl"
 
-        class Handler(http.server.BaseHTTPRequestHandler):
+        class Handler(http.server.BaseHTTPRequestHandler):  # site drop_server/server owned
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 with open(log, "a", encoding="utf-8") as f:
@@ -3754,11 +3794,11 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                     doc["description"] += " (edited during the first attempt)"
                     policy.write_text(json.dumps(doc, indent=2))  # act q24/policy-write write
                     return sup(*a, **k)
-                m.supervise = supervise
+                m.supervise = supervise  # site q24/supervise act
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", self.mock.url,
                 "--ledger", str(self.ledger), "--state-dir", str(st)]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site q24/load act
         self.assertFalse(t.is_alive())
         self.assertEqual(rc, 3, out)
         self.assertIn("REFUSED in the sending child, immediately before the send: brief or policy changed", out)
@@ -3803,7 +3843,7 @@ def consume(*a, **k):
         os.kill(os.getpid(), signal.SIGKILL)  # act q25/kill-before kill
     r = real(*a, **k)
     os.kill(os.getpid(), signal.SIGKILL)  # act q25/kill-after kill
-d._consume = consume
+d._consume = consume  # site q25/consume act
 sys.exit(d.main(sys.argv[1:]))
 """)
         brief = self.fix / "brief-general.json"
@@ -3816,7 +3856,7 @@ sys.exit(d.main(sys.argv[1:]))
                 def load(name, f, when=when):
                     m = real(name, f)
                     if f == "route.py":
-                        m.supervise = lambda cmd, *a, **k: subprocess.call([sys.executable, str(script), when,
+                        m.supervise = lambda cmd, *a, **k: subprocess.call([sys.executable, str(script), when,  # site q25/supervise act
                                                                             *cmd[2:]])
                     return m
                 policy = self.edited_policy(f"q25-{when}-policy")
@@ -3826,7 +3866,7 @@ sys.exit(d.main(sys.argv[1:]))
                 args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url",
                         self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(st)]
                 before = len(self.mock.requests())
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site q25/load act
                 self.assertFalse(t.is_alive())
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn("rc=-9", out)  # the scripted child was killed where intended (GPT on 5a92f77, F2)
@@ -3902,6 +3942,8 @@ sys.exit(d.main(sys.argv[1:]))
         D, argv, auth, _ = self.captured_child("q28-old")
         doc = json.loads(auth.read_text())
         self.assertLess(datetime.now(timezone.utc).timestamp() - doc["created-at"], 600)
+        # the parent kept the hand-off open, as a parent whose child is still to run does (GPT on 8f6150e, F2)
+        self.assertNotIn(f"outcome {doc['nonce']} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
         aside = self.dir / "q28-aside"
         aside.mkdir()
         for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
@@ -4014,7 +4056,7 @@ sys.exit(d.main(sys.argv[1:]))
                     box["started"] = True
                     box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish  # act q29c/interleave interleave
                 raise  # no-act: re-raises the real FileNotFoundError
-        with mock.patch.object(D.os, "open", opening):
+        with mock.patch.object(D.os, "open", opening):  # site q29c/open act
             first = D._reserve(ledger, h1, tj(h1))
         self.assertIn("second", box)  # the interleaving happened
         self.assertTrue(first)
@@ -4048,7 +4090,7 @@ sys.exit(d.main(sys.argv[1:]))
                 missing.unlink()
                 os.chmod(kept, 0o620)  # group-writable, and holding records
                 calls = []
-                with mock.patch.object(fcntl, "flock", lambda fd, op: calls.append(op)):
+                with mock.patch.object(fcntl, "flock", lambda fd, op: calls.append(op)):  # site q29d/flock tripwire
                     with self.assertRaisesRegex(OSError, "group or others can write it"):
                         D._reserve(ledger, "4" * 64, tj("4" * 64))
                 self.assertEqual(calls, [])  # refused before any lock, so no holder can make it wait
@@ -4102,10 +4144,11 @@ sys.exit(d.main(sys.argv[1:]))
                         auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot  # act q29e/partner-appears write
                         appeared.append(os.path.lexists(auth))
                 with mock.patch.object(D.os, "open", opening), mock.patch.object(D.os, "close", closing), \
-                        mock.patch.object(fcntl, "flock", flock):
-                    with self.assertRaises(KeyboardInterrupt):
+                        mock.patch.object(fcntl, "flock", flock):  # site q29e/open instrument; site q29e/close instrument; site q29e/flock act
+                    with self.assertRaises((KeyboardInterrupt, OSError)) as cm:
                         with D._flocked(ledger, auth):
                             pass
+                self.assertIsInstance(cm.exception, KeyboardInterrupt)  # the interrupted unlock, not a refusal
                 self.assertTrue(opened)
                 # the renamed case: its partner appeared, once, while the populated file was locked (GPT on 680fb49)
                 self.assertEqual(appeared, [True] if case.startswith("the renamed") else [])
@@ -4190,10 +4233,10 @@ sys.exit(d.main(sys.argv[1:]))
                 return cls.at
 
         def check(brief, policy, dec, at):
-            Clock.at = at
+            Clock.at = at  # site q32/clock owned
             args = SimpleNamespace(base_url=self.mock.url, brief=brief, policy=policy, decision=dec,
                                    ledger=self.dir / "q32-unused-ledger.txt")
-            with mock.patch.object(D, "datetime", Clock):
+            with mock.patch.object(D, "datetime", Clock):  # site q32/datetime act
                 return D.verify(args)[2]
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
@@ -4255,12 +4298,12 @@ def consume(*a, **k):
             time.sleep(0.05)  # act-end pause-after-consume/pause
     return r
 if mode.startswith("pause-after-consume:"):
-    d._consume = consume
+    d._consume = consume  # site pause-after-consume/consume act
 if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
     def no_flush(path):
         fired("directory flush failed")
         raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise -> return real_sync(path)
-    d._sync_dir = observed("_sync_dir", no_flush)
+    d._sync_dir = observed("_sync_dir", no_flush)  # site fail-dir-flush/sync act
 if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
     calls = []
     def second_fails(path):
@@ -4269,7 +4312,7 @@ if mode == "fail-final-dir-flush":  # the second directory flush, after the comp
             fired("final directory flush failed")
             raise OSError(5, "Input/output error")  # act fail-final-dir-flush/raise raise
         return real_sync(path)
-    d._sync_dir = observed("_sync_dir", second_fails)
+    d._sync_dir = observed("_sync_dir", second_fails)  # site fail-final-dir-flush/sync act
 if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
     def write(path, data):
         if path.name != d.EVIDENCE_FILE:
@@ -4282,31 +4325,31 @@ if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the c
         else:
             real_write(path, data[: len(data) // 2])  # act marker-torn/write write
         raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise -> return None
-    d._write_private = observed("_write_private", write)
+    d._write_private = observed("_write_private", write)  # site marker-write-fails/write-private act
 if mode == "kill-after-response":  # the child is killed after it received the response, before its artifact
     def kill_at_response(path, data):
         if path.name == "response.json":
             fired("SIGKILL after the response")
             os.kill(os.getpid(), signal.SIGKILL)  # act kill-after-response/kill kill
         return real_write(path, data)
-    d._write_private = kill_at_response
+    d._write_private = kill_at_response  # site kill-after-response/write-private act
 real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
 def changed_inputs(args):
     fired("inputs changed")
     return ("0" * 64, "0" * 64)  # act refuse/inputs-changed replace -> return real_file_shas(args)
 if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
-    d._file_shas = changed_inputs
+    d._file_shas = changed_inputs  # site refuse-then-stop/file-shas act
     def stop_before_note(priv, why, consumed):  # _report_refusal's signature since 5a92f77 (GPT on 5a92f77, F2)
         fired("SIGKILL before the refusal note")
         os.kill(os.getpid(), signal.SIGKILL)  # act refuse-then-stop/kill kill
-    d._report_refusal = stop_before_note
+    d._report_refusal = stop_before_note  # site refuse-then-stop/report act
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
-    d._file_shas = changed_inputs
+    d._file_shas = changed_inputs  # site refuse/file-shas act
 if mode == "refuse-close-fails":
     def close(*a, **k):
         fired("closure failed")
         raise OSError(5, "Input/output error")  # act refuse-close-fails/raise raise -> return real_record_outcome(*a, **k)
-    d._record_outcome = observed("_record_outcome", close)
+    d._record_outcome = observed("_record_outcome", close)  # site refuse-close-fails/record act
 sys.exit(d.main(rest))
 """
 
@@ -4364,12 +4407,12 @@ sys.exit(rc)
             m = real(name, f)
             if f == "route.py":
                 sup = m.supervise
-                m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(recorder), str(exits), cmd[0], str(script),
+                m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(recorder), str(exits), cmd[0], str(script),  # site scripted_parent/supervise act
                                                         str(DISPATCH), mode, *cmd[2:]], *a, **k)
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(decision), "--base-url",
                 url or self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / state)]
-        result = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        result = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site scripted_parent/load act
         self.fired = log.read_text().splitlines() if log.exists() else []
         self.raised = raised.read_text().splitlines() if raised.exists() else []
         self.exits = [int(x) for x in exits.read_text().split()] if exits.exists() else []
@@ -4433,7 +4476,7 @@ sys.exit(rc)
         arrived, killed, answered, posts, held, waited = (threading.Event(), threading.Event(), threading.Event(), [],
                                                           [], [])
 
-        class Hold(http.server.BaseHTTPRequestHandler):
+        class Hold(http.server.BaseHTTPRequestHandler):  # site q34/server owned
             def do_POST(self):
                 posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])
                 arrived.set()
@@ -4465,11 +4508,11 @@ sys.exit(rc)
         def load(name, f):
             m = real(name, f)
             if f == "route.py":
-                m.supervise = kill_after_post
+                m.supervise = kill_after_post  # site q34/supervise act
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q34-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site q34/load act
         self.assertFalse(t.is_alive())
         # GPT on 680fb49, F1: killed after its request arrived, not ended by the lost connection: the child's own
         # exit is the kill's, the parent recorded that return, and the server held its answer until then
@@ -4575,7 +4618,7 @@ def record(*a, **k):
     if cls != "closed" and mode == "after-completion":
         os.kill(os.getpid(), signal.SIGKILL)  # act after-completion/kill kill
     return r
-d._record_outcome = record
+d._record_outcome = record  # site scripted-parent/record act
 sys.exit(d.main(rest))
 """
 
@@ -4590,7 +4633,7 @@ sys.exit(d.main(rest))
         log = self.dir / f"outcome-server-{len(list(self.dir.glob('outcome-server-*')))}.jsonl"
         queue, release = list(behaviours), threading.Event()
 
-        class Handler(http.server.BaseHTTPRequestHandler):
+        class Handler(http.server.BaseHTTPRequestHandler):  # site outcome_server/server owned
             def send(self, status, obj, declared=None):
                 data = json.dumps(obj).encode()
                 self.send_response(status)
@@ -4869,7 +4912,7 @@ sys.exit(d.main(rest))
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", append)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", append)])  # site q44/append act
         self.assertNotEqual(rc, 0, out)
         self.assertIn("its outcome could not be recorded", out)
         self.assertEqual((self.ledger_view().outcomes, self.ledger_view().unresolved), ({}, ["general-task"]))
@@ -4892,7 +4935,7 @@ sys.exit(d.main(rest))
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-flush-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", written_then_flush_fails)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", written_then_flush_fails)])  # site q44/append-flush act
         self.assertNotEqual(rc, 0, out)
         self.assertIn("its outcome could not be recorded", out)
         auth = self.ledger.with_name(self.ledger.name + ".auth").read_text()
@@ -4921,7 +4964,7 @@ sys.exit(d.main(rest))
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-marker-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])  # site q44/append-marker act
         self.assertNotEqual(rc, 0, out)
         self.assertNotIn("no retry or repair is admitted", out)
         self.assertIn("the ledger now records it as completed", out)
@@ -4938,7 +4981,7 @@ sys.exit(d.main(rest))
         def no_child(name, f, real_load):
             m = real_load(name, f)
             if f == "route.py":
-                m.supervise = lambda cmd, *a, **k: 1
+                m.supervise = lambda cmd, *a, **k: 1  # site q44/no-child act
             return m
 
         def closed_marker_fails(path, line, fd):
@@ -4969,8 +5012,8 @@ sys.exit(d.main(rest))
                         "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q44-closure-{n}-state")]
                 before = len(posts())
                 t, rc, out = self.run_parent(D, args, [
-                    mock.patch.object(D, "_append_line", fault),
-                    mock.patch.object(D, "_load", lambda name, f: no_child(name, f, real_load))])
+                    mock.patch.object(D, "_append_line", fault),  # site q44/append-closure act
+                    mock.patch.object(D, "_load", lambda name, f: no_child(name, f, real_load))])  # site q44/load act
                 self.assertFalse(t.is_alive())
                 self.assertNotEqual(rc, 0, out)
                 self.assertEqual(len(posts()), before)  # no child ran: nothing sent
@@ -5154,10 +5197,11 @@ sys.exit(d.main(rest))
         auth = write_pair(ledger, R(h1) + "\n", f"issued {n1} {h1} {'e5' * 32}\nconsumed {n1}\n")
         resolution = D.OUTCOME_LINE_BYTES + D.COMMITTED_LINE_BYTES
         need = auth.stat().st_size + resolution + 170 + 42 + resolution
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", need - 1):
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", need - 1):  # site q48/bound-short act
             with self.assertRaisesRegex(OSError, "is full for new dispatches"):
                 D._reserve(ledger, "9" * 64, tj("9" * 64))
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", need):
+        with mock.patch.object(D, "LEDGER_MAX_BYTES", need):  # site q48/bound act
+            self.assertEqual(D.LEDGER_MAX_BYTES, need)  # exactly the room it needs (GPT on 8f6150e, F2)
             self.assertTrue(D._reserve(ledger, "9" * 64, tj("9" * 64)))
 
     def test_q49_a_consumption_and_the_parents_closure_never_both_win(self):
@@ -5413,7 +5457,7 @@ sys.exit(d.main(rest))
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy2), "--decision", str(second), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])  # site q56/append act
         self.assertFalse(t.is_alive())
         self.assertNotEqual(rc, 0, out)
         self.assertEqual(len(posts()), 2)
@@ -5450,8 +5494,8 @@ sys.exit(d.main(rest))
             return real_read(*a, **k)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-unreadable-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_fails),
-                                               mock.patch.object(D, "_read_pair", read_pair)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_fails),  # site q56/append-unreadable act
+                                               mock.patch.object(D, "_read_pair", read_pair)])  # site q56/read-pair act
         self.assertNotEqual(rc, 0, out)
         self.assertNotIn("stays unresolved", out)
         self.assertNotIn("is admitted again", out)
@@ -5503,14 +5547,15 @@ sys.exit(d.main(rest))
                 def load(mod, f):
                     m = real_load(mod, f)
                     if f == "route.py":
-                        m.supervise = no_child
+                        m.supervise = no_child  # site q57/supervise act
                     return m
                 args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url",
                         self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q57-{n}-state")]
                 before = len(self.mock.requests())
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site q57/load act
                 self.assertFalse(t.is_alive())
                 self.assertIsNotNone(rc, "the parent raised instead of reporting")
+                self.assertIn("written", seen, "the supervisor was replaced: it replaced the hand-off file")
                 self.assertEqual(seen["written"], data)  # the declared bytes were there (GPT on 680fb49)
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn(expect, out)
@@ -5574,7 +5619,7 @@ sys.exit(d.main(rest))
             after.append(path.read_bytes() if os.path.lexists(path) else None)  # what the act left at the path
             return r
         import io
-        with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):
+        with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):  # site refuse_after_consumption_with/verify act; site refuse_after_consumption_with/stderr instrument
             rc = D.send_child(["--send-child", str(auths["a"])])
         # GPT on 680fb49, F3: the declared replacement (its bytes, or no file at all) was made, once
         self.assertEqual(after, [replacement])
@@ -5674,7 +5719,7 @@ sys.exit(d.main(rest))
 
                 def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
                     own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q60/brief-change write
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                    with mock.patch.object(sys, "stderr", io.StringIO()):  # site q60/stderr instrument
                         child_rc = D.send_child(cmd[2:])
                     if label == "removed, the pair moved aside":  # both ledger files moved aside together
                         for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
@@ -5685,13 +5730,13 @@ sys.exit(d.main(rest))
                 def load(mod, f):
                     m = real_load(mod, f)
                     if f == "route.py":
-                        m.supervise = child_refuses
+                        m.supervise = child_refuses  # site q60/supervise act
                     return m
                 args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
                         self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
                 archive, declared, after = {}, [], []
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
-                                                       mock.patch.object(D, "child_verify", verify_then_replace)])
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),  # site q60/load act
+                                                       mock.patch.object(D, "child_verify", verify_then_replace)])  # site q60/verify act
                 self.assertFalse(t.is_alive())
                 # GPT on 680fb49, F3: in every row the declared replacement was made, once: its exact bytes, or no
                 # file at all where the row removes it
@@ -5784,15 +5829,16 @@ sys.exit(d.main(rest))
                 def load(mod, f):
                     m = real_load(mod, f)
                     if f == "route.py":
-                        m.supervise = child_lost
+                        m.supervise = child_lost  # site q61/supervise act
                     return m
                 args = ["--brief", str(a_brief), "--policy", str(self.policy), "--decision", str(a_decision),
                         "--base-url", url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q61-{n}-a")]
                 before, seen = len(posts()), {}
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site q61/load act
                 self.assertFalse(t.is_alive())
                 # GPT on 680fb49, F3: b's genuine files were in a's directory when the parent looked, byte for byte
                 # beside a's own two files and nothing else, and they name b's authorization, not a's
+                self.assertIn("listing", seen, "the supervisor was replaced: its child consumed and lost delivery")
                 self.assertEqual(seen["listing"], sorted(["auth.json", "payload.json", *names]))  # a's own two, b's
                 self.assertEqual(seen["files"], {name: (b_dir / name).read_bytes() for name in names})
                 b_identity = (json.loads((b_dir / "auth.json").read_bytes())["nonce"],
@@ -5845,19 +5891,19 @@ sys.exit(d.main(rest))
 
         def child_refuses(cmd, *a, **k):
             own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q62/brief-change write
-            with mock.patch.object(sys, "stderr", io.StringIO()):
+            with mock.patch.object(sys, "stderr", io.StringIO()):  # site q62/stderr instrument
                 return D.send_child(cmd[2:])
 
         def load(mod, f):
             m = real_load(mod, f)
             if f == "route.py":
-                m.supervise = child_refuses
+                m.supervise = child_refuses  # site q62/supervise act
             return m
         args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
                 self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q62-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
-                                               mock.patch.object(D, "child_verify", verify_then_change),
-                                               mock.patch.object(D, "_append_line", closure_flush_fails)])
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),  # site q62/load act
+                                               mock.patch.object(D, "child_verify", verify_then_change),  # site q62/verify act
+                                               mock.patch.object(D, "_append_line", closure_flush_fails)])  # site q62/append act
         self.assertFalse(t.is_alive())
         self.assertNotEqual(rc, 0, out)
         v = self.ledger_view()

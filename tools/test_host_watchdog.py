@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -87,7 +88,7 @@ class Watchdog(unittest.TestCase):
                                    "repairs_used": 0, "history": []}).encode()
             state.write_bytes(original)
             for flags in cases:
-                with self.subTest(flags=flags), patch.object(wd.subprocess, "run") as run:
+                with self.subTest(flags=flags), patch.object(wd.subprocess, "run") as run:  # site wd-budget/run tripwire
                     with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                         result = wd.main(["--task-id", "validated", "--state", str(state),
                                           "--timeout", "10", *flags, "--", "synthetic-command"])
@@ -163,7 +164,7 @@ class Watchdog(unittest.TestCase):
             synced.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
             return real(fd)
 
-        with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):  # site wd-flush/fsync instrument
             wd.save_state(Path(td) / "state.json", {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []})
         self.assertEqual(synced, ["file"] if os.name == "nt" else ["file", "dir"])
 
@@ -187,7 +188,7 @@ class Watchdog(unittest.TestCase):
                 return wd.host_execution.Result(0, "ran\n", "", 0.1, False)
 
             with patch.object(wd.os, "fsync", fsync), patch.object(wd.host_execution, "run", run), \
-                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):  # site wd-in-flight/fsync instrument; site wd-in-flight/run act
                 self.assertEqual(wd.main(["--task-id", "ordered", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
         launch = events.index(("run", True))
         self.assertEqual(events[:launch], ["file"] if os.name == "nt" else ["file", "dir"], events)
@@ -202,7 +203,7 @@ class Watchdog(unittest.TestCase):
             result = wd.host_execution.Result(0, "ran\n", "", 0.1, False, note=note)
             err = io.StringIO()
             with patch.object(wd.host_execution, "run", lambda cmd, timeout, **_: result), redirect_stderr(err), \
-                    redirect_stdout(io.StringIO()):
+                    redirect_stdout(io.StringIO()):  # site wd-note/run act
                 self.assertEqual(wd.main(["--task-id", "noted", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
             self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["history"][0]["outcome"], "success")
         self.assertIn(f"host_watchdog: note — {note}", err.getvalue())
@@ -223,7 +224,7 @@ class Watchdog(unittest.TestCase):
                 def run(cmd, timeout, cleanup_on_exit=False, _result=result):
                     seen.append(cleanup_on_exit)
                     return _result
-                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):
+                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):  # site wd-cleanup/run act
                     self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
                                               "cmd"]), code)
             lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
@@ -320,7 +321,7 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             for name, doc in cases:
-                with self.subTest(name=name), patch.object(wd.subprocess, "run") as run:
+                with self.subTest(name=name), patch.object(wd.subprocess, "run") as run:  # site wd-invalid-state/run tripwire
                     original = json.dumps(doc).encode()
                     state.write_bytes(original)
                     with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
@@ -339,7 +340,7 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             for original in cases:
-                with self.subTest(original=original), patch.object(wd.subprocess, "run") as run:
+                with self.subTest(original=original), patch.object(wd.subprocess, "run") as run:  # site wd-ambiguous-state/run tripwire
                     state.write_bytes(original)
                     with redirect_stderr(io.StringIO()):
                         result = wd.main(["--task-id", "validated", "--state", str(state),
@@ -349,7 +350,7 @@ class Watchdog(unittest.TestCase):
                     self.assertEqual(state.read_bytes(), original)
 
     def test_existing_directory_is_not_initialized_as_new_state(self):
-        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:  # site wd-existing-dir/run tripwire
             with redirect_stderr(io.StringIO()):
                 result = wd.main(["--task-id", "validated", "--state", td,
                                   "--timeout", "10", "--", "synthetic-command"])
@@ -368,7 +369,7 @@ class Watchdog(unittest.TestCase):
             ]
             state.write_text(json.dumps({"task_id": "legacy", "attempts": 2,
                                          "repairs_used": 1, "history": history}))
-            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):
+            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):  # site wd-legacy/run act -> with patch.object(wd.host_execution, "run", wd.host_execution.run):
                 with redirect_stdout(io.StringIO()):
                     result = wd.main(["--task-id", "legacy", "--state", str(state),
                                       "--timeout", "10", "--", "synthetic-command"])
@@ -390,7 +391,7 @@ class Watchdog(unittest.TestCase):
             self.assertEqual(json.loads(received.read_text()), ["--", "-literal", "--"])
 
     def test_zero_cash_ceiling_blocks_without_launching(self):
-        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:  # site wd-zero-cash/run tripwire
             with redirect_stderr(io.StringIO()):
                 result = wd.main(["--task-id", "zero", "--state", str(Path(td) / "state.json"),
                                   "--timeout", "10", "--cash-spent=0", "--cash-cap=0",
@@ -407,7 +408,7 @@ class Watchdog(unittest.TestCase):
                                    "history": [record, dict(record, ts=2, diff_hash="b")],
                                    "repair_pending": True}).encode()
             state.write_bytes(original)
-            with patch.object(wd.subprocess, "run") as run, redirect_stderr(io.StringIO()):
+            with patch.object(wd.subprocess, "run") as run, redirect_stderr(io.StringIO()):  # site wd-repair-pending/run tripwire
                 result = wd.main(["--task-id", "bounded", "--state", str(state),
                                   "--timeout", "10", "--", "synthetic-command"])
             self.assertEqual(result, 3)
@@ -424,7 +425,7 @@ class Watchdog(unittest.TestCase):
             ]
             state.write_text(json.dumps({"task_id": "bounded", "attempts": 2, "repairs_used": 1,
                                          "history": history, "repair_pending": True}))
-            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):
+            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):  # site wd-first-failed/run act -> with patch.object(wd.host_execution, "run", wd.host_execution.run):
                 with redirect_stdout(io.StringIO()):
                     result = wd.main(["--task-id", "bounded", "--state", str(state),
                                       "--timeout", "10", "--", "synthetic-command"])
@@ -847,22 +848,26 @@ class SupervisorPreflight(unittest.TestCase):
                 s.write_text("{}")
                 os.chmod(d, 0o1777)
 
-                def faked(real):
+                def faked(real, name):
                     def call(p, *a, **k):
+                        seen.add((name, Path(p)))  # what the check asked: the witness that it saw this owner
                         st = real(p, *a, **k)
                         uid = me + 1 if Path(p) == d else owner if Path(p) == s else me
                         return os.stat_result(tuple(st)[:4] + (uid,) + tuple(st)[5:10])
                     return call
+                seen = set()
                 try:
-                    with patch.object(wd.os, "lstat", faked(real_lstat)), patch.object(wd.os, "stat", faked(os.stat)), \
-                            patch.object(wd.os, "geteuid", lambda: me):
+                    with patch.object(wd.os, "lstat", faked(real_lstat, "lstat")), patch.object(wd.os, "stat", faked(os.stat, "stat")), \
+                            patch.object(wd.os, "geteuid", lambda: seen.add(("geteuid", None)) or me):  # site wd-sticky/lstat act; site wd-sticky/stat act; site wd-sticky/geteuid act
                         p = wd.state_write_problem(s)
                 finally:
                     os.chmod(d, 0o700)
+                # the check saw the faked owners of the state and the directory, and the faked euid (GPT on 8f6150e, F2)
+                self.assertLessEqual({("lstat", s), ("stat", d), ("geteuid", None)}, seen, seen)
                 if expect is None:
                     self.assertIsNone(p)
                 else:
-                    self.assertIn(expect, p)
+                    self.assertIn(expect, p or "")
                 self.assertTrue(stat.S_ISREG(real_lstat(s).st_mode))
 
     def test_the_timeout_bound_is_the_longest_wait_the_executor_makes_on_every_platform(self):
@@ -901,7 +906,7 @@ class SupervisorPreflight(unittest.TestCase):
             p = subprocess.Popen([sys.executable, "-c", "pass"])
             while p.poll() is None:
                 pass
-            p.returncode = None  # make wait() ask Windows again, with the longest timeout
+            p.returncode = None  # make wait() ask Windows again, with the longest timeout  # site wd-timeout-bound/returncode owned
             self.assertEqual(p.wait(timeout=bound + he.GRACE_S), 0)
             # beyond the limit the wait is not honoured: for a process still running, a wait of 2**32 milliseconds is
             # refused (OverflowError) or ends at once (TimeoutExpired: the count wraps), where an honoured one would
@@ -941,7 +946,7 @@ class SupervisorPreflight(unittest.TestCase):
             return real(fd)
         with tempfile.TemporaryDirectory() as td:
             s = Path(td) / "watchdog-state.json"
-            with patch.object(wd.os, "fsync", fsync):
+            with patch.object(wd.os, "fsync", fsync):  # site wd-dir-flush/fsync act
                 problem = wd.state_write_problem(s)
                 with self.assertRaises(OSError):
                     wd.save_state(s, self.STATE)
@@ -971,7 +976,7 @@ class SupervisorPreflight(unittest.TestCase):
             return real_close(fd)
         with tempfile.TemporaryDirectory() as td:
             s = Path(td) / "watchdog-state.json"
-            with patch.object(wd.os, "fsync", fsync), patch.object(wd.os, "close", close):
+            with patch.object(wd.os, "fsync", fsync), patch.object(wd.os, "close", close):  # site wd-dir-flush-interrupt/fsync act; site wd-dir-flush-interrupt/close instrument
                 with self.assertRaises(KeyboardInterrupt):
                     wd.state_write_problem(s)
             self.assertEqual(len(dir_fds), 1)
@@ -1169,7 +1174,7 @@ class SupervisorPreflight(unittest.TestCase):
 
             def deny(fd, mode):
                 raise PermissionError(1, "Operation not permitted")  # act wd-fchmod/raise raise
-            with patch.object(wd.os, "fchmod", deny):
+            with patch.object(wd.os, "fchmod", deny):  # site wd-fchmod/fchmod act
                 problem = wd.state_write_problem(s)
                 with self.assertRaises(OSError):
                     wd.save_state(s, self.STATE)
@@ -1229,7 +1234,7 @@ class SupervisorPreflight(unittest.TestCase):
         import os
         with tempfile.TemporaryDirectory() as td:
             s = Path(td) / ("s" * 131 + ".json")
-            with patch.object(wd.os, "pathconf", lambda path, name: 143, create=True):
+            with patch.object(wd.os, "pathconf", lambda path, name: 143, create=True):  # site wd-name-limit/pathconf-143 act
                 for status in ("blocked", "needs-human"):
                     out = wd.package_path(s, status)
                     self.assertLessEqual(len(os.fsencode(out.name)), 143)
@@ -1238,7 +1243,7 @@ class SupervisorPreflight(unittest.TestCase):
             def unknown(path, name):
                 raise OSError(errno.EINVAL, "Invalid argument")  # act wd-pathconf/raise raise -> return 255
             long, failures = Path(td) / ("s" * 244 + ".json"), []
-            with patch.object(wd.os, "pathconf", observed(failures, "pathconf", unknown), create=True):  # not reported
+            with patch.object(wd.os, "pathconf", observed(failures, "pathconf", unknown), create=True):  # not reported  # site wd-name-limit/pathconf-unknown act
                 self.assertLessEqual(len(os.fsencode(wd.package_path(long, "blocked").name)), 255)
                 self.assertEqual(wd._name_max(Path(td)), 255)
             self.assertEqual(failures, [("pathconf", 1, errno.EINVAL), ("pathconf", 2, errno.EINVAL)])  # the filesystem did not report it (GPT on 680fb49)
@@ -1257,7 +1262,7 @@ class SupervisorPreflight(unittest.TestCase):
                 if not failed:
                     failed.append(fd)
                     raise OSError(5, "Input/output error")  # act wd-probe-close/raise raise
-            with patch.object(wd.os, "close", close):
+            with patch.object(wd.os, "close", close):  # site wd-probe-close/close act
                 try:
                     problem = wd.state_write_problem(s)
                 except OSError as e:
@@ -1293,8 +1298,11 @@ class SupervisorPreflight(unittest.TestCase):
                         closed.append(fd)
                         if where == "close":
                             raise KeyboardInterrupt  # act wd-sibling-interrupt/close-raise raise
-                with patch.object(wd, "_new_sibling", new_sibling), patch.object(wd.os, "fsync", fsync), \
-                        patch.object(wd.os, "close", close):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(wd, "_new_sibling", new_sibling))  # site wd-sibling-interrupt/new-sibling instrument
+                    stack.enter_context(patch.object(wd.os, "close", close))  # site wd-sibling-interrupt/close act
+                    if where == "fsync":  # only where the flush is interrupted (GPT on 8f6150e, F2)
+                        stack.enter_context(patch.object(wd.os, "fsync", fsync))  # site wd-sibling-interrupt/fsync act
                     with self.assertRaises(KeyboardInterrupt):
                         wd.state_write_problem(s)
                 self.assertEqual(closed, sibling)  # closed once
@@ -1315,7 +1323,7 @@ class SupervisorPreflight(unittest.TestCase):
                 raise OSError(24, "Too many open files")  # act wd-save-fdopen/raise raise -> return real_fdopen(*a, **k)
             failures = []
             with patch.object(wd.os, "fdopen", observed(failures, "fdopen", fdopen)), \
-                    patch.object(wd.os, "close", observed(failures, "close", close)):
+                    patch.object(wd.os, "close", observed(failures, "close", close)):  # site wd-save/fdopen act; site wd-save/close act
                 with self.assertRaisesRegex(OSError, "Too many open files"):  # the original error
                     wd.save_state(s, dict(SupervisorPreflight.STATE))
             self.assertEqual(failures, [("fdopen", 1, 24), ("close", 1, 5)])  # both faults raised, each once (GPT on 680fb49)
@@ -1372,7 +1380,7 @@ class SupervisorPreflight(unittest.TestCase):
             s, marker = d / "s.json", d / "ran"
             cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close(); import sys; sys.exit(1)"]
             for limit in (32, minimum - 1):
-                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):
+                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
                     for extra in ((), ("--human-requested",)):
                         rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
                                       *extra, "--", *cmd])
@@ -1388,10 +1396,11 @@ class SupervisorPreflight(unittest.TestCase):
                     for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
                         f.unlink()
                     out.rmdir()
-            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):
+            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):  # site wd-short-dir/pathconf-minimum act
                 self.assertIsNone(wd.state_name_problem(s))
                 for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
                     with self.subTest(status=status):
+                        self.assertEqual(wd.os.pathconf(d, "PC_NAME_MAX"), minimum)  # the limit in force (F2)
                         if s.exists():
                             s.unlink()
                         rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
