@@ -634,6 +634,10 @@ After GPT's forty-ninth review of #179 (test code only):
   - B3's reaper is not dumpable, and is seen so outside prctl (its /proc entries root's), before it starts the case,
     as the runner and the case are: dumpable after its exec, it was traced by a process the case's children left,
     where the runner had refused that, and through /proc it holds case()'s pipes (the verification of 69c9e8c, b9h2)
+  - B3's reaper sends a first record before it starts the case, and starts it only once that is sent: one that never
+    sent it (it failed to start, or its write was refused) never started the case, and fails B3 as inconclusive, not
+    as a teardown left undone; and its kill says why each pid it signals is its own child's (the coordinator, on the
+    reaper's design)
 """
 from __future__ import annotations
 
@@ -2541,7 +2545,8 @@ CASE_NS = ("unshare", "-rpf", "--mount-proc", "--kill-child=SIGKILL")
 # child, held by made-up answers, ran on after B3 returned). It finds its children in /proc only once /proc is shown to
 # be its own PID view, and each is its own unreaped child when it signals it. It bounds the case (LIMIT seconds, then
 # SIGKILL to its own direct child) and its teardown (10 s, checked before each kill), and reports on a pipe of the
-# runner's what it reaped, what was still its child at that deadline, and the kills refused. The runner's own subreaper
+# runner's what it reaped, what was still its child at that deadline, and the kills refused, after a first record sent
+# before it starts the case, by which the runner tells a reaper that never started it. The runner's own subreaper
 # setting is never touched. Its sweep in the runner (8abb248) took for B3's whatever was the runner's child in /proc,
 # whatever started it and whatever /proc that was (F1), took a teardown not done for one done (F2), and set and cleared
 # the runner's own subreaper setting (F3)
@@ -2602,6 +2607,10 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
         for pid in census():
             if clock() >= until:  # a batch stops at the deadline too
                 break
+            # Why PID names the process the census saw: /proc is this reaper's own PID view (own_view, before the case
+            # started), so an entry whose parent field is this reaper is its own child; it stays its child until this
+            # reaper waits on it, only here (a subreaper's children are reparented to it, never away), and its pid
+            # cannot be reused before that wait. So this kill reaches that process, a zombie at worst, never another
             try:
                 kill(pid, signal.SIGKILL)
             except OSError as e:
@@ -2641,6 +2650,12 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
                                      + (unknown or f"PR_GET_DUMPABLE answered {report['dumpable']}, and its /proc "
                                                    f"entries are owned by uid {report['proc_owner']}"))
             return report
+        # Its first record, sent before the case starts, and the case only once it is sent: the runner takes a reaper
+        # that never sent it for one that never started its case, inconclusive, and not a teardown left undone (the
+        # coordinator, on the reaper's design)
+        first = b'{"starting": true}\n'
+        if os.write(report_fd, first) != len(first):
+            raise OSError("its first record was cut short")
         proc = popen(case)  # its only child; stdin, stdout and stderr are this reaper's, which are the runner's
         deadline = clock() + limit
         while proc.poll() is None and clock() < deadline:
@@ -2659,8 +2674,11 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
         report["error"] = repr(e)
         return report
     finally:
-        os.write(report_fd, json.dumps(report).encode())
-        os.close(report_fd)
+        try:
+            os.write(report_fd, json.dumps(report).encode() + b"\n")
+            os.close(report_fd)
+        except OSError:  # a report the runner cannot read: it decides by the first record alone
+            pass
 
 
 if __name__ == "__main__":
@@ -3268,7 +3286,8 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(len(kills), 20, "a kill after the deadline, inside a batch")
         self.assertTrue(10 <= at < 10.6, at)
         self.assertEqual((len(reaped), len(pending)), (20, 80))
-        for report, text in (({}, "reported nothing (it ended with 1)"), ({"error": "OSError(12)"}, "failed: OSError")):
+        for report, text in (({}, "reported nothing after it started its case (it ended with 1)"),
+                             ({"error": "OSError(12)"}, "failed: OSError")):
             self.assertIn(text, self.b3_unresolved(report, 1))
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
@@ -3308,10 +3327,76 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual((reaper["dumpable"], reaper["proc_owner"]), (0, 0), reaper)  # before the case started
                 self.assertEqual(sorted(reaper["reaped"]), sorted([shell, sleeper]), reaper)
                 self.assertEqual((reaper["pending"], reaper["refused"], reaper["unresolved"]), ([], {}, None), reaper)
+                self.assertEqual((reaper["started"], reaper["unstarted"]), (True, None), reaper)
                 self.assertEqual(setting(), wanted, "B3's reaper changed this runner's subreaper setting")
         finally:
             libc.prctl(36, original, 0, 0, 0)
         self.assertEqual(setting(), original)
+
+    def test_b3_reaper_that_never_started_its_case_is_inconclusive_not_an_unresolved_teardown(self):
+        # B3's reaper sends a first record before it starts B3's case, and starts the case only once it is sent. One
+        # that never sent it (it failed to start, or its write was refused) never started the case, so nothing of the
+        # case's can be left: B3 fails as inconclusive, not as a teardown left undone; once it was sent, a reaper that
+        # fails, reports nothing or does not end leaves the teardown unresolved (the coordinator, on the reaper's
+        # design). Here the reaper's own main with its write refused, its report as the runner reads it, and real
+        # reapers that end before and after their first record
+        import types
+        ns = {"__name__": "b3_reaper"}
+        exec(B3_REAPER, ns)
+        ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
+        started = []
+        ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
+                                         kill=lambda pid, sig: self.fail("a signal"))
+        read_end, write_end = os.pipe()
+        os.close(read_end)  # its write refused: EPIPE (Python ignores SIGPIPE)
+        try:
+            report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0),
+                                popen=lambda argv: started.append(argv))
+        finally:
+            os.close(write_end)
+        self.assertEqual(started, [], "the case started though the first record was refused")
+        self.assertIn("BrokenPipeError", report["error"] or "")
+        first, final = b'{"starting": true}\n', json.dumps({"case": 0, "reaped": [], "pending": [], "refused": {}})
+        failed = json.dumps({"error": "OSError(12)", "case": None, "reaped": [], "pending": [], "refused": {}})
+        unavailable = json.dumps({"unavailable": "B3's reaper cannot become a subreaper: EPERM", "reaped": []})
+        trapped = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": -int(signal.SIGSYS)}}
+        for raw, hung, held, unstarted, unresolved, verdict in (
+                (b"", None, None, "it ended with 1 and reported nothing", None, "B3 is inconclusive: B3's reaper"),
+                (failed.encode(), None, None, "it failed: OSError(12)", None, "B3 is inconclusive"),
+                (b"", 150.0, None, "it did not end within 150.0 s", None, "B3 is inconclusive"),
+                (unavailable.encode(), None, None, None, None, "B3's reaper cannot become a subreaper"),
+                (first, None, None, None, "reported nothing after it started its case", "B3's teardown is unresolved"),
+                (first + failed.encode(), None, None, None, "B3's reaper failed: OSError(12)", "B3's teardown is"),
+                (first, 150.0, None, None, "did not end within 150.0 s: what it held may run on", "B3's teardown is"),
+                (b"", None, "case()'s pipes were still held", None, "case()'s pipes were still held", "B3's teardown"),
+                (first + final.encode() + b"\n", None, None, None, None, None)):
+            report = self.b3_reaper_report(raw, 1, hung, held)
+            self.assertEqual(report["started"], raw.startswith(first), report)
+            self.assertIn(unstarted or "", report["unstarted"] or "")
+            self.assertEqual(bool(report["unstarted"]), bool(unstarted), report)
+            self.assertIn(unresolved or "", report["unresolved"] or "")
+            self.assertEqual(bool(report["unresolved"]), bool(unresolved), report)
+            decided, why = self.b3_verdict(dict(trapped, timeout=["verified", ""], exit=["none-left", ""]), None,
+                                           report)
+            self.assertTrue((why or "").startswith(verdict) if verdict else why is None, (raw, why))
+            self.assertEqual(decided, None if verdict is None else "skip" if "subreaper" in verdict else "fail")
+            if report["unstarted"]:
+                self.assertNotIn("teardown", why)
+        # real reapers: one that ends before its first record, as one whose interpreter fails would, and one that ends
+        # after it
+        stand_in = [sys.executable, "-c", "pass"]
+        reaper, _ = self.b3_reap(stand_in, limit=30, source="import sys; sys.exit(3)")
+        self.assertEqual((reaper["started"], reaper["unresolved"]), (False, None), reaper)
+        self.assertEqual(reaper["unstarted"],
+                         "B3's reaper never started its case: it ended with 3 and reported nothing")
+        self.assertEqual(self.b3_verdict({}, None, reaper), ("fail", f"B3 is inconclusive: {reaper['unstarted']}"))
+        reaper, _ = self.b3_reap(stand_in, limit=30, source=("import os, sys\n"
+                                                             "os.write(int(sys.argv[1]), b'{\"starting\": true}\\n')\n"
+                                                             "sys.exit(3)\n"))
+        self.assertEqual((reaper["started"], reaper["unstarted"]), (True, None), reaper)
+        self.assertEqual(reaper["unresolved"],
+                         "B3's reaper reported nothing after it started its case (it ended with 3)")
+        self.assertEqual(self.b3_verdict({}, None, reaper)[0], "fail")
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
@@ -3340,6 +3425,10 @@ class GroupIdReuse(unittest.TestCase):
                  ["B3's teardown is unresolved", "(B3 would have skipped: B3's case cannot run the cleanup"]),
                 (trapped, None, dict(clean, case=sigsys), "the output", "fail",
                  [f"B3's case ended with {sigsys}, not 0: the output"]),
+                (passing, None, dict(clean, case=None), "", "fail", ["B3's reaper reported no status for its case"]),
+                (went_through, None, dict(unresolved, case=None), "", "fail",  # no status: what was seen first
+                 ["the trapping filter is installed, but pidfd_send_signal succeeded under it",
+                  "; and B3's teardown is unresolved"]),
                 (trapped, None, dict(unresolved, case=sigsys), "", "fail",
                  [f"B3's case ended with {sigsys}, not 0", "; and B3's teardown is unresolved"]),
                 (trapped, "its case did not finish within its reaper's 120 s", dict(clean, case=-9, stalled=True), "",
@@ -3389,19 +3478,18 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(self.b3_last_report(None), {})
         self.assertEqual(self.b3_last_report(b""), {})
 
-    def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None) -> tuple[dict, str]:
-        """CASE run under B3's reaper (B3_REAPER): (the reaper's report, the case's output as text). The reaper bounds
-        the case at LIMIT seconds and its own teardown at 10 s; this runner bounds the reaper, its own direct child, at
-        LIMIT + 30 s. The report's "unresolved" says why the teardown cannot be shown complete: something still the
-        reaper's child at its deadline, a kill it was refused, a reaper that failed, reported nothing or did not end, or
-        case()'s pipes still held once it ended."""
+    def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None,
+                source: str = B3_REAPER) -> tuple[dict, str]:
+        """CASE run under B3's reaper (SOURCE, B3_REAPER but in its tests): (the reaper's report, the case's output as
+        text). The reaper bounds the case at LIMIT seconds and its own teardown at 10 s; this runner bounds the reaper,
+        its own direct child, at LIMIT + 30 s. The report is read by b3_reaper_report."""
         report_r, report_w = os.pipe()
         try:
-            reaper = subprocess.Popen([sys.executable, "-I", "-c", B3_REAPER, str(report_w), str(limit), *case],
+            reaper = subprocess.Popen([sys.executable, "-I", "-c", source, str(report_w), str(limit), *case],
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,), env=env)
         finally:
             os.close(report_w)
-        unresolved = None
+        hung = held = None
         try:
             out, err = reaper.communicate(timeout=limit + 30)
         except subprocess.TimeoutExpired as e:
@@ -3409,26 +3497,53 @@ class GroupIdReuse(unittest.TestCase):
             if reaper.poll() is None:
                 reaper.kill()  # this runner's own direct child
                 reaper.wait()
-                unresolved = f"B3's reaper did not end within {limit + 30} s: what it held may run on"
+                hung = limit + 30
             else:
-                unresolved = "case()'s pipes were still held once B3's reaper ended: something the case left runs on"
+                held = "case()'s pipes were still held once B3's reaper ended: something the case left runs on"
         with os.fdopen(report_r, "rb") as f:  # the reaper has ended, and held the only other end
             raw = f.read()
-        try:
-            report = json.loads(raw) if raw else {}
-        except ValueError:
-            report = {}
-        report["unresolved"] = unresolved or self.b3_unresolved(report, reaper.returncode)
         text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
-        return report, text(out) + text(err)
+        return self.b3_reaper_report(raw, reaper.returncode, hung, held), text(out) + text(err)
+
+    @classmethod
+    def b3_reaper_report(cls, raw: bytes, returncode: int | None, hung: float | None = None,
+                         held: str | None = None) -> dict:
+        """B3's reaper's report, from what it sent (RAW: its first record, sent before it starts the case, then its
+        report), with "started", "unstarted" and "unresolved". A reaper that never sent its first record never started
+        the case, so nothing of the case's can be left: B3 did not run, which is inconclusive ("unstarted": why), and
+        not a teardown left undone, unless it reported an unavailable prerequisite. Once it sent it, "unresolved" says
+        why the teardown cannot be shown complete: something still the reaper's child at its deadline, a kill it was
+        refused, a reaper that failed, reported nothing, or did not end within HUNG seconds. HELD, case()'s pipes still
+        held once the reaper ended, is unresolved whatever it sent."""
+        records = []
+        for line in raw.splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                records.append(record)
+        report = next((record for record in reversed(records) if "reaped" in record), {})
+        report["started"] = any(record.get("starting") for record in records)
+        report["unstarted"] = report["unresolved"] = None
+        if held:
+            report["unresolved"] = held
+        elif report["started"]:
+            report["unresolved"] = (f"B3's reaper did not end within {hung} s: what it held may run on" if hung
+                                    else cls.b3_unresolved(report, returncode))
+        elif not report.get("unavailable"):
+            report["unstarted"] = "B3's reaper never started its case: " + (
+                f"it did not end within {hung} s" if hung else f"it failed: {report['error']}" if report.get("error")
+                else f"it ended with {returncode} and reported nothing")
+        return report
 
     @staticmethod
     def b3_unresolved(report: dict, returncode: int | None = None) -> str | None:
-        """Why B3's reaper's REPORT does not show its teardown complete, or None."""
-        if not report:
-            return f"B3's reaper reported nothing (it ended with {returncode})"
+        """Why B3's reaper's REPORT, sent after it started its case, does not show its teardown complete, or None."""
         if report.get("error"):
             return f"B3's reaper failed: {report['error']}"
+        if "reaped" not in report:
+            return f"B3's reaper reported nothing after it started its case (it ended with {returncode})"
         if report.get("pending") or report.get("refused"):
             return (f"still B3's reaper's children at its 10 s deadline: {report.get('pending')}; kills refused: "
                     f"{report.get('refused')}")
@@ -3447,13 +3562,21 @@ class GroupIdReuse(unittest.TestCase):
 
     @classmethod
     def b3_verdict(cls, r: dict, stalled: str | None, reaper: dict, output: str = "") -> tuple[str | None, str | None]:
-        """B3's verdict with its reaper's report: a reaper that cannot run skips B3 (an unavailable prerequisite); a
-        case that ended with a status other than 0 fails it; then b3_decision; then an unresolved teardown fails B3,
-        after any failure before it, which stays first. What the reaper reaped does not decide B3 and is named in a
-        failure or a skip: it was what B3's own children left in its probes, running or ended (8abb248)."""
+        """B3's verdict with its reaper's report: a reaper that cannot run skips B3 (an unavailable prerequisite); one
+        that never started its case fails it, inconclusive; a case that ended with a status other than 0 fails it;
+        then b3_decision (also for a status the reaper did not report); then an unresolved teardown fails B3, after
+        any failure before it, which stays first. What the reaper reaped does not decide B3 and is named in a failure
+        or a skip: it was what B3's own children left in its probes, running or ended (8abb248)."""
         if reaper.get("unavailable"):
             return "skip", reaper["unavailable"]
-        if not stalled and reaper.get("case") != 0:  # as case() required: -31 where a trap ended the case
+        if reaper.get("unstarted"):  # nothing of the case's ran, nor can be left
+            return "fail", f"B3 is inconclusive: {reaper['unstarted']}"
+        # as case() required: -31 where a trap ended the case. A status the reaper did not report (None) is no
+        # observation: what was seen comes first, and the teardown it leaves unresolved fails B3 after it; without
+        # one, B3 fails on the status alone, which it cannot show was 0
+        if not stalled and reaper.get("case") is None and not reaper.get("unresolved"):
+            return "fail", f"B3's reaper reported no status for its case: {output}"
+        if not stalled and reaper.get("case") not in (0, None):
             verdict, why = "fail", f"B3's case ended with {reaper.get('case')}, not 0: {output}"
         else:
             verdict, why = cls.b3_decision(r, stalled)
