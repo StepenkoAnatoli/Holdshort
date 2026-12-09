@@ -5842,10 +5842,14 @@ sys.exit(d.main(rest))
                 def verify_then_replace(path):
                     r = real_verify(path)
                     original = path.read_bytes()
-                    data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
-                            "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
-                            "removed, the pair moved aside": None}[label]
-                    declared.append(data)
+                    issued.append(original)  # the issued bytes, recorded before any change
+                    data = None  # the removal rows
+                    if label == "nested past the decoder's limit":
+                        data = b"[" * 16384  # act q60/nested write -> data = None
+                    elif label == "another hand-off's":
+                        data = b_auth.read_bytes()  # act q60/foreign write -> data = None
+                    elif label == "one space more":
+                        data = original + b" "  # act q60/one-space write -> data = None
                     path.unlink()  # act-block q60/replace composite
                     if data is not None:
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -5871,16 +5875,20 @@ sys.exit(d.main(rest))
                     return m
                 args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
                         self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
-                archive, declared, after = {}, [], []
+                archive, issued, after = {}, [], []
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),  # site q60/load act
                                                        mock.patch.object(D, "child_verify", verify_then_replace)])  # site q60/verify act
                 self.assertFalse(t.is_alive())
-                # GPT on 680fb49, F3: in every row the declared replacement was made, once: its exact bytes, or no
-                # file at all where the row removes it
-                self.assertEqual(len(declared), 1)
-                self.assertEqual(after, declared)
-                if label.startswith("removed"):
-                    self.assertEqual(declared, [None])
+                # GPT on 680fb49 and 8f6150e, F3: in every row the declared replacement was made, once, as the test
+                # states it apart from the hook: no file where the row removes it; otherwise specific, non-empty bytes
+                # (the nested brackets, b's genuine authorization, or the issued bytes and exactly one space)
+                self.assertEqual(len(issued), 1)
+                expected = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
+                            "another hand-off's": b_auth.read_bytes(), "one space more": issued[0] + b" ",
+                            "removed, the pair moved aside": None}[label]
+                self.assertTrue(expected is None or len(expected) > 1)
+                self.assertNotEqual(expected, issued[0])
+                self.assertEqual(after, [expected])
                 if label == "removed, the pair moved aside":  # by the declared case, never by what happened (GPT on
                     # 735800d, F1): the move must have happened, and then nothing is created and nothing claimed
                     self.assertEqual(sorted(f.name for f in archive),
