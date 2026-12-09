@@ -988,7 +988,7 @@ def proc_stat_owner():
 exec(PROC_STAT_OWNER)  # the runner's copy; the case's program gets the same source (below)
 
 REUSE = r'''
-import errno, json, os, signal, socket, subprocess, sys, time, types
+import errno, json, mmap, os, signal, socket, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
 import host_execution as he
 d, tree, case = sys.argv[2], sys.argv[3], sys.argv[4]
@@ -2237,40 +2237,34 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # a copy of this process, as under strict overcommit, though Popen's vfork works) ended the case, and B3 failed
         # "1 != 0", as did a refused wait4 with WNOHANG, where B3 had passed before the asker (the break test of
         # e9c2101, H1)
-        # Exit 0 shows the asker asked only with its acknowledgement: a byte it writes on a pipe of the case's own once
-        # waitid has returned or raised an OSError (an answer too). An at-fork hook that ended it with 0 before it asked
-        # was taken as an ask, and the case's own waitid with P_ALL, trapped, then ended the case (GPT's forty-seventh
-        # review). The case reads it once, after the asker is reaped, and never waits on it (a child of the asker's
-        # could hold the write end), and a child that runs on holds only that pipe of the case's
+        # Exit 0 shows the asker asked only with its acknowledgement: a byte it sets, once waitid has returned or raised
+        # an OSError (an answer too), in a page it shares with the case (an anonymous shared mapping made before the
+        # fork, zero-filled). An at-fork hook that ended it with 0 before it asked was taken as an ask, and the case's
+        # own waitid with P_ALL, trapped, then ended the case (GPT's forty-seventh review). The case reads the byte from
+        # memory, only once it has reaped the asker with 0: no call is made there, so none can be held. A pipe's read,
+        # which CPython retries on EINTR, held the case to case()'s 120 s timeout under a made-up EINTR (GPT's
+        # forty-eighth review)
         try:
-            ack, ack_w = os.pipe()
+            ack = mmap.mmap(-1, 1)  # MAP_SHARED | MAP_ANONYMOUS, readable and writable
         except OSError as e:
-            return f"the child that was to ask waitid with P_ALL could not be started (its acknowledgement pipe: {e!r})"
+            return f"the child that was to ask waitid with P_ALL could not be started (its acknowledgement page: {e!r})"
 
-        def done(why, *also):  # the read end (and ALSO) closed, on every way out of the case's side
-            for fd in (*also, ack):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+        def done(why):  # the page unmapped here, on every way out of the case's side (mmap's close raises nothing)
+            ack.close()
             return why
         me = os.getpid()
         try:
             asker = os.fork()
         except OSError as e:
-            return done(f"the child that was to ask waitid with P_ALL could not be started ({e!r})", ack_w)
+            return done(f"the child that was to ask waitid with P_ALL could not be started ({e!r})")
         if asker == 0 and os.getpid() == me:  # a made-up 0 from a fork that started no child: this is the case, which
             # does not run the child's branch; it did, closed case()'s pipes and ended with 0 and no result, and with
             # waitid with P_ALL trapped too, that call ended it (the break test of e1f3223, H3)
             return done("the fork of the child that was to ask waitid with P_ALL answered 0 but started no child (this "
-                        "process's pid is unchanged)", ack_w)
+                        "process's pid is unchanged)")
         if asker == 0:  # asks, and ends whatever the answer; how it ends, and its acknowledgement, count
             code = 3  # until stdout and stderr are shown closed
             try:
-                try:
-                    os.close(ack)  # only the case reads it; the asker keeps the write end alone
-                except OSError:
-                    pass
                 try:
                     os.close(0)
                 except OSError:  # held, it holds nothing case() waits on
@@ -2292,15 +2286,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                         os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                     except OSError:  # an answer too: the case asks again itself (no_child_left) and reads it
                         pass
-                    os.write(ack_w, b"1")  # only once that call has returned
+                    ack[0] = 1  # only once that call has returned
             except BaseException:
                 pass
             finally:
                 os._exit(code)
-        try:
-            os.close(ack_w)  # the asker's copy alone is left
-        except OSError:  # still open here, a missing byte reads as nothing to read, not as an end of file
-            pass
 
         def ended_by(seconds):  # the asker's wait status once it has ended (it is then reaped), or None after SECONDS
             # SECONDS of this process's own polling, a heuristic and not a bound in wall time: a gap of more than 0.1 s
@@ -2366,13 +2356,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # (the break test of e1f3223, H1)
             return done("the child that was to ask waitid with P_ALL did not end as one that asked (wait status "
                         f"{status:#06x})")
-        try:  # one read, after the asker is reaped: its byte, if written, is there; never waited on
-            os.set_blocking(ack, False)
-            acked = os.read(ack, 1) == b"1"
-        except OSError:  # nothing to read with the write end still held (a child of the asker's, say), or refused
-            acked = False
-        if not acked:  # exit 0 without its byte: as when an at-fork hook ended it with 0 before it asked (GPT's
-            # forty-seventh review)
+        if ack[0] != 1:  # exit 0 without its byte (read from memory, after the reap): as when an at-fork hook ended
+            # it with 0 before it asked (GPT's forty-seventh review)
             return done("the child that was to ask waitid with P_ALL ended with 0 without acknowledging that it asked")
         return done(None)
 
@@ -3145,29 +3130,38 @@ class GroupIdReuse(unittest.TestCase):
         # test of e1f3223, H1)
         # A child that did not end in time is not said to have made its call: "waitid ... did not return" was said of
         # one held at its fstat, which never reached it (the break test of e1f3223, H2)
-        # Exit 0 counts only with the child's acknowledgement, a byte on a pipe of the case's own (5 to read, 6 to
-        # write here), read once and never waited on, and the case closes both ends on every way out: an at-fork hook
-        # that ended the child with 0 before it asked was taken as an ask (GPT's forty-seventh review)
+        # Exit 0 counts only with the child's acknowledgement, a byte it sets in a page shared with the case (an
+        # anonymous shared mapping made before the fork), which the case reads from memory only once it has reaped the
+        # child with 0, and unmaps on every way out: an at-fork hook that ended the child with 0 before it asked was
+        # taken as an ask (GPT's forty-seventh review), and a pipe's read, which CPython retries on EINTR, held the
+        # case to case()'s 120 s timeout under a made-up EINTR (GPT's forty-eighth review). ORDER records the
+        # allocation, the fork, each reap and the read
         import types
 
         def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None, stall=0,
-                after_kill=None, slow=0, ack=b"1", pipe_error=None):  # (why, the clock at the end, the kills sent)
-            now, kills, polls, closed, reads = [0.0], [], [], [], []
+                after_kill=None, slow=0, ack=1, alloc_error=None):  # (why, the clock at the end, the kills sent)
+            now, kills, polls, order = [0.0], [], [], []
 
-            def pipe():
-                if pipe_error:
-                    raise pipe_error
-                return 5, 6
+            class Page:  # the shared page as the child left it: ACK at [0]
+                def __getitem__(self, i):
+                    reaps = [entry for entry in order if entry[0] == "reap"]
+                    self.test.assertEqual((i, reaps[-1:], [entry for entry in order if entry[0] == "read"]),
+                                          (0, [("reap", 0)], []), "not one read, after a reap of a clean exit")
+                    order.append(("read",))
+                    return ack
 
-            def read(fd, n):
-                self.assertEqual((fd, n, closed.count(6), reads), (5, 1, 1, []), "not one read of its acknowledgement, "
-                                 "after its write end was closed here")
-                reads.append(fd)
-                if isinstance(ack, OSError):
-                    raise ack
-                return ack
+                def close(self):
+                    order.append(("unmap",))
+            Page.test = self
+
+            def alloc(fileno, length):
+                order.append(("alloc", fileno, length))
+                if alloc_error:
+                    raise alloc_error
+                return Page()
 
             def fork():
+                order.append(("fork",))
                 if fork_error:
                     raise fork_error
                 return 42
@@ -3183,8 +3177,12 @@ class GroupIdReuse(unittest.TestCase):
                 if kills:
                     if isinstance(after_kill, OSError):  # each wait after SIGKILL answers it
                         raise after_kill
-                    return after_kill or ((42, signal.SIGKILL) if dies else (0, 0))
-                return answer if now[0] >= answer_at else (0, 0)
+                    reaped = after_kill or ((42, signal.SIGKILL) if dies else (0, 0))
+                else:
+                    reaped = answer if now[0] >= answer_at else (0, 0)
+                if reaped[0]:
+                    order.append(("reap", reaped[1]))
+                return reaped
 
             def kill(pid, sig):
                 if kill_refused:
@@ -3192,26 +3190,28 @@ class GroupIdReuse(unittest.TestCase):
                 kills.append((pid, sig))
             fake_os = types.SimpleNamespace(fork=fork, getpid=lambda: 7, waitpid=waitpid, kill=kill, WNOHANG=os.WNOHANG,
                                             WIFSIGNALED=os.WIFSIGNALED, WTERMSIG=os.WTERMSIG,
-                                            WIFEXITED=os.WIFEXITED, WEXITSTATUS=os.WEXITSTATUS, pipe=pipe, read=read,
-                                            close=closed.append, set_blocking=lambda fd, flag: None)
+                                            WIFEXITED=os.WIFEXITED, WEXITSTATUS=os.WEXITSTATUS)
             clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
-            why = self.reuse_def("ask_in_child", {"os": fake_os, "time": clock, "signal": signal})()
-            self.assertEqual(sorted(closed), [] if pipe_error else [5, 6], "the pipe's ends not each closed once")
+            why = self.reuse_def("ask_in_child", {"os": fake_os, "time": clock, "signal": signal,
+                                                  "mmap": types.SimpleNamespace(mmap=alloc)})()
+            self.assertEqual(order[:2], [("alloc", -1, 1)] + ([] if alloc_error else [("fork",)]), "not allocated "
+                             "(anonymous, one byte) before the fork")
+            self.assertEqual(order.count(("unmap",)), 0 if alloc_error else 1, "not unmapped once on its way out")
+            if not alloc_error:
+                self.assertEqual(order[-1], ("unmap",), "used after it was unmapped")
             return why, now[0], kills
         self.assertEqual(ask((42, 0)), (None, 0.0, []))  # returned at once, as a real kernel's answer does
-        # The same clean exit (status 0): with the acknowledgement it asked; without it, it did not (GPT's forty-seventh
-        # review): EOF (the write end closed, as when an at-fork hook ended it with 0), or nothing to read with the
-        # write end still held (BlockingIOError, a child of the child's, say), or a refused read
-        for missing in (b"", BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
-                        PermissionError(errno.EPERM, "Operation not permitted")):
-            why, at, kills = ask((42, 0), ack=missing)
-            self.assertIn("ended with 0 without acknowledging that it asked", why or "", missing)
-            self.assertEqual((at, kills), (0.0, []))
-        why, _, kills = ask((0, 0), after_kill=(42, 0), ack=b"")  # and so when it ended before SIGKILL reached it
+        # The same clean exit (status 0): with the acknowledgement it asked; without it (the page as made, 0, as when an
+        # at-fork hook ended the child with 0), it did not (GPT's forty-seventh review). The read is of memory: no
+        # call is made there, so none can be held (GPT's forty-eighth review)
+        why, at, kills = ask((42, 0), ack=0)
+        self.assertIn("ended with 0 without acknowledging that it asked", why or "")
+        self.assertEqual((at, kills), (0.0, []))
+        why, _, kills = ask((0, 0), after_kill=(42, 0), ack=0)  # and so when it ended before SIGKILL reached it
         self.assertIn("ended with 0 without acknowledging that it asked", why or "")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
-        why, _, _ = ask((42, 0), pipe_error=OSError(errno.EMFILE, "Too many open files"))
-        self.assertIn("could not be started (its acknowledgement pipe: OSError(24", why or "")
+        why, _, _ = ask((42, 0), alloc_error=OSError(errno.ENOMEM, "Cannot allocate memory"))
+        self.assertIn("could not be started (its acknowledgement page: OSError(12", why or "")
         why, at, kills = ask((42, 0), answer_at=3)  # returned after 3 s: within the limit, so not killed
         self.assertEqual((why, kills), (None, []))
         self.assertTrue(3 <= at < 3.1, at)
@@ -3277,8 +3277,8 @@ class GroupIdReuse(unittest.TestCase):
         # (GPT's forty-third review: the fake fork returned the parent's answer only, so the child's side was untested),
         # and fstat can be refused with an error other than EBADF, which does not show the descriptor closed (GPT's
         # forty-fourth review: a child that took any error of fstat for EBADF passed)
-        # It closes the read end of its acknowledgement pipe (5 here) first, and writes its byte to the write end (6)
-        # only once waitid has returned or raised an OSError, which is an answer too (GPT's forty-seventh review)
+        # It sets its acknowledgement, a byte in a page shared with the case, only once waitid has returned or raised an
+        # OSError, which is an answer too (GPT's forty-seventh and forty-eighth reviews)
         import types
 
         class Exited(Exception):
@@ -3290,8 +3290,17 @@ class GroupIdReuse(unittest.TestCase):
             order.clear()
 
             def fork():
+                order.append(("fork",))
                 pid[0] = 8  # the child's own pid
                 return 0
+
+            class Page:
+                def __setitem__(self, i, value):
+                    order.append(("set", i, value))
+
+            def alloc(fileno, length):
+                order.append(("alloc", fileno, length))
+                return Page()
 
             def close(fd):
                 order.append(("close", fd))
@@ -3319,30 +3328,30 @@ class GroupIdReuse(unittest.TestCase):
             def _exit(code):
                 raise Exited(code)
             fake_os = types.SimpleNamespace(fork=fork, getpid=lambda: pid[0], close=close, fstat=fstat, waitid=waitid,
-                                            _exit=_exit, pipe=lambda: (5, 6),
-                                            write=lambda fd, data: order.append(("write", fd, data)) or len(data),
+                                            _exit=_exit,
                                             P_ALL=os.P_ALL, WEXITED=os.WEXITED, WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT)
             with self.assertRaises(Exited) as ended:
-                self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal})()
+                self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal,
+                                                "mmap": types.SimpleNamespace(mmap=alloc)})()
             return ended.exception.args[0], asked
         flags, order = os.WEXITED | os.WNOHANG | os.WNOWAIT, []
         self.assertEqual(child({}), (0, [(os.P_ALL, flags, [])]))  # all three closed: it asks, and ends 0
         # Both of case()'s pipes are closed before any call that can be held (fstat and waitid, which CPython retries
         # on EINTR): held at fstat(1), the child kept stderr, and with its wait answered ECHILD (made up), it was not
         # killed and held case() to its 120 s timeout (the break test of e1f3223, H4)
-        self.assertEqual(order, [("close", 5), ("close", 0), ("close", 1), ("close", 2), ("fstat", 1), ("fstat", 2),
-                                 ("waitid",), ("write", 6, b"1")])
+        self.assertEqual(order, [("alloc", -1, 1), ("fork",), ("close", 0), ("close", 1), ("close", 2), ("fstat", 1),
+                                 ("fstat", 2), ("waitid",), ("set", 0, 1)])
         self.assertEqual(child({0: errno.EPERM}), (0, [(os.P_ALL, flags, [0])]))  # stdin held: it still asks
-        self.assertEqual(order[-2:], [("waitid",), ("write", 6, b"1")])
+        self.assertEqual(order[-2:], [("waitid",), ("set", 0, 1)])
         self.assertEqual(child({}, PermissionError(errno.EPERM, "Operation not permitted"))[0], 0)  # refused: an
-        self.assertEqual(order[-2:], [("waitid",), ("write", 6, b"1")])  # answer too, which the case asks for again
+        self.assertEqual(order[-2:], [("waitid",), ("set", 0, 1)])  # answer too, which the case asks for again
         self.assertEqual(child({}, KeyboardInterrupt())[0], 0)  # neither returned nor answered: no acknowledgement
         self.assertEqual(order[-1], ("waitid",))
         for fd in (1, 2):
             for answer in (errno.EPERM, errno.EBADF, "left open", "closed, fstat refused"):  # refused, a made-up
                 # EBADF, a made-up success, or closed and then fstat refused (EPERM)
                 self.assertEqual(child({fd: answer}), (3, []), (fd, answer))
-                self.assertNotIn("write", [call[0] for call in order], (fd, answer))
+                self.assertNotIn("set", [call[0] for call in order], (fd, answer))
         # A fork answered 0 that started no child (this process's pid unchanged) is reported, and the child's branch is
         # not run here: the case ran it itself, closed case()'s pipes and ended with 0 and no result (the break test of
         # e1f3223, H3)
@@ -3355,15 +3364,16 @@ class GroupIdReuse(unittest.TestCase):
             raise Exited(code)
         fake_os = types.SimpleNamespace(fork=lambda: 0, getpid=lambda: 7, close=record("close"), fstat=record("fstat"),
                                         waitid=record("waitid"), _exit=no_exit, P_ALL=os.P_ALL, WEXITED=os.WEXITED,
-                                        WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT, pipe=lambda: (5, 6),
-                                        write=record("write"))
+                                        WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT)
+        page = types.SimpleNamespace(close=record("unmap"), __setitem__=record("set"))
         try:
-            why = self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal})()
+            why = self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal,
+                                                  "mmap": types.SimpleNamespace(mmap=lambda fileno, length: page)})()
         except Exited as e:
             why = f"the child's branch ran here, and ended with {e.args[0]}"
         self.assertEqual(why, "the fork of the child that was to ask waitid with P_ALL answered 0 but started no child "
                               "(this process's pid is unchanged)")
-        self.assertEqual(calls, [("close", 6), ("close", 5)])  # only its acknowledgement pipe's ends
+        self.assertEqual(calls, [("unmap",)])  # only its acknowledgement page, unmapped
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_reaps_up_to_100_ended_children(self):
