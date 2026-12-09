@@ -34,6 +34,7 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import http.client
 import importlib.util
 import inspect
 import ipaddress
@@ -45,6 +46,7 @@ import stat
 import sys
 import types
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -57,7 +59,7 @@ AUTH_TTL_S = 600
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash and its task id, or an
-# "issued"/"consumed"/"closed" record, each under 200 bytes. 16 MiB holds about 66,000 dispatches: each claims 252
+# "issued"/"consumed"/"outcome" record, each at most 327 bytes. 16 MiB holds about 31,000 dispatches: each claims 539
 # bytes of the auth ledger (and at most 194 of the ledger). Past either bound the ledger is refused, never read on.
 # The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at most REFUSAL_REASON_MAX
 # characters, so the parent reads both back within explicit limits.
@@ -68,13 +70,13 @@ HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID, a decision's task-id (q26 pins it)
 # Capacity (GPT on 8734a32 and eb817e9; break test of 46fa979): every reservation is a durable line in the ledger,
-# and each later writes at most one "issued", one "consumed" and one "closed" line to the auth ledger. _reserve()
-# matches, under both writer locks, each reservation to its issued record and each issued nonce to its consumed and
-# closed records, counts the bytes still owed (reserved but not issued: issued + consumed + closed; issued but not
-# consumed: consumed + closed; consumed but not closed: closed) and admits a new one only if the auth ledger plus all
-# of that plus its own lines stays within LEDGER_MAX_BYTES. An auth
-# ledger with a record that matches nothing in the ledger is refused. So a dispatch once reserved never fails for room. A reservation that never completes
-# (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
+# and each later writes at most one "issued", one "consumed" and one "outcome" line (OUTCOME_LINE_BYTES at most) to the
+# auth ledger. _reserve() matches, under both writer locks, each reservation to its issued record and each issued nonce
+# to its consumed and outcome records, counts the bytes still owed (reserved but not issued: all three; issued but
+# neither consumed nor resolved: consumed + outcome; consumed but unresolved: outcome) and admits a new one only if the
+# auth ledger plus all of that plus its own lines stays within LEDGER_MAX_BYTES. An auth ledger with a record that
+# matches nothing in the ledger is refused. So a dispatch once reserved never fails for room. A reservation that never
+# completes (refused or interrupted after the reservation) keeps its claim: capacity is lost, never overcommitted.
 # The two files are one pair, bound by a generation (GPT on 26570ad and cf46401: rotating either file between a
 # reservation and its issuance let a decision be issued twice, or the auth ledger be overbooked): a new pair's files
 # both begin with the same "generation <32 hex>" record, written with the files and their directory flushed. A
@@ -84,19 +86,29 @@ TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID
 GENERATION_LINE_BYTES = len("generation ") + 32 + 1
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
-CLOSED_LINE_BYTES = len("closed ") + 32 + 1
-REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance route.supervise runs under (a test pins it)
-# Job identity (owner decision 2026-12-08, after the double-send check of c5e4566: a policy edit gave the same job a new
-# decision hash, and after a lost response the watchdog's repair sent it again). A ledger reservation is the decision
-# hash and the decision's task id, written together under both locks before anything is issued: the task id is the
-# job, one logical send per ledger pair. A task id is dispatched again (a repair, at most REPAIR_ALLOWANCE of them per
-# pair) only when every earlier dispatch of it is known to have stopped before its request: the child that consumed its
-# authorization closed it ("closed <nonce>") before sending, and exited CLOSED_BEFORE_SEND, the one exit the supervisor
-# is opted in to take as repairable (owner decision 2026-12-08, option c). Anything else blocks the task id: a
-# reservation never issued; an authorization not yet consumed or closed (a child may still send it); one the parent
-# closed because no child consumed it (nothing was sent, but no child proved its stop); one consumed and not closed
-# (sent, or its outcome is unknown). Retries and repairs alike are refused while other task ids carry on.
 RESPONSE_MAX_BYTES = 1024 * 1024
+# The terminal outcome of a dispatch: "outcome <nonce> <decision> <task id> <class> <http status> <response sha256>
+# <response length> <request id> <cost>", one per nonce, appended under both locks and never removed. In mock mode the
+# request id and cost are "-" (#187 adds them); a "closed" outcome has "-" for status, sha256 and length.
+OUTCOME_CLASSES = ("closed", "completed", "unverified", "length")
+OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + len("unverified") + 1 + 3 + 1 + 64 + 1
+                      + len(str(RESPONSE_MAX_BYTES)) + 1 + 1 + 1 + 1 + 1)
+REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance route.supervise runs under (a test pins it)
+# Job identity and resolution (owner decisions 2026-12-08, after the double-send check of c5e4566: a policy edit gave the
+# same job a new decision hash, and after a lost response the watchdog's repair sent it again). A ledger reservation is
+# the decision hash and the decision's task id, written together under both locks before anything is issued. Within a
+# pair a task id has at most one unresolved dispatch: it is admitted again only when every earlier dispatch of it has a
+# valid terminal outcome record, and with a fresh decision (a new hash; hashes and nonces stay used for good). The
+# outcomes that resolve a dispatch, and release its task id: "closed" (the authorization closed for good before any
+# request: by the child that consumed it and refused, or by the parent for one no child consumed), "completed" (HTTP
+# 200, the whole body, a valid chat completion that passes local verification), "unverified" (the same, failing local
+# verification) and "length" (a valid completion cut at its token limit). Anything else leaves the dispatch unresolved
+# and its task id blocked: a lost connection, a timeout, a kill, a truncated or malformed body, a 200 carrying an error,
+# any other status (502 and 504 included), an artifact that cannot be read, or a completion record that could not be
+# written. Repairs: after "closed", "unverified" or "length" one more dispatch of the task may follow (REPAIR_ALLOWANCE,
+# counted since the task's last "completed" outcome, whatever watchdog state directory asks); "completed" starts a new
+# run. This guarantees client-side admission and replay safety within the authoritative ledger, not exactly-once
+# execution at the provider.
 REFUSAL_REASON_MAX = 4096
 REFUSAL_MAX_BYTES = 64 * 1024
 
@@ -199,8 +211,8 @@ def _accepts(*args, **kwargs):
 # and 9d89e01). This checks the interface, not the behaviour: a sibling is still trusted code of this checkout.
 NEEDS = {
     "route.py": {"load_host_policy": ("a synchronous function of (path)", _accepts(None)),
-                 "supervise": ("a synchronous function of (command, task_id, state, timeout, repair_exit_code=)",
-                               _accepts(None, None, None, None, repair_exit_code=None)),
+                 "supervise": ("a synchronous function of (command, task_id, state, timeout, repair_exit_codes=)",
+                               _accepts(None, None, None, None, repair_exit_codes=())),
                  "POLICY_MAX_BYTES": ("a positive int", _positive_int)},
     "brief_route.py": {"BriefError": ("an Exception subclass", _exception_type),
                        "BRIEF_MAX_BYTES": ("a positive int", _positive_int),
@@ -504,16 +516,18 @@ def _sync_dir(d: Path) -> None:
 
 def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
-    else a namespace (generation, reserved, jobs, issued, consumed, closed, ledger_size, auth_size). Both files must
+    else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size). Both files must
     begin with the same "generation <32 hex>" record (see Capacity); after it the ledger holds one reservation per line,
     "<64-hex decision hash> <task id>" (see Job identity), each decision reserved once, and the auth ledger only the
     records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex decision> <64 hex auth.json sha256>" (a new
-    nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor closed) and "closed
-    <nonce>" (an issued nonce not closed before). Every issued decision must be reserved in the ledger. Anything else
+    nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
+    "outcome ..." (see Job identity: an issued nonce not resolved before, its decision and task id as issued and
+    reserved, a "closed" one before or without its consumption, any other only after it). Every issued decision must be
+    reserved in the ledger. Anything else
     is an OSError: the pair is not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per
     line of the 16 MiB files."""
     auth_path = _auth_ledger(path)
-    issued, consumed, closed, issued_decisions, reserved, jobs = {}, set(), set(), set(), set(), {}
+    issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
     agen, lgen = [], []
 
     def generation(name, parts, box):
@@ -533,10 +547,11 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
             issued[parts[1]] = (parts[2], parts[3])
             issued_decisions.add(parts[2])
         elif (len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed
-              and parts[1] not in closed):
+              and parts[1] not in outcomes):
             consumed.add(parts[1])
-        elif len(parts) == 2 and parts[0] == "closed" and parts[1] in issued and parts[1] not in closed:
-            closed.add(parts[1])
+        elif _outcome_ok(parts, issued, consumed, outcomes):
+            outcomes[parts[1]] = types.SimpleNamespace(decision=parts[2], task=parts[3], cls=parts[4], status=parts[5],
+                                                       sha256=parts[6], length=parts[7])
         else:
             raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
                           f"{' '.join(parts)[:80]!r}; refusing")
@@ -550,6 +565,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
                           f"{' '.join(parts)[:80]!r}; refusing")
         reserved.add(parts[0])
         jobs.setdefault(parts[1], []).append(parts[0])
+        task_of[parts[0]] = parts[1]
     if _legacy_pair(ledger_fd, auth_fd):
         raise OSError(f"ledger pair {path} and {auth_path} is in the format written before ledger generations "
                       "(legacy), which this dispatcher does not migrate: stop every dispatcher using it, then follow "
@@ -569,36 +585,63 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     if lgen[0] != agen[0]:
         raise OSError(f"ledger {path.name} and {auth_path.name} are not one pair (their generations differ): the two "
                       "files are created, kept and moved aside together; refusing")
+    for o in outcomes.values():  # an outcome names the task its decision was reserved for, or the pair is contradictory
+        if task_of.get(o.decision) != o.task:
+            raise OSError(f"auth ledger {auth_path.name} records an outcome for task {o.task} whose decision "
+                          f"{o.decision} is not reserved for it in {path.name}; refusing")
     if not issued_decisions <= reserved:
         raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
                       "(was the ledger replaced without its .auth?); refusing")
     return types.SimpleNamespace(generation=lgen[0], reserved=reserved, jobs=jobs, issued=issued, consumed=consumed,
-                                 closed=closed, ledger_size=ledger_size, auth_size=auth_size)
+                                 outcomes=outcomes, ledger_size=ledger_size, auth_size=auth_size)
+
+
+DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
+
+
+def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
+    """Whether parts is an outcome record this dispatcher writes, for an issued nonce not resolved before (see Job
+    identity and _outcome_line)."""
+    if len(parts) != 10 or parts[0] != "outcome" or not HEX32.fullmatch(parts[1]) or parts[1] not in issued:
+        return False
+    nonce, decision, task, cls, status, digest, length, request_id, cost = parts[1:]
+    if nonce in outcomes or issued[nonce][0] != decision or not TASK_ID.fullmatch(task) or cls not in OUTCOME_CLASSES:
+        return False
+    if (request_id, cost) != ("-", "-"):  # mock mode records neither (#187 adds them)
+        return False
+    if cls == "closed":
+        return (status, digest, length) == ("-", "-", "-")
+    return (nonce in consumed and status == "200" and HEX64.fullmatch(digest) is not None
+            and DECIMAL.fullmatch(length) is not None and int(length) <= RESPONSE_MAX_BYTES)
+
+
+def _outcome_line(nonce: str, decision: str, task: str, cls: str, status: str = "-", digest: str = "-",
+                  length: str = "-") -> str:
+    return f"outcome {nonce} {decision} {task} {cls} {status} {digest} {length} - -"
 
 
 def _job_problem(pair, job: str, path: Path):
-    """Why the task id job may not be dispatched again from this pair (see Job identity), or None. An earlier dispatch
-    allows a repair only when the child that consumed its authorization closed it before any request (the one result
-    the supervisor also takes as repairable, CLOSED_BEFORE_SEND); and a task id has at most REPAIR_ALLOWANCE repairs in
-    the pair, whatever watchdog state directory asks (a new one never restores the allowance)."""
+    """Why the task id job may not be admitted again in this pair (see Job identity and resolution), or None: an earlier
+    dispatch of it without a terminal outcome, or a repair allowance already used since its last "completed" outcome
+    (counted from the ledger, so a new watchdog state directory never restores it)."""
     nonce_of = {d: n for n, (d, _) in pair.issued.items()}
-    prior = pair.jobs.get(job, [])
-    for d in prior:
+    since_completed = 0
+    for d in pair.jobs.get(job, []):
         n = nonce_of.get(d)
-        if n is not None and n in pair.consumed and n in pair.closed:
-            continue  # its child consumed it and closed it before any request: known to have sent nothing
-        state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
-                 "closed before any child used it: nothing was sent, but only a handoff its own child closed before "
-                 "sending grants a repair" if n in pair.closed else
-                 "issued and not yet used or closed (a child may still send it)" if n not in pair.consumed else
-                 "used by a child that did not close it: its request may have been sent (the outcome is unknown)")
-        return (f"task {job} was already dispatched from ledger {path.name}: decision {d} is {state}; a task "
-                "id is one job, and it is not dispatched again unless every earlier dispatch is known to have stopped "
-                "before its request (use a new task id for a new job; see hosts/grok/README.md)")
-    if len(prior) > REPAIR_ALLOWANCE:
-        return (f"task {job} has used its repair allowance in ledger {path.name}: {len(prior)} dispatches, each closed "
-                f"before sending (the first and {REPAIR_ALLOWANCE} repair); a new watchdog state directory does not "
-                "restore it (use a new task id for a new job; see hosts/grok/README.md)")
+        o = pair.outcomes.get(n) if n is not None else None
+        if o is None:
+            state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
+                     "issued and not yet used (a child may still send it)" if n not in pair.consumed else
+                     "used by a child, with no terminal outcome recorded: its request may have been sent (the outcome "
+                     "is unknown)")
+            return (f"task {job} has an unresolved dispatch in ledger {path.name}: decision {d} is {state}; a task id "
+                    "has at most one unresolved dispatch, and is admitted again only after a terminal outcome is "
+                    "recorded (see hosts/grok/README.md)")
+        since_completed = 0 if o.cls == "completed" else since_completed + 1
+    if since_completed > REPAIR_ALLOWANCE:
+        return (f"task {job} has used its repair allowance in ledger {path.name}: {since_completed} dispatches since "
+                f"its last completed one ended without a verified response (the first and {REPAIR_ALLOWANCE} repair); a "
+                "new watchdog state directory does not restore it (see hosts/grok/README.md)")
     return None
 
 
@@ -657,11 +700,11 @@ def _reserve(path: Path, h: str, job: str):
             raise OSError(blocked)
         line = f"{h} {job}"
         unissued = len(pair.reserved - {d for d, _ in pair.issued.values()})
-        unconsumed = len([n for n in pair.issued if n not in pair.consumed and n not in pair.closed])
-        unclosed = len([n for n in pair.consumed if n not in pair.closed])
-        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + CLOSED_LINE_BYTES)
-                + unconsumed * (CONSUMED_LINE_BYTES + CLOSED_LINE_BYTES) + unclosed * CLOSED_LINE_BYTES)
-        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + CLOSED_LINE_BYTES
+        unconsumed = len([n for n in pair.issued if n not in pair.consumed and n not in pair.outcomes])
+        unresolved = len([n for n in pair.consumed if n not in pair.outcomes])
+        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES)
+                + unconsumed * (CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES) + unresolved * OUTCOME_LINE_BYTES)
+        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES
         if pair.ledger_size + len(line) + 1 > LEDGER_MAX_BYTES or \
                 pair.auth_size + owed + own > LEDGER_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full for new dispatches (ledger {pair.ledger_size} bytes; auth "
@@ -1019,7 +1062,7 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
             return "authorization was not issued by a dispatching parent"
         if nonce in pair.consumed:
             return "authorization already used (single use)"
-        if nonce in pair.closed:
+        if nonce in pair.outcomes:
             return "authorization closed (its dispatch stopped before any request)"
         _append_line(auth_path, f"consumed {nonce}", auth_fd)
         if appended is not None:
@@ -1027,22 +1070,28 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
     return None
 
 
-def _close(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, consumed_here: bool) -> bool:
-    """Close an issued authorization for good, under both locks (see Job identity): True when it is closed (now or
-    before). consumed_here: the caller is the child that consumed it and refused before sending; any other caller (the
-    parent, after its child exited) closes only an authorization no child consumed, since a consuming child may have
-    sent. A closed authorization can never be consumed, so its dispatch is known to have sent nothing, and its task id
-    may be dispatched again (a repair). False when it is consumed by another, or the pair no longer has it."""
+def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
+                    status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False) -> bool:
+    """Append the dispatch's terminal outcome under both locks, flushed (see Job identity and resolution): True when it
+    is recorded (now, or the same record before). "closed" closes the authorization for good, so it can never be
+    consumed: the child that consumed it (consumed_here) may close it when it refuses before sending; any other caller
+    (the parent) only one that no child consumed, since a consuming child may have sent. Any other class needs the
+    consumption. False when another outcome is recorded, a consuming child may have sent, or the pair no longer has the
+    authorization; an OSError when the record cannot be written (the dispatch then stays unresolved)."""
     auth_path = _auth_ledger(ledger)
     with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation or pair.issued.get(nonce) != (decision, auth_sha):
             return False
-        if nonce in pair.closed:
-            return True
-        if nonce in pair.consumed and not consumed_here:
-            return False
-        _append_line(auth_path, f"closed {nonce}", auth_fd)
+        if nonce in pair.outcomes:
+            o = pair.outcomes[nonce]
+            return (o.cls, o.status, o.sha256, o.length) == (cls, status, digest, length)
+        if cls == "closed" and nonce in pair.consumed and not consumed_here:
+            return False  # a child consumed it and may have sent
+        if cls != "closed" and nonce not in pair.consumed:
+            return False  # a response needs its consumption
+        task = next(t for t, ds in pair.jobs.items() if decision in ds)  # the task it was reserved for
+        _append_line(auth_path, _outcome_line(nonce, decision, task, cls, status, digest, length), auth_fd)
     return True
 
 
@@ -1106,6 +1155,45 @@ REFUSAL_FILE = "child-refusal.json"
 # (route.supervise repair_exit_code, host_watchdog --repair-exit-code): only it makes the attempt repairable, and any
 # other failure (a lost response, a kill, a crash, a failed close) is terminal (owner decision 2026-12-08, option c).
 CLOSED_BEFORE_SEND = 6
+RESPONSE_UNVERIFIED = 7  # a complete response that fails local verification, or one cut at its token limit
+SEND_UNRESOLVED = 5  # anything else after the consumption: the request may have reached the endpoint
+META_FILE = "response-meta.json"
+
+
+def classify(meta: dict, data: bytes):
+    """(class, reason): the terminal outcome class of a response (see Job identity and resolution), or None and why it
+    leaves the dispatch unresolved. Mock mode recognises only a 200 chat completion; #187 classifies provider replies.
+    Shared by the child (its exit code) and the parent (the outcome record), so both read the same evidence the same
+    way."""
+    if meta.get("error") is not None:
+        return None, f"no complete response: {meta['error']}"
+    status, declared = meta.get("status"), meta.get("content-length")
+    if status != 200:
+        return None, f"HTTP {status}: not a response this dispatcher can classify (mock mode recognises only 200)"
+    if len(data) > RESPONSE_MAX_BYTES or meta.get("received") != len(data):
+        return None, f"the response exceeds {RESPONSE_MAX_BYTES} bytes or was not read whole"
+    if declared is None or not DECIMAL.fullmatch(str(declared)) or int(declared) != len(data):
+        return None, f"a truncated or unframed response ({len(data)} bytes of {declared})"
+    try:
+        reply = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "a malformed response body"
+    if not isinstance(reply, dict) or "error" in reply:
+        return None, "a 200 response carrying an error (its execution is not known to have ended)"
+    try:
+        choice = reply["choices"][0]
+        content, finish = choice["message"]["content"], choice.get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None, "not a chat completion"
+    if not isinstance(content, str):
+        return None, "not a chat completion"
+    if finish == "length":
+        return "length", "a valid completion cut at its token limit"
+    if finish not in (None, "stop"):
+        return None, f"an unrecognised finish_reason {str(finish)[:40]!r}"
+    if reply.get("mock") is not True:
+        return "unverified", "a complete response that fails local verification (not marked MOCK)"
+    return "completed", "a complete response, marked MOCK"
 
 
 def _report_refusal(priv: Path, why: str) -> None:
@@ -1154,25 +1242,35 @@ def send_child(argv) -> int:
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError):  # unclosed: the task id stays blocked
                 auth_bytes = _read_private(auth_path, 64 * 1024)
                 auth = json.loads(auth_bytes)
-                closed = _close(Path(auth["ledger"]), auth["ledger-generation"], auth["nonce"],
-                                auth["decision-sha256"], _sha(auth_bytes), consumed_here=True)
+                closed = _record_outcome(Path(auth["ledger"]), auth["ledger-generation"], auth["nonce"],
+                                         auth["decision-sha256"], _sha(auth_bytes), "closed", consumed_here=True)
             _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         return CLOSED_BEFORE_SEND if closed else REFUSED
-    response = auth_path.parent / "response.json"
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
+    meta, data = {"status": None, "content-length": None, "received": 0, "error": None}, b""
     try:
-        with opener.open(req, timeout=10) as resp:
-            data = resp.read(RESPONSE_MAX_BYTES)
-            status = resp.status
-    except OSError as exc:
-        _write_private(response, json.dumps({"error": str(exc)}).encode())
-        return 5
-    _write_private(response, data)
-    return 0 if status == 200 else 5
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as exc:  # another status: its body is evidence too, never a known outcome
+            resp = exc
+        with resp:
+            meta["status"], meta["content-length"] = resp.status, resp.headers.get("Content-Length")
+            data = resp.read(RESPONSE_MAX_BYTES + 1)
+    except (OSError, http.client.HTTPException) as exc:  # a lost connection, a timeout, a body cut short
+        meta["error"] = f"{type(exc).__name__}: {exc}"[:REFUSAL_REASON_MAX]
+    meta["received"], meta["sha256"] = len(data), _sha(data)
+    cls, _ = classify(meta, data)
+    try:  # the evidence first, flushed with its directory; the parent records the outcome from it (Job identity)
+        _write_private(auth_path.parent / "response.json", data)
+        _write_private(auth_path.parent / META_FILE, json.dumps(meta).encode("utf-8"))
+        _sync_dir(auth_path.parent)
+    except OSError:
+        return SEND_UNRESOLVED
+    return 0 if cls == "completed" else RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
 
 
 def _console_safe() -> None:
@@ -1221,41 +1319,61 @@ def main(argv=None) -> int:
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout,
-                         repair_exit_code=CLOSED_BEFORE_SEND)
-    response = auth.parent / "response.json"
-    try:  # an authorization no child used is closed for good: nothing was sent, and none can be (see Job identity)
+                         repair_exit_codes=(CLOSED_BEFORE_SEND, RESPONSE_UNVERIFIED))
+    return _complete(args, dec, auth, generation, rc)
+
+
+def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
+    """After the supervised child: record the dispatch's terminal outcome when the evidence shows one, and report it
+    (see Job identity and resolution). An authorization no child consumed is closed for good (nothing was or can be
+    sent). Otherwise the child's response artifact is read back, checked against its metadata and classified as the
+    child classified it; only a terminal class is recorded, under both locks. Anything else leaves the dispatch
+    unresolved, and it is reported as an unknown outcome, never as nothing sent."""
+    task, h = dec["task-id"], dec["decision-sha256"]
+    try:
         auth_bytes = _read_private(auth, 64 * 1024)
-        closed = _close(args.ledger, generation, json.loads(auth_bytes)["nonce"], dec["decision-sha256"],
-                        _sha(auth_bytes), consumed_here=False)
-    except (OSError, ValueError, KeyError, TypeError):
-        closed = False
+        nonce, auth_sha = json.loads(auth_bytes)["nonce"], _sha(auth_bytes)
+        closed = _record_outcome(args.ledger, generation, nonce, h, auth_sha, "closed")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the ledger could not be read: {exc}). "
+                    f"Task {task} stays unresolved in this ledger pair (see hosts/grok/README.md)"))
+        return rc or SEND_UNRESOLVED
     refused = _child_refusal(auth.parent)
     if refused is not None:
         print(shown(f"REFUSED in the sending child, immediately before the send: {refused}"))
         print("No request sent (the decision hash stays recorded as used)." + (
-            "" if closed else f" The authorization could not be closed, so task {dec['task-id']} is not dispatched "
-                              "again from this ledger pair."))
+            "" if closed else f" The authorization could not be closed, so task {task} stays unresolved in this "
+                              "ledger pair."))
         return REFUSED
-    if rc != 0:
-        if closed:
-            print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
-            return rc
-        error = None
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            error = json.loads(_read_private(response, RESPONSE_MAX_BYTES).decode("utf-8")).get("error")
-        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown" + (f" ({error})" if error else "")
-                    + f": the request may have reached the endpoint. Task {dec['task-id']} is not dispatched again "
-                    "from this ledger pair, by a retry or a repair (see hosts/grok/README.md)"))
-        return rc
+    if closed:
+        print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
+        return rc or SEND_UNRESOLVED
     try:
-        reply = json.loads(_read_private(response, RESPONSE_MAX_BYTES).decode("utf-8"))
-        content = reply["choices"][0]["message"]["content"]
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
-        print(shown(f"Response unreadable: {exc}"))
-        return 4
-    print(f"Response ({'MOCK' if reply.get('mock') is True else 'NOT marked MOCK'}): {shown(content)}")
-    return 0 if reply.get("mock") is True else 4
-
+        data = _read_private(auth.parent / "response.json", RESPONSE_MAX_BYTES + 1)
+        meta = json.loads(_read_private(auth.parent / META_FILE, 64 * 1024).decode("utf-8"))
+        if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
+            raise ValueError("the response does not match its metadata")
+        cls, why = classify(meta, data)
+    except (OSError, ValueError, TypeError) as exc:
+        cls, why = None, f"no readable response artifact ({exc})"
+    if cls is not None:
+        try:
+            if not _record_outcome(args.ledger, generation, nonce, h, auth_sha, cls, "200", _sha(data),
+                                   str(len(data))):
+                cls, why = None, "the ledger holds another outcome for this authorization"
+        except OSError as exc:
+            cls, why = None, f"its outcome could not be recorded ({exc})"
+    if cls is None:
+        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown ({why}): the request may have reached "
+                    f"the endpoint. Task {task} stays unresolved in this ledger pair: no retry or repair is admitted "
+                    "until its outcome is resolved (see hosts/grok/README.md)"))
+        return rc or SEND_UNRESOLVED
+    reply = json.loads(data.decode("utf-8"))
+    content = reply["choices"][0]["message"]["content"]
+    marked = "MOCK" if reply.get("mock") is True else "NOT marked MOCK"
+    cut = ", cut at its token limit (finish_reason length)" if cls == "length" else ""
+    print(f"Response ({marked}{cut}): {shown(content)}")
+    return 0 if cls == "completed" else 4
 
 if __name__ == "__main__":
     raise SystemExit(main())

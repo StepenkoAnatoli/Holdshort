@@ -258,37 +258,59 @@ supervision. It does not call the xAI API and does not perform live routing.
   empty; this is refused as a half pair. If no file of the pair was moved
   aside, neither holds a record: remove both and dispatch again. If one was
   moved aside, put it back instead.
-- Job identity: a task id is one job, sent at most once per ledger pair. The
-  task id is reserved with the decision hash, under both ledger locks, before
-  anything is issued, so a new decision for the same task (a policy edit
-  gives the same job a new hash) does not make it a new job. Reusing a task
-  id for a different job in the same pair is refused: use a new task id for
-  a new job. (A durable dispatch id assigned when a job is admitted comes
-  later, with a real admission record; the learning-loop follow-up binds the
-  policy at queue admission.)
-- Repairs (owner decision 2026-12-08). Exactly one result makes a repair
-  eligible: the child that consumed the authorization refused before
-  sending and closed the authorization for good (`closed <nonce>` in
-  `<ledger>.auth`, under both locks), then exited 6 (`CLOSED_BEFORE_SEND`).
-  The supervisor is invoked with `--repair-exit-code 6`, so only that exit
-  grants its one repair; every other failure is terminal there (no
-  `caller may retry once`): a lost response, a killed or crashed child, or a
-  close that could not be written. The ledger enforces the same rule
-  whatever watchdog state directory asks: a task id is dispatched again only
-  when every earlier dispatch of it was closed by its own child before
-  sending, and at most once (the repair allowance); a new state directory
-  does not restore the allowance. The parent closes an authorization no
-  child used once its child has exited, so it can never be used later; that
-  dispatch sent nothing, but it grants no repair either. When an
-  authorization was used and not closed, the request may have reached the
-  endpoint: the parent reports
-  `Supervised send failed: rc=…; the outcome is unknown …`, never that
-  nothing was sent, and a retry or a repair of that task is refused
-  (`REFUSED: OSError: task … was already dispatched …`), while other task ids
-  carry on.
+- Job identity and resolution (owner decisions 2026-12-08). Within a
+  ledger pair a task id has at most one unresolved dispatch. The task id is
+  reserved with the decision hash, under both ledger locks, before anything
+  is issued; it is admitted again only after the earlier dispatch has a
+  terminal outcome record, and with a fresh, independently authorized
+  decision. Decision hashes and authorization nonces stay used for good;
+  releasing a task id never releases them. The pair is permanent, and the
+  outcome records stay as the history.
+  - Terminal outcomes (`outcome <nonce> <decision> <task id> <class> <http
+    status> <response sha256> <length> <request id> <cost>` in
+    `<ledger>.auth`, appended and flushed under both locks, never removed):
+    `closed` (the authorization closed for good before any request: by the
+    child that used it and refused, or by the parent for one no child used),
+    `completed` (HTTP 200, the whole body, a valid chat completion, marked
+    MOCK), `unverified` (the same, failing that local verification) and
+    `length` (a valid completion cut at its token limit). Mock mode records
+    no request id or cost (`-`); #187 adds provider classification, request
+    ids and cost.
+  - Everything else leaves the dispatch unresolved and its task id blocked:
+    a lost connection, a timeout, a killed child, a truncated or malformed
+    body, a 200 carrying an error, any other status (502 and 504 included),
+    a response artifact that cannot be read, or a completion record that
+    could not be written. The parent then reports
+    `Supervised send failed: rc=…; the outcome is unknown …`, never that
+    nothing was sent.
+  - Order: the child sends only after the reservation, issuance and its
+    own consumption are durable; it writes the response and its metadata
+    (`response.json`, `response-meta.json`), each flushed, then the
+    directory; the parent re-reads both, checks them against each other,
+    classifies the response as the child did, and appends the outcome under
+    both locks. A parent that stops after the response is saved and before
+    the record is durable leaves the task blocked: recovery may reconcile it
+    by hand, never by sending again.
+  - Repairs: after a `closed`, `unverified` or `length` outcome one repair
+    may follow (a fresh decision); the ledger counts these since the task's
+    last `completed` outcome, so a new watchdog state directory never
+    restores the allowance, and a later rerun after a `completed` outcome
+    starts a new run. The child exits 0 (completed), 7 (unverified or
+    length), 6 (closed before sending) or 5 (anything else), and the
+    supervisor is invoked with `--repair-exit-code 6 --repair-exit-code 7`:
+    any other exit is terminal there. The exit code alone never admits a
+    repair: the dispatcher admits one only under both locks, from the
+    ledger's record.
+  - A durable dispatch id, assigned when a job is admitted, comes later
+    with a real admission record (the learning-loop follow-up binds the
+    policy at queue admission). A caller's own id may be logged, but never
+    replaces the task-id guard, and nothing (a date, a policy hash, a model,
+    a process id) scopes the guard.
+  - This guarantees client-side admission and replay safety within the
+    authoritative ledger, not exactly-once execution at the provider.
 - What the ledger guarantees (owner decision 2026-12-08): at most one send
-  attempt per decision, and per task id, while the pair's reservation
-  history is intact. A crash after the consumption can mean no send at all,
+  attempt per decision, and at most one unresolved dispatch per task id,
+  while the pair's reservation history is intact. A crash after the consumption can mean no send at all,
   and a lost response leaves the delivery unknown. Use one active ledger
   pair for all dispatchers that must share replay protection. Its
   reservation and consumption records must only grow. Backups are suitable

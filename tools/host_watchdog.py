@@ -586,10 +586,10 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--nongoal-violation", default="")
     ap.add_argument("--high-risk", default="")
     ap.add_argument("--escalation-out", type=Path, default=None, help="where to write the terminal JSON package")
-    ap.add_argument("--repair-exit-code", type=int, default=None,
-                    help="opt in: the one exit code (1-255) that proves the command sent nothing; only it makes a "
-                         "failed attempt repairable, and every other failure is terminal (owner decision 2026-12-08; "
-                         "hosts/grok/dispatch.py uses it). Without it, any failure may be repaired as before")
+    ap.add_argument("--repair-exit-code", type=int, action="append", default=None,
+                    help="opt in, once per code: an exit code (1-255) whose failure may be repaired; every other "
+                         "failure is then terminal (owner decision 2026-12-08; hosts/grok/dispatch.py uses it). "
+                         "Without it, any failure may be repaired as before")
     ap.add_argument("--cleanup-on-exit", action="store_true",
                     help="after the command exits normally, end what it left running and report what was found and "
                          "verified (ADR-0006; off by default, so background processes it starts keep running)")
@@ -622,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
     if name_refused:  # refused before the lock, so nothing is created
         safe_print(f"host_watchdog: FAIL-CLOSED — {name_refused}; nothing launched", file=sys.stderr)
         return 3
-    if args.repair_exit_code is not None and not 1 <= args.repair_exit_code <= 255:
+    if args.repair_exit_code is not None and not all(1 <= c <= 255 for c in args.repair_exit_code):
         safe_print("host_watchdog: FAIL-CLOSED — --repair-exit-code must be 1 to 255", file=sys.stderr)
         return 3
     if args.state.is_dir():  # refused before the lock, so nothing is created beside a directory
@@ -741,15 +741,16 @@ def _run_locked(args, cmd: list[str]) -> int:
     # Failed attempt. Opted in (--repair-exit-code), only the named code shows the command sent nothing; any other
     # failure (another code, a signal, a crash) may have sent, so it is terminal: no repair (owner decision
     # 2026-12-08, option c). Without the option, the post-failure policy below applies as before.
-    if args.repair_exit_code is not None and proc.returncode != args.repair_exit_code:
+    if args.repair_exit_code is not None and proc.returncode not in args.repair_exit_code:
         tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
         state["attempts"] += 1
         state["history"].append({"ts": time.time(), "outcome": "failed", "elapsed_s": round(elapsed, 2),
                                  "failing_tests": [s for s in args.failing_tests.split(",") if s],
                                  "diff_hash": args.diff_hash, "error": args.error, "log_tail": tail[-1000:]})
         save_state(args.state, state)
-        return _escalate(args, state, f"outcome unknown: the command exited {proc.returncode}, not "
-                                      f"{args.repair_exit_code} (the only exit that proves it sent nothing); no repair",
+        codes = ", ".join(str(c) for c in sorted(set(args.repair_exit_code)))
+        return _escalate(args, state, f"outcome unknown: the command exited {proc.returncode}, not {codes} (the exits "
+                                      "the caller marked repairable); no repair",
                          log_tail=tail)
     # Apply the post-failure policy (progress, then the one-repair cap).
     curr = {"failing_tests": [s for s in args.failing_tests.split(",") if s],

@@ -1385,6 +1385,21 @@ class RepairExitCode(unittest.TestCase):
             self.assertIn("caller may retry once", r.stderr)
             self.assertTrue(self.state(s)["repair_pending"])
 
+    def test_opted_in_with_several_codes_each_grants_the_repair(self):
+        for code in (6, 7):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", "6", "--repair-exit-code", "7",
+                                 cmd=self.exiting(code))
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertTrue(self.state(s)["repair_pending"])
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", "6", "--repair-exit-code", "7",
+                             cmd=self.exiting(5))
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("not 6, 7", self.state(s)["terminal_reason"])
+
     def test_opted_in_any_other_failure_is_terminal(self):
         marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]
         for code in (1, 3, 5, 7, 255):
