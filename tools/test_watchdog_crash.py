@@ -653,7 +653,8 @@ After GPT's forty-ninth review of #179 (test code only):
   - B3's reaper reads /proc/<pid>/stat as bytes, and its census never ends its teardown: a name (comm) that was not
     UTF-8, of any process in its PID view, raised out of the census, and what the case left ran on; an entry it cannot
     read or parse is reported, and a /proc it cannot list or a census that fails names nothing until the deadline
-    (the break test of 1a06ad7, H2)
+    (the break test of 1a06ad7, H2). Its own view's /proc/self/status, which shows its own name, is read as bytes too
+    (that finding's class audit)
   - B3's reaper takes ECHILD for none left only once a census after it names no child of its own: with a made-up
     ECHILD on its wait (a policy on wait4 with pid -1), B3 passed while a process the case left ran on; now the reaper
     ends what /proc names, and the teardown is unresolved if /proc still names a child, or cannot be read, at its
@@ -2583,10 +2584,12 @@ import ctypes, json, os, signal, subprocess, sys, time
 
 def own_view(read=None, getpid=os.getpid):
     """Why /proc is not this process's own PID view, or None: /proc/self/status's NSpid must be this pid alone (another
-    namespace's /proc numbers other processes, and its parent fields name them)."""
+    namespace's /proc numbers other processes, and its parent fields name them). status is read as bytes, as the census
+    reads stat: its Name line shows this process's name (comm) as it is, and one that is not UTF-8 raised here (the
+    class audit of the break test of 1a06ad7, H2)."""
     try:
-        status = (read or (lambda path: open(path).read()))("/proc/self/status")
-    except OSError as e:
+        status = (read or (lambda path: open(path, "rb").read().decode("ascii", "replace")))("/proc/self/status")
+    except (OSError, ValueError) as e:
         return f"/proc/self/status cannot be read ({e!r})"
     for line in status.splitlines():
         if line.startswith("NSpid:"):
@@ -3317,6 +3320,15 @@ class GroupIdReuse(unittest.TestCase):
         def unreadable(path):
             raise PermissionError(errno.EACCES, "Permission denied")
         self.assertIn("cannot be read (PermissionError", own_view(unreadable, getpid=lambda: 7))
+
+        def undecodable(path):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        self.assertIn("cannot be read (UnicodeDecodeError", own_view(undecodable, getpid=lambda: 7))
+        if LINUX:  # its own status read for real, under a name that is not UTF-8 (the class of 1a06ad7's H2)
+            named = subprocess.run([sys.executable, "-I", "-c", B3_REAPER.split('\nif __name__ == "__main__":')[0]
+                                    + "\nctypes.CDLL(None).prctl(15, b'\\xffx', 0, 0, 0)\nprint(repr(own_view()))\n"],
+                                   capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual((named.stdout, named.returncode), ("None\n", 0), named.stderr)
         stats = {"10": "10 (sh) S 7 10 10", "11": "11 (python3) S 99 11 11",  # 11: new, but not the reaper's child
                  "12": "12 (sleep) Z 7 12 12",  # ended and not reaped: still its child
                  "13": FileNotFoundError(errno.ENOENT, "gone"),  # ended and reaped between the listing and its read
