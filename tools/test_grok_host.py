@@ -92,6 +92,144 @@ RAW_REPLIES = {  # raw MOCK replies a Python dict cannot express (GPT on bd4bff0
 }
 
 
+class Emitting:
+    """Mixin for a test's own HTTP handler: records, per request, the raw bytes its response put on the wire, with
+    the scenario the test declared for it (self.declared) and any record of a hold (self.held), in
+    server.emitted. Instrumentation: every write reaches the client unchanged (GPT on 8f6150e, F1)."""
+
+    def setup(self):
+        super().setup()
+        raw, real = bytearray(), self.wfile
+
+        class Tee:
+            def write(self, b):
+                raw.extend(b)
+                return real.write(b)
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+        self._raw, self.wfile, self.declared, self.held = raw, Tee(), None, None
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.server.__dict__.setdefault("emitted", []).append((self.declared, bytes(self._raw), self.held))
+
+
+def parse_http(raw: bytes):
+    """(status, [(header, value)], body) of a response as it went on the wire; None for no bytes at all."""
+    if not raw:
+        return None
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    headers = [(k.strip().lower(), v.strip()) for k, v in (x.split(":", 1) for x in lines[1:])]
+    return int(lines[0].split()[1]), headers, body
+
+
+def _dechunk(body: bytes) -> bytes:
+    out = b""
+    while True:
+        size, _, rest = body.partition(b"\r\n")
+        n = int(size, 16)
+        if n == 0:
+            return out
+        out, body = out + rest[:n], rest[n + 2:]
+
+
+def _depth(data: bytes) -> int:
+    depth = best = 0
+    for c in data:
+        depth += c == 0x5B
+        best = max(best, depth)
+        depth -= c == 0x5D
+    return best
+
+
+def emission_problem(declared: str, raw: bytes, held=None):
+    """Why the bytes a test server emitted are not the scenario declared for the request (None when they are). The
+    checks describe each scenario from the outside (status, framing, the body's shape), never by rebuilding it the
+    way the handler does."""
+    if declared == "drop":
+        return None if raw == b"" else f"{len(raw)} bytes were sent where the connection was to close with none"
+    parsed = parse_http(raw)
+    if parsed is None:
+        return "no response was sent"
+    status, headers, body = parsed
+    lengths = [v for k, v in headers if k == "content-length"]
+    chunked = [v for k, v in headers if k == "transfer-encoding"]
+    if declared == "two-lengths":
+        ok = len(lengths) == 2 and lengths[0] != lengths[1] and int(lengths[0]) == len(body) and not chunked
+        return None if ok and status == 200 else f"not two different lengths framing the body: {lengths}, {status}"
+    if declared == "length-and-chunked":
+        ok = len(lengths) == 1 and chunked == ["chunked"] and int(lengths[0]) == len(_dechunk(body))
+        return None if ok and status == 200 else f"not chunked beside a matching length: {lengths}, {chunked}"
+    if chunked or len(lengths) != 1:
+        return f"framing {lengths} {chunked}"
+    if declared == "truncated":
+        return None if status == 200 and int(lengths[0]) > len(body) > 0 else "not a body shorter than its length"
+    if int(lengths[0]) != len(body):
+        return f"Content-Length {lengths[0]} for {len(body)} bytes"
+    if declared in RAW_REPLIES:
+        return None if status == 200 and body == RAW_REPLIES[declared] else "not the declared raw reply"
+    if declared == "deep":
+        return None if status == 200 and _depth(body) >= 200000 else "not nested past the decoder's limit"
+    if declared in ("502", "504"):
+        doc = json.loads(body)
+        return None if status == int(declared) and "error" in doc else f"status {status}"
+    if status != 200:
+        return f"status {status}"
+    doc = json.loads(body)
+    if declared == "error200":
+        return None if "error" in doc and "choices" not in doc else "not a 200 carrying an error"
+    choices = doc.get("choices")
+    if declared == "no-choices":
+        return None if choices == [] and doc.get("mock") is True else "not an empty choices list"
+    if declared == "two-choices":
+        ok = isinstance(choices, list) and len(choices) == 2 and "error" in choices[1] and "error" not in choices[0]
+        return None if ok else "not two choices, the second carrying an error"
+    if not (isinstance(choices, list) and len(choices) == 1):
+        return f"choices {choices!r}"
+    c, m = choices[0], choices[0].get("message", {})
+    want_mock = declared != "unmarked"
+    if (doc.get("mock") is True) != want_mock or "error" in doc:
+        return f"mock {doc.get('mock')!r}, top-level error {'error' in doc}"
+    expect = {  # declared: (finish_reason present, its value, an error in the choice, in the message, the role)
+        "mock": (True, "stop", False, False, "assistant"), "unmarked": (True, "stop", False, False, "assistant"),
+        "hold": (True, "stop", False, False, "assistant"), "length": (True, "length", False, False, "assistant"),
+        "filter": (True, "content_filter", False, False, "assistant"),
+        "tools": (True, "tool_calls", False, False, "assistant"),
+        "choice-error": (True, "stop", True, False, "assistant"),
+        "choice-error-unfinished": (False, None, True, False, "assistant"),
+        "message-error": (True, "stop", False, True, "assistant"), "role-user": (True, "stop", False, False, "user"),
+        "null-finish": (True, None, False, False, "assistant"), "no-finish": (False, None, False, False, "assistant"),
+        "finish-error": (True, "error", False, False, "assistant"),
+    }.get(declared)
+    if expect is None:
+        return f"no check declared for {declared!r}"
+    got = ("finish_reason" in c, c.get("finish_reason"), "error" in c, "error" in m, m.get("role"))
+    if got != expect:
+        return f"choice {got} where {expect} was declared"
+    if declared == "hold" and not (held and held[1] is True):
+        return f"the hold did not end on its release: {held}"
+    return None
+
+
+class ServerLog:
+    """posts() of a test server: the request metadata it logged, after checking that every response it has emitted
+    is the scenario declared for it (an AssertionError otherwise: the test fails where it reads the count)."""
+
+    def __init__(self, log: Path, server):
+        self.log, self.server = log, server
+
+    def __call__(self):
+        for declared, raw, held in list(getattr(self.server, "emitted", [])):
+            problem = emission_problem(declared, raw, held)
+            if problem:
+                raise AssertionError(f"the test server's response for {declared!r}: {problem}")
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+
 def R(h: str) -> str:
     """The ledger line reserving the synthetic decision h for its own task id (tj), without the newline."""
     return f"{h} {tj(h)}"
@@ -665,19 +803,19 @@ class BreakTest(Dispatch):
 
             def do_GET(self):
                 hits.append(self.path)
-                self.send_response(200)
-                self.end_headers()
+                self.send_response(200)  # no-act: the tripwire's answer, reached only if the redirect was followed
+                self.end_headers()  # no-act: the tripwire's answer
 
-        class Redirect(http.server.BaseHTTPRequestHandler):  # site b2r/redirect-server owned
+        class Redirect(Emitting, http.server.BaseHTTPRequestHandler):  # site b2r/redirect-server owned
             def log_message(self, *a):
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                self.send_response(302)
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))  # no-act: the request
+                self.send_response(302)  # act-block b2r/redirect shape -> self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
                 self.send_header("Location", f"http://127.0.0.2:{trap.server_address[1]}/escaped")
                 self.send_header("Content-Length", "0")
-                self.end_headers()
+                self.end_headers()  # act-end b2r/redirect
 
         trap = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Trap)
         red = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
@@ -688,6 +826,10 @@ class BreakTest(Dispatch):
         brief = self.fix / "brief-general.json"
         p, _ = self.dispatch(brief, self.decision_for(brief), url=f"http://127.0.0.1:{red.server_address[1]}")
         self.assertNotEqual(p.returncode, 0, p.stdout)
+        # the redirect was on the wire (GPT on 8f6150e, F1): one 302 to the other loopback host, nothing followed it
+        sent = [parse_http(raw) for _, raw, _ in getattr(red, "emitted", [])]
+        self.assertEqual([(status, dict(headers).get("location")) for status, headers, _ in sent],
+                         [(302, f"http://127.0.0.2:{trap.server_address[1]}/escaped")])
         self.assertEqual(hits, [], "dispatch followed a redirect to a host loopback_problem refuses")
 
     def test_b3_a_real_clock_refusal_quotes_the_real_time(self):
@@ -1028,7 +1170,7 @@ class BreakTest993(Base):
         def stale(self_, *a, **k):
             st = real_stat(self_, *a, **k)
             if self_ == path:
-                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 10,
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 10,  # no-act: the value the site k5/stat substitutes; its removal is the site's
                                        int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
             return st
         with mock.patch.object(Path, "stat", stale):  # site k5/stat act
@@ -1545,7 +1687,7 @@ class BreakTest742(Dispatch):
         def understated(self_, *a, **k):
             understated_for.append(self_)  # what the loader asked: the witness that it saw this stat
             st = real_stat(self_, *a, **k)
-            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0,
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0,  # no-act: the value the site k5b/stat substitutes; its removal is the site's
                                    int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
         cases = [("brief", BR.BRIEF_MAX_BYTES, read("brief-general.json")),
                  ("decision", BR.DECISION_MAX_BYTES, {"decision-sha256": "a" * 64})]
@@ -1952,7 +2094,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
 
         def reserve_then_swap(ledger, h, job):
             ok = real(ledger, h, job)
-            swap(brief)
+            swap(brief)  # no-act: the row's swap, marked where it acts (f2a, f2b)
             return ok
         out, box = io.StringIO(), {}
 
@@ -2170,7 +2312,7 @@ class GPTReview7e9564d(GPTReview9d89e01):
             m = real(name_, f)
             if f == "route.py":
                 def supervise(cmd, *a, **k):
-                    D._write_private(Path(cmd[-1]).parent / name, data)
+                    D._write_private(Path(cmd[-1]).parent / name, data)  # act parent_with_child_record/write write
                     return rc
                 m.supervise = supervise  # site parent_with_child_record/supervise act
             return m
@@ -2191,10 +2333,10 @@ class GPTReview7e9564d(GPTReview9d89e01):
                 def supervise(cmd, *a, **k):
                     auth = Path(cmd[-1])
                     doc = json.loads(auth.read_bytes())
-                    self.assertIsNone(D._consume(Path(doc["ledger"]), doc["ledger-generation"], doc["nonce"],
+                    self.assertIsNone(D._consume(Path(doc["ledger"]), doc["ledger-generation"], doc["nonce"],  # act r1/consume write
                                                  doc["decision-sha256"], D._sha(auth.read_bytes())))
-                    D._write_private(auth.parent / "response.json", data)
-                    D._write_private(auth.parent / D.META_FILE, json.dumps(
+                    D._write_private(auth.parent / "response.json", data)  # act r1/response write
+                    D._write_private(auth.parent / D.META_FILE, json.dumps(  # act r1/meta write
                         {"status": 200, "content-length": str(len(data)), "received": len(data),
                          "sha256": D._sha(data), "error": None}).encode())
                     return 0
@@ -2207,6 +2349,13 @@ class GPTReview7e9564d(GPTReview9d89e01):
                       out)
         self.assertNotIn("outcome ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
         self.assertLess(len(out), 4000)
+        # the child's two files, as the simulated child wrote them (GPT on 8f6150e, F1): the response over the bound and
+        # metadata claiming it whole, which the parent did not take on its word
+        (hand_off,) = (self.dir / "st").glob("dispatch-*")
+        self.assertEqual((hand_off / "response.json").stat().st_size, len(data))
+        meta = hand_off / D.META_FILE
+        self.assertTrue(meta.exists(), "no metadata beside the response")
+        self.assertEqual(json.loads(meta.read_bytes())["received"], len(data))
 
     def test_r2_an_oversized_child_refusal_is_still_a_refusal_and_not_printed_whole(self):
         data = json.dumps({"refused-in-child": "y" * (128 * 1024)}).encode()
@@ -2600,12 +2749,12 @@ class BreakTest46fa979(GPTReview6067c87):
 
         class Slow(http.server.BaseHTTPRequestHandler):  # site b1/server owned
             def do_POST(self):
-                posts.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                posts.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))  # no-act: the request, recorded
                 got.set()
-                release.wait(30)
+                release.wait(30)  # act b1/hold pause
                 try:
-                    self.send_response(200)
-                    self.end_headers()
+                    self.send_response(200)  # no-act: the reply after the hold; its child was killed, nothing reads it
+                    self.end_headers()  # no-act: the reply after the hold
                 except OSError:
                     pass
 
@@ -2619,11 +2768,11 @@ class BreakTest46fa979(GPTReview6067c87):
             m = real(name, f)
             if f == "route.py":
                 def supervise(cmd, *a, **k):
-                    child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    seen["got"] = got.wait(30)  # the consuming child's POST reached the server
+                    child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # no-act: runs the real child, the job the site b1/supervise substitutes
+                    seen["got"] = got.wait(30)  # the consuming child's POST reached the server  # no-act: waits until the request has arrived (a handshake, not a pause)
                     child.kill()  # as a timeout kill, before it writes response.json  # act b1/kill kill
-                    seen["wait"] = child.wait()  # as the operating system reports it (GPT on 680fb49)
-                    second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization
+                    seen["wait"] = child.wait()  # as the operating system reports it (GPT on 680fb49)  # no-act: records the child's exit
+                    second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization  # act b1/second-child interleave -> second = SimpleNamespace(returncode=None, stderr='')
                     seen["second"] = (second.returncode, second.stderr)
                     seen["auth"] = Path(cmd[-1])
                     return 2
@@ -2660,9 +2809,9 @@ class BreakTest46fa979(GPTReview6067c87):
 
         def scan(path, *a, **k):
             r = real_scan(path, *a, **k)
-            if threading.current_thread().name == "A" and path == L and not scanned.is_set():
+            if threading.current_thread().name == "A" and path == L and not scanned.is_set():  # no-act: selects thread A's first scan; the pause below is the act
                 scanned.set()
-                go.wait(20)
+                go.wait(20)  # act b2/hold pause
             return r
         with mock.patch.object(D, "_ledger_scan", scan):  # site b2/scan act
             a = threading.Thread(target=lambda: res.__setitem__("A", D._reserve(L, h, tj(h))), name="A")
@@ -2795,7 +2944,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
                     st = real_fstat(fd)
                     if (st.st_dev, st.st_ino) == tid:
                         faked.append(fd)  # the code asked about the target: the witness that it saw this owner
-                        return os.stat_result(tuple(st)[:4] + (os.getuid() + 1,) + tuple(st)[5:10])
+                        return os.stat_result(tuple(st)[:4] + (os.getuid() + 1,) + tuple(st)[5:10])  # no-act: the value the site o5/fstat substitutes; its removal is the site's
                     return st
                 before, faked = (ledger.read_bytes(), auth.read_bytes()), []
                 with contextlib.ExitStack() as stack:
@@ -3278,7 +3427,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             if op == fcntl.LOCK_EX and not getattr(mine, "first", False):
                 mine.first = True  # site q11/first owned
                 try:  # both hold their first lock before either takes its second
-                    barrier.wait(timeout=2)
+                    barrier.wait(timeout=2)  # act q11/barrier pause
                 except threading.BrokenBarrierError:
                     pass
         box = {}
@@ -3428,7 +3577,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def no_run_flush(fd):
             st = os.fstat(fd)
-            if (st.st_dev, st.st_ino) == ident(run):
+            if (st.st_dev, st.st_ino) == ident(run):  # no-act: selects the run directory; the raise below is the act
                 raise OSError(5, "Input/output error")  # act q16b/raise raise
             return real(fd)
         for attempt in range(2):
@@ -3679,20 +3828,22 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         import threading
         log = self.dir / f"server-{len(list(self.dir.glob('server-*')))}.jsonl"
 
-        class Handler(http.server.BaseHTTPRequestHandler):  # site drop_server/server owned
+        class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site drop_server/server owned
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
                 with open(log, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(body["metadata"]) + "\n")
-                if body["metadata"]["task-id"] == drop_task:
-                    self.close_connection = True
-                    return
-                data = json.dumps({"mock": True, "choices": [{"message": {"content": "MOCK reply"}}]}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                    f.write(json.dumps(body["metadata"]) + "\n")  # no-act: the test's own log
+                self.declared = "drop" if body["metadata"]["task-id"] == drop_task else "mock"  # no-act: the scenario declared for this request
+                if self.declared == "drop":
+                    self.close_connection = True  # act-block drop-server/drop shape
+                    return  # act-end drop-server/drop
+                data = json.dumps({"mock": True, "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": "MOCK reply"}}]}).encode()
+                self.send_response(200)  # no-act: the valid reply of a fault-free run
+                self.send_header("Content-Type", "application/json")  # no-act: the valid reply
+                self.send_header("Content-Length", str(len(data)))  # no-act: the valid reply
+                self.end_headers()  # no-act: the valid reply
+                self.wfile.write(data)  # no-act: the valid reply
 
             def log_message(self, *a):
                 pass
@@ -3700,8 +3851,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        return (f"http://127.0.0.1:{srv.server_address[1]}",
-                lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else [])
+        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(log, srv)
 
     def edited_policy(self, name: str, base: Path | None = None) -> Path:
         """A copy of the policy with its description edited: route, profile and task id stay, the decision hash moves."""
@@ -4274,16 +4424,16 @@ mode, rest = sys.argv[2], sys.argv[3:]
 here = os.path.dirname(os.path.abspath(__file__))
 def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
     with open(os.path.join(here, "fired.log"), "a") as log:
-        log.write(mode + " " + what + "\\n")
+        log.write(mode + " " + what + "\\n")  # no-act: the test's own fault log
 def observed(target, fn):  # each exception leaving a scripted fault, recorded where it leaves: its target, the call
     calls = []             # number and the errno; the fault's own marker is logged before it acts (GPT on 680fb49, F2)
     def run(*a, **k):
         calls.append(1)
         try:
-            return fn(*a, **k)
+            return fn(*a, **k)  # no-act: forwards to the function observed
         except OSError as e:
             with open(os.path.join(here, "raised.log"), "a") as log:
-                log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")
+                log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")  # no-act: the test's own exception log
             raise  # no-act: what the fault raised, after it is recorded
     return run
 real_sync, real_write = d._sync_dir, d._write_private
@@ -4293,7 +4443,7 @@ def consume(*a, **k):
     if r is None and mode.startswith("pause-after-consume:"):
         fired("paused after the consumption")
         release = mode.split(":", 1)[1]
-        open(release + ".paused", "w").close()
+        open(release + ".paused", "w").close()  # no-act: tells the test the pause has begun (a handshake)
         while not os.path.exists(release):  # act-block pause-after-consume/pause pause
             time.sleep(0.05)  # act-end pause-after-consume/pause
     return r
@@ -4478,12 +4628,12 @@ sys.exit(rc)
 
         class Hold(http.server.BaseHTTPRequestHandler):  # site q34/server owned
             def do_POST(self):
-                posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])
+                posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])  # no-act: the request, recorded
                 arrived.set()
                 killed.wait(30)  # no answer before the child is killed  # act q34/hold pause
                 held.append(killed.is_set())  # the answer was held until the kill had happened (GPT on 680fb49, F1)
                 answered.set()
-                self.close_connection = True
+                self.close_connection = True  # no-act: after the kill; nothing reads the connection
 
             def log_message(self, *a):
                 pass
@@ -4498,10 +4648,10 @@ sys.exit(rc)
         real = D._load
 
         def kill_after_post(cmd, *a, **k):
-            child = subprocess.Popen(cmd)
-            self.assertTrue(arrived.wait(30))  # the server logged the request
+            child = subprocess.Popen(cmd)  # no-act: runs the real child, the job the site q34/supervise substitutes
+            self.assertTrue(arrived.wait(30))  # the server logged the request  # no-act: waits until the request has arrived (a handshake)
             child.kill()  # act q34/kill kill
-            waited.append(child.wait())  # how the child ended, as the operating system reports it to its parent
+            waited.append(child.wait())  # how the child ended, as the operating system reports it to its parent  # no-act: records the child's exit
             killed.set()
             return waited[-1]
 
@@ -4624,97 +4774,85 @@ sys.exit(d.main(rest))
 
     def outcome_server(self, *behaviours: str):
         """(url, posts, release): a loopback server answering each POST as told, in order, then as the mock does:
-        "mock" (a MOCK completion), "unmarked" (valid, not marked MOCK), "length" (finish_reason length), "drop" (the
-        connection closed, no status), "truncated" (a body shorter than its Content-Length), "502"/"504" (a complete
+        "mock" (a MOCK completion), "unmarked" (valid, not marked MOCK), "length" (finish_reason length), "truncated" (a body shorter than its Content-Length), "502"/"504" (a complete
         error body), "error200" (a 200 carrying an error), "filter"/"tools" (finish_reason content_filter or
-        tool_calls), "hold" (answered as the mock once release is set)."""
+        tool_calls), "hold" (answered as the mock once release is set). Every response is recorded as it went on the
+        wire, and posts() fails the test when one is not the scenario declared for it (emission_problem)."""
         import http.server
         import threading
         log = self.dir / f"outcome-server-{len(list(self.dir.glob('outcome-server-*')))}.jsonl"
         queue, release = list(behaviours), threading.Event()
 
-        class Handler(http.server.BaseHTTPRequestHandler):  # site outcome_server/server owned
+        class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site outcome_server/server owned
             def send(self, status, obj, declared=None):
                 data = json.dumps(obj).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data) if declared is None else declared))
-                self.end_headers()
-                self.wfile.write(data)
+                self.send_response(status)  # no-act: the reply helper; each scenario is marked where it shapes
+                self.send_header("Content-Type", "application/json")  # no-act: the reply helper
+                self.send_header("Content-Length", str(len(data) if declared is None else declared))  # no-act: helper
+                self.end_headers()  # no-act: the reply helper
+                self.wfile.write(data)  # no-act: the reply helper
+
+            def raw(self, data, *headers):
+                self.send_response(200)  # no-act: the raw-reply helper; each scenario is marked where it shapes
+                for k, v in (("Content-Type", "application/json"), *headers):
+                    self.send_header(k, v)  # no-act: the raw-reply helper
+                self.end_headers()  # no-act: the raw-reply helper
+                self.wfile.write(data)  # no-act: the raw-reply helper
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
                 with open(log, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(body["metadata"]) + "\n")
-                how = queue.pop(0) if queue else "mock"
+                    f.write(json.dumps(body["metadata"]) + "\n")  # no-act: the test's own log
+                how = self.declared = queue.pop(0) if queue else "mock"  # no-act: the scenario declared for this request
+                choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "reply"}}
+                valid = {"mock": True, "choices": [choice]}
                 if how == "hold":
-                    release.wait(8)
-                    how = "mock"
-                finish = {"length": "length", "filter": "content_filter", "tools": "tool_calls"}.get(how, "stop")
-                choice = {"index": 0, "finish_reason": finish,
-                          "message": {"role": "assistant", "content": "reply"}}
-                if how == "drop":
-                    self.close_connection = True
+                    self.held = (release.is_set(), release.wait(8))  # act outcome-server/hold pause -> self.held = None
+                    self.send(200, valid)  # no-act: the valid reply after the hold
                 elif how == "unmarked":
-                    self.send(200, {"choices": [choice]})
+                    self.send(200, {"choices": [choice]})  # act outcome-server/unmarked shape -> self.send(200, valid) || self.close_connection = True
+                elif how in ("length", "filter", "tools"):
+                    finish = {"length": "length", "filter": "content_filter", "tools": "tool_calls"}[how]
+                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason=finish)]})  # act outcome-server/finish shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "truncated":
-                    self.send(200, {"mock": True, "choices": [choice]}, declared=100000)
+                    self.send(200, valid, declared=100000)  # act outcome-server/truncated shape -> self.send(200, valid) || self.close_connection = True
                 elif how in ("502", "504"):
-                    self.send(int(how), {"error": {"message": "upstream unavailable"}})
+                    self.send(int(how), {"error": {"message": "upstream unavailable"}})  # act outcome-server/status shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "error200":
-                    self.send(200, {"error": {"message": "provider failure", "code": 500}})
+                    self.send(200, {"error": {"message": "provider failure", "code": 500}})  # act outcome-server/error200 shape -> self.send(200, valid) || self.close_connection = True
                 elif how in ("choice-error", "choice-error-unfinished"):  # an error inside the only choice
                     bad = dict(choice, error={"code": 502, "message": "upstream"})
                     if how == "choice-error-unfinished":
                         del bad["finish_reason"]
-                    self.send(200, {"mock": True, "choices": [bad]})
+                    self.send(200, {"mock": True, "choices": [bad]})  # act outcome-server/choice-error shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "message-error":  # an error inside the message object, beside its string content
-                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"],
-                                                                                        error={"code": 500}))]})
+                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"], error={"code": 500}))]})  # act outcome-server/message-error shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "role-user":  # a message whose role is not the assistant's
-                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"],
-                                                                                        role="user"))]})
+                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"], role="user"))]})  # act outcome-server/role-user shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "two-choices":  # the second choice carries an error
-                    self.send(200, {"mock": True, "choices": [choice, dict(choice, index=1, error={"code": 502})]})
+                    self.send(200, {"mock": True, "choices": [choice, dict(choice, index=1, error={"code": 502})]})  # act outcome-server/two-choices shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "no-choices":
-                    self.send(200, {"mock": True, "choices": []})
+                    self.send(200, {"mock": True, "choices": []})  # act outcome-server/no-choices shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "null-finish":
-                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason=None)]})
+                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason=None)]})  # act outcome-server/null-finish shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "no-finish":
-                    self.send(200, {"mock": True,
-                                    "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
+                    self.send(200, {"mock": True, "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})  # act outcome-server/no-finish shape -> self.send(200, valid) || self.close_connection = True
                 elif how in ("two-lengths", "length-and-chunked"):  # framing a single Content-Length value hides
-                    data = json.dumps({"mock": True, "choices": [choice]}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(data)))
+                    data = json.dumps(valid).encode()
                     if how == "two-lengths":  # a second, different length; the body matches the first
-                        self.send_header("Content-Length", str(len(data) + 7))
-                        self.end_headers()
-                        self.wfile.write(data)
+                        self.raw(data, ("Content-Length", str(len(data))), ("Content-Length", str(len(data) + 7)))  # act outcome-server/two-lengths shape -> self.send(200, valid) || self.close_connection = True
                     else:  # chunked transfer beside a Content-Length that the decoded body matches
-                        self.send_header("Transfer-Encoding", "chunked")
-                        self.end_headers()
-                        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n")
-                    self.close_connection = True
+                        self.raw(b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n", ("Content-Length", str(len(data))), ("Transfer-Encoding", "chunked"))  # act outcome-server/chunked shape -> self.send(200, valid) || self.close_connection = True
+                    self.close_connection = True  # no-act: one response per connection, as HTTP/1.0 has it
                 elif how in RAW_REPLIES:  # bytes as given: a dict cannot hold a duplicate member or a bare NaN
-                    data = RAW_REPLIES[how]
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                    self.raw(RAW_REPLIES[how], ("Content-Length", str(len(RAW_REPLIES[how]))))  # act outcome-server/raw shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "deep":  # nesting far past the decoder's recursion limit, well under the size cap
                     data = b'{"mock": true, "choices": ' + b"[" * 200000 + b"]" * 200000 + b"}"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                    self.raw(data, ("Content-Length", str(len(data))))  # act outcome-server/deep shape -> self.send(200, valid) || self.close_connection = True
                 elif how == "finish-error":
-                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason="error")]})
+                    self.send(200, {"mock": True, "choices": [dict(choice, finish_reason="error")]})  # act outcome-server/finish-error shape -> self.send(200, valid) || self.close_connection = True
                 else:
-                    self.send(200, {"mock": True, "choices": [choice]})
+                    self.send(200, valid)  # no-act: the valid reply of a fault-free run
 
             def log_message(self, *a):
                 pass
@@ -4722,8 +4860,7 @@ sys.exit(d.main(rest))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        posts = lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        return f"http://127.0.0.1:{srv.server_address[1]}", posts, release
+        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(log, srv), release
 
     def ledger_view(self):
         """The pair as recorded: reservations [(hash, task)], issued {nonce: hash}, consumed nonces, outcomes
@@ -5720,7 +5857,7 @@ sys.exit(d.main(rest))
                 def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
                     own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q60/brief-change write
                     with mock.patch.object(sys, "stderr", io.StringIO()):  # site q60/stderr instrument
-                        child_rc = D.send_child(cmd[2:])
+                        child_rc = D.send_child(cmd[2:])  # no-act: runs the real child in this process, the site's substitute
                     if label == "removed, the pair moved aside":  # both ledger files moved aside together
                         for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
                             f.rename(f.with_name(f.name + ".archive"))  # act q60/move-aside rename
@@ -5818,7 +5955,7 @@ sys.exit(d.main(rest))
                     auth = Path(cmd[-1])
                     doc = json.loads(auth.read_bytes())
                     seen["a"] = (doc["nonce"], D._sha(auth.read_bytes()))
-                    self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],
+                    self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],  # act q61/consume write
                                                  doc["decision-sha256"], D._sha(auth.read_bytes()), []))
                     for name in names:
                         shutil.copy2(b_dir / name, auth.parent / name)  # act q61/copy copy
@@ -5892,7 +6029,7 @@ sys.exit(d.main(rest))
         def child_refuses(cmd, *a, **k):
             own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q62/brief-change write
             with mock.patch.object(sys, "stderr", io.StringIO()):  # site q62/stderr instrument
-                return D.send_child(cmd[2:])
+                return D.send_child(cmd[2:])  # no-act: runs the real child in this process, the site's substitute
 
         def load(mod, f):
             m = real_load(mod, f)

@@ -185,7 +185,7 @@ class Watchdog(unittest.TestCase):
 
             def run(cmd, timeout, **_):
                 events.append(("run", json.loads(state.read_text(encoding="utf-8")).get("in_flight") is not None))
-                return wd.host_execution.Result(0, "ran\n", "", 0.1, False)
+                return wd.host_execution.Result(0, "ran\n", "", 0.1, False)  # no-act: the result the site wd-in-flight/run substitutes; its removal is the site's
 
             with patch.object(wd.os, "fsync", fsync), patch.object(wd.host_execution, "run", run), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):  # site wd-in-flight/fsync instrument; site wd-in-flight/run act
@@ -853,7 +853,7 @@ class SupervisorPreflight(unittest.TestCase):
                         seen.add((name, Path(p)))  # what the check asked: the witness that it saw this owner
                         st = real(p, *a, **k)
                         uid = me + 1 if Path(p) == d else owner if Path(p) == s else me
-                        return os.stat_result(tuple(st)[:4] + (uid,) + tuple(st)[5:10])
+                        return os.stat_result(tuple(st)[:4] + (uid,) + tuple(st)[5:10])  # no-act: the value the sites wd-sticky/* substitute; their removal is theirs
                     return call
                 seen = set()
                 try:
