@@ -3322,6 +3322,61 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertFalse(self.ledger.exists())
         self.assertEqual(self.mock.requests(), [])
 
+    def test_q16b_a_new_ledger_directory_is_published_in_its_parent(self):
+        # GPT on bd4bff0, F3: with --state-dir run/new --ledger run/new/ledger.txt the dispatcher creates new; only the
+        # ledger's own directory was flushed, never the name new in run, so a lost machine could lose the path to both
+        # replay files and a later start create an empty pair. Directory flushes are tracked by identity
+        import os
+        import stat
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_bd4_q16b")
+        real = os.fsync
+        flushed = []
+
+        def fsync(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                flushed.append((st.st_dev, st.st_ino))
+            return real(fd)
+
+        def ident(p):
+            st = os.stat(p)
+            return (st.st_dev, st.st_ino)
+        run = self.dir / "q16b-run"
+        run.mkdir()
+        new = run / "new" / "deeper"  # as the dispatcher's mkdir(parents=True) creates it
+        new.mkdir(parents=True)
+        ledger = new / "ledger.txt"
+        with mock.patch.object(os, "fsync", fsync):
+            self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
+        for d in (new, run / "new", run):  # each name on the way published in its parent
+            self.assertIn(ident(d), flushed, d)
+        # an ancestor's flush fails before the reservation: refused, nothing reserved; the retry flushes it again
+        ledger2 = run / "new" / "other" / "ledger.txt"
+        ledger2.parent.mkdir()
+
+        def no_run_flush(fd):
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == ident(run):
+                raise OSError(5, "Input/output error")
+            return real(fd)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with mock.patch.object(os, "fsync", no_run_flush):
+                    with self.assertRaisesRegex(OSError, "Input/output error"):
+                        D._reserve(ledger2, "b" * 64, tj("b" * 64))
+                self.assertEqual(reservations(ledger2), [])
+        flushed.clear()
+        with mock.patch.object(os, "fsync", fsync):
+            self.assertTrue(D._reserve(ledger2, "b" * 64, tj("b" * 64)))
+        for d in (ledger2.parent, run / "new", run):
+            self.assertIn(ident(d), flushed, d)
+        self.assertEqual(reservations(ledger2), ["b" * 64])
+        flushed.clear()
+        with mock.patch.object(os, "fsync", fsync):  # a pair with a reservation: no new names to publish
+            self.assertTrue(D._reserve(ledger2, "c" * 64, tj("c" * 64)))
+        self.assertEqual(flushed, [])
+
     def test_q16_a_new_ledger_pair_is_published_with_its_directory_flushed(self):
         # GPT on cf46401, 4: a new ledger's contents were flushed but never its name in the directory; on a filesystem
         # that needs a directory flush for a durable creation, a lost machine could lose the replay records' names
@@ -3340,8 +3395,10 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         ledger = sub / "ledger.txt"
         with mock.patch.object(os, "fsync", fsync):
             self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
-        # both generation records, then the directory, then the reservation itself
-        self.assertEqual(events, ["file", "file", "dir", "file"])
+        def squeezed(ev):  # the directory flushes run together: the ledger's and those on the way to it (q16b)
+            return [e for i, e in enumerate(ev) if not (e == "dir" and i and ev[i - 1] == "dir")]
+        # both generation records, then the directories, then the reservation itself
+        self.assertEqual(squeezed(events), ["file", "file", "dir", "file"])
         events.clear()
         with mock.patch.object(os, "fsync", fsync):
             self.assertTrue(D._reserve(ledger, "b" * 64, tj("b" * 64)))
@@ -3367,7 +3424,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         events.clear()
         with mock.patch.object(os, "fsync", fsync):  # the directory flushes again: the first reservation goes in
             self.assertTrue(D._reserve(unflushed, "c" * 64, tj("c" * 64)))
-        self.assertEqual(events, ["file", "file", "dir", "file"])
+        self.assertEqual(squeezed(events), ["file", "file", "dir", "file"])
         self.assertEqual(reservations(unflushed), ["c" * 64])
 
         # a start interrupted between the two generation records leaves a half pair, which stays refused; neither file

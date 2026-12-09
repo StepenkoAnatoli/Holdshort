@@ -244,7 +244,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   interrupted write) is refused, never appended to. `--ledger` and
   `<ledger>.auth` are one pair: a new pair's two files begin with the same
   random generation record, written with the files and their directory
-  flushed. A reservation is admitted under that generation, and its
+  flushed, and each directory on the way to it published in its parent
+  (up to a mount point or a directory the dispatcher cannot write), so a
+  directory `--state-dir` created for the ledger keeps its name. A reservation is admitted under that generation, and its
   issuance and the child's consumption require the pair to still hold it,
   under both locks. A half pair (one file moved aside) or two files of
   different generations are refused: nothing is reserved, issued or sent.

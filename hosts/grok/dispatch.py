@@ -547,6 +547,21 @@ def _sync_dir(d: Path) -> None:
         os.close(fd)
 
 
+def _sync_dir_chain(d: Path) -> None:
+    """Flush d, then publish each component of its real path in the directory holding it (GPT on bd4bff0, F3: with
+    --state-dir run/new --ledger run/new/ledger.txt the dispatcher creates new, and a flush of new alone leaves the name
+    new in run unpublished). Upward until a mount point, or a directory this process cannot write: no component in
+    it, nor above it, was created by this dispatcher (it creates directories top-down, writable by their owner)."""
+    cur = Path(os.path.realpath(d))
+    _sync_dir(cur)
+    while True:
+        parent = cur.parent
+        if parent == cur or os.path.ismount(cur) or not os.access(parent, os.W_OK):
+            return
+        _sync_dir(parent)
+        cur = parent
+
+
 def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
     else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size). Both files must
@@ -746,8 +761,9 @@ def _reserve(path: Path, h: str, job: str):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
     (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
-    directory, GPT on cf46401, 4; a pair holding nothing but those records is flushed again, files and directory,
-    before its first reservation, so a retry after a failed flush never skips it, GPT on c5e4566, F2), counts what
+    directory and each directory on the way to it, GPT on cf46401, 4 and on bd4bff0, F3; a pair holding nothing but
+    those records is flushed again, files and directories, before its first reservation, so a retry after a failed
+    flush never skips it, GPT on c5e4566, F2), counts what
     earlier reservations still owe the auth ledger (see Capacity) and
     refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
     after the hash is reserved or the child started. The generation returned is the one the issuance must find.
@@ -760,14 +776,14 @@ def _reserve(path: Path, h: str, job: str):
             gen = secrets.token_hex(16)
             _append_line(auth_path, f"generation {gen}", auth_fd)  # each flushed as it is written
             _append_line(path, f"generation {gen}", ledger_fd)
-            _sync_dir(path.parent)
+            _sync_dir_chain(path.parent)  # the pair's names, and the directories on the way to them
             pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
                                          outcomes={}, committed=set(), ledger_size=GENERATION_LINE_BYTES,
                                          auth_size=GENERATION_LINE_BYTES)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
             os.fsync(auth_fd)
             os.fsync(ledger_fd)
-            _sync_dir(path.parent)
+            _sync_dir_chain(path.parent)
         if h in pair.reserved:
             return None
         if not TASK_ID.fullmatch(job):
