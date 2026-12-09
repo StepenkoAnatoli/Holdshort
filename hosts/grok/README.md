@@ -319,8 +319,11 @@ supervision. It does not call the xAI API and does not perform live routing.
     own consumption are durable; it writes the response and its metadata
     (`response.json`, `response-meta.json`), each flushed, then the
     directory, and only then its completion signal
-    (`response-evidence.json`, both files' sha256), flushed with the
-    directory; the parent requires that signal and its digests, re-reads
+    (`response-evidence.json`, both files' sha256 and the nonce and
+    digest of the authorization it consumed), flushed with the directory;
+    the parent requires that signal, its digests and the authorization it
+    issued (another dispatch's genuine files never verify here; the
+    refusal note names its authorization the same way), re-reads
     both files, checks them against each other, classifies the response as
     the child did, and appends the outcome under both locks. Files that look
     complete without the signal record nothing. The signal there and
