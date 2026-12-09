@@ -977,7 +977,7 @@ class BreakTest993(Base):
 
         def broken(name, file):
             if file == "brief_route.py":
-                raise PermissionError(13, "Permission denied", file)
+                raise PermissionError(13, "Permission denied", file)  # act k3/raise raise
             return real(name, file)
         args = ["--brief", str(FIX / "brief-general.json"), "--policy", str(POLICY), "--decision", str(self.dir / "d.json"),
                 "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"), "--state-dir", str(self.dir / "st")]
@@ -1181,7 +1181,7 @@ def patched(name, file):
         sup = m.supervise
         def supervise(*a, **k):
             p = Path({str(policy)!r}); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3
-            p.write_text(json.dumps(pol))
+            p.write_text(json.dumps(pol))  # act g5/policy-write write
             return sup(*a, **k)
         m.supervise = supervise
     return m
@@ -1579,7 +1579,7 @@ class BreakTest742(Dispatch):
 
         def broken(name, file):
             if file == "brief_route.py":
-                raise PermissionError(13, "Permission denied\n\x1b[2J", file)
+                raise PermissionError(13, "Permission denied\n\x1b[2J", file)  # act k3b/raise raise
             return real(name, file)
         err = io.StringIO()
         with mock.patch.object(D, "_load", broken), contextlib.redirect_stderr(err):
@@ -1619,13 +1619,13 @@ class GPTReviewBfd78ba(Dispatch):
     def breakages(self):
         fut = self.FUT
         return {
-            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),
-            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES
+            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),  # act breakages/systemexit replace -> "SystemExit": ("brief_route.py", lambda t: t, "SystemExit"),
+            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES  # act-block breakages/old-brief-route replace -> "old-brief_route": ("brief_route.py", lambda t: t, "it lacks DECISION_MAX_BYTES"),
                                 lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
-                                "it lacks DECISION_MAX_BYTES"),
-            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),
-                          "it lacks supervise"),
-            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),
+                                "it lacks DECISION_MAX_BYTES"),  # act-end breakages/old-brief-route
+            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),  # act-block breakages/old-route replace -> "old-route": ("route.py", lambda t: t, "it lacks supervise"),
+                          "it lacks supervise"),  # act-end breakages/old-route
+            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),  # act breakages/syntaxerror replace -> "SyntaxError-in-route": ("route.py", lambda t: t, "SyntaxError"),
         }
 
     def dispatch_args(self, brief=None):
@@ -1691,7 +1691,7 @@ class GPTReviewBfd78ba(Dispatch):
             if f == "route.py":
                 calls.append(f)
                 if len(calls) == 2:  # the first is verify()'s; the second is main()'s, after _reserve()
-                    raise OSError("cannot load route.py: SyntaxError: injected")
+                    raise OSError("cannot load route.py: SyntaxError: injected")  # act g1c/raise raise
             return real(name, f)
         brief = self.write("g1c.json", json.loads((self.fix / "brief-general.json").read_text()))
         args = self.dispatch_args(brief)
@@ -1941,11 +1941,11 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         import os
 
         def to_fifo(path):
-            path.unlink()
-            os.mkfifo(path)
+            path.unlink()  # act-block f2a/to-fifo replace
+            os.mkfifo(path)  # act-end f2a/to-fifo
 
         def oversized(path):
-            path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))
+            path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))  # act f2a/oversized write
         for label, swap, expect in (("fifo", to_fifo, "brief is not a regular file"),
                                     ("oversized", oversized, f"brief exceeds {BR.BRIEF_MAX_BYTES} bytes")):
             with self.subTest(label):
@@ -1967,11 +1967,11 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         import os
 
         def brief_to_fifo(brief, policy):
-            brief.unlink()
-            os.mkfifo(brief)
+            brief.unlink()  # act-block f2b/to-fifo replace
+            os.mkfifo(brief)  # act-end f2b/to-fifo
 
         def policy_oversized(brief, policy):
-            policy.write_bytes(b" " * (1024 * 1024 + 1))  # route.POLICY_MAX_BYTES + 1
+            policy.write_bytes(b" " * (1024 * 1024 + 1))  # route.POLICY_MAX_BYTES + 1  # act f2b/oversized write
         for label, swap, expect in (("brief-fifo", brief_to_fifo, "brief is not a regular file"),
                                     ("policy-oversized", policy_oversized, "policy exceeds 1048576 bytes")):
             with self.subTest(label):
@@ -2027,8 +2027,8 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         real_write_text = Path.write_text
 
         def as_on_windows(self_, data, encoding=None, errors=None, newline=None):
-            return real_write_text(self_, data, encoding=encoding, errors=errors,
-                                   newline="\r\n" if newline is None else newline)
+            return real_write_text(self_, data, encoding=encoding, errors=errors,  # act-block f3/crlf replace -> return real_write_text(self_, data, encoding=encoding, errors=errors, newline=newline)
+                                   newline="\r\n" if newline is None else newline)  # act-end f3/crlf
         real_module = R._brief_module
 
         def at_its_size():
@@ -2573,7 +2573,7 @@ class BreakTest46fa979(GPTReview6067c87):
                 def supervise(cmd, *a, **k):
                     child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     seen["got"] = got.wait(30)  # the consuming child's POST reached the server
-                    child.kill()  # as a timeout kill, before it writes response.json
+                    child.kill()  # as a timeout kill, before it writes response.json  # act b1/kill kill
                     child.wait()
                     second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization
                     seen["second"] = (second.returncode, second.stderr)
@@ -2837,9 +2837,9 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
         def scan(path, *a, **k):
             if path == ledger and not rotated.exists():  # inside both locks: rotate, and start a new, empty ledger
-                os.rename(ledger, rotated)
+                os.rename(ledger, rotated)  # act-block o8/rotate rename
                 fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
+                os.close(fd)  # act-end o8/rotate
             return real_scan(path, *a, **k)
         with mock.patch.object(D, "_ledger_scan", scan):
             # the locked file still holds h_old: a replay is refused
@@ -2954,7 +2954,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def fsync(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode) and os.path.samestat(os.fstat(fd), os.stat(st)):
-                raise OSError(errno.EINVAL, "Invalid argument")
+                raise OSError(errno.EINVAL, "Invalid argument")  # act q4/raise raise
             return real(fd)
         t, rc, out = self.run_parent(D, self.dispatch_args(brief), patches=[mock.patch.object(os, "fsync", fsync)])
         self.assert_refused_before_reservation(out, rc, t, h, st, "cannot be flushed")
@@ -3128,7 +3128,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def aside(*files):
             for f in files:
-                os.rename(f, f.with_name(f.name + ".old"))
+                os.rename(f, f.with_name(f.name + ".old"))  # act q10/aside rename
 
         def child(auth):
             return subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
@@ -3275,10 +3275,10 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         class Broken:
             def write(self, s):
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q13/stderr-write-raise raise
 
             def flush(self):
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q13/stderr-flush-raise raise
         consumed = SimpleNamespace(ledger=self.dir / "q13-absent" / "ledger.txt", generation="0" * 32, nonce="f" * 32,
                                    decision="0" * 64, auth_sha="0" * 64)  # the consumed identity (GPT on e7a606e, F1)
         refused = (None, None, None, None, "authorization expired", consumed)
@@ -3313,7 +3313,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def no_fcntl_here(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "fcntl" and (globals or {}).get("__name__") == D.__name__:
-                raise ImportError("No module named 'fcntl'")
+                raise ImportError("No module named 'fcntl'")  # act q15/raise raise
             return real_import(name, globals, locals, fromlist, level)
         st = self.dir / "q15-st"
         t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q15")) + ["--state-dir", str(st)],
@@ -3363,7 +3363,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         def no_run_flush(fd):
             st = os.fstat(fd)
             if (st.st_dev, st.st_ino) == ident(run):
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q16b/raise raise
             return real(fd)
         for attempt in range(2):
             with self.subTest(attempt=attempt):
@@ -3414,7 +3414,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         def no_dir_flush(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 events.append("dir failed")
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q16/dir-flush-raise raise
             events.append("file")
             return real(fd)
         unflushed = sub / "q16-unflushed.txt"
@@ -3439,7 +3439,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def append(path, line, fd):
             if path == half:
-                raise OSError(28, "No space left on device")
+                raise OSError(28, "No space left on device")  # act q16/append-raise raise
             return real_append(path, line, fd)
         with mock.patch.object(D, "_append_line", append):
             with self.assertRaisesRegex(OSError, "No space left"):
@@ -3476,7 +3476,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def flock(fd, op):
             if op == fcntl.LOCK_UN and "consumed " in self.ledger.with_name(self.ledger.name + ".auth").read_text():
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q17/unlock-raise raise
             return real(fd, op)
         with mock.patch.object(fcntl, "flock", flock):
             try:
@@ -3503,7 +3503,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             closed.append(fd)
             if not failed:
                 failed.append(fd)
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q18/close-raise raise
         with mock.patch.object(os, "close", close):
             with self.assertRaisesRegex(OSError, "Input/output error"):
                 D._reserve(ledger, "a" * 64, tj("a" * 64))
@@ -3560,7 +3560,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 def close(fd):
                     real_close(fd)  # released, then reported as failed
                     if probes.pop(fd, None) is not None:
-                        raise exc
+                        raise exc  # act q20/close-raise raise
                 with mock.patch.object(os, "open", opener), mock.patch.object(os, "close", close):
                     if isinstance(exc, OSError):
                         problem = D.supervisor_problem(sd, "general-task", 30)
@@ -3725,7 +3725,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 def supervise(*a, **k):  # the policy changes after the parent verified it: the child must refuse
                     doc = json.loads(policy.read_text())
                     doc["description"] += " (edited during the first attempt)"
-                    policy.write_text(json.dumps(doc, indent=2))
+                    policy.write_text(json.dumps(doc, indent=2))  # act q24/policy-write write
                     return sup(*a, **k)
                 m.supervise = supervise
             return m
@@ -3765,7 +3765,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         import subprocess
         from unittest import mock
         script = self.dir / "killed-child.py"
-        script.write_text(f"""import importlib.util, os, signal, sys
+        script.write_text(f"""import importlib.util, os, signal, sys  # no-act: writes the scripted child
 spec = importlib.util.spec_from_file_location("killed_child", {str(DISPATCH)!r})
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
@@ -3773,9 +3773,9 @@ when = sys.argv.pop(1)
 real = d._consume
 def consume(*a, **k):
     if when == "before":
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act q25/kill-before kill
     r = real(*a, **k)
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)  # act q25/kill-after kill
 d._consume = consume
 sys.exit(d.main(sys.argv[1:]))
 """)
@@ -3985,8 +3985,8 @@ sys.exit(d.main(sys.argv[1:]))
             except FileNotFoundError:
                 if Path(path) == ledger and "started" not in box:  # the first call has seen the ledger missing
                     box["started"] = True
-                    box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish
-                raise
+                    box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish  # act q29c/interleave interleave
+                raise  # no-act: re-raises the real FileNotFoundError
         with mock.patch.object(D.os, "open", opening):
             first = D._reserve(ledger, h1, tj(h1))
         self.assertIn("second", box)  # the interleaving happened
@@ -4069,10 +4069,10 @@ sys.exit(d.main(sys.argv[1:]))
                     if op == fcntl.LOCK_UN:
                         unlocks.append(fd)
                         if len(unlocks) == 1:
-                            raise KeyboardInterrupt
+                            raise KeyboardInterrupt  # act q29e/unlock-interrupt raise
                     real_flock(fd, op)
                     if op == fcntl.LOCK_EX and case.startswith("the renamed") and not auth.exists():
-                        auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot
+                        auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot  # act q29e/partner-appears write
                 with mock.patch.object(D.os, "open", opening), mock.patch.object(D.os, "close", closing), \
                         mock.patch.object(fcntl, "flock", flock):
                     with self.assertRaises(KeyboardInterrupt):
@@ -4208,14 +4208,14 @@ def consume(*a, **k):
         fired("paused after the consumption")
         release = mode.split(":", 1)[1]
         open(release + ".paused", "w").close()
-        while not os.path.exists(release):
-            time.sleep(0.05)
+        while not os.path.exists(release):  # act-block pause-after-consume/pause pause
+            time.sleep(0.05)  # act-end pause-after-consume/pause
     return r
 d._consume = consume
 if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
     def no_flush(path):
         fired("directory flush failed")
-        raise OSError(5, "Input/output error")
+        raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise
     d._sync_dir = no_flush
 if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
     real_sync, calls = d._sync_dir, []
@@ -4223,7 +4223,7 @@ if mode == "fail-final-dir-flush":  # the second directory flush, after the comp
         calls.append(path)
         if len(calls) == 2:
             fired("final directory flush failed")
-            raise OSError(5, "Input/output error")
+            raise OSError(5, "Input/output error")  # act fail-final-dir-flush/raise raise
         return real_sync(path)
     d._sync_dir = second_fails
 if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
@@ -4233,25 +4233,26 @@ if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the c
             return real_write(path, data)
         fired("completion signal fault")
         if mode == "marker-write-fails":
-            raise OSError(28, "No space left on device")
-        real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])
-        raise OSError(5, "Input/output error")
+            raise OSError(28, "No space left on device")  # act marker-write-fails/raise raise -> return real_write(path, data)
+        real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])  # act marker-flush-fails/write write
+        raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise
     d._write_private = write
+real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
 def changed_inputs(args):
     fired("inputs changed")
-    return ("0" * 64, "0" * 64)
+    return ("0" * 64, "0" * 64)  # act refuse/inputs-changed replace -> return real_file_shas(args)
 if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
     d._file_shas = changed_inputs
     def stop_before_note(priv, why, consumed):  # _report_refusal's signature since 5a92f77 (GPT on 5a92f77, F2)
         fired("SIGKILL before the refusal note")
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act refuse-then-stop/kill kill
     d._report_refusal = stop_before_note
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
     d._file_shas = changed_inputs
 if mode == "refuse-close-fails":
     def close(*a, **k):
         fired("closure failed")
-        raise OSError(5, "Input/output error")
+        raise OSError(5, "Input/output error")  # act refuse-close-fails/raise raise -> return real_record_outcome(*a, **k)
     d._record_outcome = close
 sys.exit(d.main(rest))
 """
@@ -4354,7 +4355,7 @@ sys.exit(d.main(rest))
             def do_POST(self):
                 posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])
                 arrived.set()
-                time.sleep(5)  # no answer before the child is killed
+                time.sleep(5)  # no answer before the child is killed  # act q34/hold pause
                 self.close_connection = True
 
             def log_message(self, *a):
@@ -4372,7 +4373,7 @@ sys.exit(d.main(rest))
         def kill_after_post(cmd, *a, **k):
             child = subprocess.Popen(cmd)
             self.assertTrue(arrived.wait(30))  # the server logged the request
-            child.kill()
+            child.kill()  # act q34/kill kill
             return child.wait()
 
         def load(name, f):
@@ -4477,10 +4478,10 @@ real = d._record_outcome
 def record(*a, **k):
     cls = a[5] if len(a) > 5 else k.get("cls")
     if cls != "closed" and mode == "before-completion":
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act before-completion/kill kill
     r = real(*a, **k)
     if cls != "closed" and mode == "after-completion":
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act after-completion/kill kill
     return r
 d._record_outcome = record
 sys.exit(d.main(rest))
@@ -4718,7 +4719,7 @@ sys.exit(d.main(rest))
             '    def write(path, data):\n'
             '        if path.name == "response.json":\n'
             '            fired("SIGKILL after the response")\n'
-            '            os.kill(os.getpid(), signal.SIGKILL)\n'
+            '            os.kill(os.getpid(), signal.SIGKILL)\n'  # act q42/kill-after-response kill -> '            pass\n'
             '        return real_write(path, data)\n'
             '    d._write_private = write\n'
             'if mode in ("refuse", "refuse-close-fails"):'))
@@ -4784,7 +4785,7 @@ sys.exit(d.main(rest))
 
         def append(path, line, fd):
             if line.startswith("outcome ") and " closed " not in line:
-                raise OSError(28, "No space left on device")
+                raise OSError(28, "No space left on device")  # act q44/outcome-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-state")]
@@ -4806,8 +4807,8 @@ sys.exit(d.main(rest))
 
         def written_then_flush_fails(path, line, fd):
             if line.startswith("outcome ") and " closed " not in line:
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/flush-write write
+                raise OSError(5, "Input/output error")  # act q44/flush-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-flush-state")]
@@ -4835,8 +4836,8 @@ sys.exit(d.main(rest))
 
         def marker_flush_fails(path, line, fd):
             if line.startswith("committed "):
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/marker-write write
+                raise OSError(5, "Input/output error")  # act q44/marker-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-marker-state")]
@@ -4862,19 +4863,19 @@ sys.exit(d.main(rest))
 
         def closed_marker_fails(path, line, fd):
             if line.startswith("committed "):
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/closed-marker-write write
+                raise OSError(5, "Input/output error")  # act q44/closed-marker-raise raise
             return real(path, line, fd)
 
         def closed_not_written(path, line, fd):
             if line.startswith("outcome ") and " closed " in line:
-                raise OSError(28, "No space left on device")
+                raise OSError(28, "No space left on device")  # act q44/closed-not-written-raise raise
             return real(path, line, fd)
 
         def closed_flush_fails(path, line, fd):
             if line.startswith("outcome ") and " closed " in line:
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/closed-flush-write write
+                raise OSError(5, "Input/output error")  # act q44/closed-flush-raise raise
             return real(path, line, fd)
         for n, (fault, admitted) in enumerate(((closed_marker_fails, True), (closed_not_written, False),
                                                (closed_flush_fails, False))):
@@ -5296,8 +5297,8 @@ sys.exit(d.main(rest))
 
         def marker_flush_fails(path, line, fd):
             if line.startswith("committed "):
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q56/marker-write write
+                raise OSError(5, "Input/output error")  # act q56/marker-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy2), "--decision", str(second), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-state")]
@@ -5328,13 +5329,13 @@ sys.exit(d.main(rest))
         def marker_fails(path, line, fd):
             if line.startswith("committed "):
                 failed.append(line)
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q56/unreadable-marker-write write
+                raise OSError(5, "Input/output error")  # act q56/unreadable-marker-raise raise
             return real_append(path, line, fd)
 
         def read_pair(*a, **k):
             if failed:
-                raise OSError(5, "Input/output error (read)")
+                raise OSError(5, "Input/output error (read)")  # act q56/unreadable-read-raise raise
             return real_read(*a, **k)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-unreadable-state")]
@@ -5376,11 +5377,11 @@ sys.exit(d.main(rest))
                 def no_child(cmd, *a, **k):  # the supervisor runs no child; the hand-off file is replaced meanwhile
                     auth = Path(cmd[-1])
                     target = auth.parent / (D.REFUSAL_FILE if name == "child-refusal.json" else name)
-                    if target.exists():
+                    if target.exists():  # act-block q57/replace replace
                         target.unlink()
                     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    os.write(fd, data)
-                    os.close(fd)
+                    os.write(fd, data)  # act q57/write write
+                    os.close(fd)  # act-end q57/replace
                     seen["auth ledger"] = auth_ledger.read_bytes()
                     return 1
 
@@ -5449,11 +5450,11 @@ sys.exit(d.main(rest))
 
         def verify_then_replace(path):
             r = real(path)
-            path.unlink()
+            path.unlink()  # act-block refuse_after_consumption_with/replace replace
             if replacement is not None:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.write(fd, replacement)
-                os.close(fd)
+                os.write(fd, replacement)  # act refuse_after_consumption_with/write write
+                os.close(fd)  # act-end refuse_after_consumption_with/replace
             return r
         import io
         with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):
@@ -5540,23 +5541,23 @@ sys.exit(d.main(rest))
                 def verify_then_replace(path):
                     r = real_verify(path)
                     original = path.read_bytes()
-                    path.unlink()
+                    path.unlink()  # act-block q60/replace replace
                     data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
                             "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
                             "removed, the pair moved aside": None}[label]
                     if data is not None:
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                        os.write(fd, data)
-                        os.close(fd)
+                        os.write(fd, data)  # act q60/write write
+                        os.close(fd)  # act-end q60/replace
                     return r
 
                 def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
-                    own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
+                    own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q60/brief-change write
                     with mock.patch.object(sys, "stderr", io.StringIO()):
                         child_rc = D.send_child(cmd[2:])
                     if label == "removed, the pair moved aside":  # both ledger files moved aside together
                         for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
-                            f.rename(f.with_name(f.name + ".archive"))
+                            f.rename(f.with_name(f.name + ".archive"))  # act q60/move-aside rename
                         archive.update({f: f.read_bytes() for f in self.dir.glob(f"q60-{n}-ledger.txt*.archive")})
                     return child_rc
 
@@ -5647,7 +5648,7 @@ sys.exit(d.main(rest))
                     self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],
                                                  doc["decision-sha256"], D._sha(auth.read_bytes()), []))
                     for name in names:
-                        shutil.copy2(b_dir / name, auth.parent / name)
+                        shutil.copy2(b_dir / name, auth.parent / name)  # act q61/copy copy
                     return D.SEND_UNRESOLVED
 
                 def load(mod, f):
@@ -5687,21 +5688,21 @@ sys.exit(d.main(rest))
 
         def closure_flush_fails(path, line, fd):  # the child's closure is written, its flush fails: no marker
             if line.startswith("outcome ") and " closed " in line:
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q62/closure-write write
+                raise OSError(5, "Input/output error")  # act q62/closure-raise raise
             return real_append(path, line, fd)
 
         def verify_then_change(path):
             r = real_verify(path)
             original = path.read_bytes()
-            path.unlink()
+            path.unlink()  # act-block q62/replace replace
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, original + b" ")
-            os.close(fd)
+            os.write(fd, original + b" ")  # act q62/write write
+            os.close(fd)  # act-end q62/replace
             return r
 
         def child_refuses(cmd, *a, **k):
-            own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
+            own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q62/brief-change write
             with mock.patch.object(sys, "stderr", io.StringIO()):
                 return D.send_child(cmd[2:])
 
