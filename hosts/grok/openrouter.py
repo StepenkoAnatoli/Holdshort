@@ -678,6 +678,65 @@ def _head_path(ledger: Path) -> Path:
     return ledger.with_name(ledger.name + ".head")
 
 
+LOCK_ATTEMPTS = 8  # the lock file replaced between its open and its flock: taken again on the file its name now names
+
+
+def _lock_file_problem(st, path: Path):
+    """Why the spend ledger's lock file is not trusted, or None: a regular file of this user that group and others
+    cannot write (#185's _ledger_file_problem, for the replay ledgers)."""
+    if not stat.S_ISREG(st.st_mode):
+        return f"spend ledger lock {path} is not a regular file"
+    if (hasattr(os, "getuid") and st.st_uid != os.getuid()) or st.st_mode & 0o022:
+        return (f"spend ledger lock {path} is not this user's own file, or group or others can write it (owner uid "
+                f"{st.st_uid}, mode {stat.S_IMODE(st.st_mode):o})")
+    return None
+
+
+def _lock_fd(path: Path, fcntl, deadline_at):
+    """The lock file's descriptor, locked: opened without following a link or blocking (a FIFO), checked before any
+    flock, and after the flock still the file the name names (else taken again), as #185's _flocked does for the
+    replay ledgers (GPT round 14 on #185 at 2a5f51f, F1, in real mode)."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for _ in range(LOCK_ATTEMPTS):
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise LedgerError(_diag(f"spend ledger lock {path} cannot be opened ({exc.strerror or exc}): a link, a "
+                                    "directory or an unreadable file; real mode fails closed")) from exc
+        try:
+            prob = _lock_file_problem(os.fstat(fd), path)
+            if prob:
+                raise LedgerError(_diag(f"{prob}; real mode fails closed"))
+            if deadline_at is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                if time.monotonic() >= deadline_at:  # a free lock past the deadline is not taken either (GPT round 16)
+                    raise RecheckRefused("the call's deadline had passed before the spend ledger was locked; nothing "
+                                         "reserved or sent")
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline_at:
+                            raise RecheckRefused("the spend ledger stayed locked past the call's deadline; nothing "
+                                                 "reserved or sent") from None
+                        time.sleep(0.02)
+            st = os.fstat(fd)
+            try:
+                now = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                now = None
+            if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+                return fd
+        except BaseException:
+            os.close(fd)  # closing drops any flock taken on it
+            raise
+        os.close(fd)
+    raise LedgerError(_diag(f"spend ledger lock {path} kept being replaced while it was locked ({LOCK_ATTEMPTS} "
+                            "attempts); real mode fails closed"))
+
+
 @contextlib.contextmanager
 def locked(ledger: Path, deadline_at: float | None = None):
     """The ledger's exclusive lock. With deadline_at (time.monotonic()), the wait for it ends there: a call never waits
@@ -687,23 +746,8 @@ def locked(ledger: Path, deadline_at: float | None = None):
     except ImportError as exc:
         raise LedgerError("cross-process locking (fcntl.flock) is unavailable; real mode fails closed") from exc
     ensure_parent(ledger)
-    fd = os.open(ledger.with_name(ledger.name + ".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = _lock_fd(ledger.with_name(ledger.name + ".lock"), fcntl, deadline_at)
     try:
-        if deadline_at is None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        else:
-            if time.monotonic() >= deadline_at:  # a free lock past the deadline is not taken either (GPT round 16)
-                raise RecheckRefused("the call's deadline had passed before the spend ledger was locked; nothing "
-                                     "reserved or sent")
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline_at:
-                        raise RecheckRefused("the spend ledger stayed locked past the call's deadline; nothing "
-                                             "reserved or sent") from None
-                    time.sleep(0.02)
         yield
     finally:
         try:

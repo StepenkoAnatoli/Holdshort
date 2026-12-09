@@ -56,7 +56,11 @@ opt-in OpenRouter real mode described below.
   partly written (every later read then refuses until it is repaired). A
   reservation that cannot be written refuses with a ledger error, nothing
   sent. A request log that is not a regular file (a FIFO, say) refuses at once
-  instead of blocking. Before the decision is used, a spend ledger file or a
+  instead of blocking, and so does a spend ledger lock file (`<ledger>.lock`)
+  that is a link, a FIFO, a directory or anything but a regular file of this
+  user that group and others cannot write: it is opened without blocking and
+  checked before the flock, and after the flock its name must still name it
+  (else it is taken again), as #185's replay-ledger locks are. Before the decision is used, a spend ledger file or a
   request log that is one of the supervisor's files in `--state-dir` (its
   state, lock, escalation packages, or a name like its temporary files) is
   refused, as #185 refuses it for the replay ledger. A transport failure of any type settles the call at

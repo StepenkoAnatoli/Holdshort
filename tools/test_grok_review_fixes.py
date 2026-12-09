@@ -5519,5 +5519,123 @@ class Coord28_RealCompletionPointOfEe48513(Base):
                 self.assertEqual(got[0], got[1])
 
 
+class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
+    """GPT round 14 on #185 at 2a5f51f, checked in #187's real mode (the coordinator): a malformed auth.json read by
+    the real recheck is a refusal before any request; and the spend ledger's lock file is opened without blocking and
+    checked (a regular file, this user's own, not writable by group or others) before it is locked, and after the lock
+    the path must still name it, as #185's replay-ledger locks are."""
+
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+    _good = Coord28_RealCompletionPointOfEe48513._good
+
+    def test_a_malformed_authorization_at_the_recheck_is_refused_before_sending(self):
+        for name, field, bad in (("created-at a word", "created-at", "soon"), ("ttl-s a list", "ttl-s", [1]),
+                                 ("created-at missing", "created-at", None)):
+            with self.subTest(name):
+                self.fresh()
+
+                def prepare(D, OR, field=field, bad=bad):
+                    real = D.child_verify
+
+                    def verify(auth_path):
+                        out = real(auth_path)
+                        doc = json.loads(Path(auth_path).read_text())
+                        if bad is None:
+                            doc.pop(field)
+                        else:
+                            doc[field] = bad
+                        Path(auth_path).write_text(json.dumps(doc))
+                        return out
+                    D.child_verify = verify
+                rec = self._good()
+                rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+                self.assertEqual(rec.calls, [], self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertIn("recheck before sending failed", self.out)
+                self.assertNotIn("Traceback", self.out)
+
+    def _reserve_in(self, OR, seconds=5.0):
+        """reserve() in a thread: (exception or None, finished within seconds)."""
+        box = {}
+
+        def run():
+            try:
+                OR.reserve(self.spend, 1000, 4.5, {"kind": "t", "label": "t"})
+                box["exc"] = None
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                box["exc"] = exc
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(seconds)
+        return box.get("exc"), not t.is_alive()
+
+    def _or(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        OR.ensure_parent(self.spend)
+        return OR, self.spend.with_name(self.spend.name + ".lock")
+
+    def test_a_fifo_a_link_or_a_shared_file_at_the_lock_is_refused_promptly(self):
+        def fifo(lock):
+            os.mkfifo(lock, 0o600)
+
+        def link(lock):
+            target = lock.with_name("elsewhere")
+            target.write_bytes(b"")
+            os.chmod(target, 0o600)
+            os.symlink(target, lock)
+
+        def writable(lock):
+            lock.write_bytes(b"")
+            os.chmod(lock, 0o666)
+
+        def directory(lock):
+            lock.mkdir(mode=0o700)
+        for name, make in (("a FIFO", fifo), ("a symlink", link), ("group- and other-writable", writable),
+                           ("a directory", directory)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{time.monotonic_ns()}")
+                OR, lock = self._or()
+                make(lock)
+                exc, done = self._reserve_in(OR)
+                self.assertTrue(done, "reserve() blocked at the lock")
+                self.assertIsInstance(exc, OR.LedgerError, repr(exc))
+                self.assertIn("lock", str(exc))
+                self.assertFalse(self.spend.exists() and self.spend.read_bytes(), "reserved behind a refused lock")
+
+    def test_a_lock_file_replaced_before_the_flock_is_locked_again_by_its_name(self):
+        OR, lock = self._or()
+        real_open, opened = os.open, []
+
+        def open_(path, flags, *a, **k):
+            fd = real_open(path, flags, *a, **k)
+            if str(path) == str(lock):
+                opened.append(os.fstat(fd).st_ino)
+                if len(opened) == 1:  # another process rotates the lock file between this open and the flock
+                    tmp = lock.with_name("rotated")
+                    tmp.write_bytes(b"")
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, lock)
+            return fd
+        with mock.patch.object(OR.os, "open", open_):
+            exc, done = self._reserve_in(OR)
+        self.assertTrue(done)
+        self.assertIsNone(exc)
+        self.assertGreaterEqual(len(opened), 2, "the replaced lock file was kept")
+        self.assertEqual(opened[-1], os.stat(lock).st_ino)
+
+    def test_a_private_lock_file_still_works(self):
+        OR, lock = self._or()
+        exc, done = self._reserve_in(OR)
+        self.assertTrue(done)
+        self.assertIsNone(exc)
+        st = os.stat(lock, follow_symlinks=False)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode) & 0o077, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
