@@ -2208,10 +2208,16 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # a copy of this process, as under strict overcommit, though Popen's vfork works) ended the case, and B3 failed
         # "1 != 0", as did a refused wait4 with WNOHANG, where B3 had passed before the asker (the break test of
         # e9c2101, H1)
+        me = os.getpid()
         try:
             asker = os.fork()
         except OSError as e:
             return f"the child that was to ask waitid with P_ALL could not be started ({e!r})"
+        if asker == 0 and os.getpid() == me:  # a made-up 0 from a fork that started no child: this is the case, which
+            # does not run the child's branch; it did, closed case()'s pipes and ended with 0 and no result, and with
+            # waitid with P_ALL trapped too, that call ended it (the break test of e1f3223, H3)
+            return ("the fork of the child that was to ask waitid with P_ALL answered 0 but started no child (this "
+                    "process's pid is unchanged)")
         if asker == 0:  # asks, and ends whatever the answer; only how it ends counts
             code = 3  # until stdout and stderr are shown closed
             try:
@@ -3094,7 +3100,7 @@ class GroupIdReuse(unittest.TestCase):
                 if kill_refused:
                     raise PermissionError(errno.EPERM, "Operation not permitted")
                 kills.append((pid, sig))
-            fake_os = types.SimpleNamespace(fork=fork, waitpid=waitpid, kill=kill, WNOHANG=os.WNOHANG,
+            fake_os = types.SimpleNamespace(fork=fork, getpid=lambda: 7, waitpid=waitpid, kill=kill, WNOHANG=os.WNOHANG,
                                             WIFSIGNALED=os.WIFSIGNALED, WTERMSIG=os.WTERMSIG,
                                             WIFEXITED=os.WIFEXITED, WEXITSTATUS=os.WEXITSTATUS)
             clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
@@ -3166,7 +3172,11 @@ class GroupIdReuse(unittest.TestCase):
             pass
 
         def child(how):  # (exit status, the descriptors open at each waitid); HOW: fd -> how its close is answered
-            open_fds, asked, fstat_refused = {0, 1, 2}, [], set()
+            open_fds, asked, fstat_refused, pid = {0, 1, 2}, [], set(), [7]
+
+            def fork():
+                pid[0] = 8  # the child's own pid
+                return 0
 
             def close(fd):
                 answer = how.get(fd, "closed")
@@ -3190,7 +3200,8 @@ class GroupIdReuse(unittest.TestCase):
 
             def _exit(code):
                 raise Exited(code)
-            fake_os = types.SimpleNamespace(fork=lambda: 0, close=close, fstat=fstat, waitid=waitid, _exit=_exit,
+            fake_os = types.SimpleNamespace(fork=fork, getpid=lambda: pid[0], close=close, fstat=fstat, waitid=waitid,
+                                            _exit=_exit,
                                             P_ALL=os.P_ALL, WEXITED=os.WEXITED, WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT)
             with self.assertRaises(Exited) as ended:
                 self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal})()
@@ -3202,6 +3213,26 @@ class GroupIdReuse(unittest.TestCase):
             for answer in (errno.EPERM, errno.EBADF, "left open", "closed, fstat refused"):  # refused, a made-up
                 # EBADF, a made-up success, or closed and then fstat refused (EPERM)
                 self.assertEqual(child({fd: answer}), (3, []), (fd, answer))
+        # A fork answered 0 that started no child (this process's pid unchanged) is reported, and the child's branch is
+        # not run here: the case ran it itself, closed case()'s pipes and ended with 0 and no result (the break test of
+        # e1f3223, H3)
+        calls = []
+
+        def record(name):
+            return lambda *args: calls.append((name, *args))
+
+        def no_exit(code):
+            raise Exited(code)
+        fake_os = types.SimpleNamespace(fork=lambda: 0, getpid=lambda: 7, close=record("close"), fstat=record("fstat"),
+                                        waitid=record("waitid"), _exit=no_exit, P_ALL=os.P_ALL, WEXITED=os.WEXITED,
+                                        WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT)
+        try:
+            why = self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal})()
+        except Exited as e:
+            why = f"the child's branch ran here, and ended with {e.args[0]}"
+        self.assertEqual(why, "the fork of the child that was to ask waitid with P_ALL answered 0 but started no child "
+                              "(this process's pid is unchanged)")
+        self.assertEqual(calls, [])
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_reaps_up_to_100_ended_children(self):
