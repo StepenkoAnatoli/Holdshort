@@ -614,7 +614,8 @@ After the owner's decision of 2026-12-09 on B3's scope, after a brainstorm with 
     B3 decides on that last report when case()'s 120 s timeout ends the case
   - B3's runner is a subreaper while its case runs, and kills and reaps what the case left running once case()
     returns (b3_sweep): the asking child, held by made-up answers after its wait answered ECHILD, ran on after B3
-    returned
+    returned. What it sweeps does not decide B3, and is named in a failure or a skip: failing B3 for it failed 20
+    runs that pass, where B3's own children left processes, running (the setsid limit) or ended and not reaped
   - B3's docstring states the boundary in GPT's wording
 """
 from __future__ import annotations
@@ -2993,11 +2994,11 @@ class GroupIdReuse(unittest.TestCase):
         # e7eff8b, H1 and H2). The two checks above still apply to what the probe showed before its session was found
         # not empty.
         verdict, why = self.b3_decision(r, stalled)
-        if left:  # the case left processes running when it ended; they are killed and reaped now, and said so
-            if verdict is None:
-                verdict, why = "fail", f"B3's case left processes running when it ended: {left}: {r}"
-            else:
-                why = f"{why} (B3's runner killed and reaped what its case left running: {left})"
+        if left and verdict:  # ended by the runner, and named; it does not decide B3: what B3's own children leave,
+            # running (the setsid limit) or ended and not reaped (a zombie the case's subreaper did not collect), is not
+            # the cleanup under test, which B3's asserts check. Failing B3 for it failed 20 runs that pass (the
+            # verification of 69001b2)
+            why = f"{why} (B3's runner killed and reaped what its case left: {left})"
         if verdict == "fail":
             self.fail(why)
         if verdict == "skip":
@@ -3106,8 +3107,9 @@ class GroupIdReuse(unittest.TestCase):
     @classmethod
     def b3_sweep(cls, before: set, seconds: float = 10.0) -> list[str]:
         """Kill and reap the children this runner, a subreaper for B3's case, has gained since BEFORE (what the case
-        left running when it ended), and what they leave in turn, for at most SECONDS; each as "pid command". Each is
-        this runner's own unreaped child when it is signalled, so its pid cannot name another process."""
+        left when it ended, running or ended and not reaped), and what they leave in turn, for at most SECONDS; each as
+        "pid command". Each is this runner's own unreaped child when it is signalled, so its pid cannot name another
+        process."""
         swept, deadline = [], time.monotonic() + seconds
         while True:
             new = [pid for pid in cls.b3_children() if pid not in before]
@@ -3119,6 +3121,7 @@ class GroupIdReuse(unittest.TestCase):
                         what = f.read().replace(b"\0", b" ").decode(errors="replace").strip()[-120:]
                 except OSError:
                     what = "?"
+                what = what or "(ended, not reaped)"  # a zombie has no command line
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:  # it has ended already
