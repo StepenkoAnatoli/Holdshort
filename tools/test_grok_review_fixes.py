@@ -5428,8 +5428,28 @@ class Coord28_RealCompletionPointOfEe48513(Base):
                     raise OSError(5, "flush failed")
                 return real(d)
             D._sync_dir = sync
-        rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+            real_child = D.send_child
+
+            def child(argv):
+                in_child.append(True)
+                try:
+                    return real_child(argv)
+                finally:
+                    in_child.clear()
+            D.send_child = child
+        # the witness: the child's own directory flushes of the hand-off directory, counted at os.fsync (the record's,
+        # then the signal's): a fault-free child makes two, this one only the first
+        in_child, flushed, real_fsync = [], [], os.fsync
+
+        def fsync(fd):
+            if in_child and stat.S_ISDIR(os.fstat(fd).st_mode):
+                flushed.append(os.path.realpath(f"/proc/self/fd/{fd}"))
+            return real_fsync(fd)
+        with mock.patch.object(os, "fsync", fsync):
+            rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
         self.assertFired("final flush")
+        priv = os.path.realpath(next((self.dir / "state").rglob(D.EVIDENCE_FILE)).parent)
+        self.assertEqual(flushed.count(priv), 1, "the signal's directory flush was not the one that failed")
         self.assertEqual([o[4] for o in self.outcomes()], ["completed"], self.out)
         self.assertEqual(child, 0, self.out)
 
@@ -5761,6 +5781,8 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
         seen, prepare = self._swap_after_consumption(other, refuse)
         rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
         self.assertFired("swap", "budget refusal")
+        # the witness: the file on disk names the other nonce, which no fault-free dispatch writes
+        self.assertEqual(json.loads(next((self.dir / "state").rglob("auth.json")).read_text())["nonce"], "f" * 32)
         self.assertEqual(child, D.CLOSED_BEFORE_SEND, self.out)
         self.assertEqual([(o[1], o[4]) for o in self.outcomes()], [(seen["nonce"], "closed")], self.out)
 
@@ -5801,6 +5823,8 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
         except RecursionError as exc:
             self.fail(f"RecursionError escaped: {exc}")
         self.assertFired("nested", "budget refusal")
+        # the witness: auth.json on disk is the nested array, which no fault-free dispatch writes
+        self.assertTrue(next((self.dir / "state").rglob("auth.json")).read_text().startswith("[" * 1000))
         self.assertIn(child, (D.CLOSED_BEFORE_SEND,), self.out)
         self.assertEqual([o[4] for o in self.outcomes()], ["closed"], self.out)
 
@@ -5837,6 +5861,10 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
         rec = self._good()
         rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
         self.assertFired("misfiled")
+        # the witness: this dispatch's directory holds B's exact record and signal, which A never produced (A sent
+        # nothing)
+        priv = next((self.dir / "state").rglob("auth.json")).parent
+        self.assertEqual({n: (priv / n).read_bytes() for n in theirs}, theirs)
         self.assertEqual(rec.calls, [])
         self.assertNotEqual(rc, 0, self.out)
         self.assertEqual(self.outcomes(), [], "another dispatch's record was recorded as this one's outcome")
