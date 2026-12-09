@@ -1752,6 +1752,37 @@ class BreakTestA0e2a0b(unittest.TestCase):
                 self.assertFalse(canary.merge_unknown)
                 self.assertNotIn("may have been applied", sc.render(canary))
 
+    def test_gpt_p3_positive_control_uses_the_same_payload(self):
+        # GPT review of a0e2a0b, P3: the state poll that answers `clean` with
+        # mergeable=False decides. Any later read would see mergeable=True, or
+        # a 500 that would exhaust into exit 3; neither may happen.
+        class FlipsAfterVerdict(FakeApi):
+            def __init__(self):
+                super().__init__(mergeable=False)
+                self.decided = False
+                self.reads_after = 0
+
+            def call(self, method, path, body=None):
+                # Armed once the post-refresh check is posted: from then on,
+                # pull request reads are the mergeable_state wait's.
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99" and HEAD2 in self.check_run_heads:
+                    if self.decided:
+                        self.reads_after += 1
+                        self.calls.append((method, path, body))
+                        return 500, {}
+                    status, payload = super().call(method, path, body)
+                    if payload.get("mergeable_state") == "clean":
+                        self.decided = True
+                        self.mergeable = True  # what a separate read would see
+                    return status, payload
+                return super().call(method, path, body)
+
+        api = FlipsAfterVerdict()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("mergeable=False", canary.failure)
+        self.assertEqual(api.reads_after, 0, "no pull request read after the deciding poll")
+
 
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
