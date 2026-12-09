@@ -672,6 +672,10 @@ After GPT's forty-ninth review of #179 (test code only):
   - the reaper's real-signal test runs through the runner's bounded b3_reap, its stand-in signalling its parent, the
     reaper: its own readline, wait and close had no bound; and b3_reap closes each descriptor on its own (GPT's
     fifty-second review, F2)
+  - the reaper's real-signal rows give it SIGINT and SIGTERM at their default and unblocked, whatever this runner's
+    launcher left, with a control under a launcher that ignores and blocks both; and the SIGCHLD test's stand-in
+    makes SIGSYS deliverable before it ends by it (GPT's fifty-second review, F3: a launcher that ignored SIGINT made
+    the SIGINT row fail with nothing wrong)
 """
 from __future__ import annotations
 
@@ -3774,12 +3778,20 @@ class GroupIdReuse(unittest.TestCase):
         stand_in = ("import os, signal, subprocess\n"
                     "p = subprocess.Popen(['sleep', '20'], start_new_session=True)\n"
                     "print(p.pid, flush=True)\n"
+                    "signal.signal(signal.SIGSYS, signal.SIG_DFL)  # whatever its launcher left (the class audit of\n"
+                    "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGSYS})  # GPT's fifty-second review, F3)\n"
                     "os.kill(os.getpid(), signal.SIGSYS)\n")
         original = signal.getsignal(signal.SIGCHLD)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
         try:
             for disposition in (signal.SIG_IGN, signal.SIG_DFL):
                 signal.signal(signal.SIGCHLD, disposition)
-                reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
+                # and SIGSYS blocked, as a launcher may leave it: the stand-in must make it deliverable itself
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGSYS})
+                try:
+                    reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 signal.signal(signal.SIGCHLD, original)
                 if reaper.get("unavailable"):
                     self.skipTest(reaper["unavailable"])
@@ -3884,21 +3896,53 @@ class GroupIdReuse(unittest.TestCase):
                     "print(p.pid, flush=True)\n"
                     "if int(sys.argv[1]):\n"
                     "    os.kill(os.getppid(), int(sys.argv[1]))  # its parent: B3's reaper\n"
-                    "time.sleep(30)\n")
-        for number, error, limit in ((signal.SIGINT, "KeyboardInterrupt", 30), (signal.SIGTERM, "SystemExit", 30),
-                                     (0, None, 2)):
-            started = time.monotonic()
-            reaper, output = self.b3_reap([sys.executable, "-c", stand_in, str(int(number))], limit=limit)
-            if reaper.get("unavailable"):
-                self.skipTest(reaper["unavailable"])
-            sleeper = int(output.split()[0])
-            if error:
-                self.assertIn(error, reaper.get("error") or "", reaper)
-            else:  # no signal: its case held past the reaper's limit, ended there, within the runner's bound
-                self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, True), reaper)
-            self.assertIn(sleeper, reaper.get("reaped", []), reaper)
-            self.assertEqual(reaper.get("no_children"), True, reaper)
-            self.assertLess(time.monotonic() - started, limit + 15, reaper)
+                    "time.sleep(int(sys.argv[2]))\n")
+
+        def launcher(defaults):  # b3_reap's popen: with DEFAULTS, the reaper gets SIGINT and SIGTERM at their default,
+            # unblocked, whatever this runner's launcher left (GPT's fifty-second review, F3: a launcher that ignores
+            # SIGINT, as a background shell job's does, made the SIGINT row fail with nothing wrong); otherwise as is
+            reset = ("import os, signal, sys\n"  # then the reaper itself, by exec: the same process, its fds kept
+                     "for number in (signal.SIGINT, signal.SIGTERM):\n"
+                     "    signal.signal(number, signal.SIG_DFL)\n"
+                     "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})\n"
+                     "os.execv(sys.argv[1], sys.argv[1:])\n")
+            return lambda argv, **kwargs: subprocess.Popen(
+                [sys.executable, "-I", "-c", reset, *argv] if defaults else argv, **kwargs)
+        # Each row: the signal the case sends, the error it must raise in the reaper, the reaper's limit, the case's
+        # wait, and whether the reaper gets the two signals at their default. The last row is the control under a
+        # launcher that ignores and blocks both: the reaper keeps that (its ordinary use), so SIGINT does not end it,
+        # and the case's own end leads to the teardown
+        rows = ((signal.SIGINT, "KeyboardInterrupt", 30, 30, True), (signal.SIGTERM, "SystemExit", 30, 30, True),
+                (0, None, 2, 30, True), (signal.SIGINT, None, 30, 3, False))
+        both = {signal.SIGINT, signal.SIGTERM}
+        for inherited in (False, True):  # this runner as it is, and under a launcher that ignores and blocks both
+            saved = {number: signal.getsignal(number) for number in both}
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, both if inherited else set())
+            try:
+                if inherited:
+                    for number in both:
+                        signal.signal(number, signal.SIG_IGN)
+                for number, error, limit, wait, defaults in rows:
+                    if not (defaults or inherited):
+                        continue
+                    started = time.monotonic()
+                    reaper, output = self.b3_reap([sys.executable, "-c", stand_in, str(int(number)), str(wait)],
+                                                  limit=limit, popen=launcher(defaults))
+                    if reaper.get("unavailable"):
+                        self.skipTest(reaper["unavailable"])
+                    sleeper = int(output.split()[0])
+                    if error:
+                        self.assertIn(error, reaper.get("error") or "", (inherited, reaper))
+                    else:  # no signal taken: its case ended on its own, or past the reaper's limit, ended there
+                        self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, limit < wait),
+                                         (inherited, reaper))
+                    self.assertIn(sleeper, reaper.get("reaped", []), (inherited, reaper))
+                    self.assertEqual(reaper.get("no_children"), True, (inherited, reaper))
+                    self.assertLess(time.monotonic() - started, limit + 15, (inherited, reaper))
+            finally:
+                for number, handler in saved.items():
+                    signal.signal(number, handler)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
