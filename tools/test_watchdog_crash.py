@@ -638,6 +638,10 @@ After GPT's forty-ninth review of #179 (test code only):
     sent it (it failed to start, or its write was refused) never started the case, and fails B3 as inconclusive, not
     as a teardown left undone; and its kill says why each pid it signals is its own child's (the coordinator, on the
     reaper's design)
+  - B3's reaper shows that none of its children is left only by waitpid's ECHILD: at its deadline, a child /proc does
+    not name (hidden from its listing, or its stat refused) leaves the teardown unresolved, with nothing pending
+    named, and an entry it cannot read is reported and never signalled. The runner takes a report without that proof
+    for an unresolved teardown (GPT's fiftieth review, F1: an empty census at the deadline was a clean teardown)
 """
 from __future__ import annotations
 
@@ -2572,39 +2576,49 @@ def own_view(read=None, getpid=os.getpid):
 
 
 def children(listdir=os.listdir, read=None, me=None):
-    """This process's children as /proc shows them, a zombie too: each entry whose parent field is this process."""
+    """This process's children as /proc names them, a zombie too: (each entry whose parent field is this process, {pid:
+    why} for each entry whose stat could not be read, other than one gone). A census shows only what /proc lists and
+    lets this process read: it never shows that no child is left (teardown: ECHILD alone shows that)."""
     read = read or (lambda path: open(path).read())
-    me, found = str(os.getpid() if me is None else me), []
+    me, found, unreadable = str(os.getpid() if me is None else me), [], {}
     for name in listdir("/proc"):
         if not name.isdigit():
             continue
         try:
             stat = read(f"/proc/{name}/stat")
-        except OSError:  # it ended and was reaped meanwhile
+        except (FileNotFoundError, ProcessLookupError):  # it ended and was reaped meanwhile
+            continue
+        except OSError as e:  # refused (a restricted /proc, an LSM): whose child it is cannot be seen
+            unreadable[int(name)] = repr(e)
             continue
         if stat[stat.rindex(")") + 2:].split()[1] == me:  # the field after the state
             found.append(int(name))
-    return found
+    return found, unreadable
 
 
 def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=time.monotonic, sleep=time.sleep):
     """Kill and reap this reaper's children until none is left, or until the clock reaches UNTIL, which is checked
-    before each kill: (reaped, pending, refused), pending being those still its children at UNTIL and refused
+    before each kill: {"reaped", "pending", "refused", "unreadable", "no_children"}. no_children is true only when
+    waitpid answered ECHILD, the one proof that this reaper has no child left; at UNTIL it is false, since waitpid still
+    showed a child, whatever /proc named (GPT's fiftieth review, F1: an empty census was taken for none left). pending
+    is what /proc named as its children then, unreadable {pid: why} the entries it could not read, and refused
     {pid: why} the kills refused. Each is this reaper's own unreaped child when it is signalled (only this reaper reaps
-    them), so its pid names no other process."""
+    them), so its pid names no other process; an entry it cannot read is never signalled."""
     reaped, refused = [], {}
     while True:
         while True:  # reap each that has ended
             try:
                 pid, _ = waitpid(-1, os.WNOHANG)
-            except ChildProcessError:  # no child at all
-                return reaped, [], refused
-            if not pid:
+            except ChildProcessError:  # ECHILD: no child at all, the only proof that none is left
+                return {"reaped": reaped, "pending": [], "refused": refused, "unreadable": {}, "no_children": True}
+            if not pid:  # a child is left, whether or not /proc names it
                 break
             reaped.append(pid)
+        named, unreadable = census()
         if clock() >= until:
-            return reaped, sorted(census()), refused
-        for pid in census():
+            return {"reaped": reaped, "pending": sorted(named), "refused": refused, "unreadable": unreadable,
+                    "no_children": False}
+        for pid in named:
             if clock() >= until:  # a batch stops at the deadline too
                 break
             # Why PID names the process the census saw: /proc is this reaper's own PID view (own_view, before the case
@@ -2621,7 +2635,7 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
 def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
     report_fd, limit, case = int(argv[1]), float(argv[2]), argv[3:]
     report = {"unavailable": None, "error": None, "dumpable": None, "proc_owner": None, "case": None, "stalled": False,
-              "reaped": [], "pending": [], "refused": {}}
+              "reaped": [], "pending": [], "refused": {}, "unreadable": {}, "no_children": False}
     try:
         if prctl is None:
             libc = ctypes.CDLL(None, use_errno=True)
@@ -2668,7 +2682,7 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
             except subprocess.TimeoutExpired:  # still its child: the teardown reports it
                 pass
         report["case"] = proc.returncode
-        report["reaped"], report["pending"], report["refused"] = teardown(clock() + 10, clock=clock)
+        report.update(teardown(clock() + 10, clock=clock))
         return report
     except BaseException as e:  # reported, so that the runner fails B3 on it
         report["error"] = repr(e)
@@ -3198,16 +3212,20 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("cannot be read (PermissionError", own_view(unreadable, getpid=lambda: 7))
         stats = {"10": "10 (sh) S 7 10 10", "11": "11 (python3) S 99 11 11",  # 11: new, but not the reaper's child
                  "12": "12 (sleep) Z 7 12 12",  # ended and not reaped: still its child
-                 "13": None,  # ended and reaped between the listing and its read
-                 "14": "14 (a) b) S 7 1 1"}  # a name with ") " in it
+                 "13": FileNotFoundError(errno.ENOENT, "gone"),  # ended and reaped between the listing and its read
+                 "14": "14 (a) b) S 7 1 1",  # a name with ") " in it
+                 "15": PermissionError(errno.EACCES, "denied"),  # a restricted /proc: whose child it is cannot be seen
+                 "16": ProcessLookupError(errno.ESRCH, "gone")}  # ended while its stat was read
 
         def read(path):
             value = stats[path.split("/")[2]]
-            if value is None:
-                raise FileNotFoundError(errno.ENOENT, path)
+            if isinstance(value, OSError):
+                raise value
             return value
-        self.assertEqual(children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "sys"], read=read, me=7),
-                         [10, 12, 14])
+        found, unreadable = children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "15", "16", "sys"],
+                                     read=read, me=7)
+        self.assertEqual((found, sorted(unreadable)), ([10, 12, 14], [15]))  # 15 never taken for gone, nor signalled
+        self.assertIn("PermissionError", unreadable[15])
         refused = (-1, errno.EPERM)
         for answers, own, owner, expected in (  # prctl's answers by option, own_view's, proc_stat_owner's
                 ({36: refused}, None, (0, None), "cannot become a subreaper: Operation not permitted"),
@@ -3241,13 +3259,15 @@ class GroupIdReuse(unittest.TestCase):
         # B3's reaper ends its children and reaps them until none is left, or until its deadline, which is checked
         # before each kill: what is still its child then is reported pending, and a refused kill refused, apart from
         # what it reaped; any of them leaves B3's teardown unresolved (GPT's forty-ninth review, F2: the sweep took
-        # both for done, discarded refused kills, and checked its deadline only between batches). Here the kills,
-        # waits and clock are the test's own
+        # both for done, discarded refused kills, and checked its deadline only between batches). Only waitpid's
+        # ECHILD shows that none is left: a child /proc does not name, or whose entry it cannot read, leaves the
+        # teardown unresolved, with nothing pending named (GPT's fiftieth review, F1: an empty census at the deadline
+        # was a clean teardown). Here the kills, waits, census and clock are the test's own
         ns = {"__name__": "b3_reaper"}
         exec(B3_REAPER, ns)
 
-        def run(pids, ends_on_kill=True, refuse=(), tick=0.0):  # ((reaped, pending, refused), kills, the clock)
-            now, live, ended, kills = [0.0], list(pids), [], []
+        def run(pids, ends_on_kill=True, refuse=(), tick=0.0, hidden=(), unreadable=None):  # (result, kills, clock)
+            now, live, ended, kills = [0.0], list(pids) + list(hidden), [], []
 
             def kill(pid, sig):
                 self.assertEqual(sig, signal.SIGKILL)
@@ -3266,26 +3286,50 @@ class GroupIdReuse(unittest.TestCase):
                 if not live:
                     raise ChildProcessError(errno.ECHILD, "No child processes")
                 return 0, 0
-            result = ns["teardown"](10.0, kill=kill, waitpid=waitpid, census=lambda: sorted(live + ended),
-                                    clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+            def census():  # what /proc names: not a hidden child
+                return sorted(p for p in live + ended if p not in hidden), unreadable or {}
+            result = ns["teardown"](10.0, kill=kill, waitpid=waitpid, census=census, clock=lambda: now[0],
+                                    sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
             return result, kills, now[0]
-        (reaped, pending, refused), kills, at = run([10, 11])  # both end at their kill: both reaped, at once
-        self.assertEqual((sorted(reaped), pending, refused, at < 0.1), ([10, 11], [], {}, True))
-        self.assertIsNone(self.b3_unresolved({"case": 0, "reaped": reaped, "pending": pending, "refused": refused}))
-        (reaped, pending, refused), kills, at = run([10], ends_on_kill=False)  # never ends: pending at the deadline
-        self.assertEqual((reaped, pending, refused), ([], [10], {}))
+
+        def unresolved(result):  # as the runner reads the reaper's report
+            return self.b3_unresolved(dict(result, case=0))
+        result, kills, at = run([10, 11])  # both end at their kill: both reaped, at once, then ECHILD
+        self.assertEqual((sorted(result["reaped"]), result["pending"], result["refused"], result["no_children"],
+                          at < 0.1), ([10, 11], [], {}, True, True))
+        self.assertIsNone(unresolved(result))
+        result, kills, at = run([10], ends_on_kill=False)  # never ends: pending at the deadline
+        self.assertEqual((result["reaped"], result["pending"], result["refused"], result["no_children"]),
+                         ([], [10], {}, False))
         self.assertTrue(10 <= at < 10.1, at)
-        self.assertIn("still B3's reaper's children at its 10 s deadline: [10]",
-                      self.b3_unresolved({"case": 0, "reaped": reaped, "pending": pending, "refused": refused}))
-        (reaped, pending, refused), kills, at = run([10, 11], refuse=(11,))  # a refused kill: reported, still pending
-        self.assertEqual((reaped, pending, sorted(refused)), ([10], [11], [11]))
-        self.assertIn("PermissionError", refused[11])
-        self.assertIn("kills refused: {11: ", self.b3_unresolved({"case": 0, "reaped": reaped, "pending": pending,
-                                                                 "refused": refused}))
-        (reaped, pending, refused), kills, at = run(list(range(100, 200)), tick=0.5)  # each kill takes 0.5 s
+        self.assertIn("still B3's reaper's children at its 10 s deadline (its wait answered no ECHILD): [10]",
+                      unresolved(result))
+        result, kills, at = run([10, 11], refuse=(11,))  # a refused kill: reported, still pending
+        self.assertEqual((result["reaped"], result["pending"], sorted(result["refused"])), ([10], [11], [11]))
+        self.assertIn("PermissionError", result["refused"][11])
+        self.assertIn("kills refused: {11: ", unresolved(result))
+        result, kills, at = run(list(range(100, 200)), tick=0.5)  # each kill takes 0.5 s
         self.assertEqual(len(kills), 20, "a kill after the deadline, inside a batch")
         self.assertTrue(10 <= at < 10.6, at)
-        self.assertEqual((len(reaped), len(pending)), (20, 80))
+        self.assertEqual((len(result["reaped"]), len(result["pending"])), (20, 80))
+        # waitpid shows a child to the deadline, and /proc names none: hidden from its listing, or its entry unreadable
+        # (a restricted /proc, an LSM). Never a clean teardown, and nothing it cannot name is signalled
+        for hidden, unreadable, text in (((41,), None, "none that /proc named"),
+                                         ((41,), {41: "PermissionError(13, 'denied')"},
+                                          "/proc entries it could not read: {41: \"PermissionError(13, 'denied')\"}")):
+            result, kills, at = run([], hidden=hidden, unreadable=unreadable)
+            self.assertEqual((result["pending"], result["no_children"], kills), ([], False, []), result)
+            self.assertTrue(10 <= at < 10.1, at)
+            self.assertIn(text, unresolved(result) or "", result)
+            self.assertEqual(self.b3_verdict(
+                {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": -int(signal.SIGSYS)},
+                 "timeout": ["verified", ""], "exit": ["none-left", ""]}, None,
+                dict(result, case=0, unresolved=unresolved(result)))[0], "fail")
+        # and a report that does not say no_children (an older or partial one) is no proof either
+        self.assertIn("none that /proc named", self.b3_unresolved({"case": 0, "reaped": [], "pending": [],
+                                                                    "refused": {}}))
+        self.assertIn("kills were refused: {11: 'x'}", self.b3_unresolved(
+            {"case": 0, "reaped": [11], "pending": [], "refused": {11: "x"}, "no_children": True}))
         for report, text in (({}, "reported nothing after it started its case (it ended with 1)"),
                              ({"error": "OSError(12)"}, "failed: OSError")):
             self.assertIn(text, self.b3_unresolved(report, 1))
@@ -3328,6 +3372,7 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(sorted(reaper["reaped"]), sorted([shell, sleeper]), reaper)
                 self.assertEqual((reaper["pending"], reaper["refused"], reaper["unresolved"]), ([], {}, None), reaper)
                 self.assertEqual((reaper["started"], reaper["unstarted"]), (True, None), reaper)
+                self.assertEqual((reaper["no_children"], reaper["unreadable"]), (True, {}), reaper)  # ECHILD seen
                 self.assertEqual(setting(), wanted, "B3's reaper changed this runner's subreaper setting")
         finally:
             libc.prctl(36, original, 0, 0, 0)
@@ -3356,7 +3401,8 @@ class GroupIdReuse(unittest.TestCase):
             os.close(write_end)
         self.assertEqual(started, [], "the case started though the first record was refused")
         self.assertIn("BrokenPipeError", report["error"] or "")
-        first, final = b'{"starting": true}\n', json.dumps({"case": 0, "reaped": [], "pending": [], "refused": {}})
+        first, final = b'{"starting": true}\n', json.dumps({"case": 0, "reaped": [], "pending": [], "refused": {},
+                                                             "no_children": True})
         failed = json.dumps({"error": "OSError(12)", "case": None, "reaped": [], "pending": [], "refused": {}})
         unavailable = json.dumps({"unavailable": "B3's reaper cannot become a subreaper: EPERM", "reaped": []})
         trapped = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": -int(signal.SIGSYS)}}
@@ -3539,15 +3585,21 @@ class GroupIdReuse(unittest.TestCase):
 
     @staticmethod
     def b3_unresolved(report: dict, returncode: int | None = None) -> str | None:
-        """Why B3's reaper's REPORT, sent after it started its case, does not show its teardown complete, or None."""
+        """Why B3's reaper's REPORT, sent after it started its case, does not show its teardown complete, or None. It is
+        complete only when the reaper's waitpid answered ECHILD (no_children), with no kill refused: a pending list
+        empty is no proof, since /proc names only what it lists and lets the reaper read (GPT's fiftieth review, F1)."""
         if report.get("error"):
             return f"B3's reaper failed: {report['error']}"
         if "reaped" not in report:
             return f"B3's reaper reported nothing after it started its case (it ended with {returncode})"
-        if report.get("pending") or report.get("refused"):
-            return (f"still B3's reaper's children at its 10 s deadline: {report.get('pending')}; kills refused: "
-                    f"{report.get('refused')}")
-        return None
+        refused = report.get("refused") or {}
+        if report.get("no_children") is True:
+            return f"none of B3's reaper's children is left, but kills were refused: {refused}" if refused else None
+        named, unreadable = report.get("pending") or [], report.get("unreadable") or {}
+        return ("still B3's reaper's children at its 10 s deadline (its wait answered no ECHILD): "
+                + (f"{named}" if named else "none that /proc named")
+                + (f"; /proc entries it could not read: {unreadable}" if unreadable else "")
+                + f"; kills refused: {refused}")
 
     def b3_run(self) -> tuple[dict, str | None, dict, str]:
         """B3's case run under its reaper: (its last report, why it stalled or None, the reaper's report, its
