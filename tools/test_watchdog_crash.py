@@ -601,6 +601,21 @@ After GPT's forty-eighth review of #179 (test code only):
     reaped the child with 0, so that check makes no call: the pipe's read, which CPython retries on EINTR, held the
     case to case()'s 120 s timeout under a made-up EINTR, an error where B3 should skip (P2). The parent's fixture no
     longer has a pipe whose blocking mode it did not check (P3); it requires the read to follow a reap of a clean exit
+
+After the owner's decision of 2026-12-09 on B3's scope, after a brainstorm with GPT (test code only):
+  - B3's preflight has two kinds of answer: an identified unavailable prerequisite (a refusal with an errno from a
+    named call, or the asking child ended by SIGSYS) skips B3, or fails it with HOLDSHORT_REQUIRE_SECCOMP=1; an
+    inconclusive one (no acknowledgement, the budget spent, an unexpected exit, signal or answer) fails B3, saying
+    what was seen. A missing acknowledgement skipped B3 since GPT's forty-seventh review, and so did a crash of the
+    asking child before its closes (status 3)
+  - B3 decides in one place (b3_decision): an observed trap-control failure, then an observed cleanup failure, fail
+    B3 whatever came after; a stall or an inconclusive preflight fails it next; only then does an unavailable
+    prerequisite skip it. The case prints what it has seen after its trap probe and after the timeout's cleanup, and
+    B3 decides on that last report when case()'s 120 s timeout ends the case
+  - B3's runner is a subreaper while its case runs, and kills and reaps what the case left running once case()
+    returns (b3_sweep): the asking child, held by made-up answers after its wait answered ECHILD, ran on after B3
+    returned
+  - B3's docstring states the boundary in GPT's wording
 """
 from __future__ import annotations
 
