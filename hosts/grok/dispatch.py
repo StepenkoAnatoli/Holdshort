@@ -1094,7 +1094,8 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
                     status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False) -> bool:
     """Append the dispatch's terminal outcome under both locks, flushed, then its commit marker once that flush
     succeeded (see Job identity and resolution, COMMITTED_LINE_BYTES): True when it is recorded and committed (now, or
-    the same record before). An outcome found without its marker is never committed later: False. "closed" closes the authorization for good, so it can never be
+    the same record before). An outcome found without its marker is never committed later: False. "closed" closes the
+    authorization for good, so it can never be
     consumed: the child that consumed it (consumed_here) may close it when it refuses before sending; any other caller
     (the parent) only one that no child consumed, since a consuming child may have sent. Any other class needs the
     consumption. False when another outcome is recorded, a consuming child may have sent, or the pair no longer has the
@@ -1182,6 +1183,10 @@ CLOSED_BEFORE_SEND = 6
 RESPONSE_UNVERIFIED = 7  # a complete response that fails local verification, or one cut at its token limit
 SEND_UNRESOLVED = 5  # anything else after the consumption: the request may have reached the endpoint
 META_FILE = "response-meta.json"
+# The child's completion signal (GPT on 31ce96a, F2): written only after response.json, response-meta.json and their
+# directory were all flushed, holding both files' sha256; the parent records an outcome only when it is there and
+# matches. Files that look complete without it prove nothing about their publication.
+EVIDENCE_FILE = "response-evidence.json"
 
 
 def classify(meta: dict, data: bytes):
@@ -1295,9 +1300,13 @@ def send_child(argv) -> int:
         meta["error"] = f"{type(exc).__name__}: {exc}"[:REFUSAL_REASON_MAX]
     meta["received"], meta["sha256"] = len(data), _sha(data)
     cls, _ = classify(meta, data)
-    try:  # the evidence first, flushed with its directory; the parent records the outcome from it (Job identity)
+    try:  # the evidence first, flushed with its directory, then its completion signal (Job identity, EVIDENCE_FILE)
+        meta_bytes = json.dumps(meta).encode("utf-8")
         _write_private(auth_path.parent / "response.json", data)
-        _write_private(auth_path.parent / META_FILE, json.dumps(meta).encode("utf-8"))
+        _write_private(auth_path.parent / META_FILE, meta_bytes)
+        _sync_dir(auth_path.parent)
+        _write_private(auth_path.parent / EVIDENCE_FILE,
+                       json.dumps({"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}).encode("utf-8"))
         _sync_dir(auth_path.parent)
     except OSError:
         return SEND_UNRESOLVED
@@ -1381,11 +1390,17 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         return rc or SEND_UNRESOLVED
     try:
         data = _read_private(auth.parent / "response.json", RESPONSE_MAX_BYTES + 1)
-        meta = json.loads(_read_private(auth.parent / META_FILE, 64 * 1024).decode("utf-8"))
+        meta_bytes = _read_private(auth.parent / META_FILE, 64 * 1024)
+        if not os.path.lexists(auth.parent / EVIDENCE_FILE):
+            raise ValueError("the child did not finish publishing it (no completion signal)")
+        signal = json.loads(_read_private(auth.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+        if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
+            raise ValueError("the response files do not match the child's completion signal")
+        meta = json.loads(meta_bytes.decode("utf-8"))
         if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
             raise ValueError("the response does not match its metadata")
         cls, why = classify(meta, data)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         cls, why = None, f"no readable response artifact ({exc})"
     if cls is not None:
         try:

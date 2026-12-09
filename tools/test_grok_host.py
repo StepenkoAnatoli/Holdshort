@@ -3947,6 +3947,10 @@ def consume(*a, **k):
             time.sleep(0.05)
     return r
 d._consume = consume
+if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
+    def no_flush(path):
+        raise OSError(5, "Input/output error")
+    d._sync_dir = no_flush
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
     d._file_shas = lambda args: ("0" * 64, "0" * 64)
 if mode == "refuse-close-fails":
@@ -4644,6 +4648,29 @@ sys.exit(d.main(rest))
         data = json.dumps({"mock": True, "choices": [ok]}).encode()  # control: one clean choice is complete
         self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
                                      "error": None}, data)[0], "completed")
+
+    def test_q51_response_files_whose_publication_failed_record_no_outcome(self):
+        # GPT on 31ce96a, F2: the child wrote both response files, then the flush of their directory failed, and it
+        # exited SEND_UNRESOLVED; the parent read the complete-looking files, recorded "completed" and exited 0
+        self.ledger = self.dir / "q51-ledger.txt"
+        url, posts, _ = self.outcome_server()
+        brief = self.fix / "brief-general.json"
+        first, policy = self.repair_decision(brief, "q51-original")
+        t, rc, out = self.scripted_parent("q51", brief, first, policy, "q51-state", "fail-dir-flush", url=url)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(posts()), 1)
+        (priv,) = (self.dir / "q51-state").glob("dispatch-*")
+        self.assertTrue((priv / "response.json").exists() and (priv / "response-meta.json").exists())
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("the outcome is unknown", out)
+        self.assertNotIn("Response (MOCK)", out)
+        v = self.ledger_view()
+        self.assertEqual((v.outcomes, v.uncommitted, v.unresolved), ({}, [], ["general-task"]))
+        self.assertIn("outcome unknown", self.watchdog_view("q51-state")["terminal"])
+        second, policy2 = self.repair_decision(brief, "q51-repair")
+        p = self.run_dispatch(brief, second, policy2, url, "q51-fresh")
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertEqual(len(posts()), 1)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
