@@ -217,6 +217,39 @@ def emission_problem(declared: str, raw: bytes, held=None):
     return None
 
 
+def incomplete_emission_problem(declared: dict, raw: bytes):
+    """Why IncompleteMock's server did not emit the reply its arguments declared (None when it did): a 200 framed by
+    one Content-Length, a MOCK document with one choice, and each declared shape seen in the body (finish_reason, or the
+    given choice whole; the given model, or a non-empty one otherwise; every extra member). A valid declaration ("stop",
+    no shape) must emit exactly that: finish_reason "stop" and no extra member."""
+    parsed = parse_http(raw)
+    if parsed is None:
+        return "no response was sent"
+    status, headers, body = parsed
+    lengths = [v for k, v in headers if k == "content-length"]
+    if status != 200 or lengths != [str(len(body))]:
+        return f"status {status}, Content-Length {lengths} for {len(body)} bytes"
+    doc = json.loads(body)
+    choices = doc.get("choices")
+    if not (isinstance(choices, list) and len(choices) == 1):
+        return f"choices {choices!r}"
+    if declared["choice"] is not None:
+        if choices[0] != declared["choice"]:
+            return f"choice {choices[0]!r} where {declared['choice']!r} was declared"
+    elif choices[0].get("finish_reason") != declared["finish"]:
+        return f"finish_reason {choices[0].get('finish_reason')!r} where {declared['finish']!r} was declared"
+    if declared["model"] is not None and doc.get("model") != declared["model"]:
+        return f"model {doc.get('model')!r} where {declared['model']!r} was declared"
+    if declared["model"] is None and not doc.get("model"):
+        return "no model where the requested one was declared"
+    for k, v in (declared["extra"] or {}).items():
+        if doc.get(k) != v:
+            return f"{k} {doc.get(k)!r} where {v!r} was declared"
+    if declared["extra"] is None and doc.get("mock") is not True:
+        return "not marked MOCK"
+    return None
+
+
 class Pause:
     """A pause the test controls (GPT on 8f6150e, F4). The paused side calls hold(), the act: it signals its entry,
     then waits for release(). The other side waits for entered() before it goes on, and releases it afterwards.
@@ -1567,27 +1600,56 @@ class IncompleteMock(Dispatch):
     """Owner decision: a reply with finish_reason "length" is INCOMPLETE in mock mode too (exit 7)."""
 
     def serve(self, finish, model=None, choice=None, extra=None):
+        """A loopback server answering every POST with the scenario declared by the arguments: the valid "stop" reply
+        naming the requested model, or that reply shaped by finish, model, choice and extra (a fault). What it emits is
+        checked against the declaration after each dispatch (incomplete_emission_problem), as #185's servers are."""
         import http.server
         import threading
+        spec = {"finish": finish, "model": model, "choice": choice, "extra": extra}
+        faulty = (finish, model, choice, extra) != ("stop", None, None, None)
 
-        class Handler(http.server.BaseHTTPRequestHandler):
+        def shaped(reply):
+            one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
+            return {**reply, "model": model if model is not None else reply["model"], "choices": [one], **(extra or {})}
+
+        class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site incomplete_mock/server owned
             def log_message(self, *a):
                 pass
 
+            def reply(self, doc):
+                body = json.dumps(doc).encode()
+                self.send_response(200)  # no-act: the reply helper; each scenario is shaped where it is sent
+                self.send_header("Content-Length", str(len(body)))  # no-act: the reply helper
+                self.end_headers()  # no-act: the reply helper
+                self.wfile.write(body)  # no-act: the reply helper
+
             def do_POST(self):
-                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
-                body = json.dumps({"mock": True, "model": model if model is not None else req.get("model"),
-                                   "choices": [one], **(extra or {})}).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
+                self.declared = spec  # no-act: the scenario declared for this request
+                valid = {"mock": True, "model": req.get("model"), "choices": [
+                    {"finish_reason": "stop", "message": {"content": "MOCK cut"}}]}
+                if faulty:
+                    self.reply(shaped(valid))  # act incomplete-mock/shape shape -> self.reply(valid) || self.close_connection = True
+                else:
+                    self.reply(valid)  # no-act: the valid reply of a fault-free run
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
+        self.__dict__.setdefault("_served", []).append(srv)
         return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def dispatch(self, *a, **k):
+        """Dispatch, then check that every response a serve() server emitted is the scenario its arguments declared
+        (an AssertionError where the test reads the result, as #185's ServerLog does)."""
+        out = super().dispatch(*a, **k)
+        served, self._served = self.__dict__.get("_served", []), []  # each server is checked once, after its dispatch
+        for srv in served:
+            for declared, raw, _ in getattr(srv, "emitted", []):
+                problem = incomplete_emission_problem(declared, raw)
+                if problem:
+                    raise AssertionError(f"the test server's response for {declared!r}: {problem}")
+        return out
 
     def test_i1_a_length_cut_mock_reply_is_incomplete(self):
         brief = self.fix / "brief-general.json"
@@ -4737,7 +4799,7 @@ sys.exit(rc)
                 sup = m.supervise
                 m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(recorder), str(exits), cmd[0], str(script),  # site scripted_parent/supervise act
                                                         str(DISPATCH), mode, *cmd[2:]], *a, **k)
-                m._scripted_child = True
+                m._scripted_child = True  # site scripted_parent/once owned
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(decision), "--base-url",
                 url or self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / state)]
@@ -6381,12 +6443,12 @@ class BreakTest3d215f8(IncompleteMock):
 
         def wrapped(cmd, task_id, state, timeout=30, **kw):  # #185: repair_exit_codes=
             if refuse["on"]:
-                pol.write_bytes(good + b"\n ")  # the child's file check fails: it refuses before sending
+                pol.write_bytes(good + b"\n ")  # the child's file check fails: it refuses before sending  # act h7/policy write
             try:
                 return orig(cmd, task_id, state, timeout, **kw)
             finally:
-                pol.write_bytes(good)
-        route.supervise = wrapped
+                pol.write_bytes(good)  # no-act: restores the test's own policy file
+        route.supervise = wrapped  # site h7/supervise act
         st = self.dir / "st7"
         got = []
         for i, on in enumerate((True, True, False)):
