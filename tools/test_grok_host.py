@@ -4204,9 +4204,6 @@ def fired(what):  # each scripted fault is recorded as it fires, before it acts 
 real_consume = d._consume
 def consume(*a, **k):
     r = real_consume(*a, **k)
-    if r is None and mode == "kill-after-consume":
-        fired("SIGKILL after the consumption")
-        os.kill(os.getpid(), signal.SIGKILL)
     if r is None and mode.startswith("pause-after-consume:"):
         fired("paused after the consumption")
         release = mode.split(":", 1)[1]
@@ -4259,10 +4256,25 @@ if mode == "refuse-close-fails":
 sys.exit(d.main(rest))
 """
 
+    # mode: (the faults it records, in order; the child's exit, as the supervisor records it)
+    SCRIPTED_FAULTS = {
+        "refuse": (["inputs changed"], 6),
+        "refuse-close-fails": (["inputs changed", "closure failed"], 3),
+        "refuse-then-stop": (["inputs changed", "SIGKILL before the refusal note"], -9),
+        "fail-dir-flush": (["directory flush failed"], 5),
+        "fail-final-dir-flush": (["final directory flush failed"], 0),
+        "marker-write-fails": (["completion signal fault"], 5),
+        "marker-flush-fails": (["completion signal fault"], 0),
+        "marker-torn": (["completion signal fault"], 5),
+        "kill-after-response": (["SIGKILL after the response"], -9),
+    }
+
     def scripted_parent(self, label: str, brief: Path, decision: Path, policy: Path, state: str, mode: str,
                         url: str | None = None):
         """The real parent, the real supervisor (opted in) and a child scripted by mode: (t, rc, stdout). The mode's
-        fault must have fired in this run: self.fired holds what it recorded (GPT on 5a92f77, F2)."""
+        faults must have fired in this run, exactly in order (self.fired holds what they recorded; GPT on 5a92f77 and
+        735800d, F2), and the child must have ended as that fault ends it, by the supervisor's own record of its exit
+        (a SIGKILL proven by -9, never by the marker logged before it)."""
         from unittest import mock
         script = self.dir / "scripted-child.py"
         if not script.exists():
@@ -4282,8 +4294,17 @@ sys.exit(d.main(rest))
                 url or self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / state)]
         result = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
         self.fired = log.read_text().splitlines() if log.exists() else []
-        self.assertTrue(any(line.startswith(mode + " ") for line in self.fired),
-                        f"the scripted fault {mode!r} never fired: {self.fired}")
+        faults, exit_code = self.SCRIPTED_FAULTS[mode]
+        self.assertEqual(self.fired, [f"{mode} {what}" for what in faults], f"the scripted faults of {mode!r}")
+        wd = self.watchdog_view(state)
+        if exit_code == 0:
+            self.assertEqual(wd["last"], "success", wd)
+        elif exit_code in (6, 7):  # a repairable exit: the supervisor's repair policy decided, never "the command
+            # exited N", which it records for every other failure
+            self.assertEqual(wd["last"], "failed", wd)
+            self.assertNotIn("the command exited", wd["terminal"] or "", wd)
+        else:
+            self.assertIn(f"the command exited {exit_code},", wd["terminal"] or "", wd)
         return result
 
     def repair_decision(self, brief: Path, name: str, base: Path | None = None) -> tuple[Path, Path]:
