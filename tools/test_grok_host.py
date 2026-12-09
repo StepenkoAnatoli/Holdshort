@@ -2862,6 +2862,7 @@ class OwnerDecisions46fa979(BreakTest46fa979):
         with mock.patch.object(D, "_ledger_scan", scan):
             # the locked file still holds h_old: a replay is refused
             self.assertFalse(D._reserve(ledger, h_old, tj(h_old)))
+        self.assertTrue(rotated.exists(), "the ledger was rotated inside both locks")  # the act's witness (F5)
         self.assertEqual(reservations(rotated), [h_old])
         self.assertEqual(ledger.read_text(), "")  # nothing went into the file now at the path
         os.unlink(ledger)
@@ -3152,18 +3153,20 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             return subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
                                   capture_output=True, text=True, timeout=60)
         # both files moved aside between a reservation and its issuance: a new pair starts afresh; the old
-        # reservation is never issued in it
-        L = self.dir / "q10-both.txt"
-        g1 = D._reserve(L, h, tj(h))
-        aside(L, L.with_name(L.name + ".auth"))
-        g2 = D._reserve(L, h, tj(h))
-        self.assertTrue(g1 and g2 and g1 != g2)
-        with self.assertRaisesRegex(OSError, "changed since decision .* was reserved"):
-            issue(L, "both-old", g1)
-        self.assertEqual(issued("both-old"), [])
-        new = issue(L, "both-new", g2)
-        self.assertEqual(child(new).returncode, 0)
-        self.assertEqual(len(self.mock.requests()), 1)
+        # reservation is never issued in it (each part a subTest of its own, so each fails on its own: GPT on 8f6150e,
+        # F5)
+        with self.subTest("both, before the issuance"):
+            L = self.dir / "q10-both.txt"
+            g1 = D._reserve(L, h, tj(h))
+            aside(L, L.with_name(L.name + ".auth"))
+            g2 = D._reserve(L, h, tj(h))
+            self.assertTrue(g1 and g2 and g1 != g2)
+            with self.assertRaisesRegex(OSError, "changed since decision .* was reserved"):
+                issue(L, "both-old", g1)
+            self.assertEqual(issued("both-old"), [])
+            new = issue(L, "both-new", g2)
+            self.assertEqual(child(new).returncode, 0)
+            self.assertEqual(len(self.mock.requests()), 1)
         # one file moved aside alone, between a reservation and its issuance: nothing is issued, and no other decision
         # is admitted into the half pair
         for which in ("auth ledger", "ledger"):
@@ -3186,27 +3189,30 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 aside(*((A,) if which == "auth ledger" else (L, A)))
                 if which == "both":
                     D._reserve(L, other, tj(other))  # a new pair at the old names
+                before = len(self.mock.requests())
                 p = child(auth)
                 self.assertEqual(p.returncode, 3, p.stderr)
                 self.assertIn("nothing sent", p.stderr)
-        self.assertEqual(len(self.mock.requests()), 1)
+                self.assertEqual(len(self.mock.requests()), before)
         # the one-dispatch capacity bound, with distinct decisions: the second is refused, also into a half pair;
         # the admitted one issues and is consumed within the bound
-        L = self.dir / "q10-full.txt"
-        A = L.with_name(L.name + ".auth")
-        with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370):
-            g = D._reserve(L, h, tj(h))
-            with self.assertRaisesRegex(OSError, "is full for new dispatches"):
-                D._reserve(L, other, tj(other))
-            aside(L)
-            with self.assertRaisesRegex(OSError, "not a complete pair"):
-                D._reserve(L, other, tj(other))
-            self.assertFalse(os.path.lexists(L))  # the refusal creates nothing (GPT on bd4bff0, F8)
-            os.rename(L.with_name(L.name + ".old"), L)
-            auth = issue(L, "full", g)
-            doc = json.loads(auth.read_bytes())
-            self.assertIsNone(D._consume(L, g, doc["nonce"], h, D._sha(auth.read_bytes())))
-        self.assertEqual(A.stat().st_size, len(GEN_LINE) + 170 + 42)  # within the bound, its outcome's room kept
+        with self.subTest("the capacity bound"):
+            L = self.dir / "q10-full.txt"
+            A = L.with_name(L.name + ".auth")
+            with mock.patch.object(D, "LEDGER_MAX_BYTES", len(GEN_LINE) + 170 + 42 + 370):
+                g = D._reserve(L, h, tj(h))
+                with self.assertRaisesRegex(OSError, "is full for new dispatches"):
+                    D._reserve(L, other, tj(other))
+                aside(L)
+                with self.assertRaisesRegex(OSError, "not a complete pair"):
+                    D._reserve(L, other, tj(other))
+                self.assertFalse(os.path.lexists(L))  # the refusal creates nothing (GPT on bd4bff0, F8)
+                self.assertTrue(os.path.lexists(L.with_name(L.name + ".old")))  # moved aside, to be put back
+                os.rename(L.with_name(L.name + ".old"), L)
+                auth = issue(L, "full", g)
+                doc = json.loads(auth.read_bytes())
+                self.assertIsNone(D._consume(L, g, doc["nonce"], h, D._sha(auth.read_bytes())))
+            self.assertEqual(A.stat().st_size, len(GEN_LINE) + 170 + 42)  # within the bound, its outcome's room kept
 
     def test_q11_two_ledger_pairs_with_their_roles_reversed_do_not_deadlock(self):
         # GPT on 26570ad, 3: two configurations can name the same two files with the ledger and auth ledger roles
@@ -4248,7 +4254,8 @@ def consume(*a, **k):
         while not os.path.exists(release):  # act-block pause-after-consume/pause pause
             time.sleep(0.05)  # act-end pause-after-consume/pause
     return r
-d._consume = consume
+if mode.startswith("pause-after-consume:"):
+    d._consume = consume
 if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
     def no_flush(path):
         fired("directory flush failed")
@@ -4274,8 +4281,15 @@ if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the c
             real_write(path, data)  # act marker-flush-fails/write write
         else:
             real_write(path, data[: len(data) // 2])  # act marker-torn/write write
-        raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise
+        raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise -> return None
     d._write_private = observed("_write_private", write)
+if mode == "kill-after-response":  # the child is killed after it received the response, before its artifact
+    def kill_at_response(path, data):
+        if path.name == "response.json":
+            fired("SIGKILL after the response")
+            os.kill(os.getpid(), signal.SIGKILL)  # act kill-after-response/kill kill
+        return real_write(path, data)
+    d._write_private = kill_at_response
 real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
 def changed_inputs(args):
     fired("inputs changed")
@@ -4789,18 +4803,6 @@ sys.exit(d.main(rest))
         # killed after the artifact was saved, before the completion record (1 -> 1, blocked); the parent killed after
         # the completion record was made durable, before it reported (1 -> 2: a fresh decision is admitted)
         brief = self.fix / "brief-general.json"
-        script = self.dir / "scripted-child.py"
-        script.write_text(self.CHILD_SCRIPT.replace(
-            'if mode in ("refuse", "refuse-close-fails"):',
-            'if mode == "kill-after-response":\n'
-            '    real_write = d._write_private\n'
-            '    def write(path, data):\n'
-            '        if path.name == "response.json":\n'
-            '            fired("SIGKILL after the response")\n'
-            '            os.kill(os.getpid(), signal.SIGKILL)\n'  # act q42/kill-after-response kill -> '            pass\n'
-            '        return real_write(path, data)\n'
-            '    d._write_private = write\n'
-            'if mode in ("refuse", "refuse-close-fails"):'))
         for n, (label, sends_after) in enumerate((("child killed after the response", 1),
                                                    ("parent killed before completion", 1),
                                                    ("parent killed after completion", 2))):
@@ -4886,7 +4888,7 @@ sys.exit(d.main(rest))
         def written_then_flush_fails(path, line, fd):
             if line.startswith("outcome ") and " closed " not in line:
                 os.write(fd, (line + "\n").encode())  # act q44/flush-write write
-                raise OSError(5, "Input/output error")  # act q44/flush-raise raise
+                raise OSError(5, "Input/output error")  # act q44/flush-raise raise -> return None
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-flush-state")]
@@ -4915,7 +4917,7 @@ sys.exit(d.main(rest))
         def marker_flush_fails(path, line, fd):
             if line.startswith("committed "):
                 os.write(fd, (line + "\n").encode())  # act q44/marker-write write
-                raise OSError(5, "Input/output error")  # act q44/marker-raise raise
+                raise OSError(5, "Input/output error")  # act q44/marker-raise raise -> return None
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-marker-state")]
@@ -4942,7 +4944,7 @@ sys.exit(d.main(rest))
         def closed_marker_fails(path, line, fd):
             if line.startswith("committed "):
                 os.write(fd, (line + "\n").encode())  # act q44/closed-marker-write write
-                raise OSError(5, "Input/output error")  # act q44/closed-marker-raise raise
+                raise OSError(5, "Input/output error")  # act q44/closed-marker-raise raise -> return None
             return real(path, line, fd)
 
         def closed_not_written(path, line, fd):
@@ -4953,7 +4955,7 @@ sys.exit(d.main(rest))
         def closed_flush_fails(path, line, fd):
             if line.startswith("outcome ") and " closed " in line:
                 os.write(fd, (line + "\n").encode())  # act q44/closed-flush-write write
-                raise OSError(5, "Input/output error")  # act q44/closed-flush-raise raise
+                raise OSError(5, "Input/output error")  # act q44/closed-flush-raise raise -> return None
             return real(path, line, fd)
         for n, (fault, admitted) in enumerate(((closed_marker_fails, True), (closed_not_written, False),
                                                (closed_flush_fails, False))):
@@ -5348,8 +5350,8 @@ sys.exit(d.main(rest))
                 if mode == "marker-write-fails":
                     self.assertEqual(found, [])
                 else:
-                    (signal_file,) = found
-                    data = signal_file.read_bytes()
+                    self.assertEqual(len(found), 1, found)
+                    data = found[0].read_bytes()
                     if mode == "marker-torn":
                         self.assertTrue(data)
                         with self.assertRaises(ValueError):
@@ -5407,7 +5409,7 @@ sys.exit(d.main(rest))
         def marker_flush_fails(path, line, fd):
             if line.startswith("committed "):
                 os.write(fd, (line + "\n").encode())  # act q56/marker-write write
-                raise OSError(5, "Input/output error")  # act q56/marker-raise raise
+                raise OSError(5, "Input/output error")  # act q56/marker-raise raise -> return None
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy2), "--decision", str(second), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-state")]
@@ -5439,7 +5441,7 @@ sys.exit(d.main(rest))
             if line.startswith("committed "):
                 failed.append(line)
                 os.write(fd, (line + "\n").encode())  # act q56/unreadable-marker-write write
-                raise OSError(5, "Input/output error")  # act q56/unreadable-marker-raise raise
+                raise OSError(5, "Input/output error")  # act q56/unreadable-marker-raise raise -> return None
             return real_append(path, line, fd)
 
         def read_pair(*a, **k):
@@ -5489,7 +5491,7 @@ sys.exit(d.main(rest))
                 def no_child(cmd, *a, **k):  # the supervisor runs no child; the hand-off file is replaced meanwhile
                     auth = Path(cmd[-1])
                     target = auth.parent / (D.REFUSAL_FILE if name == "child-refusal.json" else name)
-                    if target.exists():  # act-block q57/replace replace
+                    if target.exists():  # act-block q57/replace composite
                         target.unlink()
                     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     os.write(fd, data)  # act q57/write write
@@ -5564,7 +5566,7 @@ sys.exit(d.main(rest))
 
         def verify_then_replace(path):
             r = real(path)
-            path.unlink()  # act-block refuse_after_consumption_with/replace replace
+            path.unlink()  # act-block refuse_after_consumption_with/replace composite
             if replacement is not None:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.write(fd, replacement)  # act refuse_after_consumption_with/write write
@@ -5662,7 +5664,7 @@ sys.exit(d.main(rest))
                             "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
                             "removed, the pair moved aside": None}[label]
                     declared.append(data)
-                    path.unlink()  # act-block q60/replace replace
+                    path.unlink()  # act-block q60/replace composite
                     if data is not None:
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         os.write(fd, data)  # act q60/write write
@@ -5828,13 +5830,13 @@ sys.exit(d.main(rest))
         def closure_flush_fails(path, line, fd):  # the child's closure is written, its flush fails: no marker
             if line.startswith("outcome ") and " closed " in line:
                 os.write(fd, (line + "\n").encode())  # act q62/closure-write write
-                raise OSError(5, "Input/output error")  # act q62/closure-raise raise
+                raise OSError(5, "Input/output error")  # act q62/closure-raise raise -> return None
             return real_append(path, line, fd)
 
         def verify_then_change(path):
             r = real_verify(path)
             original = path.read_bytes()
-            path.unlink()  # act-block q62/replace replace
+            path.unlink()  # act-block q62/replace composite
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, original + b" ")  # act q62/write write
             os.close(fd)  # act-end q62/replace
