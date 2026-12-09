@@ -1771,16 +1771,22 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         nearest living ancestor that is a subreaper); this case becomes a subreaper only for the cleanup it checks, once
         its own children are reaped (the break test of 29e724b, H5: it said "only a PID namespace or a cgroup").
         A policy that answers a call CPython retries with a made-up EINTR (waitid, read: PEP 475) makes that call spin:
-        the case then ends at case()'s 120 s timeout, and B3 with an error, never a pass (the break test of 360fb6d,
-        H3). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and 5 s more,
-        so there it is a skip; a child whose kill is refused, or not seen to take effect, or whose wait answers a
-        made-up ECHILD, may run on, and the skip says so (GPT's forty-first review; the break test of e1f3223, H4). A
-        policy that ends its caller (SIGSYS from SECCOMP_RET_TRAP, or a kill) on any other call this case makes ends
-        the case too, as one on kill(2) does, and B3 fails (-31), never passes: waitid matched by its number alone,
-        which the case first makes to see the control end (only a policy on waitid with P_ALL reaches the preflight,
-        which asks that call in a child and skips), and the fork of that child (the break test of e9c2101, H1 and H2:
-        they said only kill(2)). A fork of that child answered with a made-up 0, which starts no child, is a skip too
-        (the break test of e1f3223, H3). That child's exit 0 counts only with a byte it sets, once waitid has
+        the case then ends at case()'s 120 s timeout, and B3 fails as inconclusive, after any trap-control or cleanup
+        failure the case reported before that stall, never passes (the break test of 360fb6d, H3; the owner's decision
+        of 2026-12-09). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and
+        5 s more. That preflight skips B3 only on an identified unavailable prerequisite (a refusal with an errno from
+        a named call, or the child ended by SIGSYS, a seccomp trap's); an inconclusive one (no acknowledgement, the
+        budget spent, an unexpected exit, signal or answer) fails B3 and says what was seen (the owner's decision of
+        2026-12-09, after a brainstorm with GPT). A child whose kill is refused, or not seen to take effect, or whose
+        wait answers a made-up ECHILD, may run on past this case: B3's runner, a subreaper while the case runs, gets
+        back what the case leaves running and kills and reaps it once case() returns (GPT's forty-first review; the
+        break test of e1f3223, H4; it ran on after B3 returned). A policy that ends its caller (SIGSYS from
+        SECCOMP_RET_TRAP, or a kill) on any other call this case makes ends the case too, as one on kill(2) does, and
+        B3 fails (-31), never passes: waitid matched by its number alone, which the case first makes to see the
+        control end (only a policy on waitid with P_ALL reaches the preflight, which asks that call in a child), and
+        the fork of that child (the break test of e9c2101, H1 and H2: they said only kill(2)). A fork of that child
+        answered with a made-up 0, which starts no child, fails B3 as inconclusive (the break test of e1f3223, H3).
+        That child's exit 0 counts only with a byte it sets, once waitid has
         returned, in a page it shares with the case, which the case reads from memory after reaping it, with no call
         that a policy could hold (GPT's forty-seventh review: an at-fork hook that ended it with 0 before it asked
         passed the preflight; GPT's forty-eighth review: a pipe's read, retried on a made-up EINTR, held the case to
@@ -2202,6 +2208,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     out["trap_works"] = marker == "opened" and rc == -signal.SIGSYS
     out["trap_probe"] = {"marker": marker, "output": opened.strip()[-200:], "returncode": rc,
                          "stderr": probe_err.strip()[-200:], "cut": cut}
+    print(json.dumps(out), flush=True)  # what the probe showed, reported now: a later step that stalls the case until
+    # case()'s timeout cannot hide it (the owner's decision of 2026-12-09, after a brainstorm with GPT)
     if refused is not None:
         # The probe ended, but its group is not shown empty (its kill refused, or a live process left in it): what it
         # left may run on, so B3 cannot show that its own children are gone, and the cleanup under test does not run
@@ -2228,7 +2236,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # asks itself: both of its children are reaped, and a child it has that has ended (a startup hook's, say) is reaped
     # here, as the cleanup reaps one, before "no child" (ECHILD) is required; such a child made B3 skip where the
     # cleanup would have reaped it and verified (the break test of 360fb6d, H4)
-    def ask_in_child(limit=5):  # why waitid with P_ALL cannot be asked here, from how a child asking it ends, or None
+    def ask_in_child(limit=5):  # ("unavailable" or "inconclusive", why) from how a child asking waitid ends, or None
+        # Two kinds of answer (the owner's decision of 2026-12-09, after a brainstorm with GPT): an identified
+        # prerequisite unavailable, a refusal with an errno from a named call or the asker ended by SIGSYS (a seccomp
+        # trap), skips B3, or fails it with HOLDSHORT_REQUIRE_SECCOMP=1; an inconclusive preflight (no acknowledgement,
+        # the budget spent with no explanation, an unexpected exit, signal or answer) fails B3 and says what was seen.
+        # A missing acknowledgement establishes nothing: a typo that crashed the asker would otherwise skip B3 on every
+        # run (it skipped since GPT's forty-seventh review)
         # The asker has no child, so its call returns at once. It closes case()'s pipes before any call that can hold
         # it: one that could not be ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then
         # SIGKILL and LIMIT seconds more to be seen ended; a refused kill, or one not seen to take effect, is reported,
@@ -2256,7 +2270,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         try:
             ack = mmap.mmap(-1, 1)  # MAP_SHARED | MAP_ANONYMOUS, readable and writable
         except OSError as e:
-            return f"the child that was to ask waitid with P_ALL could not be started (its acknowledgement page: {e!r})"
+            return ("unavailable", f"the child that was to ask waitid with P_ALL could not be started (its "
+                                   f"acknowledgement page: {e!r})")
 
         def done(why):  # the page unmapped here, on every way out of the case's side (mmap's close raises nothing)
             ack.close()
@@ -2265,12 +2280,12 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         try:
             asker = os.fork()
         except OSError as e:
-            return done(f"the child that was to ask waitid with P_ALL could not be started ({e!r})")
+            return done(("unavailable", f"the child that was to ask waitid with P_ALL could not be started ({e!r})"))
         if asker == 0 and os.getpid() == me:  # a made-up 0 from a fork that started no child: this is the case, which
             # does not run the child's branch; it did, closed case()'s pipes and ended with 0 and no result, and with
             # waitid with P_ALL trapped too, that call ended it (the break test of e1f3223, H3)
-            return done("the fork of the child that was to ask waitid with P_ALL answered 0 but started no child (this "
-                        "process's pid is unchanged)")
+            return done(("inconclusive", "the fork of the child that was to ask waitid with P_ALL answered 0 but "
+                                         "started no child (this process's pid is unchanged)"))
         if asker == 0:  # asks, and ends whatever the answer; how it ends, and its acknowledgement, count
             code = 3  # until stdout and stderr are shown closed
             try:
@@ -2324,18 +2339,20 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             if status is None:  # said of the child, not of its call, which it may not have reached: held at its
                 # fstat, it was said to be in waitid (the break test of e1f3223, H2)
                 why = ("the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, did not end "
-                       f"within {limit} s (as when a made-up EINTR, which CPython retries, holds its fstat or that "
-                       "call)")
+                       f"within {limit} s, with no acknowledgement before that deadline (as when a made-up EINTR, "
+                       "which CPython retries, holds its fstat or that call)")
                 try:
                     os.kill(asker, signal.SIGKILL)
                 except OSError as e:
-                    return done(f"{why}, and the kill of that child was refused ({e!r}): it may run on")
+                    return done(("inconclusive", f"{why}, and the kill of that child was refused ({e!r}): it may "
+                                                 "run on until B3's runner, a subreaper for this case, ends it"))
                 status = ended_by(limit)
                 if status is None:
-                    return done(f"{why}, and that child was not seen to end within {limit} s of SIGKILL: it may run "
-                                "on")
+                    return done(("inconclusive", f"{why}, and that child was not seen to end within {limit} s of "
+                                                 "SIGKILL: it may run on until B3's runner, a subreaper for this "
+                                                 "case, ends it"))
                 if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL:
-                    return done(why)
+                    return done(("inconclusive", why))
                 # it ended before SIGKILL reached it, and how it ended counts, as below: the status reaped after the
                 # kill was taken as the kill's, a normal end too (the break test of e9c2101, H3)
         except ChildProcessError as e:  # ECHILD: the asker is no longer this process's child, as when something else
@@ -2343,31 +2360,36 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # ECHILD was handled as a refusal, with a SIGKILL to that pid). A made-up ECHILD leaves an asker that may
             # run on, as a refused wait (below) does, and the reason says so; it has closed case()'s pipes before any
             # call that can hold it (the break test of e1f3223, H4: "only a refused wait" was said)
-            return done(f"how the child that was to ask waitid with P_ALL ended could not be seen (its wait answered "
-                        f"{e!r}: it is no longer this case's child, and its exit status is lost; if that answer was "
-                        "made up, the child may run on)")
+            return done(("inconclusive", f"how the child that was to ask waitid with P_ALL ended could not be seen "
+                                         f"(its wait answered {e!r}: it is no longer this case's child, and its exit "
+                                         "status is lost; if that answer was made up, it may run on until B3's "
+                                         "runner, a subreaper for this case, ends it)"))
         except OSError as e:  # the wait for the asker refused: how it ends cannot be seen
             try:
                 os.kill(asker, signal.SIGKILL)
             except OSError:
                 pass
-            return done(f"how the child that was to ask waitid with P_ALL ended could not be seen (its wait was "
-                        f"refused: {e!r}): it may run on")
+            return done(("unavailable", f"how the child that was to ask waitid with P_ALL ended could not be seen "
+                                        f"(its wait was refused: {e!r}): it may run on until B3's runner, a "
+                                        "subreaper for this case, ends it"))
         if os.WIFSIGNALED(status):  # at a call of its own: its closes, its fstat or waitid (it does not say which:
-            # "waitid ... ended the child" named one it may not have reached, GPT's forty-fourth review)
-            return done("the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, was ended by "
-                        f"signal {os.WTERMSIG(status)} during the preflight (at its closes, its fstat or that call)")
-        if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 3:
-            return done("the child that was to ask waitid with P_ALL was not shown to have closed its copies of "
-                        "case()'s stdout and stderr, so it did not ask")
+            # "waitid ... ended the child" named one it may not have reached, GPT's forty-fourth review); SIGSYS is a
+            # seccomp trap's, an identified policy, and any other signal an unexpected end
+            return done(("unavailable" if os.WTERMSIG(status) == signal.SIGSYS else "inconclusive",
+                         "the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, was ended by "
+                         f"signal {os.WTERMSIG(status)} during the preflight (at its closes, its fstat or that call)"))
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 3:  # inconclusive: a crash before its closes ends it so
+            return done(("inconclusive", "the child that was to ask waitid with P_ALL was not shown to have closed its "
+                                         "copies of case()'s stdout and stderr, so it did not ask"))
         if status != 0:  # only exit 0 shows it asked, and it sets no other code: an exit with 1 (an at-fork hook's,
             # before its closes) was taken as an ask, and the case's own waitid with P_ALL, trapped, then ended the case
             # (the break test of e1f3223, H1)
-            return done("the child that was to ask waitid with P_ALL did not end as one that asked (wait status "
-                        f"{status:#06x})")
+            return done(("inconclusive", "the child that was to ask waitid with P_ALL did not end as one that asked "
+                                         f"(wait status {status:#06x})"))
         if ack[0] != 1:  # exit 0 without its byte (read from memory, after the reap): as when an at-fork hook ended
             # it with 0 before it asked (GPT's forty-seventh review)
-            return done("the child that was to ask waitid with P_ALL ended with 0 without acknowledging that it asked")
+            return done(("inconclusive", "the child that was to ask waitid with P_ALL ended with 0 without "
+                                         "acknowledging that it asked"))
         return done(None)
 
     def no_child_left(reaps=100):  # why the case cannot show it has no child, or None; it reaps its ended children
@@ -2390,10 +2412,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if not he._become_subreaper():
         out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
     else:
-        why = ask_in_child() or no_child_left()
-        if why:
-            out["cleanup_unusable"] = why
-    if "cleanup_unusable" in out:
+        found = ask_in_child()  # an unavailable prerequisite skips B3; an inconclusive preflight fails it
+        if found:
+            out["cleanup_unusable" if found[0] == "unavailable" else "preflight_inconclusive"] = found[1]
+        else:
+            why = no_child_left()
+            if why:
+                out["cleanup_unusable"] = why
+    if "cleanup_unusable" in out or "preflight_inconclusive" in out:
         print(json.dumps(out))
         sys.exit(0)
     # The cleanup's commands get none of case()'s pipes: a `true` found first on PATH, in a directory a child could
@@ -2404,6 +2430,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     proc = subprocess.Popen(["true"], start_new_session=True, **quiet)
     proc.wait()  # the tree is empty when the cleanup runs
     out["timeout"] = he._terminate_posix(proc, 0.5)
+    print(json.dumps(out), flush=True)  # and so what the timeout's cleanup reported, before the exit's runs
     proc = subprocess.Popen(["true"], start_new_session=True, **quiet)
     proc.wait()
     out["exit"] = he._cleanup_after_exit(proc, 0.5)
@@ -2856,6 +2883,16 @@ class GroupIdReuse(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "seccomp and the subreaper are Linux")
     def test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left(self):
+        """On supported Linux, B3 demonstrates that pidfd_send_signal is trapped, then exercises both production cleanup
+        paths with nothing left to signal. Passing requires timeout cleanup to report verified and cleanup after exit to
+        report none-left. A missing acknowledgement cannot establish a prerequisite. An observed trap-control or
+        cleanup failure must remain visible even if a later step is inconclusive.
+
+        B3 skips on other platforms. On Linux, an identified unavailable prerequisite produces a skip with the observed
+        reason, or a failure when HOLDSHORT_REQUIRE_SECCOMP=1. Deliberate fault injection against the preflight may
+        instead produce FAIL, ERROR, or expiration of the outer case deadline. That allowance assumes a functioning
+        external runner and applies only to the preflight diagnostic."""
+        # (The owner's decision of 2026-12-09, after a brainstorm with GPT: the two paragraphs above are GPT's wording.)
         # This runner reads the case's result and decides B3, so it is made non-dumpable before the case starts, as the
         # case makes itself: tracing it then takes CAP_SYS_PTRACE. A child of the case, left in its session, traced the
         # runner (no Yama policy), rewrote the case's result on the runner's read, and B3 passed with it running (the
@@ -2896,11 +2933,26 @@ class GroupIdReuse(unittest.TestCase):
                 why = ("B3's runner cannot be shown non-dumpable: "
                        + (unknown or f"its /proc entries are owned by uid {owner}, not root, though PR_GET_DUMPABLE "
                                      "answered 0"))
+            # And a subreaper while its case runs: what the case leaves running when it ends comes back to this
+            # runner, which kills and reaps it once case() returns, outside any filter of the case's (b3_sweep). The
+            # asking child, held by made-up answers after its wait answered ECHILD, ran on after B3 returned (the
+            # owner's decision of 2026-12-09: a helper that runs on after the test returns stays a blocking finding)
+            elif libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+                why = f"B3's runner cannot become a subreaper for its case: {os.strerror(ctypes.get_errno())}"
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
             self.skipTest(why)
-        r = self.case("send-trapped")
+        before = set(self.b3_children())
+        try:
+            try:
+                r, stalled = self.case("send-trapped"), None
+            except subprocess.TimeoutExpired as e:  # the enforced outer bound: case() killed the case; what it
+                # reported before the stall is still decided on, and what it left is swept below
+                r, stalled = self.b3_last_report(e.stdout), "its case did not finish within case()'s 120 s"
+        finally:
+            left = self.b3_sweep(before)
+            libc.prctl(36, 0, 0, 0, 0)  # no subreaper after B3: later orphans go where they went before
         # B3's prerequisites: a Python with pidfd_send_signal and a working pidfd_open before the filter (the call
         # itself is not made there), a filter, and the filter shown in force (its probe child ends by SIGSYS). Each
         # one unmet skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job), as B1's first two do.
@@ -2925,14 +2977,185 @@ class GroupIdReuse(unittest.TestCase):
         # and B3 skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of
         # e7eff8b, H1 and H2). The two checks above still apply to what the probe showed before its session was found
         # not empty.
+        verdict, why = self.b3_decision(r, stalled)
+        if left:  # the case left processes running when it ended; they are killed and reaped now, and said so
+            if verdict is None:
+                verdict, why = "fail", f"B3's case left processes running when it ended: {left}: {r}"
+            else:
+                why = f"{why} (B3's runner killed and reaped what its case left running: {left})"
+        if verdict == "fail":
+            self.fail(why)
+        if verdict == "skip":
+            if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
+        # The case refuses before its first child where any of the next three does not hold: it is then unusable,
+        # and B3 skips above, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (since GPT's review of eac3c3f; before it,
+        # such a case failed B3 here, as the notes of GPT's twenty-fifth review and the break test of 71dbfc5 say).
+        # The asserts check what the case reported once more.
+        # B3's children cannot gain privileges (PR_SET_NO_NEW_PRIVS in force before the first): without it, a
+        # setuid-root member left by the control hid a child from the group's scan (GPT's twenty-fifth review)
+        self.assertIs(r.get("no_new_privs"), True, f"B3's children could gain privileges: {r}")
+        # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
+        # test of 71dbfc5, H8)
+        self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
+        # and seen so outside prctl: its /proc entries are root's, at any uid (GPT's thirty-first and thirty-second
+        # reviews)
+        self.assertEqual(r.get("proc_owner"), 0, f"B3's case's /proc entries are not root's: {r}")
+        # nor have it import a module they wrote: it imports none once they may run (the break test of 1cd1d18, H1)
+        self.assertIs(r.get("imports_closed"), True, f"B3's case could import a module its children wrote: {r}")
+        self.assertEqual(r["timeout"], ["verified", ""], r)
+        self.assertEqual(r["exit"], ["none-left", ""], r)
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_b3_runner_ends_what_its_case_leaves_running(self):
+        # B3's runner, a subreaper while its case runs, kills and reaps what the case left running when it ended
+        # (b3_sweep), and what that leaves in turn: the asking child, held by made-up answers after its wait answered
+        # ECHILD, ran on after B3 returned (the owner's decision of 2026-12-09: a helper that runs on after the test
+        # returns stays a blocking finding). Here a stand-in for the case leaves a shell with a child of its own
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0, os.strerror(ctypes.get_errno()))  # PR_SET_CHILD_SUBREAPER
+        before = set(self.b3_children())
+        try:
+            code = ("import subprocess\n"
+                    "p = subprocess.Popen(['sh', '-c', 'sleep 300 & echo $!; wait'], stdin=subprocess.DEVNULL, "
+                    "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)\n"
+                    "print(p.pid, p.stdout.readline().strip())\n")
+            shell, sleeper = map(int, subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                                     timeout=30).stdout.split())
+            self.assertIn(shell, self.b3_children(), "the shell the stand-in left was not given to this runner")
+            swept = self.b3_sweep(before)
+            self.assertEqual(sorted(int(entry.split()[0]) for entry in swept), sorted([shell, sleeper]), swept)
+            self.assertEqual([pid for pid in self.b3_children() if pid not in before], [], "not all reaped")
+            self.assertEqual(self.b3_sweep(before), [])  # nothing left: nothing swept
+        finally:
+            self.b3_sweep(before)
+            libc.prctl(36, 0, 0, 0, 0)
+
+    def test_b3_decision_keeps_what_was_seen_and_fails_an_inconclusive_preflight(self):
+        # B3's verdict on its case's report (b3_decision), in its order (the owner's decision of 2026-12-09, after a
+        # brainstorm with GPT): an observed trap-control failure, then an observed cleanup failure, fail B3 whatever
+        # came after either; a stall (case()'s timeout) or an inconclusive preflight fails it next, saying what was
+        # seen; only an identified unavailable prerequisite skips it. A missing acknowledgement skipped B3 since GPT's
+        # forty-seventh review. And a stalled case's last whole report is read from its output (b3_last_report)
+        sigsys = -int(signal.SIGSYS)
+        trapped = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": sigsys}}
+        went_through = {"trap_works": False, "trap_probe": {"marker": "opened", "returncode": 0}}
+        early = {"trap_works": False, "trap_probe": {"marker": "", "returncode": sigsys}}
+        passing = dict(trapped, timeout=["verified", ""], exit=["none-left", ""])
+        stall = "its case did not finish within case()'s 120 s"
+        self.assertEqual(self.b3_decision(passing), (None, None))
+        for seen, stalled, verdict, text in (
+                (went_through, stall, "fail", "succeeded under it"),  # seen, then a stall: still the failure seen
+                (dict(went_through, preflight_inconclusive="x"), None, "fail", "succeeded under it"),
+                (dict(went_through, cleanup_unusable="x"), None, "fail", "succeeded under it"),
+                (early, stall, "fail", "traps another call"),
+                (dict(trapped, timeout=["failed", "left"]), stall, "fail",
+                 "timeout cleanup reported ['failed', 'left']"),
+                (dict(passing, exit=["failed", "left"]), None, "fail", "exit cleanup reported ['failed', 'left']"),
+                (dict(trapped, timeout=["verified", ""]), stall, "fail", "B3 is inconclusive: its case did not finish"),
+                (trapped, stall, "fail", "B3 is inconclusive: its case did not finish"),
+                ({}, stall, "fail", "what it reported before: nothing"),
+                (dict(trapped, preflight_inconclusive="no acknowledgement"), None, "fail",
+                 "preflight is inconclusive, not an unmet prerequisite: no acknowledgement"),
+                (dict(trapped, cleanup_unusable="waitid refused"), None, "skip",
+                 "cannot run the cleanup B3 checks: waitid refused"),
+                ({"unusable": "no pidfds"}, None, "skip", "no pidfds")):
+            decided, why = self.b3_decision(seen, stalled)
+            self.assertEqual(decided, verdict, (seen, stalled, why))
+            self.assertIn(text, why, (seen, stalled))
+        # the last whole report: from bytes (as TimeoutExpired holds a run's output) or text, or none
+        first, second = json.dumps(trapped), json.dumps(dict(trapped, timeout=["verified", ""]))
+        self.assertEqual(self.b3_last_report(f'{first}\n{second}\n{{"exit": ['.encode()), json.loads(second))
+        self.assertEqual(self.b3_last_report(f"noise\n{first}\n"), trapped)
+        self.assertEqual(self.b3_last_report(None), {})
+        self.assertEqual(self.b3_last_report(b""), {})
+
+    @staticmethod
+    def b3_children() -> list[int]:
+        """This process's children, as /proc shows them (zombies included)."""
+        me, found = str(os.getpid()), []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat") as f:
+                    stat = f.read()
+            except OSError:
+                continue
+            if stat[stat.rindex(")") + 2:].split()[1] == me:  # the field after the state: the parent's pid
+                found.append(int(name))
+        return found
+
+    @classmethod
+    def b3_sweep(cls, before: set, seconds: float = 10.0) -> list[str]:
+        """Kill and reap the children this runner, a subreaper for B3's case, has gained since BEFORE (what the case
+        left running when it ended), and what they leave in turn, for at most SECONDS; each as "pid command". Each is
+        this runner's own unreaped child when it is signalled, so its pid cannot name another process."""
+        swept, deadline = [], time.monotonic() + seconds
+        while True:
+            new = [pid for pid in cls.b3_children() if pid not in before]
+            if not new or time.monotonic() >= deadline:
+                return swept + [f"{pid} (not reaped within {seconds} s)" for pid in new]
+            for pid in new:
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        what = f.read().replace(b"\0", b" ").decode(errors="replace").strip()[-120:]
+                except OSError:
+                    what = "?"
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:  # it has ended already
+                    pass
+                while True:  # its children, if any, come back to this runner as it ends: the next round's
+                    try:
+                        if os.waitpid(pid, os.WNOHANG)[0] or time.monotonic() >= deadline:
+                            break
+                    except ChildProcessError:
+                        break
+                    time.sleep(0.01)
+                swept.append(f"{pid} {what}")
+
+    @staticmethod
+    def b3_last_report(stdout) -> dict:
+        """The last whole JSON line B3's case printed before case()'s timeout (its partial stdout, bytes or text), or
+        {}: the case prints what it has seen after the trap probe and after the timeout's cleanup, flushed."""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode(errors="replace")
+        for line in reversed((stdout or "").splitlines()):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(report, dict):
+                return report
+        return {}
+
+    @staticmethod
+    def b3_decision(r: dict, stalled: str | None = None) -> tuple[str | None, str | None]:
+        """B3's verdict on what its case reported (R): ("fail", why), ("skip", why), which fails with
+        HOLDSHORT_REQUIRE_SECCOMP=1, or (None, None) for the asserts after it. STALLED says the case did not finish
+        (case()'s timeout), and R is then its last report before that. In this order (the owner's decision of
+        2026-12-09, after a brainstorm with GPT): an observed trap-control failure fails B3, then an observed cleanup
+        failure, whatever came after either; then a stall, or an inconclusive preflight, fails it, saying what was
+        seen; only then does an identified unavailable prerequisite skip it."""
         probe = r.get("trap_probe") or {}
         went_through = (probe.get("marker"), probe.get("returncode")) == ("opened", 0)
         trapped_early = (probe.get("marker"), probe.get("returncode")) == ("", -int(signal.SIGSYS))
         if went_through and not (r.get("unusable") or r.get("filter")):
-            self.fail(f"the trapping filter is installed, but pidfd_send_signal succeeded under it: {r}")
+            return "fail", f"the trapping filter is installed, but pidfd_send_signal succeeded under it: {r}"
         if trapped_early and not (r.get("unusable") or r.get("filter")):
-            self.fail("the trapping filter ended the probe by SIGSYS before its marker, though pidfd_open worked in the "
-                      f"control without it: the filter traps another call: {r}")
+            return "fail", ("the trapping filter ended the probe by SIGSYS before its marker, though pidfd_open "
+                            f"worked in the control without it: the filter traps another call: {r}")
+        for key, want in (("timeout", ["verified", ""]), ("exit", ["none-left", ""])):
+            if key in r and r[key] != want:  # seen before anything that came after it
+                return "fail", f"B3's {key} cleanup reported {r[key]}, not {want}: {r}"
+        if stalled:
+            return "fail", f"B3 is inconclusive: {stalled} (what it reported before: {r or 'nothing'})"
+        if r.get("preflight_inconclusive"):
+            return "fail", ("B3's preflight is inconclusive, not an unmet prerequisite: "
+                            f"{r['preflight_inconclusive']}: {r}")
         why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
                or (r.get("probe_stalled")
                    and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
@@ -2955,27 +3178,7 @@ class GroupIdReuse(unittest.TestCase):
                # break tests of 652c581, H1 and H3, and of 29e724b, H2)
                or (r.get("cleanup_unusable")
                    and f"B3's case cannot run the cleanup B3 checks: {r['cleanup_unusable']}: {r}"))
-        if why:
-            if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
-                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
-            self.skipTest(why)
-        # The case refuses before its first child where any of the next three does not hold: it is then unusable,
-        # and B3 skips above, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (since GPT's review of eac3c3f; before it,
-        # such a case failed B3 here, as the notes of GPT's twenty-fifth review and the break test of 71dbfc5 say).
-        # The asserts check what the case reported once more.
-        # B3's children cannot gain privileges (PR_SET_NO_NEW_PRIVS in force before the first): without it, a
-        # setuid-root member left by the control hid a child from the group's scan (GPT's twenty-fifth review)
-        self.assertIs(r.get("no_new_privs"), True, f"B3's children could gain privileges: {r}")
-        # nor trace B3's case (PR_SET_DUMPABLE 0): a member that traced it skipped its kill and passed B3 (the break
-        # test of 71dbfc5, H8)
-        self.assertEqual(r.get("dumpable"), 0, f"B3's children could trace its case: {r}")
-        # and seen so outside prctl: its /proc entries are root's, at any uid (GPT's thirty-first and thirty-second
-        # reviews)
-        self.assertEqual(r.get("proc_owner"), 0, f"B3's case's /proc entries are not root's: {r}")
-        # nor have it import a module they wrote: it imports none once they may run (the break test of 1cd1d18, H1)
-        self.assertIs(r.get("imports_closed"), True, f"B3's case could import a module its children wrote: {r}")
-        self.assertEqual(r["timeout"], ["verified", ""], r)
-        self.assertEqual(r["exit"], ["none-left", ""], r)
+        return ("skip", why) if why else (None, None)
 
     @staticmethod
     def reuse_def(name: str, ns: dict):
@@ -3145,7 +3348,12 @@ class GroupIdReuse(unittest.TestCase):
         # taken as an ask (GPT's forty-seventh review), and a pipe's read, which CPython retries on EINTR, held the
         # case to case()'s 120 s timeout under a made-up EINTR (GPT's forty-eighth review). ORDER records the
         # allocation, the fork, each reap and the read
+        # Each reason is of one kind (KINDS): "unavailable" (an identified prerequisite: a refusal with an errno from a
+        # named call, or SIGSYS, a seccomp trap's) skips B3; "inconclusive" (no acknowledgement, the budget spent, an
+        # unexpected exit, signal or answer) fails it (the owner's decision of 2026-12-09, after a brainstorm with GPT;
+        # a missing acknowledgement skipped B3 since GPT's forty-seventh review)
         import types
+        kinds = []
 
         def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None, stall=0,
                 after_kill=None, slow=0, ack=1, alloc_error=None):  # (why, the clock at the end, the kills sent)
@@ -3201,8 +3409,11 @@ class GroupIdReuse(unittest.TestCase):
                                             WIFSIGNALED=os.WIFSIGNALED, WTERMSIG=os.WTERMSIG,
                                             WIFEXITED=os.WIFEXITED, WEXITSTATUS=os.WEXITSTATUS)
             clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
-            why = self.reuse_def("ask_in_child", {"os": fake_os, "time": clock, "signal": signal,
-                                                  "mmap": types.SimpleNamespace(mmap=alloc)})()
+            found = self.reuse_def("ask_in_child", {"os": fake_os, "time": clock, "signal": signal,
+                                                    "mmap": types.SimpleNamespace(mmap=alloc)})()
+            self.assertTrue(found is None or (len(found) == 2 and found[0] in ("unavailable", "inconclusive")), found)
+            kinds.append(found and found[0])
+            why = found and found[1]
             self.assertEqual(order[:2], [("alloc", -1, 1)] + ([] if alloc_error else [("fork",)]), "not allocated "
                              "(anonymous, one byte) before the fork")
             self.assertEqual(order.count(("unmap",)), 0 if alloc_error else 1, "not unmapped once on its way out")
@@ -3215,66 +3426,88 @@ class GroupIdReuse(unittest.TestCase):
         # call is made there, so none can be held (GPT's forty-eighth review)
         why, at, kills = ask((42, 0), ack=0)
         self.assertIn("ended with 0 without acknowledging that it asked", why or "")
+        self.assertEqual(kinds[-1], "inconclusive")  # not a skip: a missing acknowledgement establishes nothing
         self.assertEqual((at, kills), (0.0, []))
         why, _, kills = ask((0, 0), after_kill=(42, 0), ack=0)  # and so when it ended before SIGKILL reached it
         self.assertIn("ended with 0 without acknowledging that it asked", why or "")
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         why, _, _ = ask((42, 0), alloc_error=OSError(errno.ENOMEM, "Cannot allocate memory"))
         self.assertIn("could not be started (its acknowledgement page: OSError(12", why or "")
+        self.assertEqual(kinds[-1], "unavailable")
         why, at, kills = ask((42, 0), answer_at=3)  # returned after 3 s: within the limit, so not killed
         self.assertEqual((why, kills), (None, []))
         self.assertTrue(3 <= at < 3.1, at)
         why, _, _ = ask((42, int(signal.SIGSYS)))  # ended by SIGSYS (a policy that traps the call)
         self.assertIn(f"was ended by signal {int(signal.SIGSYS)} during the preflight", why)
+        self.assertEqual(kinds[-1], "unavailable")
+        why, _, _ = ask((42, int(signal.SIGSEGV)))  # ended by another signal: a crash, not an identified policy
+        self.assertIn(f"was ended by signal {int(signal.SIGSEGV)} during the preflight", why)
+        self.assertEqual(kinds[-1], "inconclusive")
         why, _, kills = ask((42, 3 << 8))  # its stdout or stderr not shown closed, so it did not ask (status 3)
         self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
+        self.assertEqual(kinds[-1], "inconclusive")  # as a crash before its closes ends it
         self.assertEqual(kills, [])
         why, at, kills = ask((0, 0))  # never returns; SIGKILL ends it
         self.assertIn("the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, did not end "
-                      "within 5 s (as when a made-up EINTR, which CPython retries, holds its fstat or that call)", why)
+                      "within 5 s, with no acknowledgement before that deadline (as when a made-up EINTR, which "
+                      "CPython retries, holds its fstat or that call)", why)
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertNotIn("did not return", why)  # the call is not known to have been reached
         self.assertNotIn("may run on", why)
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         self.assertTrue(5 <= at < 5.1, at)  # killed at the limit, and seen to end at once
         why, at, kills = ask((0, 0), kill_refused=True)
         self.assertIn("and the kill of that child was refused (PermissionError", why)
+        self.assertIn("it may run on until B3's runner, a subreaper for this case, ends it", why)
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertTrue(5 <= at < 5.1, at)
         why, at, kills = ask((0, 0), dies=False)  # SIGKILL sent, the child not seen to end
-        self.assertIn("not seen to end within 5 s of SIGKILL: it may run on", why)
+        self.assertIn("not seen to end within 5 s of SIGKILL: it may run on until B3's runner", why)
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertTrue(10 <= at < 10.1, at)
         for error in (PermissionError(errno.EPERM, "Operation not permitted"), OSError(errno.ENOMEM, "No memory")):
             why, at, kills = ask((42, 0), fork_error=error)  # refused, or no memory for a copy (strict overcommit)
             self.assertIn(f"the child that was to ask waitid with P_ALL could not be started ({error!r})", why or "")
+            self.assertEqual(kinds[-1], "unavailable")
             self.assertEqual((at, kills), (0.0, []))
         why, at, kills = ask((42, 0), stall=6, answer_at=6.5)  # 6 s stopped, then it answers: not killed
         self.assertEqual((why, kills), (None, []))
         self.assertTrue(6.5 <= at < 6.6, at)
         why, at, kills = ask((0, 0), slow=0.3)  # every poll 0.3 s late: 0.1 s each counted, so about 16 s of wall time
         self.assertIn("did not end within 5 s", why)
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         self.assertTrue(15 <= at < 17, at)  # a heuristic, not a bound in wall time; case()'s 120 s timeout is that
         why, at, kills = ask((0, 0), after_kill=(42, 0))  # it ended normally before SIGKILL reached it
         self.assertEqual((why, kills), (None, [(42, signal.SIGKILL)]))
         why, _, _ = ask((0, 0), after_kill=(42, 3 << 8))  # it ended with status 3 before SIGKILL reached it
         self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
+        self.assertEqual(kinds[-1], "inconclusive")
         why, _, _ = ask((0, 0), after_kill=(42, int(signal.SIGSYS)))  # ended by SIGSYS before SIGKILL reached it
         self.assertIn(f"was ended by signal {int(signal.SIGSYS)} during the preflight", why or "")
+        self.assertEqual(kinds[-1], "unavailable")
         why, _, kills = ask((42, 1 << 8))  # ended with 1, which it does not set (an at-fork hook's exit, say)
         self.assertIn("did not end as one that asked (wait status 0x0100)", why or "")
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertEqual(kills, [])
         why, _, _ = ask((0, 0), after_kill=(42, 1 << 8))  # and so before SIGKILL reached it
         self.assertIn("did not end as one that asked (wait status 0x0100)", why or "")
+        self.assertEqual(kinds[-1], "inconclusive")
         why, at, kills = ask((42, 0), wait_error=PermissionError(errno.EPERM, "Operation not permitted"))
         self.assertIn("ended could not be seen (its wait was refused: PermissionError", why or "")
+        self.assertEqual(kinds[-1], "unavailable")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         why, at, kills = ask((42, 0), wait_error=ChildProcessError(errno.ECHILD, "No child processes"))
         self.assertEqual(kills, [])  # no longer its child: its pid is not signalled
         self.assertIn("its wait answered ChildProcessError", why or "")
-        self.assertIn("if that answer was made up, the child may run on", why or "")  # as under a policy that makes it
-        # up (the break test of e1f3223, H4)
+        self.assertIn("if that answer was made up, it may run on until B3's runner", why or "")  # as under a policy
+        # that makes it up (the break test of e1f3223, H4)
+        self.assertEqual(kinds[-1], "inconclusive")  # the case reaps nothing else: an answer it cannot explain
         why, at, kills = ask((0, 0), after_kill=ChildProcessError(errno.ECHILD, "No child processes"))
         self.assertEqual(kills, [(42, signal.SIGKILL)])  # the one SIGKILL at the limit, and none after ECHILD
         self.assertIn("its wait answered ChildProcessError", why or "")  # (GPT's forty-sixth review, a minor)
+        self.assertEqual(kinds[-1], "inconclusive")
         self.assertTrue(5 <= at < 5.1, at)
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
@@ -3380,8 +3613,8 @@ class GroupIdReuse(unittest.TestCase):
                                                   "mmap": types.SimpleNamespace(mmap=lambda fileno, length: page)})()
         except Exited as e:
             why = f"the child's branch ran here, and ended with {e.args[0]}"
-        self.assertEqual(why, "the fork of the child that was to ask waitid with P_ALL answered 0 but started no child "
-                              "(this process's pid is unchanged)")
+        self.assertEqual(why, ("inconclusive", "the fork of the child that was to ask waitid with P_ALL answered 0 but "
+                                               "started no child (this process's pid is unchanged)"))  # made up
         self.assertEqual(calls, [("unmap",)])  # only its acknowledgement page, unmapped
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
