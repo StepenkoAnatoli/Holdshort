@@ -2289,6 +2289,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 3:
             return ("the child that was to ask waitid with P_ALL was not shown to have closed its copies of case()'s "
                     "stdout and stderr, so it did not ask")
+        if status != 0:  # only exit 0 shows it asked, and it sets no other code: an exit with 1 (an at-fork hook's,
+            # before its closes) was taken as an ask, and the case's own waitid with P_ALL, trapped, then ended the case
+            # (the break test of e1f3223, H1)
+            return ("the child that was to ask waitid with P_ALL did not end as one that asked (wait status "
+                    f"{status:#06x})")
         return None
 
     def no_child_left(reaps=100):  # why the case cannot show it has no child, or None; it reaps its ended children
@@ -3055,6 +3060,9 @@ class GroupIdReuse(unittest.TestCase):
         # And the limit is this process's own polling time: a stop of it is not counted, and a child that ends normally
         # before the kill reaches it is not taken as killed (the break test of e9c2101, H3: a 6 s stop as the child
         # started made B3 skip)
+        # Only exit 0 shows the child asked, and a signal it ended by before the kill is said to be one: an exit with 1
+        # was taken as an ask, and nothing tested a status after the kill other than SIGKILL's, 0 and 3 (the break
+        # test of e1f3223, H1)
         import types
 
         def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None, stall=0,
@@ -3123,6 +3131,13 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((why, kills), (None, [(42, signal.SIGKILL)]))
         why, _, _ = ask((0, 0), after_kill=(42, 3 << 8))  # it ended with status 3 before SIGKILL reached it
         self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
+        why, _, _ = ask((0, 0), after_kill=(42, int(signal.SIGSYS)))  # ended by SIGSYS before SIGKILL reached it
+        self.assertIn(f"was ended by signal {int(signal.SIGSYS)} during the preflight", why or "")
+        why, _, kills = ask((42, 1 << 8))  # ended with 1, which it does not set (an at-fork hook's exit, say)
+        self.assertIn("did not end as one that asked (wait status 0x0100)", why or "")
+        self.assertEqual(kills, [])
+        why, _, _ = ask((0, 0), after_kill=(42, 1 << 8))  # and so before SIGKILL reached it
+        self.assertIn("did not end as one that asked (wait status 0x0100)", why or "")
         why, at, kills = ask((42, 0), wait_error=PermissionError(errno.EPERM, "Operation not permitted"))
         self.assertIn("ended could not be seen (its wait was refused: PermissionError", why or "")
         self.assertEqual(kills, [(42, signal.SIGKILL)])
