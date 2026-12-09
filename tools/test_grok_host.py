@@ -5473,7 +5473,10 @@ sys.exit(d.main(rest))
         from unittest import mock
         import io
         brief = self.fix / "brief-general.json"
-        for n, label in enumerate(("removed", "nested past the decoder's limit", "another hand-off's", "one space more")):
+        # GPT on 5a92f77, F1: the report must stay read-only also when the pair is gone: with both ledger files moved
+        # aside together (recovery), the snapshot's lock must not recreate either name
+        for n, label in enumerate(("removed", "nested past the decoder's limit", "another hand-off's", "one space more",
+                                   "removed, the pair moved aside")):
             with self.subTest(label):
                 self.ledger = self.dir / f"q60-{n}-ledger.txt"
                 b_auth = self.issued_elsewhere(_load(DISPATCH, f"grok_dispatch_q60_b_{n}"), f"q60-{n}-b",
@@ -5490,7 +5493,8 @@ sys.exit(d.main(rest))
                     original = path.read_bytes()
                     path.unlink()
                     data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
-                            "another hand-off's": b_auth.read_bytes(), "one space more": original + b" "}[label]
+                            "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
+                            "removed, the pair moved aside": None}[label]
                     if data is not None:
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         os.write(fd, data)
@@ -5500,7 +5504,12 @@ sys.exit(d.main(rest))
                 def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
                     own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
                     with mock.patch.object(sys, "stderr", io.StringIO()):
-                        return D.send_child(cmd[2:])
+                        child_rc = D.send_child(cmd[2:])
+                    if label == "removed, the pair moved aside":  # both ledger files moved aside together
+                        for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
+                            f.rename(f.with_name(f.name + ".archive"))
+                        archive.update({f: f.read_bytes() for f in self.dir.glob(f"q60-{n}-ledger.txt*.archive")})
+                    return child_rc
 
                 def load(mod, f):
                     m = real_load(mod, f)
@@ -5509,9 +5518,23 @@ sys.exit(d.main(rest))
                     return m
                 args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
                         self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
+                archive = {}
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
                                                        mock.patch.object(D, "child_verify", verify_then_replace)])
                 self.assertFalse(t.is_alive())
+                if archive:  # nothing created, nothing claimed: the snapshot is unavailable
+                    self.assertFalse(os.path.lexists(self.ledger))
+                    self.assertFalse(os.path.lexists(self.ledger.with_name(self.ledger.name + ".auth")))
+                    self.assertEqual(len(archive), 2)
+                    self.assertEqual({f: f.read_bytes() for f in archive}, archive)  # the archive byte for byte
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("the ledger cannot be read again", out)
+                    self.assertIn("whether task general-task is resolved is not known", out)
+                    for claim in ("No request sent", "stays unresolved", "passes the ledger's job checks",
+                                  "is not admitted again"):
+                        self.assertNotIn(claim, out)
+                    self.assertEqual(self.mock.requests(), [])
+                    continue
                 self.assertEqual(rc, D.REFUSED, out)
                 self.assertIn("REFUSED in the sending child, immediately before the send: brief or policy changed", out)
                 self.assertIn("No request sent", out)
