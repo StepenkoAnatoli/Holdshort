@@ -434,10 +434,22 @@ class StrictCanary:
         poll_timeout passes; return that state and the payload it came in, so
         the caller judges both from the one read rather than reading again."""
         deadline = self._monotonic() + self.poll_timeout
+        seen: list[str] = []
         while True:
-            status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
+            try:
+                status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
+            except GitHubUnavailable as exc:
+                # The wait had no verdict yet, but what it saw is evidence (a
+                # head that kept reporting `clean` while waiting for `behind`
+                # is what strict mode switched off looks like): say so.
+                raise GitHubUnavailable(
+                    f"{exc} — while waiting for the {what} to report "
+                    f"{' or '.join(sorted(accept))}; mergeable_state seen before that: "
+                    f"{', '.join(seen) if seen else 'none'}"
+                ) from exc
             self._require(status == 200, f"GET pulls/{self.pr} -> HTTP {status}")
             last = _field(pr, "mergeable_state") or "unknown"
+            seen.append(last)
             if last in accept or self._monotonic() >= deadline:
                 return last, pr
             self._pause(deadline)

@@ -1655,6 +1655,31 @@ class ReviewRoundCa4c0df(unittest.TestCase):
                 self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
 
 
+class BreakTestA0e2a0b(unittest.TestCase):
+    """Break test of #237 at a0e2a0b: contract probes from a fresh reader."""
+
+    def test_h1_outage_during_a_state_wait_keeps_what_the_wait_saw(self):
+        # Strict mode off looks like a head that reports `clean`, never
+        # `behind`. An outage in the middle of that wait must not drop it.
+        class StrictOffThenOutage(FakeApi):
+            def __init__(self):
+                super().__init__(states=("clean",) * 3)
+                self.reads = 0
+
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99":
+                    self.reads += 1
+                    if self.reads > 3:
+                        self.calls.append((method, path, body))
+                        return 500, {}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(StrictOffThenOutage())
+        self.assertEqual(code, 3)
+        self.assertIn("seen before that: clean, clean, clean", canary.failure)
+        self.assertIn("report behind", canary.failure)
+
+
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
 
