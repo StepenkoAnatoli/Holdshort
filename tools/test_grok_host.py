@@ -4596,6 +4596,16 @@ sys.exit(d.main(rest))
         write_pair(good, R(h1) + "\n", issued + f"consumed {n1}\n" + ok + f"committed {n1}\n")
         self.assertTrue(D._reserve(good, "9" * 64, tj("9" * 64)))
         self.assertTrue(D._reserve(good, "8" * 64, tj(h1)))  # and the resolved task is released
+        h2 = "b2" * 32  # a second dispatch, of another task
+        issued2 = f"issued {n2} {h2} {'e5' * 32}\n"
+        # control (GPT on bd4bff0, F5): an orphan outcome followed by other activity is read, and stays unresolved
+        busy = self.dir / "q46-orphan-then-activity.txt"
+        ok2 = ok.replace(n1, n2).replace(f" {h1} {tj(h1)} ", f" {h2} {tj(h2)} ")
+        write_pair(busy, R(h1) + "\n" + R(h2) + "\n",
+                   issued + f"consumed {n1}\n" + ok + issued2 + f"consumed {n2}\n" + ok2 + f"committed {n2}\n")
+        self.assertTrue(D._reserve(busy, "7" * 64, tj(h2)))  # the committed one is released
+        with self.assertRaisesRegex(OSError, "commit marker is missing"):
+            D._reserve(busy, "6" * 64, tj(h1))  # the orphan's task is not
         # GPT on 31ce96a, F1: an outcome without its commit marker never releases its task
         pending = self.dir / "q46-uncommitted.txt"
         write_pair(pending, R(h1) + "\n", issued + f"consumed {n1}\n" + ok)
@@ -4605,10 +4615,14 @@ sys.exit(d.main(rest))
         for n, (label, auth_text) in enumerate({  # and a marker that this dispatcher would not write fails closed
                 "a marker before its outcome": issued + f"consumed {n1}\ncommitted {n1}\n" + ok,
                 "a marker twice": issued + f"consumed {n1}\n" + ok + f"committed {n1}\ncommitted {n1}\n",
-                "a marker for another nonce": issued + f"consumed {n1}\n" + ok + f"committed {'d4' * 16}\n"}.items()):
+                "a marker for another nonce": issued + f"consumed {n1}\n" + ok + f"committed {'d4' * 16}\n",
+                # GPT on bd4bff0, F5: the writer holds both locks across an outcome and its marker, so a marker
+                # follows its own outcome at once; one after other records was never written there
+                "a marker after other records": issued + f"consumed {n1}\n" + ok + issued2 + f"committed {n1}\n",
+                }.items()):
             with self.subTest(label):
                 ledger = self.dir / f"q46-marker-{n}.txt"
-                write_pair(ledger, R(h1) + "\n", auth_text)
+                write_pair(ledger, R(h1) + "\n" + R(h2) + "\n", auth_text)
                 with self.assertRaisesRegex(OSError, "did not write"):
                     D._reserve(ledger, "9" * 64, tj("9" * 64))
 

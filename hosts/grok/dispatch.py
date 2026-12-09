@@ -531,13 +531,13 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
     "outcome ..." (see Job identity: an issued nonce not resolved before, its decision and task id as issued and
     reserved, a "closed" one before or without its consumption, any other only after it) and "committed <nonce>" (its
-    outcome's commit marker, once, after the outcome). Every issued decision must be
+    outcome's commit marker, once, as the very next record after that outcome). Every issued decision must be
     reserved in the ledger. Anything else
     is an OSError: the pair is not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per
     line of the 16 MiB files."""
     auth_path = _auth_ledger(path)
     issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
-    committed = set()
+    committed, previous = set(), []  # previous: the auth record read last
     agen, lgen = [], []
 
     def generation(name, parts, box):
@@ -550,6 +550,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
                       "refusing")
 
     def auth_entry(parts):
+        last = previous[0] if previous else None
+        previous[:] = [parts]
         if generation(auth_path.name, parts, agen):
             return
         if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
@@ -562,7 +564,10 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         elif _outcome_ok(parts, issued, consumed, outcomes):
             outcomes[parts[1]] = types.SimpleNamespace(decision=parts[2], task=parts[3], cls=parts[4], status=parts[5],
                                                        sha256=parts[6], length=parts[7])
-        elif len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed:
+        elif (len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed
+              and last is not None and last[:2] == ["outcome", parts[1]]):
+            # the writer holds both locks across an outcome and its marker: a marker follows its own outcome at once,
+            # never after another record (GPT on bd4bff0, F5)
             committed.add(parts[1])
         else:
             raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
