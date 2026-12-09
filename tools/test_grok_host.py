@@ -3276,7 +3276,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
             def flush(self):
                 raise OSError(5, "Input/output error")
-        refused = (None, None, None, None, "authorization expired", True)
+        consumed = SimpleNamespace(ledger=self.dir / "q13-absent" / "ledger.txt", generation="0" * 32, nonce="f" * 32,
+                                   decision="0" * 64, auth_sha="0" * 64)  # the consumed identity (GPT on e7a606e, F1)
+        refused = (None, None, None, None, "authorization expired", consumed)
         with mock.patch.object(D, "child_verify", lambda p: refused), mock.patch.object(sys, "stderr", Broken()):
             try:
                 rc = D.send_child(["--send-child", str(priv / "auth.json")])
@@ -5361,6 +5363,69 @@ sys.exit(d.main(rest))
         *_, why, consumed = D.child_verify(priv / "auth.json")
         self.assertIn("authorization unusable: RecursionError", why)
         self.assertFalse(consumed)
+
+    def two_handoffs(self, label: str):
+        """(D, auths, decs, briefs): two issued hand-offs, a (general-task) and b (read-only-task), for two task ids in
+        one ledger pair (self.ledger)."""
+        D = _load(DISPATCH, f"grok_dispatch_{label}")
+        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        briefs, decs, auths = {}, {}, {}
+        for n in ("a", "b"):
+            briefs[n] = self.write(f"{label}-{n}.json", dict(base, objective=base["objective"] + f" ({label} {n})",
+                                                             taskId={"a": "general-task", "b": "read-only-task"}[n]))
+            decs[n] = self.decision_for(briefs[n])
+            dec = json.loads(decs[n].read_text(encoding="utf-8"))
+            gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
+            self.assertTrue(gen)
+            args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=briefs[n], policy=self.policy,
+                                   decision=decs[n], ledger=self.ledger, state_dir=self.dir / f"{label}-state-{n}")
+            auths[n] = D.issue(args, dec, D.payload_for(json.loads(briefs[n].read_text(encoding="utf-8")), dec),
+                               None, generation=gen)
+        return D, auths, decs, briefs
+
+    def refuse_after_consumption_with(self, D, auths, briefs, replacement):
+        """Hand-off b is consumed (its child's request outstanding); then a's child consumes its own authorization and
+        refuses (its brief changed after the parent's check), and a's auth.json is replaced with replacement (bytes,
+        or None to remove it) between that check and the refusal's handling. (rc, b's nonce, a's refusal note)."""
+        from unittest import mock
+        b_bytes = auths["b"].read_bytes()
+        bd = json.loads(b_bytes)
+        self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
+                                     D._sha(b_bytes), []))
+        briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")
+        real = D.child_verify
+
+        def verify_then_replace(path):
+            r = real(path)
+            path.unlink()
+            if replacement is not None:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.write(fd, replacement)
+                os.close(fd)
+            return r
+        import io
+        with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):
+            rc = D.send_child(["--send-child", str(auths["a"])])
+        note = json.loads((auths["a"].parent / D.REFUSAL_FILE).read_text())["refused-in-child"]
+        return rc, bd["nonce"], note
+
+    def test_q58_a_refusing_child_closes_only_the_authorization_it_consumed(self):
+        # GPT on e7a606e, F1 (P1): after consuming its own authorization and refusing, the child read auth.json again
+        # and closed whatever authorization that second read named, as its own (consumed_here). With a's file replaced
+        # by b's genuine authorization (b consumed, its request outstanding), a recorded "closed" for b: b's task was
+        # released for a repair while its delivery is unknown, and a stayed unresolved
+        self.ledger = self.dir / "q58-ledger.txt"
+        D, auths, decs, briefs = self.two_handoffs("q58")
+        rc, b_nonce, note = self.refuse_after_consumption_with(D, auths, briefs, auths["b"].read_bytes())
+        self.assertIn("brief or policy changed", note)  # a's own refusal, kept
+        self.assertEqual(rc, D.CLOSED_BEFORE_SEND)
+        v = self.ledger_view()
+        self.assertEqual(v.outcomes, {self.hash_of(decs["a"]): "closed"})  # a's own closure, nothing for b
+        self.assertNotIn(f"outcome {b_nonce} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
+        self.assertEqual(v.unresolved, ["read-only-task"])  # b's outstanding dispatch keeps its task blocked
+        with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task read-only-task"):
+            D._reserve(self.ledger, "c" * 64, "read-only-task")
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
