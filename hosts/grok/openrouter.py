@@ -538,6 +538,18 @@ def _own_dir_problem(d: Path, private: bool):
     return None
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush a directory, so the names created or replaced in it survive a lost machine (POSIX; Windows opens no
+    directory for reading, and its rename is not flushed this way)."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _mkdirs_private(path: Path) -> None:
     """mkdir -p, each directory it creates 0700 whatever the umask: a 002 umask would otherwise make a fresh state root
     group-writable and the ancestor check would then refuse it on every run (break test of 5f57d23, H7)."""
@@ -551,6 +563,7 @@ def _mkdirs_private(path: Path) -> None:
         except FileExistsError:
             continue
         os.chmod(p, 0o700)
+        _fsync_dir(p.parent)  # the new name, durable in its parent (F3)
 
 
 def ensure_state_dir() -> Path:
@@ -576,6 +589,7 @@ def ensure_state_dir() -> Path:
             try:
                 os.mkdir(p, 0o700)
                 os.chmod(p, 0o700)
+                _fsync_dir(p.parent)  # the new name, durable in its parent (F3)
             except FileExistsError:
                 pass
             prob = _own_dir_problem(p, private)
@@ -774,6 +788,9 @@ def _append(ledger: Path, entries: list[dict], entry: dict) -> dict:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, head)
+        # the ledger's and its head's names, made durable with their directory: a crash must not lose a reservation
+        # for a paid call (GPT round 12 on #185 at bd4bff0, F3, in real mode)
+        _fsync_dir(ledger.parent)
     except BaseException:
         try:  # no stray temp file; the ledger line is written but the head is not, so every reader now fails closed
             os.unlink(tmp)
@@ -939,13 +956,21 @@ PROVIDER_ERROR_FINISH = "error"  # OpenRouter's normalised finish_reason for a p
 def choice_error(reply) -> bool:
     """True when any choice of the reply carries an "error" that is not null, even an empty one, or finishes with
     finish_reason "error" (OpenRouter's normalised value for a provider failure, with or without an error object;
-    #188 on 2bae03c). OpenRouter reports a provider failure inside a 200 reply this way, next to partial content (the
+    #188 on 2bae03c), or its message carries an "error" or a role other than "assistant" (_message_problem). OpenRouter reports a provider failure inside a 200 reply this way, next to partial content (the
     coordinator on 5ae13ae). Other finishes that are not "stop" ("length", "content_filter") are not provider errors:
     never a success, but settled by their usage."""
     choices = reply.get("choices") if isinstance(reply, dict) else None
     return isinstance(choices, list) and any(
-        isinstance(c, dict) and (c.get("error") is not None or c.get("finish_reason") == PROVIDER_ERROR_FINISH)
+        isinstance(c, dict) and (c.get("error") is not None or c.get("finish_reason") == PROVIDER_ERROR_FINISH
+                                 or _message_problem(c.get("message")))
         for c in choices)
+
+
+def _message_problem(message) -> bool:
+    """A choice's message that carries an "error" (even empty), or names a role other than "assistant": a provider
+    error as well (GPT round 12 on #185 at bd4bff0, F1, in real mode). A message without a role is not refused."""
+    return isinstance(message, dict) and ("error" in message
+                                          or ("role" in message and message["role"] != "assistant"))
 
 
 def provider_error(reply) -> bool:
@@ -1257,7 +1282,9 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             # round 15, N1). When the whole document cannot be decoded (an absurd integer, a body cut inside a later
             # field), the top-level "usage" object alone is read structurally (GPT round 16, R16-3)
             try:
-                candidate, decode_error = json.loads(data), None
+                # strictly: a NaN or Infinity, or a duplicate member anywhere, is a malformed reply; its usage is still
+                # read structurally below, never below any readable copy (GPT round 12 on #185, F2, in real mode)
+                candidate, decode_error = strict_loads(data), None
             except (ValueError, RecursionError) as exc:
                 candidate, decode_error = None, exc
             evidence = _billing_evidence(candidate) if candidate is not None else _usage_evidence(data)
@@ -1281,6 +1308,9 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             left = getattr(resp, "length", None)
             if isinstance(left, int) and not isinstance(left, bool) and left > 0:
                 raise ValueError(f"incomplete reply: {left} bytes of the declared Content-Length never arrived")
+            framing = _framing_problem(getattr(resp, "headers", None))
+            if framing:  # the evidence above is kept; the reply is not
+                raise ValueError(f"contradictory framing: {framing}")
             if decode_error is not None:
                 raise decode_error
             parsed = candidate
@@ -1394,6 +1424,38 @@ ERROR_KEEP_CHARS = 4096
 ERROR_READ_BYTES = 4096 + 8192
 
 
+def _no_duplicates(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("a duplicate object member")
+    return obj
+
+
+def _no_constant(name):
+    raise ValueError(f"a non-JSON constant {name}")
+
+
+def strict_loads(data):
+    """json.loads, refusing what JSON does not allow and Python's decoder accepts: NaN, Infinity and -Infinity, and a
+    duplicate member in any object (the decoder keeps the last one silently, so a contradictory reply could lose an
+    explicit null; GPT round 12 on #185 at bd4bff0, F2). A ValueError, like any other malformed document."""
+    return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+
+
+def _framing_problem(headers):
+    """Why a reply's framing contradicts itself, or None: two different Content-Length values, or a Content-Length
+    beside a Transfer-Encoding (GPT round 12 on #185, F7, in real mode). http.client reads only the first value."""
+    get_all = getattr(headers, "get_all", None)
+    if get_all is None:
+        return None
+    lengths = {str(v).strip() for v in (get_all("Content-Length") or [])}
+    if len(lengths) > 1:
+        return f"conflicting Content-Length values {sorted(lengths)}"
+    if lengths and get_all("Transfer-Encoding"):
+        return "a Content-Length beside a Transfer-Encoding"
+    return None
+
+
 REJECTION_STATUSES = (400, 401, 402, 403, 404, 413, 422, 429)  # OpenRouter's explicit refusals (errors-and-debugging)
 ERROR_TYPE_CHARS = 64
 
@@ -1407,7 +1469,7 @@ def _rejection(status: int, raw: bytes, read_error) -> dict | None:
     if status not in REJECTION_STATUSES or read_error is not None or not raw or len(raw) >= ERROR_READ_BYTES:
         return None
     try:
-        doc = json.loads(raw)
+        doc = strict_loads(raw)
     except (ValueError, RecursionError):
         return None
     err = doc.get("error") if isinstance(doc, dict) else None

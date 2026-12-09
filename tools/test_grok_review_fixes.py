@@ -5021,12 +5021,18 @@ class Coord26_RealOutcomes(Base):
         o.calls = Opener.calls = []
         return o
 
-    def _raw200(self, pieces, end_error=None):
+    def _raw200(self, pieces, end_error=None, headers=()):
+        import email.message
+        hdrs = email.message.Message()
+        for k, v in headers:
+            hdrs[k] = v
+
         class Resp:
             status, length = 200, None
 
             def __init__(self):
                 self._p = list(pieces)
+                self.headers = hdrs
 
             def read1(self, n):
                 if self._p:
@@ -5274,6 +5280,94 @@ class Coord26_RealOutcomes(Base):
         for f in (self.used, self.used.with_name(self.used.name + ".auth")):
             f.unlink(missing_ok=True)
         self.use_state_root(self.dir / f"root-{time.monotonic_ns()}")
+
+
+class Coord27_RealGapsOfBd4bff0(Base):
+    """GPT round 12 on #185 at bd4bff0 (F1, F2, F7, F3), checked in #187's real mode (the coordinator): a message
+    carrying an error or a non-assistant role, a reply with NaN or a duplicate member, a reply with conflicting
+    framing, and the spend ledger's names made durable."""
+
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    _raw200 = Coord26_RealOutcomes._raw200
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+
+    def _doc(self, **choice_over):
+        choice = {"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop", **choice_over}
+        return {"id": "gen-1", "model": MODEL, "provider": "xAI", "usage": dict(self.OK_USAGE), "choices": [choice]}
+
+    def blocked(self, rec, why=None):
+        rc, child, dec, D, OR = self.run_one(rec)
+        self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(self.outcomes(), [])
+        self.assertIn("outcome is unknown", self.out)
+        self.assertGreaterEqual(OR.spent_micro(self.spend), 12300, "billed below the readable usage")
+
+    def test_f1_a_message_with_an_error_or_another_role_blocks(self):
+        for name, message in (("error in the message", {"role": "assistant", "content": "x", "error": {"code": 500}}),
+                              ("role user", {"role": "user", "content": "x"}),
+                              ("role system", {"role": "system", "content": "x"})):
+            with self.subTest(name):
+                self.fresh()
+                self.blocked(Recorder(payload=self._doc(message=message)))
+        self.fresh()  # control: the assistant's message, and one without a role (OpenRouter always names it)
+        rc, child, _, _, _ = self.run_one(Recorder(payload=self._doc()))
+        self.assertEqual((rc, child), (0, 0), self.out)
+
+    def test_f2_nan_or_a_duplicate_member_in_the_reply_blocks(self):
+        good = json.dumps(self._doc()).encode()
+        for name, raw in (
+                ("NaN", good.replace(b'"cost": 0.0123', b'"cost": NaN')),
+                ("Infinity", good.replace(b'"reasoning_tokens": 400', b'"reasoning_tokens": Infinity')),
+                ("duplicate finish_reason (null hidden)", good.replace(b'"finish_reason": "stop"',
+                                                                       b'"finish_reason": null, "finish_reason": "stop"')),
+                ("duplicate model", good.replace(b'"provider": "xAI"', b'"provider": "xAI", "model": "other"'))):
+            with self.subTest(name):
+                self.assertNotEqual(raw, good)
+                self.fresh()
+                self.blocked(self._raw200([raw]))
+        self.fresh()  # control: the same bytes without the defect
+        rc, child, _, _, _ = self.run_one(self._raw200([good]))
+        self.assertEqual((rc, child), (0, 0), self.out)
+
+    def test_f7_conflicting_framing_blocks(self):
+        good = json.dumps(self._doc()).encode()
+        n = str(len(good))
+        for name, headers in (("two Content-Length values", (("Content-Length", n), ("Content-Length", "1")),),
+                              ("Content-Length and Transfer-Encoding", (("Content-Length", n),
+                                                                        ("Transfer-Encoding", "chunked")))):
+            with self.subTest(name):
+                self.fresh()
+                self.blocked(self._raw200([good], headers=headers))
+        for name, headers in (("one Content-Length", (("Content-Length", n),)),
+                              ("the same Content-Length twice", (("Content-Length", n), ("Content-Length", n)))):
+            with self.subTest(name):
+                self.fresh()
+                rc, child, _, _, _ = self.run_one(self._raw200([good], headers=headers))
+                self.assertEqual((rc, child), (0, 0), self.out)
+
+    def test_f3_the_spend_ledger_and_its_head_are_named_durably(self):
+        # a ledger line and its head are flushed, but their names in the directory were not: a lost machine could lose
+        # a reservation for a paid call. The directory is flushed after the head's replace, every append
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        events, real_fsync, real_replace = [], os.fsync, os.replace
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                events.append(("dir", os.path.realpath(f"/proc/self/fd/{fd}")))
+            return real_fsync(fd)
+
+        def replace(a, b, **k):
+            events.append(("replace", str(b)))
+            return real_replace(a, b, **k)
+        with mock.patch.object(OR.os, "fsync", fsync), mock.patch.object(OR.os, "replace", replace):
+            OR.reserve(self.spend, 1000, 4.5, {"kind": "t", "label": "t"})
+        head = str(OR._head_path(self.spend))
+        i = events.index(("replace", head))
+        self.assertIn(("dir", os.path.realpath(self.spend.parent)), events[i:], events)
 
 
 if __name__ == "__main__":
