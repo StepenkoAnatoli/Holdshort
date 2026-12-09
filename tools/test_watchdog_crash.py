@@ -587,6 +587,13 @@ After the break test of #179 at e1f3223 (test code only):
     answered ECHILD, it was not killed and held case() to its 120 s timeout, an error where B3 should skip (H4)
   - the preflight test covers ECHILD from the wait after SIGKILL: one kill, and the lost exit status reported (GPT's
     forty-sixth review, a minor)
+
+After GPT's forty-seventh review of #179 (test code only):
+  - the asking child's exit 0 counts only with its acknowledgement, a byte it writes on a pipe of the case's own once
+    waitid has returned or raised an OSError, which the case reads once, after reaping it, and never waits on: an
+    at-fork hook that ended the child with 0 before it asked was taken as an ask, and the case's own waitid with P_ALL,
+    trapped, then ended it; B3 failed -31 where it should skip (P2). A hook that writes the byte itself is a stated
+    limit (-31, never a pass)
 """
 from __future__ import annotations
 
@@ -1766,7 +1773,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         which the case first makes to see the control end (only a policy on waitid with P_ALL reaches the preflight,
         which asks that call in a child and skips), and the fork of that child (the break test of e9c2101, H1 and H2:
         they said only kill(2)). A fork of that child answered with a made-up 0, which starts no child, is a skip too
-        (the break test of e1f3223, H3).
+        (the break test of e1f3223, H3). That child's exit 0 counts only with a byte it writes on a pipe of the case's
+        own once waitid has returned (GPT's forty-seventh review: an at-fork hook that ended it with 0 before it asked
+        passed the preflight). Code that runs in the case's own interpreter, as an at-fork hook does in that child
+        before it asks, can write that byte itself, as it can make up any answer: the preflight then passes, and the
+        case's own waitid with P_ALL, trapped, ends the case, so B3 fails (-31), never passes.
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
