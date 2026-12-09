@@ -642,6 +642,11 @@ After GPT's forty-ninth review of #179 (test code only):
     not name (hidden from its listing, or its stat refused) leaves the teardown unresolved, with nothing pending
     named, and an entry it cannot read is reported and never signalled. The runner takes a report without that proof
     for an unresolved teardown (GPT's fiftieth review, F1: an empty census at the deadline was a clean teardown)
+  - after its outer deadline, B3's runner waits for its reaper's SIGKILL 10 s at most: a refused kill, or a reaper
+    not seen to end, leaves the teardown unresolved; the report pipe is read without waiting for its writer, and the
+    runner closes every descriptor it opened; the reaper's report is cut to fit a pipe's smallest buffer and written
+    without waiting (GPT's fiftieth review, F2: the wait after the kill had no bound, and a refused kill left the
+    timeout's branch)
 """
 from __future__ import annotations
 
@@ -2632,6 +2637,23 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
         sleep(0.01)
 
 
+def capped(report, keep=50, size=10, chars=300):
+    """REPORT as one line of at most about 4 KiB, which fits a pipe's buffer even at its smallest (one page), so that
+    writing it never waits on the runner, which reads it only once this reaper has ended: each list cut to KEEP
+    entries, and each map to SIZE, with its full count; each text cut to CHARS characters (GPT's fiftieth review, F2:
+    no wait after a deadline without a bound)."""
+    out = dict(report)
+    for key, cut in (("reaped", keep), ("pending", keep), ("refused", size), ("unreadable", size)):
+        value = out.get(key) or ([] if key in ("reaped", "pending") else {})
+        if len(value) > cut:
+            out[f"{key}_count"] = len(value)
+        out[key] = value[:cut] if isinstance(value, list) else {k: str(v)[:100] for k, v in list(value.items())[:cut]}
+    for key in ("error", "unavailable"):
+        if isinstance(out.get(key), str):
+            out[key] = out[key][:chars]
+    return json.dumps(out).encode() + b"\n"
+
+
 def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
     report_fd, limit, case = int(argv[1]), float(argv[2]), argv[3:]
     report = {"unavailable": None, "error": None, "dumpable": None, "proc_owner": None, "case": None, "stalled": False,
@@ -2688,10 +2710,14 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
         report["error"] = repr(e)
         return report
     finally:
-        try:
-            os.write(report_fd, json.dumps(report).encode() + b"\n")
-            os.close(report_fd)
+        try:  # never a wait: a report that cannot be written whole is lost, and its teardown is then unresolved
+            os.set_blocking(report_fd, False)
+            os.write(report_fd, capped(report))
         except OSError:  # a report the runner cannot read: it decides by the first record alone
+            pass
+        try:
+            os.close(report_fd)
+        except OSError:
             pass
 
 
@@ -3243,7 +3269,7 @@ class GroupIdReuse(unittest.TestCase):
             ns["own_view"] = lambda own=own: own
             ns["proc_stat_owner"] = lambda owner=owner: owner
             ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                             kill=lambda pid, sig: signalled.append(pid))
+                                             set_blocking=os.set_blocking, kill=lambda pid, sig: signalled.append(pid))
             read_end, write_end = os.pipe()
             report = ns["main"](["reaper", str(write_end), "5", "case"],
                                 prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
@@ -3391,14 +3417,17 @@ class GroupIdReuse(unittest.TestCase):
         ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
         started = []
         ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                         kill=lambda pid, sig: self.fail("a signal"))
+                                         set_blocking=os.set_blocking, kill=lambda pid, sig: self.fail("a signal"))
         read_end, write_end = os.pipe()
         os.close(read_end)  # its write refused: EPIPE (Python ignores SIGPIPE)
         try:
             report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0),
                                 popen=lambda argv: started.append(argv))
         finally:
-            os.close(write_end)
+            try:
+                os.close(write_end)  # main closes its report descriptor: this is for a main that did not get there
+            except OSError:
+                pass
         self.assertEqual(started, [], "the case started though the first record was refused")
         self.assertIn("BrokenPipeError", report["error"] or "")
         first, final = b'{"starting": true}\n', json.dumps({"case": 0, "reaped": [], "pending": [], "refused": {},
@@ -3443,6 +3472,121 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(reaper["unresolved"],
                          "B3's reaper reported nothing after it started its case (it ended with 3)")
         self.assertEqual(self.b3_verdict({}, None, reaper)[0], "fail")
+
+    def test_b3_runner_bounds_every_wait_after_its_deadline_and_closes_what_it_opened(self):
+        # After its outer deadline (LIMIT + 30 s) the runner sends its reaper SIGKILL and waits for it only AFTER_KILL
+        # s more: a kill that is refused, or one that returns while the reaper is not seen to end (an uninterruptible
+        # wait), leaves B3's teardown unresolved and fails B3, in bounded time. The report pipe is read without
+        # waiting for a writer not seen to end, and every descriptor the runner opened is closed. And the reaper's own
+        # report is cut to fit a pipe's smallest buffer, so that writing it never waits on the runner (GPT's fiftieth
+        # review, F2: the wait after the kill had no bound, a refused kill left the timeout's branch, and the report
+        # pipe stayed open). Here the reaper is a fake process
+        import threading
+        import types
+
+        class Pipe:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        made = []
+
+        def fake(refuse=False, keep_writer=False):
+            class Stuck:  # past the runner's deadline: SIGKILL does not end it, or is refused
+                def __init__(self, argv, **kwargs):
+                    self.args, self.returncode, self.stdout, self.stderr = argv, None, Pipe(), Pipe()
+                    self.waits, self.writer = [], None
+                    if keep_writer:  # a writer of the report pipe not seen to end, which sent its first record
+                        self.writer = os.dup(int(argv[4]))
+                        os.write(self.writer, b'{"starting": true}\n')
+                    made.append(self)
+
+                def communicate(self, timeout=None):
+                    raise subprocess.TimeoutExpired(self.args, timeout, output=b"partial", stderr=b"")
+
+                def poll(self):
+                    return None
+
+                def kill(self):
+                    if refuse:
+                        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+                def wait(self, timeout=None):
+                    self.waits.append(timeout)
+                    if timeout is None:
+                        raise AssertionError("an unbounded wait after the reaper's SIGKILL")
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+            return Stuck
+
+        def fds():
+            return len(os.listdir("/proc/self/fd")) if LINUX else 0
+        sigsys = -int(signal.SIGSYS)
+        passing = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": sigsys},
+                   "timeout": ["verified", ""], "exit": ["none-left", ""]}
+        for refuse, keep_writer, text in (
+                (False, False, "nor within 0.2 s of its SIGKILL"),
+                (True, False, "its SIGKILL was refused (PermissionError"),
+                (False, True, "nor within 0.2 s of its SIGKILL")):
+            made.clear()
+            before, done = fds(), []
+            popen = fake(refuse, keep_writer)
+            worker = threading.Thread(target=lambda done=done, popen=popen: done.append(
+                self.b3_reap(["case"], limit=0.01, popen=popen, after_kill=0.2)), daemon=True)
+            worker.start()
+            worker.join(10)
+            in_time, stuck = bool(done), made[0]
+            if stuck.writer is not None:  # the writer ends only now: b3_reap returned without waiting for it
+                os.close(stuck.writer)
+            worker.join(10)
+            self.assertTrue(in_time, f"b3_reap took over 10 s (a wait without a bound): {refuse, keep_writer}")
+            reaper, output = done[0]
+            self.assertIn(text, reaper["unresolved"] or "", reaper)
+            self.assertEqual((reaper["started"], reaper["unstarted"]), (keep_writer, None), reaper)
+            self.assertEqual(output, "partial")
+            self.assertEqual(stuck.waits, [] if refuse else [0.2])
+            self.assertEqual((stuck.stdout.closed, stuck.stderr.closed), (True, True))
+            self.assertEqual(fds(), before, "a descriptor of the runner's left open")
+            decided, why = self.b3_verdict(passing, None, reaper)
+            self.assertEqual(decided, "fail", why)
+            self.assertIn("B3's teardown is unresolved: B3's reaper did not end within 30.01 s", why)
+        # an unavailable prerequisite with a reaper not seen to end is no skip
+        self.assertEqual(self.b3_verdict({}, None, {"unavailable": "x", "unresolved": "y"}),
+                         ("fail", "B3's teardown is unresolved: y (B3 would have skipped: x)"))
+        # the reaper's report: cut to fit a pipe's smallest buffer, written without waiting, on a pipe nobody reads
+        ns = {"__name__": "b3_reaper"}
+        exec(B3_REAPER, ns)
+        ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
+        ns["teardown"] = lambda until, clock: {
+            "reaped": list(range(100000, 200000)), "pending": list(range(1000)), "no_children": False,
+            "refused": {pid: "PermissionError(1, 'Operation not permitted')" * 5 for pid in range(1000)},
+            "unreadable": {pid: "PermissionError(13, 'denied')" for pid in range(1000)}}
+        ended = types.SimpleNamespace(poll=lambda: 0, returncode=0)
+        read_end, write_end = os.pipe()
+        done = []
+        worker = threading.Thread(target=lambda: done.append(ns["main"](
+            ["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0), popen=lambda argv: ended)),
+            daemon=True)
+        worker.start()
+        worker.join(10)
+        if not done:
+            os.set_blocking(read_end, False)
+            while True:  # let the writer go, then fail
+                try:
+                    os.read(read_end, 65536)
+                except BlockingIOError:
+                    break
+            worker.join(10)
+        with os.fdopen(read_end, "rb") as f:
+            lines = f.read().splitlines()
+        self.assertTrue(done, "the reaper's report waited on a pipe nobody read")
+        self.assertEqual(lines[0], b'{"starting": true}')
+        sent = json.loads(lines[1])
+        self.assertLessEqual(len(lines[1]), 4000)
+        self.assertEqual((len(sent["reaped"]), sent["reaped_count"], len(sent["refused"]), sent["refused_count"],
+                          sent["unreadable_count"], sent["no_children"]), (50, 100000, 10, 1000, 1000, False))
+        self.assertIn("still B3's reaper's children", self.b3_reaper_report(b"\n".join(lines), 0)["unresolved"])
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
@@ -3524,43 +3668,80 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(self.b3_last_report(None), {})
         self.assertEqual(self.b3_last_report(b""), {})
 
-    def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None,
-                source: str = B3_REAPER) -> tuple[dict, str]:
-        """CASE run under B3's reaper (SOURCE, B3_REAPER but in its tests): (the reaper's report, the case's output as
-        text). The reaper bounds the case at LIMIT seconds and its own teardown at 10 s; this runner bounds the reaper,
-        its own direct child, at LIMIT + 30 s. The report is read by b3_reaper_report."""
+    def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
+                popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
+        """CASE run under B3's reaper (SOURCE and POPEN: B3_REAPER and subprocess.Popen, but in its tests): (the
+        reaper's report, the case's output as text). The reaper bounds the case at LIMIT seconds and its own teardown
+        at 10 s; this runner bounds the reaper, its own direct child, at LIMIT + 30 s, and then its SIGKILL at
+        AFTER_KILL s: no wait here is unbounded. A refused SIGKILL, or a reaper not seen to end after it, leaves B3's
+        teardown unresolved (GPT's fiftieth review, F2: the wait after the kill had no bound, and a refused kill left
+        the timeout's branch). The report pipe is read without waiting for its writer (b3_drain), and every descriptor
+        of this runner's is closed. The report is read by b3_reaper_report."""
         report_r, report_w = os.pipe()
+        reaper = None
         try:
-            reaper = subprocess.Popen([sys.executable, "-I", "-c", source, str(report_w), str(limit), *case],
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,), env=env)
+            try:
+                reaper = popen([sys.executable, "-I", "-c", source, str(report_w), str(limit), *case],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,), env=env)
+            finally:
+                os.close(report_w)
+            hung = held = unended = None
+            try:
+                out, err = reaper.communicate(timeout=limit + 30)
+            except subprocess.TimeoutExpired as e:
+                out, err = e.stdout or b"", e.stderr or b""
+                if reaper.poll() is None:
+                    hung = limit + 30
+                    try:
+                        reaper.kill()  # this runner's own direct child
+                    except OSError as refused:
+                        unended = (f"B3's reaper did not end within {hung} s, and its SIGKILL was refused "
+                                   f"({refused!r}): it and what it held may run on")
+                    else:
+                        try:
+                            reaper.wait(timeout=after_kill)
+                        except subprocess.TimeoutExpired:
+                            unended = (f"B3's reaper did not end within {hung} s, nor within {after_kill} s of its "
+                                       "SIGKILL: it and what it held may run on")
+                else:
+                    held = "case()'s pipes were still held once B3's reaper ended: something the case left runs on"
+            raw = self.b3_drain(report_r)
+            text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
+            return self.b3_reaper_report(raw, reaper.returncode, hung, held, unended), text(out) + text(err)
         finally:
-            os.close(report_w)
-        hung = held = None
-        try:
-            out, err = reaper.communicate(timeout=limit + 30)
-        except subprocess.TimeoutExpired as e:
-            out, err = e.stdout or b"", e.stderr or b""
-            if reaper.poll() is None:
-                reaper.kill()  # this runner's own direct child
-                reaper.wait()
-                hung = limit + 30
-            else:
-                held = "case()'s pipes were still held once B3's reaper ended: something the case left runs on"
-        with os.fdopen(report_r, "rb") as f:  # the reaper has ended, and held the only other end
-            raw = f.read()
-        text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
-        return self.b3_reaper_report(raw, reaper.returncode, hung, held), text(out) + text(err)
+            os.close(report_r)
+            for pipe in (reaper.stdout, reaper.stderr) if reaper is not None else ():
+                if pipe is not None:
+                    pipe.close()
+
+    @staticmethod
+    def b3_drain(fd: int, cap: int = 1 << 20) -> bytes:
+        """What the pipe FD holds now, read without waiting for its writer to end, which may not have been seen to:
+        until its end, or until nothing more is there, up to CAP bytes."""
+        os.set_blocking(fd, False)
+        chunks, size = [], 0
+        while size < cap:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:  # its writer has not ended, and has sent nothing more
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
 
     @classmethod
     def b3_reaper_report(cls, raw: bytes, returncode: int | None, hung: float | None = None,
-                         held: str | None = None) -> dict:
+                         held: str | None = None, unended: str | None = None) -> dict:
         """B3's reaper's report, from what it sent (RAW: its first record, sent before it starts the case, then its
         report), with "started", "unstarted" and "unresolved". A reaper that never sent its first record never started
         the case, so nothing of the case's can be left: B3 did not run, which is inconclusive ("unstarted": why), and
         not a teardown left undone, unless it reported an unavailable prerequisite. Once it sent it, "unresolved" says
         why the teardown cannot be shown complete: something still the reaper's child at its deadline, a kill it was
-        refused, a reaper that failed, reported nothing, or did not end within HUNG seconds. HELD, case()'s pipes still
-        held once the reaper ended, is unresolved whatever it sent."""
+        refused, a reaper that failed, reported nothing, or did not end within HUNG seconds. UNENDED (a reaper whose
+        SIGKILL was refused, or that was not seen to end after it) and HELD (case()'s pipes still held once the reaper
+        ended) are unresolved whatever it sent."""
         records = []
         for line in raw.splitlines():
             try:
@@ -3572,8 +3753,8 @@ class GroupIdReuse(unittest.TestCase):
         report = next((record for record in reversed(records) if "reaped" in record), {})
         report["started"] = any(record.get("starting") for record in records)
         report["unstarted"] = report["unresolved"] = None
-        if held:
-            report["unresolved"] = held
+        if unended or held:
+            report["unresolved"] = unended or held
         elif report["started"]:
             report["unresolved"] = (f"B3's reaper did not end within {hung} s: what it held may run on" if hung
                                     else cls.b3_unresolved(report, returncode))
@@ -3620,6 +3801,9 @@ class GroupIdReuse(unittest.TestCase):
         any failure before it, which stays first. What the reaper reaped does not decide B3 and is named in a failure
         or a skip: it was what B3's own children left in its probes, running or ended (8abb248)."""
         if reaper.get("unavailable"):
+            if reaper.get("unresolved"):  # a reaper not seen to end, or pipes held: not a skip
+                return "fail", (f"B3's teardown is unresolved: {reaper['unresolved']} (B3 would have skipped: "
+                                f"{reaper['unavailable']})")
             return "skip", reaper["unavailable"]
         if reaper.get("unstarted"):  # nothing of the case's ran, nor can be left
             return "fail", f"B3 is inconclusive: {reaper['unstarted']}"
