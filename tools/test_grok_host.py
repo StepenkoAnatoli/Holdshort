@@ -5235,6 +5235,76 @@ sys.exit(d.main(rest))
         self.assertIn("the ledger cannot be read again", out)
         self.assertIn("check the ledger before any retry", out)
 
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_without_a_traceback(self):
+        # GPT on 2a5f51f, 2: auth.json with {"nonce": []} reached _record_outcome, whose dictionary lookup raised
+        # TypeError past the OSError handler: a traceback, no instruction to check the ledger. Every value the parent
+        # reads from its hand-off files is now checked before use; a file nested past the decoder's limit too
+        from unittest import mock
+        brief = self.fix / "brief-general.json"
+        cases = {  # label: (file, bytes written while no child runs, what the parent reports)
+            "a list as the nonce": ("auth.json", b'{"nonce": []}', "the authorization could not be read"),
+            "a number as the nonce": ("auth.json", b'{"nonce": 7}', "the authorization could not be read"),
+            "a nonce of another form": ("auth.json", b'{"nonce": "not-hex"}', "the authorization could not be read"),
+            "another hand-off's nonce": ("auth.json", b'{"nonce": "' + b"a" * 32 + b'"}',
+                                         "the authorization could not be read"),
+            "not an object": ("auth.json", b"[1, 2]", "the authorization could not be read"),
+            "nested past the decoder's limit": ("auth.json", b"[" * 60000, "the authorization could not be read"),
+            "a refusal note nested past the decoder's limit": ("child-refusal.json", b"[" * 60000,
+                                                              "its refusal record is unreadable"),
+        }
+        for n, (label, (name, data, expect)) in enumerate(cases.items()):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q57-{n}-ledger.txt"
+                auth_ledger = self.ledger.with_name(self.ledger.name + ".auth")
+                first, policy = self.repair_decision(brief, f"q57-{n}")
+                D = _load(DISPATCH, f"grok_dispatch_q57_{n}")
+                real_load = D._load
+                seen = {}
+
+                def no_child(cmd, *a, **k):  # the supervisor runs no child; the hand-off file is replaced meanwhile
+                    auth = Path(cmd[-1])
+                    target = auth.parent / (D.REFUSAL_FILE if name == "child-refusal.json" else name)
+                    if target.exists():
+                        target.unlink()
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    os.write(fd, data)
+                    os.close(fd)
+                    seen["auth ledger"] = auth_ledger.read_bytes()
+                    return 1
+
+                def load(mod, f):
+                    m = real_load(mod, f)
+                    if f == "route.py":
+                        m.supervise = no_child
+                    return m
+                args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url",
+                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q57-{n}-state")]
+                before = len(self.mock.requests())
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                self.assertFalse(t.is_alive())
+                self.assertIsNotNone(rc, "the parent raised instead of reporting")
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(expect, out)
+                self.assertEqual(len(self.mock.requests()), before)
+                if name == "auth.json":  # nothing written to the ledger after the hand-off file was replaced
+                    self.assertIn("the outcome is unknown", out)
+                    self.assertIn("check the ledger before any retry", out)
+                    self.assertEqual(auth_ledger.read_bytes(), seen["auth ledger"])
+                else:  # the parent closed the authorization no child used, and reports the unreadable note
+                    self.assertEqual(self.ledger_view().outcomes, {self.hash_of(first): "closed"})
+        # the child's own read of an auth.json nested past the decoder's limit is a refusal, not a traceback
+        D = _load(DISPATCH, "grok_dispatch_q57_child")
+        priv = self.dir / "q57-child" / f"dispatch-{'b' * 32}"
+        priv.mkdir(parents=True, mode=0o700)
+        os.chmod(priv, 0o700)
+        fd = os.open(priv / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, b"[" * 60000)
+        os.close(fd)
+        *_, why, consumed = D.child_verify(priv / "auth.json")
+        self.assertIn("authorization unusable: RecursionError", why)
+        self.assertFalse(consumed)
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)

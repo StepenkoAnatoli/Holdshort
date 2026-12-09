@@ -1219,7 +1219,7 @@ def _recorded_report(rc: int, task: str, what: str, exc: Exception, st) -> str |
     how = ("" if st.cls != "closed" else
            " (closed before any request by the child that used the authorization)" if st.consumed else
            " (closed: no child used the authorization, no request sent)")
-    admission = (f"passes the ledger's job checks for a fresh decision (its reservation still checks the rest)"
+    admission = ("passes the ledger's job checks for a fresh decision (its reservation still checks the rest)"
                  if st.blocked is None else f"is not admitted again: {st.blocked}")
     return (f"Supervised send failed: rc={rc}; {what} was written but a flush or the lock release failed ({exc}): the "
             f"ledger now records it as {st.cls}{how}; task {task} {admission}; a crash may still remove that record's "
@@ -1306,7 +1306,7 @@ def child_verify(auth_path: Path):
         if _canon(body) != payload_bytes:
             return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision", consumed)
         return args, brief, dec, body, None, consumed
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:  # nesting: GPT on 2a5f51f, 2
         return (*none, f"authorization unusable: {type(exc).__name__}: {exc}", consumed)
 
 
@@ -1419,7 +1419,7 @@ def _child_refusal(priv: Path):
         return None
     try:
         r = json.loads(_read_private(priv / REFUSAL_FILE, REFUSAL_MAX_BYTES).decode("utf-8"))
-    except (OSError, ValueError) as exc:  # a refusal record that cannot be read is still a refusal
+    except (OSError, ValueError, RecursionError) as exc:  # a refusal record that cannot be read is still a refusal
         return f"its refusal record is unreadable: {exc}"
     why = r.get("refused-in-child") if isinstance(r, dict) else None
     return why if isinstance(why, str) else None
@@ -1570,7 +1570,11 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
     try:
         auth_bytes = _read_private(auth, 64 * 1024)
         nonce, auth_sha = json.loads(auth_bytes)["nonce"], _sha(auth_bytes)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # checked before any use: a nonce that is not this hand-off's own (another type, another form, another
+        # directory's) never reaches the ledger writer (GPT on 2a5f51f, 2: {"nonce": []} raised TypeError there)
+        if not isinstance(nonce, str) or not HEX32.fullmatch(nonce) or auth.parent.name != f"dispatch-{nonce}":
+            raise ValueError("its nonce is not this hand-off's")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read: "
                     f"{exc}): whether task {task} is resolved is not known; check the ledger before any retry (see "
                     "hosts/grok/README.md)"))
