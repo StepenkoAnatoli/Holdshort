@@ -189,7 +189,8 @@ jobs:
   pre-commit-hook-git-2-34:
     name: pre-commit-hook-git-2.34
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    # ubuntu:22.04 as pulled by this job's first run (2026-12-09)
+    container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
     steps:
       - name: Install the distribution's git and python3
         run: |
