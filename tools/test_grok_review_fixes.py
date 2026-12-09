@@ -4981,12 +4981,31 @@ class Coord25_IntegrationOf26570ad(Base):
         self.assertIn("supervisor", D._real_files_clash(wd, st, [self.spend, st.with_name(st.name + ".lock")]))
 
 
+def _fire(self, tag):
+    """Record that an injected fault fired (the coordinator on #185 round 17, F2: a stub whose arity drifted never
+    fired, and the test still passed)."""
+    self.__dict__.setdefault("fired", []).append(tag)
+
+
+def _assert_fired(self, *tags):
+    for tag in tags:
+        self.assertIn(tag, self.__dict__.get("fired", []), f"the injected fault {tag!r} never fired")
+
+
 class Coord26_RealOutcomes(Base):
     """#185's job identity (31ce96a): a task id is released only by a terminal outcome record. #187 classifies real
     provider replies (the owner's decision, via the coordinator): completed, length, unverified and an explicit provider
     rejection (rejected) release; a 200 with any provider error, 408 and 5xx, a truncated or malformed body and a lost
     connection block. The record carries the generation id, and the cost only when complete usage proves it."""
 
+    fire, assertFired = _fire, _assert_fired
+
+    def _raising(self, tag, make):
+        """A stand-in that records it fired, then raises make()."""
+        def raise_(*a, **k):
+            self.fire(tag)
+            raise make()
+        return raise_
     OK_USAGE = {"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.0123,
                 "completion_tokens_details": {"reasoning_tokens": 400}}
 
@@ -5178,16 +5197,17 @@ class Coord26_RealOutcomes(Base):
 
     def test_a_child_that_refuses_before_any_request_closes_and_releases(self):
         cases = [
-            ("budget refusal", lambda D, OR: setattr(OR, "reserve", lambda *a, **k: (_ for _ in ()).throw(
-                OR.BudgetError("worst case over the allowance"))), 6),
-            ("recheck refusal", lambda D, OR: setattr(OR, "chat", lambda *a, **k: (_ for _ in ()).throw(
-                OR.RecheckRefused("Gate 3 failed at the real time; nothing sent"))), 3),
+            ("budget refusal", lambda D, OR: setattr(OR, "reserve", self._raising(
+                "budget refusal", lambda: OR.BudgetError("worst case over the allowance"))), 6),
+            ("recheck refusal", lambda D, OR: setattr(OR, "chat", self._raising(
+                "recheck refusal", lambda: OR.RecheckRefused("Gate 3 failed at the real time; nothing sent"))), 3),
         ]
         for name, prep, prc in cases:
             with self.subTest(name):
                 self.fresh()
                 rec = Recorder(payload=reply())
                 rc, child, dec, D, OR = self.run_one(rec, prepare=prep)
+                self.assertFired(name)
                 self.assertEqual((rc, child, rec.calls), (prc, D.CLOSED_BEFORE_SEND, []), self.out)
                 self.assertEqual([o[4] for o in self.outcomes()], ["closed"])
                 rc2, out2 = self.released(dec)
@@ -5210,8 +5230,11 @@ class Coord26_RealOutcomes(Base):
         # names the persisted reply
         self.fresh()
         rec = Recorder(payload=reply())
-        rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(
-            D, "_publish_bundle", lambda *a, **k: (None, "the disk is full")))
+        def unpublished(*a, **k):
+            self.fire("publication failure")
+            return None, "the disk is full"
+        rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(D, "_publish_bundle", unpublished))
+        self.assertFired("publication failure")
         self.assertEqual((rc, child, len(rec.calls)), (D.PUBLISH_FAILED, 0, 1), self.out)
         self.assertEqual([o[4] for o in self.outcomes()], ["completed"])
         self.assertIn("response.json", self.out)
@@ -5229,8 +5252,9 @@ class Coord26_RealOutcomes(Base):
             with self.subTest(name):
                 self.fresh()
                 rec = Recorder(payload=payload)
-                rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(
-                    OR, "settle", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device"))))
+                rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(OR, "settle", self._raising(
+                    "settlement failure", lambda: OSError(28, "No space left on device"))))
+                self.assertFired("settlement failure")
                 self.assertEqual((child, len(rec.calls)), (crc, 1), self.out)
                 self.assertNotEqual(rc, 0, self.out)
                 self.assertIn("NOT settled", self.out)
@@ -5259,10 +5283,12 @@ class Coord26_RealOutcomes(Base):
 
             def write(path, data):
                 if Path(path).name == D.EVIDENCE_FILE:
+                    self.fire("no signal")
                     raise OSError(28, "No space left on device")
                 return real(path, data)
             D._write_private = write
         rc, child, dec, D, OR = self.run_one(rec, prepare=no_signal)
+        self.assertFired("no signal")
         self.assertEqual((child, len(rec.calls)), (D.SEND_UNRESOLVED, 1), self.out)
         self.assertNotEqual(rc, 0, self.out)
         self.assertEqual(self.outcomes(), [])
@@ -5279,6 +5305,7 @@ class Coord26_RealOutcomes(Base):
                 self.assertEqual(self.outcomes()[0][8], want)
 
     def fresh(self):
+        self.__dict__.pop("fired", None)  # each case proves its own fault fired
         shutil.rmtree(self.dir / "state", ignore_errors=True)
         for f in (self.used, self.used.with_name(self.used.name + ".auth")):
             f.unlink(missing_ok=True)
@@ -5378,6 +5405,7 @@ class Coord28_RealCompletionPointOfEe48513(Base):
     the parent's outcome record follow one completion point, the signalled record, decoded strictly; and an outcome
     whose flush failed is reported as what the ledger now holds, read again, never as unknown when it is committed."""
 
+    fire, assertFired = _fire, _assert_fired
     OK_USAGE = Coord26_RealOutcomes.OK_USAGE
     outcomes = Coord26_RealOutcomes.outcomes
     run_one = Coord26_RealOutcomes.run_one
@@ -5396,10 +5424,12 @@ class Coord28_RealCompletionPointOfEe48513(Base):
 
             def sync(d):
                 if (Path(d) / D.EVIDENCE_FILE).exists():
+                    self.fire("final flush")
                     raise OSError(5, "flush failed")
                 return real(d)
             D._sync_dir = sync
         rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("final flush")
         self.assertEqual([o[4] for o in self.outcomes()], ["completed"], self.out)
         self.assertEqual(child, 0, self.out)
 
@@ -5409,7 +5439,9 @@ class Coord28_RealCompletionPointOfEe48513(Base):
 
             def write(path, data):
                 if Path(path).name == D.EVIDENCE_FILE:
-                    data = make(Path(path).parent, data)
+                    done = real(path, make(Path(path).parent, data))
+                    self.fire("signal")  # after the altered signal is on disk
+                    return done
                 return real(path, data)
             D._write_private = write
         return self.run_one(self._good(), prepare=prepare)
@@ -5424,6 +5456,7 @@ class Coord28_RealCompletionPointOfEe48513(Base):
             with self.subTest(name):
                 self.fresh()
                 rc, child, _, D, _ = self._signal(make)
+                self.assertFired("signal")
                 self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
                 self.assertNotEqual(rc, 0, self.out)
                 self.assertEqual(self.outcomes(), [], self.out)
@@ -5436,10 +5469,12 @@ class Coord28_RealCompletionPointOfEe48513(Base):
             def record(*a, **k):
                 done = real(*a, **k)
                 if a[5] != "closed":
+                    self.fire("outcome flush")
                     raise OSError(5, "flush failed")
                 return done
             D._record_outcome = record
         rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("outcome flush")
         self.assertEqual([o[4] for o in self.outcomes()], ["completed"])
         self.assertNotEqual(rc, 0, self.out)
         self.assertNotIn("outcome is unknown", self.out)
@@ -5458,6 +5493,7 @@ class Coord28_RealCompletionPointOfEe48513(Base):
         def record(*a, **k):
             done = real(*a, **k)
             if a[5] != "closed":
+                self.fire("outcome flush")
                 raise OSError(5, "flush failed")
             return done
         D._record_outcome = record
@@ -5471,10 +5507,12 @@ class Coord28_RealCompletionPointOfEe48513(Base):
 
             def job_problem(pair, task, ledger):  # spent once this dispatch's outcome is in the ledger
                 if any(o.task == task and o.cls != "closed" for o in pair.outcomes.values()):
+                    self.fire("allowance spent")
                     return f"task {task} has used its repair allowance"
                 return real(pair, task, ledger)
             D._job_problem = job_problem
         rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("outcome flush", "allowance spent")
         self.assertNotEqual(rc, 0, self.out)
         self.assertIn("ledger now records it as completed", self.out)
         self.assertIn(f"task {dec['task-id']} is not admitted again: task {dec['task-id']} has used its repair "
@@ -5484,8 +5522,12 @@ class Coord28_RealCompletionPointOfEe48513(Base):
     def test_f2_an_unreadable_pair_after_the_failure_is_not_known(self):
         def prepare(D, OR):
             self._flush_fails(D)
-            D._ledger_state = lambda *a, **k: None
+            def unreadable(*a, **k):
+                self.fire("unreadable pair")
+
+            D._ledger_state = unreadable
         rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("outcome flush", "unreadable pair")
         self.assertNotEqual(rc, 0, self.out)
         self.assertIn(f"whether task {dec['task-id']} is resolved is not known", self.out)
         self.assertNotIn("admitted again", self.out)
@@ -5497,10 +5539,12 @@ class Coord28_RealCompletionPointOfEe48513(Base):
 
             def record(*a, **k):
                 if a[5] != "closed":
+                    self.fire("no space")
                     raise OSError(28, "no space")
                 return real(*a, **k)
             D._record_outcome = record
         rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("no space")
         self.assertEqual(self.outcomes(), [])
         self.assertNotEqual(rc, 0, self.out)
         self.assertIn("outcome is unknown", self.out)
@@ -5523,12 +5567,14 @@ class Coord28_RealCompletionPointOfEe48513(Base):
                         doc = json.loads(a.read_text())
                         doc["nonce"] = bad
                         a.write_text(json.dumps(doc))
+                        self.fire("nonce changed")
                         return rc
                     D.send_child = child
                 try:
                     rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
                 except Exception as exc:  # noqa: BLE001 - the claim is that nothing escapes
                     self.fail(f"{type(exc).__name__} escaped the parent: {exc}")
+                self.assertFired("nonce changed")
                 self.assertEqual(child, 0, self.out)
                 self.assertNotEqual(rc, 0, self.out)
                 self.assertNotIn("Traceback", self.out)
@@ -5558,6 +5604,7 @@ class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
     checked (a regular file, this user's own, not writable by group or others) before it is locked, and after the lock
     the path must still name it, as #185's replay-ledger locks are."""
 
+    fire, assertFired = _fire, _assert_fired
     OK_USAGE = Coord26_RealOutcomes.OK_USAGE
     outcomes = Coord26_RealOutcomes.outcomes
     run_one = Coord26_RealOutcomes.run_one
@@ -5578,10 +5625,12 @@ class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
                     def verify(auth_path):
                         out = real(auth_path)
                         setattr(out[-1], field, bad)
+                        self.fire("lifetime")
                         return out
                     D.child_verify = verify
                 rec = self._good()
                 rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+                self.assertFired("lifetime")
                 self.assertEqual(rec.calls, [], self.out)
                 self.assertNotEqual(rc, 0, self.out)
                 self.assertIn("recheck before sending failed", self.out)
@@ -5672,6 +5721,7 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
     its authorization, nothing it does reads auth.json again. A file swapped in after the consumption (another nonce,
     another lifetime) neither moves the closure onto another authorization nor changes the recheck."""
 
+    fire, assertFired = _fire, _assert_fired
     OK_USAGE = Coord26_RealOutcomes.OK_USAGE
     outcomes = Coord26_RealOutcomes.outcomes
     run_one = Coord26_RealOutcomes.run_one
@@ -5690,6 +5740,7 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
                 seen["nonce"] = doc["nonce"]
                 change(doc)
                 Path(auth_path).write_text(json.dumps(doc))
+                self.fire("swap")
                 return out
             D.child_verify = verify
             if also:
@@ -5704,10 +5755,12 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
 
         def refuse(D, OR):
             def chat(*a, **k):
+                self.fire("budget refusal")
                 raise OR.BudgetError("over the allowance (test)")
             OR.chat = chat
         seen, prepare = self._swap_after_consumption(other, refuse)
         rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("swap", "budget refusal")
         self.assertEqual(child, D.CLOSED_BEFORE_SEND, self.out)
         self.assertEqual([(o[1], o[4]) for o in self.outcomes()], [(seen["nonce"], "closed")], self.out)
 
@@ -5719,6 +5772,7 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
         rec = self._good()
         seen, prepare = self._swap_after_consumption(aged)
         rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+        self.assertFired("swap")
         self.assertEqual(len(rec.calls), 1, self.out)  # the recheck passed on the consumed lifetime: the send went out
         self.assertEqual(child, 0, self.out)
         # the parent then finds auth.json changed since issuance: #185's read-only report (GPT on 8a8320f, F2), nothing
@@ -5731,6 +5785,7 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
         # auth.json replaced by an array nested past the decoder's limit, after the consumption
         def refuse(D, OR):
             def chat(*a, **k):
+                self.fire("budget refusal")
                 raise OR.BudgetError("over the allowance (test)")
             OR.chat = chat
             real = D.child_verify
@@ -5738,12 +5793,14 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
             def verify(auth_path):
                 out = real(auth_path)
                 Path(auth_path).write_text("[" * 100000 + "]" * 100000)
+                self.fire("nested")
                 return out
             D.child_verify = verify
         try:
             rc, child, dec, D, _ = self.run_one(self._good(), prepare=refuse)
         except RecursionError as exc:
             self.fail(f"RecursionError escaped: {exc}")
+        self.assertFired("nested", "budget refusal")
         self.assertIn(child, (D.CLOSED_BEFORE_SEND,), self.out)
         self.assertEqual([o[4] for o in self.outcomes()], ["closed"], self.out)
 
@@ -5753,6 +5810,7 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
     and its completion signal from another dispatch, misfiled into this dispatch's directory, are no evidence for this
     dispatch: the signal names the authorization it was produced under."""
 
+    fire, assertFired = _fire, _assert_fired
     OK_USAGE = Coord26_RealOutcomes.OK_USAGE
     outcomes = Coord26_RealOutcomes.outcomes
     run_one = Coord26_RealOutcomes.run_one
@@ -5773,10 +5831,12 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
                 assert why is None and consumed is not None, why
                 for n, data in theirs.items():
                     D._write_private(auth_path.parent / n, data)
+                self.fire("misfiled")
                 return 0
             D.send_child = child
         rec = self._good()
         rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+        self.assertFired("misfiled")
         self.assertEqual(rec.calls, [])
         self.assertNotEqual(rc, 0, self.out)
         self.assertEqual(self.outcomes(), [], "another dispatch's record was recorded as this one's outcome")
