@@ -661,6 +661,9 @@ After GPT's forty-ninth review of #179 (test code only):
   - the reaper's own tests observe its teardown by name: they replaced os.kill, which teardown never called (its kill
     is bound at its definition), and failed by self.fail inside main, whose catch-all records it; a teardown run on an
     unavailable path, or before the first record, passed them (the break test of 1a06ad7, H4)
+  - B3's reaper ends its case and runs its teardown on every way out once it has started the case, SIGINT and
+    SIGTERM included, and ignores both during the teardown: a SIGINT to the reaper, or to its group as Ctrl-C sends
+    it, ended it with no teardown, and what the case left ran on (the break test of 1a06ad7, H5)
 """
 from __future__ import annotations
 
@@ -2678,6 +2681,21 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
         sleep(0.01)
 
 
+def hold(*numbers):
+    """NUMBERS ignored from here in this process, where this is its main thread (the reaper); in a test's other thread,
+    which cannot set them, nothing."""
+    for number in numbers:
+        try:
+            signal.signal(number, signal.SIG_IGN)
+        except ValueError:  # not the main thread
+            pass
+
+
+def ended(number, frame):
+    """SIGTERM's handler in the reaper: an exception, so that the teardown runs as for Ctrl-C's KeyboardInterrupt."""
+    raise SystemExit(f"ended by signal {number}")
+
+
 def capped(report, keep=50, size=10, chars=300):
     """REPORT as one line of at most about 4 KiB, which fits a pipe's buffer even at its smallest (one page), so that
     writing it never waits on the runner, which reads it only once this reaper has ended: each list cut to KEEP
@@ -2734,19 +2752,33 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic, sigchld
         first = b'{"starting": true}\n'
         if os.write(report_fd, first) != len(first):
             raise OSError("its first record was cut short")
-        proc = popen(case)  # its only child; stdin, stdout and stderr are this reaper's, which are the runner's
-        deadline = clock() + limit
-        while proc.poll() is None and clock() < deadline:
-            time.sleep(0.05)
-        if proc.poll() is None:  # the outer bound: its own direct child, killed and reaped
-            report["stalled"] = True
-            proc.kill()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:  # still its child: the teardown reports it
-                pass
-        report["case"] = proc.returncode
-        report.update(teardown(clock() + 10, clock=clock))
+        proc = None
+        try:
+            proc = popen(case)  # its only child; stdin, stdout and stderr are this reaper's, which are the runner's
+            deadline = clock() + limit
+            while proc.poll() is None and clock() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:  # the outer bound: its own direct child, killed and reaped
+                report["stalled"] = True
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:  # still its child: the teardown reports it
+                    pass
+            report["case"] = proc.returncode
+        finally:
+            # Whatever ends the wait for the case (Ctrl-C, SIGTERM, an error), the case is ended and the teardown runs,
+            # with SIGINT and SIGTERM ignored from here so that neither cuts it short (the break test of 1a06ad7, H5:
+            # a SIGINT to the reaper, or to its group as Ctrl-C sends it, ended it with no teardown, and what the case
+            # left ran on). The case started before this, with both at their default
+            hold(signal.SIGINT, signal.SIGTERM)
+            if proc is not None and proc.poll() is None:  # ended early: its own direct child, killed and reaped
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:  # still its child: the teardown reports it
+                    pass
+            report.update(teardown(clock() + 10, clock=clock))
         return report
     except BaseException as e:  # reported, so that the runner fails B3 on it
         report["error"] = repr(e)
@@ -2769,6 +2801,8 @@ if __name__ == "__main__":
     # and Popen reads the case's lost status as 0 (the break test of 1a06ad7, H1)
     ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:  # a handler, which the case's exec resets to the default
+        signal.signal(signal.SIGTERM, ended)
     main(sys.argv, sigchld_ignored=ignored)
 '''
 
@@ -3732,6 +3766,75 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((reaper["error"], reaper["case"], reaper["no_children"], reaper["unresolved"]),
                          (None, 0, True, None), reaper)
         self.assertIn(sleeper, reaper["reaped"], reaper)
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_b3_reaper_tears_down_whatever_ends_its_wait(self):
+        # Once B3's reaper has started its case, it ends the case and runs its teardown on every way out: an error or
+        # a KeyboardInterrupt in its wait (here its clock, its own), and, run for real, SIGINT (as Ctrl-C sends it to
+        # the group) and SIGTERM to the reaper while a stand-in case waits, having left a sleeper in a session of its
+        # own: the sleeper is reaped, and nothing is left (the break test of 1a06ad7, H5: either signal ended the
+        # reaper with no teardown, and the sleeper ran on)
+        import types
+        ns = {"__name__": "b3_reaper"}
+        exec(B3_REAPER, ns)
+        ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
+        torn = []
+        ns["teardown"] = lambda until, clock: torn.append(until) or {"reaped": [7], "pending": [], "refused": {},
+                                                                     "unreadable": {}, "no_children": True}
+        case = types.SimpleNamespace(returncode=None, killed=0)
+        case.poll = lambda: case.returncode
+        case.wait = lambda timeout=None: case.returncode
+
+        def kill():
+            case.killed += 1
+            case.returncode = -int(signal.SIGKILL)
+        case.kill = kill
+        calls = []
+
+        def clock():  # its third reading is interrupted, in the wait for the case
+            calls.append(1)
+            if len(calls) == 3:
+                raise KeyboardInterrupt()
+            return 0.0
+        saved = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+        read_end, write_end = os.pipe()
+        try:
+            report = ns["main"](["reaper", str(write_end), "60", "case"], prctl=lambda option, *args: (0, 0),
+                                popen=lambda argv: case, clock=clock)
+        finally:
+            for number, handler in saved.items():  # the reaper ignores both once its wait ends; this runner must not
+                signal.signal(number, handler)
+            os.close(read_end)
+        self.assertEqual((case.killed, len(torn), report["error"], report["case"], report["no_children"]),
+                         (1, 1, "KeyboardInterrupt()", None, True), report)
+        stand_in = ("import subprocess, time\n"
+                    "p = subprocess.Popen(['sleep', '20'], start_new_session=True)\n"
+                    "print(p.pid, flush=True)\n"
+                    "time.sleep(30)\n")
+        for number, error in ((signal.SIGINT, "KeyboardInterrupt"), (signal.SIGTERM, "SystemExit")):
+            report_r, report_w = os.pipe()
+            try:
+                reaper = subprocess.Popen([sys.executable, "-I", "-c", B3_REAPER, str(report_w), "60", sys.executable,
+                                           "-c", stand_in], stdout=subprocess.PIPE, pass_fds=(report_w,))
+            finally:
+                os.close(report_w)
+            try:
+                line = reaper.stdout.readline()
+                if line:  # the case has started: its sleeper's pid
+                    os.kill(reaper.pid, number)  # this runner's own direct child, which waits for its case
+                reaper.wait(timeout=40)
+            finally:
+                reaper.stdout.close()
+                if reaper.poll() is None:
+                    reaper.kill()
+                    reaper.wait()
+            report = self.b3_reaper_report(self.b3_drain(report_r), reaper.returncode)
+            os.close(report_r)
+            if report.get("unavailable"):
+                self.skipTest(report["unavailable"])
+            self.assertIn(error, report.get("error") or "", report)
+            self.assertIn(int(line), report.get("reaped", []), report)
+            self.assertEqual(report.get("no_children"), True, report)
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
