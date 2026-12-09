@@ -658,6 +658,9 @@ After GPT's forty-ninth review of #179 (test code only):
     ECHILD on its wait (a policy on wait4 with pid -1), B3 passed while a process the case left ran on; now the reaper
     ends what /proc names, and the teardown is unresolved if /proc still names a child, or cannot be read, at its
     deadline (the break test of 1a06ad7, H3)
+  - the reaper's own tests observe its teardown by name: they replaced os.kill, which teardown never called (its kill
+    is bound at its definition), and failed by self.fail inside main, whose catch-all records it; a teardown run on an
+    unavailable path, or before the first record, passed them (the break test of 1a06ad7, H4)
 """
 from __future__ import annotations
 
@@ -3316,11 +3319,14 @@ class GroupIdReuse(unittest.TestCase):
                                          "entries are owned by uid 1000"),
                 ({}, None, (None, "statx of /proc/self/stat failed: EPERM"),
                  "cannot be shown non-dumpable: statx of /proc/self/stat failed")):
-            started, signalled = [], []
+            started, torn = [], []
             ns["own_view"] = lambda own=own: own
             ns["proc_stat_owner"] = lambda owner=owner: owner
+            # what would signal: teardown, observed here by its name in the reaper's globals (its kill is bound at its
+            # definition, so a stand-in for os.kill would never see one; the break test of 1a06ad7, H4)
+            ns["teardown"] = lambda *args, torn=torn, **kwargs: torn.append(args) or {}
             ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                             set_blocking=os.set_blocking, kill=lambda pid, sig: signalled.append(pid))
+                                             set_blocking=os.set_blocking)
             read_end, write_end = os.pipe()
             report = ns["main"](["reaper", str(write_end), "5", "case"],
                                 prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
@@ -3329,7 +3335,7 @@ class GroupIdReuse(unittest.TestCase):
                 sent = json.loads(f.read())
             self.assertEqual(report, sent)
             self.assertIn(expected, sent["unavailable"] or "")
-            self.assertEqual((started, signalled), ([], []))  # nothing started, nothing signalled
+            self.assertEqual((started, torn), ([], []))  # nothing started, nothing torn down or signalled
             self.assertEqual(self.b3_verdict({}, None, dict(sent, unresolved=None))[0], "skip")  # as B3 decides it
 
     def test_b3_reaper_teardown_is_bounded_and_says_what_it_left(self):
@@ -3502,9 +3508,11 @@ class GroupIdReuse(unittest.TestCase):
         ns = {"__name__": "b3_reaper"}
         exec(B3_REAPER, ns)
         ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
-        started = []
+        started, torn = [], []
+        # observed by a record, not by self.fail, which main's catch-all would record and return (H4)
+        ns["teardown"] = lambda *args, **kwargs: torn.append(args) or {}
         ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                         set_blocking=os.set_blocking, kill=lambda pid, sig: self.fail("a signal"))
+                                         set_blocking=os.set_blocking)
         read_end, write_end = os.pipe()
         os.close(read_end)  # its write refused: EPIPE (Python ignores SIGPIPE)
         try:
@@ -3515,7 +3523,8 @@ class GroupIdReuse(unittest.TestCase):
                 os.close(write_end)  # main closes its report descriptor: this is for a main that did not get there
             except OSError:
                 pass
-        self.assertEqual(started, [], "the case started though the first record was refused")
+        self.assertEqual((started, torn), ([], []), "the case started, or a teardown ran, though the first record was "
+                                                    "refused")
         self.assertIn("BrokenPipeError", report["error"] or "")
         first, final = b'{"starting": true}\n', json.dumps({"case": 0, "reaped": [], "pending": [], "refused": {},
                                                              "no_children": True})
