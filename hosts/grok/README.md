@@ -697,10 +697,12 @@ opt-in OpenRouter real mode described below.
       signal, or a signal or record with a bare `NaN` or a member named
       twice, never reaches it, for either process.
     - When writing the outcome fails partway, the parent reads the ledger
-      again under its locks and reports what it now holds (#185's F6): a
-      committed outcome releases the task (the report says so), anything
-      else leaves it blocked; neither is reported as a success, and nothing
-      is published.
+      again under its locks and reports what it now holds, as in mock mode
+      (#185's F6 and F2, `_recorded_report`): a committed outcome with the
+      ledger's own job verdict for the task (a committed outcome does not by
+      itself admit it: the repair allowance may be spent), an unreadable
+      pair as not known, anything else as unresolved; none is reported as a
+      success, and nothing is published.
     - The outcome record carries the HTTP status, the sha256 and length of
       the child's `response.json`, the reply's generation id when it is a
       short plain token, and the cost in microdollars only when complete

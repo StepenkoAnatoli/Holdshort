@@ -2485,10 +2485,11 @@ def _unknown_outcome(dec: dict | None, why: str) -> None:
                    "is resolved (see hosts/grok/README.md)" if task else "")))
 
 
-def _not_durable(dec: dict | None, why: str, admitted: bool) -> None:
-    """Why a real dispatch is not reported as a success: its outcome is unknown, or recorded but not durably."""
-    if admitted:
-        print(shown(f"The dispatch is not reported as a success: {why}"))
+def _not_durable(dec: dict | None, why: str, reported: bool) -> None:
+    """Why a real dispatch is not reported as a success: its outcome is unknown, or (reported: why is
+    _recorded_report's) recording it failed partway and the ledger, read again, says what it holds."""
+    if reported:
+        print(shown(why))
     else:
         _unknown_outcome(dec, why)
 
@@ -2530,7 +2531,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
     if "refused" in r:
         print(shown(f"REFUSED in child (budget): {r['refused']}"))
         return BUDGET_RC
-    unknown, admitted = None, False
+    unknown, reported = None, False
     if outcome is not None:
         try:  # only a record at the child's completion point is evidence (_published_record, as the child read it)
             signalled, _ = _published_record(response.parent)
@@ -2546,16 +2547,13 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
                                        str(len(raw)), request_id=rid, cost=cost):
                     unknown = "the ledger holds another outcome for this authorization"
             except OSError as exc:
-                # say what the ledger now holds, read again under its locks, never what it should hold (#185's F6)
+                # what the ledger now holds and what its job checks say, from one snapshot read again under its
+                # locks, never what it should hold: #185's _recorded_report (GPT on bd4bff0, F6; on ee48513, F2: a
+                # committed outcome does not by itself admit the task, the repair allowance may be spent)
                 task = dec.get("task-id") if isinstance(dec, dict) else None
-                held = _ledger_state(args.ledger, generation, nonce, task)
-                admitted = held is not None and held.committed
-                unknown = (f"its outcome was written but a flush failed ({exc}): the ledger now records it as "
-                           f"{held.cls}, so task {task} is admitted again; a crash may still remove that record's "
-                           "commit marker, which would block the task again (check the ledger)" if admitted else
-                           f"its outcome could not be recorded ({exc})" if held is not None else
-                           f"its outcome could not be recorded ({exc}), and the ledger cannot be read again: check it "
-                           "before any retry")
+                report = _recorded_report(rc, task, "its outcome", exc,
+                                          _ledger_state(args.ledger, generation, nonce, task))
+                reported, unknown = report is not None, report or f"its outcome could not be recorded ({exc})"
         else:
             unknown = why
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
@@ -2578,7 +2576,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
                     f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
         if unknown is not None:
-            _not_durable(dec, unknown, admitted)
+            _not_durable(dec, unknown, reported)
         return INCOMPLETE_RC
     # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
     # choices is UNVERIFIED, never response-content.txt
@@ -2597,7 +2595,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             print(shown(f"Supervised real send failed: the verified reply could not be published ({why}); the call is "
                         f"settled at ${r['cost-usd']:.6f} and the reply stays in {response}"))
             if unknown is not None:
-                _not_durable(dec, unknown, admitted)
+                _not_durable(dec, unknown, reported)
             return PUBLISH_FAILED
     # a readable copy under the shared name; never bound, never applied (apply_files.py takes only the bundle)
     out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
@@ -2630,10 +2628,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             print(shown(f"NOT an authorized successful dispatch; the call is settled at ${r['cost-usd']:.6f} "
                         f"({r['cost-source']})."))
         if unknown is not None:
-            _not_durable(dec, unknown, admitted)
+            _not_durable(dec, unknown, reported)
         return UNVERIFIED_RC
     if unknown is not None:  # a verified reply whose outcome could not be recorded: reported, the task stays blocked
-        _not_durable(dec, unknown, admitted)
+        _not_durable(dec, unknown, reported)
     return 0
 
 

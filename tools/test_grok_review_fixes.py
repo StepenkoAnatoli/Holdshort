@@ -5441,10 +5441,51 @@ class Coord28_RealCompletionPointOfEe48513(Base):
         self.assertNotEqual(rc, 0, self.out)
         self.assertNotIn("outcome is unknown", self.out)
         self.assertIn("ledger now records it as completed", self.out)
-        self.assertIn(f"task {dec['task-id']} is admitted again", self.out)
+        # #185 at 2a5f51f (GPT on ee48513, F2): the ledger's own job checks, never "admitted again" as such
+        self.assertNotIn("admitted again", self.out)
+        self.assertIn(f"task {dec['task-id']} passes the ledger's job checks for a fresh decision", self.out)
         # the diagnostic names the record, not a reply defect it does not have
         self.assertIn("the reply is verified, but its outcome is not durably recorded", self.out)
         self.assertNotIn("no message object", self.out)
+        self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without a durable outcome")
+
+    def _flush_fails(self, D):
+        real = D._record_outcome
+
+        def record(*a, **k):
+            done = real(*a, **k)
+            if a[5] != "closed":
+                raise OSError(5, "flush failed")
+            return done
+        D._record_outcome = record
+
+    def test_f2_a_committed_outcome_reports_the_ledgers_job_verdict(self):
+        # GPT on ee48513, F2, in real mode: a committed outcome does not by itself admit the task (the repair
+        # allowance may be spent); the report says what the ledger's job checks say, from the same snapshot
+        def prepare(D, OR):
+            self._flush_fails(D)
+            real = D._job_problem
+
+            def job_problem(pair, task, ledger):  # spent once this dispatch's outcome is in the ledger
+                if any(o.task == task and o.cls != "closed" for o in pair.outcomes.values()):
+                    return f"task {task} has used its repair allowance"
+                return real(pair, task, ledger)
+            D._job_problem = job_problem
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn("ledger now records it as completed", self.out)
+        self.assertIn(f"task {dec['task-id']} is not admitted again: task {dec['task-id']} has used its repair "
+                      "allowance", self.out)
+        self.assertNotIn("passes the ledger's job checks", self.out)
+
+    def test_f2_an_unreadable_pair_after_the_failure_is_not_known(self):
+        def prepare(D, OR):
+            self._flush_fails(D)
+            D._ledger_state = lambda *a, **k: None
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn(f"whether task {dec['task-id']} is resolved is not known", self.out)
+        self.assertNotIn("admitted again", self.out)
         self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without a durable outcome")
 
     def test_f6_an_outcome_never_written_stays_unknown(self):
