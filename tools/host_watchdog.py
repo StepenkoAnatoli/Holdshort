@@ -776,8 +776,12 @@ def _run_locked(args, cmd: list[str]) -> int:
     state["repairs_used"] += 1
     state["repair_pending"] = True
     save_state(args.state, state)
+    # opted in, the grant is conditional: the caller's own record of the attempt decides (owner decision 2026-12-08;
+    # hosts/grok/dispatch.py admits a repair only when its ledger holds a valid terminal outcome for the earlier nonce)
+    conditional = ("; conditional: the caller admits the repair only if its own record holds a valid terminal outcome "
+                   "for this attempt") if args.repair_exit_code is not None else ""
     safe_print(f"host_watchdog: attempt failed ({reason}); repair "
-          f"{state['repairs_used']}/{args.allowance} consumed — caller may retry once",
+          f"{state['repairs_used']}/{args.allowance} consumed — caller may retry once{conditional}",
           file=sys.stderr)
     return 1
 

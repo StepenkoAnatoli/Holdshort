@@ -3618,7 +3618,8 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertEqual(repair.returncode, 3, repair.stdout)  # the watchdog's state is terminal
         self.assertIn("REFUSED: ", repair.stdout)
         self.assertEqual(fresh_repair.returncode, 3, fresh_repair.stdout)  # a fresh state dir: the ledger refuses
-        self.assertIn("REFUSED: OSError: task general-task has an unresolved dispatch", fresh_repair.stdout)
+        self.assertIn("REFUSED: OSError: outcome unknown — job blocked: task general-task has an unresolved dispatch",
+                      fresh_repair.stdout)
         self.assertIn("its request may have been sent (the outcome is unknown)", fresh_repair.stdout)
         self.assertNotIn(d2["decision-sha256"], self.ledger.read_text())  # refused before any reservation
         self.assertEqual(new_job.returncode, 0, new_job.stdout + new_job.stderr)
@@ -4157,7 +4158,8 @@ sys.exit(d.main(rest))
         """(url, posts, release): a loopback server answering each POST as told, in order, then as the mock does:
         "mock" (a MOCK completion), "unmarked" (valid, not marked MOCK), "length" (finish_reason length), "drop" (the
         connection closed, no status), "truncated" (a body shorter than its Content-Length), "502"/"504" (a complete
-        error body), "error200" (a 200 carrying an error), "hold" (answered as the mock once release is set)."""
+        error body), "error200" (a 200 carrying an error), "filter"/"tools" (finish_reason content_filter or
+        tool_calls), "hold" (answered as the mock once release is set)."""
         import http.server
         import threading
         log = self.dir / f"outcome-server-{len(list(self.dir.glob('outcome-server-*')))}.jsonl"
@@ -4180,7 +4182,8 @@ sys.exit(d.main(rest))
                 if how == "hold":
                     release.wait(8)
                     how = "mock"
-                choice = {"index": 0, "finish_reason": "length" if how == "length" else "stop",
+                finish = {"length": "length", "filter": "content_filter", "tools": "tool_calls"}.get(how, "stop")
+                choice = {"index": 0, "finish_reason": finish,
                           "message": {"role": "assistant", "content": "reply"}}
                 if how == "drop":
                     self.close_connection = True
@@ -4292,9 +4295,10 @@ sys.exit(d.main(rest))
                                  {self.hash_of(first): cls, self.hash_of(second): "completed"})
 
     def test_q41_an_unrecognised_reply_leaves_the_task_unresolved(self):
-        # rows: a truncated body, a complete 502 or 504, a 200 with a provider error: 1 -> 1, blocked
+        # rows: a truncated body, a complete 502 or 504, a 200 with a provider error, a finish_reason outside the
+        # closed set ("stop" or absent, "length"): 1 -> 1, blocked
         brief = self.fix / "brief-general.json"
-        for n, reply in enumerate(("truncated", "502", "504", "error200")):
+        for n, reply in enumerate(("truncated", "502", "504", "error200", "filter", "tools")):
             with self.subTest(reply=reply):
                 self.ledger = self.dir / f"q41-{n}-ledger.txt"
                 url, posts, _ = self.outcome_server(reply)
@@ -4352,6 +4356,8 @@ sys.exit(d.main(rest))
                 second, policy2 = self.repair_decision(brief, f"q42-{n}-next")
                 p = self.run_dispatch(brief, second, policy2, url, f"q42-{n}-restart")
                 self.assertEqual(p.returncode, 0 if n == 2 else 3, p.stdout + p.stderr)
+                if n < 2:  # blocked, no automatic reconcile: the refusal names the manual procedure
+                    self.assertIn('"Recovering an unresolved dispatch" in hosts/grok/README.md', p.stdout)
                 self.assertEqual(len(posts()), sends_after)
 
     def test_q43_two_fresh_decisions_after_a_release_admit_one(self):
@@ -4419,7 +4425,9 @@ sys.exit(d.main(rest))
         second, policy2 = self.repair_decision(brief, "q45-repair")
         p = self.run_dispatch(brief, second, policy2, url, "q45-state")
         self.assertEqual(p.returncode, 3, p.stdout)
-        self.assertIn("has an unresolved dispatch", p.stdout)
+        (nonce,) = self.ledger_view().consumed
+        self.assertIn("outcome unknown — job blocked: task general-task has an unresolved dispatch", p.stdout)
+        self.assertIn(f"(nonce {nonce})", p.stdout)
         self.assertEqual(len(posts()), 1)
 
     def test_q46_stale_contradictory_or_corrupt_outcome_records_fail_closed(self):
@@ -4499,6 +4507,45 @@ sys.exit(d.main(rest))
                 D._reserve(ledger, "9" * 64, tj("9" * 64))
         with mock.patch.object(D, "LEDGER_MAX_BYTES", need):
             self.assertTrue(D._reserve(ledger, "9" * 64, tj("9" * 64)))
+
+    def test_q49_a_consumption_and_the_parents_closure_never_both_win(self):
+        # the child consuming its authorization at the moment the parent closes it: they are serialized by the pair
+        # lock, exactly one wins, and when the child wins the parent writes no "closed"
+        import threading
+        D = _load(DISPATCH, "grok_dispatch_q49")
+        h = "a1" * 32
+        wins = {"child": 0, "parent": 0}
+        for trial in range(30):
+            ledger = self.dir / f"q49-{trial}.txt"
+            g = D._reserve(ledger, h, tj(h))
+            nonce, auth_sha = f"{trial:032x}", "e5" * 32
+            D._record_issued(ledger, g, nonce, h, auth_sha)
+            start, res = threading.Barrier(2), {}
+
+            def child():
+                start.wait()
+                res["child"] = D._consume(ledger, g, nonce, h, auth_sha)
+
+            def parent():
+                start.wait()
+                res["parent"] = D._record_outcome(ledger, g, nonce, h, auth_sha, "closed")
+            ts = [threading.Thread(target=child), threading.Thread(target=parent)]
+            for th in ts:
+                th.start()
+            for th in ts:
+                th.join(30)
+            auth = ledger.with_name(ledger.name + ".auth").read_text()
+            consumed, closed = res["child"] is None, res["parent"] is True
+            self.assertNotEqual(consumed, closed, (res, auth))  # exactly one wins
+            if consumed:
+                self.assertIn(f"consumed {nonce}\n", auth)
+                self.assertNotIn(f"outcome {nonce}", auth)  # the parent wrote no "closed"
+                wins["child"] += 1
+            else:
+                self.assertEqual(res["child"], "authorization closed (its dispatch stopped before any request)")
+                self.assertNotIn(f"consumed {nonce}", auth)
+                wins["parent"] += 1
+        self.assertEqual(sum(wins.values()), 30)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

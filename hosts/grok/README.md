@@ -276,6 +276,10 @@ supervision. It does not call the xAI API and does not perform live routing.
     `length` (a valid completion cut at its token limit). Mock mode records
     no request id or cost (`-`); #187 adds provider classification, request
     ids and cost.
+  - finish_reason is a closed set: `stop` or absent is a completion
+    (`completed` or `unverified`), `length` is `length`, and every other
+    value (`content_filter`, `tool_calls`, anything unknown) leaves the
+    dispatch unresolved.
   - Everything else leaves the dispatch unresolved and its task id blocked:
     a lost connection, a timeout, a killed child, a truncated or malformed
     body, a 200 carrying an error, any other status (502 and 504 included),
@@ -301,6 +305,20 @@ supervision. It does not call the xAI API and does not perform live routing.
     any other exit is terminal there. The exit code alone never admits a
     repair: the dispatcher admits one only under both locks, from the
     ledger's record.
+  - The supervisor's repair grant on exit 6 or 7 is conditional (owner
+    decision 2026-12-08): it reports so, and the dispatcher admits a repair
+    only under both ledger locks, when the earlier nonce has a valid terminal
+    outcome and the allowance has room. Treating `length` like `unverified`
+    (repair-eligible) is this dispatcher's design choice, open to review.
+  - Recovering an unresolved dispatch: this dispatcher never reconciles one
+    by itself and never sends again for it. Its refusal names the task, the
+    decision and the nonce. The child's evidence, if it got that far, is in
+    `<state-dir>/dispatch-<nonce>/` (`response.json`, `response-meta.json`,
+    `child-refusal.json`); the endpoint's own records may show whether the
+    request arrived. Do not edit or truncate either ledger file to release
+    the task (an edit is refused, or is the restore hazard below). To do the
+    work again, use a new task id; the blocked one stays blocked, with its
+    reservation as the record.
   - A durable dispatch id, assigned when a job is admitted, comes later
     with a real admission record (the learning-loop follow-up binds the
     policy at queue admission). A caller's own id may be logged, but never

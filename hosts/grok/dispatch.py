@@ -630,13 +630,16 @@ def _job_problem(pair, job: str, path: Path):
         n = nonce_of.get(d)
         o = pair.outcomes.get(n) if n is not None else None
         if o is None:
+            unknown = n is not None and n in pair.consumed
             state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
-                     "issued and not yet used (a child may still send it)" if n not in pair.consumed else
+                     "issued and not yet used (a child may still send it)" if not unknown else
                      "used by a child, with no terminal outcome recorded: its request may have been sent (the outcome "
                      "is unknown)")
-            return (f"task {job} has an unresolved dispatch in ledger {path.name}: decision {d} is {state}; a task id "
-                    "has at most one unresolved dispatch, and is admitted again only after a terminal outcome is "
-                    "recorded (see hosts/grok/README.md)")
+            return (("outcome unknown — job blocked: " if unknown else "job blocked: ")
+                    + f"task {job} has an unresolved dispatch in ledger {path.name}: decision {d}"
+                    + (f" (nonce {n})" if n is not None else "") + f" is {state}; a task id has at most one unresolved "
+                    "dispatch, and is admitted again only after a terminal outcome is recorded; there is no automatic "
+                    'reconcile (see "Recovering an unresolved dispatch" in hosts/grok/README.md)')
         since_completed = 0 if o.cls == "completed" else since_completed + 1
     if since_completed > REPAIR_ALLOWANCE:
         return (f"task {job} has used its repair allowance in ledger {path.name}: {since_completed} dispatches since "

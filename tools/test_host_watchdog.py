@@ -1373,6 +1373,7 @@ class RepairExitCode(unittest.TestCase):
             r = run_watchdog(s, "t", "--timeout", "30", cmd=self.exiting(self.CODE))
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("caller may retry once", r.stderr)
+            self.assertNotIn("conditional", r.stderr)  # not opted in: today's report
             self.assertTrue(self.state(s)["repair_pending"])
             r = run_watchdog(s, "t", "--timeout", "30", "--diff-hash", "changed", cmd=self.exiting(0))  # the repair runs
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -1383,6 +1384,9 @@ class RepairExitCode(unittest.TestCase):
             r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(self.CODE))
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("caller may retry once", r.stderr)
+            # opted in, the grant is conditional: the caller's own record decides (owner decision 2026-12-08)
+            self.assertIn("conditional: the caller admits the repair only if its own record holds a valid terminal "
+                          "outcome for this attempt", r.stderr)
             self.assertTrue(self.state(s)["repair_pending"])
 
     def test_opted_in_with_several_codes_each_grants_the_repair(self):
