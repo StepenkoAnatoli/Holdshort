@@ -148,10 +148,14 @@ def run(tree: Path, act: Act, timeout: int) -> tuple[bool, str]:
         p = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "timeout"
-    tail = [line for line in p.stderr.splitlines() if line.startswith(("FAIL:", "ERROR:", "Ran ", "OK", "FAILED"))]
     if p.returncode == 0 and not re.search(r"^Ran [1-9]", p.stderr, re.M):
         return False, "no test ran"
-    return p.returncode == 0, " | ".join(tail[-4:])
+    if p.returncode == 0:
+        return True, "OK"
+    # the first failure's own line: what told the mutant apart
+    why = next((line.strip() for line in p.stderr.splitlines()
+                if re.match(r"\s*\w+(\.\w+)*(Error|Exception|Interrupt|Exit)\b", line)), "failed")
+    return False, why[:160]
 
 
 def copy_tree(src: Path, dst: Path):

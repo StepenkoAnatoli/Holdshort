@@ -57,6 +57,21 @@ def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str] | None = No
                           cwd=cwd or REPO)
 
 
+
+def observed(log: list, target: str, fn):
+    """fn, with each exception it raises recorded in log as (target, call number, errno or exception name) where the
+    exception leaves fn: a witness, apart from the fault's own code, that an injected fault raised (GPT on 680fb49)."""
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except BaseException as e:
+            log.append((target, len(calls), getattr(e, "errno", None) or type(e).__name__))
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+
 class Watchdog(unittest.TestCase):
 
     def test_invalid_budget_configuration_never_launches_or_changes_state(self):
@@ -1222,10 +1237,11 @@ class SupervisorPreflight(unittest.TestCase):
 
             def unknown(path, name):
                 raise OSError(errno.EINVAL, "Invalid argument")  # act wd-pathconf/raise raise -> return 255
-            long = Path(td) / ("s" * 244 + ".json")
-            with patch.object(wd.os, "pathconf", unknown, create=True):  # not reported: 255
+            long, failures = Path(td) / ("s" * 244 + ".json"), []
+            with patch.object(wd.os, "pathconf", observed(failures, "pathconf", unknown), create=True):  # not reported
                 self.assertLessEqual(len(os.fsencode(wd.package_path(long, "blocked").name)), 255)
                 self.assertEqual(wd._name_max(Path(td)), 255)
+            self.assertEqual(failures, [("pathconf", 1, errno.EINVAL), ("pathconf", 2, errno.EINVAL)])  # the filesystem did not report it (GPT on 680fb49)
 
 
     def test_state_write_problem_refuses_and_removes_its_sibling_when_a_close_fails(self):
@@ -1297,9 +1313,12 @@ class SupervisorPreflight(unittest.TestCase):
 
             def fdopen(*a, **k):
                 raise OSError(24, "Too many open files")  # act wd-save-fdopen/raise raise -> return real_fdopen(*a, **k)
-            with patch.object(wd.os, "fdopen", fdopen), patch.object(wd.os, "close", close):
+            failures = []
+            with patch.object(wd.os, "fdopen", observed(failures, "fdopen", fdopen)), \
+                    patch.object(wd.os, "close", observed(failures, "close", close)):
                 with self.assertRaisesRegex(OSError, "Too many open files"):  # the original error
                     wd.save_state(s, dict(SupervisorPreflight.STATE))
+            self.assertEqual(failures, [("fdopen", 1, 24), ("close", 1, 5)])  # both faults raised, each once (GPT on 680fb49)
             self.assertEqual(list(Path(td).iterdir()), [])
 
     def test_a_state_named_like_a_default_report_is_refused(self):

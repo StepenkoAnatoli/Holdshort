@@ -54,6 +54,21 @@ def tj(h: str) -> str:
     return "t" + h[:16]
 
 
+
+def observed(log: list, target: str, fn):
+    """fn, with each exception it raises recorded in log as (target, call number, errno or exception name) where the
+    exception leaves fn: a witness, apart from the fault's own code, that an injected fault raised (GPT on 680fb49)."""
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except BaseException as e:
+            log.append((target, len(calls), getattr(e, "errno", None) or type(e).__name__))
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+
 def PARENT_KEEPS_AUTH(D):
     """For a test that captures the child's command from a parent run and starts the child itself: the parent's own
     completion (closing an authorization its child never used; dispatch Job identity and resolution) is left out, as
@@ -2035,10 +2050,12 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
             m = real_module()
             m.DECISION_MAX_BYTES = n
             return m
-        target = self.dir / "f3-windows.json"
+        target, probe = self.dir / "f3-windows.json", self.dir / "f3-probe.txt"
         with mock.patch.object(Path, "write_text", as_on_windows), mock.patch.object(R, "_brief_module", at_its_size), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(R.run_brief(policy, brief, target), 0)
+            probe.write_text("a\nb")
+        self.assertEqual(probe.read_bytes(), b"a\r\nb")  # the translation was in force (GPT on 680fb49)
         self.assertEqual(target.read_bytes(), first.read_bytes())
         self.assertLessEqual(target.stat().st_size, n)
 
@@ -2574,7 +2591,7 @@ class BreakTest46fa979(GPTReview6067c87):
                     child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     seen["got"] = got.wait(30)  # the consuming child's POST reached the server
                     child.kill()  # as a timeout kill, before it writes response.json  # act b1/kill kill
-                    child.wait()
+                    seen["wait"] = child.wait()  # as the operating system reports it (GPT on 680fb49)
                     second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization
                     seen["second"] = (second.returncode, second.stderr)
                     seen["auth"] = Path(cmd[-1])
@@ -2589,6 +2606,7 @@ class BreakTest46fa979(GPTReview6067c87):
             release.set()
             server.shutdown()
         self.assertTrue(seen["got"])
+        self.assertEqual(seen["wait"], -__import__("signal").SIGKILL)  # killed, not ended some other way
         self.assertEqual(len(posts), 1)
         self.assertEqual(seen["second"][0], 3)
         self.assertIn("already used", seen["second"][1])
@@ -3273,12 +3291,14 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         os.mkdir(priv, 0o700)
         os.chmod(priv, 0o700)
 
-        class Broken:
+        class Broken:  # the refusal's print fails at its write; it never flushes, so 680fb49's flush fault never acted
             def write(self, s):
                 raise OSError(5, "Input/output error")  # act q13/stderr-write-raise raise
 
             def flush(self):
-                raise OSError(5, "Input/output error")  # act q13/stderr-flush-raise raise
+                pass
+        failures = []  # each failure observed where it left the stream (GPT on 680fb49)
+        Broken.write = observed(failures, "stderr.write", Broken.write)
         consumed = SimpleNamespace(ledger=self.dir / "q13-absent" / "ledger.txt", generation="0" * 32, nonce="f" * 32,
                                    decision="0" * 64, auth_sha="0" * 64)  # the consumed identity (GPT on e7a606e, F1)
         refused = (None, None, None, None, "authorization expired", consumed)
@@ -3287,6 +3307,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 rc = D.send_child(["--send-child", str(priv / "auth.json")])
             except OSError:
                 rc = None
+        self.assertEqual(failures, [("stderr.write", 1, 5)])  # the stream did fail, once
         self.assertEqual(json.loads((priv / D.REFUSAL_FILE).read_text())["refused-in-child"], "authorization expired")
         self.assertEqual(rc, D.REFUSED)
 
@@ -4052,7 +4073,7 @@ sys.exit(d.main(sys.argv[1:]))
                 if case == "the release after use":
                     auth.write_text(GEN_LINE)
                     os.chmod(auth, 0o600)
-                opened, closed, unlocks = [], [], []
+                opened, closed, unlocks, appeared = [], [], [], []
 
                 def opening(path, flags, *a, **k):
                     fd = real_open(path, flags, *a, **k)
@@ -4073,12 +4094,15 @@ sys.exit(d.main(sys.argv[1:]))
                     real_flock(fd, op)
                     if op == fcntl.LOCK_EX and case.startswith("the renamed") and not auth.exists():
                         auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot  # act q29e/partner-appears write
+                        appeared.append(os.path.lexists(auth))
                 with mock.patch.object(D.os, "open", opening), mock.patch.object(D.os, "close", closing), \
                         mock.patch.object(fcntl, "flock", flock):
                     with self.assertRaises(KeyboardInterrupt):
                         with D._flocked(ledger, auth):
                             pass
                 self.assertTrue(opened)
+                # the renamed case: its partner appeared, once, while the populated file was locked (GPT on 680fb49)
+                self.assertEqual(appeared, [True] if case.startswith("the renamed") else [])
                 self.assertEqual(sorted(closed), sorted(opened))  # every descriptor closed, each once
                 for fd in opened:
                     with self.assertRaises(OSError):
@@ -5431,6 +5455,9 @@ sys.exit(d.main(rest))
         self.assertNotIn("is admitted again", out)
         self.assertIn("the ledger cannot be read again", out)
         self.assertIn("check the ledger before any retry", out)
+        (nonce,) = [k for k, h in self.ledger_view().issued.items() if h == self.hash_of(first)]
+        raw = self.ledger.with_name(self.ledger.name + ".auth").read_text().splitlines()
+        self.assertEqual(raw[-1], f"committed {nonce}")  # the marker was written before its flush failed (GPT on 680fb49)
 
     @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
     def test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_without_a_traceback(self):
@@ -5467,6 +5494,7 @@ sys.exit(d.main(rest))
                     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     os.write(fd, data)  # act q57/write write
                     os.close(fd)  # act-end q57/replace
+                    seen["written"] = target.read_bytes()
                     seen["auth ledger"] = auth_ledger.read_bytes()
                     return 1
 
@@ -5481,6 +5509,7 @@ sys.exit(d.main(rest))
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
                 self.assertFalse(t.is_alive())
                 self.assertIsNotNone(rc, "the parent raised instead of reporting")
+                self.assertEqual(seen["written"], data)  # the declared bytes were there (GPT on 680fb49)
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn(expect, out)
                 self.assertEqual(len(self.mock.requests()), before)
@@ -5794,6 +5823,7 @@ sys.exit(d.main(rest))
         decision = self.decision_for(own)
         D = _load(DISPATCH, "grok_dispatch_q62")
         real_load, real_verify, real_append = D._load, D.child_verify, D._append_line
+        changed = []
 
         def closure_flush_fails(path, line, fd):  # the child's closure is written, its flush fails: no marker
             if line.startswith("outcome ") and " closed " in line:
@@ -5808,6 +5838,7 @@ sys.exit(d.main(rest))
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, original + b" ")  # act q62/write write
             os.close(fd)  # act-end q62/replace
+            changed.append((original, path.read_bytes()))
             return r
 
         def child_refuses(cmd, *a, **k):
@@ -5829,6 +5860,8 @@ sys.exit(d.main(rest))
         self.assertNotEqual(rc, 0, out)
         v = self.ledger_view()
         self.assertEqual((v.outcomes, v.uncommitted, v.unresolved), ({}, [self.hash_of(decision)], ["general-task"]))
+        self.assertEqual([after for original, after in changed], [original + b" " for original, _ in changed])
+        self.assertEqual(len(changed), 1)  # auth.json rewritten once, one space longer (GPT on 680fb49)
         self.assertNotIn("holds no outcome", out)
         self.assertIn("a closed outcome without its commit marker", out)
         self.assertIn("task general-task stays unresolved", out)
