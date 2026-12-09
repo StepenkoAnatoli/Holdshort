@@ -614,7 +614,9 @@ opt-in OpenRouter real mode described below.
   different generations are refused: nothing is reserved, issued or sent.
   A missing file of the pair is created only for a new pair, when the
   other is missing too or empty; beside a file that holds records it is
-  refused and left missing, before the pair is read (legacy pairs too).
+  refused and left missing, before the pair is read (legacy pairs too),
+  once the populated file's lock confirms it: a file another dispatch
+  created meanwhile, with its partner, is opened as part of the pair.
   When a ledger is full, follow "Legacy and full ledgers" below: a new pair
   does not know the old hashes, and nothing reserved or issued in the old
   pair is issued or sent from the new one. A pair holding nothing but its
@@ -716,7 +718,14 @@ opt-in OpenRouter real mode described below.
     a response artifact that cannot be read, or a completion record that
     could not be written. The parent then reports
     `Supervised send failed: rc=…; the outcome is unknown …`, never that
-    nothing was sent.
+    nothing was sent. When recording fails partway (a flush or the lock
+    release), for a response or for the parent's closure of an
+    authorization no child used, the parent reads the pair again under both
+    locks and reports,
+    from that one snapshot, what it holds and whether the job checks (an
+    unresolved dispatch, the repair allowance) would refuse a fresh
+    decision; a pair it cannot read again is reported as such, neither
+    resolved nor unresolved.
   - Order: the child sends only after the reservation, issuance and its
     own consumption are durable; it writes the response and its metadata
     (`response.json`, `response-meta.json`), each flushed, then the

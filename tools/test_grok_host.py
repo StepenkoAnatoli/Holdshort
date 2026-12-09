@@ -4092,6 +4092,41 @@ sys.exit(d.main(sys.argv[1:]))
                 self.assertTrue(self.ledger.read_text().startswith("generation "))
         self.assertEqual(len(self.mock.requests()), 2)
 
+    def test_q29c_two_first_reservations_on_a_new_pair_both_reserve(self):
+        # GPT on ee48513, F3: one reservation saw the ledger missing; another then created the whole pair and reserved
+        # in it before the first opened the auth ledger, which it found holding records beside its stale "missing"
+        # ledger: it refused a complete pair as incomplete. The second reservation is run at exactly that point
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_ee4_q29c")
+        ledger = self.dir / "q29c-ledger.txt"
+        auth = ledger.with_name(ledger.name + ".auth")
+        real_open = os.open
+        h1, h2 = "1" * 64, "2" * 64
+        box = {}
+
+        def opening(path, flags, *a, **k):
+            try:
+                return real_open(path, flags, *a, **k)
+            except FileNotFoundError:
+                if Path(path) == ledger and "started" not in box:  # the first call has seen the ledger missing
+                    box["started"] = True
+                    box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish
+                raise
+        with mock.patch.object(D.os, "open", opening):
+            first = D._reserve(ledger, h1, tj(h1))
+        self.assertIn("second", box)  # the interleaving happened
+        self.assertTrue(first)
+        self.assertEqual(first, box["second"])  # one common generation
+        self.assertEqual(sorted(reservations(ledger)), [h1, h2])
+        gen = f"generation {first}\n"
+        self.assertTrue(ledger.read_text().startswith(gen))
+        self.assertEqual(auth.read_text(), gen)
+        # control (q29b's stable case): a partner that stays missing beside records is still refused, never created
+        auth.unlink()
+        with self.assertRaisesRegex(OSError, "not a complete pair"):
+            D._reserve(ledger, "3" * 64, tj("3" * 64))
+        self.assertFalse(os.path.lexists(auth))
+
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
@@ -4818,6 +4853,73 @@ sys.exit(d.main(rest))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len(posts()), before + 1)
 
+        # GPT on ee48513, F1: the parent's own closure of an authorization no child used (the supervisor returns
+        # without running the child) fails partway. Its report must say what the ledger then holds, as the response
+        # path does: a committed closure admits a fresh decision; a closure not written, or written without its marker,
+        # leaves the task blocked
+        def no_child(name, f, real_load):
+            m = real_load(name, f)
+            if f == "route.py":
+                m.supervise = lambda cmd, *a, **k: 1
+            return m
+
+        def closed_marker_fails(path, line, fd):
+            if line.startswith("committed "):
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+
+        def closed_not_written(path, line, fd):
+            if line.startswith("outcome ") and " closed " in line:
+                raise OSError(28, "No space left on device")
+            return real(path, line, fd)
+
+        def closed_flush_fails(path, line, fd):
+            if line.startswith("outcome ") and " closed " in line:
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        for n, (fault, admitted) in enumerate(((closed_marker_fails, True), (closed_not_written, False),
+                                               (closed_flush_fails, False))):
+            with self.subTest(closure=fault.__name__):
+                self.ledger = self.dir / f"q44-closure-{n}-ledger.txt"
+                first, policy = self.repair_decision(brief, f"q44-closure-{n}")
+                D = _load(DISPATCH, f"grok_dispatch_q44_closure_{n}")
+                real = D._append_line
+                real_load = D._load
+                args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                        "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q44-closure-{n}-state")]
+                before = len(posts())
+                t, rc, out = self.run_parent(D, args, [
+                    mock.patch.object(D, "_append_line", fault),
+                    mock.patch.object(D, "_load", lambda name, f: no_child(name, f, real_load))])
+                self.assertFalse(t.is_alive())
+                self.assertNotEqual(rc, 0, out)
+                self.assertEqual(len(posts()), before)  # no child ran: nothing sent
+                self.assertNotIn("could not be read", out)
+                v = self.ledger_view()
+                self.assertEqual(v.consumed, set())
+                if admitted:
+                    self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "closed"}, []))
+                    self.assertIn("the ledger now records it as closed (closed: no child used the authorization, no "
+                                  "request sent)", out)
+                    self.assertIn("task general-task passes the ledger's job checks for a fresh decision", out)
+                    self.assertNotIn("stays unresolved", out)
+                else:
+                    self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+                    self.assertIn("the authorization could not be closed", out)
+                    self.assertIn("no child used it, so no request was sent", out)
+                    self.assertIn("task general-task stays unresolved", out)
+                second, policy2 = self.repair_decision(brief, f"q44-closure-{n}-next")
+                p = self.run_dispatch(brief, second, policy2, url, f"q44-closure-{n}-retry")
+                if admitted:  # as printed: a fresh decision is admitted and sends
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(len(posts()), before + 1)
+                else:
+                    self.assertEqual(p.returncode, 3, p.stdout)
+                    self.assertIn("job blocked", p.stdout)
+                    self.assertEqual(len(posts()), before)
+
     @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
     def test_q45_the_watchdogs_grant_never_admits_without_the_ledgers_record(self):
         # the child exits 7 (a complete, unverified response), so the supervisor grants its repair; the parent dies
@@ -5175,6 +5277,73 @@ sys.exit(d.main(rest))
         self.assertEqual(v.outcomes, {self.hash_of(first): "closed"})
         self.assertEqual(self.mock.requests(), [])
 
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q56_a_committed_outcome_is_reported_with_the_ledgers_own_admission_verdict(self):
+        # GPT on ee48513, F2: after a marker-flush error the parent said the task "is admitted again" whenever the
+        # outcome was committed, but the job checks also count the repair allowance: an unverified first send and an
+        # unverified repair leave the task refused, whatever the parent printed
+        from unittest import mock
+        self.ledger = self.dir / "q56-ledger.txt"
+        url, posts, _ = self.outcome_server("unmarked", "unmarked")
+        brief = self.fix / "brief-general.json"
+        first, policy = self.repair_decision(brief, "q56-original")
+        p = self.run_dispatch(brief, first, policy, url, "q56-state")
+        self.assertEqual(p.returncode, 4, p.stdout + p.stderr)  # unverified, recorded
+        second, policy2 = self.repair_decision(brief, "q56-repair")
+        D = _load(DISPATCH, "grok_dispatch_q56")
+        real = D._append_line
+
+        def marker_flush_fails(path, line, fd):
+            if line.startswith("committed "):
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        args = ["--brief", str(brief), "--policy", str(policy2), "--decision", str(second), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])
+        self.assertFalse(t.is_alive())
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(len(posts()), 2)
+        self.assertEqual(self.ledger_view().outcomes, {self.hash_of(first): "unverified",
+                                                       self.hash_of(second): "unverified"})
+        self.assertIn("the ledger now records it as unverified", out)
+        self.assertNotIn("is admitted again", out)
+        self.assertIn("is not admitted again: task general-task has used its repair allowance", out)
+        third, policy3 = self.repair_decision(brief, "q56-third")  # as printed: refused, from a fresh state dir too
+        p = self.run_dispatch(brief, third, policy3, url, "q56-fresh-state")
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("has used its repair allowance", p.stdout)
+        self.assertEqual(len(posts()), 2)
+
+        # the pair cannot be read again after the failure: the report claims neither a resolution nor an unresolved
+        # task, and says to check the ledger
+        self.ledger = self.dir / "q56-unreadable-ledger.txt"
+        url, posts, _ = self.outcome_server("mock")
+        first, policy = self.repair_decision(brief, "q56-unreadable")
+        D = _load(DISPATCH, "grok_dispatch_q56_unreadable")
+        real_append, real_read = D._append_line, D._read_pair
+        failed = []
+
+        def marker_fails(path, line, fd):
+            if line.startswith("committed "):
+                failed.append(line)
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real_append(path, line, fd)
+
+        def read_pair(*a, **k):
+            if failed:
+                raise OSError(5, "Input/output error (read)")
+            return real_read(*a, **k)
+        args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-unreadable-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_fails),
+                                               mock.patch.object(D, "_read_pair", read_pair)])
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("stays unresolved", out)
+        self.assertNotIn("is admitted again", out)
+        self.assertIn("the ledger cannot be read again", out)
+        self.assertIn("check the ledger before any retry", out)
 class BreakTest3d215f8(IncompleteMock):
     """Break test of 3d215f8 (fresh-reader contract probes), mock side and route.py."""
 
