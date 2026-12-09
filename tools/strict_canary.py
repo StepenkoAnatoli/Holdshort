@@ -362,6 +362,7 @@ class StrictCanary:
         self.cleanup: list[str] = []
         self.failure: str | None = None
         self.merged = False
+        self.merge_unknown = False  # the merge attempt got a 5xx or no answer
         self.check_attempted = False  # a synthetic green check may be on the head
         self.cleanup_failed = False
         self.pr: int | None = None
@@ -786,12 +787,29 @@ class StrictCanary:
         self._step("pr-opened", f"#{self.pr} {self.pr_url or ''}".strip())
 
     def _attempt_merge(self) -> None:
-        status, payload = self.api.call(
-            "PUT",
-            f"/repos/{self.repo}/pulls/{self.pr}/merge",
-            {"merge_method": "merge", "sha": self.head},
+        # Never retried. A 5xx or no answer is not a refusal: the server may
+        # have applied the merge before the answer was lost, so the run fails
+        # (exit 1) and says to look for the marker on main.
+        may_have_merged = (
+            f"the merge may have been applied before the answer was lost — check main for "
+            f"{MARKER_PATH} and revert the canary merge if it is there"
         )
+        try:
+            status, payload = self.api.call(
+                "PUT",
+                f"/repos/{self.repo}/pulls/{self.pr}/merge",
+                {"merge_method": "merge", "sha": self.head},
+            )
+        except TransportError as exc:
+            self.merge_unknown = True
+            raise ProbeError(f"inconclusive: the merge attempt got no answer ({exc}); {may_have_merged}") from exc
         message = str(payload.get("message", "")) if isinstance(payload, dict) else ""
+        if _is_server_error(status):
+            self.merge_unknown = True
+            raise ProbeError(
+                f"inconclusive: the merge attempt answered HTTP {status} ({message!r}), not the "
+                f"strict-mode refusal ({MERGE_REFUSED_STATUS}); {may_have_merged}"
+            )
 
         if 200 <= status < 300:
             self.merged = True
@@ -953,6 +971,9 @@ def render(canary: StrictCanary) -> str:
     if canary.merged:
         lines.append("  !!   a stale merge was accepted — protection is not being enforced")
         lines.append(f"  !!   revert the canary merge; marker: {MARKER_PATH}")
+    elif canary.merge_unknown:
+        lines.append("  !!   the merge attempt got no clear answer — it may have been applied")
+        lines.append(f"  !!   check main for {MARKER_PATH}; revert the canary merge if it is there")
     if canary.ok:
         lines.append("strict-canary: PASS — stale head refused, refreshed head mergeable")
     elif canary.cannot_probe:

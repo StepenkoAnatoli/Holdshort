@@ -1715,6 +1715,43 @@ class BreakTestA0e2a0b(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("a stale head with a green check must not be left behind", canary.failure)
 
+    def test_h3_a_merge_with_no_clear_answer_warns_it_may_have_merged(self):
+        # The server can apply the merge and lose the answer. Exit 1 as before,
+        # never retried, never "refused": the report says to look for the marker.
+        class AppliedThenLost(FakeApi):
+            def __init__(self, mode):
+                super().__init__()
+                self.mode = mode
+
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    if self.mode == "transport":
+                        raise sc.TransportError("PUT merge: TimeoutError: timed out")
+                    return self.mode, {"message": "Server Error"}
+                return super().call(method, path, body)
+
+        for mode in (500, 502, "transport"):
+            with self.subTest(mode=mode):
+                api = AppliedThenLost(mode)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertFalse(canary.blocked)
+                self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1, "never retried")
+                self.assertTrue(canary.merge_unknown)
+                self.assertIn("may have been applied", canary.failure)
+                self.assertNotIn("refused with", canary.failure)
+                report = sc.render(canary)
+                self.assertIn(f"check main for {sc.MARKER_PATH}", report)
+                self.assertIn("strict-canary: FAIL", report)
+
+    def test_h3_a_definite_refusal_carries_no_merge_warning(self):
+        for status in (405, 422):
+            with self.subTest(status=status):
+                canary, _ = run_probe(FakeApi(merge_status=status))
+                self.assertFalse(canary.merge_unknown)
+                self.assertNotIn("may have been applied", sc.render(canary))
+
 
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
