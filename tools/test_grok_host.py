@@ -3802,6 +3802,7 @@ sys.exit(d.main(sys.argv[1:]))
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
                 self.assertFalse(t.is_alive())
                 self.assertNotEqual(rc, 0, out)
+                self.assertIn("rc=-9", out)  # the scripted child was killed where intended (GPT on 5a92f77, F2)
                 (auth,) = st.glob("dispatch-*/auth.json")
                 nonce = json.loads(auth.read_text())["nonce"]
                 auth_text = self.ledger.with_name(self.ledger.name + ".auth").read_text()
@@ -4197,12 +4198,17 @@ spec = importlib.util.spec_from_file_location("scripted_child", sys.argv[1])
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 mode, rest = sys.argv[2], sys.argv[3:]
+def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fired.log"), "a") as log:
+        log.write(mode + " " + what + "\\n")
 real_consume = d._consume
 def consume(*a, **k):
     r = real_consume(*a, **k)
     if r is None and mode == "kill-after-consume":
+        fired("SIGKILL after the consumption")
         os.kill(os.getpid(), signal.SIGKILL)
     if r is None and mode.startswith("pause-after-consume:"):
+        fired("paused after the consumption")
         release = mode.split(":", 1)[1]
         open(release + ".paused", "w").close()
         while not os.path.exists(release):
@@ -4211,6 +4217,7 @@ def consume(*a, **k):
 d._consume = consume
 if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
     def no_flush(path):
+        fired("directory flush failed")
         raise OSError(5, "Input/output error")
     d._sync_dir = no_flush
 if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
@@ -4218,6 +4225,7 @@ if mode == "fail-final-dir-flush":  # the second directory flush, after the comp
     def second_fails(path):
         calls.append(path)
         if len(calls) == 2:
+            fired("final directory flush failed")
             raise OSError(5, "Input/output error")
         return real_sync(path)
     d._sync_dir = second_fails
@@ -4226,18 +4234,26 @@ if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the c
     def write(path, data):
         if path.name != d.EVIDENCE_FILE:
             return real_write(path, data)
+        fired("completion signal fault")
         if mode == "marker-write-fails":
             raise OSError(28, "No space left on device")
         real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])
         raise OSError(5, "Input/output error")
     d._write_private = write
+def changed_inputs(args):
+    fired("inputs changed")
+    return ("0" * 64, "0" * 64)
 if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
-    d._file_shas = lambda args: ("0" * 64, "0" * 64)
-    d._report_refusal = lambda priv, why: os.kill(os.getpid(), signal.SIGKILL)
+    d._file_shas = changed_inputs
+    def stop_before_note(priv, why, consumed):  # _report_refusal's signature since 5a92f77 (GPT on 5a92f77, F2)
+        fired("SIGKILL before the refusal note")
+        os.kill(os.getpid(), signal.SIGKILL)
+    d._report_refusal = stop_before_note
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
-    d._file_shas = lambda args: ("0" * 64, "0" * 64)
+    d._file_shas = changed_inputs
 if mode == "refuse-close-fails":
     def close(*a, **k):
+        fired("closure failed")
         raise OSError(5, "Input/output error")
     d._record_outcome = close
 sys.exit(d.main(rest))
@@ -4245,11 +4261,14 @@ sys.exit(d.main(rest))
 
     def scripted_parent(self, label: str, brief: Path, decision: Path, policy: Path, state: str, mode: str,
                         url: str | None = None):
-        """The real parent, the real supervisor (opted in) and a child scripted by mode: (t, rc, stdout)."""
+        """The real parent, the real supervisor (opted in) and a child scripted by mode: (t, rc, stdout). The mode's
+        fault must have fired in this run: self.fired holds what it recorded (GPT on 5a92f77, F2)."""
         from unittest import mock
         script = self.dir / "scripted-child.py"
         if not script.exists():
             script.write_text(self.CHILD_SCRIPT)
+        log = self.dir / "fired.log"
+        log.unlink(missing_ok=True)
         D = _load(DISPATCH, f"grok_dispatch_matrix_{label.replace('-', '_')}")
         real = D._load
 
@@ -4261,7 +4280,11 @@ sys.exit(d.main(rest))
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(decision), "--base-url",
                 url or self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / state)]
-        return self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        result = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+        self.fired = log.read_text().splitlines() if log.exists() else []
+        self.assertTrue(any(line.startswith(mode + " ") for line in self.fired),
+                        f"the scripted fault {mode!r} never fired: {self.fired}")
+        return result
 
     def repair_decision(self, brief: Path, name: str, base: Path | None = None) -> tuple[Path, Path]:
         """(decision, policy): the same job re-decided under a policy whose description is edited again."""
@@ -4673,6 +4696,7 @@ sys.exit(d.main(rest))
             '    real_write = d._write_private\n'
             '    def write(path, data):\n'
             '        if path.name == "response.json":\n'
+            '            fired("SIGKILL after the response")\n'
             '            os.kill(os.getpid(), signal.SIGKILL)\n'
             '        return real_write(path, data)\n'
             '    d._write_private = write\n'
@@ -5221,6 +5245,9 @@ sys.exit(d.main(rest))
         first, policy = self.repair_decision(brief, "q55-original")
         t, rc, out = self.scripted_parent("q55", brief, first, policy, "q55-state", "refuse-then-stop")
         self.assertFalse(t.is_alive())
+        # GPT on 5a92f77, F2: the stub must have killed the child where intended, not failed some other way
+        self.assertEqual(self.fired, ["refuse-then-stop inputs changed", "refuse-then-stop SIGKILL before the refusal note"])
+        self.assertIn("the command exited -9", self.watchdog_view("q55-state")["terminal"] or "")
         self.assertNotEqual(rc, 0, out)
         self.assertNotIn("no child used the authorization", out)
         self.assertIn("the child that used the authorization closed it before sending", out)
