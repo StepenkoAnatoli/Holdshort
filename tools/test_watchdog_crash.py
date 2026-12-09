@@ -594,6 +594,13 @@ After GPT's forty-seventh review of #179 (test code only):
     at-fork hook that ended the child with 0 before it asked was taken as an ask, and the case's own waitid with P_ALL,
     trapped, then ended it; B3 failed -31 where it should skip (P2). A hook that writes the byte itself is a stated
     limit (-31, never a pass)
+
+After GPT's forty-eighth review of #179 (test code only):
+  - the acknowledgement is a byte in a page the asking child shares with the case (an anonymous shared mapping made
+    before the fork), set by the child once waitid has answered and read by the case from memory only once it has
+    reaped the child with 0, so that check makes no call: the pipe's read, which CPython retries on EINTR, held the
+    case to case()'s 120 s timeout under a made-up EINTR, an error where B3 should skip (P2). The parent's fixture no
+    longer has a pipe whose blocking mode it did not check (P3); it requires the read to follow a reap of a clean exit
 """
 from __future__ import annotations
 
@@ -1773,11 +1780,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         which the case first makes to see the control end (only a policy on waitid with P_ALL reaches the preflight,
         which asks that call in a child and skips), and the fork of that child (the break test of e9c2101, H1 and H2:
         they said only kill(2)). A fork of that child answered with a made-up 0, which starts no child, is a skip too
-        (the break test of e1f3223, H3). That child's exit 0 counts only with a byte it writes on a pipe of the case's
-        own once waitid has returned (GPT's forty-seventh review: an at-fork hook that ended it with 0 before it asked
-        passed the preflight). Code that runs in the case's own interpreter, as an at-fork hook does in that child
-        before it asks, can write that byte itself, as it can make up any answer: the preflight then passes, and the
-        case's own waitid with P_ALL, trapped, ends the case, so B3 fails (-31), never passes.
+        (the break test of e1f3223, H3). That child's exit 0 counts only with a byte it sets, once waitid has
+        returned, in a page it shares with the case, which the case reads from memory after reaping it, with no call
+        that a policy could hold (GPT's forty-seventh review: an at-fork hook that ended it with 0 before it asked
+        passed the preflight; GPT's forty-eighth review: a pipe's read, retried on a made-up EINTR, held the case to
+        its timeout). Code that runs in the case's own interpreter, as an at-fork hook does in that child before it
+        asks, can set that byte itself, as it can make up any answer: the preflight then passes, and the case's own
+        waitid with P_ALL, trapped, ends the case, so B3 fails (-31), never passes.
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
