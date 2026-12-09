@@ -5562,8 +5562,10 @@ class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
     _good = Coord28_RealCompletionPointOfEe48513._good
 
     def test_a_malformed_authorization_at_the_recheck_is_refused_before_sending(self):
-        for name, field, bad in (("created-at a word", "created-at", "soon"), ("ttl-s a list", "ttl-s", [1]),
-                                 ("created-at missing", "created-at", None)):
+        # the recheck reads the lifetime of the authorization the child consumed (child_verify's identity, never a new
+        # read of auth.json: #185's F1 on e7a606e); a malformed or missing one is a refusal before any request
+        for name, field, bad in (("created-at a word", "created_at", "soon"), ("ttl-s a list", "ttl_s", [1]),
+                                 ("created-at missing", "created_at", None)):
             with self.subTest(name):
                 self.fresh()
 
@@ -5572,12 +5574,7 @@ class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
 
                     def verify(auth_path):
                         out = real(auth_path)
-                        doc = json.loads(Path(auth_path).read_text())
-                        if bad is None:
-                            doc.pop(field)
-                        else:
-                            doc[field] = bad
-                        Path(auth_path).write_text(json.dumps(doc))
+                        setattr(out[-1], field, bad)
                         return out
                     D.child_verify = verify
                 rec = self._good()
@@ -5665,6 +5662,71 @@ class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
         st = os.stat(lock, follow_symlinks=False)
         self.assertTrue(stat.S_ISREG(st.st_mode))
         self.assertEqual(stat.S_IMODE(st.st_mode) & 0o077, 0)
+
+
+class Coord30_ConsumedIdentityOfE7a606e(Base):
+    """GPT round 15 on #185 at e7a606e (P1, P2), checked in #187's real mode (the coordinator): after the child consumed
+    its authorization, nothing it does reads auth.json again. A file swapped in after the consumption (another nonce,
+    another lifetime) neither moves the closure onto another authorization nor changes the recheck."""
+
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+    _good = Coord28_RealCompletionPointOfEe48513._good
+
+    def _swap_after_consumption(self, change, also=None):
+        seen = {}
+
+        def prepare(D, OR):
+            real = D.child_verify
+
+            def verify(auth_path):
+                out = real(auth_path)
+                doc = json.loads(Path(auth_path).read_text())
+                seen["nonce"] = doc["nonce"]
+                change(doc)
+                Path(auth_path).write_text(json.dumps(doc))
+                return out
+            D.child_verify = verify
+            if also:
+                also(D, OR)
+        return seen, prepare
+
+    def test_p1_a_refusal_after_consumption_closes_the_consumed_authorization(self):
+        # a budget refusal in chat() (nothing sent): the child closes the authorization it consumed, never the one a
+        # file swapped in afterwards names
+        def other(doc):
+            doc["nonce"] = "f" * 32
+
+        def refuse(D, OR):
+            def chat(*a, **k):
+                raise OR.BudgetError("over the allowance (test)")
+            OR.chat = chat
+        seen, prepare = self._swap_after_consumption(other, refuse)
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertEqual(child, D.CLOSED_BEFORE_SEND, self.out)
+        self.assertEqual([(o[1], o[4]) for o in self.outcomes()], [(seen["nonce"], "closed")], self.out)
+
+    def test_p2_a_swapped_file_nested_past_the_decoder_is_no_traceback(self):
+        # auth.json replaced by an array nested past the decoder's limit, after the consumption
+        def refuse(D, OR):
+            def chat(*a, **k):
+                raise OR.BudgetError("over the allowance (test)")
+            OR.chat = chat
+            real = D.child_verify
+
+            def verify(auth_path):
+                out = real(auth_path)
+                Path(auth_path).write_text("[" * 100000 + "]" * 100000)
+                return out
+            D.child_verify = verify
+        try:
+            rc, child, dec, D, _ = self.run_one(self._good(), prepare=refuse)
+        except RecursionError as exc:
+            self.fail(f"RecursionError escaped: {exc}")
+        self.assertIn(child, (D.CLOSED_BEFORE_SEND,), self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["closed"], self.out)
 
 
 if __name__ == "__main__":

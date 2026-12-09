@@ -1606,7 +1606,9 @@ def child_verify(auth_path: Path):
             return (*none, "an authorization of an unknown mode", consumed)
         ledger = Path(auth["ledger"])
         identity = types.SimpleNamespace(ledger=ledger, generation=auth["ledger-generation"], nonce=auth["nonce"],
-                                         decision=auth["decision-sha256"], auth_sha=_sha(auth_bytes))
+                                         decision=auth["decision-sha256"], auth_sha=_sha(auth_bytes),
+                                         # #187: real mode's recheck takes the lifetime from here, never a new read
+                                         created_at=auth.get("created-at"), ttl_s=auth.get("ttl-s"))
         appended = []
         try:
             prob = _consume(identity.ledger, identity.generation, identity.nonce, identity.decision, identity.auth_sha,
@@ -1900,14 +1902,14 @@ def classify_real(r: dict, dec: dict | None = None):
     return "completed", "a complete, verified reply", "200", rid, cost
 
 
-def _close_consumed(auth_path: Path) -> bool:
-    """Close this child's consumed authorization for good, before any request (see Job identity): True when the
-    "closed" outcome is recorded; False (the task id stays blocked) when it cannot be."""
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-        auth_bytes = _read_private(auth_path, 64 * 1024)
-        auth = json.loads(auth_bytes)
-        return _record_outcome(Path(auth["ledger"]), auth["ledger-generation"], auth["nonce"],
-                               auth["decision-sha256"], _sha(auth_bytes), "closed", consumed_here=True)
+def _close_consumed(consumed) -> bool:
+    """Close the authorization this child consumed (child_verify's identity) for good, before any request (see Job
+    identity): True when the "closed" outcome is recorded; False (the task id stays blocked) when it cannot be. Never a
+    new read of auth.json, which may since name another dispatch's authorization (#185's F1 on e7a606e, in real
+    mode)."""
+    with contextlib.suppress(OSError):
+        return _record_outcome(consumed.ledger, consumed.generation, consumed.nonce, consumed.decision,
+                               consumed.auth_sha, "closed", consumed_here=True)
     return False
 
 
@@ -1959,9 +1961,7 @@ def send_child(argv) -> int:
         if consumed is not None:  # a child that did not consume this authorization cannot speak for the one that did
             # the authorization it consumed, as consumed: never a new read of auth.json, which may since name another
             # dispatch (GPT on e7a606e, F1 and F2)
-            with contextlib.suppress(OSError):  # unclosed: the task id stays blocked
-                closed = _record_outcome(consumed.ledger, consumed.generation, consumed.nonce, consumed.decision,
-                                         consumed.auth_sha, "closed", consumed_here=True)
+            closed = _close_consumed(consumed)  # unclosed: the task id stays blocked
             _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
@@ -1978,9 +1978,10 @@ def send_child(argv) -> int:
                 return why
             if d["decision-sha256"] != dec["decision-sha256"]:
                 return "decision differs from the authorized one"
-            auth = json.loads(_read_private(auth_path, 64 * 1024))
-            age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(auth["created-at"])
-            if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
+            # the consumed authorization's lifetime, as child_verify read it: never a new read of auth.json (#185's
+            # F1 on e7a606e, in real mode)
+            age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(consumed.created_at)
+            if not (0 <= age <= min(float(consumed.ttl_s), AUTH_TTL_S)):
                 return "authorization expired"
             return None
         try:
@@ -1991,7 +1992,7 @@ def send_child(argv) -> int:
             # a gate, the decision, the authorization's lifetime or the deadline failed after chat()'s waits: the same
             # child refusal as at child_verify, not a budget refusal (GPT round 15, N6). Nothing was sent: the
             # authorization is closed for good (#185's job identity), and the refusal reported
-            closed = _close_consumed(auth_path)
+            closed = _close_consumed(consumed)
             _report_refusal(auth_path.parent, str(exc))
             with contextlib.suppress(OSError, ValueError):
                 print(shown(f"REFUSED in child: {exc}"), file=sys.stderr)
@@ -2002,7 +2003,7 @@ def send_child(argv) -> int:
                 _write_private(response, json.dumps({"refused": str(exc)}).encode())
             except OSError:
                 pass
-            return CLOSED_BEFORE_SEND if _close_consumed(auth_path) else REFUSED
+            return CLOSED_BEFORE_SEND if _close_consumed(consumed) else REFUSED
         # the evidence first, flushed with its directory, then its completion signal (the record's sha256), flushed
         # again: the parent records the outcome only from a signalled record (#185's job identity, EVIDENCE_FILE)
         record = _real_record_bytes(r)
