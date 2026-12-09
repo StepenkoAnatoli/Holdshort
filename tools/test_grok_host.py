@@ -2400,7 +2400,7 @@ class GPTReviewEb817e9(GPTReview8734a32):
         o = D.OUTCOME_LINE_BYTES + D.COMMITTED_LINE_BYTES  # 327 + 43: the longest outcome record and its marker
         self.assertEqual(o, 370)
         each = 170 + 42 + o  # what each dispatch owes until written: issued, consumed, its outcome and marker
-        outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 10 - -\ncommitted {n1}\n"
+        outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 120 - -\ncommitted {n1}\n"
         cases = {  # label: (ledger, auth ledger, bytes needed for one more reservation)
             "two admissions before any auth write": (R(h1) + "\n", "", g + each + each),
             "issued, not yet consumed": (R(h1) + "\n", issued, g + 170 + 42 + o + each),
@@ -4550,8 +4550,20 @@ sys.exit(d.main(rest))
         D = _load(DISPATCH, "grok_dispatch_q46")
         h1, n1, n2 = "a1" * 32, "c3" * 16, "d4" * 16
         issued = f"issued {n1} {h1} {'e5' * 32}\n"
-        ok = f"outcome {n1} {h1} {tj(h1)} completed 200 {'f6' * 32} 10 - -\n"
+        # the good record describes a body classify() accepts (GPT on bd4bff0, F9: a 10-byte "completed" was accepted)
+        body = json.dumps({"mock": True, "choices": [{"index": 0, "finish_reason": "stop",
+                                                      "message": {"role": "assistant", "content": "x"}}]}).encode()
+        meta = {"status": 200, "content-length": str(len(body)), "received": len(body), "error": None}
+        self.assertEqual(D.classify(meta, body)[0], "completed")
+        L = str(len(body))
+        ok = f"outcome {n1} {h1} {tj(h1)} completed 200 {D._sha(body)} {L} - -\n"
         cases = {  # label: auth ledger after its generation record
+            "a completed length of 0": issued + f"consumed {n1}\n" + ok.replace(f" {L} - -", " 0 - -"),
+            "a completed length of 10": issued + f"consumed {n1}\n" + ok.replace(f" {L} - -", " 10 - -"),
+            "an unverified length of 10": issued + f"consumed {n1}\n" + ok.replace(
+                " completed ", " unverified ").replace(f" {L} - -", " 10 - -"),
+            "a length-class length of 39": issued + f"consumed {n1}\n" + ok.replace(
+                " completed ", " length ").replace(f" {L} - -", " 39 - -"),
             "an outcome before its consumption": issued + ok,
             "an outcome recorded twice": issued + f"consumed {n1}\n" + ok + ok,
             "an outcome for a nonce never issued": issued + f"consumed {n1}\n" + ok.replace(n1, n2),
@@ -4560,10 +4572,10 @@ sys.exit(d.main(rest))
             "an unknown class": issued + f"consumed {n1}\n" + ok.replace(" completed ", " delivered "),
             "a closed outcome with a status": issued + ok.replace("completed 200", "closed 200"),
             "a status other than 200": issued + f"consumed {n1}\n" + ok.replace(" 200 ", " 502 "),
-            "a short digest": issued + f"consumed {n1}\n" + ok.replace("f6" * 32, "f6" * 31),
-            "a length with a leading zero": issued + f"consumed {n1}\n" + ok.replace(" 10 - -", " 010 - -"),
+            "a short digest": issued + f"consumed {n1}\n" + ok.replace(D._sha(body), D._sha(body)[:62]),
+            "a length with a leading zero": issued + f"consumed {n1}\n" + ok.replace(f" {L} - -", f" 0{L} - -"),
             "a cost in mock mode": issued + f"consumed {n1}\n" + ok.replace(" - -\n", " - 0.01\n"),
-            "a consumption after the outcome": issued + ok.replace("completed 200 " + "f6" * 32 + " 10",
+            "a consumption after the outcome": issued + ok.replace(f"completed 200 {D._sha(body)} {L}",
                                                                    "closed - - -") + f"consumed {n1}\n",
             "a missing field": issued + f"consumed {n1}\n" + ok.replace(" - -\n", " -\n"),
         }
@@ -4575,6 +4587,11 @@ sys.exit(d.main(rest))
                 with self.assertRaises(OSError):
                     D._reserve(ledger, "9" * 64, tj("9" * 64))
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+        for cls, minimal in D.MIN_RESPONSE_BODIES.items():  # each minimum is a body classify() takes for its class
+            data = json.dumps(minimal, separators=(",", ":")).encode()
+            self.assertEqual(len(data), D.MIN_RESPONSE_BYTES[cls])
+            self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
+                                         "error": None}, data)[0], cls)
         good = self.dir / "q46-good.txt"  # control: the same records, in order, are admitted
         write_pair(good, R(h1) + "\n", issued + f"consumed {n1}\n" + ok + f"committed {n1}\n")
         self.assertTrue(D._reserve(good, "9" * 64, tj("9" * 64)))
@@ -4609,7 +4626,7 @@ sys.exit(d.main(rest))
                 if cls == "closed":
                     auth += f"outcome {n} {h} {task} closed - - - - -\ncommitted {n}\n"
                 else:
-                    auth += f"consumed {n}\noutcome {n} {h} {task} {cls} 200 {'f6' * 32} 10 - -\ncommitted {n}\n"
+                    auth += f"consumed {n}\noutcome {n} {h} {task} {cls} 200 {'f6' * 32} 120 - -\ncommitted {n}\n"
             write_pair(ledger, led, auth)
             return ledger
         for classes, admitted in ((["closed"], True), (["unverified"], True), (["length"], True),

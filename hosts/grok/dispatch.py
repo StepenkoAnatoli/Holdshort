@@ -609,6 +609,14 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
 
 
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
+# The shortest body classify() accepts for each terminal class, so a recorded length below it cannot describe a real
+# response (GPT on bd4bff0, F9: a "completed" record of 0 or 10 bytes was accepted). A test pins each to classify().
+MIN_RESPONSE_BODIES = {
+    "completed": {"mock": True, "choices": [{"message": {"content": ""}}]},
+    "unverified": {"choices": [{"message": {"content": ""}}]},
+    "length": {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+}
+MIN_RESPONSE_BYTES = {cls: len(json.dumps(body, separators=(",", ":"))) for cls, body in MIN_RESPONSE_BODIES.items()}
 
 
 def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
@@ -624,7 +632,7 @@ def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
     if cls == "closed":
         return (status, digest, length) == ("-", "-", "-")
     return (nonce in consumed and status == "200" and HEX64.fullmatch(digest) is not None
-            and DECIMAL.fullmatch(length) is not None and int(length) <= RESPONSE_MAX_BYTES)
+            and DECIMAL.fullmatch(length) is not None and MIN_RESPONSE_BYTES[cls] <= int(length) <= RESPONSE_MAX_BYTES)
 
 
 def _outcome_line(nonce: str, decision: str, task: str, cls: str, status: str = "-", digest: str = "-",
