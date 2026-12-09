@@ -428,9 +428,11 @@ def _names_locked(path: Path, st) -> bool:
 
 
 @contextlib.contextmanager
-def _flocked(*paths: Path):
+def _flocked(*paths: Path, create: bool = True):
     """Lock each ledger file and yield its verified descriptor (one path: the descriptor; several: a tuple in the order
-    of paths). Scan and append through it, never by name (GPT on 8a875d0)."""
+    of paths). Scan and append through it, never by name (GPT on 8a875d0). create=False is the read-only mode: a missing
+    file is an OSError, on every attempt, and no name is ever created (GPT on 5a92f77, F1: a read-only report recreated
+    a pair moved aside for recovery)."""
     try:
         import fcntl
     except ImportError as exc:  # Windows: refused here, before the reservation and before the supervisor runs
@@ -467,6 +469,9 @@ def _flocked(*paths: Path):
                 prob = _ledger_file_problem(os.fstat(fd), path)
                 if prob:
                     raise OSError(prob)
+            if missing and not create:
+                raise OSError(f"ledger files {', '.join(map(str, missing))} do not exist; the read-only snapshot creates "
+                              "nothing; refusing")
             if missing:
                 held_records = [(path, fd) for path, fd in zip(paths, slots)
                                 if fd is not None and os.fstat(fd).st_size]
@@ -1523,7 +1528,7 @@ def _ledger_state(ledger: Path, generation: str, nonce: str, task: str):
     F2: a committed outcome does not by itself admit the task; the repair allowance may be used)."""
     auth_path = _auth_ledger(ledger)
     try:
-        with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
+        with _flocked(ledger, auth_path, create=False) as (ledger_fd, auth_fd):  # read-only: never creates a name
             pair = _read_pair(ledger, ledger_fd, auth_fd)
             if pair is None or pair.generation != generation:
                 return None
@@ -2271,9 +2276,14 @@ def _report_changed(rc: int, task: str, issued, why: str) -> int:
         print(shown(f"Supervised send failed: rc={rc}; the ledger records this dispatch as {st.cls}{how} ({note}); "
                     f"task {task} {admission}"))
         return rc or SEND_UNRESOLVED
+    # no committed outcome: none at all, or one written without its commit marker (its flush failed, so it is not
+    # known to be durable and resolves nothing; GPT on 5a92f77, F3)
+    held = ("the ledger holds no outcome for it" if st.cls is None else
+            f"the ledger holds a {st.cls} outcome without its commit marker for it (its flush failed or was "
+            "interrupted, so it is not known to be durable and resolves nothing)")
     print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read as "
-                f"issued: {why}): the ledger holds no outcome for it, and nothing was written from the changed file; "
-                f"task {task} stays unresolved in this ledger pair" + (f": {st.blocked}" if st.blocked else "")
+                f"issued: {why}): {held}, and nothing was written from the changed file; task {task} stays "
+                "unresolved in this ledger pair" + (f": {st.blocked}" if st.blocked else "")
                 + "; check the ledger before any retry (see hosts/grok/README.md)"))
     return rc or SEND_UNRESOLVED
 
