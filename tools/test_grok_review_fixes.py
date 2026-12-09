@@ -5247,7 +5247,10 @@ class Coord26_RealOutcomes(Base):
         self.assertEqual((rc, child), (0, 0), self.out)
         priv = sorted((self.dir / "state").glob("dispatch-*"))[-1]
         signal = json.loads((priv / D.EVIDENCE_FILE).read_text())
-        self.assertEqual(signal, {"response-sha256": hashlib.sha256((priv / "response.json").read_bytes()).hexdigest()})
+        auth_bytes = (priv / "auth.json").read_bytes()  # the signal names its authorization (#185 on 8a8320f, F1)
+        self.assertEqual(signal, {"response-sha256": hashlib.sha256((priv / "response.json").read_bytes()).hexdigest(),
+                                  "nonce": json.loads(auth_bytes)["nonce"],
+                                  "authorization-sha256": hashlib.sha256(auth_bytes).hexdigest()})
         self.fresh()
         rec = Recorder(payload=reply())
 
@@ -5708,6 +5711,22 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
         self.assertEqual(child, D.CLOSED_BEFORE_SEND, self.out)
         self.assertEqual([(o[1], o[4]) for o in self.outcomes()], [(seen["nonce"], "closed")], self.out)
 
+    def test_p1_the_recheck_uses_the_consumed_authorizations_lifetime(self):
+        # the recheck's lifetime is the consumed authorization's: a file swapped in with another age is not read
+        def aged(doc):
+            doc["created-at"] = 0
+
+        rec = self._good()
+        seen, prepare = self._swap_after_consumption(aged)
+        rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+        self.assertEqual(len(rec.calls), 1, self.out)  # the recheck passed on the consumed lifetime: the send went out
+        self.assertEqual(child, 0, self.out)
+        # the parent then finds auth.json changed since issuance: #185's read-only report (GPT on 8a8320f, F2), nothing
+        # written from the changed file, never a success
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn("could not be read as issued", self.out)
+        self.assertEqual(self.outcomes(), [], self.out)
+
     def test_p2_a_swapped_file_nested_past_the_decoder_is_no_traceback(self):
         # auth.json replaced by an array nested past the decoder's limit, after the consumption
         def refuse(D, OR):
@@ -5727,6 +5746,42 @@ class Coord30_ConsumedIdentityOfE7a606e(Base):
             self.fail(f"RecursionError escaped: {exc}")
         self.assertIn(child, (D.CLOSED_BEFORE_SEND,), self.out)
         self.assertEqual([o[4] for o in self.outcomes()], ["closed"], self.out)
+
+
+class Coord31_EvidenceBoundOf8a8320f(Base):
+    """GPT round 16 on #185 at 8a8320f (P1), checked in #187's real mode (the coordinator): a genuine real-mode record
+    and its completion signal from another dispatch, misfiled into this dispatch's directory, are no evidence for this
+    dispatch: the signal names the authorization it was produced under."""
+
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+    _good = Coord28_RealCompletionPointOfEe48513._good
+
+    def test_p1_another_dispatchs_genuine_record_is_not_this_ones(self):
+        rc, child, _, D, _ = self.run_one(self._good())  # dispatch B: a genuine, completed real record
+        self.assertEqual((rc, child), (0, 0), self.out)
+        ev = next((self.dir / "state").rglob(D.EVIDENCE_FILE))
+        theirs = {n: (ev.parent / n).read_bytes() for n in ("response.json", D.EVIDENCE_FILE)}
+        self.fresh()
+
+        def prepare(D, OR):
+            def child(argv):  # dispatch A's child consumes, sends nothing, and B's files land in A's directory
+                auth_path = Path(argv[1])
+                *_, why, consumed = D.child_verify(auth_path)
+                assert why is None and consumed is not None, why
+                for n, data in theirs.items():
+                    D._write_private(auth_path.parent / n, data)
+                return 0
+            D.send_child = child
+        rec = self._good()
+        rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+        self.assertEqual(rec.calls, [])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(self.outcomes(), [], "another dispatch's record was recorded as this one's outcome")
+        self.assertIn("outcome is unknown", self.out)
+        self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published another dispatch's reply")
 
 
 if __name__ == "__main__":

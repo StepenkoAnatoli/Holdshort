@@ -2021,7 +2021,7 @@ def send_child(argv) -> int:
         try:
             _write_private(response, record)
             _sync_dir(response.parent)
-            _write_private(response.parent / EVIDENCE_FILE, json.dumps({"response-sha256": _sha(record)}).encode("utf-8"))
+            _write_private(response.parent / EVIDENCE_FILE, json.dumps(_record_signal(record, consumed)).encode("utf-8"))
             _sync_dir(response.parent)
         except OSError:
             pass  # the completion point below decides, as it does for the parent
@@ -2029,7 +2029,7 @@ def send_child(argv) -> int:
         # signal is there and matches the record, both decoded strictly; a failure after that point does not undo it,
         # and a failure before it, or a torn or ambiguous signal, never reaches it
         try:
-            _, rec = _published_record(response.parent)
+            _, rec = _published_record(response.parent, consumed)
             if _record_problem(rec):
                 return SEND_UNRESOLVED
             cls, _, status, _, _ = classify_real(rec, dec)
@@ -2210,17 +2210,25 @@ def _published_evidence(priv: Path, identity):
     return data, meta
 
 
-def _published_record(priv: Path):
-    """(record bytes, record) when the real child's record reached its completion point, else a ValueError or OSError:
-    response.json, and the completion signal holding its sha256 (EVIDENCE_FILE), both decoded strictly. Real mode's
-    _published_evidence(): the one check the child (its exit) and the parent (the outcome record) both apply (#185's
-    F4, in #187's real mode)."""
+def _record_signal(raw: bytes, identity) -> dict:
+    """Real mode's completion signal: the record's sha256 and the authorization it answers (its nonce and digest), as
+    #185's _evidence_signal binds mock mode's (GPT on 8a8320f, F1): another dispatch's genuine record never verifies
+    here."""
+    return {"response-sha256": _sha(raw), "nonce": identity.nonce, "authorization-sha256": identity.auth_sha}
+
+
+def _published_record(priv: Path, identity):
+    """(record bytes, record) when the real child's record reached its completion point for identity, else a
+    ValueError or OSError: response.json, and the completion signal holding its sha256 and naming identity, the
+    authorization the reader holds (the child's consumed one, the parent's issued one; EVIDENCE_FILE), both decoded
+    strictly. Real mode's _published_evidence(): the one check the child (its exit) and the parent (the outcome record)
+    both apply (#185's F4 and, on 8a8320f, F1, in #187's real mode)."""
     raw = _read_private(priv / "response.json", REAL_RECORD_MAX_BYTES)
     if not os.path.lexists(priv / EVIDENCE_FILE):
         raise ValueError("the child did not finish publishing its record (no completion signal)")
     signal = _strict_json(_read_private(priv / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
-    if signal != {"response-sha256": _sha(raw)}:
-        raise ValueError("the record does not match the child's completion signal")
+    if signal != _record_signal(raw, identity):
+        raise ValueError("the record does not match the child's completion signal for this authorization")
     r = _strict_json(raw.decode("utf-8"))
     if not isinstance(r, dict):
         raise ValueError("the record is not a JSON object")
@@ -2619,8 +2627,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
         return BUDGET_RC
     unknown, reported = None, False
     if outcome is not None:
-        try:  # only a record at the child's completion point is evidence (_published_record, as the child read it)
-            signalled, _ = _published_record(response.parent)
+        try:  # only a record at the child's completion point for this authorization is evidence (_published_record)
+            # the identity issued (#185's issue() identity, carried by _complete), never read back from auth.json
+            signalled, _ = _published_record(response.parent,
+                                             types.SimpleNamespace(nonce=outcome[1], auth_sha=outcome[3]))
             if signalled != raw:
                 raise ValueError("the record changed after it was read")
             cls, why, status, rid, cost = classify_real(r, dec)

@@ -694,8 +694,11 @@ opt-in OpenRouter real mode described below.
       unrecognised finish, or a record that cannot be read.
     - The child writes its record (`response.json`), flushes it with its
       directory, then writes its completion signal (`response-evidence.json`,
-      the record's sha256) and flushes again, as in mock mode; the parent
-      records an outcome only when that signal is there and matches. The
+      the record's sha256 and the nonce and digest of the authorization it
+      consumed) and flushes again, as in mock mode; the parent records an
+      outcome only when that signal is there and matches the record and the
+      authorization it issued, so another dispatch's genuine record placed
+      in this directory is no evidence for this one. The
       child's exit follows the same completion point (#185's F4): a flush
       that fails after the signal is written does not undo it, and a torn
       signal, or a signal or record with a bare `NaN` or a member named
