@@ -210,9 +210,36 @@ def emission_problem(declared: str, raw: bytes, held=None):
     got = ("finish_reason" in c, c.get("finish_reason"), "error" in c, "error" in m, m.get("role"))
     if got != expect:
         return f"choice {got} where {expect} was declared"
-    if declared == "hold" and not (held and held[1] is True):
-        return f"the hold did not end on its release: {held}"
+    if declared == "hold" and held != (False, True):
+        return f"the hold was not entered before its release and left on it: {held}"
     return None
+
+
+class Pause:
+    """A pause the test controls (GPT on 8f6150e, F4). The paused side calls hold(), the act: it signals its entry,
+    then waits for release(). The other side waits for entered() before it goes on, and releases it afterwards.
+    waits records each hold as (released before its entry, the wait's own result); (False, True) is a hold entered
+    first and left on its release, which only an actual wait gives. left() waits until the hold has returned."""
+
+    def __init__(self, timeout: float = 30):
+        import threading
+        self.timeout, self.waits = timeout, []
+        self._entered, self._release, self._left = threading.Event(), threading.Event(), threading.Event()
+
+    def hold(self):
+        before = self._release.is_set()
+        self._entered.set()
+        self.waits.append((before, self._release.wait(self.timeout)))
+        self._left.set()
+
+    def entered(self) -> bool:
+        return self._entered.wait(self.timeout)
+
+    def release(self):
+        self._release.set()
+
+    def left(self) -> bool:
+        return self._left.wait(self.timeout)
 
 
 class ServerLog:
@@ -2745,13 +2772,12 @@ class BreakTest46fa979(GPTReview6067c87):
         import threading
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_bt46f_b1")
-        got, release, posts = threading.Event(), threading.Event(), []
+        pause, posts = Pause(), []
 
         class Slow(http.server.BaseHTTPRequestHandler):  # site b1/server owned
             def do_POST(self):
                 posts.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))  # no-act: the request, recorded
-                got.set()
-                release.wait(30)  # act b1/hold pause
+                pause.hold()  # act b1/hold pause
                 try:
                     self.send_response(200)  # no-act: the reply after the hold; its child was killed, nothing reads it
                     self.end_headers()  # no-act: the reply after the hold
@@ -2769,7 +2795,7 @@ class BreakTest46fa979(GPTReview6067c87):
             if f == "route.py":
                 def supervise(cmd, *a, **k):
                     child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # no-act: runs the real child, the job the site b1/supervise substitutes
-                    seen["got"] = got.wait(30)  # the consuming child's POST reached the server  # no-act: waits until the request has arrived (a handshake, not a pause)
+                    seen["got"] = pause.entered()  # the consuming child's POST reached the server, its answer held  # no-act: the handshake
                     child.kill()  # as a timeout kill, before it writes response.json  # act b1/kill kill
                     seen["wait"] = child.wait()  # as the operating system reports it (GPT on 680fb49)  # no-act: records the child's exit
                     second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization  # act b1/second-child interleave -> second = SimpleNamespace(returncode=None, stderr='')
@@ -2783,8 +2809,10 @@ class BreakTest46fa979(GPTReview6067c87):
         try:
             t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])  # site b1/load act
         finally:
-            release.set()
+            pause.release()
             server.shutdown()
+        self.assertTrue(pause.left())
+        self.assertEqual(pause.waits, [(False, True)])  # the answer was held until after the kill (GPT on 8f6150e, F4)
         self.assertIn("got", seen, "the supervisor was replaced: it killed the child after its request")
         self.assertTrue(seen["got"])
         self.assertEqual(seen["wait"], -__import__("signal").SIGKILL)  # killed, not ended some other way
@@ -2805,27 +2833,28 @@ class BreakTest46fa979(GPTReview6067c87):
         D = _load(DISPATCH, "grok_dispatch_bt46f_b2")
         L = self.dir / "b2-ledger.txt"
         h = "ab" * 32
-        real_scan, scanned, go, res = D._ledger_scan, threading.Event(), threading.Event(), {}
+        real_scan, pause, res = D._ledger_scan, Pause(20), {}
 
         def scan(path, *a, **k):
             r = real_scan(path, *a, **k)
-            if threading.current_thread().name == "A" and path == L and not scanned.is_set():  # no-act: selects thread A's first scan; the pause below is the act
-                scanned.set()
-                go.wait(20)  # act b2/hold pause
+            if threading.current_thread().name == "A" and path == L and not pause.waits:  # no-act: selects thread A's first scan; the pause below is the act
+                pause.hold()  # act b2/hold pause
             return r
         with mock.patch.object(D, "_ledger_scan", scan):  # site b2/scan act
             a = threading.Thread(target=lambda: res.__setitem__("A", D._reserve(L, h, tj(h))), name="A")
             a.start()
-            self.assertTrue(scanned.wait(20))
-            for stale in self.dir.glob("b2-ledger.txt*.lock"):  # a cleanup removes every lock file it finds
-                os.unlink(stale)
+            self.assertTrue(pause.entered())  # A holds the lock, inside its scan
+            # the cleanup of H2 removed every lock file it found; the lock is now the ledger itself, so there is
+            # none (asserted) and nothing to remove (GPT on 8f6150e, F1: a condition, not an act that must happen)
+            self.assertEqual(list(self.dir.glob("b2-ledger.txt*.lock")), [])
             b = threading.Thread(target=lambda: res.__setitem__("B", D._reserve(L, h, tj(h))), name="B")
             b.start()
             b.join(1)
             self.assertTrue(b.is_alive(), "the second reservation must wait for the first")
-            go.set()
+            pause.release()
             a.join(20)
             b.join(20)
+        self.assertEqual(pause.waits, [(False, True)])  # A held the lock until after B was seen waiting
         self.assertIsInstance(res.get("A"), str)  # A reserved (its pair's generation)
         self.assertIsNone(res.get("B"))  # B found the hash used
         self.assertEqual(reservations(L), [h])
@@ -3418,18 +3447,30 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             os.link(x, y.with_name(y.name + ".auth"))  # and y's auth ledger is x's ledger
         except OSError as e:
             self.skipTest(f"no hard links here ({e})")
-        barrier = threading.Barrier(2)
+        # GPT on 8f6150e, F4: x takes its first lock and holds it until y has tried to take its own first lock (y
+        # starts only once x holds, and releases x as it tries); with the common (device, inode) order that is the
+        # same file, so y's lock is granted only after x let go. The events record that order
+        pause, events, lock = Pause(10), [], threading.Lock()
         real = fcntl.flock
         mine = threading.local()
 
         def flock(fd, op):
-            real(fd, op)
-            if op == fcntl.LOCK_EX and not getattr(mine, "first", False):
+            me = threading.current_thread().name
+            first = op == fcntl.LOCK_EX and not getattr(mine, "first", False)
+            if first:
                 mine.first = True  # site q11/first owned
-                try:  # both hold their first lock before either takes its second
-                    barrier.wait(timeout=2)  # act q11/barrier pause
-                except threading.BrokenBarrierError:
-                    pass
+                if me == "y":
+                    with lock:
+                        events.append(("y", "tries its first lock"))
+                    pause.release()  # no-act: the handshake: y has tried
+            real(fd, op)
+            if first:
+                with lock:
+                    events.append((me, "holds its first lock"))
+                if me == "x":
+                    pause.hold()  # act q11/hold pause
+                    with lock:
+                        events.append(("x", "goes on"))
         box = {}
 
         def run(name, ledger, h):
@@ -3438,13 +3479,17 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             except OSError as e:
                 box[name] = e
         with mock.patch.object(fcntl, "flock", flock):  # site q11/flock act
-            threads = [threading.Thread(target=run, args=("x", x, "a" * 64), daemon=True),
-                       threading.Thread(target=run, args=("y", y, "b" * 64), daemon=True)]
-            for th in threads:
-                th.start()
+            threads = [threading.Thread(target=run, args=("x", x, "a" * 64), name="x", daemon=True),
+                       threading.Thread(target=run, args=("y", y, "b" * 64), name="y", daemon=True)]
+            threads[0].start()
+            self.assertTrue(pause.entered())  # x holds its first lock
+            threads[1].start()
             for th in threads:
                 th.join(15)
         self.assertFalse(any(th.is_alive() for th in threads), "two reservations deadlocked")
+        self.assertEqual(pause.waits, [(False, True)])
+        self.assertEqual(events[:3], [("x", "holds its first lock"), ("y", "tries its first lock"), ("x", "goes on")])
+        self.assertLess(events.index(("x", "goes on")), events.index(("y", "holds its first lock")))
         # the pairs are inconsistent: whichever reserves first wins; the other finds a foreign auth record
         self.assertEqual(sorted(type(v).__name__ for v in box.values()), ["OSError", "str"])
 
@@ -4444,8 +4489,10 @@ def consume(*a, **k):
         fired("paused after the consumption")
         release = mode.split(":", 1)[1]
         open(release + ".paused", "w").close()  # no-act: tells the test the pause has begun (a handshake)
-        while not os.path.exists(release):  # act-block pause-after-consume/pause pause
-            time.sleep(0.05)  # act-end pause-after-consume/pause
+        with open(release, encoding="utf-8") as fifo:  # a FIFO: the open blocks until the test opens it to write
+            token = fifo.read()  # act pause-after-consume/pause pause -> token = None
+        with open(release + ".returned", "w", encoding="utf-8") as f:
+            f.write(str(token))  # no-act: the test's own record of what the pause returned
     return r
 if mode.startswith("pause-after-consume:"):
     d._consume = consume  # site pause-after-consume/consume act
@@ -4623,16 +4670,12 @@ sys.exit(rc)
         import threading
         from unittest import mock
         self.ledger = self.dir / "q34-ledger.txt"
-        arrived, killed, answered, posts, held, waited = (threading.Event(), threading.Event(), threading.Event(), [],
-                                                          [], [])
+        pause, posts, waited = Pause(), [], []
 
         class Hold(http.server.BaseHTTPRequestHandler):  # site q34/server owned
             def do_POST(self):
                 posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])  # no-act: the request, recorded
-                arrived.set()
-                killed.wait(30)  # no answer before the child is killed  # act q34/hold pause
-                held.append(killed.is_set())  # the answer was held until the kill had happened (GPT on 680fb49, F1)
-                answered.set()
+                pause.hold()  # no answer before the child is killed  # act q34/hold pause
                 self.close_connection = True  # no-act: after the kill; nothing reads the connection
 
             def log_message(self, *a):
@@ -4649,10 +4692,10 @@ sys.exit(rc)
 
         def kill_after_post(cmd, *a, **k):
             child = subprocess.Popen(cmd)  # no-act: runs the real child, the job the site q34/supervise substitutes
-            self.assertTrue(arrived.wait(30))  # the server logged the request  # no-act: waits until the request has arrived (a handshake)
+            self.assertTrue(pause.entered())  # the request arrived and its answer is held  # no-act: the handshake
             child.kill()  # act q34/kill kill
             waited.append(child.wait())  # how the child ended, as the operating system reports it to its parent  # no-act: records the child's exit
-            killed.set()
+            pause.release()  # no-act: the handshake: the answer may go only after the kill
             return waited[-1]
 
         def load(name, f):
@@ -4668,8 +4711,8 @@ sys.exit(rc)
         # exit is the kill's, the parent recorded that return, and the server held its answer until then
         self.assertEqual(waited, [-signal.SIGKILL])
         self.assertIn(f"rc={-signal.SIGKILL}", out)
-        self.assertTrue(answered.wait(30))
-        self.assertEqual(held, [True])
+        self.assertTrue(pause.left())
+        self.assertEqual(pause.waits, [(False, True)])  # held from the request's arrival until after the kill
         self.assertNotEqual(rc, 0, out)
         self.assertIn("the outcome is unknown", out)
         self.assertEqual(len(posts), 1)
@@ -4687,6 +4730,7 @@ sys.exit(rc)
         script = self.dir / "scripted-child.py"
         script.write_text(self.CHILD_SCRIPT)
         release = self.dir / "q35-release"
+        os.mkfifo(release)  # the winner's pause reads it: only the token written below ends it (GPT on 8f6150e, F4)
         winner = subprocess.Popen([sys.executable, str(script), str(DISPATCH), f"pause-after-consume:{release}",
                                    *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 30
@@ -4702,8 +4746,19 @@ sys.exit(rc)
         self.assertEqual(p.returncode, 3, p.stdout)  # the winner may still send: the task is blocked
         self.assertIn("with no terminal outcome recorded", p.stdout)
         self.assertEqual(len(self.mock.requests()), 0)
-        release.write_text("go")
+        token = f"go {os.getpid()} {time.monotonic_ns()}"
+        deadline = time.monotonic() + 30
+        while True:  # the winner must be reading the FIFO, paused; a writer finds no reader otherwise
+            try:
+                fd = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError:
+                self.assertLess(time.monotonic(), deadline, "the winning child was not paused in its read")
+                time.sleep(0.05)
+        os.write(fd, token.encode())
+        os.close(fd)
         out, err = winner.communicate(timeout=60)
+        self.assertEqual(Path(str(release) + ".returned").read_text(encoding="utf-8"), token)  # it waited for it
         self.assertEqual(winner.returncode, 0, err)
         self.assertEqual(self.sent_hashes(), [json.loads(auth.read_text())["decision-sha256"]])
 
@@ -4776,12 +4831,12 @@ sys.exit(d.main(rest))
         """(url, posts, release): a loopback server answering each POST as told, in order, then as the mock does:
         "mock" (a MOCK completion), "unmarked" (valid, not marked MOCK), "length" (finish_reason length), "truncated" (a body shorter than its Content-Length), "502"/"504" (a complete
         error body), "error200" (a 200 carrying an error), "filter"/"tools" (finish_reason content_filter or
-        tool_calls), "hold" (answered as the mock once release is set). Every response is recorded as it went on the
+        tool_calls), "hold" (answered as the mock once the returned Pause is released). Every response is recorded as it went on the
         wire, and posts() fails the test when one is not the scenario declared for it (emission_problem)."""
         import http.server
         import threading
         log = self.dir / f"outcome-server-{len(list(self.dir.glob('outcome-server-*')))}.jsonl"
-        queue, release = list(behaviours), threading.Event()
+        queue, pause = list(behaviours), Pause(8)
 
         class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site outcome_server/server owned
             def send(self, status, obj, declared=None):
@@ -4807,7 +4862,8 @@ sys.exit(d.main(rest))
                 choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "reply"}}
                 valid = {"mock": True, "choices": [choice]}
                 if how == "hold":
-                    self.held = (release.is_set(), release.wait(8))  # act outcome-server/hold pause -> self.held = None
+                    pause.hold()  # act outcome-server/hold pause
+                    self.held = pause.waits[-1] if pause.waits else None  # no-act: the hold's record, for the emission check
                     self.send(200, valid)  # no-act: the valid reply after the hold
                 elif how == "unmarked":
                     self.send(200, {"choices": [choice]})  # act outcome-server/unmarked shape -> self.send(200, valid) || self.close_connection = True
@@ -4860,7 +4916,7 @@ sys.exit(d.main(rest))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(log, srv), release
+        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(log, srv), pause
 
     def ledger_view(self):
         """The pair as recorded: reservations [(hash, task)], issued {nonce: hash}, consumed nonces, outcomes
@@ -5011,7 +5067,7 @@ sys.exit(d.main(rest))
     def test_q43_two_fresh_decisions_after_a_release_admit_one(self):
         import subprocess
         self.ledger = self.dir / "q43-ledger.txt"
-        url, posts, release = self.outcome_server("mock", "hold")
+        url, posts, pause = self.outcome_server("mock", "hold")
         brief = self.fix / "brief-general.json"
         first, policy = self.repair_decision(brief, "q43-original")
         self.assertEqual(self.run_dispatch(brief, first, policy, url, "q43-state").returncode, 0)
@@ -5026,7 +5082,8 @@ sys.exit(d.main(rest))
         while all(p.poll() is None for p in procs):  # the admitted one is held at the server; the other is refused
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
-        release.set()
+        self.assertTrue(pause.entered())  # the admitted one is held at the server (GPT on 8f6150e, F4)
+        pause.release()
         codes = sorted(p.wait(timeout=60) for p in procs)
         self.assertEqual(codes, [0, 3])
         self.assertEqual(len(posts()), 2)
