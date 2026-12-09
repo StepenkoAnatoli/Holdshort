@@ -275,7 +275,7 @@ class Base(unittest.TestCase):
         snapshot = json.loads(pp.read_text())["prices"]
         OR.live_prices = live or (lambda ids: {**snapshot, "fetched-at": now_iso()})
 
-        def fake_supervise(cmd, task_id, state, timeout=30):
+        def fake_supervise(cmd, task_id, state, timeout=30, **kw):  # #185: repair_exit_codes=
             if mutate:
                 mutate(cmd)
             try:
@@ -4979,6 +4979,214 @@ class Coord25_IntegrationOf26570ad(Base):
         st = self.dir / "state" / D.WATCHDOG_STATE
         self.assertIsNone(D._real_files_clash(wd, st, [self.spend, self.log]))
         self.assertIn("supervisor", D._real_files_clash(wd, st, [self.spend, st.with_name(st.name + ".lock")]))
+
+
+class Coord26_RealOutcomes(Base):
+    """#185's job identity (31ce96a): a task id is released only by a terminal outcome record. #187 classifies real
+    provider replies (the owner's decision, via the coordinator): completed, length, unverified and an explicit provider
+    rejection (rejected) release; a 200 with any provider error, 408 and 5xx, a truncated or malformed body and a lost
+    connection block. The record carries the generation id, and the cost only when complete usage proves it."""
+
+    OK_USAGE = {"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.0123,
+                "completion_tokens_details": {"reasoning_tokens": 400}}
+
+    def _http(self, code, body: bytes, cut=False):
+        import email.message
+
+        class Fp:
+            def __init__(self):
+                self.done = False
+
+            def read(self, n=-1):
+                if cut:
+                    raise http.client.IncompleteRead(body[: len(body) // 2])
+                if self.done:
+                    return b""
+                self.done = True
+                return body
+
+            def close(self):
+                pass
+
+        class Opener:
+            calls = []
+
+            def factory(self):
+                return self
+
+            def open(self, req, timeout=None):
+                Opener.calls.append(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, code, "err", email.message.Message(), Fp())
+        o = Opener()
+        o.calls = Opener.calls = []
+        return o
+
+    def _raw200(self, pieces, end_error=None):
+        class Resp:
+            status, length = 200, None
+
+            def __init__(self):
+                self._p = list(pieces)
+
+            def read1(self, n):
+                if self._p:
+                    return self._p.pop(0)
+                if end_error is not None:
+                    raise end_error
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Opener:
+            calls = []
+
+            def factory(self):
+                return self
+
+            def open(self, req, timeout=None):
+                Opener.calls.append(req.full_url)
+                return Resp()
+        o = Opener()
+        o.calls = Opener.calls = []
+        return o
+
+    def outcomes(self):
+        a = self.used.with_name(self.used.name + ".auth")
+        return [ln.split() for ln in a.read_text().splitlines() if ln.startswith("outcome ")] if a.exists() else []
+
+    def run_one(self, rec, prepare=None):
+        child = []
+
+        def prep(D, OR):
+            real = D.send_child
+
+            def spy(argv):
+                rc = real(argv)
+                child.append(rc)
+                return rc
+            D.send_child = spy
+            if prepare:
+                prepare(D, OR)
+        bp, pp, dp, dec = self.decided()
+        rc, rec, D, OR = self.dispatch(bp, pp, dp, rec=rec, prepare=prep)
+        return rc, (child[0] if child else None), dec, D, OR
+
+    def again(self):
+        """A fresh decision (a new hash) for the same task id, answered by a good reply: (rc, output)."""
+        bp, pp, dp, dec = self.decided(brief=self.brief(estimatedTokens=15000))
+        rc, _, _, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=reply()))
+        return rc, self.out, dec
+
+    def released(self, dec1):
+        rc, out, dec2 = self.again()
+        self.assertNotEqual(dec2["decision-sha256"], dec1["decision-sha256"])
+        self.assertEqual(dec2["task-id"], dec1["task-id"])
+        return rc, out
+
+    TERMINAL = [
+        # name, opener builder, class, status, parent rc, child rc, request id, cost
+        ("completed", lambda s: Recorder(payload=reply()), "completed", "200", 0, 0, "gen-test", "12300"),
+        ("length", lambda s: Recorder(payload=dict(reply(), choices=[{"message": {"content": "part"},
+                                                                       "finish_reason": "length"}])),
+         "length", "200", 7, 7, "gen-test", "12300"),
+        ("another model", lambda s: Recorder(payload=reply(model="other-model")), "unverified", "200", 5, 7,
+         "gen-test", "-"),
+        ("402 payment required", lambda s: s._http(402, json.dumps({"error": {"code": 402, "message": "no credits",
+                                                    "metadata": {"error_type": "payment_required"}}}).encode()),
+         "rejected", "402", 5, 7, "-", "-"),
+        ("429 rate limited", lambda s: s._http(429, json.dumps({"error": {"code": 429, "message": "slow down"}}).encode()),
+         "rejected", "429", 5, 7, "-", "-"),
+        ("400 invalid", lambda s: s._http(400, json.dumps({"error": {"code": 400, "message": "bad"}}).encode()),
+         "rejected", "400", 5, 7, "-", "-"),
+    ]
+
+    def test_a_terminal_real_reply_records_its_outcome_and_releases_the_task(self):
+        for name, build, cls, status, prc, crc, rid, cost in self.TERMINAL:
+            with self.subTest(name):
+                self.fresh()
+                rc, child, dec, D, OR = self.run_one(build(self))
+                self.assertEqual((rc, child), (prc, crc), self.out)
+                out = self.outcomes()
+                self.assertEqual(len(out), 1, out)
+                o = out[0]
+                self.assertEqual((o[3], o[4], o[5], o[8], o[9]), (dec["task-id"], cls, status, rid, cost), o)
+                resp = sorted((self.dir / "state").glob("dispatch-*/response.json"))[-1]
+                self.assertEqual((o[6], o[7]), (hashlib.sha256(resp.read_bytes()).hexdigest(),
+                                                str(resp.stat().st_size)))
+                if cost == "-":
+                    self.assertGreater(OR.spent_micro(self.spend), 0, "an unknown cost was booked as zero")
+                rc2, out2 = self.released(dec)
+                self.assertEqual(rc2, 0, out2)
+
+    BLOCKING = [
+        ("200 with a top-level error", lambda s: Recorder(payload=dict(reply(), error={"code": 502}))),
+        ("200 with a choice error", lambda s: Recorder(payload=dict(reply(), choices=[
+            {"message": {"content": "x"}, "finish_reason": "stop", "error": {"code": 502}}]))),
+        ("200 with finish_reason error", lambda s: Recorder(payload=dict(reply(), choices=[
+            {"message": {"content": "x"}, "finish_reason": "error"}]))),
+        ("502 with a whole error body", lambda s: s._http(502, json.dumps({"error": {"code": 502}}).encode())),
+        ("503", lambda s: s._http(503, json.dumps({"error": {"code": 503}}).encode())),
+        ("504", lambda s: s._http(504, json.dumps({"error": {"code": 504}}).encode())),
+        ("500", lambda s: s._http(500, json.dumps({"error": {"code": 500}}).encode())),
+        ("408", lambda s: s._http(408, json.dumps({"error": {"code": 408}}).encode())),
+        ("402 body cut short", lambda s: s._http(402, json.dumps({"error": {"code": 402, "message": "x" * 50}}).encode(),
+                                                 cut=True)),
+        ("402 body not JSON", lambda s: s._http(402, b"<html>payment required</html>")),
+        ("200 body truncated", lambda s: s._raw200([json.dumps(reply()).encode()[:40]],
+                                                   http.client.IncompleteRead(b""))),
+        ("200 body malformed", lambda s: s._raw200([b'{"choices": nonsense}'])),
+        ("connection reset", lambda s: Recorder(payload=reply(), error=ConnectionResetError(104, "reset"))),
+    ]
+
+    def test_an_ambiguous_real_reply_records_nothing_and_blocks_the_task(self):
+        for name, build in self.BLOCKING:
+            with self.subTest(name):
+                self.fresh()
+                rc, child, dec, D, OR = self.run_one(build(self))
+                self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertEqual(self.outcomes(), [])
+                self.assertIn("outcome is unknown", self.out)
+                self.assertGreater(OR.spent_micro(self.spend), 0, "an unresolved call was booked as zero")
+                rc2, out2 = self.released(dec)
+                self.assertEqual(rc2, 3, out2)
+                self.assertIn("job blocked", out2)
+
+    def test_a_child_that_refuses_before_any_request_closes_and_releases(self):
+        cases = [
+            ("budget refusal", lambda D, OR: setattr(OR, "reserve", lambda *a, **k: (_ for _ in ()).throw(
+                OR.BudgetError("worst case over the allowance"))), 6),
+            ("recheck refusal", lambda D, OR: setattr(OR, "chat", lambda *a, **k: (_ for _ in ()).throw(
+                OR.RecheckRefused("Gate 3 failed at the real time; nothing sent"))), 3),
+        ]
+        for name, prep, prc in cases:
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=reply())
+                rc, child, dec, D, OR = self.run_one(rec, prepare=prep)
+                self.assertEqual((rc, child, rec.calls), (prc, D.CLOSED_BEFORE_SEND, []), self.out)
+                self.assertEqual([o[4] for o in self.outcomes()], ["closed"])
+                rc2, out2 = self.released(dec)
+                self.assertEqual(rc2, 0, out2)
+
+    def test_the_request_id_is_kept_only_when_it_is_a_short_plain_token(self):
+        for rid, want in (("gen-1712345678-AbCdEf", "gen-1712345678-AbCdEf"), ("gen with space", "-"),
+                          ("x" * 129, "-"), ("", "-")):
+            with self.subTest(rid=rid):
+                self.fresh()
+                rc, child, dec, D, OR = self.run_one(Recorder(payload=dict(reply(), id=rid)))
+                self.assertEqual(rc, 0, self.out)
+                self.assertEqual(self.outcomes()[0][8], want)
+
+    def fresh(self):
+        shutil.rmtree(self.dir / "state", ignore_errors=True)
+        for f in (self.used, self.used.with_name(self.used.name + ".auth")):
+            f.unlink(missing_ok=True)
+        self.use_state_root(self.dir / f"root-{time.monotonic_ns()}")
 
 
 if __name__ == "__main__":

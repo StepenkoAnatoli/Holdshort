@@ -1220,5 +1220,228 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(list(Path(td).iterdir()), [])  # the sibling it created is gone
 
 
+    def test_state_write_problem_removes_its_sibling_when_interrupted(self):
+        # GPT on c5e4566, F6: an interruption during the probe sibling's flush skipped both its close and its removal
+        # (they followed the try block); each cleanup is attempted once, and the interruption is what is raised
+        import os
+        for where in ("fsync", "close"):
+            with self.subTest(where), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                real_fsync, real_close, real_new = os.fsync, os.close, wd._new_sibling
+                sibling, closed = [], []
+
+                def new_sibling(path):
+                    fd, tmp = real_new(path)
+                    sibling.append(fd)
+                    return fd, tmp
+
+                def fsync(fd):
+                    if where == "fsync" and sibling and fd == sibling[0]:
+                        raise KeyboardInterrupt
+                    return real_fsync(fd)
+
+                def close(fd):
+                    real_close(fd)
+                    if sibling and fd == sibling[0]:
+                        closed.append(fd)
+                        if where == "close":
+                            raise KeyboardInterrupt
+                with patch.object(wd, "_new_sibling", new_sibling), patch.object(wd.os, "fsync", fsync), \
+                        patch.object(wd.os, "close", close):
+                    with self.assertRaises(KeyboardInterrupt):
+                        wd.state_write_problem(s)
+                self.assertEqual(closed, sibling)  # closed once
+                self.assertEqual(list(Path(td).iterdir()), [])  # and removed
+
+    def test_a_save_that_cannot_open_its_sibling_still_removes_it_when_the_close_fails(self):
+        # GPT on c5e4566, F6 (the same pattern in _write_replacing): a failing close skipped the removal
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            real_close = os.close
+
+            def close(fd):
+                real_close(fd)
+                raise OSError(5, "Input/output error")
+
+            def fdopen(*a, **k):
+                raise OSError(24, "Too many open files")
+            with patch.object(wd.os, "fdopen", fdopen), patch.object(wd.os, "close", close):
+                with self.assertRaisesRegex(OSError, "Too many open files"):  # the original error
+                    wd.save_state(s, dict(SupervisorPreflight.STATE))
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_a_state_named_like_a_default_report_is_refused(self):
+        # GPT on c5e4566, F4: "work.json"'s blocked report is "work.blocked.<16 hex>.json"; another task whose state was
+        # that path had it replaced by work.json's escalation, which holds only work.json's lock. Report names are
+        # reserved: a state named like one is refused, by the watchdog and by the preflight's predicate
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        ok = [sys.executable, "-c", "pass"]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            a = d / "work.json"
+            for status in ("blocked", "needs-human"):
+                report = wd.package_path(a, status)
+                tail = report.name[len("work"):]
+                spellings = {  # the report's own name, and names a case-insensitive filesystem takes for it
+                    "exact": report.name, "upper case": report.name.upper(),
+                    "kelvin sign for k": "work" + tail.replace("k", "\u212a"),
+                    "no stem": tail, "another stem": "other" + tail,
+                }
+                for label, name in spellings.items():
+                    with self.subTest(status=status, spelling=label):
+                        b = d / name
+                        r = run_watchdog(b, "b", "--timeout", "5", cmd=ok)
+                        self.assertEqual(r.returncode, 3, r.stderr)
+                        self.assertIn("named like a default escalation report", r.stderr)
+                        self.assertEqual(list(d.iterdir()), [])  # refused before its lock: nothing created
+                        self.assertIn("named like a default escalation report", wd.state_name_problem(b))
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                r = run_watchdog(a, "a", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                a.unlink()
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.suffix == ".json"),
+                             sorted(wd.package_path(a, st).name for st in ("blocked", "needs-human")))
+            for name in ("work.blocked.json", "work.blocked.c35b.json", "blocked.c35b8a9e4d122e8c.json",
+                         "work.blocked.c35b8a9e4d122e8c.json.bak", "work.failed.c35b8a9e4d122e8c.json"):
+                with self.subTest(control=name):  # names that only resemble a report are states as before
+                    self.assertIsNone(wd.state_name_problem(d / name))
+                    r = run_watchdog(d / name, "c", "--timeout", "5", cmd=ok)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_directory_too_short_for_a_default_report_is_refused_before_the_command(self):
+        # GPT on c5e4566, F5: shortening the stem to nothing could still leave a report name over the directory's
+        # limit: at 32 bytes "s.json"'s needs-human report was 34 bytes, while the state, its lock and the 24-byte
+        # sibling all fit. The supervisor now refuses such a directory before the command runs; the smallest limit it
+        # accepts is the length of ".needs-human.<16 hex>.json", and there both reports are written
+        import os
+        minimum = len(os.fsencode(".needs-human." + "0" * 16 + ".json"))
+        self.assertEqual(minimum, 34)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s, marker = d / "s.json", d / "ran"
+            cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close(); import sys; sys.exit(1)"]
+            for limit in (32, minimum - 1):
+                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):
+                    for extra in ((), ("--human-requested",)):
+                        rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                      *extra, "--", *cmd])
+                        self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
+                        self.assertEqual(rc, 3)
+                    self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
+                    out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
+                    out.mkdir()
+                    rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                  "--escalation-out", str(out / "r.json"), "--", *cmd])
+                    self.assertEqual(rc, 2)
+                    self.assertTrue(marker.exists())
+                    for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
+                        f.unlink()
+                    out.rmdir()
+            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):
+                self.assertIsNone(wd.state_name_problem(s))
+                for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                    with self.subTest(status=status):
+                        if s.exists():
+                            s.unlink()
+                        rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                      *extra, "--", *cmd])
+                        self.assertEqual(rc, 2)
+                        report = wd.package_path(s, status)
+                        self.assertLessEqual(len(os.fsencode(report.name)), minimum)
+                        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], status)
+
+
+class RepairExitCode(unittest.TestCase):
+    """--repair-exit-code (owner decision 2026-12-08, option c): a caller that opts in names the one exit code that
+    proves its command sent nothing (the Grok dispatcher's child: it closed its handoff before any request). With it,
+    only that code makes a failed attempt repairable; every other failure is terminal. Without it, nothing changes.
+    These run on Linux, macOS and Windows (the watchdog-containment job)."""
+
+    CODE = 6
+
+    def exiting(self, code: int) -> list[str]:
+        return [sys.executable, "-c", f"import sys; sys.exit({code})"]
+
+    def state(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_without_opting_in_the_code_is_an_ordinary_failure(self):
+        # the shared contract: an ordinary command exiting with the chosen code keeps today's repair behaviour
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", cmd=self.exiting(self.CODE))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("caller may retry once", r.stderr)
+            self.assertNotIn("conditional", r.stderr)  # not opted in: today's report
+            self.assertTrue(self.state(s)["repair_pending"])
+            r = run_watchdog(s, "t", "--timeout", "30", "--diff-hash", "changed", cmd=self.exiting(0))  # the repair runs
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_opted_in_only_the_named_code_grants_the_repair(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(self.CODE))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("caller may retry once", r.stderr)
+            # opted in, the grant is conditional: the caller's own record decides (owner decision 2026-12-08)
+            self.assertIn("conditional: the caller admits the repair only if its own record holds a valid terminal "
+                          "outcome for this attempt", r.stderr)
+            self.assertTrue(self.state(s)["repair_pending"])
+
+    def test_opted_in_with_several_codes_each_grants_the_repair(self):
+        for code in (6, 7):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", "6", "--repair-exit-code", "7",
+                                 cmd=self.exiting(code))
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertTrue(self.state(s)["repair_pending"])
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", "6", "--repair-exit-code", "7",
+                             cmd=self.exiting(5))
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("not 6, 7", self.state(s)["terminal_reason"])
+
+    def test_opted_in_any_other_failure_is_terminal(self):
+        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]
+        for code in (1, 3, 5, 7, 255):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
+                                 cmd=self.exiting(code))
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertNotIn("caller may retry", r.stderr)
+                self.assertIn(f"outcome unknown: the command exited {code}", r.stderr)
+                st = self.state(s)
+                self.assertFalse(st["repair_pending"])
+                self.assertIn("outcome unknown", st["terminal_reason"])
+                self.assertEqual(st["repairs_used"], 0)
+                marker = Path(td) / "ran"  # and nothing runs again for the task
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
+                                 cmd=marker_cmd + [str(marker)])
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertFalse(marker.exists())
+
+    def test_opted_in_success_and_timeout_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(0))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            s2 = Path(td) / "state2.json"
+            r = run_watchdog(s2, "t", "--timeout", "1", "--repair-exit-code", str(self.CODE),
+                             cmd=[sys.executable, "-c", "import time; time.sleep(30)"])
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("wall-clock timeout", self.state(s2)["terminal_reason"])
+
+    def test_an_invalid_code_is_refused_before_anything_runs(self):
+        for bad in ("0", "256", "-1", "x"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", bad, cmd=self.exiting(0))
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertEqual(list(Path(td).iterdir()), [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

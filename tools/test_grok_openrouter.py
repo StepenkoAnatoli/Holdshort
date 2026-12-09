@@ -450,7 +450,7 @@ class RealDispatch(Base):
         self.assertNotIn("metadata", body)
         est = OR.prompt_tokens_estimate(body)
         self.assertLessEqual(OR.worst_case_micro(est, body["max_tokens"], price), round(dec["all-in-bound-usd"] * 1e6))
-        gen = D._reserve(self.ledger, given["decision-sha256"])  # #185: the ledger pair's generation
+        gen = D._reserve(self.ledger, given["decision-sha256"], given["task-id"])  # #185: the pair's generation
         self.assertTrue(gen)
         auth = D.issue(args, given, body, price, generation=gen)
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 0)
@@ -480,10 +480,13 @@ class RealDispatch(Base):
                                policy_doc=json.loads(pp.read_text()))
         body, price, why = D.real_plan(args, json.loads(bp.read_text()), dec, live_check=False)
         self.assertIsNone(why)
-        gen = D._reserve(self.ledger, dec["decision-sha256"])  # #185: the ledger pair's generation
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])  # #185: the pair's generation
         self.assertTrue(gen)
         auth = D.issue(args, dec, body, price, generation=gen)
-        self.assertEqual(D.send_child(["--send-child", str(auth)]), 3)
+        # #185: a consuming child that refuses before any request closes its authorization for good (exit 6)
+        self.assertEqual(D.send_child(["--send-child", str(auth)]), D.CLOSED_BEFORE_SEND)
+        self.assertIn("closed", [ln.split()[4] for ln in self.ledger.with_name(self.ledger.name + ".auth").read_text()
+                                 .splitlines() if ln.startswith("outcome ")])
         self.assertEqual(rec.calls, [], "the real child sent after its recheck failed")
         self.assertFalse(self.spend.exists() and self.spend.read_text().strip(), "spend was reserved")
         self.assertIn("deadline expired", json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])

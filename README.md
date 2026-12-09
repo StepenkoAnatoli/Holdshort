@@ -180,10 +180,25 @@ python tools/host_watchdog.py --task-id readme-blocked-demo --state .local/readm
 The supervisor exits with code `2` and writes
 `.local/readme-blocked-demo/state.blocked.<16 hex>.json` beside the state file
 (the hex identifies the state file, so two states never share a report; before
-this change the name was `state.blocked.json`). The package
+this change the name was `state.blocked.json`). Names ending
+`.blocked.<16 hex>.json` or `.needs-human.<16 hex>.json` are reserved for
+reports: a state named so (in any letter case) is refused with exit `3` before
+anything is created, because another task's report could replace it. A state
+directory whose file names are limited to fewer than 34 bytes cannot hold a
+default report (`.needs-human.<16 hex>.json`) and is refused the same way,
+before the command runs, unless `--escalation-out` names the report. The package
 has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
 the stop without requesting human approval. Human involvement requires an
 explicit request through `--human-requested`.
+
+A host whose command can tell a failure that justifies a repair from one
+that may have acted opts in with `--repair-exit-code N` (1 to 255, once per
+code): then only those exits make a failed attempt repairable, and every
+other failure (another exit code, a signal, a crash) is terminal, because the
+command may have acted. Without the option, any failed attempt may be
+repaired once, as before. The Grok dispatcher opts in with 6 and 7
+(`hosts/grok/README.md`, Job identity and resolution); its own ledger, not
+the exit code, decides whether a repair is admitted.
 
 Keep the state files as the record of each task. The supervisor refuses further
 execution from a terminal state. For new work, choose a new task ID and a new

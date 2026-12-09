@@ -1247,7 +1247,7 @@ def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at
 
 def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id, req, call,
           timer) -> dict:
-    status, parsed, error, evidence, dup_evidence = None, None, None, None, None
+    status, parsed, error, evidence, dup_evidence, rejection = None, None, None, None, None, None
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
@@ -1289,9 +1289,15 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         # through the same partial-read helper as a reply: an error body cut short (IncompleteRead) or failing after
         # some bytes keeps what arrived, so its billing evidence still counts (GPT round 23, F1)
         try:
-            raw, _ = _read_body(exc, ERROR_READ_BYTES)
+            raw, raw_error = _read_body(exc, ERROR_READ_BYTES)
+        except Exception as read_exc:  # noqa: BLE001
+            raw, raw_error = b"", read_exc
+        # an explicit provider rejection: the whole error body, decoded as an error object (the coordinator on
+        # 31ce96a); anything less is not evidence that the request ended
+        try:
+            rejection = _rejection(exc.code, raw, raw_error)
         except Exception:  # noqa: BLE001
-            raw = b""
+            rejection = None
         try:
             # read past the cut, redact, then cut: a key straddling the cut never leaks a prefix (break test of 4addb7d)
             error = _error_text(exc, raw) if raw else f"HTTP {exc.code}"
@@ -1312,6 +1318,8 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         _CALL.deadline = None
         call_expired = call.expired or time.monotonic() >= call.at
         call.close()
+    if call_expired:
+        rejection = None  # the call did not end inside its deadline: nothing about it is known to have ended
     if call_expired and (parsed is None or error):
         parsed = None
         error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
@@ -1339,6 +1347,13 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         dup_cost, _ = settlement(status, {"usage": dup_evidence}, price, worst, mt, False)
         if dup_cost > cost:
             cost, source = dup_cost, "duplicate usage keys: the highest readable copy, at least the worst case"
+    # the cost is known only when complete usage on a kept reply with the right identity and no provider error proves
+    # it, and it is what was settled; anything else is unknown, and the spend ledger keeps the conservative settlement
+    # (the coordinator on 31ce96a: never read an error as proof of a cost)
+    cost_known = False
+    if status == 200 and identity_ok and isinstance(parsed, dict) and not dup_evidence and not provider_error(parsed):
+        proven, _, complete = _proven_cost(parsed, price)
+        cost_known = complete and proven == cost
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _short(p.get("model")),
@@ -1370,12 +1385,38 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est,
-            **{k: meta[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
-                                    "reasoning-tokens")}}
+            "cost-known": bool(cost_known and settled), "rejection": rejection,
+            **{k: meta[k] for k in ("model-reported", "provider-reported", "generation-id", "prompt-tokens",
+                                    "completion-tokens", "reasoning-tokens")}}
 
 
 ERROR_KEEP_CHARS = 4096
 ERROR_READ_BYTES = 4096 + 8192
+
+
+REJECTION_STATUSES = (400, 401, 402, 403, 404, 413, 422, 429)  # OpenRouter's explicit refusals (errors-and-debugging)
+ERROR_TYPE_CHARS = 64
+
+
+def _rejection(status: int, raw: bytes, read_error) -> dict | None:
+    """An explicit provider rejection, or None: a status in REJECTION_STATUSES whose error body was read whole (no read
+    error, under ERROR_READ_BYTES) and decodes as a JSON object with an "error" object. OpenRouter documents these
+    statuses as the request's end (bad request, credentials, credits, forbidden or flagged, not found, too large,
+    unprocessable, rate limited); a 400 or 403 can also end a generation that had started, so a rejection says the
+    request ended, never that nothing was spent (the coordinator on 31ce96a). 408 and every 5xx are not rejections."""
+    if status not in REJECTION_STATUSES or read_error is not None or not raw or len(raw) >= ERROR_READ_BYTES:
+        return None
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    err = doc.get("error") if isinstance(doc, dict) else None
+    if not isinstance(err, dict):
+        return None
+    meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
+    etype = meta.get("error_type")
+    return {"status": status,
+            "error-type": etype if isinstance(etype, str) and 0 < len(etype) <= ERROR_TYPE_CHARS else None}
 
 
 def _error_text(exc, raw: bytes | None = None) -> str:
