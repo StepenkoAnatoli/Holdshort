@@ -8,11 +8,14 @@ is INVALID), must run that many with none skipped, and must end in at least one 
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. The unmutated
 file is run the same way first and must pass every named test.
 
-Not rows, by design: the fake provider replies (Recorder, _http, _raw200) are the inputs under test, not faults (a
-real call would be a paid request); the os.fsync, os.open and os.replace spies in B1, C3 and Coord27 F3 observe and
-change nothing. No test in Coord26 to Coord31 pauses.
+Fake provider replies that model a failure (#185 round 20, F1: a lost, truncated, malformed, misframed or erroring
+reply) are rows too, generated from the tests' own tables (Coord26 BLOCKING; Coord27 F1, F2 and F7): each mutant
+replaces the faulty reply with an ordinary valid one, never a real call, and each test asserts what the fake actually
+emitted (its status, bytes, headers, a cut body or a raised error). Valid replies used only as the input under test
+(TERMINAL, the controls) are not faults. The os.fsync, os.open and os.replace spies in B1, C3 and Coord27 F3 observe
+and change nothing. No test in Coord26 to Coord31 pauses.
 
-    python3 tools/grok_real_fault_mutants.py
+    python3 tools/grok_real_fault_mutants.py [row id prefix ...]
 
 Writes tools/test_grok_review_fixes_mutant.py while it runs and removes it."""
 import os
@@ -99,10 +102,38 @@ ROWS = [  # id, class, method holding the act, tests to run, act, mutant (marker
 ]
 
 
+def reply_rows():
+    """One row per faulty provider reply in the tests' tables: the act is the faulty reply's source, the mutant an
+    ordinary valid reply of the same shape."""
+    import ast
+    text = open(SRC, encoding="utf-8").read()
+    tree = ast.parse(text)
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    rows = []
+    blocking = next(a for a in classes[C[0]].body if isinstance(a, ast.Assign) and getattr(a.targets[0], "id", None) == "BLOCKING")
+    for elt in blocking.value.elts:
+        rows.append((f"R {elt.elts[0].value}", C[0], None, ["test_an_ambiguous_real_reply_records_nothing_and_blocks_the_task"],
+                     ast.get_source_segment(text, elt.elts[1]), "lambda s: Recorder(payload=reply())"))
+    methods = {f.name: f for f in classes["Coord27_RealGapsOfBd4bff0"].body if isinstance(f, ast.FunctionDef)}
+    for method, valid in (("test_f1_a_message_with_an_error_or_another_role_blocks", '{"role": "assistant", "content": "x"}'),
+                          # valid, and not the control's bytes: the precondition raw != good still holds, so the
+                          # outcome assertions decide
+                          ("test_f2_nan_or_a_duplicate_member_in_the_reply_blocks",
+                           """good.replace(b'"content": "x"', b'"content": "y"')"""),
+                          ("test_f7_conflicting_framing_blocks", '(("Content-Length", n),)')):
+        loop = next(n for n in ast.walk(methods[method]) if isinstance(n, ast.For))
+        for elt in loop.iter.elts:
+            rows.append((f"R {elt.elts[0].value}", "Coord27_RealGapsOfBd4bff0", method, [method],
+                         ast.get_source_segment(text, elt.elts[1]), valid))
+    return rows
+
+
 def span(text, cls, name):
-    c = text.index(f"class {cls}(")
+    c = re.compile(rf"\nclass {cls}[(:]").search(text).start() + 1
     nxt = re.compile(r"\n(class |if __name__)").search(text, c + 1)
     cend = nxt.start() if nxt else len(text)
+    if name is None:  # the whole class (a table at class level)
+        return c, cend
     m = text.index(f"    def {name}(", c, cend)
     e = re.compile(r"\n    def |\n\n\n").search(text, m + 10)
     return m, min(e.start() if e else cend, cend)
@@ -113,10 +144,15 @@ import importlib.util, json, sys, unittest
 path, ids = sys.argv[1], sys.argv[2:]
 out = {"unmatched": [], "run": 0, "skipped": 0, "failures": [], "errors": []}
 try:
-    spec = importlib.util.spec_from_file_location("mutant_under_test", path)
-    module = importlib.util.module_from_spec(spec)
+    # compiled from the source every time, never from a cached .pyc: two mutants of one size written within the same
+    # second would otherwise share the cached bytecode of the first, and the second would test the wrong mutant
+    import types
+    module = types.ModuleType("mutant_under_test")
+    module.__file__ = path
+    sys.modules["mutant_under_test"] = module
     sys.argv = [path]
-    spec.loader.exec_module(module)
+    with open(path, encoding="utf-8") as fh:
+        exec(compile(fh.read(), path, "exec"), module.__dict__)
 except BaseException as exc:
     out["errors"].append(["<import>", type(exc).__name__])
     print("RESULT " + json.dumps(out)); sys.exit(0)
@@ -144,10 +180,11 @@ print("RESULT " + json.dumps(out))
 def run(path, cls, tests):
     """The named tests' result, or None and why it is no valid run."""
     import json
-    ids = [f"{cls}.{t}" for t in tests]
+    ids = [f"{t[0]}.{t[1]}" if isinstance(t, tuple) else f"{cls}.{t}" for t in tests]
     try:
         r = subprocess.run([sys.executable, "-c", RUNNER, path, *ids], cwd=ROOT, capture_output=True, text=True,
-                           env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}, timeout=900)
+                           env={**{k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"},
+                                "PYTHONDONTWRITEBYTECODE": "1"}, timeout=900)
     except subprocess.TimeoutExpired:
         return None, "timeout"
     lines = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")]
@@ -163,6 +200,34 @@ def run(path, cls, tests):
     return res, None
 
 
+# the pauses and interleaves of the deadline tests (#185 round 20, F4): each mutant removes the pause and keeps its
+# marker; the test's handshake (the hold entered, the call returned while held, the held wait returned on release)
+# must then fail
+G13, G15, G16 = "GPT13_ReviewOf849d164", "GPT15_ReviewOf30c998f", "GPT16_ReviewOf7587d98"
+PAUSES = [
+ ("P1 the late reply's clock jump", "LateByClock", "open",
+  [(G13, "test_f3_a_reply_completing_after_the_deadline_is_a_timeout"),
+   (G15, "test_n1_a_late_body_keeps_its_readable_billing_evidence")],
+  "self.now += self.jump  # the reply completes long after the deadline, by the transport's clock", "pass"),
+ ("P2 the blocking recheck", G15, "test_n2_a_blocking_recheck_is_bounded_and_the_reservation_released",
+  [(G15, "test_n2_a_blocking_recheck_is_bounded_and_the_reservation_released")],
+  "waited.append(release.wait(BLOCK_S))", "waited.append(True)"),
+ ("P3 the slow reservation", G15, "test_n2_no_recheck_runs_once_the_deadline_has_passed",
+  [(G15, "test_n2_no_recheck_runs_once_the_deadline_has_passed")], "time.sleep(0.4)", "pass"),
+ ("P4 the held spend-ledger lock", G15, "test_n2_the_spend_ledger_lock_wait_is_bounded_by_the_deadline",
+  [(G15, "test_n2_the_spend_ledger_lock_wait_is_bounded_by_the_deadline")],
+  "fcntl.flock(lock, fcntl.LOCK_EX)  # the hold is taken before the call starts", "pass"),
+ ("P5 the lock held during the release", G16,
+  "test_r16_1_a_contended_release_is_bounded_and_names_the_charged_reservation",
+  [(G16, "test_r16_1_a_contended_release_is_bounded_and_names_the_charged_reservation")],
+  "real_flock(fd, fcntl.LOCK_EX)", "pass"),
+ ("P6 the slow pre-send log write", G16, "test_r16_2_a_slow_pre_send_log_write_is_bounded",
+  [(G16, "test_r16_2_a_slow_pre_send_log_write_is_bounded")],
+  "waited.append(release.wait(BLOCK_S))", "waited.append(True)"),
+]
+ROWS = ROWS + reply_rows() + PAUSES
+if sys.argv[1:]:  # only the rows whose id starts with one of the arguments
+    ROWS = [r for r in ROWS if any(r[0].startswith(a) for a in sys.argv[1:])]
 src = open(SRC).read()
 bad = 0
 for rid, cls, where, tests, act, mutant in ROWS:

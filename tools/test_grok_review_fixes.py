@@ -132,6 +132,22 @@ BLOCK_S = 30.0
 BOUND_S = 10.0
 
 
+def contended_flock(fcntl, lock_path, flag=None):
+    """A spy on fcntl.flock that counts this process's non-blocking attempts on lock_path refused because another
+    holder had it (the handshake that a lock wait really happened; #185 round 20, F4). With flag (a list), only
+    attempts made while flag is non-empty count."""
+    real, refused = fcntl.flock, []
+
+    def flock(fd, op):
+        try:
+            return real(fd, op)
+        except BlockingIOError:
+            if op & fcntl.LOCK_NB and (flag is None or flag) and os.path.realpath(f"/proc/self/fd/{fd}") == lock_path:
+                refused.append(op)
+            raise
+    return flock, refused
+
+
 class LateByClock:
     """A transport clock the test moves, and an opener that answers "late" by it: the clock stands still (so nothing
     before the send, such as the request-log write, can race it, nor a stopped test process) until the reply is
@@ -141,8 +157,11 @@ class LateByClock:
     def __init__(self, payload, jump=3600.0):
         self.now, self.jump, self.calls = 1000.0, jump, []
         self.payload = payload
+        self.jumped, self.read_late = False, 0  # the handshake: the transport read the clock after it jumped
 
     def monotonic(self):
+        if self.jumped:
+            self.read_late += 1
         return self.now
 
     def install(self, OR):
@@ -155,12 +174,14 @@ class LateByClock:
     def open(self, req, timeout=None):
         self.calls.append(SimpleNamespace(url=req.full_url, data=req.data))
         self.now += self.jump  # the reply completes long after the deadline, by the transport's clock
+        self.jumped = True
         return FakeResp(200, self.payload)
 
 
 class Recorder:
     def __init__(self, status=200, payload=None, error=None, delay=0.0):
         self.calls, self.status, self.payload, self.error, self.delay = [], status, payload, error, delay
+        self.emitted = []  # what this fake provider actually emitted: a witness for the reply-fault tests
 
     def factory(self):
         return self
@@ -170,8 +191,11 @@ class Recorder:
         if self.delay:
             time.sleep(self.delay)
         if self.error:
+            self.emitted.append(("raised", type(self.error).__name__))
             raise self.error
-        return FakeResp(self.status, self.payload)
+        resp = FakeResp(self.status, self.payload)
+        self.emitted.append(("reply", self.status, resp._data))
+        return resp
 
 
 class ForwardToMock:
@@ -3282,6 +3306,7 @@ class GPT13_ReviewOf849d164(Base):
         finally:
             OR.threading, OR.time = _th, time
         self.assertEqual(len(late.calls), 1, "the request was not sent")
+        self.assertGreater(late.read_late, 0, "the transport never read the clock after the reply made it late")
         self.assertIsNone(r["response"], "a reply that completed after the deadline was kept")
         # the worst case, or the readable usage.cost ($0.0123) when higher: a refused body still
         # proves its readable charge (GPT round 15, N1)
@@ -3471,6 +3496,7 @@ class GPT15_ReviewOf30c998f(Base):
         finally:
             OR.threading, OR.time = _th, time
         self.assertEqual(len(late.calls), 1, "the request was not sent")
+        self.assertGreater(late.read_late, 0, "the transport never read the clock after the reply made it late")
         self.assertIsNone(r["response"])
         self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the readable $3 charge was lost with the late body")
 
@@ -3478,27 +3504,31 @@ class GPT15_ReviewOf30c998f(Base):
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        called, release = [], threading.Event()
-        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
-        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
-        # on 26b66c3)
+        entered, returned, waited, release = threading.Event(), threading.Event(), [], threading.Event()
+
+        def recheck():  # the hold: entered, then held until the test releases it (at most BLOCK_S)
+            entered.set()
+            waited.append(release.wait(BLOCK_S))
+            returned.set()
+        # the handshake (#185 round 20, F4), not a sampled state: the recheck entered its hold before the call gave up
+        # on it, the call returned while the hold was still held, and the held wait itself returned on the release.
+        # The deadline (2 s) is above any stop of the test process (the break test stops it for up to 1.5 s), so the
+        # recheck always runs: one declared case, no branch on what happened
         t0 = time.monotonic()
         try:
             with self.assertRaises(OR.RecheckRefused) as cm:
                 OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                        deadline_at=time.monotonic() + 0.3,
-                        recheck=lambda: called.append(1) or release.wait(BLOCK_S))
+                        deadline_at=time.monotonic() + 2.0, recheck=recheck)
             elapsed = time.monotonic() - t0
+            self.assertTrue(entered.is_set(), "the recheck never entered its hold")
+            self.assertEqual(waited, [], "the hold ended before the call returned")
         finally:
             release.set()
-        self.assertLess(elapsed, BOUND_S, f"the recheck held the call {elapsed:.1f} s past its 0.3 s deadline")
+            returned.wait(BLOCK_S)
+        self.assertEqual(waited, [True], "the held wait did not return on the release")
+        self.assertLess(elapsed, BOUND_S, f"the recheck held the call {elapsed:.1f} s past its 2 s deadline")
         msg = str(cm.exception)
-        if called == [1]:  # the recheck ran, blocked, and was abandoned at the deadline
-            self.assertIn("the recheck before sending did not finish before the call's deadline", msg)
-        else:  # a stop of the test process carried the call past the deadline first: the recheck never ran
-            self.assertEqual(called, [])
-            self.assertIn("deadline", msg)
-            self.assertNotIn("recheck", msg)
+        self.assertIn("the recheck before sending did not finish before the call's deadline", msg)
         self.assertIn("nothing", msg)  # "nothing sent" / "nothing reserved or sent"
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
@@ -3506,17 +3536,21 @@ class GPT15_ReviewOf30c998f(Base):
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        called = []
+        called, after = [], []
         real_reserve = OR.reserve
+        deadline = time.monotonic() + 0.2
 
         def slow_reserve(*a, **k):  # the deadline passes while reserving
             out = real_reserve(*a, **k)
             time.sleep(0.4)
+            after.append(time.monotonic())  # the witness: the pause really outlasted the deadline
             return out
         OR.reserve = slow_reserve
         with self.assertRaises(OR.BudgetError):
             OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                    deadline_at=time.monotonic() + 0.2, recheck=lambda: called.append(1))
+                    deadline_at=deadline, recheck=lambda: called.append(1))
+        self.assertEqual(len(after), 1, "the reservation's pause never ran")
+        self.assertGreaterEqual(after[0], deadline, "the pause ended before the deadline")
         self.assertEqual(called, [], "the recheck ran after the deadline had already passed")
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
@@ -3525,27 +3559,33 @@ class GPT15_ReviewOf30c998f(Base):
         import threading as _th
         OR = load("openrouter.py")
         OR.ensure_parent(self.spend)
-        lock = os.open(str(self.spend) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        release = _th.Event()
-        holder = _th.Thread(target=lambda: (release.wait(BLOCK_S), fcntl.flock(lock, fcntl.LOCK_UN), os.close(lock)),
-                            daemon=True)
+        lock_path = os.path.realpath(str(self.spend) + ".lock")
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)  # the hold is taken before the call starts
+        release, waited = _th.Event(), []
+        holder = _th.Thread(target=lambda: (waited.append(release.wait(BLOCK_S)), fcntl.flock(lock, fcntl.LOCK_UN),
+                                            os.close(lock)), daemon=True)
         holder.start()
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
-        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
-        # on 26b66c3)
+        flock, refused = contended_flock(fcntl, lock_path)
+        # the handshake (#185 round 20, F4): the call met the held lock (a non-blocking attempt refused), returned
+        # while it was still held, and the holder's wait returned on the release. The deadline (2 s) is above any stop
+        # of the test process, so the call always reaches the lock
         t0 = time.monotonic()
         try:
-            with self.assertRaises(OR.BudgetError):
+            with mock.patch.object(fcntl, "flock", flock), self.assertRaises(OR.BudgetError) as cm:
                 OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                        timeout=0.3)
+                        timeout=2.0)
             elapsed = time.monotonic() - t0
+            self.assertEqual(waited, [], "the holder let go before the call returned")
         finally:
             release.set()
             holder.join(BLOCK_S)  # the holder releases before cleanup
-        self.assertLess(elapsed, BOUND_S, f"waited {elapsed:.1f} s for the ledger lock past a 0.3 s deadline")
+        self.assertGreater(len(refused), 0, "the call never met the held lock")
+        self.assertEqual(waited, [True], "the holder's wait did not return on the release")
+        self.assertIn("stayed locked past the call's deadline", str(cm.exception))
+        self.assertLess(elapsed, BOUND_S, f"waited {elapsed:.1f} s for the ledger lock past a 2 s deadline")
         self.assertEqual(rec.calls, [])
 
     def test_n6_a_refusal_after_the_waits_is_a_child_refusal_exit_3(self):
@@ -3606,28 +3646,36 @@ class GPT16_ReviewOf7587d98(Base):
         OR.CLEANUP_MARGIN_S = 0.3
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        holder, release = [], _th.Event()
+        holder, release, waited, held = [], _th.Event(), [], []
+        lock_path = os.path.realpath(str(self.spend) + ".lock")
 
         def recheck():  # another process takes the ledger lock, then the gates fail
-            fd = os.open(str(self.spend) + ".lock", os.O_RDWR)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            t = _th.Thread(target=lambda: (release.wait(BLOCK_S), fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd)),
-                           daemon=True)
+            fd = os.open(lock_path, os.O_RDWR)
+            real_flock(fd, fcntl.LOCK_EX)
+            held.append(True)  # from here on the release must meet the held lock
+            t = _th.Thread(target=lambda: (waited.append(release.wait(BLOCK_S)), real_flock(fd, fcntl.LOCK_UN),
+                                           os.close(fd)), daemon=True)
             t.start()
             holder.append(t)
             return "brief deadline passed"
-        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
-        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
-        # on 26b66c3)
+        real_flock = fcntl.flock
+        flock, refused = contended_flock(fcntl, lock_path, flag=held)
+        # the handshake (#185 round 20, F4): the hold was taken in the recheck, the release met it (a non-blocking
+        # attempt refused after the hold), the call returned while it was still held, and the holder's wait returned
+        # on the release
         t0 = time.monotonic()
         try:
-            with self.assertRaises(OR.BudgetError) as cm:
-                self._chat(OR, deadline_at=time.monotonic() + 0.5, recheck=recheck)
+            with mock.patch.object(fcntl, "flock", flock), self.assertRaises(OR.BudgetError) as cm:
+                self._chat(OR, deadline_at=time.monotonic() + 2.0, recheck=recheck)
             elapsed = time.monotonic() - t0
+            self.assertEqual(waited, [], "the holder let go before the call returned")
         finally:
             release.set()
             for t in holder:
                 t.join(BLOCK_S)
+        self.assertEqual(held, [True], "the recheck never took the lock")
+        self.assertGreater(len(refused), 0, "the release never met the held lock")
+        self.assertEqual(waited, [True], "the holder's wait did not return on the release")
         self.assertLess(elapsed, BOUND_S, f"the release waited {elapsed:.1f} s on the ledger lock")
         self.assertEqual(rec.calls, [])
         self.assertIn("stays charged", str(cm.exception))
@@ -3671,30 +3719,33 @@ class GPT16_ReviewOf7587d98(Base):
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
         real = OR._write_log
-        n, release, done = [], threading.Event(), threading.Event()
+        n, release, done, entered, waited = [], threading.Event(), threading.Event(), threading.Event(), []
 
         def slow(fd, entry):
             n.append(1)
             if len(n) == 1:
-                release.wait(BLOCK_S)
+                entered.set()
+                waited.append(release.wait(BLOCK_S))
                 try:
                     return real(fd, entry)
                 finally:
                     done.set()
             return real(fd, entry)
         OR._write_log = slow
-        # robust to a stopped test process (the break test stops it for up to 1.5 s): the blocker lasts until the
-        # test releases it (at most BLOCK_S), and the bound is far below that, far above any stop (the coordinator
-        # on 26b66c3)
+        # the handshake (#185 round 20, F4): the write entered its hold, the call returned while it was still held,
+        # and the held wait returned on the release. The deadline (2 s) is above any stop of the test process
         t0 = time.monotonic()
         try:
             with self.assertRaises(OR.BudgetError):
-                self._chat(OR, deadline_at=time.monotonic() + 0.3)
+                self._chat(OR, deadline_at=time.monotonic() + 2.0)
             elapsed = time.monotonic() - t0
+            self.assertTrue(entered.is_set(), "the pre-send log write never entered its hold")
+            self.assertEqual(waited, [], "the hold ended before the call returned")
         finally:
             release.set()
             done.wait(BLOCK_S)  # the abandoned write finishes before cleanup
             OR._write_log = real
+        self.assertEqual(waited, [True], "the held write did not return on the release")
         self.assertLess(elapsed, BOUND_S, "the pre-send log write held the call past its deadline")
         self.assertEqual(rec.calls, [])
         self.assertEqual(OR.spent_micro(self.spend), 0)
@@ -5011,6 +5062,7 @@ class Coord26_RealOutcomes(Base):
 
     def _http(self, code, body: bytes, cut=False):
         import email.message
+        emitted = []  # what this fake provider actually emitted
 
         class Fp:
             def __init__(self):
@@ -5018,10 +5070,12 @@ class Coord26_RealOutcomes(Base):
 
             def read(self, n=-1):
                 if cut:
+                    emitted.append(("cut", body[: len(body) // 2]))
                     raise http.client.IncompleteRead(body[: len(body) // 2])
                 if self.done:
                     return b""
                 self.done = True
+                emitted.append(("body", body))
                 return body
 
             def close(self):
@@ -5035,13 +5089,16 @@ class Coord26_RealOutcomes(Base):
 
             def open(self, req, timeout=None):
                 Opener.calls.append(req.full_url)
+                emitted.append(("status", code))
                 raise urllib.error.HTTPError(req.full_url, code, "err", email.message.Message(), Fp())
         o = Opener()
         o.calls = Opener.calls = []
+        o.emitted = emitted
         return o
 
     def _raw200(self, pieces, end_error=None, headers=()):
         import email.message
+        emitted = []  # what this fake provider actually emitted
         hdrs = email.message.Message()
         for k, v in headers:
             hdrs[k] = v
@@ -5055,8 +5112,11 @@ class Coord26_RealOutcomes(Base):
 
             def read1(self, n):
                 if self._p:
-                    return self._p.pop(0)
+                    piece = self._p.pop(0)
+                    emitted.append(("bytes", piece))
+                    return piece
                 if end_error is not None:
+                    emitted.append(("raised", type(end_error).__name__))
                     raise end_error
                 return b""
 
@@ -5074,9 +5134,11 @@ class Coord26_RealOutcomes(Base):
 
             def open(self, req, timeout=None):
                 Opener.calls.append(req.full_url)
+                emitted.append(("headers", [tuple(h) for h in headers]))
                 return Resp()
         o = Opener()
         o.calls = Opener.calls = []
+        o.emitted = emitted
         return o
 
     def outcomes(self):
@@ -5162,30 +5224,42 @@ class Coord26_RealOutcomes(Base):
                 self.assertEqual(rc2, 0, out2)
 
     BLOCKING = [
-        ("200 with a top-level error", lambda s: Recorder(payload=dict(reply(), error={"code": 502}))),
+        # name, the faulty reply, and the witness of what the fake provider emitted (a valid reply emits none of these)
+        ("200 with a top-level error", lambda s: Recorder(payload=dict(reply(), error={"code": 502})),
+         lambda e: e[-1][:2] == ("reply", 200) and b'"error": {"code": 502}' in e[-1][2]),
         ("200 with a choice error", lambda s: Recorder(payload=dict(reply(), choices=[
-            {"message": {"content": "x"}, "finish_reason": "stop", "error": {"code": 502}}]))),
+            {"message": {"content": "x"}, "finish_reason": "stop", "error": {"code": 502}}])),
+         lambda e: e[-1][:2] == ("reply", 200) and b'"error": {"code": 502}' in e[-1][2]),
         ("200 with finish_reason error", lambda s: Recorder(payload=dict(reply(), choices=[
-            {"message": {"content": "x"}, "finish_reason": "error"}]))),
-        ("502 with a whole error body", lambda s: s._http(502, json.dumps({"error": {"code": 502}}).encode())),
-        ("503", lambda s: s._http(503, json.dumps({"error": {"code": 503}}).encode())),
-        ("504", lambda s: s._http(504, json.dumps({"error": {"code": 504}}).encode())),
-        ("500", lambda s: s._http(500, json.dumps({"error": {"code": 500}}).encode())),
-        ("408", lambda s: s._http(408, json.dumps({"error": {"code": 408}}).encode())),
+            {"message": {"content": "x"}, "finish_reason": "error"}])),
+         lambda e: e[-1][:2] == ("reply", 200) and b'"finish_reason": "error"' in e[-1][2]),
+        ("502 with a whole error body", lambda s: s._http(502, json.dumps({"error": {"code": 502}}).encode()),
+         lambda e: ("status", 502) in e),
+        ("503", lambda s: s._http(503, json.dumps({"error": {"code": 503}}).encode()), lambda e: ("status", 503) in e),
+        ("504", lambda s: s._http(504, json.dumps({"error": {"code": 504}}).encode()), lambda e: ("status", 504) in e),
+        ("500", lambda s: s._http(500, json.dumps({"error": {"code": 500}}).encode()), lambda e: ("status", 500) in e),
+        ("408", lambda s: s._http(408, json.dumps({"error": {"code": 408}}).encode()), lambda e: ("status", 408) in e),
         ("402 body cut short", lambda s: s._http(402, json.dumps({"error": {"code": 402, "message": "x" * 50}}).encode(),
-                                                 cut=True)),
-        ("402 body not JSON", lambda s: s._http(402, b"<html>payment required</html>")),
+                                                 cut=True),
+         lambda e: ("status", 402) in e and any(x[0] == "cut" for x in e)),
+        ("402 body not JSON", lambda s: s._http(402, b"<html>payment required</html>"),
+         lambda e: ("body", b"<html>payment required</html>") in e),
         ("200 body truncated", lambda s: s._raw200([json.dumps(reply()).encode()[:40]],
-                                                   http.client.IncompleteRead(b""))),
-        ("200 body malformed", lambda s: s._raw200([b'{"choices": nonsense}'])),
-        ("connection reset", lambda s: Recorder(payload=reply(), error=ConnectionResetError(104, "reset"))),
+                                                   http.client.IncompleteRead(b"")),
+         lambda e: ("raised", "IncompleteRead") in e and sum(len(x[1]) for x in e if x[0] == "bytes") == 40),
+        ("200 body malformed", lambda s: s._raw200([b'{"choices": nonsense}']),
+         lambda e: ("bytes", b'{"choices": nonsense}') in e),
+        ("connection reset", lambda s: Recorder(payload=reply(), error=ConnectionResetError(104, "reset")),
+         lambda e: ("raised", "ConnectionResetError") in e),
     ]
 
     def test_an_ambiguous_real_reply_records_nothing_and_blocks_the_task(self):
-        for name, build in self.BLOCKING:
+        for name, build, witness in self.BLOCKING:
             with self.subTest(name):
                 self.fresh()
-                rc, child, dec, D, OR = self.run_one(build(self))
+                opener = build(self)
+                rc, child, dec, D, OR = self.run_one(opener)
+                self.assertTrue(witness(opener.emitted), f"the fake did not emit the fault: {opener.emitted!r}"[:400])
                 self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
                 self.assertNotEqual(rc, 0, self.out)
                 self.assertEqual(self.outcomes(), [])
@@ -5327,8 +5401,10 @@ class Coord27_RealGapsOfBd4bff0(Base):
         choice = {"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop", **choice_over}
         return {"id": "gen-1", "model": MODEL, "provider": "xAI", "usage": dict(self.OK_USAGE), "choices": [choice]}
 
-    def blocked(self, rec, why=None):
+    def blocked(self, rec, witness):
         rc, child, dec, D, OR = self.run_one(rec)
+        # what the fake provider actually emitted: a witness a valid reply cannot give
+        self.assertTrue(witness(rec.emitted), f"the fake did not emit the fault: {rec.emitted!r}"[:400])
         self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
         self.assertNotEqual(rc, 0, self.out)
         self.assertEqual(self.outcomes(), [])
@@ -5341,7 +5417,8 @@ class Coord27_RealGapsOfBd4bff0(Base):
                               ("role system", {"role": "system", "content": "x"})):
             with self.subTest(name):
                 self.fresh()
-                self.blocked(Recorder(payload=self._doc(message=message)))
+                self.blocked(Recorder(payload=self._doc(message=message)),
+                             lambda e, m=message: e[-1][:2] == ("reply", 200) and json.dumps(m).encode() in e[-1][2])
         self.fresh()  # control: the assistant's message, and one without a role (OpenRouter always names it)
         rc, child, _, _, _ = self.run_one(Recorder(payload=self._doc()))
         self.assertEqual((rc, child), (0, 0), self.out)
@@ -5357,7 +5434,7 @@ class Coord27_RealGapsOfBd4bff0(Base):
             with self.subTest(name):
                 self.assertNotEqual(raw, good)
                 self.fresh()
-                self.blocked(self._raw200([raw]))
+                self.blocked(self._raw200([raw]), lambda e, r=raw: ("bytes", r) in e)
         self.fresh()  # control: the same bytes without the defect
         rc, child, _, _, _ = self.run_one(self._raw200([good]))
         self.assertEqual((rc, child), (0, 0), self.out)
@@ -5370,7 +5447,8 @@ class Coord27_RealGapsOfBd4bff0(Base):
                                                                         ("Transfer-Encoding", "chunked")))):
             with self.subTest(name):
                 self.fresh()
-                self.blocked(self._raw200([good], headers=headers))
+                self.blocked(self._raw200([good], headers=headers),
+                             lambda e, h=headers: ("headers", [tuple(x) for x in h]) in e)
         for name, headers in (("one Content-Length", (("Content-Length", n),)),
                               ("the same Content-Length twice", (("Content-Length", n), ("Content-Length", n)))):
             with self.subTest(name):
