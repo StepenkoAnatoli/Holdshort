@@ -1132,7 +1132,7 @@ class GptRound1(Dispatch):
         b = json.loads(brief.read_text(encoding="utf-8"))
         gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
         self.assertTrue(gen)
-        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
+        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen).auth
         p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
                            capture_output=True, text=True, timeout=60)
         return p, auth.parent / "child-refusal.json"
@@ -1333,7 +1333,7 @@ class GptRound2(Dispatch):
         b = json.loads(brief.read_text(encoding="utf-8"))
         gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
         self.assertTrue(gen)
-        return D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
+        return D.issue(args, dec, D.payload_for(b, dec), None, generation=gen).auth
 
     def run_child(self, *argv):
         return subprocess.run([sys.executable, str(DISPATCH), "--send-child", *map(str, argv)],
@@ -2303,10 +2303,13 @@ class GPTReview7e9564d(GPTReview9d89e01):
         priv = self.dir / "dispatch-r3"
         os.mkdir(priv, 0o700)
         os.chmod(priv, 0o700)
-        D._report_refusal(priv, "z" * 100000)
+        identity = SimpleNamespace(nonce="a" * 32, auth_sha="b" * 64)  # the authorization the note is about
+        D._report_refusal(priv, "z" * 100000, identity)
         self.assertLessEqual((priv / D.REFUSAL_FILE).stat().st_size, D.REFUSAL_MAX_BYTES)
-        why = D._child_refusal(priv)
+        why, bound = D._child_refusal(priv, identity)
+        self.assertTrue(bound)
         self.assertTrue(why.startswith("z" * D.REFUSAL_REASON_MAX) and why.endswith(" [truncated]"), why[-40:])
+        self.assertIsNone(D._child_refusal(priv, SimpleNamespace(nonce="c" * 32, auth_sha="b" * 64)))  # another's
 
 
 class GPTReview8734a32(GPTReview7e9564d):
@@ -3244,7 +3247,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         def issue(ledger, n, gen):
             args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
                                    decision=decision, ledger=ledger, state_dir=self.dir / f"q10-state-{n}")
-            return D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
+            return D.issue(args, dec, D.payload_for(b, dec), None, generation=gen).auth
 
         def issued(n):
             return list((self.dir / f"q10-state-{n}").glob("dispatch-*/auth.json"))
@@ -3596,7 +3599,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
                                decision=decision, ledger=self.ledger, state_dir=self.dir / "q17-state")
         gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
-        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen)
+        auth = D.issue(args, dec, D.payload_for(b, dec), None, generation=gen).auth
         real = fcntl.flock
 
         def flock(fd, op):
@@ -5818,7 +5821,7 @@ def TGH_load_dispatch():
             args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=briefs[n], policy=self.policy,
                                    decision=decs[n], ledger=self.ledger, state_dir=self.dir / f"{label}-state-{n}")
             auths[n] = D.issue(args, dec, D.payload_for(json.loads(briefs[n].read_text(encoding="utf-8")), dec),
-                               None, generation=gen)
+                               None, generation=gen).auth
         return D, auths, decs, briefs
 
     def refuse_after_consumption_with(self, D, auths, briefs, replacement):
@@ -5879,6 +5882,158 @@ def TGH_load_dispatch():
                 self.assertEqual(self.ledger_view().outcomes, {self.hash_of(decs["a"]): "closed"})
                 self.assertEqual(rc, D.CLOSED_BEFORE_SEND)  # the closure is recorded, and the exit says so
                 self.assertEqual(self.mock.requests(), [])
+
+    def issued_elsewhere(self, D, label: str, task: str) -> Path:
+        """Another hand-off issued and consumed in self.ledger for task (its child's request outstanding): its auth.json."""
+        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        brief = self.write(f"{label}.json", dict(base, objective=base["objective"] + f" ({label})", taskId=task))
+        decision = self.decision_for(brief)
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
+        self.assertTrue(gen)
+        state = self.dir / f"{label}-state"
+        args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                               decision=decision, ledger=self.ledger, state_dir=state)
+        D.issue(args, dec, D.payload_for(json.loads(brief.read_text(encoding="utf-8")), dec), None, generation=gen)
+        (auth,) = state.glob("dispatch-*/auth.json")
+        b = auth.read_bytes()
+        bd = json.loads(b)
+        self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
+                                     D._sha(b), []))
+        return auth
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q60_the_parent_reports_a_childs_closure_whatever_became_of_the_authorization_file(self):
+        # GPT on 8a8320f, F2: the parent read auth.json again after the child had consumed it, closed it and written
+        # its refusal note. Removed, over-nested or another hand-off's: "the outcome is unknown"; rewritten with one
+        # trailing space (same nonce, another digest): the reason, then "stays unresolved", although the closure was
+        # committed. The parent now keeps the identity it issued and only notices that the file changed
+        from unittest import mock
+        import io
+        brief = self.fix / "brief-general.json"
+        for n, label in enumerate(("removed", "nested past the decoder's limit", "another hand-off's", "one space more")):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q60-{n}-ledger.txt"
+                b_auth = self.issued_elsewhere(_load(DISPATCH, f"grok_dispatch_q60_b_{n}"), f"q60-{n}-b",
+                                               "read-only-task")
+                b_nonce = json.loads(b_auth.read_bytes())["nonce"]
+                own = self.write(f"q60-{n}-a.json", dict(json.loads(brief.read_text(encoding="utf-8")),
+                                                         objective=f"q60 {n}"))
+                decision = self.decision_for(own)
+                D = _load(DISPATCH, f"grok_dispatch_q60_{n}")
+                real_load, real_verify = D._load, D.child_verify
+
+                def verify_then_replace(path):
+                    r = real_verify(path)
+                    original = path.read_bytes()
+                    path.unlink()
+                    data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
+                            "another hand-off's": b_auth.read_bytes(), "one space more": original + b" "}[label]
+                    if data is not None:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        os.write(fd, data)
+                        os.close(fd)
+                    return r
+
+                def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
+                    own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        return D.send_child(cmd[2:])
+
+                def load(mod, f):
+                    m = real_load(mod, f)
+                    if f == "route.py":
+                        m.supervise = child_refuses
+                    return m
+                args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
+                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
+                                                       mock.patch.object(D, "child_verify", verify_then_replace)])
+                self.assertFalse(t.is_alive())
+                self.assertEqual(rc, D.REFUSED, out)
+                self.assertIn("REFUSED in the sending child, immediately before the send: brief or policy changed", out)
+                self.assertIn("No request sent", out)
+                self.assertIn("changed after issuance", out)
+                self.assertNotIn("stays unresolved", out)
+                self.assertNotIn("the outcome is unknown", out)
+                v = self.ledger_view()
+                self.assertEqual(v.outcomes, {self.hash_of(decision): "closed"})  # the child's closure, nothing else
+                self.assertNotIn(f"outcome {b_nonce} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
+                self.assertEqual(v.unresolved, ["read-only-task"])
+                self.assertEqual(self.mock.requests(), [])
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q61_a_genuine_publication_or_refusal_of_another_dispatch_never_resolves_this_one(self):
+        # GPT on 8a8320f, F1 (P1): the completion signal held only the two response files' digests, so another
+        # dispatch's intact, genuine publication misfiled into this hand-off's directory verified, and the parent
+        # recorded its completion against this dispatch while its own delivery was unknown. The class audit found the
+        # same for the refusal note, from which the parent printed "No request sent". Both now name the authorization
+        # (nonce and digest), and both readers require the identity they hold
+        from unittest import mock
+        import shutil
+        import subprocess
+        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        for case in ("publication", "refusal note"):
+            with self.subTest(case):
+                n = case.split()[0]
+                self.ledger = self.dir / f"q61-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server()
+                b_brief = self.write(f"q61-{n}-b.json", dict(base, objective=f"q61 {n} b", taskId="read-only-task"))
+                b_decision = self.decision_for(b_brief)
+                if case == "publication":  # b completes for real: its publication is genuine and verified
+                    p = self.run_dispatch(b_brief, b_decision, self.policy, url, f"q61-{n}-b-state")
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    (b_dir,) = (self.dir / f"q61-{n}-b-state").glob("dispatch-*")
+                    names = ("response.json", "response-meta.json", "response-evidence.json")
+                else:  # b's child consumes and refuses (its brief changed): its refusal note is genuine
+                    D0 = _load(DISPATCH, "grok_dispatch_q61_b")
+                    dec = json.loads(b_decision.read_text(encoding="utf-8"))
+                    gen = D0._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
+                    args = SimpleNamespace(real_openrouter=False, base_url=url, brief=b_brief, policy=self.policy,
+                                           decision=b_decision, ledger=self.ledger, state_dir=self.dir / f"q61-{n}-bs")
+                    D0.issue(args, dec, D0.payload_for(json.loads(b_brief.read_text(encoding="utf-8")), dec), None,
+                             generation=gen)
+                    (b_auth,) = (self.dir / f"q61-{n}-bs").glob("dispatch-*/auth.json")
+                    b_brief.write_text(b_brief.read_text(encoding="utf-8") + " ", encoding="utf-8")
+                    p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(b_auth)],
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(p.returncode, 6, p.stderr)  # closed before sending
+                    b_dir, names = b_auth.parent, ("child-refusal.json",)
+                b_outcomes = self.ledger_view().outcomes
+                a_brief = self.write(f"q61-{n}-a.json", dict(base, objective=f"q61 {n} a"))
+                a_decision = self.decision_for(a_brief)
+                D = _load(DISPATCH, f"grok_dispatch_q61_{n}")
+                real_load = D._load
+
+                def child_lost(cmd, *a, **k):  # a's child consumes and its delivery is lost; b's files land in a's
+                    auth = Path(cmd[-1])
+                    doc = json.loads(auth.read_bytes())
+                    self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],
+                                                 doc["decision-sha256"], D._sha(auth.read_bytes()), []))
+                    for name in names:
+                        shutil.copy2(b_dir / name, auth.parent / name)
+                    return D.SEND_UNRESOLVED
+
+                def load(mod, f):
+                    m = real_load(mod, f)
+                    if f == "route.py":
+                        m.supervise = child_lost
+                    return m
+                args = ["--brief", str(a_brief), "--policy", str(self.policy), "--decision", str(a_decision),
+                        "--base-url", url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q61-{n}-a")]
+                before = len(posts())
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                self.assertFalse(t.is_alive())
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("the outcome is unknown", out)
+                self.assertNotIn("No request sent", out)
+                v = self.ledger_view()
+                self.assertEqual(v.outcomes, b_outcomes)  # nothing recorded for a; b's own record as it was
+                self.assertIn(self.hash_of(b_decision), v.outcomes)  # b's own publication or closure verified
+                self.assertEqual(v.unresolved, ["general-task"])
+                with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task general-task"):
+                    D._reserve(self.ledger, "d" * 64, "general-task")
+                self.assertEqual(len(posts()), before)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

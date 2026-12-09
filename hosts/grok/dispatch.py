@@ -1433,9 +1433,12 @@ def _private_dir_problem(d: Path):
     return None
 
 
-def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation: str) -> Path:
+def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation: str):
     """Create the private directory, the hashed hand-off files and an issued, single-use authorization.
-    Called only after the decision hash was reserved in the ledger pair of this generation (_reserve's result)."""
+    Called only after the decision hash was reserved in the ledger pair of this generation (_reserve's result).
+    Returns the identity issued (auth: the auth.json path; ledger, generation, nonce, decision, auth_sha: exactly what
+    _record_issued recorded), which the parent keeps for every later ledger lookup and write: it never reads that
+    identity back from auth.json (GPT on 8a8320f, F2)."""
     brief_sha, policy_sha = _file_shas(args)  # first: a refused read leaves no private directory behind
     args.state_dir.mkdir(parents=True, exist_ok=True)
     nonce = secrets.token_hex(16)
@@ -1468,7 +1471,8 @@ def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation:
         with contextlib.suppress(OSError):
             priv.rmdir()
         raise
-    return priv / "auth.json"
+    return types.SimpleNamespace(auth=priv / "auth.json", ledger=args.ledger, generation=generation, nonce=nonce,
+                                 decision=dec["decision-sha256"], auth_sha=_sha(auth_bytes))
 
 
 def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str) -> None:
@@ -1913,7 +1917,7 @@ def _close_consumed(consumed) -> bool:
     return False
 
 
-def _report_refusal(priv: Path, why: str) -> None:
+def _report_refusal(priv: Path, why: str, consumed) -> None:
     """Tell the parent why the child refused: the supervisor passes on neither its exit code nor its output.
     Written only into a verified private directory, never over an existing file, and never as response.json:
     a concurrent child refused on the same authorization must not take the sending child's response file."""
@@ -1922,23 +1926,30 @@ def _report_refusal(priv: Path, why: str) -> None:
     try:
         if len(why) > REFUSAL_REASON_MAX:  # the parent reads the record back within REFUSAL_MAX_BYTES
             why = why[:REFUSAL_REASON_MAX] + " [truncated]"
-        _write_private(priv / REFUSAL_FILE, json.dumps({"refused-in-child": why}).encode("utf-8"))
+        # it names the authorization it is about (GPT on 8a8320f, F1: a note's meaning came only from where it sat)
+        _write_private(priv / REFUSAL_FILE, json.dumps({"refused-in-child": why, "nonce": consumed.nonce,
+                                                        "authorization-sha256": consumed.auth_sha}).encode("utf-8"))
     except OSError:
         pass
 
 
-def _child_refusal(priv: Path):
-    """The child's refusal, only when no child sent (there is no response.json)."""
+def _child_refusal(priv: Path, issued):
+    """The child's refusal, only when no child sent (there is no response.json): (reason, bound), or None. bound: the
+    note names this authorization (its nonce and digest, as issued), so it comes from the child that consumed it and
+    refused before sending. A note naming another authorization is not this dispatch's and is ignored; one that cannot
+    be read is reported, unbound (GPT on 8a8320f, F1: a note's meaning came only from where it sat)."""
     if (priv / "response.json").exists():
         return None
     if not os.path.lexists(priv / REFUSAL_FILE):
         return None
     try:
         r = json.loads(_read_private(priv / REFUSAL_FILE, REFUSAL_MAX_BYTES).decode("utf-8"))
-    except (OSError, ValueError, RecursionError) as exc:  # a refusal record that cannot be read is still a refusal
-        return f"its refusal record is unreadable: {exc}"
-    why = r.get("refused-in-child") if isinstance(r, dict) else None
-    return why if isinstance(why, str) else None
+    except (OSError, ValueError, RecursionError) as exc:  # a refusal record that cannot be read is still reported
+        return f"its refusal record is unreadable: {exc}", False
+    if not isinstance(r, dict) or (r.get("nonce"), r.get("authorization-sha256")) != (issued.nonce, issued.auth_sha):
+        return None
+    why = r.get("refused-in-child")
+    return (why, True) if isinstance(why, str) else None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1962,7 +1973,7 @@ def send_child(argv) -> int:
             # the authorization it consumed, as consumed: never a new read of auth.json, which may since name another
             # dispatch (GPT on e7a606e, F1 and F2)
             closed = _close_consumed(consumed)  # unclosed: the task id stays blocked
-            _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
+            _report_refusal(auth_path.parent, why, consumed)  # first: the diagnostic below is best effort
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         return CLOSED_BEFORE_SEND if closed else REFUSED
@@ -1993,7 +2004,7 @@ def send_child(argv) -> int:
             # child refusal as at child_verify, not a budget refusal (GPT round 15, N6). Nothing was sent: the
             # authorization is closed for good (#185's job identity), and the refusal reported
             closed = _close_consumed(consumed)
-            _report_refusal(auth_path.parent, str(exc))
+            _report_refusal(auth_path.parent, str(exc), consumed)
             with contextlib.suppress(OSError, ValueError):
                 print(shown(f"REFUSED in child: {exc}"), file=sys.stderr)
             return CLOSED_BEFORE_SEND if closed else REFUSED
@@ -2051,8 +2062,8 @@ def send_child(argv) -> int:
         _write_private(auth_path.parent / "response.json", data)
         _write_private(auth_path.parent / META_FILE, meta_bytes)
         _sync_dir(auth_path.parent)
-        _write_private(auth_path.parent / EVIDENCE_FILE,
-                       json.dumps({"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}).encode("utf-8"))
+        _write_private(auth_path.parent / EVIDENCE_FILE, json.dumps(_evidence_signal(data, meta_bytes, consumed))
+                       .encode("utf-8"))
         _sync_dir(auth_path.parent)
     except OSError:
         pass  # the completion point below decides, as it does for the parent
@@ -2061,7 +2072,7 @@ def send_child(argv) -> int:
     # signal's own flush, the final directory flush) does not undo it, and a failure before it, or a torn signal, never
     # reaches it. The exit follows the same evidence and classification the parent records.
     try:
-        data, meta = _published_evidence(auth_path.parent)
+        data, meta = _published_evidence(auth_path.parent, consumed)
         cls, _ = classify(meta, data)
     except (OSError, ValueError, TypeError, RecursionError):
         return SEND_UNRESOLVED
@@ -2156,7 +2167,7 @@ def main(argv=None) -> int:
         if why is None:  # after the reservation: a failure here refuses and the hash stays used
             route = _load("grok_route", "route.py")
             # the body and price planned before the reservation (real or mock), under the pair's generation
-            auth = issue(args, dec, body, price, generation=generation)
+            issued = issue(args, dec, body, price, generation=generation)
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
@@ -2167,24 +2178,32 @@ def main(argv=None) -> int:
     mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
           flush=True)
-    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(auth)],
+    rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(issued.auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout,
                          repair_exit_codes=(CLOSED_BEFORE_SEND, RESPONSE_UNVERIFIED))
-    return _complete(args, dec, auth, generation, rc)
+    return _complete(args, dec, issued, rc)
 
 
-def _published_evidence(priv: Path):
+def _evidence_signal(data: bytes, meta_bytes: bytes, identity) -> dict:
+    """The completion signal: both response files' sha256 and the authorization they answer (its nonce and digest), so
+    another dispatch's genuine publication never verifies here (GPT on 8a8320f, F1)."""
+    return {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes), "nonce": identity.nonce,
+            "authorization-sha256": identity.auth_sha}
+
+
+def _published_evidence(priv: Path, identity):
     """(response bytes, metadata) when the child's evidence reached the completion point, else a ValueError or OSError:
-    response.json and response-meta.json, and the completion signal holding both files' sha256 (EVIDENCE_FILE). The one
+    response.json and response-meta.json, and the completion signal holding both files' sha256 and naming identity,
+    the authorization the reader holds (the child's consumed one, the parent's issued one; EVIDENCE_FILE). The one
     check the child (its exit) and the parent (the outcome record) both apply (GPT on bd4bff0, F4); a torn or missing
-    signal fails it."""
+    signal, or one for another authorization, fails it."""
     data = _read_private(priv / "response.json", RESPONSE_MAX_BYTES + 1)
     meta_bytes = _read_private(priv / META_FILE, 64 * 1024)
     if not os.path.lexists(priv / EVIDENCE_FILE):
         raise ValueError("the child did not finish publishing it (no completion signal)")
     signal = _strict_json(_read_private(priv / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
-    if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
-        raise ValueError("the response files do not match the child's completion signal")
+    if signal != _evidence_signal(data, meta_bytes, identity):
+        raise ValueError("the response files do not match the child's completion signal for this authorization")
     meta = _strict_json(meta_bytes.decode("utf-8"))
     if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
         raise ValueError("the response does not match its metadata")
@@ -2208,31 +2227,69 @@ def _published_record(priv: Path):
     return raw, r
 
 
-def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
+def _changed_since_issue(issued):
+    """Why the hand-off's auth.json is no longer the authorization issued (removed, unreadable or other bytes), or None.
+    The parent uses this only to notice a change: every ledger lookup and write uses the identity issued."""
+    try:
+        if _sha(_read_private(issued.auth, 64 * 1024)) == issued.auth_sha:
+            return None
+        return "its bytes are not the ones issued"
+    except (OSError, ValueError) as exc:
+        return f"it cannot be read: {exc}"
+
+
+def _report_changed(rc: int, task: str, issued, why: str) -> int:
+    """The report when the hand-off's auth.json changed after issuance (GPT on 8a8320f, F2): the ledger is read, under
+    both locks, for the identity issued, and nothing is written. A committed closure is reported as such, with the
+    child's refusal reason when it closed it; anything else stays as the ledger has it, fail-closed (q57)."""
+    st = _ledger_state(issued.ledger, issued.generation, issued.nonce, task)
+    note = (f"its authorization file changed after issuance ({why}); the ledger was read for the authorization issued, "
+            "and nothing was written")
+    if st is None:
+        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read as "
+                    f"issued: {why}), and the ledger cannot be read again: whether task {task} is resolved is not "
+                    "known; check the ledger before any retry (see hosts/grok/README.md)"))
+        return rc or SEND_UNRESOLVED
+    if st.committed and st.cls == "closed" and st.consumed:
+        refusal = _child_refusal(issued.auth.parent, issued)
+        print(shown("REFUSED in the sending child, immediately before the send: "
+                    + (refusal[0] if refusal is not None else "(it left no refusal note)")))
+        print(shown(f"No request sent: the ledger records the authorization closed by the child that used it ({note})."))
+        return REFUSED
+    if st.committed:
+        how = " (closed: no child used the authorization, no request sent)" if st.cls == "closed" else ""
+        admission = ("passes the ledger's job checks for a fresh decision (its reservation still checks the rest)"
+                     if st.blocked is None else f"is not admitted again: {st.blocked}")
+        print(shown(f"Supervised send failed: rc={rc}; the ledger records this dispatch as {st.cls}{how} ({note}); "
+                    f"task {task} {admission}"))
+        return rc or SEND_UNRESOLVED
+    print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read as "
+                f"issued: {why}): the ledger holds no outcome for it, and nothing was written from the changed file; "
+                f"task {task} stays unresolved in this ledger pair" + (f": {st.blocked}" if st.blocked else "")
+                + "; check the ledger before any retry (see hosts/grok/README.md)"))
+    return rc or SEND_UNRESOLVED
+
+
+def _complete(args, dec: dict, issued, rc: int) -> int:
     """After the supervised child: record the dispatch's terminal outcome when the evidence shows one, and report it
     (see Job identity and resolution). An authorization no child consumed is closed for good (nothing was or can be
     sent). Otherwise the child's response artifact is read back, checked against its metadata and classified as the
     child classified it; only a terminal class is recorded, under both locks. Anything else leaves the dispatch
     unresolved, and it is reported as an unknown outcome, never as nothing sent."""
-    task, h = dec["task-id"], dec["decision-sha256"]
+    task, h = dec["task-id"], issued.decision
+    # the identity issued, never read back from auth.json (GPT on 8a8320f, F2; on 2a5f51f, 2): the file is only
+    # compared with it, and a change makes this a read-only report of what the ledger holds
+    ledger, generation, nonce, auth_sha, auth = (issued.ledger, issued.generation, issued.nonce,
+                                                 issued.auth_sha, issued.auth)
+    changed = _changed_since_issue(issued)
+    if changed is not None:
+        return _report_changed(rc, task, issued, changed)
     try:
-        auth_bytes = _read_private(auth, 64 * 1024)
-        nonce, auth_sha = json.loads(auth_bytes)["nonce"], _sha(auth_bytes)
-        # checked before any use: a nonce that is not this hand-off's own (another type, another form, another
-        # directory's) never reaches the ledger writer (GPT on 2a5f51f, 2: {"nonce": []} raised TypeError there)
-        if not isinstance(nonce, str) or not HEX32.fullmatch(nonce) or auth.parent.name != f"dispatch-{nonce}":
-            raise ValueError("its nonce is not this hand-off's")
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
-        print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read: "
-                    f"{exc}): whether task {task} is resolved is not known; check the ledger before any retry (see "
-                    "hosts/grok/README.md)"))
-        return rc or SEND_UNRESOLVED
-    try:
-        closed = _record_outcome(args.ledger, generation, nonce, h, auth_sha, "closed")
+        closed = _record_outcome(ledger, generation, nonce, h, auth_sha, "closed")
     except OSError as exc:
         # the closure failed partway (a write, a flush or the lock release): report what the ledger now holds, from
         # the same snapshot as the response path (GPT on ee48513, F1)
-        st = _ledger_state(args.ledger, generation, nonce, task)
+        st = _ledger_state(ledger, generation, nonce, task)
         report = _recorded_report(rc, task, "the authorization's closure", exc, st)
         if report is None:
             report = (f"Supervised send failed: rc={rc}; the authorization could not be closed ({exc}): "
@@ -2242,9 +2299,10 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                       + (f": {st.blocked}" if st.blocked else " (see hosts/grok/README.md)"))
         print(shown(report))
         return rc or SEND_UNRESOLVED
-    refused = _child_refusal(auth.parent)
-    if refused is not None:
-        print(shown(f"REFUSED in the sending child, immediately before the send: {refused}"))
+    refusal = _child_refusal(auth.parent, issued)
+    if refusal is not None and (refusal[1] or closed):
+        # "No request sent" rests on the note naming this authorization, or on the committed closure
+        print(shown(f"REFUSED in the sending child, immediately before the send: {refusal[0]}"))
         print("No request sent (the decision hash stays recorded as used)." + (
             "" if closed else f" The authorization could not be closed, so task {task} stays unresolved in this "
                               "ledger pair."))
@@ -2257,7 +2315,7 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         # a closure is committed only before any request: by the parent for an unconsumed authorization, or by the
         # consuming child when it refused before sending. The consumption tells them apart, also when that child
         # stopped before its refusal note (GPT on bd4bff0, F10)
-        held = _ledger_state(args.ledger, generation, nonce, task)
+        held = _ledger_state(ledger, generation, nonce, task)
         if held is not None and held.consumed:
             print(f"Supervised send failed: rc={rc}; the child that used the authorization closed it before sending "
                   "(it left no refusal note): no request sent")
@@ -2268,19 +2326,19 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                   "ledger cannot be read again to say which process closed it")
         return rc or SEND_UNRESOLVED
     try:
-        data, meta = _published_evidence(auth.parent)
+        data, meta = _published_evidence(auth.parent, issued)
         cls, why = classify(meta, data, dec["profile-model"])
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         cls, why = None, f"no readable response artifact ({exc})"
     if cls is not None:
         try:
-            if not _record_outcome(args.ledger, generation, nonce, h, auth_sha, cls, "200", _sha(data),
+            if not _record_outcome(ledger, generation, nonce, h, auth_sha, cls, "200", _sha(data),
                                    str(len(data))):
                 cls, why = None, "the ledger holds another outcome for this authorization"
         except OSError as exc:
             # a write, flush or lock release failed partway: say what the ledger now holds and what its job checks
             # say, from one snapshot read again under its locks (GPT on bd4bff0, F6; on ee48513, F2)
-            report = _recorded_report(rc, task, "its outcome", exc, _ledger_state(args.ledger, generation, nonce, task))
+            report = _recorded_report(rc, task, "its outcome", exc, _ledger_state(ledger, generation, nonce, task))
             if report is not None:
                 print(shown(report))
                 return rc or SEND_UNRESOLVED

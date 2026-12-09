@@ -731,13 +731,19 @@ opt-in OpenRouter real mode described below.
     from that one snapshot, what it holds and whether the job checks (an
     unresolved dispatch, the repair allowance) would refuse a fresh
     decision; a pair it cannot read again is reported as such, neither
-    resolved nor unresolved.
+    resolved nor unresolved. The parent keeps the identity it issued
+    (nonce, decision, authorization digest) for every ledger lookup and
+    write; if the hand-off's `auth.json` changed after issuance, its report
+    is read-only: what the ledger holds for that identity, nothing written.
   - Order: the child sends only after the reservation, issuance and its
     own consumption are durable; it writes the response and its metadata
     (`response.json`, `response-meta.json`), each flushed, then the
     directory, and only then its completion signal
-    (`response-evidence.json`, both files' sha256), flushed with the
-    directory; the parent requires that signal and its digests, re-reads
+    (`response-evidence.json`, both files' sha256 and the nonce and
+    digest of the authorization it consumed), flushed with the directory;
+    the parent requires that signal, its digests and the authorization it
+    issued (another dispatch's genuine files never verify here; the
+    refusal note names its authorization the same way), re-reads
     both files, checks them against each other, classifies the response as
     the child did, and appends the outcome under both locks. Files that look
     complete without the signal record nothing. The signal there and

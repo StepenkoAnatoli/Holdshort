@@ -452,7 +452,7 @@ class RealDispatch(Base):
         self.assertLessEqual(OR.worst_case_micro(est, body["max_tokens"], price), round(dec["all-in-bound-usd"] * 1e6))
         gen = D._reserve(self.ledger, given["decision-sha256"], given["task-id"])  # #185: the pair's generation
         self.assertTrue(gen)
-        auth = D.issue(args, given, body, price, generation=gen)
+        auth = D.issue(args, given, body, price, generation=gen).auth  # #185: issue() returns the issued identity
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 0)
         self.assertEqual(len(rec.calls), 1)
         out = auth.parent / "response.json"
@@ -482,7 +482,7 @@ class RealDispatch(Base):
         self.assertIsNone(why)
         gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])  # #185: the pair's generation
         self.assertTrue(gen)
-        auth = D.issue(args, dec, body, price, generation=gen)
+        auth = D.issue(args, dec, body, price, generation=gen).auth  # #185: issue() returns the issued identity
         # #185: a consuming child that refuses before any request closes its authorization for good (exit 6)
         self.assertEqual(D.send_child(["--send-child", str(auth)]), D.CLOSED_BEFORE_SEND)
         self.assertIn("closed", [ln.split()[4] for ln in self.ledger.with_name(self.ledger.name + ".auth").read_text()
