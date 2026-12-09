@@ -1634,9 +1634,14 @@ def _report_changed(rc: int, task: str, issued, why: str) -> int:
         print(shown(f"Supervised send failed: rc={rc}; the ledger records this dispatch as {st.cls}{how} ({note}); "
                     f"task {task} {admission}"))
         return rc or SEND_UNRESOLVED
+    # no committed outcome: none at all, or one written without its commit marker (its flush failed, so it is not
+    # known to be durable and resolves nothing; GPT on 5a92f77, F3)
+    held = ("the ledger holds no outcome for it" if st.cls is None else
+            f"the ledger holds a {st.cls} outcome without its commit marker for it (its flush failed or was "
+            "interrupted, so it is not known to be durable and resolves nothing)")
     print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown (the authorization could not be read as "
-                f"issued: {why}): the ledger holds no outcome for it, and nothing was written from the changed file; "
-                f"task {task} stays unresolved in this ledger pair" + (f": {st.blocked}" if st.blocked else "")
+                f"issued: {why}): {held}, and nothing was written from the changed file; task {task} stays "
+                "unresolved in this ledger pair" + (f": {st.blocked}" if st.blocked else "")
                 + "; check the ledger before any retry (see hosts/grok/README.md)"))
     return rc or SEND_UNRESOLVED
 

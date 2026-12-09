@@ -5246,7 +5246,8 @@ sys.exit(d.main(rest))
         t, rc, out = self.scripted_parent("q55", brief, first, policy, "q55-state", "refuse-then-stop")
         self.assertFalse(t.is_alive())
         # GPT on 5a92f77, F2: the stub must have killed the child where intended, not failed some other way
-        self.assertEqual(self.fired, ["refuse-then-stop inputs changed", "refuse-then-stop SIGKILL before the refusal note"])
+        self.assertEqual(self.fired, ["refuse-then-stop inputs changed",
+                                      "refuse-then-stop SIGKILL before the refusal note"])
         self.assertIn("the command exited -9", self.watchdog_view("q55-state")["terminal"] or "")
         self.assertNotEqual(rc, 0, out)
         self.assertNotIn("no child used the authorization", out)
@@ -5646,6 +5647,60 @@ sys.exit(d.main(rest))
                 with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task general-task"):
                     D._reserve(self.ledger, "d" * 64, "general-task")
                 self.assertEqual(len(posts()), before)
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q62_a_changed_authorization_with_an_uncommitted_closure_is_reported_as_such(self):
+        # GPT on 5a92f77, F3: the read-only report said "the ledger holds no outcome" whenever none was committed,
+        # although a closure written without its commit marker (its flush failed) is there: the task is blocked
+        # rightly, but the report must say what the ledger holds
+        from unittest import mock
+        import io
+        self.ledger = self.dir / "q62-ledger.txt"
+        own = self.write("q62-a.json", dict(json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8")),
+                                            objective="q62"))
+        decision = self.decision_for(own)
+        D = _load(DISPATCH, "grok_dispatch_q62")
+        real_load, real_verify, real_append = D._load, D.child_verify, D._append_line
+
+        def closure_flush_fails(path, line, fd):  # the child's closure is written, its flush fails: no marker
+            if line.startswith("outcome ") and " closed " in line:
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real_append(path, line, fd)
+
+        def verify_then_change(path):
+            r = real_verify(path)
+            original = path.read_bytes()
+            path.unlink()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, original + b" ")
+            os.close(fd)
+            return r
+
+        def child_refuses(cmd, *a, **k):
+            own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                return D.send_child(cmd[2:])
+
+        def load(mod, f):
+            m = real_load(mod, f)
+            if f == "route.py":
+                m.supervise = child_refuses
+            return m
+        args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
+                self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q62-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
+                                               mock.patch.object(D, "child_verify", verify_then_change),
+                                               mock.patch.object(D, "_append_line", closure_flush_fails)])
+        self.assertFalse(t.is_alive())
+        self.assertNotEqual(rc, 0, out)
+        v = self.ledger_view()
+        self.assertEqual((v.outcomes, v.uncommitted, v.unresolved), ({}, [self.hash_of(decision)], ["general-task"]))
+        self.assertNotIn("holds no outcome", out)
+        self.assertIn("a closed outcome without its commit marker", out)
+        self.assertIn("task general-task stays unresolved", out)
+        self.assertNotIn("No request sent", out)
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
