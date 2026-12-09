@@ -62,6 +62,21 @@ def PARENT_KEEPS_AUTH(D):
     return mock.patch.object(D, "_complete", lambda *a, **k: 0)
 
 
+_MSG = b'"message": {"role": "assistant", "content": "x"}'
+RAW_REPLIES = {  # raw MOCK replies a Python dict cannot express (GPT on bd4bff0, F2)
+    "nan": b'{"mock": true, "usage": {"total_tokens": NaN}, "choices": [{"index": 0, "finish_reason": "stop", '
+           + _MSG + b'}]}',
+    "infinity": b'{"mock": true, "usage": {"total_tokens": -Infinity}, "choices": [{"index": 0, '
+                b'"finish_reason": "stop", ' + _MSG + b'}]}',
+    "duplicate-finish": b'{"mock": true, "choices": [{"index": 0, "finish_reason": null, "finish_reason": "stop", '
+                        + _MSG + b'}]}',
+    "duplicate-mock": b'{"mock": false, "mock": true, "choices": [{"index": 0, "finish_reason": "stop", '
+                      + _MSG + b'}]}',
+    "duplicate-content": b'{"mock": true, "choices": [{"index": 0, "finish_reason": "stop", "message": '
+                         b'{"role": "assistant", "content": "x", "content": "y"}}]}',
+}
+
+
 def R(h: str) -> str:
     """The ledger line reserving the synthetic decision h for its own task id (tj), without the newline."""
     return f"{h} {tj(h)}"
@@ -4234,6 +4249,13 @@ sys.exit(d.main(rest))
                 elif how == "no-finish":
                     self.send(200, {"mock": True,
                                     "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
+                elif how in RAW_REPLIES:  # bytes as given: a dict cannot hold a duplicate member or a bare NaN
+                    data = RAW_REPLIES[how]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                 elif how == "deep":  # nesting far past the decoder's recursion limit, well under the size cap
                     data = b'{"mock": true, "choices": ' + b"[" * 200000 + b"]" * 200000 + b"}"
                     self.send_response(200)
@@ -4745,6 +4767,32 @@ sys.exit(d.main(rest))
                     self.assertNotEqual(p.returncode, 0)
                     self.assertIn("the outcome is unknown", p.stdout)
                     self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+
+    def test_q53_a_bare_constant_or_a_duplicate_member_is_malformed(self):
+        # GPT on bd4bff0, F2: json.loads accepted NaN and Infinity, and kept the last of two members with one name, so a
+        # duplicated finish_reason could hide an explicit null; the raw bytes are tested, as a dict cannot hold either
+        D = _load(DISPATCH, "grok_dispatch_q53")
+        for name, body in RAW_REPLIES.items():
+            with self.subTest(body=name):
+                meta = {"status": 200, "content-length": str(len(body)), "received": len(body), "error": None}
+                self.assertIsNone(D.classify(meta, body)[0])
+        clean = b'{"mock": true, "choices": [{"index": 0, "finish_reason": "stop", ' + _MSG + b'}]}'
+        meta = {"status": 200, "content-length": str(len(clean)), "received": len(clean), "error": None}
+        self.assertEqual(D.classify(meta, clean)[0], "completed")  # control: the same reply without them
+        brief = self.fix / "brief-general.json"
+        for n, reply in enumerate(("nan", "duplicate-finish")):
+            with self.subTest(reply=reply):
+                self.ledger = self.dir / f"q53-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server(reply)
+                first, policy = self.repair_decision(brief, f"q53-{n}-original")
+                p = self.run_dispatch(brief, first, policy, url, f"q53-{n}-state")
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("the outcome is unknown", p.stdout)
+                v = self.ledger_view()
+                self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+                second, policy2 = self.repair_decision(brief, f"q53-{n}-repair")
+                self.assertEqual(self.run_dispatch(brief, second, policy2, url, f"q53-{n}-fresh").returncode, 3)
+                self.assertEqual(len(posts()), 1)
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch

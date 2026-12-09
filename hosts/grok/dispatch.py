@@ -1211,6 +1211,24 @@ META_FILE = "response-meta.json"
 EVIDENCE_FILE = "response-evidence.json"
 
 
+def _strict_object(pairs):
+    names = [k for k, _ in pairs]
+    if len(set(names)) != len(names):
+        raise ValueError("a JSON object with a member named twice")
+    return dict(pairs)
+
+
+def _strict_constant(name):
+    raise ValueError(f"a bare {name}, which JSON does not have")
+
+
+def _strict_json(text: str):
+    """json.loads, refusing what the standard does not allow or leaves ambiguous (GPT on bd4bff0, F2): NaN, Infinity
+    and -Infinity, and an object with two members of one name (Python keeps the last, so a duplicated finish_reason
+    could hide an explicit null). A ValueError, as for any malformed body."""
+    return json.loads(text, parse_constant=_strict_constant, object_pairs_hook=_strict_object)
+
+
 def classify(meta: dict, data: bytes):
     """(class, reason): the terminal outcome class of a response (see Job identity and resolution), or None and why it
     leaves the dispatch unresolved. Mock mode recognises only a 200 chat completion; #187 classifies provider replies.
@@ -1226,7 +1244,7 @@ def classify(meta: dict, data: bytes):
     if declared is None or not DECIMAL.fullmatch(str(declared)) or int(declared) != len(data):
         return None, f"a truncated or unframed response ({len(data)} bytes of {declared})"
     try:
-        reply = json.loads(data.decode("utf-8"))
+        reply = _strict_json(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):  # nesting past the decoder's limit is malformed too
         return None, "a malformed response body"
     if not isinstance(reply, dict) or "error" in reply:
@@ -1422,10 +1440,10 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         meta_bytes = _read_private(auth.parent / META_FILE, 64 * 1024)
         if not os.path.lexists(auth.parent / EVIDENCE_FILE):
             raise ValueError("the child did not finish publishing it (no completion signal)")
-        signal = json.loads(_read_private(auth.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+        signal = _strict_json(_read_private(auth.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
         if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
             raise ValueError("the response files do not match the child's completion signal")
-        meta = json.loads(meta_bytes.decode("utf-8"))
+        meta = _strict_json(meta_bytes.decode("utf-8"))
         if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
             raise ValueError("the response does not match its metadata")
         cls, why = classify(meta, data)
@@ -1443,7 +1461,7 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                     f"the endpoint. Task {task} stays unresolved in this ledger pair: no retry or repair is admitted "
                     "until its outcome is resolved (see hosts/grok/README.md)"))
         return rc or SEND_UNRESOLVED
-    reply = json.loads(data.decode("utf-8"))
+    reply = _strict_json(data.decode("utf-8"))  # as classify() read it
     content = reply["choices"][0]["message"]["content"]
     marked = "MOCK" if reply.get("mock") is True else "NOT marked MOCK"
     cut = ", cut at its token limit (finish_reason length)" if cls == "length" else ""
