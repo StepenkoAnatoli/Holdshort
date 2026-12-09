@@ -4951,6 +4951,23 @@ sys.exit(d.main(rest))
                 self.assertNotIn("could not be read", out)
                 v = self.ledger_view()
                 self.assertEqual(v.consumed, set())
+                # GPT on 680fb49, F4: what the failed closure left in the auth ledger, line for line: a closure
+                # written and committed (its marker's flush failed), written without its commit marker (its own flush
+                # failed), or never written
+                (nonce,) = [k for k, h in v.issued.items() if h == self.hash_of(first)]
+                raw = self.ledger.with_name(self.ledger.name + ".auth").read_text().splitlines()
+                closure = f"outcome {nonce} {self.hash_of(first)} general-task closed - - - - -"
+                if fault is closed_marker_fails:
+                    self.assertEqual(raw[-2:], [closure, f"committed {nonce}"])
+                    self.assertEqual(v.uncommitted, [])
+                elif fault is closed_flush_fails:
+                    self.assertEqual(raw[-1], closure)
+                    self.assertNotIn(f"committed {nonce}", raw)
+                    self.assertEqual(v.uncommitted, [self.hash_of(first)])
+                else:
+                    self.assertEqual([line for line in raw if line.startswith(f"outcome {nonce} ")], [])
+                    self.assertNotIn(f"committed {nonce}", raw)
+                    self.assertEqual(v.uncommitted, [])
                 if admitted:
                     self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "closed"}, []))
                     self.assertIn("the ledger now records it as closed (closed: no child used the authorization, no "
