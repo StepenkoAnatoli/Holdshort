@@ -4249,6 +4249,20 @@ sys.exit(d.main(rest))
                 elif how == "no-finish":
                     self.send(200, {"mock": True,
                                     "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
+                elif how in ("two-lengths", "length-and-chunked"):  # framing a single Content-Length value hides
+                    data = json.dumps({"mock": True, "choices": [choice]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    if how == "two-lengths":  # a second, different length; the body matches the first
+                        self.send_header("Content-Length", str(len(data) + 7))
+                        self.end_headers()
+                        self.wfile.write(data)
+                    else:  # chunked transfer beside a Content-Length that the decoded body matches
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n")
+                    self.close_connection = True
                 elif how in RAW_REPLIES:  # bytes as given: a dict cannot hold a duplicate member or a bare NaN
                     data = RAW_REPLIES[how]
                     self.send_response(200)
@@ -4368,9 +4382,11 @@ sys.exit(d.main(rest))
 
     def test_q41_an_unrecognised_reply_leaves_the_task_unresolved(self):
         # rows: a truncated body, a complete 502 or 504, a 200 with a provider error, a finish_reason outside the
-        # closed set ("stop" or absent, "length"): 1 -> 1, blocked
+        # closed set ("stop" or absent, "length"), and (GPT on bd4bff0, F7) two different Content-Length fields, or a
+        # chunked transfer beside a Content-Length: 1 -> 1, blocked (the single-length control is every "mock" row)
         brief = self.fix / "brief-general.json"
-        for n, reply in enumerate(("truncated", "502", "504", "error200", "filter", "tools")):
+        for n, reply in enumerate(("truncated", "502", "504", "error200", "filter", "tools", "two-lengths",
+                                   "length-and-chunked")):
             with self.subTest(reply=reply):
                 self.ledger = self.dir / f"q41-{n}-ledger.txt"
                 url, posts, _ = self.outcome_server(reply)

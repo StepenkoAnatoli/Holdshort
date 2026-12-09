@@ -276,7 +276,8 @@ supervision. It does not call the xAI API and does not perform live routing.
     dispatch unresolved for manual recovery):
     `closed` (the authorization closed for good before any request: by the
     child that used it and refused, or by the parent for one no child used),
-    `completed` (HTTP 200, the whole body, a valid chat completion, marked
+    `completed` (HTTP 200, the whole body framed by exactly one
+    Content-Length and no Transfer-Encoding, a valid chat completion, marked
     MOCK), `unverified` (the same, failing that local verification) and
     `length` (a valid completion cut at its token limit). Mock mode records
     no request id or cost (`-`); #187 adds provider classification, request

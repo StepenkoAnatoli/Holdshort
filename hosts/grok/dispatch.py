@@ -1241,6 +1241,10 @@ def classify(meta: dict, data: bytes):
         return None, f"HTTP {status}: not a response this dispatcher can classify (mock mode recognises only 200)"
     if len(data) > RESPONSE_MAX_BYTES or meta.get("received") != len(data):
         return None, f"the response exceeds {RESPONSE_MAX_BYTES} bytes or was not read whole"
+    lengths = meta.get("content-lengths", [declared] if declared is not None else [])
+    if len(lengths) != 1 or lengths[0] != declared or meta.get("transfer-encoding"):
+        return None, (f"an ambiguously framed response (Content-Length {lengths}, Transfer-Encoding "
+                      f"{meta.get('transfer-encoding')}): exactly one length and no transfer coding are accepted")
     if declared is None or not DECIMAL.fullmatch(str(declared)) or int(declared) != len(data):
         return None, f"a truncated or unframed response ({len(data)} bytes of {declared})"
     try:
@@ -1334,7 +1338,9 @@ def send_child(argv) -> int:
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
-    meta, data = {"status": None, "content-length": None, "received": 0, "error": None}, b""
+    meta = {"status": None, "content-length": None, "content-lengths": [], "transfer-encoding": [], "received": 0,
+            "error": None}
+    data = b""
     try:
         try:
             resp = opener.open(req, timeout=10)
@@ -1342,6 +1348,9 @@ def send_child(argv) -> int:
             resp = exc
         with resp:
             meta["status"], meta["content-length"] = resp.status, resp.headers.get("Content-Length")
+            # every length and framing field, not one of them (GPT on bd4bff0, F7)
+            meta["content-lengths"] = list(resp.headers.get_all("Content-Length") or [])
+            meta["transfer-encoding"] = list(resp.headers.get_all("Transfer-Encoding") or [])
             data = resp.read(RESPONSE_MAX_BYTES + 1)
     except (OSError, http.client.HTTPException) as exc:  # a lost connection, a timeout, a body cut short
         meta["error"] = f"{type(exc).__name__}: {exc}"[:REFUSAL_REASON_MAX]
