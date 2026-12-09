@@ -1639,7 +1639,9 @@ def classify_real(r: dict, dec: dict | None = None):
       settled in the spend ledger and no error in the record;
     - length: the same, finishing "length";
     - unverified: the same complete, error-free completion that fails local verification: another model or provider,
-      a settlement that failed, an error noted in the record, or finish_reason "content_filter";
+      or finish_reason "content_filter" (a design choice for review: #185's mock set leaves it unresolved). A
+      settlement that failed, or an error noted in the record, keeps the reply's own class with cost "-": local
+      bookkeeping never makes a reply repairable;
     - rejected: an explicit provider rejection, an HTTP status in openrouter.REJECTION_STATUSES whose whole error body
       is an error object (the record's "rejection");
     - None: anything else (a 200 carrying any provider error, 408, every 5xx, a truncated, malformed or dropped body, a
@@ -1677,7 +1679,10 @@ def classify_real(r: dict, dec: dict | None = None):
     if not identity:
         return "unverified", "a complete reply from another model or provider", "200", rid, "-"
     if r.get("settled") is not True or r.get("error"):
-        return "unverified", "a complete reply whose settlement or record carries an error", "200", rid, "-"
+        # settlement is local bookkeeping after a complete, valid reply: its failure never makes the reply
+        # repairable (a repair would pay for a second send). The class stays the reply's own, its cost unknown ("-"),
+        # and the reservation stays at its worst case; report_real reports the failure (the coordinator on the plan)
+        cost = "-"
     if finish == "content_filter":
         return "unverified", "a complete reply stopped by a content filter", "200", rid, cost
     if finish == "length":

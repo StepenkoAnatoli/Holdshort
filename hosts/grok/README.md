@@ -644,6 +644,13 @@ opt-in OpenRouter real mode described below.
     (`completed` or `unverified`), absent is `unverified`, `length` is
     `length`, and every other value (`content_filter`, `tool_calls`,
     anything unknown) leaves the dispatch unresolved.
+  - Design choices for review (#187, not owner decisions): an absent
+    finish_reason is `unverified` in mock mode (#185 counted it a
+    completion; #187 never let a reply without one be a success); in real
+    mode `content_filter` is `unverified` (the provider ended the
+    generation: terminal, repair-eligible), where #185's mock set leaves it
+    unresolved; only a 429 rejection is repair-eligible; `length` is
+    repair-eligible (#185's own choice).
   - Real mode (`--real-openrouter`, #187) classifies the provider's reply
     from the child's record, the same way in the child (its exit code) and
     the parent (the outcome record):
@@ -652,8 +659,10 @@ opt-in OpenRouter real mode described below.
       provider, settled in the spend ledger; `length` the same, finishing
       `length`.
     - `unverified`: such a complete completion that fails local
-      verification: another model or provider, a failed settlement, or
-      `content_filter`.
+      verification: another model or provider, or `content_filter`. A
+      failed settlement is local bookkeeping: the reply keeps its own class
+      (`completed` or `length`) with cost `-`, the reservation stays at its
+      worst case, the parent reports the failure, and nothing is repaired.
     - `rejected`: an explicit provider rejection, HTTP 400, 401, 402, 403,
       404, 413, 422 or 429 with its whole error body an error object
       (OpenRouter's documented refusals). It says the request ended, not that

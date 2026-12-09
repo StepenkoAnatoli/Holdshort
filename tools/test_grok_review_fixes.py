@@ -5211,6 +5211,26 @@ class Coord26_RealOutcomes(Base):
         self.assertIn("response.json", self.out)
         self.assertIn("could not be published", self.out)
 
+    def test_a_failed_settlement_is_resolved_never_repaired(self):
+        # the coordinator on the plan: settlement is local bookkeeping after a complete, valid reply; a ledger failure
+        # there must not pay for a second send. The outcome stays "completed" (or "length"), its cost "-" (the
+        # reservation stays at its worst case), the child exits 0 (or 7 for "length", as any cut reply), the parent
+        # reports the failure and never a success
+        for name, payload, cls, crc in (
+                ("stop", reply(), "completed", 0),
+                ("length", dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]),
+                 "length", 7)):
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=payload)
+                rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(
+                    OR, "settle", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device"))))
+                self.assertEqual((child, len(rec.calls)), (crc, 1), self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertIn("NOT settled", self.out)
+                o = self.outcomes()
+                self.assertEqual([(x[4], x[9]) for x in o], [(cls, "-")], o)
+
     def test_the_request_id_is_kept_only_when_it_is_a_short_plain_token(self):
         for rid, want in (("gen-1712345678-AbCdEf", "gen-1712345678-AbCdEf"), ("gen with space", "-"),
                           ("x" * 129, "-"), ("", "-")):
