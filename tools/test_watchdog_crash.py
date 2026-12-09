@@ -2192,12 +2192,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # here, as the cleanup reaps one, before "no child" (ECHILD) is required; such a child made B3 skip where the
     # cleanup would have reaped it and verified (the break test of 360fb6d, H4)
     def ask_in_child(limit=5):  # why waitid with P_ALL cannot be asked here, from how a child asking it ends, or None
-        # The asker has no child, so its call returns at once. It holds none of case()'s pipes: one that could not be
-        # ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then SIGKILL and LIMIT seconds more
-        # to be seen ended; a refused kill, or one not seen to take effect, is reported, and the asker may run on
-        # (GPT's forty-first review: the kill's refusal ended the case, and the wait after it had no bound)
-        # Stdout and stderr, case()'s pipes, are each closed and then shown closed (fstat answers EBADF), or the asker
-        # ends with status 3 before it asks: kept, the descriptor was case()'s pipe, and under a policy that also
+        # The asker has no child, so its call returns at once. It closes case()'s pipes before any call that can hold
+        # it: one that could not be ended held case() to its 120 s timeout. It is given LIMIT seconds to end, then
+        # SIGKILL and LIMIT seconds more to be seen ended; a refused kill, or one not seen to take effect, is reported,
+        # and the asker may run on (GPT's forty-first review: the kill's refusal ended the case, and the wait after it
+        # had no bound)
+        # Stdout and stderr, case()'s pipes, are both closed and then both shown closed (fstat answers EBADF), or the
+        # asker ends with status 3 before it asks: kept, the descriptor was case()'s pipe, and under a policy that also
         # refused the kill, the asker held case() to its 120 s timeout (GPT's forty-second review). Any error of the
         # close counts, EBADF too: case() gives the case both, so neither was closed before, and a policy can answer a
         # close with EBADF, or with 0, and leave the descriptor open (GPT's forty-third review). Stdin is not one of
@@ -2225,8 +2226,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     os.close(0)
                 except OSError:  # held, it holds nothing case() waits on
                     pass
-                for fd in (1, 2):
+                for fd in (1, 2):  # both, before any call that can be held (fstat; waitid): held at fstat(1), the
+                    # asker kept stderr, and with its wait answered ECHILD (made up), it was not killed and held case()
+                    # to its 120 s timeout (the break test of e1f3223, H4)
                     os.close(fd)  # an error, EBADF too, ends the asker with status 3
+                for fd in (1, 2):
                     try:
                         os.fstat(fd)
                     except OSError as e:
@@ -2278,11 +2282,13 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 # it ended before SIGKILL reached it, and how it ended counts, as below: the status reaped after the
                 # kill was taken as the kill's, a normal end too (the break test of e9c2101, H3)
         except ChildProcessError as e:  # ECHILD: the asker is no longer this process's child, as when something else
-            # reaped it, so its pid may name another process by now and is not signalled; only a refused wait (below)
-            # leaves an asker that may still run (GPT's forty-fifth review: ECHILD was handled as a refusal, with a
-            # SIGKILL to that pid)
+            # reaped it, so its pid may name another process by now and is not signalled (GPT's forty-fifth review:
+            # ECHILD was handled as a refusal, with a SIGKILL to that pid). A made-up ECHILD leaves an asker that may
+            # run on, as a refused wait (below) does, and the reason says so; it has closed case()'s pipes before any
+            # call that can hold it (the break test of e1f3223, H4: "only a refused wait" was said)
             return (f"how the child that was to ask waitid with P_ALL ended could not be seen (its wait answered "
-                    f"{e!r}: it is no longer this case's child, and its exit status is lost)")
+                    f"{e!r}: it is no longer this case's child, and its exit status is lost; if that answer was made "
+                    "up, the child may run on)")
         except OSError as e:  # the wait for the asker refused: how it ends cannot be seen
             try:
                 os.kill(asker, signal.SIGKILL)
@@ -3093,6 +3099,8 @@ class GroupIdReuse(unittest.TestCase):
                 now[0] += slow  # each poll SLOW s late
                 polls.append(now[0])
                 if kills:
+                    if isinstance(after_kill, OSError):  # each wait after SIGKILL answers it
+                        raise after_kill
                     return after_kill or ((42, signal.SIGKILL) if dies else (0, 0))
                 return answer if now[0] >= answer_at else (0, 0)
 
@@ -3156,6 +3164,12 @@ class GroupIdReuse(unittest.TestCase):
         why, at, kills = ask((42, 0), wait_error=ChildProcessError(errno.ECHILD, "No child processes"))
         self.assertEqual(kills, [])  # no longer its child: its pid is not signalled
         self.assertIn("its wait answered ChildProcessError", why or "")
+        self.assertIn("if that answer was made up, the child may run on", why or "")  # as under a policy that makes it
+        # up (the break test of e1f3223, H4)
+        why, at, kills = ask((0, 0), after_kill=ChildProcessError(errno.ECHILD, "No child processes"))
+        self.assertEqual(kills, [(42, signal.SIGKILL)])  # the one SIGKILL at the limit, and none after ECHILD
+        self.assertIn("its wait answered ChildProcessError", why or "")  # (GPT's forty-sixth review, a minor)
+        self.assertTrue(5 <= at < 5.1, at)
 
     @unittest.skipUnless(LINUX, "B3's case asks waitid on Linux")
     def test_b3_preflight_child_asks_only_once_its_output_is_shown_closed(self):
@@ -3173,12 +3187,14 @@ class GroupIdReuse(unittest.TestCase):
 
         def child(how):  # (exit status, the descriptors open at each waitid); HOW: fd -> how its close is answered
             open_fds, asked, fstat_refused, pid = {0, 1, 2}, [], set(), [7]
+            order.clear()
 
             def fork():
                 pid[0] = 8  # the child's own pid
                 return 0
 
             def close(fd):
+                order.append(("close", fd))
                 answer = how.get(fd, "closed")
                 if answer in ("closed", "closed, fstat refused"):
                     open_fds.discard(fd)
@@ -3188,6 +3204,7 @@ class GroupIdReuse(unittest.TestCase):
                     raise OSError(answer, os.strerror(answer))
 
             def fstat(fd):
+                order.append(("fstat", fd))
                 if fd in fstat_refused:
                     raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
                 if fd not in open_fds:
@@ -3195,6 +3212,7 @@ class GroupIdReuse(unittest.TestCase):
                 return None  # open; what fstat says of it is not read
 
             def waitid(idtype, ident, options):  # recorded, not asserted: the child swallows what its call raises
+                order.append(("waitid",))
                 asked.append((idtype, options, sorted(open_fds)))
                 raise ChildProcessError(errno.ECHILD, "No child processes")
 
@@ -3206,8 +3224,12 @@ class GroupIdReuse(unittest.TestCase):
             with self.assertRaises(Exited) as ended:
                 self.reuse_def("ask_in_child", {"os": fake_os, "errno": errno, "time": time, "signal": signal})()
             return ended.exception.args[0], asked
-        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        flags, order = os.WEXITED | os.WNOHANG | os.WNOWAIT, []
         self.assertEqual(child({}), (0, [(os.P_ALL, flags, [])]))  # all three closed: it asks, and ends 0
+        # Both of case()'s pipes are closed before any call that can be held (fstat and waitid, which CPython retries
+        # on EINTR): held at fstat(1), the child kept stderr, and with its wait answered ECHILD (made up), it was not
+        # killed and held case() to its 120 s timeout (the break test of e1f3223, H4)
+        self.assertEqual(order, [("close", 0), ("close", 1), ("close", 2), ("fstat", 1), ("fstat", 2), ("waitid",)])
         self.assertEqual(child({0: errno.EPERM}), (0, [(os.P_ALL, flags, [0])]))  # stdin held: it still asks
         for fd in (1, 2):
             for answer in (errno.EPERM, errno.EBADF, "left open", "closed, fstat refused"):  # refused, a made-up
