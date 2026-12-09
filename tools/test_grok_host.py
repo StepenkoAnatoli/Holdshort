@@ -5550,10 +5550,12 @@ sys.exit(d.main(rest))
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
                                                        mock.patch.object(D, "child_verify", verify_then_replace)])
                 self.assertFalse(t.is_alive())
-                if archive:  # nothing created, nothing claimed: the snapshot is unavailable
+                if label == "removed, the pair moved aside":  # by the declared case, never by what happened (GPT on
+                    # 735800d, F1): the move must have happened, and then nothing is created and nothing claimed
+                    self.assertEqual(sorted(f.name for f in archive),
+                                     [f"q60-{n}-ledger.txt.archive", f"q60-{n}-ledger.txt.auth.archive"])
                     self.assertFalse(os.path.lexists(self.ledger))
                     self.assertFalse(os.path.lexists(self.ledger.with_name(self.ledger.name + ".auth")))
-                    self.assertEqual(len(archive), 2)
                     self.assertEqual({f: f.read_bytes() for f in archive}, archive)  # the archive byte for byte
                     self.assertNotEqual(rc, 0, out)
                     self.assertIn("the ledger cannot be read again", out)
