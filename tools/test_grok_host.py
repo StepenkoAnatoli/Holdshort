@@ -5514,7 +5514,7 @@ sys.exit(d.main(rest))
         self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
                                      D._sha(b_bytes), []))
         briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")
-        real = D.child_verify
+        real, after = D.child_verify, []
 
         def verify_then_replace(path):
             r = real(path)
@@ -5523,10 +5523,13 @@ sys.exit(d.main(rest))
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.write(fd, replacement)  # act refuse_after_consumption_with/write write
                 os.close(fd)  # act-end refuse_after_consumption_with/replace
+            after.append(path.read_bytes() if os.path.lexists(path) else None)  # what the act left at the path
             return r
         import io
         with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):
             rc = D.send_child(["--send-child", str(auths["a"])])
+        # GPT on 680fb49, F3: the declared replacement (its bytes, or no file at all) was made, once
+        self.assertEqual(after, [replacement])
         note = json.loads((auths["a"].parent / D.REFUSAL_FILE).read_text())["refused-in-child"]
         return rc, bd["nonce"], note
 
@@ -5609,14 +5612,16 @@ sys.exit(d.main(rest))
                 def verify_then_replace(path):
                     r = real_verify(path)
                     original = path.read_bytes()
-                    path.unlink()  # act-block q60/replace replace
                     data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
                             "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
                             "removed, the pair moved aside": None}[label]
+                    declared.append(data)
+                    path.unlink()  # act-block q60/replace replace
                     if data is not None:
                         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         os.write(fd, data)  # act q60/write write
                         os.close(fd)  # act-end q60/replace
+                    after.append(path.read_bytes() if os.path.lexists(path) else None)  # what the act left
                     return r
 
                 def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
@@ -5636,10 +5641,16 @@ sys.exit(d.main(rest))
                     return m
                 args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
                         self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
-                archive = {}
+                archive, declared, after = {}, [], []
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
                                                        mock.patch.object(D, "child_verify", verify_then_replace)])
                 self.assertFalse(t.is_alive())
+                # GPT on 680fb49, F3: in every row the declared replacement was made, once: its exact bytes, or no
+                # file at all where the row removes it
+                self.assertEqual(len(declared), 1)
+                self.assertEqual(after, declared)
+                if label.startswith("removed"):
+                    self.assertEqual(declared, [None])
                 if label == "removed, the pair moved aside":  # by the declared case, never by what happened (GPT on
                     # 735800d, F1): the move must have happened, and then nothing is created and nothing claimed
                     self.assertEqual(sorted(f.name for f in archive),
@@ -5713,10 +5724,13 @@ sys.exit(d.main(rest))
                 def child_lost(cmd, *a, **k):  # a's child consumes and its delivery is lost; b's files land in a's
                     auth = Path(cmd[-1])
                     doc = json.loads(auth.read_bytes())
+                    seen["a"] = (doc["nonce"], D._sha(auth.read_bytes()))
                     self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],
                                                  doc["decision-sha256"], D._sha(auth.read_bytes()), []))
                     for name in names:
                         shutil.copy2(b_dir / name, auth.parent / name)  # act q61/copy copy
+                    seen["listing"] = sorted(f.name for f in auth.parent.iterdir())
+                    seen["files"] = {name: (auth.parent / name).read_bytes() for name in names}
                     return D.SEND_UNRESOLVED
 
                 def load(mod, f):
@@ -5726,9 +5740,19 @@ sys.exit(d.main(rest))
                     return m
                 args = ["--brief", str(a_brief), "--policy", str(self.policy), "--decision", str(a_decision),
                         "--base-url", url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q61-{n}-a")]
-                before = len(posts())
+                before, seen = len(posts()), {}
                 t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
                 self.assertFalse(t.is_alive())
+                # GPT on 680fb49, F3: b's genuine files were in a's directory when the parent looked, byte for byte
+                # beside a's own two files and nothing else, and they name b's authorization, not a's
+                self.assertEqual(seen["listing"], sorted(["auth.json", "payload.json", *names]))  # a's own two, b's
+                self.assertEqual(seen["files"], {name: (b_dir / name).read_bytes() for name in names})
+                b_identity = (json.loads((b_dir / "auth.json").read_bytes())["nonce"],
+                              D._sha((b_dir / "auth.json").read_bytes()))
+                named = json.loads(seen["files"][names[-1]])
+                self.assertEqual((named["nonce"], named["authorization-sha256"]), b_identity)
+                self.assertNotEqual(seen["a"][0], b_identity[0])
+                self.assertNotEqual(seen["a"][1], b_identity[1])
                 self.assertNotEqual(rc, 0, out)
                 self.assertIn("the outcome is unknown", out)
                 self.assertNotIn("No request sent", out)
