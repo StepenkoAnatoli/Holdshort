@@ -4345,17 +4345,21 @@ sys.exit(d.main(rest))
 
     def test_q34_a_child_killed_after_its_request_arrived_counts_once(self):
         import http.server
+        import signal
         import subprocess
         import threading
         from unittest import mock
         self.ledger = self.dir / "q34-ledger.txt"
-        arrived, posts = threading.Event(), []
+        arrived, killed, answered, posts, held, waited = (threading.Event(), threading.Event(), threading.Event(), [],
+                                                          [], [])
 
         class Hold(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])
                 arrived.set()
-                time.sleep(5)  # no answer before the child is killed  # act q34/hold pause
+                killed.wait(30)  # no answer before the child is killed  # act q34/hold pause
+                held.append(killed.is_set())  # the answer was held until the kill had happened (GPT on 680fb49, F1)
+                answered.set()
                 self.close_connection = True
 
             def log_message(self, *a):
@@ -4374,7 +4378,9 @@ sys.exit(d.main(rest))
             child = subprocess.Popen(cmd)
             self.assertTrue(arrived.wait(30))  # the server logged the request
             child.kill()  # act q34/kill kill
-            return child.wait()
+            waited.append(child.wait())  # how the child ended, as the operating system reports it to its parent
+            killed.set()
+            return waited[-1]
 
         def load(name, f):
             m = real(name, f)
@@ -4385,6 +4391,12 @@ sys.exit(d.main(rest))
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q34-state")]
         t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
         self.assertFalse(t.is_alive())
+        # GPT on 680fb49, F1: killed after its request arrived, not ended by the lost connection: the child's own
+        # exit is the kill's, the parent recorded that return, and the server held its answer until then
+        self.assertEqual(waited, [-signal.SIGKILL])
+        self.assertIn(f"rc={-signal.SIGKILL}", out)
+        self.assertTrue(answered.wait(30))
+        self.assertEqual(held, [True])
         self.assertNotEqual(rc, 0, out)
         self.assertIn("the outcome is unknown", out)
         self.assertEqual(len(posts), 1)
