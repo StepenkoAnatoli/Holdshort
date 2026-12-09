@@ -650,6 +650,10 @@ After GPT's forty-ninth review of #179 (test code only):
   - B3's reaper sets SIGCHLD to its default before it starts the case, and reports whether it was ignored: started by
     a runner that ignored SIGCHLD, its children were released at their exit, its teardown's SIGKILL reached a process
     that took one's pid, and the case's status read 0 (the break test of 1a06ad7, H1)
+  - B3's reaper reads /proc/<pid>/stat as bytes, and its census never ends its teardown: a name (comm) that was not
+    UTF-8, of any process in its PID view, raised out of the census, and what the case left ran on; an entry it cannot
+    read or parse is reported, and a /proc it cannot list or a census that fails names nothing until the deadline
+    (the break test of 1a06ad7, H2)
 """
 from __future__ import annotations
 
@@ -2585,23 +2589,43 @@ def own_view(read=None, getpid=os.getpid):
 
 def children(listdir=os.listdir, read=None, me=None):
     """This process's children as /proc names them, a zombie too: (each entry whose parent field is this process, {pid:
-    why} for each entry whose stat could not be read, other than one gone). A census shows only what /proc lists and
-    lets this process read: it never shows that no child is left (teardown: ECHILD alone shows that)."""
-    read = read or (lambda path: open(path).read())
+    why} for each entry whose stat could not be read or parsed, other than one gone). A census shows only what /proc
+    lists and lets this process read: it never shows that no child is left (teardown: ECHILD alone shows that). Its
+    stat is read as bytes: a name (comm) is any bytes, and one that is not UTF-8, of any process in this PID view, ended
+    the census and the teardown with it (the break test of 1a06ad7, H2). No listing names nothing, and says why."""
+    read = read or (lambda path: open(path, "rb").read().decode("ascii", "replace"))
     me, found, unreadable = str(os.getpid() if me is None else me), [], {}
-    for name in listdir("/proc"):
+    try:
+        names = listdir("/proc")
+    except OSError as e:
+        return [], {"/proc": repr(e)}
+    for name in names:
         if not name.isdigit():
             continue
         try:
             stat = read(f"/proc/{name}/stat")
         except (FileNotFoundError, ProcessLookupError):  # it ended and was reaped meanwhile
             continue
-        except OSError as e:  # refused (a restricted /proc, an LSM): whose child it is cannot be seen
+        except (OSError, ValueError) as e:  # refused (a restricted /proc, an LSM), or not read: whose child is unseen
             unreadable[int(name)] = repr(e)
             continue
-        if stat[stat.rindex(")") + 2:].split()[1] == me:  # the field after the state
+        try:
+            parent = stat[stat.rindex(")") + 2:].split()[1]  # the field after the state
+        except (ValueError, IndexError) as e:
+            unreadable[int(name)] = repr(e)
+            continue
+        if parent == me:
             found.append(int(name))
     return found, unreadable
+
+
+def take_census(census):
+    """CENSUS's answer, or ([], {"census": why}) when it fails: a census that fails names nothing, and never ends a
+    teardown before its deadline (the break test of 1a06ad7, H2)."""
+    try:
+        return census()
+    except Exception as e:
+        return [], {"census": repr(e)}
 
 
 def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=time.monotonic, sleep=time.sleep):
@@ -2622,7 +2646,7 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
             if not pid:  # a child is left, whether or not /proc names it
                 break
             reaped.append(pid)
-        named, unreadable = census()
+        named, unreadable = take_census(census)
         if clock() >= until:
             return {"reaped": reaped, "pending": sorted(named), "refused": refused, "unreadable": unreadable,
                     "no_children": False}
@@ -3250,17 +3274,24 @@ class GroupIdReuse(unittest.TestCase):
                  "13": FileNotFoundError(errno.ENOENT, "gone"),  # ended and reaped between the listing and its read
                  "14": "14 (a) b) S 7 1 1",  # a name with ") " in it
                  "15": PermissionError(errno.EACCES, "denied"),  # a restricted /proc: whose child it is cannot be seen
-                 "16": ProcessLookupError(errno.ESRCH, "gone")}  # ended while its stat was read
+                 "16": ProcessLookupError(errno.ESRCH, "gone"),  # ended while its stat was read
+                 "17": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),  # a reader that decodes
+                 "18": "18 (cut)"}  # no fields after its name
 
         def read(path):
             value = stats[path.split("/")[2]]
-            if isinstance(value, OSError):
+            if isinstance(value, Exception):
                 raise value
             return value
-        found, unreadable = children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "15", "16", "sys"],
-                                     read=read, me=7)
-        self.assertEqual((found, sorted(unreadable)), ([10, 12, 14], [15]))  # 15 never taken for gone, nor signalled
+        found, unreadable = children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "15", "16", "17", "18",
+                                                         "sys"], read=read, me=7)
+        self.assertEqual((found, sorted(unreadable)), ([10, 12, 14], [15, 17, 18]))  # never taken for gone or signalled
         self.assertIn("PermissionError", unreadable[15])
+        self.assertIn("UnicodeDecodeError", unreadable[17])  # and the census goes on (the break test of 1a06ad7, H2)
+
+        def refused(path):
+            raise PermissionError(errno.EACCES, path)
+        self.assertEqual(children(listdir=refused, read=read, me=7), ([], {"/proc": "PermissionError(13, '/proc')"}))
         refused = (-1, errno.EPERM)
         for answers, own, owner, expected in (  # prctl's answers by option, own_view's, proc_stat_owner's
                 ({36: refused}, None, (0, None), "cannot become a subreaper: Operation not permitted"),
@@ -3360,6 +3391,15 @@ class GroupIdReuse(unittest.TestCase):
                 {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": -int(signal.SIGSYS)},
                  "timeout": ["verified", ""], "exit": ["none-left", ""]}, None,
                 dict(result, case=0, unresolved=unresolved(result)))[0], "fail")
+        # a census that fails names nothing, and the teardown goes on to its deadline (the break test of 1a06ad7, H2)
+        def failing():
+            raise RuntimeError("a census that failed")
+        now = [0.0]
+        result = ns["teardown"](10.0, kill=lambda pid, sig: None, waitpid=lambda pid, flags: (0, 0), census=failing,
+                                clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual((result["no_children"], result["unreadable"], 10 <= now[0] < 10.1),
+                         (False, {"census": "RuntimeError('a census that failed')"}, True))
+        self.assertIn("census", unresolved(result))
         # and a report that does not say no_children (an older or partial one) is no proof either
         self.assertIn("none that /proc named", self.b3_unresolved({"case": 0, "reaped": [], "pending": [],
                                                                     "refused": {}}))
@@ -3622,9 +3662,29 @@ class GroupIdReuse(unittest.TestCase):
                                  (-int(signal.SIGSYS), disposition == signal.SIG_IGN), reaper)
                 self.assertIn(sleeper, reaper["reaped"], reaper)
                 self.assertEqual((reaper["no_children"], reaper["unresolved"]), (True, None), reaper)
-                self.assertTrue(self.b3_verdict({}, None, reaper, output)[1].startswith("B3's case ended with -31, not 0"))
+                why = self.b3_verdict({}, None, reaper, output)[1]
+                self.assertTrue(why.startswith("B3's case ended with -31, not 0"), why)
         finally:
             signal.signal(signal.SIGCHLD, original)
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_b3_reaper_reads_any_name_proc_shows(self):
+        # A process's name (comm) is any 15 bytes, and /proc/<pid>/stat shows it as they are. A stand-in for B3's case
+        # leaves a sleeper in a session of its own whose name is not UTF-8: B3's reaper still reaps it, and ends with
+        # no child left (the break test of 1a06ad7, H2: its census read stat as UTF-8 text and raised, so the
+        # teardown ended and the sleeper ran on; any process in its PID view with such a name was enough)
+        stand_in = ("import subprocess, sys\n"
+                    "p = subprocess.Popen([sys.executable, '-c', 'import ctypes, time; ctypes.CDLL(None).prctl(15, "
+                    "b\"\\\\xffleft\", 0, 0, 0); print(1, flush=True); time.sleep(20)'], stdout=subprocess.PIPE, "
+                    "stdin=subprocess.DEVNULL, start_new_session=True)\n"
+                    "p.stdout.readline(); p.stdout.close(); print(p.pid, flush=True)\n")
+        reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
+        if reaper.get("unavailable"):
+            self.skipTest(reaper["unavailable"])
+        sleeper = int(output.split()[0])
+        self.assertEqual((reaper["error"], reaper["case"], reaper["no_children"], reaper["unresolved"]),
+                         (None, 0, True, None), reaper)
+        self.assertIn(sleeper, reaper["reaped"], reaper)
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
