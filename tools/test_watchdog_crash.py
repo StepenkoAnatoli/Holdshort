@@ -2255,9 +2255,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                 time.sleep(0.01)
         try:
             status = ended_by(limit)
-            if status is None:
-                why = (f"waitid with P_ALL, whose answer the cleanup rests on, did not return in {limit} s in the "
-                       "child that asked it (as when a made-up EINTR, which CPython retries, holds it)")
+            if status is None:  # said of the child, not of its call, which it may not have reached: held at its
+                # fstat, it was said to be in waitid (the break test of e1f3223, H2)
+                why = ("the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, did not end "
+                       f"within {limit} s (as when a made-up EINTR, which CPython retries, holds its fstat or that "
+                       "call)")
                 try:
                     os.kill(asker, signal.SIGKILL)
                 except OSError as e:
@@ -3063,6 +3065,8 @@ class GroupIdReuse(unittest.TestCase):
         # Only exit 0 shows the child asked, and a signal it ended by before the kill is said to be one: an exit with 1
         # was taken as an ask, and nothing tested a status after the kill other than SIGKILL's, 0 and 3 (the break
         # test of e1f3223, H1)
+        # A child that did not end in time is not said to have made its call: "waitid ... did not return" was said of
+        # one held at its fstat, which never reached it (the break test of e1f3223, H2)
         import types
 
         def ask(answer, kill_refused=False, dies=True, answer_at=0, fork_error=None, wait_error=None, stall=0,
@@ -3106,7 +3110,9 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
         self.assertEqual(kills, [])
         why, at, kills = ask((0, 0))  # never returns; SIGKILL ends it
-        self.assertIn("did not return in 5 s", why)
+        self.assertIn("the child that was to ask waitid with P_ALL, whose answer the cleanup rests on, did not end "
+                      "within 5 s (as when a made-up EINTR, which CPython retries, holds its fstat or that call)", why)
+        self.assertNotIn("did not return", why)  # the call is not known to have been reached
         self.assertNotIn("may run on", why)
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         self.assertTrue(5 <= at < 5.1, at)  # killed at the limit, and seen to end at once
@@ -3124,7 +3130,7 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((why, kills), (None, []))
         self.assertTrue(6.5 <= at < 6.6, at)
         why, at, kills = ask((0, 0), slow=0.3)  # every poll 0.3 s late: 0.1 s each counted, so about 16 s of wall time
-        self.assertIn("did not return in 5 s", why)
+        self.assertIn("did not end within 5 s", why)
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         self.assertTrue(15 <= at < 17, at)  # a heuristic, not a bound in wall time; case()'s 120 s timeout is that
         why, at, kills = ask((0, 0), after_kill=(42, 0))  # it ended normally before SIGKILL reached it
