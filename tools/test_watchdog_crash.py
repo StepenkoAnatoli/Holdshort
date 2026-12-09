@@ -631,6 +631,9 @@ After GPT's forty-ninth review of #179 (test code only):
     nothing or did not end, or case()'s pipes still held once it ended) fails B3, after any failure before it; a
     refused PR_SET_CHILD_SUBREAPER, or another PID view, skips B3 or fails it with HOLDSHORT_REQUIRE_SECCOMP=1, in B3
     and in the reaper's own test alike
+  - B3's reaper is not dumpable, and is seen so outside prctl (its /proc entries root's), before it starts the case,
+    as the runner and the case are: dumpable after its exec, it was traced by a process the case's children left,
+    where the runner had refused that, and through /proc it holds case()'s pipes (the verification of 69c9e8c, b9h2)
 """
 from __future__ import annotations
 
@@ -2545,6 +2548,7 @@ CASE_NS = ("unshare", "-rpf", "--mount-proc", "--kill-child=SIGKILL")
 B3_REAPER = r'''
 import ctypes, json, os, signal, subprocess, sys, time
 
+#@PROC_STAT_OWNER@
 
 def own_view(read=None, getpid=os.getpid):
     """Why /proc is not this process's own PID view, or None: /proc/self/status's NSpid must be this pid alone (another
@@ -2607,8 +2611,8 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
 
 def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
     report_fd, limit, case = int(argv[1]), float(argv[2]), argv[3:]
-    report = {"unavailable": None, "error": None, "case": None, "stalled": False, "reaped": [], "pending": [],
-              "refused": {}}
+    report = {"unavailable": None, "error": None, "dumpable": None, "proc_owner": None, "case": None, "stalled": False,
+              "reaped": [], "pending": [], "refused": {}}
     try:
         if prctl is None:
             libc = ctypes.CDLL(None, use_errno=True)
@@ -2622,6 +2626,20 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
         why = own_view()
         if why:
             report["unavailable"] = f"B3's reaper cannot tell its children apart: {why}"
+            return report
+        # Not dumpable, and seen so outside prctl, before the case starts, as B3's runner and case are: a process the
+        # case's children left traced this reaper, dumpable after its exec, where the runner had refused it (the
+        # verification of 69c9e8c, b9h2), and through /proc could have opened its descriptors, case()'s pipes
+        rc, err = prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE 0
+        if rc != 0:
+            report["unavailable"] = f"B3's reaper cannot be made non-dumpable: {os.strerror(err)}"
+            return report
+        report["dumpable"], _ = prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE: what is in force
+        report["proc_owner"], unknown = proc_stat_owner()
+        if report["dumpable"] != 0 or unknown or report["proc_owner"] != 0:
+            report["unavailable"] = ("B3's reaper cannot be shown non-dumpable: "
+                                     + (unknown or f"PR_GET_DUMPABLE answered {report['dumpable']}, and its /proc "
+                                                   f"entries are owned by uid {report['proc_owner']}"))
             return report
         proc = popen(case)  # its only child; stdin, stdout and stderr are this reaper's, which are the runner's
         deadline = clock() + limit
@@ -2648,6 +2666,8 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
 if __name__ == "__main__":
     main(sys.argv)
 '''
+
+B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
 
 CHOOSE_PID = r'''
 import subprocess
@@ -3170,15 +3190,27 @@ class GroupIdReuse(unittest.TestCase):
             return value
         self.assertEqual(children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "sys"], read=read, me=7),
                          [10, 12, 14])
-        for prctl, own, expected in (((-1, errno.EPERM), None, "cannot become a subreaper: Operation not permitted"),
-                                     ((0, 0), "/proc is not its own PID view (NSpid 4021 7, pid 7)",
-                                      "cannot tell its children apart: /proc is not its own PID view")):
+        refused = (-1, errno.EPERM)
+        for answers, own, owner, expected in (  # prctl's answers by option, own_view's, proc_stat_owner's
+                ({36: refused}, None, (0, None), "cannot become a subreaper: Operation not permitted"),
+                ({}, "/proc is not its own PID view (NSpid 4021 7, pid 7)", (0, None),
+                 "cannot tell its children apart: /proc is not its own PID view"),
+                # and not dumpable, seen so outside prctl, before the case starts (the verification of 69c9e8c: a
+                # process the case's children left traced the reaper, dumpable after its exec)
+                ({4: refused}, None, (0, None), "cannot be made non-dumpable: Operation not permitted"),
+                ({3: (1, 0)}, None, (0, None), "cannot be shown non-dumpable: PR_GET_DUMPABLE answered 1"),
+                ({}, None, (1000, None), "cannot be shown non-dumpable: PR_GET_DUMPABLE answered 0, and its /proc "
+                                         "entries are owned by uid 1000"),
+                ({}, None, (None, "statx of /proc/self/stat failed: EPERM"),
+                 "cannot be shown non-dumpable: statx of /proc/self/stat failed")):
             started, signalled = [], []
             ns["own_view"] = lambda own=own: own
+            ns["proc_stat_owner"] = lambda owner=owner: owner
             ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
                                              kill=lambda pid, sig: signalled.append(pid))
             read_end, write_end = os.pipe()
-            report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda *args, rc=prctl: rc,
+            report = ns["main"](["reaper", str(write_end), "5", "case"],
+                                prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
                                 popen=lambda argv: started.append(argv))
             with os.fdopen(read_end, "rb") as f:
                 sent = json.loads(f.read())
@@ -3273,6 +3305,7 @@ class GroupIdReuse(unittest.TestCase):
                     cannot(reaper["unavailable"])
                 shell, sleeper = map(int, output.split()[:2])
                 self.assertEqual(reaper["case"], 0, reaper)
+                self.assertEqual((reaper["dumpable"], reaper["proc_owner"]), (0, 0), reaper)  # before the case started
                 self.assertEqual(sorted(reaper["reaped"]), sorted([shell, sleeper]), reaper)
                 self.assertEqual((reaper["pending"], reaper["refused"], reaper["unresolved"]), ([], {}, None), reaper)
                 self.assertEqual(setting(), wanted, "B3's reaper changed this runner's subreaper setting")
