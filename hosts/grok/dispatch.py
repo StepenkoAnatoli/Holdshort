@@ -95,9 +95,9 @@ OUTPUT_CONTRACT = (
 
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash and its task id, or an
-# "issued"/"consumed"/"outcome" record, each at most 471 bytes (an outcome with #187's request id and cost). 16 MiB
-# holds about 24,500 dispatches: each claims 683 bytes of the auth ledger (and at most 194 of the ledger). Past either
-# bound the ledger is refused, never read on.
+# "issued"/"consumed"/"outcome"/"committed" record, each at most 471 bytes (an outcome with #187's request id and
+# cost). 16 MiB holds about 23,100 dispatches: each claims 726 bytes of the auth ledger (and at most 194 of the ledger).
+# Past either bound the ledger is refused, never read on.
 # The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at most REFUSAL_REASON_MAX
 # characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
@@ -107,7 +107,8 @@ HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID, a decision's task-id (q26 pins it)
 # Capacity (GPT on 8734a32 and eb817e9; break test of 46fa979): every reservation is a durable line in the ledger,
-# and each later writes at most one "issued", one "consumed" and one "outcome" line (OUTCOME_LINE_BYTES at most) to the
+# and each later writes at most one "issued", one "consumed", one "outcome" (OUTCOME_LINE_BYTES at most) and one
+# "committed" line to the
 # auth ledger. _reserve() matches, under both writer locks, each reservation to its issued record and each issued nonce
 # to its consumed and outcome records, counts the bytes still owed (reserved but not issued: all three; issued but
 # neither consumed nor resolved: consumed + outcome; consumed but unresolved: outcome) and admits a new one only if the
@@ -143,6 +144,12 @@ REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 COST_DIGITS = 16
 OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + len("unverified") + 1 + 3 + 1 + 64 + 1
                       + len(str(REAL_RECORD_MAX_BYTES)) + 1 + 128 + 1 + COST_DIGITS + 1)
+# An outcome counts only with its commit marker, "committed <nonce>", appended under the same locks after the outcome's
+# own flush succeeded (GPT on 31ce96a, F1): a line whose flush failed can stay visible, and a later flush that
+# succeeds proves nothing about it (on Linux a failed fsync can drop the dirty pages and report a later fsync clean:
+# "fsyncgate"). So an outcome without its marker never releases a task, and is never completed later: its dispatch
+# stays unresolved for manual recovery. A marker whose own flush fails can only be lost by a crash, which fails closed.
+COMMITTED_LINE_BYTES = len("committed ") + 32 + 1
 REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance route.supervise runs under (a test pins it)
 # Job identity and resolution (owner decisions 2026-12-08, after the double-send check of c5e4566: a policy edit gave the
 # same job a new decision hash, and after a lost response the watchdog's repair sent it again). A ledger reservation is
@@ -624,12 +631,14 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex decision> <64 hex auth.json sha256>" (a new
     nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
     "outcome ..." (see Job identity: an issued nonce not resolved before, its decision and task id as issued and
-    reserved, a "closed" one before or without its consumption, any other only after it). Every issued decision must be
+    reserved, a "closed" one before or without its consumption, any other only after it) and "committed <nonce>" (its
+    outcome's commit marker, once, after the outcome). Every issued decision must be
     reserved in the ledger. Anything else
     is an OSError: the pair is not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per
     line of the 16 MiB files."""
     auth_path = _auth_ledger(path)
     issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
+    committed = set()
     agen, lgen = [], []
 
     def generation(name, parts, box):
@@ -655,6 +664,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
             outcomes[parts[1]] = types.SimpleNamespace(decision=parts[2], task=parts[3], cls=parts[4], status=parts[5],
                                                        sha256=parts[6], length=parts[7], request_id=parts[8],
                                                        cost=parts[9])
+        elif len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed:
+            committed.add(parts[1])
         else:
             raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
                           f"{' '.join(parts)[:80]!r}; refusing")
@@ -669,7 +680,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         reserved.add(parts[0])
         jobs.setdefault(parts[1], []).append(parts[0])
         task_of[parts[0]] = parts[1]
-    if _legacy_pair(ledger_fd, auth_fd):
+    if _legacy_pair(path, ledger_fd, auth_fd):
         raise OSError(f"ledger pair {path} and {auth_path} is in the format written before ledger generations "
                       "(legacy), which this dispatcher does not migrate: stop every dispatcher using it, then follow "
                       "\"Legacy and full ledgers\" in hosts/grok/README.md (offline); nothing reserved, issued or "
@@ -696,7 +707,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
                       "(was the ledger replaced without its .auth?); refusing")
     return types.SimpleNamespace(generation=lgen[0], reserved=reserved, jobs=jobs, issued=issued, consumed=consumed,
-                                 outcomes=outcomes, ledger_size=ledger_size, auth_size=auth_size)
+                                 outcomes=outcomes, committed=committed, ledger_size=ledger_size, auth_size=auth_size)
 
 
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -735,10 +746,12 @@ def _job_problem(pair, job: str, path: Path):
     since_completed = 0
     for d in pair.jobs.get(job, []):
         n = nonce_of.get(d)
-        o = pair.outcomes.get(n) if n is not None else None
+        o = pair.outcomes.get(n) if n is not None and n in pair.committed else None
         if o is None:
             unknown = n is not None and n in pair.consumed
             state = ("reserved and never issued (another dispatch may be issuing it, or stopped there)" if n is None else
+                     "recorded with an outcome whose commit marker is missing (its flush failed or was interrupted, so "
+                     "the record is not known to be durable)" if n in pair.outcomes else
                      "issued and not yet used (a child may still send it)" if not unknown else
                      "used by a child, with no terminal outcome recorded: its request may have been sent (the outcome "
                      "is unknown)")
@@ -755,24 +768,46 @@ def _job_problem(pair, job: str, path: Path):
     return None
 
 
-def _legacy_pair(ledger_fd: int, auth_fd: int) -> bool:
+class _NotLegacy(Exception):
+    """A record that the format before generations would not hold (see _legacy_pair)."""
+
+
+def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
     """Whether the pair is one this dispatcher wrote before ledger generations (owner decision 2026-12-08: refused, not
-    migrated; hosts/grok/README.md): neither file begins with a generation record, the ledger is empty or begins with a
-    bare 64-hex decision hash, the auth ledger is empty or begins with an "issued" record of that format (its first
-    record is always one), and not both are empty. Anything else that is not a generation-bound pair is damaged or
-    incomplete, and refused as that by _read_pair."""
+    migrated; hosts/grok/README.md), validated whole (GPT on 31ce96a, F4: a valid first line made a damaged pair look
+    intact): neither file begins with a generation record, not both are empty, and every record is one that format
+    writes, in order and consistent: the ledger one bare 64-hex decision hash per line, each once; the auth ledger
+    "issued <32 hex> <64 hex> <64 hex>" (a new nonce, a decision not issued before and reserved in the ledger) and
+    "consumed <nonce>" (an issued, unconsumed nonce); every line ends with its newline. Read through the locked
+    descriptors within the same bounds as _read_pair. Anything else is damaged or incomplete, refused as such."""
     first = []
     for fd in (ledger_fd, auth_fd):
         head = os.pread(fd, LEDGER_LINE_MAX + 1, 0)
         first.append(head.split(b"\n", 1)[0].decode("utf-8", "replace") if head else None)
-    led, auth = first
-    if led is None and auth is None:
+    if first == [None, None] or any(f is not None and f.startswith("generation ") for f in first):
         return False
-    led_old = led is None or HEX64.fullmatch(led) is not None
-    parts = auth.split(" ") if auth is not None else None
-    auth_old = parts is None or (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) is not None
-                                 and HEX64.fullmatch(parts[2]) is not None and HEX64.fullmatch(parts[3]) is not None)
-    return led_old and auth_old
+    reserved, issued, consumed, issued_decisions = set(), set(), set(), set()
+
+    def led(parts):
+        if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
+            raise _NotLegacy
+        reserved.add(parts[0])
+
+    def auth(parts):
+        if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
+                and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
+            issued.add(parts[1])
+            issued_decisions.add(parts[2])
+        elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
+            consumed.add(parts[1])
+        else:
+            raise _NotLegacy
+    try:
+        _ledger_scan(path, led, terminated=True, fd=ledger_fd, exact=True)
+        _ledger_scan(_auth_ledger(path), auth, terminated=True, fd=auth_fd, exact=True)
+    except (_NotLegacy, OSError):
+        return False
+    return issued_decisions <= reserved
 
 
 def _reserve(path: Path, h: str, job: str):
@@ -795,7 +830,7 @@ def _reserve(path: Path, h: str, job: str):
             _append_line(path, f"generation {gen}", ledger_fd)
             _sync_dir(path.parent)
             pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
-                                         closed=set(), ledger_size=GENERATION_LINE_BYTES,
+                                         outcomes={}, committed=set(), ledger_size=GENERATION_LINE_BYTES,
                                          auth_size=GENERATION_LINE_BYTES)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
             os.fsync(auth_fd)
@@ -812,9 +847,12 @@ def _reserve(path: Path, h: str, job: str):
         unissued = len(pair.reserved - {d for d, _ in pair.issued.values()})
         unconsumed = len([n for n in pair.issued if n not in pair.consumed and n not in pair.outcomes])
         unresolved = len([n for n in pair.consumed if n not in pair.outcomes])
-        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES)
-                + unconsumed * (CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES) + unresolved * OUTCOME_LINE_BYTES)
-        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + OUTCOME_LINE_BYTES
+        uncommitted = len([n for n in pair.outcomes if n not in pair.committed])
+        resolution = OUTCOME_LINE_BYTES + COMMITTED_LINE_BYTES
+        owed = (unissued * (ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + resolution)
+                + unconsumed * (CONSUMED_LINE_BYTES + resolution) + unresolved * resolution
+                + uncommitted * COMMITTED_LINE_BYTES)
+        own = ISSUED_LINE_BYTES + CONSUMED_LINE_BYTES + resolution
         if pair.ledger_size + len(line) + 1 > LEDGER_MAX_BYTES or \
                 pair.auth_size + owed + own > LEDGER_MAX_BYTES:
             raise OSError(f"ledger {path.name} is full for new dispatches (ledger {pair.ledger_size} bytes; auth "
@@ -1389,8 +1427,10 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
                     status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False,
                     request_id: str = "-", cost: str = "-") -> bool:
-    """Append the dispatch's terminal outcome under both locks, flushed (see Job identity and resolution): True when it
-    is recorded (now, or the same record before). "closed" closes the authorization for good, so it can never be
+    """Append the dispatch's terminal outcome under both locks, flushed, then its commit marker once that flush
+    succeeded (see Job identity and resolution, COMMITTED_LINE_BYTES): True when it is recorded and committed (now, or
+    the same record before). An outcome found without its marker is never committed later: False. "closed" closes the
+    authorization for good, so it can never be
     consumed: the child that consumed it (consumed_here) may close it when it refuses before sending; any other caller
     (the parent) only one that no child consumed, since a consuming child may have sent. Any other class needs the
     consumption. False when another outcome is recorded, a consuming child may have sent, or the pair no longer has the
@@ -1400,9 +1440,10 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation or pair.issued.get(nonce) != (decision, auth_sha):
             return False
-        if nonce in pair.outcomes:
+        if nonce in pair.outcomes:  # recorded before: it counts only if committed, and is never committed later
             o = pair.outcomes[nonce]
-            return ((o.cls, o.status, o.sha256, o.length, o.request_id, o.cost)
+            return (nonce in pair.committed
+                    and (o.cls, o.status, o.sha256, o.length, o.request_id, o.cost)
                     == (cls, status, digest, length, request_id, cost))
         if cls == "closed" and nonce in pair.consumed and not consumed_here:
             return False  # a child consumed it and may have sent
@@ -1411,6 +1452,8 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
         task = next(t for t, ds in pair.jobs.items() if decision in ds)  # the task it was reserved for
         _append_line(auth_path, _outcome_line(nonce, decision, task, cls, status, digest, length, request_id, cost),
                      auth_fd)
+        # reached only when the outcome's own flush succeeded: its commit marker (see COMMITTED_LINE_BYTES)
+        _append_line(auth_path, f"committed {nonce}", auth_fd)
     return True
 
 
@@ -1582,6 +1625,10 @@ def child_exit(cls, status: str = "-") -> int:
         return RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
     return RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
 META_FILE = "response-meta.json"
+# The child's completion signal (GPT on 31ce96a, F2): written only after response.json, response-meta.json and their
+# directory were all flushed, holding both files' sha256; the parent records an outcome only when it is there and
+# matches. Files that look complete without it prove nothing about their publication.
+EVIDENCE_FILE = "response-evidence.json"
 
 
 def classify(meta: dict, data: bytes, model: str | None = None):
@@ -1589,9 +1636,9 @@ def classify(meta: dict, data: bytes, model: str | None = None):
     leaves the dispatch unresolved. Mock mode recognises only a 200 chat completion; #187 classifies provider replies.
     Shared by the child (its exit code) and the parent (the outcome record), so both read the same evidence the same
     way. #187's mock guarantees kept on merging: a provider error anywhere in the reply (the top level, a choice, or
-    finish_reason "error": reply_error, the transport's provider_error; the coordinator on 5ae13ae) is never a
-    terminal class; a reply naming another model than the decision's (model), with more than one choice, or without a
-    finish_reason is "unverified", never "completed"."""
+    finish_reason "error": also reply_error, the transport's provider_error; the coordinator on 5ae13ae) is never a
+    terminal class, and a complete reply naming another model than the decision's (model) is "unverified", never
+    "completed"."""
     if meta.get("error") is not None:
         return None, f"no complete response: {meta['error']}"
     status, declared = meta.get("status"), meta.get("content-length")
@@ -1603,27 +1650,32 @@ def classify(meta: dict, data: bytes, model: str | None = None):
         return None, f"a truncated or unframed response ({len(data)} bytes of {declared})"
     try:
         reply = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):  # nesting past the decoder's limit is malformed too
         return None, "a malformed response body"
     if not isinstance(reply, dict) or "error" in reply or reply_error(reply):
         return None, "a 200 response carrying an error (its execution is not known to have ended)"
+    choices = reply.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:  # exactly one choice (the coordinator on 31ce96a)
+        return None, "not a chat completion with exactly one choice"
+    choice = choices[0]
+    if not isinstance(choice, dict) or "error" in choice:  # an error inside the choice is a provider error too
+        return None, "a 200 response whose choice carries an error (its execution is not known to have ended)"
     try:
-        choice = reply["choices"][0]
-        content, finish = choice["message"]["content"], choice.get("finish_reason")
-    except (KeyError, IndexError, TypeError, AttributeError):
+        content, finish = choice["message"]["content"], choice.get("finish_reason", "stop")  # absent: as "stop"
+    except (KeyError, TypeError, AttributeError):
         return None, "not a chat completion"
+    if finish is None:  # an explicit null is not an absent field (GPT on 31ce96a, F3)
+        return None, "a choice with an explicit null finish_reason"
     if not isinstance(content, str):
         return None, "not a chat completion"
-    if finish not in (None, "stop", "length"):
+    if finish == "error":
+        return None, "a choice that ended in an error (finish_reason error)"
+    if finish not in ("stop", "length"):
         return None, f"an unrecognised finish_reason {str(finish)[:40]!r}"
     if model is not None and reply.get("model") != model:
         return "unverified", "a complete response from another model than the decision's"
-    if len(reply["choices"]) != 1:
-        return "unverified", "a complete response with more than one choice"
     if finish == "length":
         return "length", "a valid completion cut at its token limit"
-    if finish is None:
-        return "unverified", "a complete response without a finish_reason"
     if reply.get("mock") is not True:
         return "unverified", "a complete response that fails local verification (not marked MOCK)"
     return "completed", "a complete response, marked MOCK"
@@ -1789,10 +1841,13 @@ def send_child(argv) -> int:
             except OSError:
                 pass
             return CLOSED_BEFORE_SEND if _close_consumed(auth_path) else REFUSED
-        # the evidence first, flushed with its directory; the parent records the outcome from it (#185's job identity)
+        # the evidence first, flushed with its directory, then its completion signal (the record's sha256), flushed
+        # again: the parent records the outcome only from a signalled record (#185's job identity, EVIDENCE_FILE)
         record = _real_record_bytes(r)
         try:
             _write_private(response, record)
+            _sync_dir(response.parent)
+            _write_private(response.parent / EVIDENCE_FILE, json.dumps({"response-sha256": _sha(record)}).encode("utf-8"))
             _sync_dir(response.parent)
         except OSError:
             return SEND_UNRESOLVED
@@ -1814,13 +1869,17 @@ def send_child(argv) -> int:
         meta["error"] = f"{type(exc).__name__}: {exc}"[:REFUSAL_REASON_MAX]
     meta["received"], meta["sha256"] = len(data), _sha(data)
     cls, _ = classify(meta, data, dec["profile-model"])
-    try:  # the evidence first, flushed with its directory; the parent records the outcome from it (Job identity)
+    try:  # the evidence first, flushed with its directory, then its completion signal (Job identity, EVIDENCE_FILE)
+        meta_bytes = json.dumps(meta).encode("utf-8")
         _write_private(auth_path.parent / "response.json", data)
-        _write_private(auth_path.parent / META_FILE, json.dumps(meta).encode("utf-8"))
+        _write_private(auth_path.parent / META_FILE, meta_bytes)
+        _sync_dir(auth_path.parent)
+        _write_private(auth_path.parent / EVIDENCE_FILE,
+                       json.dumps({"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}).encode("utf-8"))
         _sync_dir(auth_path.parent)
     except OSError:
         return SEND_UNRESOLVED
-    return 0 if cls == "completed" else RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
+    return child_exit(cls)
 
 
 def _real_record_bytes(r: dict) -> bytes:
@@ -1959,11 +2018,17 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         return rc or SEND_UNRESOLVED
     try:
         data = _read_private(auth.parent / "response.json", RESPONSE_MAX_BYTES + 1)
-        meta = json.loads(_read_private(auth.parent / META_FILE, 64 * 1024).decode("utf-8"))
+        meta_bytes = _read_private(auth.parent / META_FILE, 64 * 1024)
+        if not os.path.lexists(auth.parent / EVIDENCE_FILE):
+            raise ValueError("the child did not finish publishing it (no completion signal)")
+        signal = json.loads(_read_private(auth.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+        if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
+            raise ValueError("the response files do not match the child's completion signal")
+        meta = json.loads(meta_bytes.decode("utf-8"))
         if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
             raise ValueError("the response does not match its metadata")
         cls, why = classify(meta, data, dec["profile-model"])
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         cls, why = None, f"no readable response artifact ({exc})"
     if cls is not None:
         try:
@@ -2235,6 +2300,14 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
     unknown = None
     if outcome is not None:
         cls, why, status, rid, cost = classify_real(r, dec)
+        try:  # only a record the child signalled complete (EVIDENCE_FILE: flushed with its directory) is evidence
+            if not os.path.lexists(response.parent / EVIDENCE_FILE):
+                raise ValueError("the child did not finish publishing its record (no completion signal)")
+            signal = json.loads(_read_private(response.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+            if signal != {"response-sha256": _sha(raw)}:
+                raise ValueError("the record does not match the child's completion signal")
+        except (OSError, ValueError, RecursionError) as exc:
+            cls, why = None, f"no signalled record ({exc})"
         if cls is not None:
             generation, nonce, h, auth_sha = outcome
             try:
@@ -2273,6 +2346,9 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
     # identity, and the call settled in the spend ledger
     ok = (settled and not errored and r["status"] == 200 and identity
           and success_content(r.get("response")) is not None)
+    # never a success, nor a bundle apply_files.py could take, without the dispatch's durable outcome record: the task
+    # stays blocked, and the reply stays in response.json for recovery by hand (#185's job identity)
+    ok = ok and unknown is None
     bundle = None
     if ok and dec is not None:
         bundle, why = _publish_bundle(response.parent, dec, content.encode("utf-8", "replace"))

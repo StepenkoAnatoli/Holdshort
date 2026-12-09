@@ -630,27 +630,27 @@ opt-in OpenRouter real mode described below.
   outcome records stay as the history.
   - Terminal outcomes (`outcome <nonce> <decision> <task id> <class> <http
     status> <response sha256> <length> <request id> <cost>` in
-    `<ledger>.auth`, appended and flushed under both locks, never removed):
+    `<ledger>.auth`, appended and flushed under both locks, never removed;
+    it counts only once its commit marker `committed <nonce>` follows it,
+    appended after the outcome's own flush succeeded, because a line whose
+    flush failed can stay visible and a later flush that succeeds proves
+    nothing (Linux "fsyncgate"); an outcome without its marker leaves the
+    dispatch unresolved for manual recovery):
     `closed` (the authorization closed for good before any request: by the
     child that used it and refused, or by the parent for one no child used),
     `completed` (HTTP 200, the whole body, a valid chat completion, marked
     MOCK), `unverified` (the same, failing that local verification) and
     `length` (a valid completion cut at its token limit). Mock mode records
-    no request id or cost (`-`). In mock mode a reply that names another
-    model than the decision's, has more than one choice or has no
-    finish_reason is `unverified`, and a provider error anywhere in it (the
-    top level, a choice, or finish_reason `error`) leaves it unresolved.
-  - finish_reason is a closed set in mock mode: `stop` is a completion
-    (`completed` or `unverified`), absent is `unverified`, `length` is
-    `length`, and every other value (`content_filter`, `tool_calls`,
-    anything unknown) leaves the dispatch unresolved.
-  - Design choices for review (#187, not owner decisions): an absent
-    finish_reason is `unverified` in mock mode (#185 counted it a
-    completion; #187 never let a reply without one be a success); in real
-    mode `content_filter` is `unverified` (the provider ended the
-    generation: terminal, repair-eligible), where #185's mock set leaves it
-    unresolved; only a 429 rejection is repair-eligible; `length` is
-    repair-eligible (#185's own choice).
+    no request id or cost (`-`).
+  - A completion has exactly one choice, and neither the reply nor its
+    choice carries an `error`; anything else (no choices, two, an error at
+    either level) leaves the dispatch unresolved. finish_reason is a closed
+    set: `stop` or absent is a completion (`completed` or `unverified`),
+    `length` is `length`, and every other value (an explicit `null`,
+    `error`, `content_filter`, `tool_calls`, anything unknown) leaves the
+    dispatch unresolved, as does a body nested past the JSON decoder's limit.
+    In mock mode a complete reply naming another model than the decision's
+    is `unverified` (#187).
   - Real mode (`--real-openrouter`, #187) classifies the provider's reply
     from the child's record, the same way in the child (its exit code) and
     the parent (the outcome record):
@@ -677,12 +677,21 @@ opt-in OpenRouter real mode described below.
       error, 408, every 5xx (502, 503 and 504 included), a truncated,
       malformed or dropped body, a timeout or lost connection, an
       unrecognised finish, or a record that cannot be read.
+    - The child writes its record (`response.json`), flushes it with its
+      directory, then writes its completion signal (`response-evidence.json`,
+      the record's sha256) and flushes again, as in mock mode; the parent
+      records an outcome only when that signal is there and matches.
     - The outcome record carries the HTTP status, the sha256 and length of
       the child's `response.json`, the reply's generation id when it is a
       short plain token, and the cost in microdollars only when complete
       usage proved it; otherwise `-`, and the spend ledger keeps its
       conservative settlement (an error is never read as a cost of zero).
       The parent records the outcome before publishing anything.
+  - Design choices for review (#187, not owner decisions): in real mode
+    `content_filter` is `unverified` (the provider ended the generation:
+    terminal, repair-eligible), where mock mode leaves it unresolved; only
+    a 429 rejection is repair-eligible; `length` is repair-eligible (#185's
+    own choice).
   - Everything else leaves the dispatch unresolved and its task id blocked:
     a lost connection, a timeout, a killed child, a truncated or malformed
     body, a 200 carrying an error, any other status (502 and 504 included),
@@ -693,9 +702,12 @@ opt-in OpenRouter real mode described below.
   - Order: the child sends only after the reservation, issuance and its
     own consumption are durable; it writes the response and its metadata
     (`response.json`, `response-meta.json`), each flushed, then the
-    directory; the parent re-reads both, checks them against each other,
-    classifies the response as the child did, and appends the outcome under
-    both locks. A parent that stops after the response is saved and before
+    directory, and only then its completion signal
+    (`response-evidence.json`, both files' sha256), flushed with the
+    directory; the parent requires that signal and its digests, re-reads
+    both files, checks them against each other, classifies the response as
+    the child did, and appends the outcome under both locks. Files that look
+    complete without the signal record nothing. A parent that stops after the response is saved and before
     the record is durable leaves the task blocked: recovery may reconcile it
     by hand, never by sending again.
   - Repairs: after a `closed`, `unverified` or `length` outcome one repair

@@ -5231,6 +5231,35 @@ class Coord26_RealOutcomes(Base):
                 o = self.outcomes()
                 self.assertEqual([(x[4], x[9]) for x in o], [(cls, "-")], o)
 
+    def test_the_parent_records_only_after_the_childs_completion_signal(self):
+        # #185 (GPT on 31ce96a, F2), real mode too: the child writes its record, flushes it with its directory, then
+        # its completion signal (response-evidence.json, the record's sha256); without that signal the parent records
+        # no outcome and the task stays blocked
+        self.fresh()
+        rec = Recorder(payload=reply())
+        rc, child, dec, D, OR = self.run_one(rec)
+        self.assertEqual((rc, child), (0, 0), self.out)
+        priv = sorted((self.dir / "state").glob("dispatch-*"))[-1]
+        signal = json.loads((priv / D.EVIDENCE_FILE).read_text())
+        self.assertEqual(signal, {"response-sha256": hashlib.sha256((priv / "response.json").read_bytes()).hexdigest()})
+        self.fresh()
+        rec = Recorder(payload=reply())
+
+        def no_signal(D, OR):
+            real = D._write_private
+
+            def write(path, data):
+                if Path(path).name == D.EVIDENCE_FILE:
+                    raise OSError(28, "No space left on device")
+                return real(path, data)
+            D._write_private = write
+        rc, child, dec, D, OR = self.run_one(rec, prepare=no_signal)
+        self.assertEqual((child, len(rec.calls)), (D.SEND_UNRESOLVED, 1), self.out)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(self.outcomes(), [])
+        self.assertIn("outcome is unknown", self.out)
+        self.assertNotIn("Apply with:", self.out)  # never a success without the outcome record
+
     def test_the_request_id_is_kept_only_when_it_is_a_short_plain_token(self):
         for rid, want in (("gen-1712345678-AbCdEf", "gen-1712345678-AbCdEf"), ("gen with space", "-"),
                           ("x" * 129, "-"), ("", "-")):
