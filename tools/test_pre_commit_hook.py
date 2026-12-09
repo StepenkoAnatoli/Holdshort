@@ -73,7 +73,8 @@ contents = {{}}
 for p in sorted(pathlib.Path(".").rglob("*")):
     if p.parts[0] == ".git" or not p.is_file():
         continue
-    contents[p.as_posix()] = p.read_text(encoding="utf-8")
+    # bytes, decoded leniently: a stray binary file shows as an extra entry, not a crash
+    contents[p.as_posix()] = p.read_bytes().decode("utf-8", "replace")
 RECORD.write_text(json.dumps({{
     "cwd": os.getcwd(),
     "home": os.environ.get("HOME", ""),
@@ -115,8 +116,12 @@ class Scratch:
         # No git variable of the caller reaches the scratch's git: under the gate this test
         # itself runs below a hook, and git's own hook variables would redirect it.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        # The hook sets HOME to the gate's checkout, and macOS's own python3 (Xcode's) writes
+        # bytecode under ~/Library/Caches/com.apple.python: the stub gate would find its own
+        # .pyc files in the checkout it is checking. The stub writes no bytecode.
         self.env.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1",
-                        GIT_EDITOR="true", HOME=str(root / "home"), TMPDIR=str(self.tmpdir))
+                        GIT_EDITOR="true", HOME=str(root / "home"), TMPDIR=str(self.tmpdir),
+                        PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Committer")
         self.git("config", "user.email", "committer@example.invalid")
