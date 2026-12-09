@@ -5035,6 +5035,74 @@ sys.exit(d.main(rest))
         self.assertEqual(v.outcomes, {self.hash_of(first): "closed"})
         self.assertEqual(self.mock.requests(), [])
 
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q56_a_committed_outcome_is_reported_with_the_ledgers_own_admission_verdict(self):
+        # GPT on ee48513, F2: after a marker-flush error the parent said the task "is admitted again" whenever the
+        # outcome was committed, but the job checks also count the repair allowance: an unverified first send and an
+        # unverified repair leave the task refused, whatever the parent printed
+        from unittest import mock
+        self.ledger = self.dir / "q56-ledger.txt"
+        url, posts, _ = self.outcome_server("unmarked", "unmarked")
+        brief = self.fix / "brief-general.json"
+        first, policy = self.repair_decision(brief, "q56-original")
+        p = self.run_dispatch(brief, first, policy, url, "q56-state")
+        self.assertEqual(p.returncode, 4, p.stdout + p.stderr)  # unverified, recorded
+        second, policy2 = self.repair_decision(brief, "q56-repair")
+        D = _load(DISPATCH, "grok_dispatch_q56")
+        real = D._append_line
+
+        def marker_flush_fails(path, line, fd):
+            if line.startswith("committed "):
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        args = ["--brief", str(brief), "--policy", str(policy2), "--decision", str(second), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])
+        self.assertFalse(t.is_alive())
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(len(posts()), 2)
+        self.assertEqual(self.ledger_view().outcomes, {self.hash_of(first): "unverified",
+                                                       self.hash_of(second): "unverified"})
+        self.assertIn("the ledger now records it as unverified", out)
+        self.assertNotIn("is admitted again", out)
+        self.assertIn("is not admitted again: task general-task has used its repair allowance", out)
+        third, policy3 = self.repair_decision(brief, "q56-third")  # as printed: refused, from a fresh state dir too
+        p = self.run_dispatch(brief, third, policy3, url, "q56-fresh-state")
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("has used its repair allowance", p.stdout)
+        self.assertEqual(len(posts()), 2)
+
+        # the pair cannot be read again after the failure: the report claims neither a resolution nor an unresolved
+        # task, and says to check the ledger
+        self.ledger = self.dir / "q56-unreadable-ledger.txt"
+        url, posts, _ = self.outcome_server("mock")
+        first, policy = self.repair_decision(brief, "q56-unreadable")
+        D = _load(DISPATCH, "grok_dispatch_q56_unreadable")
+        real_append, real_read = D._append_line, D._read_pair
+        failed = []
+
+        def marker_fails(path, line, fd):
+            if line.startswith("committed "):
+                failed.append(line)
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real_append(path, line, fd)
+
+        def read_pair(*a, **k):
+            if failed:
+                raise OSError(5, "Input/output error (read)")
+            return real_read(*a, **k)
+        args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-unreadable-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_fails),
+                                               mock.patch.object(D, "_read_pair", read_pair)])
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("stays unresolved", out)
+        self.assertNotIn("is admitted again", out)
+        self.assertIn("the ledger cannot be read again", out)
+        self.assertIn("check the ledger before any retry", out)
+
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
     setattr(GptRound1, _name, None)

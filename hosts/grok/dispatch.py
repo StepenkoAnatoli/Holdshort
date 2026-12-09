@@ -1166,19 +1166,43 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
     return None
 
 
-def _ledger_outcome(ledger: Path, generation: str, nonce: str):
-    """What the pair now records for nonce, read under both locks: (class or None, committed, consumed), or None when
-    the pair cannot be read or is no longer this generation's."""
+def _ledger_state(ledger: Path, generation: str, nonce: str, task: str):
+    """What the pair now holds for nonce and its task, read in one snapshot under both locks: a namespace (cls: the
+    nonce's outcome class or None; committed; consumed; blocked: why the job checks (_job_problem) would refuse a fresh
+    decision for task, or None), or None when the pair cannot be read or is no longer this generation's. The job checks
+    are not the whole admission: a fresh decision's reservation still checks its room and the rest (GPT on ee48513,
+    F2: a committed outcome does not by itself admit the task; the repair allowance may be used)."""
     auth_path = _auth_ledger(ledger)
     try:
         with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
             pair = _read_pair(ledger, ledger_fd, auth_fd)
+            if pair is None or pair.generation != generation:
+                return None
+            o = pair.outcomes.get(nonce)
+            return types.SimpleNamespace(cls=o.cls if o else None, committed=nonce in pair.committed,
+                                         consumed=nonce in pair.consumed, blocked=_job_problem(pair, task, ledger))
     except OSError:
         return None
-    if pair is None or pair.generation != generation:
+
+
+def _recorded_report(rc: int, task: str, what: str, exc: Exception, st) -> str | None:
+    """The report after recording what (the dispatch's outcome) failed partway with exc, from st, a _ledger_state read
+    after the failure: what the ledger holds and what its job checks say, never what it should hold. None when the
+    pair holds no committed outcome for it (the caller reports the dispatch as unresolved)."""
+    if st is None:
+        return (f"Supervised send failed: rc={rc}; {what} could not be recorded ({exc}), and the ledger cannot be read "
+                f"again: whether task {task} is resolved is not known; check the ledger before any retry (see "
+                "hosts/grok/README.md)")
+    if not st.committed:
         return None
-    o = pair.outcomes.get(nonce)
-    return (o.cls if o else None, nonce in pair.committed, nonce in pair.consumed)
+    how = ("" if st.cls != "closed" else
+           " (closed before any request by the child that used the authorization)" if st.consumed else
+           " (closed: no child used the authorization, no request sent)")
+    admission = (f"passes the ledger's job checks for a fresh decision (its reservation still checks the rest)"
+                 if st.blocked is None else f"is not admitted again: {st.blocked}")
+    return (f"Supervised send failed: rc={rc}; {what} was written but a flush or the lock release failed ({exc}): the "
+            f"ledger now records it as {st.cls}{how}; task {task} {admission}; a crash may still remove that record's "
+            "commit marker, which would block the task (check the ledger)")
 
 
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
@@ -1541,8 +1565,8 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         # a closure is committed only before any request: by the parent for an unconsumed authorization, or by the
         # consuming child when it refused before sending. The consumption tells them apart, also when that child
         # stopped before its refusal note (GPT on bd4bff0, F10)
-        held = _ledger_outcome(args.ledger, generation, nonce)
-        if held is not None and held[2]:
+        held = _ledger_state(args.ledger, generation, nonce, task)
+        if held is not None and held.consumed:
             print(f"Supervised send failed: rc={rc}; the child that used the authorization closed it before sending "
                   "(it left no refusal note): no request sent")
         elif held is not None:
@@ -1562,17 +1586,13 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                                    str(len(data))):
                 cls, why = None, "the ledger holds another outcome for this authorization"
         except OSError as exc:
-            # a write or flush failed partway: say what the ledger now holds, read again under its locks, never what
-            # it should hold (GPT on bd4bff0, F6: a marker written whose flush failed still admits the task)
-            held = _ledger_outcome(args.ledger, generation, nonce)
-            if held is not None and held[1]:
-                print(shown(f"Supervised send failed: rc={rc}; its outcome was written but a flush failed ({exc}): the "
-                            f"ledger now records it as {held[0]}, so task {task} is admitted again; a crash may still "
-                            "remove that record's commit marker, which would block the task again (check the ledger)"))
+            # a write, flush or lock release failed partway: say what the ledger now holds and what its job checks
+            # say, from one snapshot read again under its locks (GPT on bd4bff0, F6; on ee48513, F2)
+            report = _recorded_report(rc, task, "its outcome", exc, _ledger_state(args.ledger, generation, nonce, task))
+            if report is not None:
+                print(shown(report))
                 return rc or SEND_UNRESOLVED
-            cls, why = None, (f"its outcome could not be recorded ({exc})" if held is not None else
-                              f"its outcome could not be recorded ({exc}), and the ledger cannot be read again: check "
-                              "it before any retry")
+            cls, why = None, f"its outcome could not be recorded ({exc})"
     if cls is None:
         print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown ({why}): the request may have reached "
                     f"the endpoint. Task {task} stays unresolved in this ledger pair: no retry or repair is admitted "

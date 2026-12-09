@@ -302,7 +302,12 @@ supervision. It does not call the xAI API and does not perform live routing.
     a response artifact that cannot be read, or a completion record that
     could not be written. The parent then reports
     `Supervised send failed: rc=…; the outcome is unknown …`, never that
-    nothing was sent.
+    nothing was sent. When recording fails partway (a flush or the lock
+    release), the parent reads the pair again under both locks and reports,
+    from that one snapshot, what it holds and whether the job checks (an
+    unresolved dispatch, the repair allowance) would refuse a fresh
+    decision; a pair it cannot read again is reported as such, neither
+    resolved nor unresolved.
   - Order: the child sends only after the reservation, issuance and its
     own consumption are durable; it writes the response and its metadata
     (`response.json`, `response-meta.json`), each flushed, then the
