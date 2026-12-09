@@ -554,13 +554,13 @@ def readback_gets(api: FakeApi, head: str) -> int:
     return count
 
 
-def run_probe_clocked(api: FakeApi) -> tuple[sc.StrictCanary, int, SleepClock]:
+def run_probe_clocked(api: FakeApi, poll_timeout: float = 6.0) -> tuple[sc.StrictCanary, int, SleepClock]:
     clock = SleepClock()
     canary = sc.StrictCanary(
         api,
         REPO,
         run_id="test-run",
-        poll_timeout=6.0,
+        poll_timeout=poll_timeout,
         poll_interval=1.0,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
@@ -630,17 +630,18 @@ class CheckRunReadBack(unittest.TestCase):
         self.assertEqual((readback_gets(api, HEAD1), readback_gets(api, HEAD2)), (1, 1))
 
     def test_non_200_read_back_still_fails_at_once(self):
+        # A 4xx is an answer and fails at once; a 5xx is retried (ReadRetry).
         class FailingList(FakeApi):
             def call(self, method, path, body=None):
                 if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
                     self.calls.append((method, path, body))
-                    return 502, {}
+                    return 422, {}
                 return super().call(method, path, body)
 
         api = FailingList()
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
-        self.assertIn(f"GET commits/{HEAD1[:7]}/check-runs -> HTTP 502", canary.failure)
+        self.assertIn(f"GET commits/{HEAD1[:7]}/check-runs -> HTTP 422", canary.failure)
         self.assertEqual(len(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")), 1)
         self.assertEqual(clock.sleeps, [])
 
@@ -774,10 +775,10 @@ class ReviewRound1(unittest.TestCase):
         self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
 
     def test_f3_branch_ref_error_other_than_404_fails_at_once(self):
-        api = FakeApi(ref_lag=None, ref_lag_status=500)
+        api = FakeApi(ref_lag=None, ref_lag_status=422)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
-        self.assertIn("HTTP 500", canary.failure)
+        self.assertIn("HTTP 422", canary.failure)
         self.assertEqual(api.marker_ref_gets, 1)
         self.assertEqual(clock.sleeps, [])
 
@@ -857,13 +858,13 @@ class ReviewRound2(unittest.TestCase):
             def call(self, method, path, body=None):
                 if method == "GET" and "/git/ref/heads/" in path and not self.marker_written:
                     self.calls.append((method, path, body))
-                    return 502, {}
+                    return 422, {}
                 return super().call(method, path, body)
 
         api = Broken()
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
-        self.assertIn("HTTP 502", canary.failure)
+        self.assertIn("HTTP 422", canary.failure)
         self.assertEqual(api.marker_puts, 0)
         self.assertEqual(clock.sleeps, [])
 
@@ -1295,6 +1296,178 @@ class CannotProbeIsItsOwnVerdict(unittest.TestCase):
         run_probe(api)
         self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1,
                          "a blocked probe must not leave its throwaway branch behind")
+
+
+class FlakyReads(FakeApi):
+    """FakeApi whose GETs matching `needle` fail `failures` times first: with a
+    5xx status, or with TransportError when `failure` is "transport". None
+    means they never stop failing."""
+
+    def __init__(self, needle: str, failures: int | None, failure="transport", **kwargs):
+        super().__init__(**kwargs)
+        self.needle = needle
+        self.failures = failures
+        self.failure = failure
+        self.flaky_gets = 0
+
+    def call(self, method, path, body=None):
+        if method == "GET" and self.needle in path:
+            self.flaky_gets += 1
+            if self.failures is None or self.flaky_gets <= self.failures:
+                self.calls.append((method, path, body))
+                if self.failure == "transport":
+                    raise sc.TransportError(f"GET {path}: RemoteDisconnected: closed")
+                return self.failure, {"message": "Server Error"}
+        return super().call(method, path, body)
+
+
+class ReadRetry(unittest.TestCase):
+    """Run 48322412573 (2026-12-09, attempt 1) ended with exit 1 on one
+    `GET commits/<sha>/check-runs -> HTTP 500`: a GitHub blip read as a
+    protection failure. Every read is now retried on a 5xx or a transport
+    failure, READ_ATTEMPTS tries in all with READ_RETRY_DELAYS between them,
+    and a read that never succeeds exits 3 (cannot probe). Writes, and the
+    merge attempt above all, are never retried."""
+
+    READS = (
+        ("commits/main", "/commits/main"),
+        ("history", "/commits?sha=main"),
+        ("branch ref", "/git/ref/heads/"),
+        ("compare", "/compare/"),
+        ("check-runs read-back", f"/commits/{HEAD1}/check-runs"),
+        ("pull request state", "/pulls/99"),
+    )
+
+    def test_each_read_survives_transient_failures(self):
+        for label, needle in self.READS:
+            for failure in ("transport", 500, 502, 503):
+                with self.subTest(read=label, failure=failure):
+                    api = FlakyReads(needle, sc.READ_ATTEMPTS - 1, failure)
+                    # Retry delays are time spent waiting: a timeout above their
+                    # sum leaves the poll room to go on after the read succeeds.
+                    canary, code, clock = run_probe_clocked(
+                        api, poll_timeout=sum(sc.READ_RETRY_DELAYS) + 6.0)
+                    self.assertEqual(code, 0, canary.failure)
+                    self.assertGreaterEqual(api.flaky_gets, sc.READ_ATTEMPTS)
+                    self.assertEqual(
+                        [s for s in clock.sleeps if s in sc.READ_RETRY_DELAYS][:sc.READ_ATTEMPTS - 1],
+                        list(sc.READ_RETRY_DELAYS),
+                    )
+
+    def test_each_read_that_never_succeeds_exits_three(self):
+        for label, needle in self.READS:
+            for failure in ("transport", 500):
+                with self.subTest(read=label, failure=failure):
+                    api = FlakyReads(needle, None, failure)
+                    canary, code = run_probe(api)
+                    self.assertEqual(code, 3, canary.failure)
+                    self.assertTrue(canary.blocked)
+                    self.assertTrue(canary.unavailable)
+                    self.assertIn("GitHub unavailable", canary.failure)
+                    self.assertIn(f"all {sc.READ_ATTEMPTS} tries", canary.failure)
+                    self.assertEqual(api.flaky_gets, sc.READ_ATTEMPTS, "bounded: no more tries")
+                    self.assertEqual(api.calls_matching("PUT", "/merge"), [])
+
+    def test_the_run_48322412573_failure_now_exits_three(self):
+        # Exactly the observed case: the pre-merge read-back answering HTTP 500.
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", None, 500)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3)
+        self.assertIn("last: HTTP 500", canary.failure)
+        report = sc.render(canary)
+        self.assertIn("CANNOT PROBE (exit 3)", report)
+        self.assertIn("answers from GitHub", report)
+        self.assertNotIn("strict-canary: FAIL", report)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1, "cleanup still runs")
+
+    def test_a_single_500_on_the_read_back_passes(self):
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", 1, 500)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(clock.sleeps[0], sc.READ_RETRY_DELAYS[0])
+
+    def test_a_4xx_read_is_not_retried(self):
+        api = FlakyReads("/compare/", None, 404)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.flaky_gets, 1)
+        self.assertIn("HTTP 404", canary.failure)
+
+    def test_the_merge_attempt_is_never_retried(self):
+        for status in (500, 502, 503):
+            with self.subTest(status=status):
+                api = FakeApi(merge_status=status)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertFalse(canary.blocked)
+                self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+                self.assertIn(f"HTTP {status}", canary.failure)
+                self.assertIn(str(sc.MERGE_REFUSED_STATUS), canary.failure)
+
+        class MergeLost(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PUT merge: timed out")
+                return super().call(method, path, body)
+
+        api = MergeLost()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1, "a merge with no answer is not 'cannot probe'")
+        self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+
+    def test_an_accepted_merge_still_fails_after_a_retried_read(self):
+        api = FlakyReads("/pulls/99", 2, 502, merge_status=200)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+
+    def test_writes_are_not_retried(self):
+        api = FakeApi(check_runs_status=502)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 1)
+        self.assertEqual(len(api.calls_matching("PUT", "/contents/")), 1)
+
+    def test_lost_create_lookup_retries_its_read(self):
+        api = FlakyReads("/pulls?", 2, 502, lose_response={"pulls": "transport"})
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.flaky_gets, 3)
+        self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_lost_create_lookup_that_never_answers_is_a_cleanup_failure(self):
+        api = FlakyReads("/pulls?", None, "transport", lose_response={"pulls": "transport"})
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.flaky_gets, sc.READ_ATTEMPTS)
+        self.assertTrue(canary.cleanup_failed)
+
+    def test_pending_work_lookup_failure_keeps_the_verdict(self):
+        # The positive control failed (refresh stays blocked); the diagnostic
+        # check-runs listing then fails too. That must stay a FAIL (exit 1),
+        # not turn into "GitHub unavailable".
+        class Diag(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/commits/{HEAD2}/check-runs":
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("GET check-runs: timed out")
+                return super().call(method, path, body)
+
+        api = Diag(refreshed_state="blocked")
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.blocked)
+        self.assertIn("check-runs lookup failed", canary.failure)
+        diagnostic = [c for c in api.calls if c[1] == f"/repos/{REPO}/commits/{HEAD2}/check-runs"]
+        self.assertEqual(len(diagnostic), sc.READ_ATTEMPTS)
+
+    def test_retry_schedule_is_bounded(self):
+        self.assertGreaterEqual(sc.READ_ATTEMPTS, 2)
+        self.assertEqual(len(sc.READ_RETRY_DELAYS), sc.READ_ATTEMPTS - 1)
+        self.assertTrue(all(0 < d <= 30 for d in sc.READ_RETRY_DELAYS))
 
 
 class _Response(io.BytesIO):

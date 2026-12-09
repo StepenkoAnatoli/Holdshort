@@ -73,6 +73,14 @@ Exit status
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
+   Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
+   is retried on a 5xx or a transport failure (no HTTP response at all), up to
+   READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
+   try fails too, the run stops as CANNOT PROBE (GitHub unavailable), because an
+   outage says nothing about branch protection (run 48322412573 ended with exit
+   1 on one `GET commits/<sha>/check-runs -> HTTP 500`). Writes are never
+   retried, and the merge attempt keeps its own rules: a 2xx is a regression and
+   only HTTP 405 is the refusal.
 
 Token
 -----
@@ -138,6 +146,16 @@ MERGE_REFUSED_STATUS = 405
 CHECK_RUN_PAGE_SIZE = 100
 CHECK_RUN_MAX_PAGES = 10
 
+#: Reads (GET) only: how many times one is tried when GitHub answers 5xx or no
+#: HTTP response arrives, and the seconds slept before each retry. A poll's
+#: deadline is checked between reads, not between tries, so the delays count
+#: as time waited and a read still being retried at the deadline can overrun it
+#: by at most their sum (17 s) plus the tries themselves (each under the client's
+#: 30 s socket timeout per blocking operation). Nothing that writes comes here.
+READ_ATTEMPTS = 4
+READ_RETRY_DELAYS = (2.0, 5.0, 10.0)
+assert len(READ_RETRY_DELAYS) == READ_ATTEMPTS - 1
+
 SYNTHETIC_DISCLOSURE = (
     "Synthetic check run created by tools/strict_canary.py. It is NOT gate "
     "evidence: it exists so this throwaway head carries a green required check, "
@@ -160,6 +178,16 @@ class EnvironmentBlocked(ProbeError):
     the run reports "cannot probe" instead of "protection regressed" or a plain
     failure: the remedy is configuration, and calling it anything else would
     either hide a real gap or cry wolf."""
+
+
+class GitHubUnavailable(EnvironmentBlocked):
+    """A read still failed with a 5xx, or with no HTTP response, after every
+    retry. GitHub did not answer, so the probe has no verdict: it exits 3
+    (cannot probe), not 1, and the remedy is to run it again later."""
+
+
+def _is_server_error(status: int) -> bool:
+    return 500 <= status <= 599
 
 
 def _decode(raw: bytes):
@@ -339,6 +367,7 @@ class StrictCanary:
         self.branch_create_unknown: str | None = None  # the base it was created from
         self.pr_create_unknown = False
         self.blocked = False
+        self.unavailable = False  # blocked because GitHub did not answer a read
 
     # ---------------------------------------------------------------- plumbing
 
@@ -357,11 +386,49 @@ class StrictCanary:
         """Sleep one poll interval, but never past the deadline."""
         self._sleep(max(0.0, min(self.poll_interval, deadline - self._monotonic())))
 
+    def _retrying_get(self, path: str) -> tuple[int, object]:
+        """GET `path`, trying again after a 5xx or a transport failure, at most
+        READ_ATTEMPTS times in all. Returns the first answer that is not a 5xx;
+        once the tries run out, returns the last 5xx or re-raises the last
+        TransportError. Only reads come through here: a GET changes nothing, so
+        asking again is safe, which is not true of any write."""
+        for attempt in range(READ_ATTEMPTS):
+            if attempt:
+                self._sleep(READ_RETRY_DELAYS[attempt - 1])
+            try:
+                status, payload = self.api.call("GET", path)
+            except TransportError:
+                if attempt == READ_ATTEMPTS - 1:
+                    raise
+                continue
+            if not _is_server_error(status) or attempt == READ_ATTEMPTS - 1:
+                return status, payload
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _get(self, path: str, what: str) -> tuple[int, object]:
+        """A probe read: retried as _retrying_get does, and when GitHub still has
+        not answered, GitHubUnavailable (exit 3) instead of a failed assertion
+        (exit 1). Any other status is returned for the caller to judge."""
+        try:
+            status, payload = self._retrying_get(path)
+        except TransportError as exc:
+            raise GitHubUnavailable(self._unavailable(what, str(exc))) from exc
+        if _is_server_error(status):
+            raise GitHubUnavailable(self._unavailable(what, f"HTTP {status}"))
+        return status, payload
+
+    @staticmethod
+    def _unavailable(what: str, last: str) -> str:
+        return (
+            f"GitHub unavailable: GET {what} failed on all {READ_ATTEMPTS} tries (last: {last}); "
+            "an outage is not a protection verdict — run the canary again once GitHub answers"
+        )
+
     def _wait_state(self, accept: set[str], what: str) -> str:
         deadline = self._monotonic() + self.poll_timeout
         last = "unknown"
         while True:
-            status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
+            status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
             self._require(status == 200, f"GET pulls/{self.pr} -> HTTP {status}")
             last = _field(pr, "mergeable_state") or "unknown"
             if last in accept:
@@ -377,6 +444,7 @@ class StrictCanary:
             self._probe()
         except EnvironmentBlocked as exc:
             self.blocked = True
+            self.unavailable = isinstance(exc, GitHubUnavailable)
             self._fail(str(exc))
         except (ProbeError, TransportError) as exc:
             self._fail(str(exc))
@@ -412,7 +480,7 @@ class StrictCanary:
         new_head = self._refresh()
         self._synthetic_green_check(new_head, "post-refresh")
         state = self._wait_state(set(STATE_MERGEABLE), "refreshed head")
-        status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
+        status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
         mergeable = _field(pr, "mergeable") if status == 200 else None
         self._require(
             state in STATE_MERGEABLE and mergeable is not False,
@@ -427,7 +495,12 @@ class StrictCanary:
         positive control says only which state came back, and the operator cannot
         tell a pending non-required check from a genuine block."""
         bits = []
-        status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{self.head}/check-runs")
+        # Only detail for a failure already found: a read that cannot be made
+        # is said so here and must not replace that verdict with exit 3.
+        try:
+            status, runs = self._retrying_get(f"/repos/{self.repo}/commits/{self.head}/check-runs")
+        except TransportError as exc:
+            return f"check-runs lookup failed: {exc}"
         if status == 200 and isinstance(runs, dict):
             entries = [
                 f"{run.get('name')}={run.get('status')}/{run.get('conclusion')}"
@@ -439,13 +512,13 @@ class StrictCanary:
         return "; ".join(bits)
 
     def _pick_base(self) -> tuple[str, str]:
-        status, tip_payload = self.api.call("GET", f"/repos/{self.repo}/commits/main")
+        status, tip_payload = self._get(f"/repos/{self.repo}/commits/main", "commits/main")
         self._require(status == 200, f"GET commits/main -> HTTP {status}")
         tip = _field(tip_payload, "sha")
         self._require(bool(tip), "commits/main returned no sha")
 
-        status, listing = self.api.call(
-            "GET", f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_DEPTH + 1}"
+        status, listing = self._get(
+            f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_DEPTH + 1}", "commits?sha=main"
         )
         self._require(status == 200, f"GET commits?sha=main -> HTTP {status}")
         self._require(
@@ -505,7 +578,7 @@ class StrictCanary:
         path = f"/repos/{self.repo}/git/ref/heads/{self.branch}"
         deadline = self._monotonic() + self.poll_timeout
         while True:
-            status, ref = self.api.call("GET", path)
+            status, ref = self._get(path, f"git/ref/heads/{self.branch}")
             self._require(status in (200, 404), f"GET git/ref/heads/{self.branch} -> HTTP {status}")
             seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
             if seen == expected or self._monotonic() >= deadline:
@@ -541,8 +614,8 @@ class StrictCanary:
     def _assert_behind(self, tip: str) -> None:
         # Compare the marker commit itself, not the branch name: the commit is
         # what the PUT returned and what the ref was just seen to point at.
-        status, compare = self.api.call(
-            "GET", f"/repos/{self.repo}/compare/main...{self.head}"
+        status, compare = self._get(
+            f"/repos/{self.repo}/compare/main...{self.head}", f"compare/main...{self.head[:7]}"
         )
         self._require(status == 200, f"GET compare/main...{self.head[:7]} -> HTTP {status}")
         behind = _field(compare, "behind_by", 0)
@@ -622,10 +695,10 @@ class StrictCanary:
         for page in range(1, CHECK_RUN_MAX_PAGES + 1):
             if page > 1 and self._monotonic() >= deadline:
                 return []
-            status, runs = self.api.call(
-                "GET",
+            status, runs = self._get(
                 f"/repos/{self.repo}/commits/{head}/check-runs?check_name={name}"
                 f"&filter=all&per_page={CHECK_RUN_PAGE_SIZE}&page={page}",
+                f"commits/{head[:7]}/check-runs",
             )
             self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
             green = [
@@ -729,7 +802,7 @@ class StrictCanary:
         deadline = self._monotonic() + self.poll_timeout
         new_head = self.head
         while new_head == self.head:
-            get_status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
+            get_status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
             self._require(get_status == 200, f"GET pulls/{self.pr} -> HTTP {get_status}")
             new_head = _field(_field(pr, "head", {}) or {}, "sha") or self.head
             if new_head != self.head or self._monotonic() >= deadline:
@@ -753,7 +826,7 @@ class StrictCanary:
         the pull request only when it is open with this run's head, base and
         title. Anything else at those names is left in place and reported."""
         if self.branch_create_unknown and not self.branch_created:
-            status, ref = self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
+            status, ref = self._quiet_get(f"/repos/{self.repo}/git/ref/heads/{self.branch}")
             seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
             if status == 200 and seen == self.branch_create_unknown:
                 self.branch_created = True
@@ -771,7 +844,7 @@ class StrictCanary:
         if self.pr_create_unknown and self.pr is None:
             owner = self.repo.split("/", 1)[0]
             head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
-            status, pulls = self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+            status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
             ours = [
                 pull for pull in (pulls if status == 200 and isinstance(pulls, list) else [])
                 if isinstance(pull, dict)
@@ -813,6 +886,16 @@ class StrictCanary:
                     "head with a green check must not be left behind"
                 )
 
+    def _quiet_get(self, path: str) -> tuple[int, object]:
+        """A cleanup lookup: retried as any read is, then judged by the caller
+        (an unanswered lookup is a cleanup failure, since something may be left
+        behind). A transport failure that outlasts the retries reads as status 0."""
+        try:
+            return self._retrying_get(path)
+        except TransportError as exc:
+            self.cleanup_failed = True
+            return 0, {"message": str(exc)}
+
     def _quiet(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         try:
             return self.api.call(method, path, body)
@@ -836,7 +919,10 @@ def render(canary: StrictCanary) -> str:
         lines.append("strict-canary: PASS — stale head refused, refreshed head mergeable")
     elif canary.blocked:
         lines.append(f"strict-canary: CANNOT PROBE (exit 3) — {canary.failure}")
-        lines.append("  Layer 3 is unproven until this is fixed; that is a gap, not a pass.")
+        if canary.unavailable:
+            lines.append("  Layer 3 is unproven until a run gets answers from GitHub; that is a gap, not a pass.")
+        else:
+            lines.append("  Layer 3 is unproven until this is fixed; that is a gap, not a pass.")
     else:
         lines.append(f"strict-canary: FAIL — {canary.failure}")
     return "\n".join(lines)
