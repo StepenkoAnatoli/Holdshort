@@ -5864,7 +5864,7 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
         # the witness: this dispatch's directory holds B's exact record and signal, which A never produced (A sent
         # nothing)
         priv = next((self.dir / "state").rglob("auth.json")).parent
-        self.assertEqual({n: (priv / n).read_bytes() for n in theirs}, theirs)
+        self.assertEqual({n: (priv / n).read_bytes() if (priv / n).is_file() else None for n in theirs}, theirs)
         self.assertEqual(rec.calls, [])
         self.assertNotEqual(rc, 0, self.out)
         self.assertEqual(self.outcomes(), [], "another dispatch's record was recorded as this one's outcome")

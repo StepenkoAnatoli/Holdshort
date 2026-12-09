@@ -3,6 +3,15 @@
 real function) that still fires the fault's marker. Every row must turn its tests red; a green row is a fault whose
 tests do not witness it. Exit 0 when all are red.
 
+Red means an assertion failed, nothing else (#185 round 20, F5): each run loads exactly the named tests (an unmatched id
+is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
+import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. The unmutated
+file is run the same way first and must pass every named test.
+
+Not rows, by design: the fake provider replies (Recorder, _http, _raw200) are the inputs under test, not faults (a
+real call would be a paid request); the os.fsync, os.open and os.replace spies in B1, C3 and Coord27 F3 observe and
+change nothing. No test in Coord26 to Coord31 pauses.
+
     python3 tools/grok_real_fault_mutants.py
 
 Writes tools/test_grok_review_fixes_mutant.py while it runs and removes it."""
@@ -99,27 +108,89 @@ def span(text, cls, name):
     return m, min(e.start() if e else cend, cend)
 
 
+RUNNER = r"""
+import importlib.util, json, sys, unittest
+path, ids = sys.argv[1], sys.argv[2:]
+out = {"unmatched": [], "run": 0, "skipped": 0, "failures": [], "errors": []}
+try:
+    spec = importlib.util.spec_from_file_location("mutant_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.argv = [path]
+    spec.loader.exec_module(module)
+except BaseException as exc:
+    out["errors"].append(["<import>", type(exc).__name__])
+    print("RESULT " + json.dumps(out)); sys.exit(0)
+suite = unittest.TestSuite()
+for tid in ids:
+    try:
+        loaded = unittest.defaultTestLoader.loadTestsFromName(tid, module)
+    except Exception:
+        out["unmatched"].append(tid)
+        continue
+    flat = list(loaded) if isinstance(loaded, unittest.TestSuite) else [loaded]
+    if any(type(t).__name__ == "_FailedTest" for t in flat):  # the loader's stand-in for a name it did not find
+        out["unmatched"].append(tid)
+        continue
+    suite.addTest(loaded)
+result = unittest.TestResult()
+suite.run(result)
+out["run"], out["skipped"] = result.testsRun, len(result.skipped)
+out["failures"] = [[t.id(), "AssertionError"] for t, _ in result.failures]
+out["errors"] = [[t.id(), tb.strip().splitlines()[-1][:120]] for t, tb in result.errors]
+print("RESULT " + json.dumps(out))
+"""
+
+
+def run(path, cls, tests):
+    """The named tests' result, or None and why it is no valid run."""
+    import json
+    ids = [f"{cls}.{t}" for t in tests]
+    try:
+        r = subprocess.run([sys.executable, "-c", RUNNER, path, *ids], cwd=ROOT, capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}, timeout=900)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    lines = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")]
+    if not lines:
+        return None, f"no result (exit {r.returncode}): {r.stderr.strip().splitlines()[-1:] or ''}"
+    res = json.loads(lines[-1][7:])
+    if res["unmatched"]:
+        return None, f"unmatched ids {res['unmatched']}"
+    if res["run"] != len(ids) or res["skipped"]:
+        return None, f"ran {res['run']} of {len(ids)}, {res['skipped']} skipped"
+    if res["errors"]:
+        return None, f"errors, not assertions: {res['errors']}"
+    return res, None
+
+
 src = open(SRC).read()
 bad = 0
 for rid, cls, where, tests, act, mutant in ROWS:
+    base, why = run(SRC, cls, tests)
+    if why or base["failures"]:
+        print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
+        bad += 1
+        continue
     a, b = span(src, cls, where)
     body = src[a:b]
     if body.count(act) != 1:
-        print(f"{rid}: ACT NOT FOUND ONCE ({body.count(act)})")
+        print(f"INVALID {rid}: act not found once ({body.count(act)})")
         bad += 1
         continue
     body = body.replace(act, mutant)
     if "real_chat" in mutant:  # the stub replaced OR.chat: keep the real one to delegate to
         body = body.replace("            OR.chat = chat", "            real_chat = OR.chat\n            OR.chat = chat", 1)
     open(MUT, "w").write(src[:a] + body + src[b:])
-    sel = [f"{cls}.{t}" for t in tests]
-    r = subprocess.run([sys.executable, MUT, *sel], cwd=ROOT, capture_output=True, text=True,
-                       env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}, timeout=900)
-    red = r.returncode != 0
-    last = [ln for ln in r.stderr.splitlines() if ln.startswith(("FAILED", "OK"))]
-    print(f"{'RED  ' if red else 'GREEN'} {rid}: {last[-1] if last else r.returncode}")
-    bad += not red
+    res, why = run(MUT, cls, tests)
+    if why:
+        print(f"INVALID {rid}: {why}")
+        bad += 1
+    elif not res["failures"]:
+        print(f"GREEN   {rid}: every named test passed with the act removed")
+        bad += 1
+    else:
+        print(f"RED     {rid}: {len(res['failures'])} assertion failure(s) in {len(tests)} test(s)")
 if os.path.exists(MUT):
     os.unlink(MUT)
-print("all mutants red" if not bad else f"{bad} mutant(s) not red")
+print(f"{len(ROWS)} rows: " + ("all red" if not bad else f"{bad} not red"))
 sys.exit(1 if bad else 0)
