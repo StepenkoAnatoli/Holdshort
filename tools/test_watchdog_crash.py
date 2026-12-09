@@ -1794,9 +1794,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         a named call, or the child ended by SIGSYS, a seccomp trap's); an inconclusive one (no acknowledgement, the
         budget spent, an unexpected exit, signal or answer) fails B3 and says what was seen (the owner's decision of
         2026-12-09, after a brainstorm with GPT). A child whose kill is refused, or not seen to take effect, or whose
-        wait answers a made-up ECHILD, may run on past this case: B3's runner, a subreaper while the case runs, gets
-        back what the case leaves running and kills and reaps it once case() returns (GPT's forty-first review; the
-        break test of e1f3223, H4; it ran on after B3 returned). A policy that ends its caller (SIGSYS from
+        wait answers a made-up ECHILD, may run on past this case: B3's reaper, a subreaper that starts the case as its
+        only child, gets back what the case leaves and ends and reaps it once the case ends (GPT's forty-first and
+        forty-ninth reviews; the break test of e1f3223, H4; it ran on after B3 returned). A policy that ends its caller (SIGSYS from
         SECCOMP_RET_TRAP, or a kill) on any other call this case makes ends the case too, as one on kill(2) does, and
         B3 fails (-31), never passes: waitid matched by its number alone, which the case first makes to see the
         control end (only a policy on waitid with P_ALL reaches the preflight, which asks that call in a child), and
@@ -2361,11 +2361,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
                     os.kill(asker, signal.SIGKILL)
                 except OSError as e:
                     return done(("inconclusive", f"{why}, and the kill of that child was refused ({e!r}): it may "
-                                                 "run on until B3's runner, a subreaper for this case, ends it"))
+                                                 "run on until B3's reaper, a subreaper for this case, ends it"))
                 status = ended_by(limit)
                 if status is None:
                     return done(("inconclusive", f"{why}, and that child was not seen to end within {limit} s of "
-                                                 "SIGKILL: it may run on until B3's runner, a subreaper for this "
+                                                 "SIGKILL: it may run on until B3's reaper, a subreaper for this "
                                                  "case, ends it"))
                 if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL:
                     return done(("inconclusive", why))
@@ -2379,14 +2379,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             return done(("inconclusive", f"how the child that was to ask waitid with P_ALL ended could not be seen "
                                          f"(its wait answered {e!r}: it is no longer this case's child, and its exit "
                                          "status is lost; if that answer was made up, it may run on until B3's "
-                                         "runner, a subreaper for this case, ends it)"))
+                                         "reaper, a subreaper for this case, ends it)"))
         except OSError as e:  # the wait for the asker refused: how it ends cannot be seen
             try:
                 os.kill(asker, signal.SIGKILL)
             except OSError:
                 pass
             return done(("unavailable", f"how the child that was to ask waitid with P_ALL ended could not be seen "
-                                        f"(its wait was refused: {e!r}): it may run on until B3's runner, a "
+                                        f"(its wait was refused: {e!r}): it may run on until B3's reaper, a "
                                         "subreaper for this case, ends it"))
         if os.WIFSIGNALED(status):  # at a call of its own: its closes, its fstat or waitid (it does not say which:
             # "waitid ... ended the child" named one it may not have reached, GPT's forty-fourth review); SIGSYS is a
@@ -2516,6 +2516,124 @@ REUSE = REUSE.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))
 # unshare is killed (case()'s timeout kills it), --kill-child makes the kernel SIGKILL that pid 1, and every process in
 # the namespace ends with it (GPT's fifth review of #179; B4 shows it). R7, R13 and R15 keep the older prefix.
 CASE_NS = ("unshare", "-rpf", "--mount-proc", "--kill-child=SIGKILL")
+
+# B3's reaper (GPT's forty-ninth review, F1 to F3): a process of its own, which B3's runner starts with -I (no site
+# hooks of the run's), that makes itself a subreaper and starts B3's case as its only child. So every process it can
+# ever be given is the case or one of the case's descendants: what the case leaves when it ends comes back to it, and
+# it ends and reaps all of it, so that nothing runs on after B3 returns (the owner's decision of 2026-12-09; the asking
+# child, held by made-up answers, ran on after B3 returned). It finds its children in /proc only once /proc is shown to
+# be its own PID view, and each is its own unreaped child when it signals it. It bounds the case (LIMIT seconds, then
+# SIGKILL to its own direct child) and its teardown (10 s, checked before each kill), and reports on a pipe of the
+# runner's what it reaped, what was still its child at that deadline, and the kills refused. The runner's own subreaper
+# setting is never touched. Its sweep in the runner (8abb248) took for B3's whatever was the runner's child in /proc,
+# whatever started it and whatever /proc that was (F1), took a teardown not done for one done (F2), and set and cleared
+# the runner's own subreaper setting (F3)
+B3_REAPER = r'''
+import ctypes, json, os, signal, subprocess, sys, time
+
+
+def own_view(read=None, getpid=os.getpid):
+    """Why /proc is not this process's own PID view, or None: /proc/self/status's NSpid must be this pid alone (another
+    namespace's /proc numbers other processes, and its parent fields name them)."""
+    try:
+        status = (read or (lambda path: open(path).read()))("/proc/self/status")
+    except OSError as e:
+        return f"/proc/self/status cannot be read ({e!r})"
+    for line in status.splitlines():
+        if line.startswith("NSpid:"):
+            ids = line.split()[1:]
+            if ids == [str(getpid())]:
+                return None
+            return f"/proc is not its own PID view (NSpid {' '.join(ids)}, pid {getpid()})"
+    return "/proc shows no NSpid, so whose PID view it is cannot be seen"
+
+
+def children(listdir=os.listdir, read=None, me=None):
+    """This process's children as /proc shows them, a zombie too: each entry whose parent field is this process."""
+    read = read or (lambda path: open(path).read())
+    me, found = str(os.getpid() if me is None else me), []
+    for name in listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            stat = read(f"/proc/{name}/stat")
+        except OSError:  # it ended and was reaped meanwhile
+            continue
+        if stat[stat.rindex(")") + 2:].split()[1] == me:  # the field after the state
+            found.append(int(name))
+    return found
+
+
+def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=time.monotonic, sleep=time.sleep):
+    """Kill and reap this reaper's children until none is left, or until the clock reaches UNTIL, which is checked
+    before each kill: (reaped, pending, refused), pending being those still its children at UNTIL and refused
+    {pid: why} the kills refused. Each is this reaper's own unreaped child when it is signalled (only this reaper reaps
+    them), so its pid names no other process."""
+    reaped, refused = [], {}
+    while True:
+        while True:  # reap each that has ended
+            try:
+                pid, _ = waitpid(-1, os.WNOHANG)
+            except ChildProcessError:  # no child at all
+                return reaped, [], refused
+            if not pid:
+                break
+            reaped.append(pid)
+        if clock() >= until:
+            return reaped, sorted(census()), refused
+        for pid in census():
+            if clock() >= until:  # a batch stops at the deadline too
+                break
+            try:
+                kill(pid, signal.SIGKILL)
+            except OSError as e:
+                refused[pid] = repr(e)
+        sleep(0.01)
+
+
+def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic):
+    report_fd, limit, case = int(argv[1]), float(argv[2]), argv[3:]
+    report = {"unavailable": None, "error": None, "case": None, "stalled": False, "reaped": [], "pending": [],
+              "refused": {}}
+    try:
+        if prctl is None:
+            libc = ctypes.CDLL(None, use_errno=True)
+
+            def prctl(*args):
+                return libc.prctl(*args), ctypes.get_errno()
+        rc, err = prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+        if rc != 0:
+            report["unavailable"] = f"B3's reaper cannot become a subreaper: {os.strerror(err)}"
+            return report
+        why = own_view()
+        if why:
+            report["unavailable"] = f"B3's reaper cannot tell its children apart: {why}"
+            return report
+        proc = popen(case)  # its only child; stdin, stdout and stderr are this reaper's, which are the runner's
+        deadline = clock() + limit
+        while proc.poll() is None and clock() < deadline:
+            time.sleep(0.05)
+        if proc.poll() is None:  # the outer bound: its own direct child, killed and reaped
+            report["stalled"] = True
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # still its child: the teardown reports it
+                pass
+        report["case"] = proc.returncode
+        report["reaped"], report["pending"], report["refused"] = teardown(clock() + 10, clock=clock)
+        return report
+    except BaseException as e:  # reported, so that the runner fails B3 on it
+        report["error"] = repr(e)
+        return report
+    finally:
+        os.write(report_fd, json.dumps(report).encode())
+        os.close(report_fd)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
+'''
 
 CHOOSE_PID = r'''
 import subprocess
@@ -2949,26 +3067,13 @@ class GroupIdReuse(unittest.TestCase):
                 why = ("B3's runner cannot be shown non-dumpable: "
                        + (unknown or f"its /proc entries are owned by uid {owner}, not root, though PR_GET_DUMPABLE "
                                      "answered 0"))
-            # And a subreaper while its case runs: what the case leaves running when it ends comes back to this
-            # runner, which kills and reaps it once case() returns, outside any filter of the case's (b3_sweep). The
-            # asking child, held by made-up answers after its wait answered ECHILD, ran on after B3 returned (the
-            # owner's decision of 2026-12-09: a helper that runs on after the test returns stays a blocking finding)
-            elif libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
-                why = f"B3's runner cannot become a subreaper for its case: {os.strerror(ctypes.get_errno())}"
         if why:
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
             self.skipTest(why)
-        before = set(self.b3_children())
-        try:
-            try:
-                r, stalled = self.case("send-trapped"), None
-            except subprocess.TimeoutExpired as e:  # the enforced outer bound: case() killed the case; what it
-                # reported before the stall is still decided on, and what it left is swept below
-                r, stalled = self.b3_last_report(e.stdout), "its case did not finish within case()'s 120 s"
-        finally:
-            left = self.b3_sweep(before)
-            libc.prctl(36, 0, 0, 0, 0)  # no subreaper after B3: later orphans go where they went before
+        # The case runs under B3's reaper (B3_REAPER), which bounds it and ends and reaps what it leaves; the runner
+        # bounds the reaper, its own direct child, and its own subreaper setting is never touched
+        r, stalled, reaper, output = self.b3_run()
         # B3's prerequisites: a Python with pidfd_send_signal and a working pidfd_open before the filter (the call
         # itself is not made there), a filter, and the filter shown in force (its probe child ends by SIGSYS). Each
         # one unmet skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1 (CI's Linux watchdog job), as B1's first two do.
@@ -2993,12 +3098,7 @@ class GroupIdReuse(unittest.TestCase):
         # and B3 skips, or fails with the variable (GPT's seventeenth and twentieth reviews; the break test of
         # e7eff8b, H1 and H2). The two checks above still apply to what the probe showed before its session was found
         # not empty.
-        verdict, why = self.b3_decision(r, stalled)
-        if left and verdict:  # ended by the runner, and named; it does not decide B3: what B3's own children leave,
-            # running (the setsid limit) or ended and not reaped (a zombie the case's subreaper did not collect), is not
-            # the cleanup under test, which B3's asserts check. Failing B3 for it failed 20 runs that pass (the
-            # verification of 69001b2)
-            why = f"{why} (B3's runner killed and reaped what its case left: {left})"
+        verdict, why = self.b3_verdict(r, stalled, reaper, output)
         if verdict == "fail":
             self.fail(why)
         if verdict == "skip":
@@ -3023,31 +3123,185 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
 
+    def test_b3_reaper_signals_only_its_own_children_in_its_own_view(self):
+        # B3's reaper (B3_REAPER) takes for its children only the entries of /proc whose parent field is itself, and
+        # only once /proc is shown to be its own PID view: a new process that is not its child, and a /proc of another
+        # PID namespace, are never signalled; a refused PR_SET_CHILD_SUBREAPER, or another view, is an unavailable
+        # prerequisite, and nothing is started (GPT's forty-ninth review, F1 and F3: the runner's sweep took any new
+        # child of the runner's for B3's, in whatever /proc it read). Here /proc and the calls are the test's own
+        import types
+        ns = {"__name__": "b3_reaper"}
+        exec(B3_REAPER, ns)
+        own_view, children = ns["own_view"], ns["children"]
+
+        def status(ids):
+            return lambda path: f"Name:\tpython3\nNSpid:\t{ids}\nPPid:\t1\n"
+        self.assertIsNone(own_view(status("7"), getpid=lambda: 7))
+        self.assertIn("not its own PID view (NSpid 4021 7, pid 7)", own_view(status("4021\t7"), getpid=lambda: 7) or "")
+        self.assertIn("not its own PID view (NSpid 4021, pid 7)", own_view(status("4021"), getpid=lambda: 7) or "")
+        self.assertIn("shows no NSpid", own_view(lambda path: "Name:\tpython3\n", getpid=lambda: 7) or "")
+
+        def unreadable(path):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        self.assertIn("cannot be read (PermissionError", own_view(unreadable, getpid=lambda: 7))
+        stats = {"10": "10 (sh) S 7 10 10", "11": "11 (python3) S 99 11 11",  # 11: new, but not the reaper's child
+                 "12": "12 (sleep) Z 7 12 12",  # ended and not reaped: still its child
+                 "13": None,  # ended and reaped between the listing and its read
+                 "14": "14 (a) b) S 7 1 1"}  # a name with ") " in it
+
+        def read(path):
+            value = stats[path.split("/")[2]]
+            if value is None:
+                raise FileNotFoundError(errno.ENOENT, path)
+            return value
+        self.assertEqual(children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "sys"], read=read, me=7),
+                         [10, 12, 14])
+        for prctl, own, expected in (((-1, errno.EPERM), None, "cannot become a subreaper: Operation not permitted"),
+                                     ((0, 0), "/proc is not its own PID view (NSpid 4021 7, pid 7)",
+                                      "cannot tell its children apart: /proc is not its own PID view")):
+            started, signalled = [], []
+            ns["own_view"] = lambda own=own: own
+            ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
+                                             kill=lambda pid, sig: signalled.append(pid))
+            read_end, write_end = os.pipe()
+            report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda *args, rc=prctl: rc,
+                                popen=lambda argv: started.append(argv))
+            with os.fdopen(read_end, "rb") as f:
+                sent = json.loads(f.read())
+            self.assertEqual(report, sent)
+            self.assertIn(expected, sent["unavailable"] or "")
+            self.assertEqual((started, signalled), ([], []))  # nothing started, nothing signalled
+            self.assertEqual(self.b3_verdict({}, None, dict(sent, unresolved=None))[0], "skip")  # as B3 decides it
+
+    def test_b3_reaper_teardown_is_bounded_and_says_what_it_left(self):
+        # B3's reaper ends its children and reaps them until none is left, or until its deadline, which is checked
+        # before each kill: what is still its child then is reported pending, and a refused kill refused, apart from
+        # what it reaped; any of them leaves B3's teardown unresolved (GPT's forty-ninth review, F2: the sweep took
+        # both for done, discarded refused kills, and checked its deadline only between batches). Here the kills,
+        # waits and clock are the test's own
+        ns = {"__name__": "b3_reaper"}
+        exec(B3_REAPER, ns)
+
+        def run(pids, ends_on_kill=True, refuse=(), tick=0.0):  # ((reaped, pending, refused), kills, the clock)
+            now, live, ended, kills = [0.0], list(pids), [], []
+
+            def kill(pid, sig):
+                self.assertEqual(sig, signal.SIGKILL)
+                now[0] += tick
+                kills.append(pid)
+                if pid in refuse:
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                if ends_on_kill and pid in live:
+                    live.remove(pid)
+                    ended.append(pid)
+
+            def waitpid(pid, flags):
+                self.assertEqual((pid, flags), (-1, os.WNOHANG), "a wait that blocks, or not for any child")
+                if ended:
+                    return ended.pop(0), 9
+                if not live:
+                    raise ChildProcessError(errno.ECHILD, "No child processes")
+                return 0, 0
+            result = ns["teardown"](10.0, kill=kill, waitpid=waitpid, census=lambda: sorted(live + ended),
+                                    clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+            return result, kills, now[0]
+        (reaped, pending, refused), kills, at = run([10, 11])  # both end at their kill: both reaped, at once
+        self.assertEqual((sorted(reaped), pending, refused, at < 0.1), ([10, 11], [], {}, True))
+        self.assertIsNone(self.b3_unresolved({"case": 0, "reaped": reaped, "pending": pending, "refused": refused}))
+        (reaped, pending, refused), kills, at = run([10], ends_on_kill=False)  # never ends: pending at the deadline
+        self.assertEqual((reaped, pending, refused), ([], [10], {}))
+        self.assertTrue(10 <= at < 10.1, at)
+        self.assertIn("still B3's reaper's children at its 10 s deadline: [10]",
+                      self.b3_unresolved({"case": 0, "reaped": reaped, "pending": pending, "refused": refused}))
+        (reaped, pending, refused), kills, at = run([10, 11], refuse=(11,))  # a refused kill: reported, still pending
+        self.assertEqual((reaped, pending, sorted(refused)), ([10], [11], [11]))
+        self.assertIn("PermissionError", refused[11])
+        self.assertIn("kills refused: {11: ", self.b3_unresolved({"case": 0, "reaped": reaped, "pending": pending,
+                                                                 "refused": refused}))
+        (reaped, pending, refused), kills, at = run(list(range(100, 200)), tick=0.5)  # each kill takes 0.5 s
+        self.assertEqual(len(kills), 20, "a kill after the deadline, inside a batch")
+        self.assertTrue(10 <= at < 10.6, at)
+        self.assertEqual((len(reaped), len(pending)), (20, 80))
+        for report, text in (({}, "reported nothing (it ended with 1)"), ({"error": "OSError(12)"}, "failed: OSError")):
+            self.assertIn(text, self.b3_unresolved(report, 1))
+
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
-    def test_b3_runner_ends_what_its_case_leaves_running(self):
-        # B3's runner, a subreaper while its case runs, kills and reaps what the case left running when it ended
-        # (b3_sweep), and what that leaves in turn: the asking child, held by made-up answers after its wait answered
-        # ECHILD, ran on after B3 returned (the owner's decision of 2026-12-09: a helper that runs on after the test
-        # returns stays a blocking finding). Here a stand-in for the case leaves a shell with a child of its own
+    def test_b3_reaper_ends_what_its_case_leaves_and_leaves_the_runner_as_it_was(self):
+        # B3's reaper, run for real, ends and reaps what a stand-in for B3's case leaves (a shell, and the sleeper the
+        # shell leaves in turn), and this runner's own subreaper setting is as it was, whichever it was (GPT's
+        # forty-ninth review, F3: the runner set its own and cleared it after, whatever it had been). A prerequisite
+        # refused here skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1, as in B3
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
-        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0, os.strerror(ctypes.get_errno()))  # PR_SET_CHILD_SUBREAPER
-        before = set(self.b3_children())
-        try:
-            code = ("import subprocess\n"
+
+        def cannot(why):
+            if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+            self.skipTest(why)
+
+        def setting():
+            value = ctypes.c_int(-1)
+            if libc.prctl(37, ctypes.byref(value), 0, 0, 0) != 0:  # PR_GET_CHILD_SUBREAPER
+                cannot(f"this runner's subreaper setting cannot be read: {os.strerror(ctypes.get_errno())}")
+            return value.value
+        original = setting()
+        stand_in = ("import subprocess\n"
                     "p = subprocess.Popen(['sh', '-c', 'sleep 300 & echo $!; wait'], stdin=subprocess.DEVNULL, "
                     "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)\n"
-                    "print(p.pid, p.stdout.readline().strip())\n")
-            shell, sleeper = map(int, subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                                                     timeout=30).stdout.split())
-            self.assertIn(shell, self.b3_children(), "the shell the stand-in left was not given to this runner")
-            swept = self.b3_sweep(before)
-            self.assertEqual(sorted(int(entry.split()[0]) for entry in swept), sorted([shell, sleeper]), swept)
-            self.assertEqual([pid for pid in self.b3_children() if pid not in before], [], "not all reaped")
-            self.assertEqual(self.b3_sweep(before), [])  # nothing left: nothing swept
+                    "print(p.pid, p.stdout.readline().strip(), flush=True)\n")
+        try:
+            for wanted in (original, 1 - original):  # this runner as it is, and the other way
+                if libc.prctl(36, wanted, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+                    cannot(f"this runner's subreaper setting cannot be made {wanted}: "
+                           f"{os.strerror(ctypes.get_errno())}")
+                reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
+                if reaper.get("unavailable"):
+                    cannot(reaper["unavailable"])
+                shell, sleeper = map(int, output.split()[:2])
+                self.assertEqual(reaper["case"], 0, reaper)
+                self.assertEqual(sorted(reaper["reaped"]), sorted([shell, sleeper]), reaper)
+                self.assertEqual((reaper["pending"], reaper["refused"], reaper["unresolved"]), ([], {}, None), reaper)
+                self.assertEqual(setting(), wanted, "B3's reaper changed this runner's subreaper setting")
         finally:
-            self.b3_sweep(before)
-            libc.prctl(36, 0, 0, 0, 0)
+            libc.prctl(36, original, 0, 0, 0)
+        self.assertEqual(setting(), original)
+
+    def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
+        # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
+        # a status other than 0 fails it; then b3_decision; then an unresolved teardown fails B3, after any failure
+        # seen before it, which stays first (GPT's forty-ninth review, F2). What the reaper reaped, B3's own
+        # children's leavings in its probes, does not decide B3, and is named in a failure or a skip (8abb248: it
+        # failed 20 runs that pass)
+        sigsys = -int(signal.SIGSYS)
+        trapped = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": sigsys}}
+        went_through = {"trap_works": False, "trap_probe": {"marker": "opened", "returncode": 0}}
+        passing = dict(trapped, timeout=["verified", ""], exit=["none-left", ""])
+        clean = {"case": 0, "stalled": False, "reaped": [], "pending": [], "refused": {}, "unresolved": None}
+        unresolved = dict(clean, pending=[41], unresolved="still B3's reaper's children at its 10 s deadline: [41]")
+        self.assertEqual(self.b3_verdict(passing, None, clean), (None, None))
+        self.assertEqual(self.b3_verdict(passing, None, dict(clean, reaped=[41])), (None, None))
+        for r, stalled, reaper, output, verdict, texts in (
+                (dict(trapped, cleanup_unusable="waitid refused"), None, dict(clean, reaped=[41]), "", "skip",
+                 ["cannot run the cleanup B3 checks: waitid refused", "reaped what its case left: [41]"]),
+                ({}, None, {"unavailable": "B3's reaper cannot become a subreaper: EPERM"}, "", "skip",
+                 ["B3's reaper cannot become a subreaper"]),
+                (went_through, None, unresolved, "", "fail",
+                 ["the trapping filter is installed, but pidfd_send_signal succeeded under it",
+                  "; and B3's teardown is unresolved: still B3's reaper's children"]),
+                (passing, None, unresolved, "", "fail", ["B3's teardown is unresolved: still"]),
+                (dict(trapped, cleanup_unusable="waitid refused"), None, unresolved, "", "fail",
+                 ["B3's teardown is unresolved", "(B3 would have skipped: B3's case cannot run the cleanup"]),
+                (trapped, None, dict(clean, case=sigsys), "the output", "fail",
+                 [f"B3's case ended with {sigsys}, not 0: the output"]),
+                (trapped, None, dict(unresolved, case=sigsys), "", "fail",
+                 [f"B3's case ended with {sigsys}, not 0", "; and B3's teardown is unresolved"]),
+                (trapped, "its case did not finish within its reaper's 120 s", dict(clean, case=-9, stalled=True), "",
+                 "fail", ["B3 is inconclusive: its case did not finish"])):
+            decided, why = self.b3_verdict(r, stalled, reaper, output)
+            self.assertEqual(decided, verdict, (r, reaper, why))
+            for text in texts:
+                self.assertIn(text, why)
+            self.assertTrue(why.startswith(texts[0]) or verdict == "skip", why)  # what came first stays first
 
     def test_b3_decision_keeps_what_was_seen_and_fails_an_inconclusive_preflight(self):
         # B3's verdict on its case's report (b3_decision), in its order (the owner's decision of 2026-12-09, after a
@@ -3088,52 +3342,82 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(self.b3_last_report(None), {})
         self.assertEqual(self.b3_last_report(b""), {})
 
+    def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None) -> tuple[dict, str]:
+        """CASE run under B3's reaper (B3_REAPER): (the reaper's report, the case's output as text). The reaper bounds
+        the case at LIMIT seconds and its own teardown at 10 s; this runner bounds the reaper, its own direct child, at
+        LIMIT + 30 s. The report's "unresolved" says why the teardown cannot be shown complete: something still the
+        reaper's child at its deadline, a kill it was refused, a reaper that failed, reported nothing or did not end, or
+        case()'s pipes still held once it ended."""
+        report_r, report_w = os.pipe()
+        try:
+            reaper = subprocess.Popen([sys.executable, "-I", "-c", B3_REAPER, str(report_w), str(limit), *case],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,), env=env)
+        finally:
+            os.close(report_w)
+        unresolved = None
+        try:
+            out, err = reaper.communicate(timeout=limit + 30)
+        except subprocess.TimeoutExpired as e:
+            out, err = e.stdout or b"", e.stderr or b""
+            if reaper.poll() is None:
+                reaper.kill()  # this runner's own direct child
+                reaper.wait()
+                unresolved = f"B3's reaper did not end within {limit + 30} s: what it held may run on"
+            else:
+                unresolved = "case()'s pipes were still held once B3's reaper ended: something the case left runs on"
+        with os.fdopen(report_r, "rb") as f:  # the reaper has ended, and held the only other end
+            raw = f.read()
+        try:
+            report = json.loads(raw) if raw else {}
+        except ValueError:
+            report = {}
+        report["unresolved"] = unresolved or self.b3_unresolved(report, reaper.returncode)
+        text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
+        return report, text(out) + text(err)
+
     @staticmethod
-    def b3_children() -> list[int]:
-        """This process's children, as /proc shows them (zombies included)."""
-        me, found = str(os.getpid()), []
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                with open(f"/proc/{name}/stat") as f:
-                    stat = f.read()
-            except OSError:
-                continue
-            if stat[stat.rindex(")") + 2:].split()[1] == me:  # the field after the state: the parent's pid
-                found.append(int(name))
-        return found
+    def b3_unresolved(report: dict, returncode: int | None = None) -> str | None:
+        """Why B3's reaper's REPORT does not show its teardown complete, or None."""
+        if not report:
+            return f"B3's reaper reported nothing (it ended with {returncode})"
+        if report.get("error"):
+            return f"B3's reaper failed: {report['error']}"
+        if report.get("pending") or report.get("refused"):
+            return (f"still B3's reaper's children at its 10 s deadline: {report.get('pending')}; kills refused: "
+                    f"{report.get('refused')}")
+        return None
+
+    def b3_run(self) -> tuple[dict, str | None, dict, str]:
+        """B3's case run under its reaper: (its last report, why it stalled or None, the reaper's report, its
+        output)."""
+        for f in ("child.pid", "grandchild.pid", "deep.pid", "unrelated.pid", "keeper.pid"):
+            (self.dir / f).unlink(missing_ok=True)
+        case = [sys.executable, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
+                str(self.dir / "tree.py"), "send-trapped"]
+        reaper, output = self.b3_reap(case, env=dict(os.environ, OLD_KERNEL="0"))
+        stalled = "its case did not finish within its reaper's 120 s" if reaper.get("stalled") else None
+        return self.b3_last_report(output), stalled, reaper, output
 
     @classmethod
-    def b3_sweep(cls, before: set, seconds: float = 10.0) -> list[str]:
-        """Kill and reap the children this runner, a subreaper for B3's case, has gained since BEFORE (what the case
-        left when it ended, running or ended and not reaped), and what they leave in turn, for at most SECONDS; each as
-        "pid command". Each is this runner's own unreaped child when it is signalled, so its pid cannot name another
-        process."""
-        swept, deadline = [], time.monotonic() + seconds
-        while True:
-            new = [pid for pid in cls.b3_children() if pid not in before]
-            if not new or time.monotonic() >= deadline:
-                return swept + [f"{pid} (not reaped within {seconds} s)" for pid in new]
-            for pid in new:
-                try:
-                    with open(f"/proc/{pid}/cmdline", "rb") as f:
-                        what = f.read().replace(b"\0", b" ").decode(errors="replace").strip()[-120:]
-                except OSError:
-                    what = "?"
-                what = what or "(ended, not reaped)"  # a zombie has no command line
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:  # it has ended already
-                    pass
-                while True:  # its children, if any, come back to this runner as it ends: the next round's
-                    try:
-                        if os.waitpid(pid, os.WNOHANG)[0] or time.monotonic() >= deadline:
-                            break
-                    except ChildProcessError:
-                        break
-                    time.sleep(0.01)
-                swept.append(f"{pid} {what}")
+    def b3_verdict(cls, r: dict, stalled: str | None, reaper: dict, output: str = "") -> tuple[str | None, str | None]:
+        """B3's verdict with its reaper's report: a reaper that cannot run skips B3 (an unavailable prerequisite); a
+        case that ended with a status other than 0 fails it; then b3_decision; then an unresolved teardown fails B3,
+        after any failure before it, which stays first. What the reaper reaped does not decide B3 and is named in a
+        failure or a skip: it was what B3's own children left in its probes, running or ended (8abb248)."""
+        if reaper.get("unavailable"):
+            return "skip", reaper["unavailable"]
+        if not stalled and reaper.get("case") != 0:  # as case() required: -31 where a trap ended the case
+            verdict, why = "fail", f"B3's case ended with {reaper.get('case')}, not 0: {output}"
+        else:
+            verdict, why = cls.b3_decision(r, stalled)
+        if reaper.get("unresolved"):
+            if verdict == "fail":
+                return "fail", f"{why}; and B3's teardown is unresolved: {reaper['unresolved']}"
+            return "fail", (f"B3's teardown is unresolved: {reaper['unresolved']}"
+                            + (f" (B3 would have skipped: {why})" if verdict == "skip" else ""))
+        if verdict and reaper.get("reaped"):
+            why = f"{why} (B3's reaper ended and reaped what its case left: {reaper['reaped']})"
+        return verdict, why
 
     @staticmethod
     def b3_last_report(stdout) -> dict:
@@ -3477,11 +3761,11 @@ class GroupIdReuse(unittest.TestCase):
         self.assertTrue(5 <= at < 5.1, at)  # killed at the limit, and seen to end at once
         why, at, kills = ask((0, 0), kill_refused=True)
         self.assertIn("and the kill of that child was refused (PermissionError", why)
-        self.assertIn("it may run on until B3's runner, a subreaper for this case, ends it", why)
+        self.assertIn("it may run on until B3's reaper, a subreaper for this case, ends it", why)
         self.assertEqual(kinds[-1], "inconclusive")
         self.assertTrue(5 <= at < 5.1, at)
         why, at, kills = ask((0, 0), dies=False)  # SIGKILL sent, the child not seen to end
-        self.assertIn("not seen to end within 5 s of SIGKILL: it may run on until B3's runner", why)
+        self.assertIn("not seen to end within 5 s of SIGKILL: it may run on until B3's reaper", why)
         self.assertEqual(kinds[-1], "inconclusive")
         self.assertTrue(10 <= at < 10.1, at)
         for error in (PermissionError(errno.EPERM, "Operation not permitted"), OSError(errno.ENOMEM, "No memory")):
@@ -3519,7 +3803,7 @@ class GroupIdReuse(unittest.TestCase):
         why, at, kills = ask((42, 0), wait_error=ChildProcessError(errno.ECHILD, "No child processes"))
         self.assertEqual(kills, [])  # no longer its child: its pid is not signalled
         self.assertIn("its wait answered ChildProcessError", why or "")
-        self.assertIn("if that answer was made up, it may run on until B3's runner", why or "")  # as under a policy
+        self.assertIn("if that answer was made up, it may run on until B3's reaper", why or "")  # as under a policy
         # that makes it up (the break test of e1f3223, H4)
         self.assertEqual(kinds[-1], "inconclusive")  # the case reaps nothing else: an answer it cannot explain
         why, at, kills = ask((0, 0), after_kill=ChildProcessError(errno.ECHILD, "No child processes"))
