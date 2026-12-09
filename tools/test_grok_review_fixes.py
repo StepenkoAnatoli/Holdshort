@@ -5503,6 +5503,36 @@ class Coord28_RealCompletionPointOfEe48513(Base):
         self.assertIn("outcome is unknown", self.out)
         self.assertIn("could not be recorded", self.out)
 
+    def test_round14_a_malformed_nonce_after_a_paid_send_is_reported_not_raised(self):
+        # GPT round 14 on #185 at 2a5f51f, F2, in real mode: auth.json changed after the child sent (a nonce that is a
+        # list, an object, a number), so the parent's closure and outcome code gets a non-string; never a traceback
+        # after a paid call: the outcome is reported as unknown and the task stays blocked
+        for name, bad in (("a list", ["0" * 32]), ("an object", {"n": 1}), ("a number", 7)):
+            with self.subTest(name):
+                self.fresh()
+
+                def prepare(D, OR, bad=bad):
+                    real = D.send_child
+
+                    def child(argv):
+                        rc = real(argv)
+                        a = Path(argv[1])
+                        doc = json.loads(a.read_text())
+                        doc["nonce"] = bad
+                        a.write_text(json.dumps(doc))
+                        return rc
+                    D.send_child = child
+                try:
+                    rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+                except Exception as exc:  # noqa: BLE001 - the claim is that nothing escapes
+                    self.fail(f"{type(exc).__name__} escaped the parent: {exc}")
+                self.assertEqual(child, 0, self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertNotIn("Traceback", self.out)
+                self.assertEqual(self.outcomes(), [], self.out)
+                self.assertIn(dec["task-id"], self.out)
+                self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without an outcome")
+
     def test_one_strict_decoder_in_each_module_agree(self):
         # dispatch.py's _strict_json (#185) and openrouter.py's strict_loads (#187) are one rule in two modules (the
         # mock path loads no openrouter.py): they accept and refuse the same documents
