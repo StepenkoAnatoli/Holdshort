@@ -5370,5 +5370,113 @@ class Coord27_RealGapsOfBd4bff0(Base):
         self.assertIn(("dir", os.path.realpath(self.spend.parent)), events[i:], events)
 
 
+class Coord28_RealCompletionPointOfEe48513(Base):
+    """#185 at ee48513 (GPT on bd4bff0, F4 and F6), aligned in #187's real mode (the coordinator): the child's exit and
+    the parent's outcome record follow one completion point, the signalled record, decoded strictly; and an outcome
+    whose flush failed is reported as what the ledger now holds, read again, never as unknown when it is committed."""
+
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+
+    def _good(self):
+        return Recorder(payload={"id": "gen-1", "model": MODEL, "provider": "xAI", "usage": dict(self.OK_USAGE),
+                                 "choices": [{"message": {"role": "assistant", "content": "x"},
+                                              "finish_reason": "stop"}]})
+
+    def test_f4_a_failed_flush_after_the_signal_does_not_undo_it(self):
+        # the signal was written and matches; only the final directory flush failed. The parent records the outcome,
+        # so the child's exit must say the same (it said "unresolved" and the supervisor could repair a released task)
+        def prepare(D, OR):
+            real = D._sync_dir
+
+            def sync(d):
+                if (Path(d) / D.EVIDENCE_FILE).exists():
+                    raise OSError(5, "flush failed")
+                return real(d)
+            D._sync_dir = sync
+        rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertEqual([o[4] for o in self.outcomes()], ["completed"], self.out)
+        self.assertEqual(child, 0, self.out)
+
+    def _signal(self, make):
+        def prepare(D, OR):
+            real = D._write_private
+
+            def write(path, data):
+                if Path(path).name == D.EVIDENCE_FILE:
+                    data = make(Path(path).parent, data)
+                return real(path, data)
+            D._write_private = write
+        return self.run_one(self._good(), prepare=prepare)
+
+    def test_f4_a_torn_or_ambiguous_signal_is_no_completion_point_for_either(self):
+        def torn(priv, data):
+            return data[:len(data) // 2]
+
+        def duplicated(priv, data):  # the first member is wrong; Python's decoder keeps the last, which matches
+            return b'{"response-sha256": "' + b"0" * 64 + b'", ' + data[1:]
+        for name, make in (("torn", torn), ("a member named twice", duplicated)):
+            with self.subTest(name):
+                self.fresh()
+                rc, child, _, D, _ = self._signal(make)
+                self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertEqual(self.outcomes(), [], self.out)
+                self.assertIn("outcome is unknown", self.out)
+
+    def test_f6_a_committed_outcome_whose_flush_failed_is_reported_as_recorded(self):
+        def prepare(D, OR):
+            real = D._record_outcome
+
+            def record(*a, **k):
+                done = real(*a, **k)
+                if a[5] != "closed":
+                    raise OSError(5, "flush failed")
+                return done
+            D._record_outcome = record
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertEqual([o[4] for o in self.outcomes()], ["completed"])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertNotIn("outcome is unknown", self.out)
+        self.assertIn("ledger now records it as completed", self.out)
+        self.assertIn(f"task {dec['task-id']} is admitted again", self.out)
+        # the diagnostic names the record, not a reply defect it does not have
+        self.assertIn("the reply is verified, but its outcome is not durably recorded", self.out)
+        self.assertNotIn("no message object", self.out)
+        self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without a durable outcome")
+
+    def test_f6_an_outcome_never_written_stays_unknown(self):
+        def prepare(D, OR):
+            real = D._record_outcome
+
+            def record(*a, **k):
+                if a[5] != "closed":
+                    raise OSError(28, "no space")
+                return real(*a, **k)
+            D._record_outcome = record
+        rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertEqual(self.outcomes(), [])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn("outcome is unknown", self.out)
+        self.assertIn("could not be recorded", self.out)
+
+    def test_one_strict_decoder_in_each_module_agree(self):
+        # dispatch.py's _strict_json (#185) and openrouter.py's strict_loads (#187) are one rule in two modules (the
+        # mock path loads no openrouter.py): they accept and refuse the same documents
+        D, OR = load("dispatch.py"), load("openrouter.py")
+        for doc in ('{"a": 1}', '[1, 2.5, "x", null]', '{"a": NaN}', '{"a": Infinity}', '[-Infinity]',
+                    '{"a": 1, "a": 1}', '{"x": {"b": 1, "b": 2}}', '{"a": 1', '1e400'):
+            with self.subTest(doc):
+                got = []
+                for f in (D._strict_json, OR.strict_loads):
+                    try:
+                        got.append(("ok", f(doc)))
+                    except ValueError:
+                        got.append(("refused", None))
+                self.assertEqual(got[0], got[1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

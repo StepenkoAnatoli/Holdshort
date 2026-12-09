@@ -1949,8 +1949,17 @@ def send_child(argv) -> int:
             _write_private(response.parent / EVIDENCE_FILE, json.dumps({"response-sha256": _sha(record)}).encode("utf-8"))
             _sync_dir(response.parent)
         except OSError:
+            pass  # the completion point below decides, as it does for the parent
+        # one completion point for the child and the parent, as in mock mode (#185 at ee48513, GPT on bd4bff0, F4): the
+        # signal is there and matches the record, both decoded strictly; a failure after that point does not undo it,
+        # and a failure before it, or a torn or ambiguous signal, never reaches it
+        try:
+            _, rec = _published_record(response.parent)
+            if _record_problem(rec):
+                return SEND_UNRESOLVED
+            cls, _, status, _, _ = classify_real(rec, dec)
+        except (OSError, ValueError, TypeError, RecursionError):
             return SEND_UNRESOLVED
-        cls, _, status, _, _ = classify_real(json.loads(record), dec)
         return child_exit(cls, status)
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
@@ -2116,6 +2125,23 @@ def _published_evidence(priv: Path):
     if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
         raise ValueError("the response does not match its metadata")
     return data, meta
+
+
+def _published_record(priv: Path):
+    """(record bytes, record) when the real child's record reached its completion point, else a ValueError or OSError:
+    response.json, and the completion signal holding its sha256 (EVIDENCE_FILE), both decoded strictly. Real mode's
+    _published_evidence(): the one check the child (its exit) and the parent (the outcome record) both apply (#185's
+    F4, in #187's real mode)."""
+    raw = _read_private(priv / "response.json", REAL_RECORD_MAX_BYTES)
+    if not os.path.lexists(priv / EVIDENCE_FILE):
+        raise ValueError("the child did not finish publishing its record (no completion signal)")
+    signal = _strict_json(_read_private(priv / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+    if signal != {"response-sha256": _sha(raw)}:
+        raise ValueError("the record does not match the child's completion signal")
+    r = _strict_json(raw.decode("utf-8"))
+    if not isinstance(r, dict):
+        raise ValueError("the record is not a JSON object")
+    return raw, r
 
 
 def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
@@ -2408,6 +2434,14 @@ def _unknown_outcome(dec: dict | None, why: str) -> None:
                    "is resolved (see hosts/grok/README.md)" if task else "")))
 
 
+def _not_durable(dec: dict | None, why: str, admitted: bool) -> None:
+    """Why a real dispatch is not reported as a success: its outcome is unknown, or recorded but not durably."""
+    if admitted:
+        print(shown(f"The dispatch is not reported as a success: {why}"))
+    else:
+        _unknown_outcome(dec, why)
+
+
 def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=None) -> int:
     """Report a real dispatch from the child's record. With outcome (generation, nonce, decision, auth sha256), the
     dispatch's terminal outcome is first recorded under the pair lock, from the persisted record and classify_real()
@@ -2432,6 +2466,11 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             _unknown_outcome(dec, "the child left no readable record")
         return NO_RECORD_RC
     prob = _record_problem(r)
+    if not prob:
+        try:  # as the child read it (#185's F2): a member named twice is a malformed record, never the last one
+            _strict_json(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            prob = str(exc)
     if prob:  # never a traceback after a paid call (GPT review of 2dcf97f, P2c)
         print(shown(f"Supervised real send failed: the response record is malformed ({prob}); see the spend ledger"))
         if outcome is not None:
@@ -2440,16 +2479,14 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
     if "refused" in r:
         print(shown(f"REFUSED in child (budget): {r['refused']}"))
         return BUDGET_RC
-    unknown = None
+    unknown, admitted = None, False
     if outcome is not None:
-        cls, why, status, rid, cost = classify_real(r, dec)
-        try:  # only a record the child signalled complete (EVIDENCE_FILE: flushed with its directory) is evidence
-            if not os.path.lexists(response.parent / EVIDENCE_FILE):
-                raise ValueError("the child did not finish publishing its record (no completion signal)")
-            signal = json.loads(_read_private(response.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
-            if signal != {"response-sha256": _sha(raw)}:
-                raise ValueError("the record does not match the child's completion signal")
-        except (OSError, ValueError, RecursionError) as exc:
+        try:  # only a record at the child's completion point is evidence (_published_record, as the child read it)
+            signalled, _ = _published_record(response.parent)
+            if signalled != raw:
+                raise ValueError("the record changed after it was read")
+            cls, why, status, rid, cost = classify_real(r, dec)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             cls, why = None, f"no signalled record ({exc})"
         if cls is not None:
             generation, nonce, h, auth_sha = outcome
@@ -2458,7 +2495,16 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
                                        str(len(raw)), request_id=rid, cost=cost):
                     unknown = "the ledger holds another outcome for this authorization"
             except OSError as exc:
-                unknown = f"its outcome could not be recorded ({exc})"
+                # say what the ledger now holds, read again under its locks, never what it should hold (#185's F6)
+                held = _ledger_outcome(args.ledger, generation, nonce)
+                admitted = held is not None and held[1]
+                task = dec.get("task-id") if isinstance(dec, dict) else None
+                unknown = (f"its outcome was written but a flush failed ({exc}): the ledger now records it as "
+                           f"{held[0]}, so task {task} is admitted again; a crash may still remove that record's "
+                           "commit marker, which would block the task again (check the ledger)" if admitted else
+                           f"its outcome could not be recorded ({exc})" if held is not None else
+                           f"its outcome could not be recorded ({exc}), and the ledger cannot be read again: check it "
+                           "before any retry")
         else:
             unknown = why
     content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
@@ -2481,7 +2527,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
                     f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
         if unknown is not None:
-            _unknown_outcome(dec, unknown)
+            _not_durable(dec, unknown, admitted)
         return INCOMPLETE_RC
     # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
     # choices is UNVERIFIED, never response-content.txt
@@ -2491,6 +2537,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
           and success_content(r.get("response")) is not None)
     # never a success, nor a bundle apply_files.py could take, without the dispatch's durable outcome record: the task
     # stays blocked, and the reply stays in response.json for recovery by hand (#185's job identity)
+    verified = ok
     ok = ok and unknown is None
     bundle = None
     if ok and dec is not None:
@@ -2499,7 +2546,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             print(shown(f"Supervised real send failed: the verified reply could not be published ({why}); the call is "
                         f"settled at ${r['cost-usd']:.6f} and the reply stays in {response}"))
             if unknown is not None:
-                _unknown_outcome(dec, unknown)
+                _not_durable(dec, unknown, admitted)
             return PUBLISH_FAILED
     # a readable copy under the shared name; never bound, never applied (apply_files.py takes only the bundle)
     out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
@@ -2513,7 +2560,9 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
     if r.get("error"):
         print(shown(f"Error: {r['error']}"))
     if not ok:
-        if errored:
+        if verified:
+            print("the reply is verified, but its outcome is not durably recorded: nothing is published")
+        elif errored:
             print("the record or the reply carries an error")
         elif r.get("identity-ok") is True and not identity:
             print(shown(f"the reported model or provider is not this decision's ({r['model-reported']!r}, "
@@ -2530,10 +2579,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             print(shown(f"NOT an authorized successful dispatch; the call is settled at ${r['cost-usd']:.6f} "
                         f"({r['cost-source']})."))
         if unknown is not None:
-            _unknown_outcome(dec, unknown)
+            _not_durable(dec, unknown, admitted)
         return UNVERIFIED_RC
     if unknown is not None:  # a verified reply whose outcome could not be recorded: reported, the task stays blocked
-        _unknown_outcome(dec, unknown)
+        _not_durable(dec, unknown, admitted)
     return 0
 
 

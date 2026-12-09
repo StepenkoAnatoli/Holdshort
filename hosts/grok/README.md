@@ -689,7 +689,16 @@ opt-in OpenRouter real mode described below.
     - The child writes its record (`response.json`), flushes it with its
       directory, then writes its completion signal (`response-evidence.json`,
       the record's sha256) and flushes again, as in mock mode; the parent
-      records an outcome only when that signal is there and matches.
+      records an outcome only when that signal is there and matches. The
+      child's exit follows the same completion point (#185's F4): a flush
+      that fails after the signal is written does not undo it, and a torn
+      signal, or a signal or record with a bare `NaN` or a member named
+      twice, never reaches it, for either process.
+    - When writing the outcome fails partway, the parent reads the ledger
+      again under its locks and reports what it now holds (#185's F6): a
+      committed outcome releases the task (the report says so), anything
+      else leaves it blocked; neither is reported as a success, and nothing
+      is published.
     - The outcome record carries the HTTP status, the sha256 and length of
       the child's `response.json`, the reply's generation id when it is a
       short plain token, and the cost in microdollars only when complete
