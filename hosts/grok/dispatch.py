@@ -1125,6 +1125,21 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
     return None
 
 
+def _ledger_outcome(ledger: Path, generation: str, nonce: str):
+    """What the pair now records for nonce, read under both locks: (class or None, committed), or None when the pair
+    cannot be read or is no longer this generation's."""
+    auth_path = _auth_ledger(ledger)
+    try:
+        with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
+            pair = _read_pair(ledger, ledger_fd, auth_fd)
+    except OSError:
+        return None
+    if pair is None or pair.generation != generation:
+        return None
+    o = pair.outcomes.get(nonce)
+    return (o.cls if o else None, nonce in pair.committed)
+
+
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
                     status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False) -> bool:
     """Append the dispatch's terminal outcome under both locks, flushed, then its commit marker once that flush
@@ -1477,7 +1492,17 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                                    str(len(data))):
                 cls, why = None, "the ledger holds another outcome for this authorization"
         except OSError as exc:
-            cls, why = None, f"its outcome could not be recorded ({exc})"
+            # a write or flush failed partway: say what the ledger now holds, read again under its locks, never what
+            # it should hold (GPT on bd4bff0, F6: a marker written whose flush failed still admits the task)
+            held = _ledger_outcome(args.ledger, generation, nonce)
+            if held is not None and held[1]:
+                print(shown(f"Supervised send failed: rc={rc}; its outcome was written but a flush failed ({exc}): the "
+                            f"ledger now records it as {held[0]}, so task {task} is admitted again; a crash may still "
+                            "remove that record's commit marker, which would block the task again (check the ledger)"))
+                return rc or SEND_UNRESOLVED
+            cls, why = None, (f"its outcome could not be recorded ({exc})" if held is not None else
+                              f"its outcome could not be recorded ({exc}), and the ledger cannot be read again: check "
+                              "it before any retry")
     if cls is None:
         print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown ({why}): the request may have reached "
                     f"the endpoint. Task {task} stays unresolved in this ledger pair: no retry or repair is admitted "

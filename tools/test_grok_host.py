@@ -4526,6 +4526,31 @@ sys.exit(d.main(rest))
         self.assertEqual(len(posts()), before)
         self.assertEqual(self.ledger_view().unresolved, ["general-task"])
 
+        # GPT on bd4bff0, F6: the outcome is flushed, its marker is written and the marker's flush fails. The visible
+        # marker admits the task again, so the parent must not claim it is blocked: what it prints must match what the
+        # next admission does
+        self.ledger = self.dir / "q44-marker-ledger.txt"
+        first, policy = self.repair_decision(brief, "q44-marker-original")
+        D = _load(DISPATCH, "grok_dispatch_q44_marker")
+        real = D._append_line
+
+        def marker_flush_fails(path, line, fd):
+            if line.startswith("committed "):
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-marker-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("no retry or repair is admitted", out)
+        self.assertIn("the ledger now records it as completed", out)
+        before = len(posts())
+        second, policy2 = self.repair_decision(brief, "q44-marker-next")  # as printed: the task is admitted again
+        p = self.run_dispatch(brief, second, policy2, url, "q44-marker-retry")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(posts()), before + 1)
+
     @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
     def test_q45_the_watchdogs_grant_never_admits_without_the_ledgers_record(self):
         # the child exits 7 (a complete, unverified response), so the supervisor grants its repair; the parent dies
