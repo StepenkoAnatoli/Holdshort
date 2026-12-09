@@ -3843,7 +3843,10 @@ sys.exit(d.main(sys.argv[1:]))
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
-        legacy_line = (ROOT / "tests" / "fixtures" / "grok-legacy-ledgers" / "reserved-only" / "ledger.txt").read_text()
+        legacy = ROOT / "tests" / "fixtures" / "grok-legacy-ledgers"
+        legacy_line = (legacy / "reserved-only" / "ledger.txt").read_text()
+        legacy_sent = (legacy / "issued-consumed" / "ledger.txt").read_text()
+        legacy_sent_auth = (legacy / "issued-consumed" / "ledger.txt.auth").read_text()
         cases = {  # label: (ledger, auth ledger, what the refusal says)
             "a half pair": (GEN_LINE, "", "not a complete pair"),
             "two generations": (GEN_LINE, "generation " + "e" * 32 + "\n", "not one pair (their generations differ)"),
@@ -3851,6 +3854,17 @@ sys.exit(d.main(sys.argv[1:]))
                                                                     "does not begin with its pair's generation record"),
             "a malformed record": (GEN_LINE + "not a reservation\n", GEN_LINE,
                                    "has a record this dispatcher did not write"),
+            # GPT on 31ce96a, F4: a valid legacy first line with a damaged tail is damaged, not legacy
+            "a legacy ledger with a damaged second line": (legacy_line + "not-a-hash\n", "",
+                                                           "does not begin with its pair's generation record"),
+            "a legacy ledger with a hash twice": (legacy_line + legacy_line, "",
+                                                  "does not begin with its pair's generation record"),
+            "a legacy pair whose auth ledger has a foreign record": (
+                legacy_sent, legacy_sent_auth + f"consumed {'9' * 32}\n", "does not begin with its pair's generation"),
+            "a legacy pair issuing a decision it never reserved": (
+                legacy_line, legacy_sent_auth, "does not begin with its pair's generation"),
+            "a legacy ledger without its final newline": (legacy_line.rstrip("\n"), "",
+                                                          "ends without a newline (an interrupted write?)"),
         }
         for n, (label, (led, auth_text, expect)) in enumerate(cases.items()):
             with self.subTest(label):
@@ -4212,7 +4226,8 @@ sys.exit(d.main(rest))
                 elif how == "null-finish":
                     self.send(200, {"mock": True, "choices": [dict(choice, finish_reason=None)]})
                 elif how == "no-finish":
-                    self.send(200, {"mock": True, "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
+                    self.send(200, {"mock": True,
+                                    "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
                 elif how == "deep":  # nesting far past the decoder's recursion limit, well under the size cap
                     data = b'{"mock": true, "choices": ' + b"[" * 200000 + b"]" * 200000 + b"}"
                     self.send_response(200)

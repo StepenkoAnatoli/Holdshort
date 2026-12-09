@@ -578,7 +578,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         reserved.add(parts[0])
         jobs.setdefault(parts[1], []).append(parts[0])
         task_of[parts[0]] = parts[1]
-    if _legacy_pair(ledger_fd, auth_fd):
+    if _legacy_pair(path, ledger_fd, auth_fd):
         raise OSError(f"ledger pair {path} and {auth_path} is in the format written before ledger generations "
                       "(legacy), which this dispatcher does not migrate: stop every dispatcher using it, then follow "
                       "\"Legacy and full ledgers\" in hosts/grok/README.md (offline); nothing reserved, issued or "
@@ -662,24 +662,46 @@ def _job_problem(pair, job: str, path: Path):
     return None
 
 
-def _legacy_pair(ledger_fd: int, auth_fd: int) -> bool:
+class _NotLegacy(Exception):
+    """A record that the format before generations would not hold (see _legacy_pair)."""
+
+
+def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
     """Whether the pair is one this dispatcher wrote before ledger generations (owner decision 2026-12-08: refused, not
-    migrated; hosts/grok/README.md): neither file begins with a generation record, the ledger is empty or begins with a
-    bare 64-hex decision hash, the auth ledger is empty or begins with an "issued" record of that format (its first
-    record is always one), and not both are empty. Anything else that is not a generation-bound pair is damaged or
-    incomplete, and refused as that by _read_pair."""
+    migrated; hosts/grok/README.md), validated whole (GPT on 31ce96a, F4: a valid first line made a damaged pair look
+    intact): neither file begins with a generation record, not both are empty, and every record is one that format
+    writes, in order and consistent: the ledger one bare 64-hex decision hash per line, each once; the auth ledger
+    "issued <32 hex> <64 hex> <64 hex>" (a new nonce, a decision not issued before and reserved in the ledger) and
+    "consumed <nonce>" (an issued, unconsumed nonce); every line ends with its newline. Read through the locked
+    descriptors within the same bounds as _read_pair. Anything else is damaged or incomplete, refused as such."""
     first = []
     for fd in (ledger_fd, auth_fd):
         head = os.pread(fd, LEDGER_LINE_MAX + 1, 0)
         first.append(head.split(b"\n", 1)[0].decode("utf-8", "replace") if head else None)
-    led, auth = first
-    if led is None and auth is None:
+    if first == [None, None] or any(f is not None and f.startswith("generation ") for f in first):
         return False
-    led_old = led is None or HEX64.fullmatch(led) is not None
-    parts = auth.split(" ") if auth is not None else None
-    auth_old = parts is None or (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) is not None
-                                 and HEX64.fullmatch(parts[2]) is not None and HEX64.fullmatch(parts[3]) is not None)
-    return led_old and auth_old
+    reserved, issued, consumed, issued_decisions = set(), set(), set(), set()
+
+    def led(parts):
+        if len(parts) != 1 or not HEX64.fullmatch(parts[0]) or parts[0] in reserved:
+            raise _NotLegacy
+        reserved.add(parts[0])
+
+    def auth(parts):
+        if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
+                and HEX64.fullmatch(parts[3]) and parts[1] not in issued and parts[2] not in issued_decisions):
+            issued.add(parts[1])
+            issued_decisions.add(parts[2])
+        elif len(parts) == 2 and parts[0] == "consumed" and parts[1] in issued and parts[1] not in consumed:
+            consumed.add(parts[1])
+        else:
+            raise _NotLegacy
+    try:
+        _ledger_scan(path, led, terminated=True, fd=ledger_fd, exact=True)
+        _ledger_scan(_auth_ledger(path), auth, terminated=True, fd=auth_fd, exact=True)
+    except (_NotLegacy, OSError):
+        return False
+    return issued_decisions <= reserved
 
 
 def _reserve(path: Path, h: str, job: str):
