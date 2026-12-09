@@ -4198,9 +4198,22 @@ spec = importlib.util.spec_from_file_location("scripted_child", sys.argv[1])
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 mode, rest = sys.argv[2], sys.argv[3:]
+here = os.path.dirname(os.path.abspath(__file__))
 def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fired.log"), "a") as log:
+    with open(os.path.join(here, "fired.log"), "a") as log:
         log.write(mode + " " + what + "\\n")
+def observed(target, fn):  # each exception leaving a scripted fault, recorded where it leaves: its target, the call
+    calls = []             # number and the errno; the fault's own marker is logged before it acts (GPT on 680fb49, F2)
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except OSError as e:
+            with open(os.path.join(here, "raised.log"), "a") as log:
+                log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+real_sync, real_write = d._sync_dir, d._write_private
 real_consume = d._consume
 def consume(*a, **k):
     r = real_consume(*a, **k)
@@ -4215,28 +4228,30 @@ d._consume = consume
 if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
     def no_flush(path):
         fired("directory flush failed")
-        raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise
-    d._sync_dir = no_flush
+        raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise -> return real_sync(path)
+    d._sync_dir = observed("_sync_dir", no_flush)
 if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
-    real_sync, calls = d._sync_dir, []
+    calls = []
     def second_fails(path):
         calls.append(path)
         if len(calls) == 2:
             fired("final directory flush failed")
             raise OSError(5, "Input/output error")  # act fail-final-dir-flush/raise raise
         return real_sync(path)
-    d._sync_dir = second_fails
+    d._sync_dir = observed("_sync_dir", second_fails)
 if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
-    real_write = d._write_private
     def write(path, data):
         if path.name != d.EVIDENCE_FILE:
             return real_write(path, data)
         fired("completion signal fault")
         if mode == "marker-write-fails":
             raise OSError(28, "No space left on device")  # act marker-write-fails/raise raise -> return real_write(path, data)
-        real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])  # act marker-flush-fails/write write
+        if mode == "marker-flush-fails":
+            real_write(path, data)  # act marker-flush-fails/write write
+        else:
+            real_write(path, data[: len(data) // 2])  # act marker-torn/write write
         raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise
-    d._write_private = write
+    d._write_private = observed("_write_private", write)
 real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
 def changed_inputs(args):
     fired("inputs changed")
@@ -4253,35 +4268,57 @@ if mode == "refuse-close-fails":
     def close(*a, **k):
         fired("closure failed")
         raise OSError(5, "Input/output error")  # act refuse-close-fails/raise raise -> return real_record_outcome(*a, **k)
-    d._record_outcome = close
+    d._record_outcome = observed("_record_outcome", close)
 sys.exit(d.main(rest))
 """
 
-    # mode: (the faults it records, in order; the child's exit, as the supervisor records it)
+    # mode: (the faults it records, in order, as each fires; the exceptions that left them, as observed where they
+    # left: target, call number, errno; the child's exit, as the operating system reported it to the process that
+    # waited for it). The last two are what the fault-free path cannot produce (GPT on 680fb49, F2)
     SCRIPTED_FAULTS = {
-        "refuse": (["inputs changed"], 6),
-        "refuse-close-fails": (["inputs changed", "closure failed"], 3),
-        "refuse-then-stop": (["inputs changed", "SIGKILL before the refusal note"], -9),
-        "fail-dir-flush": (["directory flush failed"], 5),
-        "fail-final-dir-flush": (["final directory flush failed"], 0),
-        "marker-write-fails": (["completion signal fault"], 5),
-        "marker-flush-fails": (["completion signal fault"], 0),
-        "marker-torn": (["completion signal fault"], 5),
-        "kill-after-response": (["SIGKILL after the response"], -9),
+        "refuse": (["inputs changed"], [], 6),
+        "refuse-close-fails": (["inputs changed", "closure failed"], ["_record_outcome #1 errno 5"], 3),
+        "refuse-then-stop": (["inputs changed", "SIGKILL before the refusal note"], [], -9),
+        "fail-dir-flush": (["directory flush failed"], ["_sync_dir #1 errno 5"], 5),
+        "fail-final-dir-flush": (["final directory flush failed"], ["_sync_dir #2 errno 5"], 0),
+        "marker-write-fails": (["completion signal fault"], ["_write_private #3 errno 28"], 5),
+        "marker-flush-fails": (["completion signal fault"], ["_write_private #3 errno 5"], 0),
+        "marker-torn": (["completion signal fault"], ["_write_private #3 errno 5"], 5),
+        "kill-after-response": (["SIGKILL after the response"], [], -9),
     }
+
+    # runs the command after its first argument, appends the command's exit to that file (as the operating system
+    # reports it: -9 for a SIGKILL) and ends the same way, so the supervisor above it sees the same exit
+    EXIT_RECORDER = """import os, signal, subprocess, sys
+rc = subprocess.call(sys.argv[2:])
+with open(sys.argv[1], "a") as log:
+    log.write(str(rc) + "\\n")
+if rc < 0:
+    try:
+        signal.signal(-rc, signal.SIG_DFL)
+    except (OSError, ValueError):  # SIGKILL's disposition cannot be changed, nor needs to be
+        pass
+    os.kill(os.getpid(), -rc)  # no-act: ends as the child ended, for the supervisor above
+sys.exit(rc)
+"""
 
     def scripted_parent(self, label: str, brief: Path, decision: Path, policy: Path, state: str, mode: str,
                         url: str | None = None):
         """The real parent, the real supervisor (opted in) and a child scripted by mode: (t, rc, stdout). The mode's
         faults must have fired in this run, exactly in order (self.fired holds what they recorded; GPT on 5a92f77 and
-        735800d, F2), and the child must have ended as that fault ends it, by the supervisor's own record of its exit
-        (a SIGKILL proven by -9, never by the marker logged before it)."""
+        735800d, F2); each exception they raised must have left them, once, at the target, call and errno declared
+        (self.raised, observed where it left the fault); and the child must have ended with the exit declared, as the
+        operating system reported it to the process that waited for it (self.exits: a SIGKILL proven by -9, a
+        repairable exit by its own number, never by the marker logged before it or the class it shares; GPT on
+        680fb49, F2). The supervisor's own record must agree."""
         from unittest import mock
-        script = self.dir / "scripted-child.py"
+        script, recorder = self.dir / "scripted-child.py", self.dir / "exit-recorder.py"
         if not script.exists():
             script.write_text(self.CHILD_SCRIPT)
-        log = self.dir / "fired.log"
-        log.unlink(missing_ok=True)
+        recorder.write_text(self.EXIT_RECORDER)
+        log, raised, exits = self.dir / "fired.log", self.dir / "raised.log", self.dir / f"{label}-exits.log"
+        for f in (log, raised, exits):
+            f.unlink(missing_ok=True)
         D = _load(DISPATCH, f"grok_dispatch_matrix_{label.replace('-', '_')}")
         real = D._load
 
@@ -4289,14 +4326,19 @@ sys.exit(d.main(rest))
             m = real(name, f)
             if f == "route.py":
                 sup = m.supervise
-                m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(script), str(DISPATCH), mode, *cmd[2:]], *a, **k)
+                m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(recorder), str(exits), cmd[0], str(script),
+                                                        str(DISPATCH), mode, *cmd[2:]], *a, **k)
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(decision), "--base-url",
                 url or self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / state)]
         result = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
         self.fired = log.read_text().splitlines() if log.exists() else []
-        faults, exit_code = self.SCRIPTED_FAULTS[mode]
+        self.raised = raised.read_text().splitlines() if raised.exists() else []
+        self.exits = [int(x) for x in exits.read_text().split()] if exits.exists() else []
+        faults, errors, exit_code = self.SCRIPTED_FAULTS[mode]
         self.assertEqual(self.fired, [f"{mode} {what}" for what in faults], f"the scripted faults of {mode!r}")
+        self.assertEqual(self.raised, [f"{mode} {what}" for what in errors], f"the exceptions of {mode!r}")
+        self.assertEqual(self.exits, [exit_code], f"the child's exit in {mode!r}")
         wd = self.watchdog_view(state)
         if exit_code == 0:
             self.assertEqual(wd["last"], "success", wd)
@@ -5260,6 +5302,20 @@ sys.exit(d.main(rest))
                 self.assertFalse(t.is_alive())
                 self.assertEqual(len(posts()), 1)
                 wd, v = self.watchdog_view(f"q54-{n}-state"), self.ledger_view()
+                # what the completion signal's write left (GPT on 680fb49, F2): whole, torn or never made
+                found = list((self.dir / f"q54-{n}-state").glob("dispatch-*/response-evidence.json"))
+                if mode == "marker-write-fails":
+                    self.assertEqual(found, [])
+                else:
+                    (signal_file,) = found
+                    data = signal_file.read_bytes()
+                    if mode == "marker-torn":
+                        self.assertTrue(data)
+                        with self.assertRaises(ValueError):
+                            json.loads(data)
+                    else:
+                        self.assertEqual(sorted(json.loads(data)),
+                                         ["authorization-sha256", "meta-sha256", "nonce", "response-sha256"])
                 if complete:  # both sides: completed
                     self.assertEqual((rc, wd["last"], wd["terminal"]), (0, "success", None), out)
                     self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "completed"}, []))
