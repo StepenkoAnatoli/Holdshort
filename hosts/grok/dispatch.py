@@ -1584,12 +1584,15 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
 
 
 def child_verify(auth_path: Path):
-    """(args, brief, dec, body, price, None, True) when the child may send, else (None, None, None, None, None,
-    reason, consumed): consumed says whether this child consumed the authorization before it refused. Only a child
-    that did is the one that could have sent, so only its refusal may be reported as "no request sent" (break test of
-    46fa979: a second child refused at _consume wrote that record after the consuming child had sent)."""
+    """(args, brief, dec, body, price, None, consumed) when the child may send, else (None, None, None, None, None,
+    reason, consumed) (#187: price, the price planned with the body). consumed is the identity of the authorization this child consumed (ledger, generation, nonce, decision,
+    auth_sha: exactly what _consume recorded it under), or None when it consumed none. Only a child that did is the one
+    that could have sent, so only its refusal may be reported as "no request sent" (break test of 46fa979: a second
+    child refused at _consume wrote that record after the consuming child had sent), and every later step that names
+    the authorization uses this identity, never a new read of auth.json (GPT on e7a606e, F1: a file replaced after the
+    consumption named another dispatch's authorization, which the refusal then closed as its own)."""
     none = (None,) * 5
-    consumed = False
+    consumed = None
     priv = auth_path.parent
     prob = _private_dir_problem(priv)
     if prob:
@@ -1602,15 +1605,17 @@ def child_verify(auth_path: Path):
         if auth.get("mode") not in ("mock", "real"):
             return (*none, "an authorization of an unknown mode", consumed)
         ledger = Path(auth["ledger"])
+        identity = types.SimpleNamespace(ledger=ledger, generation=auth["ledger-generation"], nonce=auth["nonce"],
+                                         decision=auth["decision-sha256"], auth_sha=_sha(auth_bytes))
         appended = []
         try:
-            prob = _consume(ledger, auth["ledger-generation"], auth["nonce"], auth["decision-sha256"], _sha(auth_bytes),
+            prob = _consume(identity.ledger, identity.generation, identity.nonce, identity.decision, identity.auth_sha,
                             appended)
         except OSError as exc:
             if not appended:  # before the consumption: not this child's to report
                 raise
             prob = f"the consumption was recorded, then releasing the ledger locks failed ({exc})"
-        consumed = bool(appended)
+        consumed = identity if appended else None
         if prob:
             return (*none, prob, consumed)
         age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(auth["created-at"])
@@ -1951,8 +1956,12 @@ def send_child(argv) -> int:
     args, brief, dec, body, price, why, consumed = child_verify(auth_path)
     if why:
         closed = False
-        if consumed:  # a child that did not consume this authorization cannot speak for the one that did
-            closed = _close_consumed(auth_path)  # unclosed: the task id stays blocked
+        if consumed is not None:  # a child that did not consume this authorization cannot speak for the one that did
+            # the authorization it consumed, as consumed: never a new read of auth.json, which may since name another
+            # dispatch (GPT on e7a606e, F1 and F2)
+            with contextlib.suppress(OSError):  # unclosed: the task id stays blocked
+                closed = _record_outcome(consumed.ledger, consumed.generation, consumed.nonce, consumed.decision,
+                                         consumed.auth_sha, "closed", consumed_here=True)
             _report_refusal(auth_path.parent, why)  # first: the diagnostic below is best effort (GPT on 26570ad, 8)
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
