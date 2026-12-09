@@ -421,18 +421,27 @@ def _flocked(*paths: Path):
 def _release(fcntl, fds: list, locked: list, quiet: bool = False) -> None:
     """Unlock and close every descriptor, each attempted whatever the others did, and never one twice: after a close
     error the number may already belong to another file (GPT on cf46401, 7: an EIO from the first close left the
-    second open). The first error is raised afterwards, unless quiet (another error is already being reported)."""
-    first = None
+    second open). The first error is raised afterwards, unless quiet (another error is already being reported). An
+    interruption (any exception that is not an OSError) does not stop the others either: the first one is raised after
+    every step was attempted, quiet or not (GPT on 2a5f51f, 3: one in the first unlock skipped every close, so a
+    caller that caught it kept a locked descriptor)."""
+    first, interrupted = None, None
     for i in reversed(locked):
         try:
             fcntl.flock(fds[i], fcntl.LOCK_UN)
         except OSError as exc:
             first = first or exc
+        except BaseException as exc:
+            interrupted = interrupted or exc
     for fd in fds:
         try:
             os.close(fd)
         except OSError as exc:
             first = first or exc
+        except BaseException as exc:
+            interrupted = interrupted or exc
+    if interrupted is not None:
+        raise interrupted
     if first is not None and not quiet:
         raise first
 

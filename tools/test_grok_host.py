@@ -4026,6 +4026,63 @@ sys.exit(d.main(sys.argv[1:]))
         with self.assertRaisesRegex(OSError, "not a complete pair"):
             D._reserve(ledger, "4" * 64, tj("4" * 64))
 
+    def test_q29e_an_interrupted_unlock_still_closes_every_descriptor(self):
+        # GPT on 2a5f51f, 3: _release stopped at the first exception that was not an OSError, so a KeyboardInterrupt
+        # in the first unlock skipped every later unlock and every close; a caller that caught it kept the locked
+        # descriptor and later dispatches waited on it. Each remaining step is now attempted once, then the
+        # interruption is raised
+        import fcntl
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_2a5_q29e")
+        real_open, real_close, real_flock = os.open, os.close, fcntl.flock
+        for case in ("the renamed-snapshot retry", "the release after use"):
+            with self.subTest(case):
+                d = self.dir / f"q29e-{case.split()[1]}"
+                d.mkdir()
+                ledger = d / "ledger.txt"
+                auth = d / "ledger.txt.auth"
+                ledger.write_text(GEN_LINE)
+                os.chmod(ledger, 0o600)
+                if case == "the release after use":
+                    auth.write_text(GEN_LINE)
+                    os.chmod(auth, 0o600)
+                opened, closed, unlocks = [], [], []
+
+                def opening(path, flags, *a, **k):
+                    fd = real_open(path, flags, *a, **k)
+                    if Path(path).parent == d:
+                        opened.append(fd)
+                    return fd
+
+                def closing(fd):
+                    if fd in opened:
+                        closed.append(fd)
+                    return real_close(fd)
+
+                def flock(fd, op):
+                    if op == fcntl.LOCK_UN:
+                        unlocks.append(fd)
+                        if len(unlocks) == 1:
+                            raise KeyboardInterrupt
+                    real_flock(fd, op)
+                    if op == fcntl.LOCK_EX and case.startswith("the renamed") and not auth.exists():
+                        auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot
+                with mock.patch.object(D.os, "open", opening), mock.patch.object(D.os, "close", closing), \
+                        mock.patch.object(fcntl, "flock", flock):
+                    with self.assertRaises(KeyboardInterrupt):
+                        with D._flocked(ledger, auth):
+                            pass
+                self.assertTrue(opened)
+                self.assertEqual(sorted(closed), sorted(opened))  # every descriptor closed, each once
+                for fd in opened:
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+                # nothing is left locked: another process's lock is granted at once
+                import subprocess
+                r = subprocess.run([sys.executable, "-c", "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR); "
+                                    "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)", str(ledger)], timeout=10)
+                self.assertEqual(r.returncode, 0)
+
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
