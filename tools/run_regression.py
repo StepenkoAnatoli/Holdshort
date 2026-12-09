@@ -122,6 +122,7 @@ CHECKS = [
     ("test_run_regression", [sys.executable, "tools/test_run_regression.py"]),
     ("test_install_hooks", [sys.executable, "tools/test_install_hooks.py"]),
     ("test_hook_wiring", [sys.executable, "tools/test_hook_wiring.py"]),
+    ("test_pre_commit_hook", [sys.executable, "tools/test_pre_commit_hook.py"]),
     ("test_strict_canary", [sys.executable, "tools/test_strict_canary.py"]),
     ("test_clone_freshness", [sys.executable, "tools/test_clone_freshness.py"]),
     ("live_fill_sheet_integrity", [sys.executable, "tools/live_fill_tally.py", "--mode", "gate"]),

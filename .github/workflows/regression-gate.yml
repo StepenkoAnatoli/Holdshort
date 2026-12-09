@@ -58,6 +58,9 @@ name: regression-gate
 # gate-older-toolchain runs the same gate on ubuntu-22.04 (Git 2.34, Python 3.10),
 # the toolchain a contributor may actually have; see the job's comment.
 #
+# pre-commit-hook-macos runs the pre-commit hook's suite on macOS, under Homebrew's
+# and the system's bash and git; see the job's comment. Not a required context.
+#
 # adapter-tests (display name claude-code-adapter-tests) runs the Claude Code host
 # adapter's Node suite (node --test hosts/claude-code/route.test.mjs) on every
 # trigger the gate job runs on, because the Python regression gate has no Node
@@ -148,6 +151,31 @@ jobs:
           node-version: '24'
       - name: Claude Code host adapter suite (node --test)
         run: node --test hosts/claude-code/route.test.mjs
+
+  # The pre-commit hook's own suite (tools/test_pre_commit_hook.py) on macOS, where no gate job
+  # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
+  # user's files alone, and still refuses on a failing gate. The second step runs it under the
+  # system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the suite
+  # inside the gate (Git 2.43, and 2.34 in gate-older-toolchain). Not a required context.
+  pre-commit-hook-macos:
+    name: pre-commit-hook-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Pre-commit hook suite
+        run: python tools/test_pre_commit_hook.py
+      - name: Pre-commit hook suite under the system bash and git
+        if: ${{ !cancelled() }}
+        run: |
+          PY="$(command -v python)"
+          export PATH="/bin:/usr/bin:$PATH"
+          command -v bash git python3
+          bash --version | head -n 1
+          git --version
+          "$PY" tools/test_pre_commit_hook.py
 
   # Windows check of the git isolation the gate's tests rely on (tools/git_env.py):
   # caller and personal git config kept out, the empty stand-in config file, and a

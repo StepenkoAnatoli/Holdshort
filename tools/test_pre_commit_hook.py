@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Tests for .githooks/pre-commit: the gate sees exactly the content being committed, and
+the hook leaves the user's checkout alone, merge and sequencer state included.
+
+The hook used to isolate the staged tree with `git stash push --include-untracked
+--keep-index`. With an untracked file or an unstaged change in the tree, the stash's reset
+deleted MERGE_HEAD, MERGE_MSG and MERGE_MODE (or CHERRY_PICK_HEAD / REVERT_HEAD) while the
+commit was being made: the merge commit died on the missing MERGE_HEAD, a cherry-pick or
+revert commit lost its message, and committing again recorded one parent where two were
+meant, or the committer as the author of a picked commit. It also refused every
+`git commit -a` and `git commit -- <paths>` outright, since it ignored the index git names in
+GIT_INDEX_FILE. The hook now runs the gate in a temporary worktree checked out from that
+index, and these tests pin it:
+
+  1. merge, cherry-pick and revert, each finished with `git commit --no-edit` and with
+     `--continue`, and a `git commit` during a rebase stop, each with an untracked file and
+     with an unstaged change: the commit has its parents, message and author, the state is
+     consumed only by the commit, and the untracked or unstaged file is untouched;
+  2. a failing gate still refuses the commit, leaves the merge or sequencer state as it was,
+     and the retry after a passing gate records the real merge;
+  3. a clean tree still commits, and a failing gate on clean content refuses;
+  4. the gate sees what `commit -a` and `commit -- <paths>` commit, not the stale index, and
+     never sees an unstaged change;
+  5. a first commit (no HEAD) runs the gate in place on a clean tree and refuses a dirty one;
+  6. fail-closed setup: no temporary directory, a gate missing from the commit, a commit from
+     a linked worktree, a broken gate worktree, a worktree that cannot be removed (non-root
+     only), and an interrupt during the gate, which leaves nothing behind.
+
+Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
+that records what it saw outside the repository, and its own TMPDIR, so a temporary
+worktree left behind is caught. POSIX only: the hook is a bash script, and Windows CI does
+not commit through it.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
+
+TOOLS = Path(__file__).resolve().parent
+HOOK = TOOLS.parent / ".githooks" / "pre-commit"
+STATE = ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+         "REBASE_HEAD", "rebase-merge")
+MARKER = "FAIL-" + "THE-GATE"  # content that makes the stub gate fail, wherever it is
+
+# The stub gate. It records what it saw, then fails when the control file says so or when
+# any file it can see holds MARKER. Paths are filled in per scratch repository.
+STUB_GATE = r'''
+import json, os, pathlib, signal, subprocess, sys
+RECORD = pathlib.Path({record!r})
+CONTROL = pathlib.Path({control!r})
+MARKER = {marker_head!r} + {marker_tail!r}  # split, so this file does not hold it
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+
+contents = {{}}
+for p in sorted(pathlib.Path(".").rglob("*")):
+    if p.parts[0] == ".git" or not p.is_file():
+        continue
+    contents[p.as_posix()] = p.read_text(encoding="utf-8")
+RECORD.write_text(json.dumps({{
+    "cwd": os.getcwd(),
+    "home": os.environ.get("HOME", ""),
+    "git_env": sorted(k for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") if k in os.environ),
+    "head": git("rev-parse", "HEAD"),
+    "tree": git("write-tree"),
+    # raw: the first column of a status line can be a space
+    "status": subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],
+                             capture_output=True, text=True).stdout,
+    "contents": contents,
+}}), encoding="utf-8")
+mode = CONTROL.read_text(encoding="utf-8").strip() if CONTROL.exists() else "pass"
+if mode == "interrupt":
+    os.killpg(0, signal.SIGINT)
+if mode == "break-gitfile":
+    pathlib.Path(".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+if mode == "lock-parent":
+    locked = pathlib.Path("..", "locked")
+    locked.mkdir()
+    (locked / "f").write_text("x", encoding="utf-8")
+    locked.chmod(0o500)
+sys.exit(1 if mode == "fail" or any(MARKER in t for t in contents.values()) else 0)
+'''
+
+
+class Scratch:
+    """A throwaway repository wired to the tracked hook, with a stub gate."""
+
+    def __init__(self, root: Path, born: bool = True):
+        self.root = root
+        self.repo = root / "repo"
+        self.tmpdir = root / "tmp"
+        self.record = root / "gate-record.json"
+        self.control = root / "gate-control"
+        for d in (self.repo, self.tmpdir, root / "home"):
+            d.mkdir()
+        empty = root / "empty-gitconfig"
+        empty.write_text("", encoding="utf-8")
+        # No git variable of the caller reaches the scratch's git: under the gate this test
+        # itself runs below a hook, and git's own hook variables would redirect it.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1",
+                        GIT_EDITOR="true", HOME=str(root / "home"), TMPDIR=str(self.tmpdir))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Committer")
+        self.git("config", "user.email", "committer@example.invalid")
+        self.git("config", "core.hooksPath", ".githooks")
+        (self.repo / ".githooks").mkdir()
+        shutil.copy2(HOOK, self.repo / ".githooks" / "pre-commit")
+        os.chmod(self.repo / ".githooks" / "pre-commit", 0o755)
+        (self.repo / "tools").mkdir()
+        self.write("tools/run_regression.py", STUB_GATE.format(
+            record=str(self.record), control=str(self.control),
+            marker_head=MARKER[:4], marker_tail=MARKER[4:]))
+        self.write("f.txt", "1\n2\n3\n")
+        self.write("g.txt", "g\n")
+        if born:
+            self.git("add", "-A")
+            self.git("commit", "-q", "--no-verify", "-m", "base")
+
+    # --- plumbing -------------------------------------------------------------------
+    def git(self, *args, check=True, env=None, cwd=None):
+        done = subprocess.run(["git", *args], cwd=cwd or self.repo, env=env or self.env,
+                              capture_output=True, text=True, timeout=120)
+        if check and done.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed:\n{done.stdout}{done.stderr}")
+        return done
+
+    def out(self, *args, cwd=None) -> str:
+        return self.git(*args, cwd=cwd).stdout.strip()
+
+    def status(self, cwd=None) -> list:
+        """Porcelain status lines, unstripped: the first column can be a space."""
+        return self.git("status", "--porcelain", "--untracked-files=all", cwd=cwd).stdout.splitlines()
+
+    def write(self, name: str, text: str, base: Path | None = None) -> None:
+        path = (base or self.repo) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def set_gate(self, mode: str) -> None:
+        self.control.write_text(mode, encoding="utf-8")
+
+    def through_hook(self, *args, cwd=None, new_session=False):
+        """Run a git command that commits through the hook. Clears the last gate record."""
+        if self.record.exists():
+            self.record.unlink()
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=300,
+                              start_new_session=new_session)
+
+    def gate_record(self) -> dict:
+        return json.loads(self.record.read_text(encoding="utf-8"))
+
+    def state(self, cwd=None) -> dict:
+        """The merge / sequencer state files present, with their contents."""
+        gitdir = Path(self.out("rev-parse", "--absolute-git-dir", cwd=cwd))
+        found = {}
+        for name in STATE:
+            p = gitdir / name
+            if p.is_file():
+                found[name] = p.read_text(encoding="utf-8")
+            elif p.is_dir():
+                found[name] = "<dir>"
+        return found
+
+    def parents(self, rev="HEAD", cwd=None) -> list:
+        return self.out("rev-list", "--parents", "-1", rev, cwd=cwd).split()[1:]
+
+    def committed_contents(self, rev="HEAD", cwd=None) -> dict:
+        names = self.out("ls-tree", "-r", "--name-only", rev, cwd=cwd).splitlines()
+        return {n: self.git("show", f"{rev}:{n}", cwd=cwd).stdout for n in names}
+
+    def index_contents(self, cwd=None) -> dict:
+        names = self.out("ls-files", cwd=cwd).splitlines()
+        return {n: self.git("show", f":{n}", cwd=cwd).stdout for n in names}
+
+    def worktrees(self) -> list:
+        lines = self.out("worktree", "list", "--porcelain").splitlines()
+        return [line.split(" ", 1)[1] for line in lines if line.startswith("worktree ")]
+
+    # --- operations stopped on a conflict, resolved and staged -----------------------
+    def resolve(self, cwd=None) -> None:
+        self.write("f.txt", "1\n2-resolved\n3\n", base=cwd)
+        self.git("add", "f.txt", cwd=cwd)
+
+    def side_commits(self, cwd=None, author_env=None):
+        """`other` and the current branch both change line 2 of f.txt."""
+        branch = self.out("symbolic-ref", "--short", "HEAD", cwd=cwd)
+        self.git("checkout", "-q", "-b", "other", cwd=cwd)
+        self.write("f.txt", "1\n2-other\n3\n", base=cwd)
+        self.git("commit", "-qam", "picked change", "--no-verify", cwd=cwd, env=author_env)
+        self.git("checkout", "-q", branch, cwd=cwd)
+        self.write("f.txt", "1\n2-main\n3\n", base=cwd)
+        self.git("commit", "-qam", "main change", "--no-verify", cwd=cwd)
+
+    def stop_merge(self, cwd=None) -> None:
+        self.side_commits(cwd=cwd)
+        assert self.git("merge", "other", check=False, cwd=cwd).returncode != 0
+        self.resolve(cwd=cwd)
+
+    def stop_cherry_pick(self) -> None:
+        picked = dict(self.env, GIT_AUTHOR_NAME="Picked Author",
+                      GIT_AUTHOR_EMAIL="picked@example.invalid")
+        self.side_commits(author_env=picked)
+        assert self.git("cherry-pick", "other", check=False).returncode != 0
+        self.resolve()
+
+    def stop_revert(self) -> None:
+        self.write("f.txt", "1\n2-a\n3\n")
+        self.git("commit", "-qam", "a", "--no-verify")
+        reverted = self.out("rev-parse", "HEAD")
+        self.write("f.txt", "1\n2-b\n3\n")
+        self.git("commit", "-qam", "b", "--no-verify")
+        assert self.git("revert", "--no-edit", reverted, check=False).returncode != 0
+        self.resolve()
+
+    def stop_rebase(self) -> None:
+        self.git("checkout", "-q", "-b", "feature")
+        self.write("f.txt", "1\n2-feat\n3\n")
+        self.git("commit", "-qam", "feat", "--no-verify")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "1\n2-main\n3\n")
+        self.git("commit", "-qam", "main change", "--no-verify")
+        self.git("checkout", "-q", "feature")
+        assert self.git("rebase", "main", check=False).returncode != 0
+        self.resolve()
+
+    def add_dirt(self, kind: str, base: Path | None = None) -> None:
+        if kind == "untracked":
+            self.write("notes/scratch.txt", "mine\n", base=base)
+        elif kind == "unstaged":
+            self.write("g.txt", "g-unstaged\n", base=base)
+
+
+class HookCase(unittest.TestCase):
+    def setUp(self):
+        if sys.platform == "win32":
+            self.skipTest("the hook is a bash script; Windows CI does not commit through it")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._n = 0
+
+    def scratch(self, born: bool = True) -> Scratch:
+        self._n += 1
+        root = Path(self._tmp.name) / f"s{self._n}"
+        root.mkdir()
+        return Scratch(root, born=born)
+
+    # --- shared assertions -----------------------------------------------------------
+    def assert_dirt_untouched(self, s: Scratch, kind: str, base: Path | None = None):
+        base = base or s.repo
+        status = s.status(cwd=base)
+        if kind == "untracked":
+            self.assertEqual((base / "notes" / "scratch.txt").read_text(encoding="utf-8"), "mine\n")
+            self.assertIn("?? notes/scratch.txt", status)
+        elif kind == "unstaged":
+            self.assertEqual((base / "g.txt").read_text(encoding="utf-8"), "g-unstaged\n")
+            self.assertIn(" M g.txt", status)
+        self.assertEqual(s.out("stash", "list", cwd=base), "", "the hook must not leave a stash")
+
+    def assert_gate_saw(self, s: Scratch, tree: str, head: str, contents: dict, in_place=False):
+        """The gate ran on exactly `contents` (tree `tree`, on HEAD `head`) and nothing else."""
+        rec = s.gate_record()
+        self.assertEqual(rec["tree"], tree, "the gate's checkout must hold the tree being committed")
+        self.assertEqual(rec["head"], head, "the gate's HEAD must be the commit's first parent")
+        self.assertEqual(rec["contents"], contents,
+                         "the gate must see exactly the committed files: no untracked file, "
+                         "no unstaged change")
+        dirty = [line for line in rec["status"].splitlines()
+                 if line.startswith("??") or line[1:2] not in (" ", "")]
+        self.assertEqual(dirty, [], "the gate's checkout must have nothing unstaged or untracked")
+        self.assertEqual(rec["git_env"], [], "git's hook variables must not reach the gate")
+        cwd = Path(rec["cwd"]).resolve()
+        self.assertEqual(Path(rec["home"]).resolve(), cwd, "HOME is the root of the gate's checkout")
+        if in_place:
+            self.assertEqual(cwd, s.repo.resolve())
+        else:
+            self.assertNotEqual(cwd, s.repo.resolve(), "the gate must run in a temporary worktree")
+
+    def assert_gate_saw_commit(self, s: Scratch, rev="HEAD", cwd=None):
+        self.assert_gate_saw(s, s.out("rev-parse", f"{rev}^{{tree}}", cwd=cwd),
+                             s.parents(rev, cwd=cwd)[0], s.committed_contents(rev, cwd=cwd))
+
+    def assert_no_leftovers(self, s: Scratch, worktrees=1):
+        self.assertEqual(len(s.worktrees()), worktrees,
+                         f"the gate's temporary worktree must be removed: {s.worktrees()}")
+        self.assertEqual(sorted(os.listdir(s.tmpdir)), [],
+                         "the gate's temporary directory must be removed")
+
+
+class OperationsInProgress(HookCase):
+    """1. A merge, cherry-pick, revert or rebase step commits with its state intact."""
+
+    def test_merge_commit_keeps_both_parents(self):
+        for command in (["commit", "--no-edit"], ["merge", "--continue"]):
+            for kind in ("untracked", "unstaged"):
+                with self.subTest(command=command, dirt=kind):
+                    s = self.scratch()
+                    s.stop_merge()
+                    ours, theirs = s.out("rev-parse", "HEAD"), s.out("rev-parse", "other")
+                    s.add_dirt(kind)
+                    done = s.through_hook(*command)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertIn("pre-commit: regression gate PASS", done.stdout + done.stderr)
+                    self.assertEqual(s.parents(), [ours, theirs], "a merge commit has two parents")
+                    self.assertEqual(s.out("log", "-1", "--format=%s"), "Merge branch 'other'")
+                    self.assertEqual(s.state(), {})
+                    self.assertEqual(s.committed_contents()["f.txt"], "1\n2-resolved\n3\n")
+                    self.assertEqual(s.committed_contents()["g.txt"], "g\n")
+                    self.assert_gate_saw_commit(s)
+                    self.assert_dirt_untouched(s, kind)
+                    self.assert_no_leftovers(s)
+
+    def test_cherry_pick_commit_keeps_message_and_author(self):
+        for command in (["commit", "--no-edit"], ["cherry-pick", "--continue"]):
+            for kind in ("untracked", "unstaged"):
+                with self.subTest(command=command, dirt=kind):
+                    s = self.scratch()
+                    s.stop_cherry_pick()
+                    before = s.out("rev-parse", "HEAD")
+                    s.add_dirt(kind)
+                    done = s.through_hook(*command)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertEqual(s.parents(), [before])
+                    self.assertEqual(s.out("log", "-1", "--format=%s"), "picked change")
+                    self.assertEqual(s.out("log", "-1", "--format=%an <%ae>"),
+                                     "Picked Author <picked@example.invalid>")
+                    self.assertEqual(s.state(), {})
+                    self.assert_gate_saw_commit(s)
+                    self.assert_dirt_untouched(s, kind)
+                    self.assert_no_leftovers(s)
+
+    def test_revert_commit_keeps_message(self):
+        for command in (["commit", "--no-edit"], ["revert", "--continue"]):
+            for kind in ("untracked", "unstaged"):
+                with self.subTest(command=command, dirt=kind):
+                    s = self.scratch()
+                    s.stop_revert()
+                    before = s.out("rev-parse", "HEAD")
+                    s.add_dirt(kind)
+                    done = s.through_hook(*command)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertEqual(s.parents(), [before])
+                    self.assertEqual(s.out("log", "-1", "--format=%s"), 'Revert "a"')
+                    self.assertEqual(s.state(), {})
+                    self.assert_gate_saw_commit(s)
+                    self.assert_dirt_untouched(s, kind)
+                    self.assert_no_leftovers(s)
+
+    def test_commit_during_a_rebase_stop_keeps_the_rebase(self):
+        # `git rebase --continue` commits without running pre-commit (git's sequencer passes
+        # --no-verify); a `git commit` made at the stop does run it.
+        for kind in ("untracked", "unstaged"):
+            with self.subTest(dirt=kind):
+                s = self.scratch()
+                s.stop_rebase()
+                onto = s.out("rev-parse", "main")
+                s.add_dirt(kind)
+                done = s.through_hook("commit", "--no-edit")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(s.parents(), [onto])
+                self.assertEqual(s.out("log", "-1", "--format=%s"), "feat")
+                self.assertIn("rebase-merge", s.state(), "the rebase is still in progress")
+                self.assert_gate_saw_commit(s)
+                self.assert_dirt_untouched(s, kind)
+                self.assert_no_leftovers(s)
+                if kind == "untracked":
+                    done = s.through_hook("rebase", "--continue")
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertNotIn("rebase-merge", s.state(), "the rebase is finished")
+                    self.assertEqual(s.out("symbolic-ref", "--short", "HEAD"), "feature")
+                    self.assertEqual(s.parents("feature"), [onto])
+                    self.assert_dirt_untouched(s, kind)
+
+
+class FailingGate(HookCase):
+    """2-3. A failing gate refuses the commit and changes nothing; a clean tree still works."""
+
+    def test_refusal_keeps_the_operation_and_the_retry_records_it(self):
+        ops = {"merge": Scratch.stop_merge, "cherry-pick": Scratch.stop_cherry_pick,
+               "revert": Scratch.stop_revert}
+        for op, stop in ops.items():
+            for kind in ("untracked", "unstaged"):
+                with self.subTest(op=op, dirt=kind):
+                    s = self.scratch()
+                    stop(s)
+                    head = s.out("rev-parse", "HEAD")
+                    s.add_dirt(kind)
+                    state, tree, staged = s.state(), s.out("write-tree"), s.index_contents()
+                    s.set_gate("fail")
+                    done = s.through_hook("commit", "--no-edit")
+                    self.assertNotEqual(done.returncode, 0, "a failing gate must refuse the commit")
+                    self.assertIn("pre-commit: regression gate FAILED (exit 1)",
+                                  done.stdout + done.stderr)
+                    self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                    self.assertEqual(s.state(), state, "a refusal must leave the operation's state")
+                    self.assertEqual(s.out("write-tree"), tree, "a refusal must leave the index")
+                    self.assert_gate_saw(s, tree, head, staged)
+                    self.assert_dirt_untouched(s, kind)
+                    self.assert_no_leftovers(s)
+
+                    s.set_gate("pass")
+                    done = s.through_hook("commit", "--no-edit")
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    expected = [head, s.out("rev-parse", "other")] if op == "merge" else [head]
+                    self.assertEqual(s.parents(), expected)
+                    self.assertEqual(s.out("write-tree"), tree)
+                    self.assertEqual(s.state(), {})
+                    self.assert_dirt_untouched(s, kind)
+                    self.assert_no_leftovers(s)
+
+    def test_clean_tree_commits(self):
+        s = self.scratch()
+        s.write("f.txt", "1\n2-clean\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        done = s.through_hook("commit", "-m", "clean")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("pre-commit: regression gate PASS — commit allowed", done.stdout + done.stderr)
+        self.assertEqual(s.parents(), [head])
+        self.assert_gate_saw_commit(s)
+        self.assertEqual(s.out("status", "--porcelain"), "")
+        self.assert_no_leftovers(s)
+
+    def test_clean_tree_with_failing_content_is_refused(self):
+        s = self.scratch()
+        s.write("f.txt", f"1\n{MARKER}\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        done = s.through_hook("commit", "-m", "bad")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.out("diff", "--cached", "--name-only"), "f.txt", "the index is kept")
+        self.assert_no_leftovers(s)
+
+
+class WhatTheGateSees(HookCase):
+    """4. The gate sees the index git commits: `commit -a`, `commit -- <paths>`, never unstaged."""
+
+    def test_unstaged_content_is_not_gated(self):
+        s = self.scratch()
+        s.write("g.txt", "g2\n")
+        s.git("add", "g.txt")
+        s.write("f.txt", f"1\n{MARKER}\n3\n")  # unstaged: the gate must not see it
+        done = s.through_hook("commit", "-m", "staged only")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.committed_contents()["f.txt"], "1\n2\n3\n")
+        self.assert_gate_saw_commit(s)
+        self.assertIn(MARKER, (s.repo / "f.txt").read_text(encoding="utf-8"))
+        self.assert_no_leftovers(s)
+
+    def test_commit_all_and_commit_paths_gate_what_they_commit(self):
+        for command in (["commit", "-a", "-m", "all"], ["commit", "-m", "paths", "--", "f.txt"]):
+            with self.subTest(command=command):
+                s = self.scratch()
+                s.add_dirt("untracked")
+                s.write("f.txt", "1\n2-new\n3\n")
+                head = s.out("rev-parse", "HEAD")
+                done = s.through_hook(*command)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(s.parents(), [head])
+                self.assertEqual(s.committed_contents()["f.txt"], "1\n2-new\n3\n")
+                self.assert_gate_saw_commit(s)
+                self.assert_dirt_untouched(s, "untracked")
+                self.assert_no_leftovers(s)
+
+                s.write("f.txt", f"1\n{MARKER}\n3\n")
+                head = s.out("rev-parse", "HEAD")
+                done = s.through_hook(*command)
+                self.assertNotEqual(done.returncode, 0,
+                                    "the gate must see the content `commit -a` / `-- <path>` commits")
+                self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertEqual(s.out("diff", "--cached", "--name-only"), "",
+                                 "a refused partial commit leaves the index as it was")
+                self.assert_no_leftovers(s)
+
+
+class FirstCommit(HookCase):
+    """5. With no HEAD the gate runs in place, and only on a clean tree."""
+
+    def test_clean_first_commit_runs_in_place(self):
+        s = self.scratch(born=False)
+        s.git("add", "-A")
+        done = s.through_hook("commit", "-m", "root")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.parents(), [])
+        rec = s.gate_record()
+        self.assertEqual(Path(rec["cwd"]).resolve(), s.repo.resolve())
+        self.assertEqual(rec["contents"], s.committed_contents())
+        self.assertEqual(Path(rec["home"]).resolve(), s.repo.resolve())
+        self.assert_no_leftovers(s)
+
+    def test_dirty_first_commit_is_refused(self):
+        for kind in ("untracked", "unstaged"):
+            with self.subTest(dirt=kind):
+                s = self.scratch(born=False)
+                s.git("add", "-A")
+                s.add_dirt(kind)
+                done = s.through_hook("commit", "-m", "root")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("this is the first commit", done.stdout + done.stderr)
+                self.assertFalse(s.record.exists(), "the gate must not run on a dirty first commit")
+                self.assertNotEqual(s.git("rev-parse", "-q", "--verify", "HEAD", check=False)
+                                    .returncode, 0)
+                status = s.status()
+                if kind == "untracked":
+                    self.assertIn("?? notes/scratch.txt", status)
+                else:
+                    self.assertIn("AM g.txt", status)
+                    self.assertEqual((s.repo / "g.txt").read_text(encoding="utf-8"), "g-unstaged\n")
+
+
+class FailClosed(HookCase):
+    """6. Setup and cleanup failures refuse the commit; nothing of the user's is touched."""
+
+    def test_no_temporary_directory_refuses(self):
+        s = self.scratch()
+        s.stop_merge()
+        s.add_dirt("untracked")
+        head, state = s.out("rev-parse", "HEAD"), s.state()
+        s.env["TMPDIR"] = str(s.root / "missing")
+        done = s.through_hook("commit", "--no-edit")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("cannot make a temporary directory for the gate", done.stdout + done.stderr)
+        self.assertFalse(s.record.exists())
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.state(), state)
+        self.assert_dirt_untouched(s, "untracked")
+        self.assertEqual(len(s.worktrees()), 1)
+
+    def test_gate_missing_from_the_commit_refuses(self):
+        s = self.scratch()
+        s.git("rm", "-q", "--cached", "tools/run_regression.py")  # still on disk, untracked
+        done = s.through_hook("commit", "-m", "drop the gate")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("tools/run_regression.py missing", done.stdout + done.stderr)
+        self.assertFalse(s.record.exists())
+        self.assert_no_leftovers(s)
+
+    def test_commit_from_a_linked_worktree(self):
+        s = self.scratch()
+        linked = s.root / "linked"
+        s.git("worktree", "add", "-q", "-b", "side", str(linked))
+        s.stop_merge(cwd=linked)
+        ours = s.out("rev-parse", "HEAD", cwd=linked)
+        s.add_dirt("untracked", base=linked)
+        done = s.through_hook("commit", "--no-edit", cwd=linked)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.parents(cwd=linked), [ours, s.out("rev-parse", "other")])
+        self.assert_gate_saw_commit(s, cwd=linked)
+        self.assertNotEqual(Path(s.gate_record()["cwd"]).resolve(), linked.resolve())
+        self.assert_dirt_untouched(s, "untracked", base=linked)
+        self.assert_no_leftovers(s, worktrees=2)
+
+    def test_broken_gate_worktree_is_still_removed(self):
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        s.set_gate("break-gitfile")
+        done = s.through_hook("commit", "-m", "x")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_no_leftovers(s)
+        admin = s.repo / ".git" / "worktrees"
+        self.assertEqual(sorted(os.listdir(admin)) if admin.exists() else [], [],
+                         "the worktree's entry in .git/worktrees must be removed too")
+
+    def test_worktree_that_cannot_be_removed_refuses(self):
+        probe = Path(self._tmp.name) / "probe"
+        probe.mkdir()
+        (probe / "f").write_text("x", encoding="utf-8")
+        probe.chmod(0o500)
+        try:
+            os.remove(probe / "f")
+            self.skipTest("this process deletes files in a read-only directory (root, or "
+                          "CAP_DAC_OVERRIDE), so a worktree that cannot be removed cannot be made")
+        except PermissionError:
+            pass
+        finally:
+            probe.chmod(0o700)
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        s.set_gate("lock-parent")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+            self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit")
+            self.assertIn("was not removed — commit refused", done.stdout + done.stderr)
+            self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        finally:
+            for locked in s.tmpdir.glob("*/locked"):
+                locked.chmod(0o700)
+
+    def test_interrupt_during_the_gate_leaves_nothing_behind(self):
+        s = self.scratch()
+        s.stop_merge()
+        s.add_dirt("untracked")
+        head, state, tree = s.out("rev-parse", "HEAD"), s.state(), s.out("write-tree")
+        s.set_gate("interrupt")
+        done = s.through_hook("commit", "--no-edit", new_session=True)
+        self.assertNotEqual(done.returncode, 0)
+        # The interrupted git exits at once; the hook cleans up as it exits after it.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
+            time.sleep(0.1)
+        self.assert_no_leftovers(s)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.state(), state)
+        self.assertEqual(s.out("write-tree"), tree)
+        self.assert_dirt_untouched(s, "untracked")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

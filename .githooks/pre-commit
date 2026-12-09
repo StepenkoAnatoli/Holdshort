@@ -1,39 +1,125 @@
 #!/usr/bin/env bash
 # Pre-commit hook: no commit is created unless the full regression gate passes
-# on the exact content being committed (HEAD + index). Fail-closed: any
-# stash failure, gate failure, or restore failure aborts the commit.
+# on the exact content being committed (HEAD + the index git is committing).
+# Fail-closed: a failure to build that content, a gate failure, or a failure to
+# clean up after the gate refuses the commit.
+#
+# How: `git write-tree` on the index git names in GIT_INDEX_FILE gives the tree
+# this commit records (for `commit -a` and `commit -- <paths>` too, which commit
+# a temporary index). That tree is checked out at HEAD in a throwaway linked
+# worktree, and the gate runs there. Nothing in the user's checkout is touched:
+# not its files (staged, unstaged or untracked), not its index or stash, and not
+# the state of a merge, cherry-pick, revert or rebase in progress (MERGE_HEAD,
+# MERGE_MSG, MERGE_MODE, CHERRY_PICK_HEAD, REVERT_HEAD, rebase-merge/).
+#
+# The hook used to isolate the staged tree with `git stash push
+# --include-untracked --keep-index` in the user's checkout. The stash's reset
+# deleted that state: a merge commit then died on the missing MERGE_HEAD, and
+# committing again recorded one parent where two were meant
+# (tools/test_pre_commit_hook.py).
+#
+# A first commit has no HEAD to check out. It runs the gate in place, and only
+# when the working tree holds exactly the content being committed.
+#
+# The gate runs with HOME set to the root of the checkout it runs in, so no
+# personal git config reaches its tests (tools/git_env.py).
 set -u
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-cd "$REPO_ROOT"
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-export HOME="$REPO_ROOT"
+
+refuse() {
+  echo "pre-commit: $* — commit refused" >&2
+  exit 1
+}
+
+# Read with the environment git gave the hook, before it is cleared below.
+REPO_ROOT="$(git rev-parse --show-toplevel)" || refuse "cannot find the working tree's root"
+cd "$REPO_ROOT" || refuse "cannot enter $REPO_ROOT"
+OWN_GIT_DIR="$(git rev-parse --absolute-git-dir)" || refuse "cannot find the repository's git directory"
 GATE="tools/run_regression.py"
-[ -f "$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
 # python3, not `python`: many distributions ship only the former, and a missing
 # interpreter must refuse the commit rather than skip the gate.
 PY="$(command -v python3 || command -v python || true)"
 [ -n "$PY" ] || { echo "pre-commit: no python3 on PATH — commit refused" >&2; exit 1; }
 
-UNSTAGED=$(git diff --name-only)
-UNTRACKED=$(git ls-files --others --exclude-standard)
-STASHED=0
-if [ -n "$UNSTAGED$UNTRACKED" ]; then
-  git stash push -q --include-untracked --keep-index || {
-    echo "pre-commit: could not isolate staged tree — commit refused" >&2
-    exit 1
-  }
-  STASHED=1
+# The tree this commit records: the index git is committing (GIT_INDEX_FILE).
+TREE="$(git write-tree)" || refuse "cannot read the content being committed (git write-tree failed)"
+if HEAD_OID="$(git rev-parse -q --verify 'HEAD^{commit}')"; then
+  DIRTY=""
+else
+  # Only an unborn branch (a first commit) may lack a HEAD commit.
+  HEAD_REF="$(git symbolic-ref -q HEAD)" && ! git rev-parse -q --verify "$HEAD_REF" >/dev/null \
+    || refuse "HEAD does not name a commit"
+  HEAD_OID=""
+  UNSTAGED="$(git diff --name-only)" || refuse "cannot list unstaged changes"
+  UNTRACKED="$(git ls-files --others --exclude-standard)" || refuse "cannot list untracked files"
+  DIRTY="$UNSTAGED$UNTRACKED"
 fi
 
-GATE_EXIT=0
-"$PY" "$GATE" || GATE_EXIT=$?
+# Neither the gate nor the gate's checkout may follow the user's repository
+# through these: GIT_INDEX_FILE would point every git command at the commit's index.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
-if [ "$STASHED" -eq 1 ]; then
-  git stash pop -q || {
-    echo "pre-commit: gate ran but worktree restore FAILED —" \
-         "your unstaged changes are in 'git stash list'; commit REFUSED" >&2
-    exit 1
+GATE_EXIT=0
+if [ -z "$HEAD_OID" ]; then
+  [ -z "$DIRTY" ] || refuse "this is the first commit, so the gate runs in the working tree itself," \
+    "and the working tree holds unstaged changes or untracked files that are not being committed;" \
+    "commit them, remove them, or list them in .gitignore first"
+  [ -f "$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
+  HOME="$REPO_ROOT" "$PY" "$GATE" || GATE_EXIT=$?
+else
+  PARENT=""
+  WT=""
+  ADMIN=""
+  # Removes the gate's worktree. Leaves CLEANUP_FAILED naming what is left behind.
+  cleanup() {
+    CLEANUP_FAILED=""
+    if [ -n "$WT" ]; then
+      git worktree remove --force "$WT" >/dev/null 2>&1 \
+        || { rm -rf "$WT"; git worktree remove --force "$WT" >/dev/null 2>&1; }
+    fi
+    [ -z "$PARENT" ] || rm -rf "$PARENT"
+    if [ -n "$PARENT" ] && [ -e "$PARENT" ]; then CLEANUP_FAILED="$PARENT"; fi
+    if [ -n "$ADMIN" ] && [ -e "$ADMIN" ]; then CLEANUP_FAILED="$CLEANUP_FAILED $ADMIN"; fi
+    if [ -n "$CLEANUP_FAILED" ]; then
+      echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
+           "(remove it with: git worktree remove --force $WT)" >&2
+    fi
+    PARENT=""; WT=""; ADMIN=""
+    [ -z "$CLEANUP_FAILED" ]
   }
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  TMPBASE="${TMPDIR:-/tmp}"
+  PARENT="$(mktemp -d "${TMPBASE%/}/holdshort-pre-commit.XXXXXX")" \
+    || refuse "cannot make a temporary directory for the gate"
+  WT="$PARENT/${PARENT##*/}"
+  git worktree add -q --detach --no-checkout "$WT" "$HEAD_OID" \
+    || refuse "cannot add the gate's temporary worktree"
+  ADMIN="$(git -C "$WT" rev-parse --absolute-git-dir)" \
+    || refuse "cannot find the gate's temporary worktree"
+  # read-tree below overwrites an index and its files: it must reach the new
+  # worktree's, never the user's.
+  WT_PREFIX="$(git -C "$WT" rev-parse --show-prefix)" || WT_PREFIX="?"
+  { [ -z "$WT_PREFIX" ] && [ "$ADMIN" != "$OWN_GIT_DIR" ]; } \
+    || refuse "the gate's temporary worktree is not a separate worktree"
+  (cd "$WT" && git read-tree --reset -u "$TREE") \
+    || refuse "cannot check out the content being committed"
+  CHECKED="$(cd "$WT" && git write-tree)" && [ "$CHECKED" = "$TREE" ] \
+    || refuse "the gate's checkout does not hold the content being committed"
+  [ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
+
+  echo "pre-commit: running the regression gate on the content being committed" \
+       "(tree ${TREE:0:12} on HEAD ${HEAD_OID:0:12}) in a temporary worktree"
+  (cd "$WT" && HOME="$WT" "$PY" "$GATE") || GATE_EXIT=$?
+
+  WT_SHOWN="$WT"
+  if ! cleanup; then
+    echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree $WT_SHOWN" \
+         "was not removed — commit refused" >&2
+    exit 1
+  fi
 fi
 
 if [ "$GATE_EXIT" -ne 0 ]; then
