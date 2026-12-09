@@ -311,7 +311,10 @@ supervision. It does not call the xAI API and does not perform live routing.
     from that one snapshot, what it holds and whether the job checks (an
     unresolved dispatch, the repair allowance) would refuse a fresh
     decision; a pair it cannot read again is reported as such, neither
-    resolved nor unresolved.
+    resolved nor unresolved. The parent keeps the identity it issued
+    (nonce, decision, authorization digest) for every ledger lookup and
+    write; if the hand-off's `auth.json` changed after issuance, its report
+    is read-only: what the ledger holds for that identity, nothing written.
   - Order: the child sends only after the reservation, issuance and its
     own consumption are durable; it writes the response and its metadata
     (`response.json`, `response-meta.json`), each flushed, then the
