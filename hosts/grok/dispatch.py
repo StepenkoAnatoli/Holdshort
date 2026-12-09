@@ -1126,8 +1126,8 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
 
 
 def _ledger_outcome(ledger: Path, generation: str, nonce: str):
-    """What the pair now records for nonce, read under both locks: (class or None, committed), or None when the pair
-    cannot be read or is no longer this generation's."""
+    """What the pair now records for nonce, read under both locks: (class or None, committed, consumed), or None when
+    the pair cannot be read or is no longer this generation's."""
     auth_path = _auth_ledger(ledger)
     try:
         with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
@@ -1137,7 +1137,7 @@ def _ledger_outcome(ledger: Path, generation: str, nonce: str):
     if pair is None or pair.generation != generation:
         return None
     o = pair.outcomes.get(nonce)
-    return (o.cls if o else None, nonce in pair.committed)
+    return (o.cls if o else None, nonce in pair.committed, nonce in pair.consumed)
 
 
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
@@ -1497,7 +1497,18 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                               "ledger pair."))
         return REFUSED
     if closed:
-        print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
+        # a closure is committed only before any request: by the parent for an unconsumed authorization, or by the
+        # consuming child when it refused before sending. The consumption tells them apart, also when that child
+        # stopped before its refusal note (GPT on bd4bff0, F10)
+        held = _ledger_outcome(args.ledger, generation, nonce)
+        if held is not None and held[2]:
+            print(f"Supervised send failed: rc={rc}; the child that used the authorization closed it before sending "
+                  "(it left no refusal note): no request sent")
+        elif held is not None:
+            print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
+        else:
+            print(f"Supervised send failed: rc={rc}; the authorization is closed, so no request was sent, but the "
+                  "ledger cannot be read again to say which process closed it")
         return rc or SEND_UNRESOLVED
     try:
         data, meta = _published_evidence(auth.parent)

@@ -3998,6 +3998,9 @@ if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the c
         real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])
         raise OSError(5, "Input/output error")
     d._write_private = write
+if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
+    d._file_shas = lambda args: ("0" * 64, "0" * 64)
+    d._report_refusal = lambda priv, why: os.kill(os.getpid(), signal.SIGKILL)
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
     d._file_shas = lambda args: ("0" * 64, "0" * 64)
 if mode == "refuse-close-fails":
@@ -4907,6 +4910,24 @@ sys.exit(d.main(rest))
                     self.assertIn("the outcome is unknown", out)
                     self.assertIn("outcome unknown", wd["terminal"])
                     self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q55_a_childs_closure_without_its_note_is_not_reported_as_an_unused_handoff(self):
+        # GPT on bd4bff0, F10: the child consumed, committed its closure, then stopped before writing its refusal
+        # note; the parent found the closure and reported "no child used the authorization", though the ledger holds
+        # the consumption
+        self.ledger = self.dir / "q55-ledger.txt"
+        brief = self.fix / "brief-general.json"
+        first, policy = self.repair_decision(brief, "q55-original")
+        t, rc, out = self.scripted_parent("q55", brief, first, policy, "q55-state", "refuse-then-stop")
+        self.assertFalse(t.is_alive())
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("no child used the authorization", out)
+        self.assertIn("the child that used the authorization closed it before sending", out)
+        v = self.ledger_view()
+        self.assertEqual(len(v.consumed), 1)
+        self.assertEqual(v.outcomes, {self.hash_of(first): "closed"})
+        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
