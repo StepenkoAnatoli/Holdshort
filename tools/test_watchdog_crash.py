@@ -665,6 +665,10 @@ After GPT's forty-ninth review of #179 (test code only):
   - B3's reaper ends its case and runs its teardown on every way out once it has started the case, SIGINT and
     SIGTERM included, and ignores both during the teardown: a SIGINT to the reaper, or to its group as Ctrl-C sends
     it, ended it with no teardown, and what the case left ran on (the break test of 1a06ad7, H5)
+  - a refused kill, poll or wait of the case never skips the reaper's teardown, nor replaces the error that ended its
+    wait (each step is reported in cleanup_errors, and the teardown unresolved); a refused wait in the teardown is
+    no proof that none is left, and the teardown still ends what /proc names to its deadline (GPT's fifty-second
+    review, F1)
 """
 from __future__ import annotations
 
@@ -2651,8 +2655,10 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
     them), so its pid names no other process; an entry it cannot read is never signalled. ECHILD counts only once a
     census after it names no child of this reaper and was taken: a made-up ECHILD (a policy on wait4 with pid -1) left
     the case's leftovers running while B3 passed (the break test of 1a06ad7, H3); with it, "echild" says that the
-    kernel's answer and /proc disagreed."""
-    reaped, refused = [], {}
+    kernel's answer and /proc disagreed. A refused wait is no proof either: the teardown goes on with what /proc names
+    to its deadline, and "wait_refused" says why (GPT's fifty-second review, F1: a refused wait raised out of the
+    teardown before any census)."""
+    reaped, refused, wait_refused = [], {}, None
     while True:
         echild = False
         while True:  # reap each that has ended
@@ -2661,15 +2667,19 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
             except ChildProcessError:  # ECHILD: no child at all, as the kernel answers it; /proc must agree
                 echild = True
                 break
+            except OSError as e:  # refused (a sandbox): its children cannot be shown gone, nor reaped
+                wait_refused = repr(e)
+                break
             if not pid:  # a child is left, whether or not /proc names it
                 break
             reaped.append(pid)
         named, unreadable = take_census(census)
         if echild and not named and not {"census", "/proc"} & set(unreadable):  # both agree: none is left
-            return {"reaped": reaped, "pending": [], "refused": refused, "unreadable": unreadable, "no_children": True}
+            return {"reaped": reaped, "pending": [], "refused": refused, "unreadable": unreadable, "no_children": True,
+                    "wait_refused": wait_refused}
         if clock() >= until:
             return {"reaped": reaped, "pending": sorted(named), "refused": refused, "unreadable": unreadable,
-                    "no_children": False, "echild": echild}
+                    "no_children": False, "echild": echild, "wait_refused": wait_refused}
         for pid in named:
             if clock() >= until:  # a batch stops at the deadline too
                 break
@@ -2710,9 +2720,10 @@ def capped(report, keep=50, size=10, chars=300):
         if len(value) > cut:
             out[f"{key}_count"] = len(value)
         out[key] = value[:cut] if isinstance(value, list) else {k: str(v)[:100] for k, v in list(value.items())[:cut]}
-    for key in ("error", "unavailable"):
+    for key in ("error", "unavailable", "wait_refused"):
         if isinstance(out.get(key), str):
             out[key] = out[key][:chars]
+    out["cleanup_errors"] = [str(e)[:chars] for e in (out.get("cleanup_errors") or [])[:3]]
     return json.dumps(out).encode() + b"\n"
 
 
@@ -2720,7 +2731,7 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic, sigchld
     report_fd, limit, case = int(argv[1]), float(argv[2]), argv[3:]
     report = {"unavailable": None, "error": None, "dumpable": None, "proc_owner": None, "case": None, "stalled": False,
               "reaped": [], "pending": [], "refused": {}, "unreadable": {}, "no_children": False,
-              "sigchld_ignored": sigchld_ignored}
+              "sigchld_ignored": sigchld_ignored, "cleanup_errors": []}
     try:
         if prctl is None:
             libc = ctypes.CDLL(None, use_errno=True)
@@ -2775,13 +2786,21 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic, sigchld
             # a SIGINT to the reaper, or to its group as Ctrl-C sends it, ended it with no teardown, and what the case
             # left ran on). The case started before this, with both at their default
             hold(signal.SIGINT, signal.SIGTERM)
-            if proc is not None and proc.poll() is None:  # ended early: its own direct child, killed and reaped
-                proc.kill()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:  # still its child: the teardown reports it
-                    pass
-            report.update(teardown(clock() + 10, clock=clock))
+            # each step on its own: a refused kill, poll or wait of the case never skips the teardown, and nothing
+            # raised here replaces the error that ended the wait, which stays first (GPT's fifty-second review, F1)
+            try:
+                if proc is not None and proc.poll() is None:  # ended early: its own direct child, killed and reaped
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:  # still its child: the teardown reports it
+                        pass
+            except BaseException as e:
+                report["cleanup_errors"].append(repr(e))
+            try:
+                report.update(teardown(clock() + 10, clock=clock))
+            except BaseException as e:
+                report["cleanup_errors"].append(repr(e))
         return report
     except BaseException as e:  # reported, so that the runner fails B3 on it
         report["error"] = repr(e)
@@ -3490,6 +3509,17 @@ class GroupIdReuse(unittest.TestCase):
                     {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": -int(signal.SIGSYS)},
                      "timeout": ["verified", ""], "exit": ["none-left", ""]}, None,
                     dict(result, case=0, unresolved=unresolved(result)))[0], "fail")
+        # a refused wait is no proof either: the teardown still ends what /proc names, to its deadline (GPT's
+        # fifty-second review, F1: it raised out of the teardown before any census)
+        def wait_refused(pid, flags):
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        now, kills = [0.0], []
+        result = ns["teardown"](10.0, kill=lambda pid, sig: kills.append(pid), waitpid=wait_refused,
+                                census=lambda: ([41], {}), clock=lambda: now[0],
+                                sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual((result["no_children"], result["pending"], set(kills), 10 <= now[0] < 10.1),
+                         (False, [41], {41}, True), result)
+        self.assertIn("B3's reaper's wait was refused (PermissionError", unresolved(result))
         # and a report that does not say no_children (an older or partial one) is no proof either
         self.assertIn("none that /proc named", self.b3_unresolved({"case": 0, "reaped": [], "pending": [],
                                                                     "refused": {}}))
@@ -3790,35 +3820,58 @@ class GroupIdReuse(unittest.TestCase):
         ns = {"__name__": "b3_reaper"}
         exec(B3_REAPER, ns)
         ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
-        torn = []
-        ns["teardown"] = lambda until, clock: torn.append(until) or {"reaped": [7], "pending": [], "refused": {},
-                                                                     "unreadable": {}, "no_children": True}
-        case = types.SimpleNamespace(returncode=None, killed=0)
-        case.poll = lambda: case.returncode
-        case.wait = lambda timeout=None: case.returncode
+        refused = "PermissionError(1, 'Operation not permitted')"
+        # how the wait ends (interrupted at the clock's third reading, or past the case's limit at it), and what of the
+        # case's own cleanup is refused: never the teardown, and the first error stays first (GPT's fifty-second
+        # review, F1: a refused kill, poll or wait of the case raised out of the finally before the teardown)
+        for ends, refuse, killed, error, cleanup in (
+                ("interrupt", None, 1, "KeyboardInterrupt()", []),
+                ("interrupt", "kill", 0, "KeyboardInterrupt()", [refused]),
+                ("interrupt", "poll", 0, "KeyboardInterrupt()", [refused]),
+                ("interrupt", "wait", 1, "KeyboardInterrupt()", [refused]),
+                ("limit", "kill", 0, refused, [refused])):
+            torn = []
+            ns["teardown"] = lambda until, clock, torn=torn: torn.append(until) or {
+                "reaped": [7], "pending": [], "refused": {}, "unreadable": {}, "no_children": True}
+            case = types.SimpleNamespace(returncode=None, killed=0)
+            calls = []
 
-        def kill():
-            case.killed += 1
-            case.returncode = -int(signal.SIGKILL)
-        case.kill = kill
-        calls = []
+            def poll(case=case, refuse=refuse, calls=calls):
+                if refuse == "poll" and len(calls) >= 3:  # once the wait has ended
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                return case.returncode
 
-        def clock():  # its third reading is interrupted, in the wait for the case
-            calls.append(1)
-            if len(calls) == 3:
-                raise KeyboardInterrupt()
-            return 0.0
-        saved = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
-        read_end, write_end = os.pipe()
-        try:
-            report = ns["main"](["reaper", str(write_end), "60", "case"], prctl=lambda option, *args: (0, 0),
-                                popen=lambda argv: case, clock=clock)
-        finally:
-            for number, handler in saved.items():  # the reaper ignores both once its wait ends; this runner must not
-                signal.signal(number, handler)
-            os.close(read_end)
-        self.assertEqual((case.killed, len(torn), report["error"], report["case"], report["no_children"]),
-                         (1, 1, "KeyboardInterrupt()", None, True), report)
+            def wait(timeout=None, case=case, refuse=refuse):
+                if refuse == "wait":
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                return case.returncode
+
+            def kill(case=case, refuse=refuse):
+                if refuse == "kill":
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                case.killed += 1
+                case.returncode = -int(signal.SIGKILL)
+            case.poll, case.wait, case.kill = poll, wait, kill
+
+            def clock(calls=calls, ends=ends):
+                calls.append(1)
+                if len(calls) == 3 and ends == "interrupt":
+                    raise KeyboardInterrupt()
+                return 1000.0 if len(calls) >= 3 else 0.0
+            saved = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+            read_end, write_end = os.pipe()
+            try:
+                report = ns["main"](["reaper", str(write_end), "60", "case"], prctl=lambda option, *args: (0, 0),
+                                    popen=lambda argv, case=case: case, clock=clock)
+            finally:
+                for number, handler in saved.items():  # the reaper ignores both once its wait ends; not this runner
+                    signal.signal(number, handler)
+                os.close(read_end)
+            self.assertEqual((case.killed, len(torn), report["error"], report["cleanup_errors"], report["no_children"]),
+                             (killed, 1, error, cleanup, True), (ends, refuse, report))
+            self.assertIn(f"B3's reaper failed: {error}", self.b3_unresolved(report))
+            if cleanup:
+                self.assertIn(f"; and its cleanup: {[refused]}", self.b3_unresolved(report))
         stand_in = ("import subprocess, time\n"
                     "p = subprocess.Popen(['sleep', '20'], start_new_session=True)\n"
                     "print(p.pid, flush=True)\n"
@@ -4030,10 +4083,13 @@ class GroupIdReuse(unittest.TestCase):
         complete only when the reaper's waitpid answered ECHILD and a census after it named no child (no_children), with
         no kill refused: a pending list empty is no proof, since /proc names only what it lists and lets the reaper read
         (GPT's fiftieth review, F1), nor is ECHILD that /proc contradicts (the break test of 1a06ad7, H3)."""
+        cleanup = report.get("cleanup_errors") or []
         if report.get("error"):
-            return f"B3's reaper failed: {report['error']}"
+            return f"B3's reaper failed: {report['error']}" + (f"; and its cleanup: {cleanup}" if cleanup else "")
         if "reaped" not in report:
             return f"B3's reaper reported nothing after it started its case (it ended with {returncode})"
+        if cleanup:  # a refused kill or wait of its case, or a teardown that raised (GPT's fifty-second review, F1)
+            return f"B3's reaper's cleanup was refused: {cleanup}"
         refused = report.get("refused") or {}
         if report.get("no_children") is True:
             return f"none of B3's reaper's children is left, but kills were refused: {refused}" if refused else None
@@ -4043,7 +4099,9 @@ class GroupIdReuse(unittest.TestCase):
                     + (f"it named {named} as the reaper's children" if named else "its census could not be taken")
                     + (f"; /proc entries it could not read: {unreadable}" if unreadable else "")
                     + f"; kills refused: {refused}")
-        return ("still B3's reaper's children at its 10 s deadline (its wait answered no ECHILD): "
+        return (("B3's reaper's wait was refused (" + report["wait_refused"] + "), so no child of its can be shown "
+                 "gone; " if report.get("wait_refused") else "")
+                + "still B3's reaper's children at its 10 s deadline (its wait answered no ECHILD): "
                 + (f"{named}" if named else "none that /proc named")
                 + (f"; /proc entries it could not read: {unreadable}" if unreadable else "")
                 + f"; kills refused: {refused}")
