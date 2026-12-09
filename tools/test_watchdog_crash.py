@@ -669,6 +669,9 @@ After GPT's forty-ninth review of #179 (test code only):
     wait (each step is reported in cleanup_errors, and the teardown unresolved); a refused wait in the teardown is
     no proof that none is left, and the teardown still ends what /proc names to its deadline (GPT's fifty-second
     review, F1)
+  - the reaper's real-signal test runs through the runner's bounded b3_reap, its stand-in signalling its parent, the
+    reaper: its own readline, wait and close had no bound; and b3_reap closes each descriptor on its own (GPT's
+    fifty-second review, F2)
 """
 from __future__ import annotations
 
@@ -3872,34 +3875,30 @@ class GroupIdReuse(unittest.TestCase):
             self.assertIn(f"B3's reaper failed: {error}", self.b3_unresolved(report))
             if cleanup:
                 self.assertIn(f"; and its cleanup: {[refused]}", self.b3_unresolved(report))
-        stand_in = ("import subprocess, time\n"
+        # Run for real through this runner's own bounded b3_reap (its deadlines, its bounded wait after a kill, every
+        # descriptor closed): the stand-in case signals its parent, the reaper, itself, so that no read waits for it to
+        # be ready; and one that never signals, held past the reaper's limit, is ended there (GPT's fifty-second review,
+        # F2: this test's own readline, wait and close bypassed those bounds)
+        stand_in = ("import os, subprocess, sys, time\n"
                     "p = subprocess.Popen(['sleep', '20'], start_new_session=True)\n"
                     "print(p.pid, flush=True)\n"
+                    "if int(sys.argv[1]):\n"
+                    "    os.kill(os.getppid(), int(sys.argv[1]))  # its parent: B3's reaper\n"
                     "time.sleep(30)\n")
-        for number, error in ((signal.SIGINT, "KeyboardInterrupt"), (signal.SIGTERM, "SystemExit")):
-            report_r, report_w = os.pipe()
-            try:
-                reaper = subprocess.Popen([sys.executable, "-I", "-c", B3_REAPER, str(report_w), "60", sys.executable,
-                                           "-c", stand_in], stdout=subprocess.PIPE, pass_fds=(report_w,))
-            finally:
-                os.close(report_w)
-            try:
-                line = reaper.stdout.readline()
-                if line:  # the case has started: its sleeper's pid
-                    os.kill(reaper.pid, number)  # this runner's own direct child, which waits for its case
-                reaper.wait(timeout=40)
-            finally:
-                reaper.stdout.close()
-                if reaper.poll() is None:
-                    reaper.kill()
-                    reaper.wait()
-            report = self.b3_reaper_report(self.b3_drain(report_r), reaper.returncode)
-            os.close(report_r)
-            if report.get("unavailable"):
-                self.skipTest(report["unavailable"])
-            self.assertIn(error, report.get("error") or "", report)
-            self.assertIn(int(line), report.get("reaped", []), report)
-            self.assertEqual(report.get("no_children"), True, report)
+        for number, error, limit in ((signal.SIGINT, "KeyboardInterrupt", 30), (signal.SIGTERM, "SystemExit", 30),
+                                     (0, None, 2)):
+            started = time.monotonic()
+            reaper, output = self.b3_reap([sys.executable, "-c", stand_in, str(int(number))], limit=limit)
+            if reaper.get("unavailable"):
+                self.skipTest(reaper["unavailable"])
+            sleeper = int(output.split()[0])
+            if error:
+                self.assertIn(error, reaper.get("error") or "", reaper)
+            else:  # no signal: its case held past the reaper's limit, ended there, within the runner's bound
+                self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, True), reaper)
+            self.assertIn(sleeper, reaper.get("reaped", []), reaper)
+            self.assertEqual(reaper.get("no_children"), True, reaper)
+            self.assertLess(time.monotonic() - started, limit + 15, reaper)
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
@@ -4021,11 +4020,14 @@ class GroupIdReuse(unittest.TestCase):
             raw = self.b3_drain(report_r)
             text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
             return self.b3_reaper_report(raw, reaper.returncode, hung, held, unended), text(out) + text(err)
-        finally:
-            os.close(report_r)
-            for pipe in (reaper.stdout, reaper.stderr) if reaper is not None else ():
-                if pipe is not None:
-                    pipe.close()
+        finally:  # each close on its own, so that one refused leaves no other open (the class audit of GPT's
+            # fifty-second review, F2)
+            for close in [lambda: os.close(report_r)] + [pipe.close for pipe in (
+                    (reaper.stdout, reaper.stderr) if reaper is not None else ()) if pipe is not None]:
+                try:
+                    close()
+                except OSError:
+                    pass
 
     @staticmethod
     def b3_drain(fd: int, cap: int = 1 << 20) -> bytes:
