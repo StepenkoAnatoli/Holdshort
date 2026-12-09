@@ -57,6 +57,21 @@ def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str] | None = No
                           cwd=cwd or REPO)
 
 
+
+def observed(log: list, target: str, fn):
+    """fn, with each exception it raises recorded in log as (target, call number, errno or exception name) where the
+    exception leaves fn: a witness, apart from the fault's own code, that an injected fault raised (GPT on 680fb49)."""
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except BaseException as e:
+            log.append((target, len(calls), getattr(e, "errno", None) or type(e).__name__))
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+
 class Watchdog(unittest.TestCase):
 
     def test_invalid_budget_configuration_never_launches_or_changes_state(self):
@@ -428,8 +443,8 @@ class Watchdog(unittest.TestCase):
                 with self.subTest(child_exit=child_exit):
                     state = root / f"state-{child_exit}.json"
                     command = [sys.executable, "-c",
-                               "import os,sys; os.write(1,b'output-\\xff-tail'); "
-                               "os.write(2,b'error-\\xff-tail'); " + f"sys.exit({child_exit})"]
+                               "import os,sys; os.write(1,b'output-\\xff-tail'); "  # no-act: the command under supervision, its output under test
+                               "os.write(2,b'error-\\xff-tail'); " + f"sys.exit({child_exit})"]  # no-act: the command under supervision, its output under test
                     result = subprocess.run(
                         [sys.executable, "-X", "utf8", str(TOOL), "--task-id", "bytes",
                          "--state", str(state), "--timeout", "10", "--allowance", "0", "--", *command],
@@ -732,11 +747,11 @@ class SupervisorPreflight(unittest.TestCase):
             s.mkdir()
 
         def tmp_regular(d, s):
-            (d / (s.name + ".tmp")).write_text("left by a crash")
+            (d / (s.name + ".tmp")).write_text("left by a crash")  # no-act: a fixture, prepared before the call
 
         def tmp_readonly(d, s):
             t = d / (s.name + ".tmp")
-            t.write_text("x")
+            t.write_text("x")  # no-act: a fixture, prepared before the call
             os.chmod(t, 0o400)
 
         def dir_unreadable(d, s):
@@ -745,7 +760,7 @@ class SupervisorPreflight(unittest.TestCase):
         def dir_unwritable(d, s):
             os.chmod(d, 0o500)
 
-        fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),
+        fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),  # no-act: a fixture, prepared before the call
               ("a leftover temporary file", tmp_regular), ("the temporary file is a directory", tmp_dir),
               ("the state is a directory", state_dir)]
         if os.name != "nt":
@@ -922,7 +937,7 @@ class SupervisorPreflight(unittest.TestCase):
 
         def fsync(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
-                raise OSError(errno.EINVAL, "Invalid argument")
+                raise OSError(errno.EINVAL, "Invalid argument")  # act wd-dir-flush/raise raise
             return real(fd)
         with tempfile.TemporaryDirectory() as td:
             s = Path(td) / "watchdog-state.json"
@@ -947,7 +962,7 @@ class SupervisorPreflight(unittest.TestCase):
         def fsync(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 dir_fds.append(fd)
-                raise KeyboardInterrupt
+                raise KeyboardInterrupt  # act wd-dir-flush-interrupt/raise raise
             return real_fsync(fd)
 
         def close(fd):
@@ -1153,7 +1168,7 @@ class SupervisorPreflight(unittest.TestCase):
             os.chmod(s, 0o400)
 
             def deny(fd, mode):
-                raise PermissionError(1, "Operation not permitted")
+                raise PermissionError(1, "Operation not permitted")  # act wd-fchmod/raise raise
             with patch.object(wd.os, "fchmod", deny):
                 problem = wd.state_write_problem(s)
                 with self.assertRaises(OSError):
@@ -1221,11 +1236,12 @@ class SupervisorPreflight(unittest.TestCase):
                     self.assertIn(out, wd.supervisor_paths(s))
 
             def unknown(path, name):
-                raise OSError(errno.EINVAL, "Invalid argument")
-            long = Path(td) / ("s" * 244 + ".json")
-            with patch.object(wd.os, "pathconf", unknown, create=True):  # not reported: 255
+                raise OSError(errno.EINVAL, "Invalid argument")  # act wd-pathconf/raise raise -> return 255
+            long, failures = Path(td) / ("s" * 244 + ".json"), []
+            with patch.object(wd.os, "pathconf", observed(failures, "pathconf", unknown), create=True):  # not reported
                 self.assertLessEqual(len(os.fsencode(wd.package_path(long, "blocked").name)), 255)
                 self.assertEqual(wd._name_max(Path(td)), 255)
+            self.assertEqual(failures, [("pathconf", 1, errno.EINVAL), ("pathconf", 2, errno.EINVAL)])  # the filesystem did not report it (GPT on 680fb49)
 
 
     def test_state_write_problem_refuses_and_removes_its_sibling_when_a_close_fails(self):
@@ -1240,7 +1256,7 @@ class SupervisorPreflight(unittest.TestCase):
                 real(fd)
                 if not failed:
                     failed.append(fd)
-                    raise OSError(5, "Input/output error")
+                    raise OSError(5, "Input/output error")  # act wd-probe-close/raise raise
             with patch.object(wd.os, "close", close):
                 try:
                     problem = wd.state_write_problem(s)
@@ -1268,7 +1284,7 @@ class SupervisorPreflight(unittest.TestCase):
 
                 def fsync(fd):
                     if where == "fsync" and sibling and fd == sibling[0]:
-                        raise KeyboardInterrupt
+                        raise KeyboardInterrupt  # act wd-sibling-interrupt/fsync-raise raise
                     return real_fsync(fd)
 
                 def close(fd):
@@ -1276,7 +1292,7 @@ class SupervisorPreflight(unittest.TestCase):
                     if sibling and fd == sibling[0]:
                         closed.append(fd)
                         if where == "close":
-                            raise KeyboardInterrupt
+                            raise KeyboardInterrupt  # act wd-sibling-interrupt/close-raise raise
                 with patch.object(wd, "_new_sibling", new_sibling), patch.object(wd.os, "fsync", fsync), \
                         patch.object(wd.os, "close", close):
                     with self.assertRaises(KeyboardInterrupt):
@@ -1289,17 +1305,20 @@ class SupervisorPreflight(unittest.TestCase):
         import os
         with tempfile.TemporaryDirectory() as td:
             s = Path(td) / "state.json"
-            real_close = os.close
+            real_close, real_fdopen = os.close, os.fdopen
 
             def close(fd):
                 real_close(fd)
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act wd-save-close/raise raise
 
             def fdopen(*a, **k):
-                raise OSError(24, "Too many open files")
-            with patch.object(wd.os, "fdopen", fdopen), patch.object(wd.os, "close", close):
+                raise OSError(24, "Too many open files")  # act wd-save-fdopen/raise raise -> return real_fdopen(*a, **k)
+            failures = []
+            with patch.object(wd.os, "fdopen", observed(failures, "fdopen", fdopen)), \
+                    patch.object(wd.os, "close", observed(failures, "close", close)):
                 with self.assertRaisesRegex(OSError, "Too many open files"):  # the original error
                     wd.save_state(s, dict(SupervisorPreflight.STATE))
+            self.assertEqual(failures, [("fdopen", 1, 24), ("close", 1, 5)])  # both faults raised, each once (GPT on 680fb49)
             self.assertEqual(list(Path(td).iterdir()), [])
 
     def test_a_state_named_like_a_default_report_is_refused(self):

@@ -56,6 +56,21 @@ def tj(h: str) -> str:
     return "t" + h[:16]
 
 
+
+def observed(log: list, target: str, fn):
+    """fn, with each exception it raises recorded in log as (target, call number, errno or exception name) where the
+    exception leaves fn: a witness, apart from the fault's own code, that an injected fault raised (GPT on 680fb49)."""
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except BaseException as e:
+            log.append((target, len(calls), getattr(e, "errno", None) or type(e).__name__))
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+
 def PARENT_KEEPS_AUTH(D):
     """For a test that captures the child's command from a parent run and starts the child itself: the parent's own
     completion (closing an authorization its child never used; dispatch Job identity and resolution) is left out, as
@@ -979,7 +994,7 @@ class BreakTest993(Base):
 
         def broken(name, file):
             if file == "brief_route.py":
-                raise PermissionError(13, "Permission denied", file)
+                raise PermissionError(13, "Permission denied", file)  # act k3/raise raise
             return real(name, file)
         args = ["--brief", str(FIX / "brief-general.json"), "--policy", str(POLICY), "--decision", str(self.dir / "d.json"),
                 "--base-url", "http://127.0.0.1:9", "--ledger", str(self.dir / "l.txt"), "--state-dir", str(self.dir / "st")]
@@ -1183,7 +1198,7 @@ def patched(name, file):
         sup = m.supervise
         def supervise(*a, **k):
             p = Path({str(policy)!r}); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3
-            p.write_text(json.dumps(pol))
+            p.write_text(json.dumps(pol))  # act g5/policy-write write
             return sup(*a, **k)
         m.supervise = supervise
     return m
@@ -1699,7 +1714,7 @@ class BreakTest742(Dispatch):
 
         def broken(name, file):
             if file == "brief_route.py":
-                raise PermissionError(13, "Permission denied\n\x1b[2J", file)
+                raise PermissionError(13, "Permission denied\n\x1b[2J", file)  # act k3b/raise raise
             return real(name, file)
         err = io.StringIO()
         with mock.patch.object(D, "_load", broken), contextlib.redirect_stderr(err):
@@ -1739,13 +1754,13 @@ class GPTReviewBfd78ba(Dispatch):
     def breakages(self):
         fut = self.FUT
         return {
-            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),
-            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES
+            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),  # act breakages/systemexit replace -> "SystemExit": ("brief_route.py", lambda t: t, "SystemExit"),
+            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES  # act-block breakages/old-brief-route replace -> "old-brief_route": ("brief_route.py", lambda t: t, "it lacks DECISION_MAX_BYTES"),
                                 lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
-                                "it lacks DECISION_MAX_BYTES"),
-            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),
-                          "it lacks supervise"),
-            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),
+                                "it lacks DECISION_MAX_BYTES"),  # act-end breakages/old-brief-route
+            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),  # act-block breakages/old-route replace -> "old-route": ("route.py", lambda t: t, "it lacks supervise"),
+                          "it lacks supervise"),  # act-end breakages/old-route
+            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),  # act breakages/syntaxerror replace -> "SyntaxError-in-route": ("route.py", lambda t: t, "SyntaxError"),
         }
 
     def dispatch_args(self, brief=None):
@@ -1811,7 +1826,7 @@ class GPTReviewBfd78ba(Dispatch):
             if f == "route.py":
                 calls.append(f)
                 if len(calls) == 2:  # the first is verify()'s; the second is main()'s, after _reserve()
-                    raise OSError("cannot load route.py: SyntaxError: injected")
+                    raise OSError("cannot load route.py: SyntaxError: injected")  # act g1c/raise raise
             return real(name, f)
         brief = self.write("g1c.json", json.loads((self.fix / "brief-general.json").read_text()))
         args = self.dispatch_args(brief)
@@ -2061,11 +2076,11 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         import os
 
         def to_fifo(path):
-            path.unlink()
-            os.mkfifo(path)
+            path.unlink()  # act-block f2a/to-fifo replace
+            os.mkfifo(path)  # act-end f2a/to-fifo
 
         def oversized(path):
-            path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))
+            path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))  # act f2a/oversized write
         for label, swap, expect in (("fifo", to_fifo, "brief is not a regular file"),
                                     ("oversized", oversized, f"brief exceeds {BR.BRIEF_MAX_BYTES} bytes")):
             with self.subTest(label):
@@ -2087,11 +2102,11 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         import os
 
         def brief_to_fifo(brief, policy):
-            brief.unlink()
-            os.mkfifo(brief)
+            brief.unlink()  # act-block f2b/to-fifo replace
+            os.mkfifo(brief)  # act-end f2b/to-fifo
 
         def policy_oversized(brief, policy):
-            policy.write_bytes(b" " * (1024 * 1024 + 1))  # route.POLICY_MAX_BYTES + 1
+            policy.write_bytes(b" " * (1024 * 1024 + 1))  # route.POLICY_MAX_BYTES + 1  # act f2b/oversized write
         for label, swap, expect in (("brief-fifo", brief_to_fifo, "brief is not a regular file"),
                                     ("policy-oversized", policy_oversized, "policy exceeds 1048576 bytes")):
             with self.subTest(label):
@@ -2147,18 +2162,20 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         real_write_text = Path.write_text
 
         def as_on_windows(self_, data, encoding=None, errors=None, newline=None):
-            return real_write_text(self_, data, encoding=encoding, errors=errors,
-                                   newline="\r\n" if newline is None else newline)
+            return real_write_text(self_, data, encoding=encoding, errors=errors,  # act-block f3/crlf replace -> return real_write_text(self_, data, encoding=encoding, errors=errors, newline=newline)
+                                   newline="\r\n" if newline is None else newline)  # act-end f3/crlf
         real_module = R._brief_module
 
         def at_its_size():
             m = real_module()
             m.DECISION_MAX_BYTES = n
             return m
-        target = self.dir / "f3-windows.json"
+        target, probe = self.dir / "f3-windows.json", self.dir / "f3-probe.txt"
         with mock.patch.object(Path, "write_text", as_on_windows), mock.patch.object(R, "_brief_module", at_its_size), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(R.run_brief(policy, brief, target), 0)
+            probe.write_text("a\nb")
+        self.assertEqual(probe.read_bytes(), b"a\r\nb")  # the translation was in force (GPT on 680fb49)
         self.assertEqual(target.read_bytes(), first.read_bytes())
         self.assertLessEqual(target.stat().st_size, n)
 
@@ -2697,8 +2714,8 @@ class BreakTest46fa979(GPTReview6067c87):
                 def supervise(cmd, *a, **k):
                     child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     seen["got"] = got.wait(30)  # the consuming child's POST reached the server
-                    child.kill()  # as a timeout kill, before it writes response.json
-                    child.wait()
+                    child.kill()  # as a timeout kill, before it writes response.json  # act b1/kill kill
+                    seen["wait"] = child.wait()  # as the operating system reports it (GPT on 680fb49)
                     second = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # same authorization
                     seen["second"] = (second.returncode, second.stderr)
                     seen["auth"] = Path(cmd[-1])
@@ -2713,6 +2730,7 @@ class BreakTest46fa979(GPTReview6067c87):
             release.set()
             server.shutdown()
         self.assertTrue(seen["got"])
+        self.assertEqual(seen["wait"], -__import__("signal").SIGKILL)  # killed, not ended some other way
         self.assertEqual(len(posts), 1)
         self.assertEqual(seen["second"][0], 3)
         self.assertIn("already used", seen["second"][1])
@@ -2963,9 +2981,9 @@ class OwnerDecisions46fa979(BreakTest46fa979):
 
         def scan(path, *a, **k):
             if path == ledger and not rotated.exists():  # inside both locks: rotate, and start a new, empty ledger
-                os.rename(ledger, rotated)
+                os.rename(ledger, rotated)  # act-block o8/rotate rename
                 fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
+                os.close(fd)  # act-end o8/rotate
             return real_scan(path, *a, **k)
         with mock.patch.object(D, "_ledger_scan", scan):
             # the locked file still holds h_old: a replay is refused
@@ -3080,7 +3098,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def fsync(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode) and os.path.samestat(os.fstat(fd), os.stat(st)):
-                raise OSError(errno.EINVAL, "Invalid argument")
+                raise OSError(errno.EINVAL, "Invalid argument")  # act q4/raise raise
             return real(fd)
         t, rc, out = self.run_parent(D, self.dispatch_args(brief), patches=[mock.patch.object(os, "fsync", fsync)])
         self.assert_refused_before_reservation(out, rc, t, h, st, "cannot be flushed")
@@ -3254,7 +3272,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def aside(*files):
             for f in files:
-                os.rename(f, f.with_name(f.name + ".old"))
+                os.rename(f, f.with_name(f.name + ".old"))  # act q10/aside rename
 
         def child(auth):
             return subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(auth)],
@@ -3400,12 +3418,14 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         os.mkdir(priv, 0o700)
         os.chmod(priv, 0o700)
 
-        class Broken:
+        class Broken:  # the refusal's print fails at its write; it never flushes, so 680fb49's flush fault never acted
             def write(self, s):
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q13/stderr-write-raise raise
 
             def flush(self):
-                raise OSError(5, "Input/output error")
+                pass
+        failures = []  # each failure observed where it left the stream (GPT on 680fb49)
+        Broken.write = observed(failures, "stderr.write", Broken.write)
         consumed = SimpleNamespace(ledger=self.dir / "q13-absent" / "ledger.txt", generation="0" * 32, nonce="f" * 32,
                                    decision="0" * 64, auth_sha="0" * 64)  # the consumed identity (GPT on e7a606e, F1)
         # #187's child_verify also returns the price planned with the body
@@ -3415,6 +3435,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 rc = D.send_child(["--send-child", str(priv / "auth.json")])
             except OSError:
                 rc = None
+        self.assertEqual(failures, [("stderr.write", 1, 5)])  # the stream did fail, once
         self.assertEqual(json.loads((priv / D.REFUSAL_FILE).read_text())["refused-in-child"], "authorization expired")
         self.assertEqual(rc, D.REFUSED)
 
@@ -3441,7 +3462,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def no_fcntl_here(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "fcntl" and (globals or {}).get("__name__") == D.__name__:
-                raise ImportError("No module named 'fcntl'")
+                raise ImportError("No module named 'fcntl'")  # act q15/raise raise
             return real_import(name, globals, locals, fromlist, level)
         st = self.dir / "q15-st"
         t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q15")) + ["--state-dir", str(st)],
@@ -3491,7 +3512,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         def no_run_flush(fd):
             st = os.fstat(fd)
             if (st.st_dev, st.st_ino) == ident(run):
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q16b/raise raise
             return real(fd)
         for attempt in range(2):
             with self.subTest(attempt=attempt):
@@ -3542,7 +3563,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         def no_dir_flush(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 events.append("dir failed")
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q16/dir-flush-raise raise
             events.append("file")
             return real(fd)
         unflushed = sub / "q16-unflushed.txt"
@@ -3567,7 +3588,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def append(path, line, fd):
             if path == half:
-                raise OSError(28, "No space left on device")
+                raise OSError(28, "No space left on device")  # act q16/append-raise raise
             return real_append(path, line, fd)
         with mock.patch.object(D, "_append_line", append):
             with self.assertRaisesRegex(OSError, "No space left"):
@@ -3604,7 +3625,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
         def flock(fd, op):
             if op == fcntl.LOCK_UN and "consumed " in self.ledger.with_name(self.ledger.name + ".auth").read_text():
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q17/unlock-raise raise
             return real(fd, op)
         with mock.patch.object(fcntl, "flock", flock):
             try:
@@ -3631,7 +3652,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             closed.append(fd)
             if not failed:
                 failed.append(fd)
-                raise OSError(5, "Input/output error")
+                raise OSError(5, "Input/output error")  # act q18/close-raise raise
         with mock.patch.object(os, "close", close):
             with self.assertRaisesRegex(OSError, "Input/output error"):
                 D._reserve(ledger, "a" * 64, tj("a" * 64))
@@ -3688,7 +3709,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 def close(fd):
                     real_close(fd)  # released, then reported as failed
                     if probes.pop(fd, None) is not None:
-                        raise exc
+                        raise exc  # act q20/close-raise raise
                 with mock.patch.object(os, "open", opener), mock.patch.object(os, "close", close):
                     if isinstance(exc, OSError):
                         problem = D.supervisor_problem(sd, "general-task", 30)
@@ -3855,7 +3876,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 def supervise(*a, **k):  # the policy changes after the parent verified it: the child must refuse
                     doc = json.loads(policy.read_text())
                     doc["description"] += " (edited during the first attempt)"
-                    policy.write_text(json.dumps(doc, indent=2))
+                    policy.write_text(json.dumps(doc, indent=2))  # act q24/policy-write write
                     return sup(*a, **k)
                 m.supervise = supervise
             return m
@@ -3895,7 +3916,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         import subprocess
         from unittest import mock
         script = self.dir / "killed-child.py"
-        script.write_text(f"""import importlib.util, os, signal, sys
+        script.write_text(f"""import importlib.util, os, signal, sys  # no-act: writes the scripted child
 spec = importlib.util.spec_from_file_location("killed_child", {str(DISPATCH)!r})
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
@@ -3903,9 +3924,9 @@ when = sys.argv.pop(1)
 real = d._consume
 def consume(*a, **k):
     if when == "before":
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act q25/kill-before kill
     r = real(*a, **k)
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)  # act q25/kill-after kill
 d._consume = consume
 sys.exit(d.main(sys.argv[1:]))
 """)
@@ -4115,8 +4136,8 @@ sys.exit(d.main(sys.argv[1:]))
             except FileNotFoundError:
                 if Path(path) == ledger and "started" not in box:  # the first call has seen the ledger missing
                     box["started"] = True
-                    box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish
-                raise
+                    box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish  # act q29c/interleave interleave
+                raise  # no-act: re-raises the real FileNotFoundError
         with mock.patch.object(D.os, "open", opening):
             first = D._reserve(ledger, h1, tj(h1))
         self.assertIn("second", box)  # the interleaving happened
@@ -4182,7 +4203,7 @@ sys.exit(d.main(sys.argv[1:]))
                 if case == "the release after use":
                     auth.write_text(GEN_LINE)
                     os.chmod(auth, 0o600)
-                opened, closed, unlocks = [], [], []
+                opened, closed, unlocks, appeared = [], [], [], []
 
                 def opening(path, flags, *a, **k):
                     fd = real_open(path, flags, *a, **k)
@@ -4199,16 +4220,19 @@ sys.exit(d.main(sys.argv[1:]))
                     if op == fcntl.LOCK_UN:
                         unlocks.append(fd)
                         if len(unlocks) == 1:
-                            raise KeyboardInterrupt
+                            raise KeyboardInterrupt  # act q29e/unlock-interrupt raise
                     real_flock(fd, op)
                     if op == fcntl.LOCK_EX and case.startswith("the renamed") and not auth.exists():
-                        auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot
+                        auth.touch(0o600)  # the partner appears while the populated file is locked: a new snapshot  # act q29e/partner-appears write
+                        appeared.append(os.path.lexists(auth))
                 with mock.patch.object(D.os, "open", opening), mock.patch.object(D.os, "close", closing), \
                         mock.patch.object(fcntl, "flock", flock):
                     with self.assertRaises(KeyboardInterrupt):
                         with D._flocked(ledger, auth):
                             pass
                 self.assertTrue(opened)
+                # the renamed case: its partner appeared, once, while the populated file was locked (GPT on 680fb49)
+                self.assertEqual(appeared, [True] if case.startswith("the renamed") else [])
                 self.assertEqual(sorted(closed), sorted(opened))  # every descriptor closed, each once
                 for fd in opened:
                     with self.assertRaises(OSError):
@@ -4331,9 +4355,22 @@ spec = importlib.util.spec_from_file_location("scripted_child", sys.argv[1])
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 mode, rest = sys.argv[2], sys.argv[3:]
+here = os.path.dirname(os.path.abspath(__file__))
 def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fired.log"), "a") as log:
+    with open(os.path.join(here, "fired.log"), "a") as log:
         log.write(mode + " " + what + "\\n")
+def observed(target, fn):  # each exception leaving a scripted fault, recorded where it leaves: its target, the call
+    calls = []             # number and the errno; the fault's own marker is logged before it acts (GPT on 680fb49, F2)
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except OSError as e:
+            with open(os.path.join(here, "raised.log"), "a") as log:
+                log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+real_sync, real_write = d._sync_dir, d._write_private
 real_consume = d._consume
 def consume(*a, **k):
     r = real_consume(*a, **k)
@@ -4341,79 +4378,104 @@ def consume(*a, **k):
         fired("paused after the consumption")
         release = mode.split(":", 1)[1]
         open(release + ".paused", "w").close()
-        while not os.path.exists(release):
-            time.sleep(0.05)
+        while not os.path.exists(release):  # act-block pause-after-consume/pause pause
+            time.sleep(0.05)  # act-end pause-after-consume/pause
     return r
 d._consume = consume
 if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
     def no_flush(path):
         fired("directory flush failed")
-        raise OSError(5, "Input/output error")
-    d._sync_dir = no_flush
+        raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise -> return real_sync(path)
+    d._sync_dir = observed("_sync_dir", no_flush)
 if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
-    real_sync, calls = d._sync_dir, []
+    calls = []
     def second_fails(path):
         calls.append(path)
         if len(calls) == 2:
             fired("final directory flush failed")
-            raise OSError(5, "Input/output error")
+            raise OSError(5, "Input/output error")  # act fail-final-dir-flush/raise raise
         return real_sync(path)
-    d._sync_dir = second_fails
+    d._sync_dir = observed("_sync_dir", second_fails)
 if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
-    real_write = d._write_private
     def write(path, data):
         if path.name != d.EVIDENCE_FILE:
             return real_write(path, data)
         fired("completion signal fault")
         if mode == "marker-write-fails":
-            raise OSError(28, "No space left on device")
-        real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])
-        raise OSError(5, "Input/output error")
-    d._write_private = write
+            raise OSError(28, "No space left on device")  # act marker-write-fails/raise raise -> return real_write(path, data)
+        if mode == "marker-flush-fails":
+            real_write(path, data)  # act marker-flush-fails/write write
+        else:
+            real_write(path, data[: len(data) // 2])  # act marker-torn/write write
+        raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise
+    d._write_private = observed("_write_private", write)
+real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
 def changed_inputs(args):
     fired("inputs changed")
-    return ("0" * 64, "0" * 64)
+    return ("0" * 64, "0" * 64)  # act refuse/inputs-changed replace -> return real_file_shas(args)
 if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
     d._file_shas = changed_inputs
     def stop_before_note(priv, why, consumed):  # _report_refusal's signature since 5a92f77 (GPT on 5a92f77, F2)
         fired("SIGKILL before the refusal note")
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act refuse-then-stop/kill kill
     d._report_refusal = stop_before_note
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
     d._file_shas = changed_inputs
 if mode == "refuse-close-fails":
     def close(*a, **k):
         fired("closure failed")
-        raise OSError(5, "Input/output error")
-    d._record_outcome = close
+        raise OSError(5, "Input/output error")  # act refuse-close-fails/raise raise -> return real_record_outcome(*a, **k)
+    d._record_outcome = observed("_record_outcome", close)
 sys.exit(d.main(rest))
 """
 
-    # mode: (the faults it records, in order; the child's exit, as the supervisor records it)
+    # mode: (the faults it records, in order, as each fires; the exceptions that left them, as observed where they
+    # left: target, call number, errno; the child's exit, as the operating system reported it to the process that
+    # waited for it). The last two are what the fault-free path cannot produce (GPT on 680fb49, F2)
     SCRIPTED_FAULTS = {
-        "refuse": (["inputs changed"], 6),
-        "refuse-close-fails": (["inputs changed", "closure failed"], 3),
-        "refuse-then-stop": (["inputs changed", "SIGKILL before the refusal note"], -9),
-        "fail-dir-flush": (["directory flush failed"], 5),
-        "fail-final-dir-flush": (["final directory flush failed"], 0),
-        "marker-write-fails": (["completion signal fault"], 5),
-        "marker-flush-fails": (["completion signal fault"], 0),
-        "marker-torn": (["completion signal fault"], 5),
-        "kill-after-response": (["SIGKILL after the response"], -9),
+        "refuse": (["inputs changed"], [], 6),
+        "refuse-close-fails": (["inputs changed", "closure failed"], ["_record_outcome #1 errno 5"], 3),
+        "refuse-then-stop": (["inputs changed", "SIGKILL before the refusal note"], [], -9),
+        "fail-dir-flush": (["directory flush failed"], ["_sync_dir #1 errno 5"], 5),
+        "fail-final-dir-flush": (["final directory flush failed"], ["_sync_dir #2 errno 5"], 0),
+        "marker-write-fails": (["completion signal fault"], ["_write_private #3 errno 28"], 5),
+        "marker-flush-fails": (["completion signal fault"], ["_write_private #3 errno 5"], 0),
+        "marker-torn": (["completion signal fault"], ["_write_private #3 errno 5"], 5),
+        "kill-after-response": (["SIGKILL after the response"], [], -9),
     }
+
+    # runs the command after its first argument, appends the command's exit to that file (as the operating system
+    # reports it: -9 for a SIGKILL) and ends the same way, so the supervisor above it sees the same exit
+    EXIT_RECORDER = """import os, signal, subprocess, sys
+rc = subprocess.call(sys.argv[2:])
+with open(sys.argv[1], "a") as log:
+    log.write(str(rc) + "\\n")
+if rc < 0:
+    try:
+        signal.signal(-rc, signal.SIG_DFL)
+    except (OSError, ValueError):  # SIGKILL's disposition cannot be changed, nor needs to be
+        pass
+    os.kill(os.getpid(), -rc)  # no-act: ends as the child ended, for the supervisor above
+sys.exit(rc)
+"""
 
     def scripted_parent(self, label: str, brief: Path, decision: Path, policy: Path, state: str, mode: str,
                         url: str | None = None):
         """The real parent, the real supervisor (opted in) and a child scripted by mode: (t, rc, stdout). The mode's
         faults must have fired in this run, exactly in order (self.fired holds what they recorded; GPT on 5a92f77 and
-        735800d, F2), and the child must have ended as that fault ends it, by the supervisor's own record of its exit
-        (a SIGKILL proven by -9, never by the marker logged before it)."""
+        735800d, F2); each exception they raised must have left them, once, at the target, call and errno declared
+        (self.raised, observed where it left the fault); and the child must have ended with the exit declared, as the
+        operating system reported it to the process that waited for it (self.exits: a SIGKILL proven by -9, a
+        repairable exit by its own number, never by the marker logged before it or the class it shares; GPT on
+        680fb49, F2). The supervisor's own record must agree."""
         from unittest import mock
-        script = self.dir / "scripted-child.py"
+        script, recorder = self.dir / "scripted-child.py", self.dir / "exit-recorder.py"
         if not script.exists():
             script.write_text(self.CHILD_SCRIPT)
-        log = self.dir / "fired.log"
-        log.unlink(missing_ok=True)
+        recorder.write_text(self.EXIT_RECORDER)
+        log, raised, exits = self.dir / "fired.log", self.dir / "raised.log", self.dir / f"{label}-exits.log"
+        for f in (log, raised, exits):
+            f.unlink(missing_ok=True)
         D = _load(DISPATCH, f"grok_dispatch_matrix_{label.replace('-', '_')}")
         real = D._load
 
@@ -4423,15 +4485,20 @@ sys.exit(d.main(rest))
             # every load, and wrapping it again would nest the scripted command
             if f == "route.py" and not getattr(m, "_scripted_child", False):
                 sup = m.supervise
-                m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(script), str(DISPATCH), mode, *cmd[2:]], *a, **k)
+                m.supervise = lambda cmd, *a, **k: sup([cmd[0], str(recorder), str(exits), cmd[0], str(script),
+                                                        str(DISPATCH), mode, *cmd[2:]], *a, **k)
                 m._scripted_child = True
             return m
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(decision), "--base-url",
                 url or self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / state)]
         result = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
         self.fired = log.read_text().splitlines() if log.exists() else []
-        faults, exit_code = self.SCRIPTED_FAULTS[mode]
+        self.raised = raised.read_text().splitlines() if raised.exists() else []
+        self.exits = [int(x) for x in exits.read_text().split()] if exits.exists() else []
+        faults, errors, exit_code = self.SCRIPTED_FAULTS[mode]
         self.assertEqual(self.fired, [f"{mode} {what}" for what in faults], f"the scripted faults of {mode!r}")
+        self.assertEqual(self.raised, [f"{mode} {what}" for what in errors], f"the exceptions of {mode!r}")
+        self.assertEqual(self.exits, [exit_code], f"the child's exit in {mode!r}")
         wd = self.watchdog_view(state)
         if exit_code == 0:
             self.assertEqual(wd["last"], "success", wd)
@@ -4480,17 +4547,21 @@ sys.exit(d.main(rest))
 
     def test_q34_a_child_killed_after_its_request_arrived_counts_once(self):
         import http.server
+        import signal
         import subprocess
         import threading
         from unittest import mock
         self.ledger = self.dir / "q34-ledger.txt"
-        arrived, posts = threading.Event(), []
+        arrived, killed, answered, posts, held, waited = (threading.Event(), threading.Event(), threading.Event(), [],
+                                                          [], [])
 
         class Hold(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 posts.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["metadata"])
                 arrived.set()
-                time.sleep(5)  # no answer before the child is killed
+                killed.wait(30)  # no answer before the child is killed  # act q34/hold pause
+                held.append(killed.is_set())  # the answer was held until the kill had happened (GPT on 680fb49, F1)
+                answered.set()
                 self.close_connection = True
 
             def log_message(self, *a):
@@ -4508,8 +4579,10 @@ sys.exit(d.main(rest))
         def kill_after_post(cmd, *a, **k):
             child = subprocess.Popen(cmd)
             self.assertTrue(arrived.wait(30))  # the server logged the request
-            child.kill()
-            return child.wait()
+            child.kill()  # act q34/kill kill
+            waited.append(child.wait())  # how the child ended, as the operating system reports it to its parent
+            killed.set()
+            return waited[-1]
 
         def load(name, f):
             m = real(name, f)
@@ -4520,6 +4593,12 @@ sys.exit(d.main(rest))
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q34-state")]
         t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
         self.assertFalse(t.is_alive())
+        # GPT on 680fb49, F1: killed after its request arrived, not ended by the lost connection: the child's own
+        # exit is the kill's, the parent recorded that return, and the server held its answer until then
+        self.assertEqual(waited, [-signal.SIGKILL])
+        self.assertIn(f"rc={-signal.SIGKILL}", out)
+        self.assertTrue(answered.wait(30))
+        self.assertEqual(held, [True])
         self.assertNotEqual(rc, 0, out)
         self.assertIn("the outcome is unknown", out)
         self.assertEqual(len(posts), 1)
@@ -4613,10 +4692,10 @@ real = d._record_outcome
 def record(*a, **k):
     cls = a[5] if len(a) > 5 else k.get("cls")
     if cls != "closed" and mode == "before-completion":
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act before-completion/kill kill
     r = real(*a, **k)
     if cls != "closed" and mode == "after-completion":
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)  # act after-completion/kill kill
     return r
 d._record_outcome = record
 sys.exit(d.main(rest))
@@ -4857,7 +4936,7 @@ sys.exit(d.main(rest))
             '    def write(path, data):\n'
             '        if path.name == "response.json":\n'
             '            fired("SIGKILL after the response")\n'
-            '            os.kill(os.getpid(), signal.SIGKILL)\n'
+            '            os.kill(os.getpid(), signal.SIGKILL)\n'  # act q42/kill-after-response kill -> '            pass\n'
             '        return real_write(path, data)\n'
             '    d._write_private = write\n'
             'if mode in ("refuse", "refuse-close-fails"):'))
@@ -4923,7 +5002,7 @@ sys.exit(d.main(rest))
 
         def append(path, line, fd):
             if line.startswith("outcome ") and " closed " not in line:
-                raise OSError(28, "No space left on device")
+                raise OSError(28, "No space left on device")  # act q44/outcome-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-state")]
@@ -4945,8 +5024,8 @@ sys.exit(d.main(rest))
 
         def written_then_flush_fails(path, line, fd):
             if line.startswith("outcome ") and " closed " not in line:
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/flush-write write
+                raise OSError(5, "Input/output error")  # act q44/flush-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-flush-state")]
@@ -4974,8 +5053,8 @@ sys.exit(d.main(rest))
 
         def marker_flush_fails(path, line, fd):
             if line.startswith("committed "):
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/marker-write write
+                raise OSError(5, "Input/output error")  # act q44/marker-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-marker-state")]
@@ -5001,19 +5080,19 @@ sys.exit(d.main(rest))
 
         def closed_marker_fails(path, line, fd):
             if line.startswith("committed "):
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/closed-marker-write write
+                raise OSError(5, "Input/output error")  # act q44/closed-marker-raise raise
             return real(path, line, fd)
 
         def closed_not_written(path, line, fd):
             if line.startswith("outcome ") and " closed " in line:
-                raise OSError(28, "No space left on device")
+                raise OSError(28, "No space left on device")  # act q44/closed-not-written-raise raise
             return real(path, line, fd)
 
         def closed_flush_fails(path, line, fd):
             if line.startswith("outcome ") and " closed " in line:
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q44/closed-flush-write write
+                raise OSError(5, "Input/output error")  # act q44/closed-flush-raise raise
             return real(path, line, fd)
         for n, (fault, admitted) in enumerate(((closed_marker_fails, True), (closed_not_written, False),
                                                (closed_flush_fails, False))):
@@ -5035,6 +5114,23 @@ sys.exit(d.main(rest))
                 self.assertNotIn("could not be read", out)
                 v = self.ledger_view()
                 self.assertEqual(v.consumed, set())
+                # GPT on 680fb49, F4: what the failed closure left in the auth ledger, line for line: a closure
+                # written and committed (its marker's flush failed), written without its commit marker (its own flush
+                # failed), or never written
+                (nonce,) = [k for k, h in v.issued.items() if h == self.hash_of(first)]
+                raw = self.ledger.with_name(self.ledger.name + ".auth").read_text().splitlines()
+                closure = f"outcome {nonce} {self.hash_of(first)} general-task closed - - - - -"
+                if fault is closed_marker_fails:
+                    self.assertEqual(raw[-2:], [closure, f"committed {nonce}"])
+                    self.assertEqual(v.uncommitted, [])
+                elif fault is closed_flush_fails:
+                    self.assertEqual(raw[-1], closure)
+                    self.assertNotIn(f"committed {nonce}", raw)
+                    self.assertEqual(v.uncommitted, [self.hash_of(first)])
+                else:
+                    self.assertEqual([line for line in raw if line.startswith(f"outcome {nonce} ")], [])
+                    self.assertNotIn(f"committed {nonce}", raw)
+                    self.assertEqual(v.uncommitted, [])
                 if admitted:
                     self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "closed"}, []))
                     self.assertIn("the ledger now records it as closed (closed: no child used the authorization, no "
@@ -5386,6 +5482,20 @@ sys.exit(d.main(rest))
                 self.assertFalse(t.is_alive())
                 self.assertEqual(len(posts()), 1)
                 wd, v = self.watchdog_view(f"q54-{n}-state"), self.ledger_view()
+                # what the completion signal's write left (GPT on 680fb49, F2): whole, torn or never made
+                found = list((self.dir / f"q54-{n}-state").glob("dispatch-*/response-evidence.json"))
+                if mode == "marker-write-fails":
+                    self.assertEqual(found, [])
+                else:
+                    (signal_file,) = found
+                    data = signal_file.read_bytes()
+                    if mode == "marker-torn":
+                        self.assertTrue(data)
+                        with self.assertRaises(ValueError):
+                            json.loads(data)
+                    else:
+                        self.assertEqual(sorted(json.loads(data)),
+                                         ["authorization-sha256", "meta-sha256", "nonce", "response-sha256"])
                 if complete:  # both sides: completed
                     self.assertEqual((rc, wd["last"], wd["terminal"]), (0, "success", None), out)
                     self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "completed"}, []))
@@ -5435,8 +5545,8 @@ sys.exit(d.main(rest))
 
         def marker_flush_fails(path, line, fd):
             if line.startswith("committed "):
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q56/marker-write write
+                raise OSError(5, "Input/output error")  # act q56/marker-raise raise
             return real(path, line, fd)
         args = ["--brief", str(brief), "--policy", str(policy2), "--decision", str(second), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-state")]
@@ -5467,13 +5577,13 @@ sys.exit(d.main(rest))
         def marker_fails(path, line, fd):
             if line.startswith("committed "):
                 failed.append(line)
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
+                os.write(fd, (line + "\n").encode())  # act q56/unreadable-marker-write write
+                raise OSError(5, "Input/output error")  # act q56/unreadable-marker-raise raise
             return real_append(path, line, fd)
 
         def read_pair(*a, **k):
             if failed:
-                raise OSError(5, "Input/output error (read)")
+                raise OSError(5, "Input/output error (read)")  # act q56/unreadable-read-raise raise
             return real_read(*a, **k)
         args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
                 "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q56-unreadable-state")]
@@ -5484,6 +5594,419 @@ sys.exit(d.main(rest))
         self.assertNotIn("is admitted again", out)
         self.assertIn("the ledger cannot be read again", out)
         self.assertIn("check the ledger before any retry", out)
+        (nonce,) = [k for k, h in self.ledger_view().issued.items() if h == self.hash_of(first)]
+        raw = self.ledger.with_name(self.ledger.name + ".auth").read_text().splitlines()
+        self.assertEqual(raw[-1], f"committed {nonce}")  # the marker was written before its flush failed (GPT on 680fb49)
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_without_a_traceback(self):
+        # GPT on 2a5f51f, 2: auth.json with {"nonce": []} reached _record_outcome, whose dictionary lookup raised
+        # TypeError past the OSError handler: a traceback, no instruction to check the ledger. Every value the parent
+        # reads from its hand-off files is now checked before use; a file nested past the decoder's limit too
+        from unittest import mock
+        brief = self.fix / "brief-general.json"
+        cases = {  # label: (file, bytes written while no child runs, what the parent reports)
+            "a list as the nonce": ("auth.json", b'{"nonce": []}', "the authorization could not be read"),
+            "a number as the nonce": ("auth.json", b'{"nonce": 7}', "the authorization could not be read"),
+            "a nonce of another form": ("auth.json", b'{"nonce": "not-hex"}', "the authorization could not be read"),
+            "another hand-off's nonce": ("auth.json", b'{"nonce": "' + b"a" * 32 + b'"}',
+                                         "the authorization could not be read"),
+            "not an object": ("auth.json", b"[1, 2]", "the authorization could not be read"),
+            "nested past the decoder's limit": ("auth.json", b"[" * 60000, "the authorization could not be read"),
+            "a refusal note nested past the decoder's limit": ("child-refusal.json", b"[" * 60000,
+                                                              "its refusal record is unreadable"),
+        }
+        for n, (label, (name, data, expect)) in enumerate(cases.items()):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q57-{n}-ledger.txt"
+                auth_ledger = self.ledger.with_name(self.ledger.name + ".auth")
+                first, policy = self.repair_decision(brief, f"q57-{n}")
+                D = _load(DISPATCH, f"grok_dispatch_q57_{n}")
+                real_load = D._load
+                seen = {}
+
+                def no_child(cmd, *a, **k):  # the supervisor runs no child; the hand-off file is replaced meanwhile
+                    auth = Path(cmd[-1])
+                    target = auth.parent / (D.REFUSAL_FILE if name == "child-refusal.json" else name)
+                    if target.exists():  # act-block q57/replace replace
+                        target.unlink()
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    os.write(fd, data)  # act q57/write write
+                    os.close(fd)  # act-end q57/replace
+                    seen["written"] = target.read_bytes()
+                    seen["auth ledger"] = auth_ledger.read_bytes()
+                    return 1
+
+                def load(mod, f):
+                    m = real_load(mod, f)
+                    if f == "route.py":
+                        m.supervise = no_child
+                    return m
+                args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url",
+                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q57-{n}-state")]
+                before = len(self.mock.requests())
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                self.assertFalse(t.is_alive())
+                self.assertIsNotNone(rc, "the parent raised instead of reporting")
+                self.assertEqual(seen["written"], data)  # the declared bytes were there (GPT on 680fb49)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(expect, out)
+                self.assertEqual(len(self.mock.requests()), before)
+                if name == "auth.json":  # nothing written to the ledger after the hand-off file was replaced
+                    self.assertIn("the outcome is unknown", out)
+                    self.assertIn("check the ledger before any retry", out)
+                    self.assertEqual(auth_ledger.read_bytes(), seen["auth ledger"])
+                else:  # the parent closed the authorization no child used, and reports the unreadable note
+                    self.assertEqual(self.ledger_view().outcomes, {self.hash_of(first): "closed"})
+        # the child's own read of an auth.json nested past the decoder's limit is a refusal, not a traceback
+        D = _load(DISPATCH, "grok_dispatch_q57_child")
+        priv = self.dir / "q57-child" / f"dispatch-{'b' * 32}"
+        priv.mkdir(parents=True, mode=0o700)
+        os.chmod(priv, 0o700)
+        fd = os.open(priv / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, b"[" * 60000)
+        os.close(fd)
+        *_, why, consumed = D.child_verify(priv / "auth.json")
+        self.assertIn("authorization unusable: RecursionError", why)
+        self.assertFalse(consumed)
+
+    def two_handoffs(self, label: str):
+        """(D, auths, decs, briefs): two issued hand-offs, a (general-task) and b (read-only-task), for two task ids in
+        one ledger pair (self.ledger)."""
+        D = _load(DISPATCH, f"grok_dispatch_{label}")
+        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        briefs, decs, auths = {}, {}, {}
+        for n in ("a", "b"):
+            briefs[n] = self.write(f"{label}-{n}.json", dict(base, objective=base["objective"] + f" ({label} {n})",
+                                                             taskId={"a": "general-task", "b": "read-only-task"}[n]))
+            decs[n] = self.decision_for(briefs[n])
+            dec = json.loads(decs[n].read_text(encoding="utf-8"))
+            gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
+            self.assertTrue(gen)
+            args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=briefs[n], policy=self.policy,
+                                   decision=decs[n], ledger=self.ledger, state_dir=self.dir / f"{label}-state-{n}")
+            auths[n] = D.issue(args, dec, D.payload_for(json.loads(briefs[n].read_text(encoding="utf-8")), dec),
+                               None, generation=gen).auth
+        return D, auths, decs, briefs
+
+    def refuse_after_consumption_with(self, D, auths, briefs, replacement):
+        """Hand-off b is consumed (its child's request outstanding); then a's child consumes its own authorization and
+        refuses (its brief changed after the parent's check), and a's auth.json is replaced with replacement (bytes,
+        or None to remove it) between that check and the refusal's handling. (rc, b's nonce, a's refusal note)."""
+        from unittest import mock
+        b_bytes = auths["b"].read_bytes()
+        bd = json.loads(b_bytes)
+        self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
+                                     D._sha(b_bytes), []))
+        briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")
+        real, after = D.child_verify, []
+
+        def verify_then_replace(path):
+            r = real(path)
+            path.unlink()  # act-block refuse_after_consumption_with/replace replace
+            if replacement is not None:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.write(fd, replacement)  # act refuse_after_consumption_with/write write
+                os.close(fd)  # act-end refuse_after_consumption_with/replace
+            after.append(path.read_bytes() if os.path.lexists(path) else None)  # what the act left at the path
+            return r
+        import io
+        with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):
+            rc = D.send_child(["--send-child", str(auths["a"])])
+        # GPT on 680fb49, F3: the declared replacement (its bytes, or no file at all) was made, once
+        self.assertEqual(after, [replacement])
+        note = json.loads((auths["a"].parent / D.REFUSAL_FILE).read_text())["refused-in-child"]
+        return rc, bd["nonce"], note
+
+    def test_q58_a_refusing_child_closes_only_the_authorization_it_consumed(self):
+        # GPT on e7a606e, F1 (P1): after consuming its own authorization and refusing, the child read auth.json again
+        # and closed whatever authorization that second read named, as its own (consumed_here). With a's file replaced
+        # by b's genuine authorization (b consumed, its request outstanding), a recorded "closed" for b: b's task was
+        # released for a repair while its delivery is unknown, and a stayed unresolved
+        self.ledger = self.dir / "q58-ledger.txt"
+        D, auths, decs, briefs = self.two_handoffs("q58")
+        rc, b_nonce, note = self.refuse_after_consumption_with(D, auths, briefs, auths["b"].read_bytes())
+        self.assertIn("brief or policy changed", note)  # a's own refusal, kept
+        self.assertEqual(rc, D.CLOSED_BEFORE_SEND)
+        v = self.ledger_view()
+        self.assertEqual(v.outcomes, {self.hash_of(decs["a"]): "closed"})  # a's own closure, nothing for b
+        self.assertNotIn(f"outcome {b_nonce} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
+        self.assertEqual(v.unresolved, ["read-only-task"])  # b's outstanding dispatch keeps its task blocked
+        with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task read-only-task"):
+            D._reserve(self.ledger, "c" * 64, "read-only-task")
+        self.assertEqual(self.mock.requests(), [])
+
+    def test_q59_a_refusal_after_consumption_survives_an_unreadable_replacement(self):
+        # GPT on e7a606e, F2: the refusal's second decode of auth.json caught no RecursionError, so over-nested
+        # replacement bytes raised before the refusal note was written. The fix of F1 removes that read (9c3ef38);
+        # these pin it: the original reason survives, nothing is sent, and the exit matches the recorded closure
+        for n, (label, replacement) in enumerate((("nested past the decoder's limit", b"[" * 16384),
+                                                  ("not UTF-8", b"\xff\xfe{"), ("removed", None))):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q59-{n}-ledger.txt"
+                D, auths, decs, briefs = self.two_handoffs(f"q59-{n}")
+                rc, b_nonce, note = self.refuse_after_consumption_with(D, auths, briefs, replacement)
+                self.assertIn("brief or policy changed", note)
+                self.assertEqual(self.ledger_view().outcomes, {self.hash_of(decs["a"]): "closed"})
+                self.assertEqual(rc, D.CLOSED_BEFORE_SEND)  # the closure is recorded, and the exit says so
+                self.assertEqual(self.mock.requests(), [])
+
+    def issued_elsewhere(self, D, label: str, task: str) -> Path:
+        """Another hand-off issued and consumed in self.ledger for task (its child's request outstanding): its auth.json."""
+        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        brief = self.write(f"{label}.json", dict(base, objective=base["objective"] + f" ({label})", taskId=task))
+        decision = self.decision_for(brief)
+        dec = json.loads(decision.read_text(encoding="utf-8"))
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
+        self.assertTrue(gen)
+        state = self.dir / f"{label}-state"
+        args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
+                               decision=decision, ledger=self.ledger, state_dir=state)
+        D.issue(args, dec, D.payload_for(json.loads(brief.read_text(encoding="utf-8")), dec), None, generation=gen)
+        (auth,) = state.glob("dispatch-*/auth.json")
+        b = auth.read_bytes()
+        bd = json.loads(b)
+        self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
+                                     D._sha(b), []))
+        return auth
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q60_the_parent_reports_a_childs_closure_whatever_became_of_the_authorization_file(self):
+        # GPT on 8a8320f, F2: the parent read auth.json again after the child had consumed it, closed it and written
+        # its refusal note. Removed, over-nested or another hand-off's: "the outcome is unknown"; rewritten with one
+        # trailing space (same nonce, another digest): the reason, then "stays unresolved", although the closure was
+        # committed. The parent now keeps the identity it issued and only notices that the file changed
+        from unittest import mock
+        import io
+        brief = self.fix / "brief-general.json"
+        # GPT on 5a92f77, F1: the report must stay read-only also when the pair is gone: with both ledger files moved
+        # aside together (recovery), the snapshot's lock must not recreate either name
+        for n, label in enumerate(("removed", "nested past the decoder's limit", "another hand-off's", "one space more",
+                                   "removed, the pair moved aside")):
+            with self.subTest(label):
+                self.ledger = self.dir / f"q60-{n}-ledger.txt"
+                b_auth = self.issued_elsewhere(_load(DISPATCH, f"grok_dispatch_q60_b_{n}"), f"q60-{n}-b",
+                                               "read-only-task")
+                b_nonce = json.loads(b_auth.read_bytes())["nonce"]
+                own = self.write(f"q60-{n}-a.json", dict(json.loads(brief.read_text(encoding="utf-8")),
+                                                         objective=f"q60 {n}"))
+                decision = self.decision_for(own)
+                D = _load(DISPATCH, f"grok_dispatch_q60_{n}")
+                real_load, real_verify = D._load, D.child_verify
+
+                def verify_then_replace(path):
+                    r = real_verify(path)
+                    original = path.read_bytes()
+                    data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
+                            "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
+                            "removed, the pair moved aside": None}[label]
+                    declared.append(data)
+                    path.unlink()  # act-block q60/replace replace
+                    if data is not None:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        os.write(fd, data)  # act q60/write write
+                        os.close(fd)  # act-end q60/replace
+                    after.append(path.read_bytes() if os.path.lexists(path) else None)  # what the act left
+                    return r
+
+                def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
+                    own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q60/brief-change write
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        child_rc = D.send_child(cmd[2:])
+                    if label == "removed, the pair moved aside":  # both ledger files moved aside together
+                        for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
+                            f.rename(f.with_name(f.name + ".archive"))  # act q60/move-aside rename
+                        archive.update({f: f.read_bytes() for f in self.dir.glob(f"q60-{n}-ledger.txt*.archive")})
+                    return child_rc
+
+                def load(mod, f):
+                    m = real_load(mod, f)
+                    if f == "route.py":
+                        m.supervise = child_refuses
+                    return m
+                args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
+                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
+                archive, declared, after = {}, [], []
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
+                                                       mock.patch.object(D, "child_verify", verify_then_replace)])
+                self.assertFalse(t.is_alive())
+                # GPT on 680fb49, F3: in every row the declared replacement was made, once: its exact bytes, or no
+                # file at all where the row removes it
+                self.assertEqual(len(declared), 1)
+                self.assertEqual(after, declared)
+                if label.startswith("removed"):
+                    self.assertEqual(declared, [None])
+                if label == "removed, the pair moved aside":  # by the declared case, never by what happened (GPT on
+                    # 735800d, F1): the move must have happened, and then nothing is created and nothing claimed
+                    self.assertEqual(sorted(f.name for f in archive),
+                                     [f"q60-{n}-ledger.txt.archive", f"q60-{n}-ledger.txt.auth.archive"])
+                    self.assertFalse(os.path.lexists(self.ledger))
+                    self.assertFalse(os.path.lexists(self.ledger.with_name(self.ledger.name + ".auth")))
+                    self.assertEqual({f: f.read_bytes() for f in archive}, archive)  # the archive byte for byte
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("the ledger cannot be read again", out)
+                    self.assertIn("whether task general-task is resolved is not known", out)
+                    for claim in ("No request sent", "stays unresolved", "passes the ledger's job checks",
+                                  "is not admitted again"):
+                        self.assertNotIn(claim, out)
+                    self.assertEqual(self.mock.requests(), [])
+                    continue
+                self.assertEqual(rc, D.REFUSED, out)
+                self.assertIn("REFUSED in the sending child, immediately before the send: brief or policy changed", out)
+                self.assertIn("No request sent", out)
+                self.assertIn("changed after issuance", out)
+                self.assertNotIn("stays unresolved", out)
+                self.assertNotIn("the outcome is unknown", out)
+                v = self.ledger_view()
+                self.assertEqual(v.outcomes, {self.hash_of(decision): "closed"})  # the child's closure, nothing else
+                self.assertNotIn(f"outcome {b_nonce} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
+                self.assertEqual(v.unresolved, ["read-only-task"])
+                self.assertEqual(self.mock.requests(), [])
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q61_a_genuine_publication_or_refusal_of_another_dispatch_never_resolves_this_one(self):
+        # GPT on 8a8320f, F1 (P1): the completion signal held only the two response files' digests, so another
+        # dispatch's intact, genuine publication misfiled into this hand-off's directory verified, and the parent
+        # recorded its completion against this dispatch while its own delivery was unknown. The class audit found the
+        # same for the refusal note, from which the parent printed "No request sent". Both now name the authorization
+        # (nonce and digest), and both readers require the identity they hold
+        from unittest import mock
+        import shutil
+        import subprocess
+        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
+        for case in ("publication", "refusal note"):
+            with self.subTest(case):
+                n = case.split()[0]
+                self.ledger = self.dir / f"q61-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server()
+                b_brief = self.write(f"q61-{n}-b.json", dict(base, objective=f"q61 {n} b", taskId="read-only-task"))
+                b_decision = self.decision_for(b_brief)
+                if case == "publication":  # b completes for real: its publication is genuine and verified
+                    p = self.run_dispatch(b_brief, b_decision, self.policy, url, f"q61-{n}-b-state")
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    (b_dir,) = (self.dir / f"q61-{n}-b-state").glob("dispatch-*")
+                    names = ("response.json", "response-meta.json", "response-evidence.json")
+                else:  # b's child consumes and refuses (its brief changed): its refusal note is genuine
+                    D0 = _load(DISPATCH, "grok_dispatch_q61_b")
+                    dec = json.loads(b_decision.read_text(encoding="utf-8"))
+                    gen = D0._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
+                    args = SimpleNamespace(real_openrouter=False, base_url=url, brief=b_brief, policy=self.policy,
+                                           decision=b_decision, ledger=self.ledger, state_dir=self.dir / f"q61-{n}-bs")
+                    D0.issue(args, dec, D0.payload_for(json.loads(b_brief.read_text(encoding="utf-8")), dec), None,
+                             generation=gen)
+                    (b_auth,) = (self.dir / f"q61-{n}-bs").glob("dispatch-*/auth.json")
+                    b_brief.write_text(b_brief.read_text(encoding="utf-8") + " ", encoding="utf-8")
+                    p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(b_auth)],
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(p.returncode, 6, p.stderr)  # closed before sending
+                    b_dir, names = b_auth.parent, ("child-refusal.json",)
+                b_outcomes = self.ledger_view().outcomes
+                a_brief = self.write(f"q61-{n}-a.json", dict(base, objective=f"q61 {n} a"))
+                a_decision = self.decision_for(a_brief)
+                D = _load(DISPATCH, f"grok_dispatch_q61_{n}")
+                real_load = D._load
+
+                def child_lost(cmd, *a, **k):  # a's child consumes and its delivery is lost; b's files land in a's
+                    auth = Path(cmd[-1])
+                    doc = json.loads(auth.read_bytes())
+                    seen["a"] = (doc["nonce"], D._sha(auth.read_bytes()))
+                    self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],
+                                                 doc["decision-sha256"], D._sha(auth.read_bytes()), []))
+                    for name in names:
+                        shutil.copy2(b_dir / name, auth.parent / name)  # act q61/copy copy
+                    seen["listing"] = sorted(f.name for f in auth.parent.iterdir())
+                    seen["files"] = {name: (auth.parent / name).read_bytes() for name in names}
+                    return D.SEND_UNRESOLVED
+
+                def load(mod, f):
+                    m = real_load(mod, f)
+                    if f == "route.py":
+                        m.supervise = child_lost
+                    return m
+                args = ["--brief", str(a_brief), "--policy", str(self.policy), "--decision", str(a_decision),
+                        "--base-url", url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q61-{n}-a")]
+                before, seen = len(posts()), {}
+                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
+                self.assertFalse(t.is_alive())
+                # GPT on 680fb49, F3: b's genuine files were in a's directory when the parent looked, byte for byte
+                # beside a's own two files and nothing else, and they name b's authorization, not a's
+                self.assertEqual(seen["listing"], sorted(["auth.json", "payload.json", *names]))  # a's own two, b's
+                self.assertEqual(seen["files"], {name: (b_dir / name).read_bytes() for name in names})
+                b_identity = (json.loads((b_dir / "auth.json").read_bytes())["nonce"],
+                              D._sha((b_dir / "auth.json").read_bytes()))
+                named = json.loads(seen["files"][names[-1]])
+                self.assertEqual((named["nonce"], named["authorization-sha256"]), b_identity)
+                self.assertNotEqual(seen["a"][0], b_identity[0])
+                self.assertNotEqual(seen["a"][1], b_identity[1])
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("the outcome is unknown", out)
+                self.assertNotIn("No request sent", out)
+                v = self.ledger_view()
+                self.assertEqual(v.outcomes, b_outcomes)  # nothing recorded for a; b's own record as it was
+                self.assertIn(self.hash_of(b_decision), v.outcomes)  # b's own publication or closure verified
+                self.assertEqual(v.unresolved, ["general-task"])
+                with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task general-task"):
+                    D._reserve(self.ledger, "d" * 64, "general-task")
+                self.assertEqual(len(posts()), before)
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q62_a_changed_authorization_with_an_uncommitted_closure_is_reported_as_such(self):
+        # GPT on 5a92f77, F3: the read-only report said "the ledger holds no outcome" whenever none was committed,
+        # although a closure written without its commit marker (its flush failed) is there: the task is blocked
+        # rightly, but the report must say what the ledger holds
+        from unittest import mock
+        import io
+        self.ledger = self.dir / "q62-ledger.txt"
+        own = self.write("q62-a.json", dict(json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8")),
+                                            objective="q62"))
+        decision = self.decision_for(own)
+        D = _load(DISPATCH, "grok_dispatch_q62")
+        real_load, real_verify, real_append = D._load, D.child_verify, D._append_line
+        changed = []
+
+        def closure_flush_fails(path, line, fd):  # the child's closure is written, its flush fails: no marker
+            if line.startswith("outcome ") and " closed " in line:
+                os.write(fd, (line + "\n").encode())  # act q62/closure-write write
+                raise OSError(5, "Input/output error")  # act q62/closure-raise raise
+            return real_append(path, line, fd)
+
+        def verify_then_change(path):
+            r = real_verify(path)
+            original = path.read_bytes()
+            path.unlink()  # act-block q62/replace replace
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, original + b" ")  # act q62/write write
+            os.close(fd)  # act-end q62/replace
+            changed.append((original, path.read_bytes()))
+            return r
+
+        def child_refuses(cmd, *a, **k):
+            own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q62/brief-change write
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                return D.send_child(cmd[2:])
+
+        def load(mod, f):
+            m = real_load(mod, f)
+            if f == "route.py":
+                m.supervise = child_refuses
+            return m
+        args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
+                self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q62-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
+                                               mock.patch.object(D, "child_verify", verify_then_change),
+                                               mock.patch.object(D, "_append_line", closure_flush_fails)])
+        self.assertFalse(t.is_alive())
+        self.assertNotEqual(rc, 0, out)
+        v = self.ledger_view()
+        self.assertEqual((v.outcomes, v.uncommitted, v.unresolved), ({}, [self.hash_of(decision)], ["general-task"]))
+        self.assertEqual([after for original, after in changed], [original + b" " for original, _ in changed])
+        self.assertEqual(len(changed), 1)  # auth.json rewritten once, one space longer (GPT on 680fb49)
+        self.assertNotIn("holds no outcome", out)
+        self.assertIn("a closed outcome without its commit marker", out)
+        self.assertIn("task general-task stays unresolved", out)
+        self.assertNotIn("No request sent", out)
+        self.assertEqual(self.mock.requests(), [])
+
 class BreakTest3d215f8(IncompleteMock):
     """Break test of 3d215f8 (fresh-reader contract probes), mock side and route.py."""
 
@@ -5783,385 +6306,6 @@ def TGH_load_dispatch():
     spec.loader.exec_module(module)
     return module
 
-
-    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
-    def test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_without_a_traceback(self):
-        # GPT on 2a5f51f, 2: auth.json with {"nonce": []} reached _record_outcome, whose dictionary lookup raised
-        # TypeError past the OSError handler: a traceback, no instruction to check the ledger. Every value the parent
-        # reads from its hand-off files is now checked before use; a file nested past the decoder's limit too
-        from unittest import mock
-        brief = self.fix / "brief-general.json"
-        cases = {  # label: (file, bytes written while no child runs, what the parent reports)
-            "a list as the nonce": ("auth.json", b'{"nonce": []}', "the authorization could not be read"),
-            "a number as the nonce": ("auth.json", b'{"nonce": 7}', "the authorization could not be read"),
-            "a nonce of another form": ("auth.json", b'{"nonce": "not-hex"}', "the authorization could not be read"),
-            "another hand-off's nonce": ("auth.json", b'{"nonce": "' + b"a" * 32 + b'"}',
-                                         "the authorization could not be read"),
-            "not an object": ("auth.json", b"[1, 2]", "the authorization could not be read"),
-            "nested past the decoder's limit": ("auth.json", b"[" * 60000, "the authorization could not be read"),
-            "a refusal note nested past the decoder's limit": ("child-refusal.json", b"[" * 60000,
-                                                              "its refusal record is unreadable"),
-        }
-        for n, (label, (name, data, expect)) in enumerate(cases.items()):
-            with self.subTest(label):
-                self.ledger = self.dir / f"q57-{n}-ledger.txt"
-                auth_ledger = self.ledger.with_name(self.ledger.name + ".auth")
-                first, policy = self.repair_decision(brief, f"q57-{n}")
-                D = _load(DISPATCH, f"grok_dispatch_q57_{n}")
-                real_load = D._load
-                seen = {}
-
-                def no_child(cmd, *a, **k):  # the supervisor runs no child; the hand-off file is replaced meanwhile
-                    auth = Path(cmd[-1])
-                    target = auth.parent / (D.REFUSAL_FILE if name == "child-refusal.json" else name)
-                    if target.exists():
-                        target.unlink()
-                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    os.write(fd, data)
-                    os.close(fd)
-                    seen["auth ledger"] = auth_ledger.read_bytes()
-                    return 1
-
-                def load(mod, f):
-                    m = real_load(mod, f)
-                    if f == "route.py":
-                        m.supervise = no_child
-                    return m
-                args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url",
-                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q57-{n}-state")]
-                before = len(self.mock.requests())
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
-                self.assertFalse(t.is_alive())
-                self.assertIsNotNone(rc, "the parent raised instead of reporting")
-                self.assertNotEqual(rc, 0, out)
-                self.assertIn(expect, out)
-                self.assertEqual(len(self.mock.requests()), before)
-                if name == "auth.json":  # nothing written to the ledger after the hand-off file was replaced
-                    self.assertIn("the outcome is unknown", out)
-                    self.assertIn("check the ledger before any retry", out)
-                    self.assertEqual(auth_ledger.read_bytes(), seen["auth ledger"])
-                else:  # the parent closed the authorization no child used, and reports the unreadable note
-                    self.assertEqual(self.ledger_view().outcomes, {self.hash_of(first): "closed"})
-        # the child's own read of an auth.json nested past the decoder's limit is a refusal, not a traceback
-        D = _load(DISPATCH, "grok_dispatch_q57_child")
-        priv = self.dir / "q57-child" / f"dispatch-{'b' * 32}"
-        priv.mkdir(parents=True, mode=0o700)
-        os.chmod(priv, 0o700)
-        fd = os.open(priv / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.write(fd, b"[" * 60000)
-        os.close(fd)
-        *_, why, consumed = D.child_verify(priv / "auth.json")
-        self.assertIn("authorization unusable: RecursionError", why)
-        self.assertFalse(consumed)
-
-    def two_handoffs(self, label: str):
-        """(D, auths, decs, briefs): two issued hand-offs, a (general-task) and b (read-only-task), for two task ids in
-        one ledger pair (self.ledger)."""
-        D = _load(DISPATCH, f"grok_dispatch_{label}")
-        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
-        briefs, decs, auths = {}, {}, {}
-        for n in ("a", "b"):
-            briefs[n] = self.write(f"{label}-{n}.json", dict(base, objective=base["objective"] + f" ({label} {n})",
-                                                             taskId={"a": "general-task", "b": "read-only-task"}[n]))
-            decs[n] = self.decision_for(briefs[n])
-            dec = json.loads(decs[n].read_text(encoding="utf-8"))
-            gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
-            self.assertTrue(gen)
-            args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=briefs[n], policy=self.policy,
-                                   decision=decs[n], ledger=self.ledger, state_dir=self.dir / f"{label}-state-{n}")
-            auths[n] = D.issue(args, dec, D.payload_for(json.loads(briefs[n].read_text(encoding="utf-8")), dec),
-                               None, generation=gen).auth
-        return D, auths, decs, briefs
-
-    def refuse_after_consumption_with(self, D, auths, briefs, replacement):
-        """Hand-off b is consumed (its child's request outstanding); then a's child consumes its own authorization and
-        refuses (its brief changed after the parent's check), and a's auth.json is replaced with replacement (bytes,
-        or None to remove it) between that check and the refusal's handling. (rc, b's nonce, a's refusal note)."""
-        from unittest import mock
-        b_bytes = auths["b"].read_bytes()
-        bd = json.loads(b_bytes)
-        self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
-                                     D._sha(b_bytes), []))
-        briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")
-        real = D.child_verify
-
-        def verify_then_replace(path):
-            r = real(path)
-            path.unlink()
-            if replacement is not None:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.write(fd, replacement)
-                os.close(fd)
-            return r
-        import io
-        with mock.patch.object(D, "child_verify", verify_then_replace), mock.patch.object(sys, "stderr", io.StringIO()):
-            rc = D.send_child(["--send-child", str(auths["a"])])
-        note = json.loads((auths["a"].parent / D.REFUSAL_FILE).read_text())["refused-in-child"]
-        return rc, bd["nonce"], note
-
-    def test_q58_a_refusing_child_closes_only_the_authorization_it_consumed(self):
-        # GPT on e7a606e, F1 (P1): after consuming its own authorization and refusing, the child read auth.json again
-        # and closed whatever authorization that second read named, as its own (consumed_here). With a's file replaced
-        # by b's genuine authorization (b consumed, its request outstanding), a recorded "closed" for b: b's task was
-        # released for a repair while its delivery is unknown, and a stayed unresolved
-        self.ledger = self.dir / "q58-ledger.txt"
-        D, auths, decs, briefs = self.two_handoffs("q58")
-        rc, b_nonce, note = self.refuse_after_consumption_with(D, auths, briefs, auths["b"].read_bytes())
-        self.assertIn("brief or policy changed", note)  # a's own refusal, kept
-        self.assertEqual(rc, D.CLOSED_BEFORE_SEND)
-        v = self.ledger_view()
-        self.assertEqual(v.outcomes, {self.hash_of(decs["a"]): "closed"})  # a's own closure, nothing for b
-        self.assertNotIn(f"outcome {b_nonce} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
-        self.assertEqual(v.unresolved, ["read-only-task"])  # b's outstanding dispatch keeps its task blocked
-        with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task read-only-task"):
-            D._reserve(self.ledger, "c" * 64, "read-only-task")
-        self.assertEqual(self.mock.requests(), [])
-
-    def test_q59_a_refusal_after_consumption_survives_an_unreadable_replacement(self):
-        # GPT on e7a606e, F2: the refusal's second decode of auth.json caught no RecursionError, so over-nested
-        # replacement bytes raised before the refusal note was written. The fix of F1 removes that read (9c3ef38);
-        # these pin it: the original reason survives, nothing is sent, and the exit matches the recorded closure
-        for n, (label, replacement) in enumerate((("nested past the decoder's limit", b"[" * 16384),
-                                                  ("not UTF-8", b"\xff\xfe{"), ("removed", None))):
-            with self.subTest(label):
-                self.ledger = self.dir / f"q59-{n}-ledger.txt"
-                D, auths, decs, briefs = self.two_handoffs(f"q59-{n}")
-                rc, b_nonce, note = self.refuse_after_consumption_with(D, auths, briefs, replacement)
-                self.assertIn("brief or policy changed", note)
-                self.assertEqual(self.ledger_view().outcomes, {self.hash_of(decs["a"]): "closed"})
-                self.assertEqual(rc, D.CLOSED_BEFORE_SEND)  # the closure is recorded, and the exit says so
-                self.assertEqual(self.mock.requests(), [])
-
-    def issued_elsewhere(self, D, label: str, task: str) -> Path:
-        """Another hand-off issued and consumed in self.ledger for task (its child's request outstanding): its auth.json."""
-        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
-        brief = self.write(f"{label}.json", dict(base, objective=base["objective"] + f" ({label})", taskId=task))
-        decision = self.decision_for(brief)
-        dec = json.loads(decision.read_text(encoding="utf-8"))
-        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
-        self.assertTrue(gen)
-        state = self.dir / f"{label}-state"
-        args = SimpleNamespace(real_openrouter=False, base_url=self.mock.url, brief=brief, policy=self.policy,
-                               decision=decision, ledger=self.ledger, state_dir=state)
-        D.issue(args, dec, D.payload_for(json.loads(brief.read_text(encoding="utf-8")), dec), None, generation=gen)
-        (auth,) = state.glob("dispatch-*/auth.json")
-        b = auth.read_bytes()
-        bd = json.loads(b)
-        self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
-                                     D._sha(b), []))
-        return auth
-
-    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
-    def test_q60_the_parent_reports_a_childs_closure_whatever_became_of_the_authorization_file(self):
-        # GPT on 8a8320f, F2: the parent read auth.json again after the child had consumed it, closed it and written
-        # its refusal note. Removed, over-nested or another hand-off's: "the outcome is unknown"; rewritten with one
-        # trailing space (same nonce, another digest): the reason, then "stays unresolved", although the closure was
-        # committed. The parent now keeps the identity it issued and only notices that the file changed
-        from unittest import mock
-        import io
-        brief = self.fix / "brief-general.json"
-        # GPT on 5a92f77, F1: the report must stay read-only also when the pair is gone: with both ledger files moved
-        # aside together (recovery), the snapshot's lock must not recreate either name
-        for n, label in enumerate(("removed", "nested past the decoder's limit", "another hand-off's", "one space more",
-                                   "removed, the pair moved aside")):
-            with self.subTest(label):
-                self.ledger = self.dir / f"q60-{n}-ledger.txt"
-                b_auth = self.issued_elsewhere(_load(DISPATCH, f"grok_dispatch_q60_b_{n}"), f"q60-{n}-b",
-                                               "read-only-task")
-                b_nonce = json.loads(b_auth.read_bytes())["nonce"]
-                own = self.write(f"q60-{n}-a.json", dict(json.loads(brief.read_text(encoding="utf-8")),
-                                                         objective=f"q60 {n}"))
-                decision = self.decision_for(own)
-                D = _load(DISPATCH, f"grok_dispatch_q60_{n}")
-                real_load, real_verify = D._load, D.child_verify
-
-                def verify_then_replace(path):
-                    r = real_verify(path)
-                    original = path.read_bytes()
-                    path.unlink()
-                    data = {"removed": None, "nested past the decoder's limit": b"[" * 16384,
-                            "another hand-off's": b_auth.read_bytes(), "one space more": original + b" ",
-                            "removed, the pair moved aside": None}[label]
-                    if data is not None:
-                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                        os.write(fd, data)
-                        os.close(fd)
-                    return r
-
-                def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
-                    own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
-                        child_rc = D.send_child(cmd[2:])
-                    if label == "removed, the pair moved aside":  # both ledger files moved aside together
-                        for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
-                            f.rename(f.with_name(f.name + ".archive"))
-                        archive.update({f: f.read_bytes() for f in self.dir.glob(f"q60-{n}-ledger.txt*.archive")})
-                    return child_rc
-
-                def load(mod, f):
-                    m = real_load(mod, f)
-                    if f == "route.py":
-                        m.supervise = child_refuses
-                    return m
-                args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
-                        self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q60-{n}-state")]
-                archive = {}
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
-                                                       mock.patch.object(D, "child_verify", verify_then_replace)])
-                self.assertFalse(t.is_alive())
-                if label == "removed, the pair moved aside":  # by the declared case, never by what happened (GPT on
-                    # 735800d, F1): the move must have happened, and then nothing is created and nothing claimed
-                    self.assertEqual(sorted(f.name for f in archive),
-                                     [f"q60-{n}-ledger.txt.archive", f"q60-{n}-ledger.txt.auth.archive"])
-                    self.assertFalse(os.path.lexists(self.ledger))
-                    self.assertFalse(os.path.lexists(self.ledger.with_name(self.ledger.name + ".auth")))
-                    self.assertEqual({f: f.read_bytes() for f in archive}, archive)  # the archive byte for byte
-                    self.assertNotEqual(rc, 0, out)
-                    self.assertIn("the ledger cannot be read again", out)
-                    self.assertIn("whether task general-task is resolved is not known", out)
-                    for claim in ("No request sent", "stays unresolved", "passes the ledger's job checks",
-                                  "is not admitted again"):
-                        self.assertNotIn(claim, out)
-                    self.assertEqual(self.mock.requests(), [])
-                    continue
-                self.assertEqual(rc, D.REFUSED, out)
-                self.assertIn("REFUSED in the sending child, immediately before the send: brief or policy changed", out)
-                self.assertIn("No request sent", out)
-                self.assertIn("changed after issuance", out)
-                self.assertNotIn("stays unresolved", out)
-                self.assertNotIn("the outcome is unknown", out)
-                v = self.ledger_view()
-                self.assertEqual(v.outcomes, {self.hash_of(decision): "closed"})  # the child's closure, nothing else
-                self.assertNotIn(f"outcome {b_nonce} ", self.ledger.with_name(self.ledger.name + ".auth").read_text())
-                self.assertEqual(v.unresolved, ["read-only-task"])
-                self.assertEqual(self.mock.requests(), [])
-
-    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
-    def test_q61_a_genuine_publication_or_refusal_of_another_dispatch_never_resolves_this_one(self):
-        # GPT on 8a8320f, F1 (P1): the completion signal held only the two response files' digests, so another
-        # dispatch's intact, genuine publication misfiled into this hand-off's directory verified, and the parent
-        # recorded its completion against this dispatch while its own delivery was unknown. The class audit found the
-        # same for the refusal note, from which the parent printed "No request sent". Both now name the authorization
-        # (nonce and digest), and both readers require the identity they hold
-        from unittest import mock
-        import shutil
-        import subprocess
-        base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
-        for case in ("publication", "refusal note"):
-            with self.subTest(case):
-                n = case.split()[0]
-                self.ledger = self.dir / f"q61-{n}-ledger.txt"
-                url, posts, _ = self.outcome_server()
-                b_brief = self.write(f"q61-{n}-b.json", dict(base, objective=f"q61 {n} b", taskId="read-only-task"))
-                b_decision = self.decision_for(b_brief)
-                if case == "publication":  # b completes for real: its publication is genuine and verified
-                    p = self.run_dispatch(b_brief, b_decision, self.policy, url, f"q61-{n}-b-state")
-                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                    (b_dir,) = (self.dir / f"q61-{n}-b-state").glob("dispatch-*")
-                    names = ("response.json", "response-meta.json", "response-evidence.json")
-                else:  # b's child consumes and refuses (its brief changed): its refusal note is genuine
-                    D0 = _load(DISPATCH, "grok_dispatch_q61_b")
-                    dec = json.loads(b_decision.read_text(encoding="utf-8"))
-                    gen = D0._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])
-                    args = SimpleNamespace(real_openrouter=False, base_url=url, brief=b_brief, policy=self.policy,
-                                           decision=b_decision, ledger=self.ledger, state_dir=self.dir / f"q61-{n}-bs")
-                    D0.issue(args, dec, D0.payload_for(json.loads(b_brief.read_text(encoding="utf-8")), dec), None,
-                             generation=gen)
-                    (b_auth,) = (self.dir / f"q61-{n}-bs").glob("dispatch-*/auth.json")
-                    b_brief.write_text(b_brief.read_text(encoding="utf-8") + " ", encoding="utf-8")
-                    p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(b_auth)],
-                                       capture_output=True, text=True, timeout=60)
-                    self.assertEqual(p.returncode, 6, p.stderr)  # closed before sending
-                    b_dir, names = b_auth.parent, ("child-refusal.json",)
-                b_outcomes = self.ledger_view().outcomes
-                a_brief = self.write(f"q61-{n}-a.json", dict(base, objective=f"q61 {n} a"))
-                a_decision = self.decision_for(a_brief)
-                D = _load(DISPATCH, f"grok_dispatch_q61_{n}")
-                real_load = D._load
-
-                def child_lost(cmd, *a, **k):  # a's child consumes and its delivery is lost; b's files land in a's
-                    auth = Path(cmd[-1])
-                    doc = json.loads(auth.read_bytes())
-                    self.assertIsNone(D._consume(self.ledger, doc["ledger-generation"], doc["nonce"],
-                                                 doc["decision-sha256"], D._sha(auth.read_bytes()), []))
-                    for name in names:
-                        shutil.copy2(b_dir / name, auth.parent / name)
-                    return D.SEND_UNRESOLVED
-
-                def load(mod, f):
-                    m = real_load(mod, f)
-                    if f == "route.py":
-                        m.supervise = child_lost
-                    return m
-                args = ["--brief", str(a_brief), "--policy", str(self.policy), "--decision", str(a_decision),
-                        "--base-url", url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / f"q61-{n}-a")]
-                before = len(posts())
-                t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load)])
-                self.assertFalse(t.is_alive())
-                self.assertNotEqual(rc, 0, out)
-                self.assertIn("the outcome is unknown", out)
-                self.assertNotIn("No request sent", out)
-                v = self.ledger_view()
-                self.assertEqual(v.outcomes, b_outcomes)  # nothing recorded for a; b's own record as it was
-                self.assertIn(self.hash_of(b_decision), v.outcomes)  # b's own publication or closure verified
-                self.assertEqual(v.unresolved, ["general-task"])
-                with self.assertRaisesRegex(OSError, "outcome unknown — job blocked: task general-task"):
-                    D._reserve(self.ledger, "d" * 64, "general-task")
-                self.assertEqual(len(posts()), before)
-
-    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
-    def test_q62_a_changed_authorization_with_an_uncommitted_closure_is_reported_as_such(self):
-        # GPT on 5a92f77, F3: the read-only report said "the ledger holds no outcome" whenever none was committed,
-        # although a closure written without its commit marker (its flush failed) is there: the task is blocked
-        # rightly, but the report must say what the ledger holds
-        from unittest import mock
-        import io
-        self.ledger = self.dir / "q62-ledger.txt"
-        own = self.write("q62-a.json", dict(json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8")),
-                                            objective="q62"))
-        decision = self.decision_for(own)
-        D = _load(DISPATCH, "grok_dispatch_q62")
-        real_load, real_verify, real_append = D._load, D.child_verify, D._append_line
-
-        def closure_flush_fails(path, line, fd):  # the child's closure is written, its flush fails: no marker
-            if line.startswith("outcome ") and " closed " in line:
-                os.write(fd, (line + "\n").encode())
-                raise OSError(5, "Input/output error")
-            return real_append(path, line, fd)
-
-        def verify_then_change(path):
-            r = real_verify(path)
-            original = path.read_bytes()
-            path.unlink()
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, original + b" ")
-            os.close(fd)
-            return r
-
-        def child_refuses(cmd, *a, **k):
-            own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")
-            with mock.patch.object(sys, "stderr", io.StringIO()):
-                return D.send_child(cmd[2:])
-
-        def load(mod, f):
-            m = real_load(mod, f)
-            if f == "route.py":
-                m.supervise = child_refuses
-            return m
-        args = ["--brief", str(own), "--policy", str(self.policy), "--decision", str(decision), "--base-url",
-                self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q62-state")]
-        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_load", load),
-                                               mock.patch.object(D, "child_verify", verify_then_change),
-                                               mock.patch.object(D, "_append_line", closure_flush_fails)])
-        self.assertFalse(t.is_alive())
-        self.assertNotEqual(rc, 0, out)
-        v = self.ledger_view()
-        self.assertEqual((v.outcomes, v.uncommitted, v.unresolved), ({}, [self.hash_of(decision)], ["general-task"]))
-        self.assertNotIn("holds no outcome", out)
-        self.assertIn("a closed outcome without its commit marker", out)
-        self.assertIn("task general-task stays unresolved", out)
-        self.assertNotIn("No request sent", out)
-        self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
     setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
