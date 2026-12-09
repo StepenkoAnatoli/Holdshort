@@ -658,7 +658,10 @@ opt-in OpenRouter real mode described below.
       404, 413, 422 or 429 with its whole error body an error object
       (OpenRouter's documented refusals). It says the request ended, not that
       nothing was spent: a 400 or 403 can end a generation that had started.
-      Repair-eligible like `unverified`.
+      Only 429 (rate limited, transient) is repair-eligible (the child's exit
+      7); every other rejection releases the task but is terminal at the
+      supervisor (exit 8), since a repair would resend the same request and
+      fail the same way. A design choice for review, like `length`.
     - `closed`: the child refused before any request (the recheck at the
       real time, or the spend allowance), and closed the authorization.
     - Everything else leaves the task blocked: a 200 carrying any provider

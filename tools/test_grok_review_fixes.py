@@ -5097,11 +5097,23 @@ class Coord26_RealOutcomes(Base):
          "gen-test", "-"),
         ("402 payment required", lambda s: s._http(402, json.dumps({"error": {"code": 402, "message": "no credits",
                                                     "metadata": {"error_type": "payment_required"}}}).encode()),
-         "rejected", "402", 5, 7, "-", "-"),
+         "rejected", "402", 5, 8, "-", "-"),
         ("429 rate limited", lambda s: s._http(429, json.dumps({"error": {"code": 429, "message": "slow down"}}).encode()),
          "rejected", "429", 5, 7, "-", "-"),
         ("400 invalid", lambda s: s._http(400, json.dumps({"error": {"code": 400, "message": "bad"}}).encode()),
-         "rejected", "400", 5, 7, "-", "-"),
+         "rejected", "400", 5, 8, "-", "-"),
+        ("401 credentials", lambda s: s._http(401, json.dumps({"error": {"code": 401, "message": "bad key",
+                                                 "metadata": {"error_type": "authentication"}}}).encode()),
+         "rejected", "401", 5, 8, "-", "-"),
+        # a generation that had started: the usage proves a cost, never written as the outcome's cost (only "-"),
+        # and the spend ledger settles at no less than it
+        ("400 max_tokens_exceeded with usage", lambda s: s._http(400, json.dumps({
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.5},
+            "error": {"code": 400, "message": "cut", "metadata": {"error_type": "max_tokens_exceeded"}}}).encode()),
+         "rejected", "400", 5, 8, "-", "-"),
+        ("403 output flagged", lambda s: s._http(403, json.dumps({"error": {"code": 403, "message": "flagged",
+                                                 "metadata": {"error_type": "content_policy_violation"}}}).encode()),
+         "rejected", "403", 5, 8, "-", "-"),
     ]
 
     def test_a_terminal_real_reply_records_its_outcome_and_releases_the_task(self):
@@ -5119,6 +5131,8 @@ class Coord26_RealOutcomes(Base):
                                                 str(resp.stat().st_size)))
                 if cost == "-":
                     self.assertGreater(OR.spent_micro(self.spend), 0, "an unknown cost was booked as zero")
+                if "with usage" in name:
+                    self.assertGreaterEqual(OR.spent_micro(self.spend), 500_000, "settled below the proven usage")
                 rc2, out2 = self.released(dec)
                 self.assertEqual(rc2, 0, out2)
 
@@ -5172,6 +5186,30 @@ class Coord26_RealOutcomes(Base):
                 self.assertEqual([o[4] for o in self.outcomes()], ["closed"])
                 rc2, out2 = self.released(dec)
                 self.assertEqual(rc2, 0, out2)
+
+    def test_only_a_rate_limit_rejection_is_repair_eligible(self):
+        # the coordinator on the plan: a repair resends the same request; only 429 (transient by definition) can then
+        # succeed. Every other rejection is terminal at the supervisor (REJECTED_FINAL, not a repair exit)
+        D = load("dispatch.py")
+        self.assertNotIn(D.REJECTED_FINAL, (D.CLOSED_BEFORE_SEND, D.RESPONSE_UNVERIFIED, 0, D.SEND_UNRESOLVED))
+        for status, want in (("429", D.RESPONSE_UNVERIFIED), ("400", D.REJECTED_FINAL), ("401", D.REJECTED_FINAL),
+                             ("402", D.REJECTED_FINAL), ("403", D.REJECTED_FINAL), ("404", D.REJECTED_FINAL),
+                             ("413", D.REJECTED_FINAL), ("422", D.REJECTED_FINAL)):
+            with self.subTest(status=status):
+                self.assertEqual(D.child_exit("rejected", status), want)
+
+    def test_a_publication_failure_is_resolved_never_repaired(self):
+        # the coordinator on the plan: a verified, settled reply that only fails to be published is a local failure;
+        # its outcome stays "completed" (the child exits 0: no repair, no second paid send), the parent exits 9 and
+        # names the persisted reply
+        self.fresh()
+        rec = Recorder(payload=reply())
+        rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(
+            D, "_publish_bundle", lambda *a, **k: (None, "the disk is full")))
+        self.assertEqual((rc, child, len(rec.calls)), (D.PUBLISH_FAILED, 0, 1), self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["completed"])
+        self.assertIn("response.json", self.out)
+        self.assertIn("could not be published", self.out)
 
     def test_the_request_id_is_kept_only_when_it_is_a_short_plain_token(self):
         for rid, want in (("gen-1712345678-AbCdEf", "gen-1712345678-AbCdEf"), ("gen with space", "-"),

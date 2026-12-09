@@ -1564,6 +1564,23 @@ def reply_error(reply) -> bool:
 CLOSED_BEFORE_SEND = 6
 RESPONSE_UNVERIFIED = 7  # a complete response that fails local verification, or one cut at its token limit
 SEND_UNRESOLVED = 5  # anything else after the consumption: the request may have reached the endpoint
+# #187 (real mode): an explicit provider rejection that a repair cannot fix. A repair resends the same request, so only
+# a rate limit (429, transient by definition) may succeed on it; a bad, unauthorized, unpaid, forbidden or flagged, not
+# found, too large or unprocessable request (400, 401, 402, 403, 404, 413, 422) would fail the same way, and a 400 or
+# 403 can charge again for a generation that had started. Resolved (the task id is released) but terminal at the
+# supervisor: not one of route.supervise's repair exits (the coordinator on the plan; a design choice for review)
+REJECTED_FINAL = 8
+REPAIRABLE_REJECTIONS = ("429",)
+
+
+def child_exit(cls, status: str = "-") -> int:
+    """The child's exit for an outcome class (see Job identity): 0 completed; 7 unverified, length or a repairable
+    rejection (the supervisor's conditional repair); REJECTED_FINAL for any other rejection; 5 when unresolved."""
+    if cls == "completed":
+        return 0
+    if cls == "rejected":
+        return RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
+    return RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
 META_FILE = "response-meta.json"
 
 
@@ -1774,8 +1791,8 @@ def send_child(argv) -> int:
             _sync_dir(response.parent)
         except OSError:
             return SEND_UNRESOLVED
-        cls = classify_real(json.loads(record), dec)[0]
-        return 0 if cls == "completed" else RESPONSE_UNVERIFIED if cls is not None else SEND_UNRESOLVED
+        cls, _, status, _, _ = classify_real(json.loads(record), dec)
+        return child_exit(cls, status)
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
