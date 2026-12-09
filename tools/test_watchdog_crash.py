@@ -572,6 +572,21 @@ After GPT's forty-fifth review of #179 (test code only):
     may name another process; it was sent SIGKILL as after a refused wait (P2)
   - ended_by's limit is stated as a heuristic, not a bound in wall time, and the preflight test covers late polls: each
     poll 0.3 s late made the nominal 5 s about 16 s (P3)
+
+After the break test of #179 at e1f3223 (test code only):
+  - only exit 0 counts as the asking child's ask, and the preflight test covers a signal before the kill takes
+    effect: an exit with 1 (an at-fork hook's) passed the preflight, and the case's own waitid with P_ALL, trapped,
+    then ended it; B3 failed -31 where it should skip (H1)
+  - a child that does not end in time is said not to have ended, not that its waitid did not return: held at fstat,
+    it never reached that call (H2)
+  - a fork of the asking child answered with a made-up 0, which starts no child, is reported: the case ran the
+    child's branch itself, closed case()'s pipes and ended with no result, and B3 failed with an error, or -31 with
+    waitid with P_ALL trapped too (H3)
+  - the asking child closes both of case()'s pipes before any call that can hold it, and a wait for it that answers
+    ECHILD says it may run on if that answer was made up: held at fstat(1) with stderr still open, and with its wait
+    answered ECHILD, it was not killed and held case() to its 120 s timeout, an error where B3 should skip (H4)
+  - the preflight test covers ECHILD from the wait after SIGKILL: one kill, and the lost exit status reported (GPT's
+    forty-sixth review, a minor)
 """
 from __future__ import annotations
 
@@ -1744,12 +1759,14 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         A policy that answers a call CPython retries with a made-up EINTR (waitid, read: PEP 475) makes that call spin:
         the case then ends at case()'s 120 s timeout, and B3 with an error, never a pass (the break test of 360fb6d,
         H3). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and 5 s more,
-        so there it is a skip; a child whose kill is refused, or not seen to take effect, may run on, and the skip says
-        so (GPT's forty-first review). A policy that ends its caller (SIGSYS from SECCOMP_RET_TRAP, or a kill) on any
-        other call this case makes ends the case too, as one on kill(2) does, and B3 fails (-31), never passes: waitid
-        matched by its number alone, which the case first makes to see the control end (only a policy on waitid with
-        P_ALL reaches the preflight, which asks that call in a child and skips), and the fork of that child (the break
-        test of e9c2101, H1 and H2: they said only kill(2)).
+        so there it is a skip; a child whose kill is refused, or not seen to take effect, or whose wait answers a
+        made-up ECHILD, may run on, and the skip says so (GPT's forty-first review; the break test of e1f3223, H4). A
+        policy that ends its caller (SIGSYS from SECCOMP_RET_TRAP, or a kill) on any other call this case makes ends
+        the case too, as one on kill(2) does, and B3 fails (-31), never passes: waitid matched by its number alone,
+        which the case first makes to see the control end (only a policy on waitid with P_ALL reaches the preflight,
+        which asks that call in a child and skips), and the fork of that child (the break test of e9c2101, H1 and H2:
+        they said only kill(2)). A fork of that child answered with a made-up 0, which starts no child, is a skip too
+        (the break test of e1f3223, H3).
 
         An empty listing shows an empty session only where /proc shows every process of this case's PID namespace:
         /proc's NSpid for this process is its own pid alone (not another namespace's /proc), the proc mount on /proc
