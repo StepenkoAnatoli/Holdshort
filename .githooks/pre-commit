@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
 # Pre-commit hook: no commit is created unless the full regression gate passes
 # on the exact content being committed (HEAD + the index git is committing).
-# Fail-closed: a failure to build that content, a gate failure, or a failure to
-# clean up after the gate refuses the commit.
+# Fail-closed: a failure to build that content, a gate failure, a change to that
+# content while the gate ran, or a failure to clean up after the gate refuses
+# the commit.
 #
-# How: `git write-tree` on the index git names in GIT_INDEX_FILE gives the tree
-# this commit records (for `commit -a` and `commit -- <paths>` too, which commit
-# a temporary index). That tree is checked out at HEAD in a throwaway linked
-# worktree, and the gate runs there. Nothing in the user's checkout is touched:
-# not its files (staged, unstaged or untracked), not its index or stash, and not
-# the state of a merge, cherry-pick, revert or rebase in progress (MERGE_HEAD,
-# MERGE_MSG, MERGE_MODE, CHERRY_PICK_HEAD, REVERT_HEAD, rebase-merge/).
+# How: git names the index it is committing in GIT_INDEX_FILE (a temporary
+# index for `commit -a` and `commit -- <paths>`). `git write-tree` on a copy of
+# that index gives the tree this commit records. The tree is checked out at HEAD
+# in a throwaway linked worktree, and the gate runs there. Nothing in the user's
+# checkout is touched: not its files (staged, unstaged or untracked), not its
+# index or stash, and not the state of a merge, cherry-pick, revert or rebase in
+# progress (MERGE_HEAD, MERGE_MSG, MERGE_MODE, CHERRY_PICK_HEAD, REVERT_HEAD,
+# rebase-merge/).
+#
+# After the gate the hook reads the tree again. A plain `git commit` does not
+# hold the index lock while its hooks run, and it commits the index as it is when
+# the hook exits: anything staged while the gate ran would be committed without
+# being gated. A changed tree refuses the commit.
+#
+# Two checks audit local state that git does not track (tools/live_fill_sheet.json
+# and .local/messages.db), which the temporary worktree does not hold. The hook
+# names the user's checkout in HOLDSHORT_LOCAL_STATE_ROOT, and
+# tools/run_regression.py points those checks at it.
 #
 # The hook used to isolate the staged tree with `git stash push
 # --include-untracked --keep-index` in the user's checkout. The stash's reset
@@ -31,6 +43,14 @@ refuse() {
 }
 
 # Read with the environment git gave the hook, before it is cleared below.
+# The index git is committing. git may name it relative to the directory it
+# started the hook in, so it is made absolute before the hook moves.
+IDX="${GIT_INDEX_FILE:-}"
+[ -n "$IDX" ] || IDX="$(git rev-parse --git-path index)" || refuse "cannot find the index being committed"
+case "$IDX" in
+  /* | [A-Za-z]:[\\/]*) ;;
+  *) IDX="$PWD/$IDX" ;;
+esac
 REPO_ROOT="$(git rev-parse --show-toplevel)" || refuse "cannot find the working tree's root"
 cd "$REPO_ROOT" || refuse "cannot enter $REPO_ROOT"
 OWN_GIT_DIR="$(git rev-parse --absolute-git-dir)" || refuse "cannot find the repository's git directory"
@@ -40,8 +60,20 @@ GATE="tools/run_regression.py"
 PY="$(command -v python3 || command -v python || true)"
 [ -n "$PY" ] || { echo "pre-commit: no python3 on PATH — commit refused" >&2; exit 1; }
 
-# The tree this commit records: the index git is committing (GIT_INDEX_FILE).
-TREE="$(git write-tree)" || refuse "cannot read the content being committed (git write-tree failed)"
+# The tree of the index git is committing: the tree this commit records. Read
+# from a copy once the hook has a scratch directory, because `git write-tree`
+# locks the index it reads and may rewrite it: the hook neither waits on another
+# git command's lock nor writes the user's index (or, for `commit -a`, git's own
+# lock file).
+TMP_INDEX=""
+index_tree() {
+  if [ -n "$TMP_INDEX" ]; then
+    cp "$IDX" "$TMP_INDEX" && GIT_INDEX_FILE="$TMP_INDEX" git write-tree
+  else
+    GIT_INDEX_FILE="$IDX" git write-tree
+  fi
+}
+
 if HEAD_OID="$(git rev-parse -q --verify 'HEAD^{commit}')"; then
   DIRTY=""
 else
@@ -57,20 +89,29 @@ fi
 # Neither the gate nor the gate's checkout may follow the user's repository
 # through these: GIT_INDEX_FILE would point every git command at the commit's index.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# The checks that audit local state git does not track read it from here: the
+# gate's temporary worktree holds none of it (tools/run_regression.py).
+export HOLDSHORT_LOCAL_STATE_ROOT="$REPO_ROOT"
 
 GATE_EXIT=0
+AFTER=""
 if [ -z "$HEAD_OID" ]; then
   [ -z "$DIRTY" ] || refuse "this is the first commit, so the gate runs in the working tree itself," \
     "and the working tree holds unstaged changes or untracked files that are not being committed;" \
     "commit them, remove them, or list them in .gitignore first"
+  TREE="$(index_tree)" || refuse "cannot read the content being committed (git write-tree failed)"
   [ -f "$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
   HOME="$REPO_ROOT" "$PY" "$GATE" || GATE_EXIT=$?
+  if [ "$GATE_EXIT" -eq 0 ]; then AFTER="$(index_tree)" || AFTER=""; fi
 else
   PARENT=""
   WT=""
   ADMIN=""
   # Removes the gate's worktree. Leaves CLEANUP_FAILED naming what is left behind.
   cleanup() {
+    # A second interrupt must not stop the removal half-way: from here the hook,
+    # and the commands it starts, ignore HUP, INT and TERM.
+    trap '' HUP INT TERM
     CLEANUP_FAILED=""
     if [ -n "$WT" ]; then
       git worktree remove --force "$WT" >/dev/null 2>&1 \
@@ -94,6 +135,12 @@ else
   TMPBASE="${TMPDIR:-/tmp}"
   PARENT="$(mktemp -d "${TMPBASE%/}/holdshort-pre-commit.XXXXXX")" \
     || refuse "cannot make a temporary directory for the gate"
+  case "$PARENT" in
+    /*) ;;
+    *) PARENT="$PWD/$PARENT" ;;
+  esac
+  TMP_INDEX="$PARENT/index"
+  TREE="$(index_tree)" || refuse "cannot read the content being committed (git write-tree failed)"
   WT="$PARENT/${PARENT##*/}"
   git worktree add -q --detach --no-checkout "$WT" "$HEAD_OID" \
     || refuse "cannot add the gate's temporary worktree"
@@ -113,6 +160,7 @@ else
   echo "pre-commit: running the regression gate on the content being committed" \
        "(tree ${TREE:0:12} on HEAD ${HEAD_OID:0:12}) in a temporary worktree"
   (cd "$WT" && HOME="$WT" "$PY" "$GATE") || GATE_EXIT=$?
+  if [ "$GATE_EXIT" -eq 0 ]; then AFTER="$(index_tree)" || AFTER=""; fi
 
   WT_SHOWN="$WT"
   if ! cleanup; then
@@ -125,5 +173,10 @@ fi
 if [ "$GATE_EXIT" -ne 0 ]; then
   echo "pre-commit: regression gate FAILED (exit $GATE_EXIT) — commit refused" >&2
   exit 1
+fi
+if [ "$AFTER" != "$TREE" ]; then
+  NOW="${AFTER:0:12}"
+  refuse "the index changed while the gate ran: the gate checked tree ${TREE:0:12}," \
+    "and the index now holds ${NOW:-no readable tree}; commit again so the gate checks what is staged now"
 fi
 echo "pre-commit: regression gate PASS — commit allowed"

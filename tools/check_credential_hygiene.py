@@ -49,7 +49,7 @@ Surfaces and resolution (each overridable for tests, matching the app_db precede
   * git's plaintext store: <home>/.git-credentials.
   * loose secret files: <home>/.secrets/holdshort (top-level entry names only; contents never read).
   * user home for git config: USERPROFILE wins over HOME, because the pre-commit hook
-    exports HOME=<repo root> and a machine config read through that HOME would silently
+    sets HOME=<the gate's checkout> and a machine config read through that HOME would silently
     miss the user's real credential config.
 
 Output discipline: target names, hosts, usernames and helper names only — never a
@@ -272,7 +272,7 @@ class ConfigEntry:
 
 
 def user_home(env: dict | None = None) -> Path | None:
-    """The real user home: USERPROFILE wins over HOME (the hook exports HOME=<repo>)."""
+    """The real user home: USERPROFILE wins over HOME (the hook sets HOME=<the gate's checkout>)."""
     env = env if env is not None else os.environ
     for var in ("USERPROFILE", "HOME"):
         if env.get(var):

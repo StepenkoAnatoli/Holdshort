@@ -24,7 +24,12 @@ index, and these tests pin it:
   5. a first commit (no HEAD) runs the gate in place on a clean tree and refuses a dirty one;
   6. fail-closed setup: no temporary directory, a gate missing from the commit, a commit from
      a linked worktree, a broken gate worktree, a worktree that cannot be removed (non-root
-     only), and an interrupt during the gate, which leaves nothing behind.
+     only), and an interrupt during the gate, which leaves nothing behind, as does an interrupt
+     that arrives while the hook removes its worktree;
+  7. content staged while the gate runs refuses the commit: a plain `git commit` does not
+     hold the index lock while its hooks run, and would commit it ungated;
+  8. the gate is told where the user's checkout is (HOLDSHORT_LOCAL_STATE_ROOT), so the checks
+     that audit local state git does not track read it there (tools/test_run_regression.py).
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -36,6 +41,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -78,6 +84,7 @@ for p in sorted(pathlib.Path(".").rglob("*")):
 RECORD.write_text(json.dumps({{
     "cwd": os.getcwd(),
     "home": os.environ.get("HOME", ""),
+    "local_state": os.environ.get("HOLDSHORT_LOCAL_STATE_ROOT"),
     "git_env": sorted(k for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") if k in os.environ),
     "head": git("rev-parse", "HEAD"),
     "tree": git("write-tree"),
@@ -87,6 +94,11 @@ RECORD.write_text(json.dumps({{
     "contents": contents,
 }}), encoding="utf-8")
 mode = CONTROL.read_text(encoding="utf-8").strip() if CONTROL.exists() else "pass"
+if mode == "stage":
+    # Stage content in the user's checkout while the gate runs; the gate never sees it.
+    user = pathlib.Path(os.environ["HOLDSHORT_LOCAL_STATE_ROOT"])
+    (user / "late.txt").write_text(MARKER + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "late.txt"], cwd=user, check=True)
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
 if mode == "break-gitfile":
@@ -280,9 +292,14 @@ class HookCase(unittest.TestCase):
             self.assertIn(" M g.txt", status)
         self.assertEqual(s.out("stash", "list", cwd=base), "", "the hook must not leave a stash")
 
-    def assert_gate_saw(self, s: Scratch, tree: str, head: str, contents: dict, in_place=False):
-        """The gate ran on exactly `contents` (tree `tree`, on HEAD `head`) and nothing else."""
+    def assert_gate_saw(self, s: Scratch, tree: str, head: str, contents: dict, in_place=False,
+                        checkout: Path | None = None):
+        """The gate ran on exactly `contents` (tree `tree`, on HEAD `head`) and nothing else,
+        and was told that the user's checkout is `checkout` (default: the scratch repository)."""
         rec = s.gate_record()
+        self.assertEqual(Path(rec["local_state"] or "/nonexistent").resolve(),
+                         (checkout or s.repo).resolve(),
+                         "the gate must be told where the user's checkout is")
         self.assertEqual(rec["tree"], tree, "the gate's checkout must hold the tree being committed")
         self.assertEqual(rec["head"], head, "the gate's HEAD must be the commit's first parent")
         self.assertEqual(rec["contents"], contents,
@@ -301,7 +318,8 @@ class HookCase(unittest.TestCase):
 
     def assert_gate_saw_commit(self, s: Scratch, rev="HEAD", cwd=None):
         self.assert_gate_saw(s, s.out("rev-parse", f"{rev}^{{tree}}", cwd=cwd),
-                             s.parents(rev, cwd=cwd)[0], s.committed_contents(rev, cwd=cwd))
+                             s.parents(rev, cwd=cwd)[0], s.committed_contents(rev, cwd=cwd),
+                             checkout=cwd)
 
     def assert_no_leftovers(self, s: Scratch, worktrees=1):
         self.assertEqual(len(s.worktrees()), worktrees,
@@ -512,6 +530,8 @@ class FirstCommit(HookCase):
         self.assertEqual(Path(rec["cwd"]).resolve(), s.repo.resolve())
         self.assertEqual(rec["contents"], s.committed_contents())
         self.assertEqual(Path(rec["home"]).resolve(), s.repo.resolve())
+        self.assertEqual(Path(rec["local_state"] or "/nonexistent").resolve(), s.repo.resolve(),
+                         "the gate must be told where the user's checkout is")
         self.assert_no_leftovers(s)
 
     def test_dirty_first_commit_is_refused(self):
@@ -632,6 +652,98 @@ class FailClosed(HookCase):
         self.assertEqual(s.state(), state)
         self.assertEqual(s.out("write-tree"), tree)
         self.assert_dirt_untouched(s, "untracked")
+
+    def test_an_interrupt_while_the_worktree_is_removed_leaves_nothing_behind(self):
+        # The hook removes its worktree on exit, after a refusal as after an interrupt. An
+        # interrupt that arrives during that removal must not stop it half-way.
+        for case in ("after a refusal", "after an interrupt during the gate"):
+            with self.subTest(case=case):
+                s = self.scratch()
+                head = s.out("rev-parse", "HEAD")
+                if case == "after a refusal":
+                    s.git("rm", "-q", "--cached", "tools/run_regression.py")  # gate missing
+                else:
+                    s.write("f.txt", "1\n2-x\n3\n")
+                    s.git("add", "f.txt")
+                    s.set_gate("interrupt")
+                # An rm on PATH that marks the start of the hook's removal of its temporary
+                # directory and waits 2 s before it, so the test can interrupt the hook while it
+                # cleans up. (Not git: git puts its own exec-path first on a hook's PATH.)
+                real_rm = shutil.which("rm", path=s.env["PATH"])
+                mark = s.root / "removing"
+                bin_dir = s.root / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "rm").write_text(
+                    "#!/bin/sh\n"
+                    'case "$*" in *holdshort-pre-commit*)\n'
+                    f"  : > {shlex.quote(str(mark))}\n"
+                    "  sleep 2 ;;\n"
+                    "esac\n"
+                    f'exec {shlex.quote(real_rm)} "$@"\n', encoding="utf-8")
+                (bin_dir / "rm").chmod(0o755)
+                s.env["PATH"] = str(bin_dir) + os.pathsep + s.env["PATH"]
+                proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=s.env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+                try:
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline and not mark.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(mark.exists(), "the hook must start removing its worktree")
+                    for _ in range(3):
+                        try:
+                            os.killpg(proc.pid, signal.SIGINT)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.1)
+                    self.assertNotEqual(proc.wait(timeout=60), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                # git exits at the interrupt; the hook goes on removing after it.
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
+                    time.sleep(0.1)
+                self.assert_no_leftovers(s)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+
+
+class IndexChangedDuringTheGate(HookCase):
+    """7. Content staged while the gate runs is never committed ungated."""
+
+    def test_content_staged_during_the_gate_refuses_the_commit(self):
+        for case in ("plain", "merge"):
+            with self.subTest(case=case):
+                s = self.scratch()
+                if case == "merge":
+                    s.stop_merge()
+                    s.add_dirt("untracked")
+                else:
+                    s.write("f.txt", "1\n2-x\n3\n")
+                    s.git("add", "f.txt")
+                head, state, tree = s.out("rev-parse", "HEAD"), s.state(), s.out("write-tree")
+                s.set_gate("stage")
+                done = s.through_hook("commit", "--no-edit") if case == "merge" \
+                    else s.through_hook("commit", "-m", "x")
+                self.assertNotEqual(done.returncode, 0, "content the gate never saw must not be committed")
+                self.assertIn("the index changed while the gate ran", done.stdout + done.stderr)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertEqual(s.state(), state, "a refusal must leave the operation's state")
+                self.assertEqual(s.gate_record()["tree"], tree, "the gate checked the original tree")
+                self.assertIn("late.txt", s.out("diff", "--cached", "--name-only").splitlines(),
+                              "the hook leaves what was staged in the index")
+                self.assert_no_leftovers(s)
+
+    def test_content_staged_during_a_first_commit_gate_refuses_it(self):
+        s = self.scratch(born=False)
+        s.git("add", "-A")
+        s.set_gate("stage")
+        done = s.through_hook("commit", "-m", "root")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the index changed while the gate ran", done.stdout + done.stderr)
+        self.assertNotEqual(s.git("rev-parse", "-q", "--verify", "HEAD", check=False).returncode, 0)
+        self.assertIn("late.txt", s.out("ls-files").splitlines())
 
 
 if __name__ == "__main__":

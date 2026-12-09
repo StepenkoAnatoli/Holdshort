@@ -140,7 +140,7 @@ class AppDbSecrets(unittest.TestCase):
             decoy_parent = Path(td) / "hook-home"
             real_app = make_app(real_parent, {"desktop-v2.db": b"x " + FAKE.encode()})
             make_app(decoy_parent, {"desktop-v2.db": b"harmless decoy"})
-            # The hook exports HOME=<repo root>; a decoy store lives there and
+            # The hook sets HOME=<the gate's checkout>; a decoy store lives there and
             # the real one is reachable only via USERPROFILE.
             r = self._run(None, Path(td) / "b.json",
                           env=self._env(USERPROFILE=str(real_parent), HOME=str(decoy_parent)))

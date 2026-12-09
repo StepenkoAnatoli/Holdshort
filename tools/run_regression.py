@@ -79,6 +79,12 @@ failure). Exit 0 only when ALL pass; nonzero reports which check failed first.
 Extra checks can be added to CHECKS; keep order cheap→expensive for fast
 feedback.
 
+Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
+content being committed, and names the user's checkout in HOLDSHORT_LOCAL_STATE_ROOT. The
+checks in LOCAL_STATE_ARGS audit local state git does not track (the live-fill sheet, the
+messages store), which that worktree does not hold, so they are pointed at the user's
+checkout. Unset, each check reads the checkout the gate runs in, as before.
+
 Note: tools/check_clone_freshness.py itself is deliberately NOT a gate step —
 it can only answer with the remote reachable, and this gate must run offline
 (on every commit). Its hermetic test above is what joins this list; the
@@ -87,6 +93,7 @@ checker itself is the operator's runbook §0 precondition.
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -180,6 +187,37 @@ CHECKS = [
 ]
 
 
+# The checks that audit local state git does not track, and the arguments that point each at
+# the checkout named in LOCAL_STATE_ENV (set by .githooks/pre-commit).
+LOCAL_STATE_ENV = "HOLDSHORT_LOCAL_STATE_ROOT"
+LOCAL_STATE_ARGS = {
+    "live_fill_sheet_integrity": lambda root: ["--sheet", str(root / "tools" / "live_fill_sheet.json")],
+    "message_schema": lambda root: ["--store", str(root / ".local" / "messages.db")],
+}
+
+
+def local_state_root(environ=None) -> Path | None:
+    """The checkout named in LOCAL_STATE_ENV, or None when it is unset or empty.
+
+    Raises ValueError when it names no absolute directory: the gate must not audit nothing."""
+    value = (os.environ if environ is None else environ).get(LOCAL_STATE_ENV, "")
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError(f"{LOCAL_STATE_ENV}={value!r} is not an absolute path to a directory")
+    return root
+
+
+def commands(environ=None) -> list:
+    """CHECKS, with the local-state checks pointed at LOCAL_STATE_ENV's checkout when it is set."""
+    root = local_state_root(environ)
+    if root is None:
+        return list(CHECKS)
+    return [(name, cmd + LOCAL_STATE_ARGS[name](root) if name in LOCAL_STATE_ARGS else cmd)
+            for name, cmd in CHECKS]
+
+
 # Each check runs without config given on a git command line; see tools/git_env.py.
 _spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
 git_env = importlib.util.module_from_spec(_spec)
@@ -194,7 +232,15 @@ def check_env(environ=None) -> dict:
 def main() -> int:
     failures = []
     env = check_env()
-    for name, cmd in CHECKS:
+    try:
+        checks = commands()
+    except ValueError as e:
+        print(f"REGRESSION GATE: {e} — no check run")
+        return 1
+    root = local_state_root()
+    if root is not None:
+        print(f"(local state audited in {root})")
+    for name, cmd in checks:
         print(f"== {name} ==")
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
