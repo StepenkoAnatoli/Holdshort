@@ -1679,6 +1679,29 @@ class BreakTestA0e2a0b(unittest.TestCase):
         self.assertIn("seen before that: clean, clean, clean", canary.failure)
         self.assertIn("report behind", canary.failure)
 
+    def test_h5_a_misconfiguration_is_not_told_to_wait_for_github(self):
+        # A name that does not resolve or a certificate the runner rejects
+        # fails every run the same way; "run again once GitHub answers" would
+        # send the operator to wait for nothing.
+        import socket
+        import ssl
+
+        for reason in (socket.gaierror(-2, "Name or service not known"),
+                       ssl.SSLCertVerificationError(1, "certificate verify failed")):
+            with self.subTest(reason=type(reason).__name__):
+                def opener(_request, timeout=None, _reason=reason):
+                    raise urllib.error.URLError(_reason)
+
+                sleeps = []
+                canary = sc.StrictCanary(sc.GitHub("tok", api_root="https://api.example.invalid",
+                                                   opener=opener),
+                                         REPO, run_id="test-run", sleep=sleeps.append)
+                code = canary.run()
+                self.assertEqual(code, 3)
+                self.assertEqual(sleeps, [2.0, 5.0, 10.0])
+                self.assertIn("check --api-root and the runner's network", canary.failure)
+                self.assertNotIn("once GitHub answers", canary.failure)
+
 
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""

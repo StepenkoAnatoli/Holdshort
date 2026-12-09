@@ -424,9 +424,14 @@ class StrictCanary:
 
     @staticmethod
     def _unavailable(what: str, last: str) -> str:
+        # "No answer" is all that was observed: a 5xx or no HTTP response. A
+        # GitHub outage looks like that, and so does a name that does not
+        # resolve, a TLS failure or a wrong --api-root, which no later run fixes.
         return (
             f"GitHub unavailable: GET {what} failed on all {READ_ATTEMPTS} tries (last: {last}); "
-            "an outage is not a protection verdict — run the canary again once GitHub answers"
+            "no answer from GitHub is not a protection verdict — if GitHub was having an outage, "
+            "run the canary again; if every run fails this way (a name that does not resolve, a "
+            "TLS or connection failure), check --api-root and the runner's network instead"
         )
 
     def _wait_state(self, accept: set[str], what: str) -> tuple[str, object]:
