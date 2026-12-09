@@ -4219,6 +4219,12 @@ sys.exit(d.main(rest))
                     if how == "choice-error-unfinished":
                         del bad["finish_reason"]
                     self.send(200, {"mock": True, "choices": [bad]})
+                elif how == "message-error":  # an error inside the message object, beside its string content
+                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"],
+                                                                                        error={"code": 500}))]})
+                elif how == "role-user":  # a message whose role is not the assistant's
+                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"],
+                                                                                        role="user"))]})
                 elif how == "two-choices":  # the second choice carries an error
                     self.send(200, {"mock": True, "choices": [choice, dict(choice, index=1, error={"code": 502})]})
                 elif how == "no-choices":
@@ -4640,7 +4646,7 @@ sys.exit(d.main(rest))
         # choice carried an error, or whose second choice did, was "completed" and released the task id
         brief = self.fix / "brief-general.json"
         for n, reply in enumerate(("choice-error", "choice-error-unfinished", "two-choices", "no-choices",
-                                   "finish-error")):
+                                   "finish-error", "message-error", "role-user")):
             with self.subTest(reply=reply):
                 self.ledger = self.dir / f"q50-{n}-ledger.txt"
                 url, posts, _ = self.outcome_server(reply)
@@ -4665,12 +4671,20 @@ sys.exit(d.main(rest))
                   "a second choice with an error": [ok, dict(ok, index=1, error={"code": 502})],
                   "two clean choices": [ok, dict(ok, index=1)],
                   "no choices": [], "finish_reason error": [dict(ok, finish_reason="error")],
-                  "choices not a list": {"0": ok}}
+                  "choices not a list": {"0": ok},
+                  # GPT on bd4bff0, F1: an error in the message object, or a role other than the assistant's
+                  "an error in the message": [dict(ok, message=dict(ok["message"], error={"code": 500}))],
+                  "a user message": [dict(ok, message=dict(ok["message"], role="user"))],
+                  "a message that is not an object": [dict(ok, message="x")]}
         for label, choices in bodies.items():
             with self.subTest(body=label):
                 data = json.dumps({"mock": True, "choices": choices}).encode()
                 meta = {"status": 200, "content-length": str(len(data)), "received": len(data), "error": None}
                 self.assertIsNone(D.classify(meta, data)[0])
+        no_role = dict(ok, message={"content": "x"})  # control: a message without a role is still the assistant's
+        data = json.dumps({"mock": True, "choices": [no_role]}).encode()
+        self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
+                                     "error": None}, data)[0], "completed")
         data = json.dumps({"mock": True, "choices": [ok]}).encode()  # control: one clean choice is complete
         self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
                                      "error": None}, data)[0], "completed")

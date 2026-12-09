@@ -281,9 +281,10 @@ supervision. It does not call the xAI API and does not perform live routing.
     `length` (a valid completion cut at its token limit). Mock mode records
     no request id or cost (`-`); #187 adds provider classification, request
     ids and cost.
-  - A completion has exactly one choice, and neither the reply nor its
-    choice carries an `error`; anything else (no choices, two, an error at
-    either level) leaves the dispatch unresolved. finish_reason is a closed
+  - A completion has exactly one choice, whose message is the assistant's
+    (role `assistant` or absent), and none of the reply, the choice or the
+    message carries an `error`; anything else (no choices, two, an error at
+    any level, another role) leaves the dispatch unresolved. finish_reason is a closed
     set: `stop` or absent is a completion (`completed` or `unverified`),
     `length` is `length`, and every other value (an explicit `null`,
     `error`, `content_filter`, `tool_calls`, anything unknown) leaves the

@@ -1237,8 +1237,13 @@ def classify(meta: dict, data: bytes):
     choice = choices[0]
     if not isinstance(choice, dict) or "error" in choice:  # an error inside the choice is a provider error too
         return None, "a 200 response whose choice carries an error (its execution is not known to have ended)"
+    message = choice.get("message")
+    if not isinstance(message, dict) or "error" in message:  # an error in the message is a provider error too
+        return None, "a choice whose message is missing or carries an error (GPT on bd4bff0, F1)"
+    if message.get("role", "assistant") != "assistant":  # absent: the assistant's; any other role is not a reply
+        return None, f"a message whose role is {str(message.get('role'))[:40]!r}, not the assistant's"
     try:
-        content, finish = choice["message"]["content"], choice.get("finish_reason", "stop")  # absent: as "stop"
+        content, finish = message["content"], choice.get("finish_reason", "stop")  # absent: as "stop"
     except (KeyError, TypeError, AttributeError):
         return None, "not a chat completion"
     if finish is None:  # an explicit null is not an absent field (GPT on 31ce96a, F3)
