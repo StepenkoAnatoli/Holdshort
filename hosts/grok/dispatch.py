@@ -445,12 +445,37 @@ def _flocked(*paths: Path):
     # ledger and auth ledger are the same two files with the roles reversed (hard links) would otherwise each hold one
     # and wait forever for the other (GPT on 26570ad, 3). The same file under two of the names is refused before any
     # flock: a second open file description would wait forever for this process's own lock (GPT on 1d5ac28, F2).
+    # A missing file is created only for a new pair: when every file that exists is empty. Beside a file that holds
+    # records it is refused and left missing, before anything is created or validated (GPT on bd4bff0, F8): the pair
+    # is incomplete, whatever its format.
+    flags = os.O_RDWR | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK
     for _ in range(LOCK_ATTEMPTS):
         fds, sts, locked, held = [], [], [], False
         try:
+            slots, missing = [], []
             for path in paths:
-                fds.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600))
-                st = os.fstat(fds[-1])
+                try:
+                    fd = os.open(path, flags)
+                except FileNotFoundError:
+                    slots.append(None)
+                    missing.append(path)
+                    continue
+                fds.append(fd)
+                slots.append(fd)
+            if missing:
+                held_records = [path for path, fd in zip(paths, slots) if fd is not None and os.fstat(fd).st_size]
+                if held_records:
+                    raise OSError(f"ledger files {', '.join(map(str, paths))} are not a complete pair: "
+                                  f"{', '.join(map(str, missing))} does not exist beside "
+                                  f"{', '.join(map(str, held_records))}, which holds records (the two files are created, "
+                                  "kept and moved aside together); nothing created; refusing")
+                for i, path in enumerate(paths):
+                    if slots[i] is None:
+                        slots[i] = os.open(path, flags | os.O_CREAT, 0o600)
+                        fds.append(slots[i])
+            fds[:] = slots
+            for path, fd in zip(paths, fds):
+                st = os.fstat(fd)
                 prob = _ledger_file_problem(st, path)
                 if prob:
                     raise OSError(prob)
@@ -623,6 +648,21 @@ def _sync_dir(d: Path) -> None:
         os.close(fd)
 
 
+def _sync_dir_chain(d: Path) -> None:
+    """Flush d, then publish each component of its real path in the directory holding it (GPT on bd4bff0, F3: with
+    --state-dir run/new --ledger run/new/ledger.txt the dispatcher creates new, and a flush of new alone leaves the name
+    new in run unpublished). Upward until a mount point, or a directory this process cannot write: no component in
+    it, nor above it, was created by this dispatcher (it creates directories top-down, writable by their owner)."""
+    cur = Path(os.path.realpath(d))
+    _sync_dir(cur)
+    while True:
+        parent = cur.parent
+        if parent == cur or os.path.ismount(cur) or not os.access(parent, os.W_OK):
+            return
+        _sync_dir(parent)
+        cur = parent
+
+
 def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
     else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size). Both files must
@@ -632,13 +672,13 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
     "outcome ..." (see Job identity: an issued nonce not resolved before, its decision and task id as issued and
     reserved, a "closed" one before or without its consumption, any other only after it) and "committed <nonce>" (its
-    outcome's commit marker, once, after the outcome). Every issued decision must be
+    outcome's commit marker, once, as the very next record after that outcome). Every issued decision must be
     reserved in the ledger. Anything else
     is an OSError: the pair is not one this dispatcher wrote, and nothing below could hold. Memory: one set entry per
     line of the 16 MiB files."""
     auth_path = _auth_ledger(path)
     issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
-    committed = set()
+    committed, previous = set(), []  # previous: the auth record read last
     agen, lgen = [], []
 
     def generation(name, parts, box):
@@ -651,6 +691,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
                       "refusing")
 
     def auth_entry(parts):
+        last = previous[0] if previous else None
+        previous[:] = [parts]
         if generation(auth_path.name, parts, agen):
             return
         if (len(parts) == 4 and parts[0] == "issued" and HEX32.fullmatch(parts[1]) and HEX64.fullmatch(parts[2])
@@ -664,7 +706,10 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
             outcomes[parts[1]] = types.SimpleNamespace(decision=parts[2], task=parts[3], cls=parts[4], status=parts[5],
                                                        sha256=parts[6], length=parts[7], request_id=parts[8],
                                                        cost=parts[9])
-        elif len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed:
+        elif (len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed
+              and last is not None and last[:2] == ["outcome", parts[1]]):
+            # the writer holds both locks across an outcome and its marker: a marker follows its own outcome at once,
+            # never after another record (GPT on bd4bff0, F5)
             committed.add(parts[1])
         else:
             raise OSError(f"auth ledger {auth_path.name} has a record this dispatcher did not write (or wrote twice): "
@@ -711,6 +756,14 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
 
 
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
+# The shortest body classify() accepts for each terminal class, so a recorded length below it cannot describe a real
+# response (GPT on bd4bff0, F9: a "completed" record of 0 or 10 bytes was accepted). A test pins each to classify().
+MIN_RESPONSE_BODIES = {
+    "completed": {"mock": True, "choices": [{"message": {"content": ""}}]},
+    "unverified": {"choices": [{"message": {"content": ""}}]},
+    "length": {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+}
+MIN_RESPONSE_BYTES = {cls: len(json.dumps(body, separators=(",", ":"))) for cls, body in MIN_RESPONSE_BODIES.items()}
 
 
 def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
@@ -729,8 +782,11 @@ def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
     if cls == "closed":
         return (status, digest, length, request_id, cost) == ("-", "-", "-", "-", "-")
     wanted = REJECTION_STATUSES if cls == "rejected" else ("200",)
+    # a mock body is at most RESPONSE_MAX_BYTES and a real record at most REAL_RECORD_MAX_BYTES (#187): the outcome
+    # line does not say which mode wrote it, so the larger bound holds both; a rejection's record has no minimum body
     return (nonce in consumed and status in wanted and HEX64.fullmatch(digest) is not None
-            and DECIMAL.fullmatch(length) is not None and int(length) <= REAL_RECORD_MAX_BYTES)
+            and DECIMAL.fullmatch(length) is not None
+            and MIN_RESPONSE_BYTES.get(cls, 0) <= int(length) <= REAL_RECORD_MAX_BYTES)
 
 
 def _outcome_line(nonce: str, decision: str, task: str, cls: str, status: str = "-", digest: str = "-",
@@ -814,8 +870,9 @@ def _reserve(path: Path, h: str, job: str):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
     (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
-    directory, GPT on cf46401, 4; a pair holding nothing but those records is flushed again, files and directory,
-    before its first reservation, so a retry after a failed flush never skips it, GPT on c5e4566, F2), counts what
+    directory and each directory on the way to it, GPT on cf46401, 4 and on bd4bff0, F3; a pair holding nothing but
+    those records is flushed again, files and directories, before its first reservation, so a retry after a failed
+    flush never skips it, GPT on c5e4566, F2), counts what
     earlier reservations still owe the auth ledger (see Capacity) and
     refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
     after the hash is reserved or the child started. The generation returned is the one the issuance must find.
@@ -828,14 +885,14 @@ def _reserve(path: Path, h: str, job: str):
             gen = secrets.token_hex(16)
             _append_line(auth_path, f"generation {gen}", auth_fd)  # each flushed as it is written
             _append_line(path, f"generation {gen}", ledger_fd)
-            _sync_dir(path.parent)
+            _sync_dir_chain(path.parent)  # the pair's names, and the directories on the way to them
             pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
                                          outcomes={}, committed=set(), ledger_size=GENERATION_LINE_BYTES,
                                          auth_size=GENERATION_LINE_BYTES)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
             os.fsync(auth_fd)
             os.fsync(ledger_fd)
-            _sync_dir(path.parent)
+            _sync_dir_chain(path.parent)
         if h in pair.reserved:
             return None
         if not TASK_ID.fullmatch(job):
@@ -1424,6 +1481,21 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
     return None
 
 
+def _ledger_outcome(ledger: Path, generation: str, nonce: str):
+    """What the pair now records for nonce, read under both locks: (class or None, committed, consumed), or None when
+    the pair cannot be read or is no longer this generation's."""
+    auth_path = _auth_ledger(ledger)
+    try:
+        with _flocked(ledger, auth_path) as (ledger_fd, auth_fd):
+            pair = _read_pair(ledger, ledger_fd, auth_fd)
+    except OSError:
+        return None
+    if pair is None or pair.generation != generation:
+        return None
+    o = pair.outcomes.get(nonce)
+    return (o.cls if o else None, nonce in pair.committed, nonce in pair.consumed)
+
+
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
                     status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False,
                     request_id: str = "-", cost: str = "-") -> bool:
@@ -1631,6 +1703,24 @@ META_FILE = "response-meta.json"
 EVIDENCE_FILE = "response-evidence.json"
 
 
+def _strict_object(pairs):
+    names = [k for k, _ in pairs]
+    if len(set(names)) != len(names):
+        raise ValueError("a JSON object with a member named twice")
+    return dict(pairs)
+
+
+def _strict_constant(name):
+    raise ValueError(f"a bare {name}, which JSON does not have")
+
+
+def _strict_json(text: str):
+    """json.loads, refusing what the standard does not allow or leaves ambiguous (GPT on bd4bff0, F2): NaN, Infinity
+    and -Infinity, and an object with two members of one name (Python keeps the last, so a duplicated finish_reason
+    could hide an explicit null). A ValueError, as for any malformed body."""
+    return json.loads(text, parse_constant=_strict_constant, object_pairs_hook=_strict_object)
+
+
 def classify(meta: dict, data: bytes, model: str | None = None):
     """(class, reason): the terminal outcome class of a response (see Job identity and resolution), or None and why it
     leaves the dispatch unresolved. Mock mode recognises only a 200 chat completion; #187 classifies provider replies.
@@ -1646,10 +1736,14 @@ def classify(meta: dict, data: bytes, model: str | None = None):
         return None, f"HTTP {status}: not a response this dispatcher can classify (mock mode recognises only 200)"
     if len(data) > RESPONSE_MAX_BYTES or meta.get("received") != len(data):
         return None, f"the response exceeds {RESPONSE_MAX_BYTES} bytes or was not read whole"
+    lengths = meta.get("content-lengths", [declared] if declared is not None else [])
+    if len(lengths) != 1 or lengths[0] != declared or meta.get("transfer-encoding"):
+        return None, (f"an ambiguously framed response (Content-Length {lengths}, Transfer-Encoding "
+                      f"{meta.get('transfer-encoding')}): exactly one length and no transfer coding are accepted")
     if declared is None or not DECIMAL.fullmatch(str(declared)) or int(declared) != len(data):
         return None, f"a truncated or unframed response ({len(data)} bytes of {declared})"
     try:
-        reply = json.loads(data.decode("utf-8"))
+        reply = _strict_json(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):  # nesting past the decoder's limit is malformed too
         return None, "a malformed response body"
     if not isinstance(reply, dict) or "error" in reply or reply_error(reply):
@@ -1660,8 +1754,13 @@ def classify(meta: dict, data: bytes, model: str | None = None):
     choice = choices[0]
     if not isinstance(choice, dict) or "error" in choice:  # an error inside the choice is a provider error too
         return None, "a 200 response whose choice carries an error (its execution is not known to have ended)"
+    message = choice.get("message")
+    if not isinstance(message, dict) or "error" in message:  # an error in the message is a provider error too
+        return None, "a choice whose message is missing or carries an error (GPT on bd4bff0, F1)"
+    if message.get("role", "assistant") != "assistant":  # absent: the assistant's; any other role is not a reply
+        return None, f"a message whose role is {str(message.get('role'))[:40]!r}, not the assistant's"
     try:
-        content, finish = choice["message"]["content"], choice.get("finish_reason", "stop")  # absent: as "stop"
+        content, finish = message["content"], choice.get("finish_reason", "stop")  # absent: as "stop"
     except (KeyError, TypeError, AttributeError):
         return None, "not a chat completion"
     if finish is None:  # an explicit null is not an absent field (GPT on 31ce96a, F3)
@@ -1856,7 +1955,9 @@ def send_child(argv) -> int:
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
-    meta, data = {"status": None, "content-length": None, "received": 0, "error": None}, b""
+    meta = {"status": None, "content-length": None, "content-lengths": [], "transfer-encoding": [], "received": 0,
+            "error": None}
+    data = b""
     try:
         try:
             resp = opener.open(req, timeout=10)
@@ -1864,6 +1965,9 @@ def send_child(argv) -> int:
             resp = exc
         with resp:
             meta["status"], meta["content-length"] = resp.status, resp.headers.get("Content-Length")
+            # every length and framing field, not one of them (GPT on bd4bff0, F7)
+            meta["content-lengths"] = list(resp.headers.get_all("Content-Length") or [])
+            meta["transfer-encoding"] = list(resp.headers.get_all("Transfer-Encoding") or [])
             data = resp.read(RESPONSE_MAX_BYTES + 1)
     except (OSError, http.client.HTTPException) as exc:  # a lost connection, a timeout, a body cut short
         meta["error"] = f"{type(exc).__name__}: {exc}"[:REFUSAL_REASON_MAX]
@@ -1878,6 +1982,15 @@ def send_child(argv) -> int:
                        json.dumps({"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}).encode("utf-8"))
         _sync_dir(auth_path.parent)
     except OSError:
+        pass  # the completion point below decides, as it does for the parent
+    # one completion point for the child and the parent (GPT on bd4bff0, F4): the completion signal is there and matches
+    # both files, which were flushed with their directory before it was written; a failure after that point (the
+    # signal's own flush, the final directory flush) does not undo it, and a failure before it, or a torn signal, never
+    # reaches it. The exit follows the same evidence and classification the parent records.
+    try:
+        data, meta = _published_evidence(auth_path.parent)
+        cls, _ = classify(meta, data)
+    except (OSError, ValueError, TypeError, RecursionError):
         return SEND_UNRESOLVED
     return child_exit(cls)
 
@@ -1987,6 +2100,24 @@ def main(argv=None) -> int:
     return _complete(args, dec, auth, generation, rc)
 
 
+def _published_evidence(priv: Path):
+    """(response bytes, metadata) when the child's evidence reached the completion point, else a ValueError or OSError:
+    response.json and response-meta.json, and the completion signal holding both files' sha256 (EVIDENCE_FILE). The one
+    check the child (its exit) and the parent (the outcome record) both apply (GPT on bd4bff0, F4); a torn or missing
+    signal fails it."""
+    data = _read_private(priv / "response.json", RESPONSE_MAX_BYTES + 1)
+    meta_bytes = _read_private(priv / META_FILE, 64 * 1024)
+    if not os.path.lexists(priv / EVIDENCE_FILE):
+        raise ValueError("the child did not finish publishing it (no completion signal)")
+    signal = _strict_json(_read_private(priv / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+    if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
+        raise ValueError("the response files do not match the child's completion signal")
+    meta = _strict_json(meta_bytes.decode("utf-8"))
+    if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
+        raise ValueError("the response does not match its metadata")
+    return data, meta
+
+
 def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
     """After the supervised child: record the dispatch's terminal outcome when the evidence shows one, and report it
     (see Job identity and resolution). An authorization no child consumed is closed for good (nothing was or can be
@@ -2014,19 +2145,21 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
         # outcome its record shows (#187), or reports an unknown one
         return report_real(args, rc, auth.parent / "response.json", dec, outcome=(generation, nonce, h, auth_sha))
     if closed:
-        print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
+        # a closure is committed only before any request: by the parent for an unconsumed authorization, or by the
+        # consuming child when it refused before sending. The consumption tells them apart, also when that child
+        # stopped before its refusal note (GPT on bd4bff0, F10)
+        held = _ledger_outcome(args.ledger, generation, nonce)
+        if held is not None and held[2]:
+            print(f"Supervised send failed: rc={rc}; the child that used the authorization closed it before sending "
+                  "(it left no refusal note): no request sent")
+        elif held is not None:
+            print(f"Supervised send failed: rc={rc}; no child used the authorization, now closed: no request sent")
+        else:
+            print(f"Supervised send failed: rc={rc}; the authorization is closed, so no request was sent, but the "
+                  "ledger cannot be read again to say which process closed it")
         return rc or SEND_UNRESOLVED
     try:
-        data = _read_private(auth.parent / "response.json", RESPONSE_MAX_BYTES + 1)
-        meta_bytes = _read_private(auth.parent / META_FILE, 64 * 1024)
-        if not os.path.lexists(auth.parent / EVIDENCE_FILE):
-            raise ValueError("the child did not finish publishing it (no completion signal)")
-        signal = json.loads(_read_private(auth.parent / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
-        if signal != {"response-sha256": _sha(data), "meta-sha256": _sha(meta_bytes)}:
-            raise ValueError("the response files do not match the child's completion signal")
-        meta = json.loads(meta_bytes.decode("utf-8"))
-        if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
-            raise ValueError("the response does not match its metadata")
+        data, meta = _published_evidence(auth.parent)
         cls, why = classify(meta, data, dec["profile-model"])
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         cls, why = None, f"no readable response artifact ({exc})"
@@ -2036,13 +2169,23 @@ def _complete(args, dec: dict, auth: Path, generation: str, rc: int) -> int:
                                    str(len(data))):
                 cls, why = None, "the ledger holds another outcome for this authorization"
         except OSError as exc:
-            cls, why = None, f"its outcome could not be recorded ({exc})"
+            # a write or flush failed partway: say what the ledger now holds, read again under its locks, never what
+            # it should hold (GPT on bd4bff0, F6: a marker written whose flush failed still admits the task)
+            held = _ledger_outcome(args.ledger, generation, nonce)
+            if held is not None and held[1]:
+                print(shown(f"Supervised send failed: rc={rc}; its outcome was written but a flush failed ({exc}): the "
+                            f"ledger now records it as {held[0]}, so task {task} is admitted again; a crash may still "
+                            "remove that record's commit marker, which would block the task again (check the ledger)"))
+                return rc or SEND_UNRESOLVED
+            cls, why = None, (f"its outcome could not be recorded ({exc})" if held is not None else
+                              f"its outcome could not be recorded ({exc}), and the ledger cannot be read again: check "
+                              "it before any retry")
     if cls is None:
         print(shown(f"Supervised send failed: rc={rc}; the outcome is unknown ({why}): the request may have reached "
                     f"the endpoint. Task {task} stays unresolved in this ledger pair: no retry or repair is admitted "
                     "until its outcome is resolved (see hosts/grok/README.md)"))
         return rc or SEND_UNRESOLVED
-    reply = json.loads(data.decode("utf-8"))
+    reply = _strict_json(data.decode("utf-8"))  # as classify() read it
     content = reply["choices"][0]["message"]["content"]
     if cls != "completed":
         # a terminal outcome that is not a success (#187: never shown as the MOCK response): unverified or cut short

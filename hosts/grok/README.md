@@ -606,10 +606,15 @@ opt-in OpenRouter real mode described below.
   interrupted write) is refused, never appended to. `--ledger` and
   `<ledger>.auth` are one pair: a new pair's two files begin with the same
   random generation record, written with the files and their directory
-  flushed. A reservation is admitted under that generation, and its
+  flushed, and each directory on the way to it published in its parent
+  (up to a mount point or a directory the dispatcher cannot write), so a
+  directory `--state-dir` created for the ledger keeps its name. A reservation is admitted under that generation, and its
   issuance and the child's consumption require the pair to still hold it,
   under both locks. A half pair (one file moved aside) or two files of
   different generations are refused: nothing is reserved, issued or sent.
+  A missing file of the pair is created only for a new pair, when the
+  other is missing too or empty; beside a file that holds records it is
+  refused and left missing, before the pair is read (legacy pairs too).
   When a ledger is full, follow "Legacy and full ledgers" below: a new pair
   does not know the old hashes, and nothing reserved or issued in the old
   pair is issued or sent from the new one. A pair holding nothing but its
@@ -638,17 +643,21 @@ opt-in OpenRouter real mode described below.
     dispatch unresolved for manual recovery):
     `closed` (the authorization closed for good before any request: by the
     child that used it and refused, or by the parent for one no child used),
-    `completed` (HTTP 200, the whole body, a valid chat completion, marked
+    `completed` (HTTP 200, the whole body framed by exactly one
+    Content-Length and no Transfer-Encoding, a valid chat completion, marked
     MOCK), `unverified` (the same, failing that local verification) and
     `length` (a valid completion cut at its token limit). Mock mode records
-    no request id or cost (`-`).
-  - A completion has exactly one choice, and neither the reply nor its
-    choice carries an `error`; anything else (no choices, two, an error at
-    either level) leaves the dispatch unresolved. finish_reason is a closed
+    no request id or cost (`-`); #187 adds provider classification, request
+    ids and cost.
+  - A completion has exactly one choice, whose message is the assistant's
+    (role `assistant` or absent), and none of the reply, the choice or the
+    message carries an `error`; anything else (no choices, two, an error at
+    any level, another role) leaves the dispatch unresolved. finish_reason is a closed
     set: `stop` or absent is a completion (`completed` or `unverified`),
     `length` is `length`, and every other value (an explicit `null`,
     `error`, `content_filter`, `tool_calls`, anything unknown) leaves the
-    dispatch unresolved, as does a body nested past the JSON decoder's limit.
+    dispatch unresolved, as does a body nested past the JSON decoder's limit,
+    a bare `NaN` or `Infinity`, or an object with two members of one name.
     In mock mode a complete reply naming another model than the decision's
     is `unverified` (#187).
   - Real mode (`--real-openrouter`, #187) classifies the provider's reply
@@ -707,7 +716,11 @@ opt-in OpenRouter real mode described below.
     directory; the parent requires that signal and its digests, re-reads
     both files, checks them against each other, classifies the response as
     the child did, and appends the outcome under both locks. Files that look
-    complete without the signal record nothing. A parent that stops after the response is saved and before
+    complete without the signal record nothing. The signal there and
+    matching is the one completion point for both: the child's exit follows
+    the same check, so a failure after it (the signal's own flush, the final
+    directory flush) leaves both reporting the response, and one before it,
+    or a torn signal, leaves both reporting an unknown outcome. A parent that stops after the response is saved and before
     the record is durable leaves the task blocked: recovery may reconcile it
     by hand, never by sending again.
   - Repairs: after a `closed`, `unverified` or `length` outcome one repair

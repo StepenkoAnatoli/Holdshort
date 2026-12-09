@@ -935,6 +935,37 @@ class SupervisorPreflight(unittest.TestCase):
             s.unlink(missing_ok=True)
             self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
 
+    @unittest.skipIf(__import__("os").name == "nt", "save_state flushes the directory on POSIX only")
+    def test_state_write_problem_closes_the_directory_when_its_flush_is_interrupted(self):
+        # GPT on bd4bff0, F11: an interruption during the directory fsync left its descriptor open; it is closed
+        # exactly once and the interruption still propagates
+        import os
+        import stat
+        real_fsync, real_close = os.fsync, os.close
+        dir_fds, closes = [], []
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_fds.append(fd)
+                raise KeyboardInterrupt
+            return real_fsync(fd)
+
+        def close(fd):
+            if fd in dir_fds:
+                closes.append(fd)
+            return real_close(fd)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            with patch.object(wd.os, "fsync", fsync), patch.object(wd.os, "close", close):
+                with self.assertRaises(KeyboardInterrupt):
+                    wd.state_write_problem(s)
+            self.assertEqual(len(dir_fds), 1)
+            self.assertEqual(closes, dir_fds)  # closed, once
+            with self.assertRaises(OSError):  # and no longer open
+                os.fstat(dir_fds[0])
+            self.assertEqual(list(Path(td).iterdir()), [])
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
+
 
     def test_save_state_never_writes_through_another_name_for_an_existing_file(self):
         # GPT on 1d5ac28, F1 (P1): save_state opened the fixed <state>.tmp with truncation. A hard link there made the

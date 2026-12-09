@@ -64,6 +64,21 @@ def PARENT_KEEPS_AUTH(D):
     return mock.patch.object(D, "_complete", lambda *a, **k: 0)
 
 
+_MSG = b'"message": {"role": "assistant", "content": "x"}'
+RAW_REPLIES = {  # raw MOCK replies a Python dict cannot express (GPT on bd4bff0, F2)
+    "nan": b'{"mock": true, "usage": {"total_tokens": NaN}, "choices": [{"index": 0, "finish_reason": "stop", '
+           + _MSG + b'}]}',
+    "infinity": b'{"mock": true, "usage": {"total_tokens": -Infinity}, "choices": [{"index": 0, '
+                b'"finish_reason": "stop", ' + _MSG + b'}]}',
+    "duplicate-finish": b'{"mock": true, "choices": [{"index": 0, "finish_reason": null, "finish_reason": "stop", '
+                        + _MSG + b'}]}',
+    "duplicate-mock": b'{"mock": false, "mock": true, "choices": [{"index": 0, "finish_reason": "stop", '
+                      + _MSG + b'}]}',
+    "duplicate-content": b'{"mock": true, "choices": [{"index": 0, "finish_reason": "stop", "message": '
+                         b'{"role": "assistant", "content": "x", "content": "y"}}]}',
+}
+
+
 def R(h: str) -> str:
     """The ledger line reserving the synthetic decision h for its own task id (tj), without the newline."""
     return f"{h} {tj(h)}"
@@ -2509,7 +2524,7 @@ class GPTReviewEb817e9(GPTReview8734a32):
         o = D.OUTCOME_LINE_BYTES + D.COMMITTED_LINE_BYTES  # the longest outcome record and its marker: 327 + 43 in
         self.assertEqual(o, 514)  # mock mode's format, 471 + 43 with #187's request id, cost and real record length
         each = 170 + 42 + o  # what each dispatch owes until written: issued, consumed, its outcome and marker
-        outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 10 - -\ncommitted {n1}\n"
+        outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 120 - -\ncommitted {n1}\n"
         cases = {  # label: (ledger, auth ledger, bytes needed for one more reservation)
             "two admissions before any auth write": (R(h1) + "\n", "", g + each + each),
             "issued, not yet consumed": (R(h1) + "\n", issued, g + 170 + 42 + o + each),
@@ -3292,7 +3307,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             aside(L)
             with self.assertRaisesRegex(OSError, "not a complete pair"):
                 D._reserve(L, other, tj(other))
-            os.unlink(L)
+            self.assertFalse(os.path.lexists(L))  # the refusal creates nothing (GPT on bd4bff0, F8)
             os.rename(L.with_name(L.name + ".old"), L)
             auth = issue(L, "full", g)
             doc = json.loads(auth.read_bytes())
@@ -3436,6 +3451,61 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         self.assertFalse(self.ledger.exists())
         self.assertEqual(self.mock.requests(), [])
 
+    def test_q16b_a_new_ledger_directory_is_published_in_its_parent(self):
+        # GPT on bd4bff0, F3: with --state-dir run/new --ledger run/new/ledger.txt the dispatcher creates new; only the
+        # ledger's own directory was flushed, never the name new in run, so a lost machine could lose the path to both
+        # replay files and a later start create an empty pair. Directory flushes are tracked by identity
+        import os
+        import stat
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_bd4_q16b")
+        real = os.fsync
+        flushed = []
+
+        def fsync(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                flushed.append((st.st_dev, st.st_ino))
+            return real(fd)
+
+        def ident(p):
+            st = os.stat(p)
+            return (st.st_dev, st.st_ino)
+        run = self.dir / "q16b-run"
+        run.mkdir()
+        new = run / "new" / "deeper"  # as the dispatcher's mkdir(parents=True) creates it
+        new.mkdir(parents=True)
+        ledger = new / "ledger.txt"
+        with mock.patch.object(os, "fsync", fsync):
+            self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
+        for d in (new, run / "new", run):  # each name on the way published in its parent
+            self.assertIn(ident(d), flushed, d)
+        # an ancestor's flush fails before the reservation: refused, nothing reserved; the retry flushes it again
+        ledger2 = run / "new" / "other" / "ledger.txt"
+        ledger2.parent.mkdir()
+
+        def no_run_flush(fd):
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == ident(run):
+                raise OSError(5, "Input/output error")
+            return real(fd)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with mock.patch.object(os, "fsync", no_run_flush):
+                    with self.assertRaisesRegex(OSError, "Input/output error"):
+                        D._reserve(ledger2, "b" * 64, tj("b" * 64))
+                self.assertEqual(reservations(ledger2), [])
+        flushed.clear()
+        with mock.patch.object(os, "fsync", fsync):
+            self.assertTrue(D._reserve(ledger2, "b" * 64, tj("b" * 64)))
+        for d in (ledger2.parent, run / "new", run):
+            self.assertIn(ident(d), flushed, d)
+        self.assertEqual(reservations(ledger2), ["b" * 64])
+        flushed.clear()
+        with mock.patch.object(os, "fsync", fsync):  # a pair with a reservation: no new names to publish
+            self.assertTrue(D._reserve(ledger2, "c" * 64, tj("c" * 64)))
+        self.assertEqual(flushed, [])
+
     def test_q16_a_new_ledger_pair_is_published_with_its_directory_flushed(self):
         # GPT on cf46401, 4: a new ledger's contents were flushed but never its name in the directory; on a filesystem
         # that needs a directory flush for a durable creation, a lost machine could lose the replay records' names
@@ -3454,8 +3524,10 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         ledger = sub / "ledger.txt"
         with mock.patch.object(os, "fsync", fsync):
             self.assertTrue(D._reserve(ledger, "a" * 64, tj("a" * 64)))
-        # both generation records, then the directory, then the reservation itself
-        self.assertEqual(events, ["file", "file", "dir", "file"])
+        def squeezed(ev):  # the directory flushes run together: the ledger's and those on the way to it (q16b)
+            return [e for i, e in enumerate(ev) if not (e == "dir" and i and ev[i - 1] == "dir")]
+        # both generation records, then the directories, then the reservation itself
+        self.assertEqual(squeezed(events), ["file", "file", "dir", "file"])
         events.clear()
         with mock.patch.object(os, "fsync", fsync):
             self.assertTrue(D._reserve(ledger, "b" * 64, tj("b" * 64)))
@@ -3481,7 +3553,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         events.clear()
         with mock.patch.object(os, "fsync", fsync):  # the directory flushes again: the first reservation goes in
             self.assertTrue(D._reserve(unflushed, "c" * 64, tj("c" * 64)))
-        self.assertEqual(events, ["file", "file", "dir", "file"])
+        self.assertEqual(squeezed(events), ["file", "file", "dir", "file"])
         self.assertEqual(reservations(unflushed), ["c" * 64])
 
         # a start interrupted between the two generation records leaves a half pair, which stays refused; neither file
@@ -3971,6 +4043,55 @@ sys.exit(d.main(sys.argv[1:]))
         self.assertEqual(self.mock.requests(), [])
         self.assertIn("Legacy and full ledgers", (GROK / "README.md").read_text(encoding="utf-8"))
 
+    def test_q29b_a_missing_partner_is_left_missing(self):
+        # GPT on bd4bff0, F8: the lock opened both files with O_CREAT, so a legacy pair missing one file got an empty
+        # one created before the pair was validated and refused; the missing path is now left missing. q29 keeps the
+        # legacy writer's real empty companion
+        import shutil
+        brief = self.fix / "brief-general.json"
+        dec = self.decision_for(brief)
+        cases = {  # label: (legacy fixture, the file removed from it)
+            "a legacy ledger without its auth ledger": ("issued-consumed", ".auth"),
+            "a legacy auth ledger without its ledger": ("issued-consumed", ""),
+            "a reservation-only legacy ledger without its auth ledger": ("reserved-only", ".auth"),
+            "a generation-bound ledger without its auth ledger": (None, ".auth"),
+            "a generation-bound auth ledger without its ledger": (None, ""),
+        }
+        for n, (label, (fixture, gone)) in enumerate(cases.items()):
+            with self.subTest(label):
+                if fixture:
+                    self.ledger = self.legacy_copy(fixture)
+                    shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))
+                    self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
+                else:
+                    (self.dir / f"q29b-{n}").mkdir()
+                    self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
+                    for f in (self.ledger, self.ledger.with_name("ledger.txt.auth")):
+                        f.write_text(GEN_LINE)
+                        os.chmod(f, 0o600)
+                missing = self.ledger.with_name("ledger.txt" + gone)
+                missing.unlink()
+                kept = self.ledger.with_name("ledger.txt" + (".auth" if gone == "" else ""))
+                before = kept.read_bytes()
+                p, st = self.dispatch(brief, dec, state=f"q29b-{n}")
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertIn("not a complete pair", p.stdout)
+                self.assertIn(f"{missing} does not exist", p.stdout)
+                self.assertIn("No request sent; no process started.", p.stdout)
+                self.assertFalse(os.path.lexists(missing))  # left missing
+                self.assertEqual(kept.read_bytes(), before)
+                self.assertFalse((st / "watchdog-state.json").exists())
+        # control: a new pair (both missing), and a pair whose present file is empty, are created as before
+        for n, pre in enumerate(("", ".auth")):
+            with self.subTest(f"control {n}"):
+                self.ledger = self.dir / f"q29b-new-{n}.txt"
+                if pre:
+                    self.ledger.with_name(self.ledger.name + pre).touch(0o600)
+                p, st = self.dispatch(brief, self.decision_for(brief), state=f"q29b-new-{n}")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertTrue(self.ledger.read_text().startswith("generation "))
+        self.assertEqual(len(self.mock.requests()), 2)
+
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)
@@ -4099,6 +4220,27 @@ if mode == "fail-dir-flush":  # the response directory's flush fails, after both
     def no_flush(path):
         raise OSError(5, "Input/output error")
     d._sync_dir = no_flush
+if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
+    real_sync, calls = d._sync_dir, []
+    def second_fails(path):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError(5, "Input/output error")
+        return real_sync(path)
+    d._sync_dir = second_fails
+if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
+    real_write = d._write_private
+    def write(path, data):
+        if path.name != d.EVIDENCE_FILE:
+            return real_write(path, data)
+        if mode == "marker-write-fails":
+            raise OSError(28, "No space left on device")
+        real_write(path, data if mode == "marker-flush-fails" else data[: len(data) // 2])
+        raise OSError(5, "Input/output error")
+    d._write_private = write
+if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
+    d._file_shas = lambda args: ("0" * 64, "0" * 64)
+    d._report_refusal = lambda priv, why: os.kill(os.getpid(), signal.SIGKILL)
 if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
     d._file_shas = lambda args: ("0" * 64, "0" * 64)
 if mode == "refuse-close-fails":
@@ -4359,6 +4501,12 @@ sys.exit(d.main(rest))
                     if how == "choice-error-unfinished":
                         del bad["finish_reason"]
                     self.send(200, {"mock": True, "choices": [bad]})
+                elif how == "message-error":  # an error inside the message object, beside its string content
+                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"],
+                                                                                        error={"code": 500}))]})
+                elif how == "role-user":  # a message whose role is not the assistant's
+                    self.send(200, {"mock": True, "choices": [dict(choice, message=dict(choice["message"],
+                                                                                        role="user"))]})
                 elif how == "two-choices":  # the second choice carries an error
                     self.send(200, {"mock": True, "choices": [choice, dict(choice, index=1, error={"code": 502})]})
                 elif how == "no-choices":
@@ -4368,6 +4516,27 @@ sys.exit(d.main(rest))
                 elif how == "no-finish":
                     self.send(200, {"mock": True,
                                     "choices": [{k: v for k, v in choice.items() if k != "finish_reason"}]})
+                elif how in ("two-lengths", "length-and-chunked"):  # framing a single Content-Length value hides
+                    data = json.dumps({"mock": True, "choices": [choice]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    if how == "two-lengths":  # a second, different length; the body matches the first
+                        self.send_header("Content-Length", str(len(data) + 7))
+                        self.end_headers()
+                        self.wfile.write(data)
+                    else:  # chunked transfer beside a Content-Length that the decoded body matches
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n")
+                    self.close_connection = True
+                elif how in RAW_REPLIES:  # bytes as given: a dict cannot hold a duplicate member or a bare NaN
+                    data = RAW_REPLIES[how]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                 elif how == "deep":  # nesting far past the decoder's recursion limit, well under the size cap
                     data = b'{"mock": true, "choices": ' + b"[" * 200000 + b"]" * 200000 + b"}"
                     self.send_response(200)
@@ -4480,9 +4649,11 @@ sys.exit(d.main(rest))
 
     def test_q41_an_unrecognised_reply_leaves_the_task_unresolved(self):
         # rows: a truncated body, a complete 502 or 504, a 200 with a provider error, a finish_reason outside the
-        # closed set ("stop" or absent, "length"): 1 -> 1, blocked
+        # closed set ("stop" or absent, "length"), and (GPT on bd4bff0, F7) two different Content-Length fields, or a
+        # chunked transfer beside a Content-Length: 1 -> 1, blocked (the single-length control is every "mock" row)
         brief = self.fix / "brief-general.json"
-        for n, reply in enumerate(("truncated", "502", "504", "error200", "filter", "tools")):
+        for n, reply in enumerate(("truncated", "502", "504", "error200", "filter", "tools", "two-lengths",
+                                   "length-and-chunked")):
             with self.subTest(reply=reply):
                 self.ledger = self.dir / f"q41-{n}-ledger.txt"
                 url, posts, _ = self.outcome_server(reply)
@@ -4622,6 +4793,31 @@ sys.exit(d.main(rest))
         self.assertEqual(len(posts()), before)
         self.assertEqual(self.ledger_view().unresolved, ["general-task"])
 
+        # GPT on bd4bff0, F6: the outcome is flushed, its marker is written and the marker's flush fails. The visible
+        # marker admits the task again, so the parent must not claim it is blocked: what it prints must match what the
+        # next admission does
+        self.ledger = self.dir / "q44-marker-ledger.txt"
+        first, policy = self.repair_decision(brief, "q44-marker-original")
+        D = _load(DISPATCH, "grok_dispatch_q44_marker")
+        real = D._append_line
+
+        def marker_flush_fails(path, line, fd):
+            if line.startswith("committed "):
+                os.write(fd, (line + "\n").encode())
+                raise OSError(5, "Input/output error")
+            return real(path, line, fd)
+        args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
+                "--ledger", str(self.ledger), "--state-dir", str(self.dir / "q44-marker-state")]
+        t, rc, out = self.run_parent(D, args, [mock.patch.object(D, "_append_line", marker_flush_fails)])
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("no retry or repair is admitted", out)
+        self.assertIn("the ledger now records it as completed", out)
+        before = len(posts())
+        second, policy2 = self.repair_decision(brief, "q44-marker-next")  # as printed: the task is admitted again
+        p = self.run_dispatch(brief, second, policy2, url, "q44-marker-retry")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(posts()), before + 1)
+
     @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
     def test_q45_the_watchdogs_grant_never_admits_without_the_ledgers_record(self):
         # the child exits 7 (a complete, unverified response), so the supervisor grants its repair; the parent dies
@@ -4646,8 +4842,20 @@ sys.exit(d.main(rest))
         D = _load(DISPATCH, "grok_dispatch_q46")
         h1, n1, n2 = "a1" * 32, "c3" * 16, "d4" * 16
         issued = f"issued {n1} {h1} {'e5' * 32}\n"
-        ok = f"outcome {n1} {h1} {tj(h1)} completed 200 {'f6' * 32} 10 - -\n"
+        # the good record describes a body classify() accepts (GPT on bd4bff0, F9: a 10-byte "completed" was accepted)
+        body = json.dumps({"mock": True, "choices": [{"index": 0, "finish_reason": "stop",
+                                                      "message": {"role": "assistant", "content": "x"}}]}).encode()
+        meta = {"status": 200, "content-length": str(len(body)), "received": len(body), "error": None}
+        self.assertEqual(D.classify(meta, body)[0], "completed")
+        L = str(len(body))
+        ok = f"outcome {n1} {h1} {tj(h1)} completed 200 {D._sha(body)} {L} - -\n"
         cases = {  # label: auth ledger after its generation record
+            "a completed length of 0": issued + f"consumed {n1}\n" + ok.replace(f" {L} - -", " 0 - -"),
+            "a completed length of 10": issued + f"consumed {n1}\n" + ok.replace(f" {L} - -", " 10 - -"),
+            "an unverified length of 10": issued + f"consumed {n1}\n" + ok.replace(
+                " completed ", " unverified ").replace(f" {L} - -", " 10 - -"),
+            "a length-class length of 39": issued + f"consumed {n1}\n" + ok.replace(
+                " completed ", " length ").replace(f" {L} - -", " 39 - -"),
             "an outcome before its consumption": issued + ok,
             "an outcome recorded twice": issued + f"consumed {n1}\n" + ok + ok,
             "an outcome for a nonce never issued": issued + f"consumed {n1}\n" + ok.replace(n1, n2),
@@ -4656,10 +4864,10 @@ sys.exit(d.main(rest))
             "an unknown class": issued + f"consumed {n1}\n" + ok.replace(" completed ", " delivered "),
             "a closed outcome with a status": issued + ok.replace("completed 200", "closed 200"),
             "a status other than 200": issued + f"consumed {n1}\n" + ok.replace(" 200 ", " 502 "),
-            "a short digest": issued + f"consumed {n1}\n" + ok.replace("f6" * 32, "f6" * 31),
-            "a length with a leading zero": issued + f"consumed {n1}\n" + ok.replace(" 10 - -", " 010 - -"),
+            "a short digest": issued + f"consumed {n1}\n" + ok.replace(D._sha(body), D._sha(body)[:62]),
+            "a length with a leading zero": issued + f"consumed {n1}\n" + ok.replace(f" {L} - -", f" 0{L} - -"),
             "a cost in mock mode": issued + f"consumed {n1}\n" + ok.replace(" - -\n", " - 0.01\n"),
-            "a consumption after the outcome": issued + ok.replace("completed 200 " + "f6" * 32 + " 10",
+            "a consumption after the outcome": issued + ok.replace(f"completed 200 {D._sha(body)} {L}",
                                                                    "closed - - -") + f"consumed {n1}\n",
             "a missing field": issued + f"consumed {n1}\n" + ok.replace(" - -\n", " -\n"),
         }
@@ -4671,10 +4879,25 @@ sys.exit(d.main(rest))
                 with self.assertRaises(OSError):
                     D._reserve(ledger, "9" * 64, tj("9" * 64))
                 self.assertEqual((ledger.read_bytes(), auth.read_bytes()), before)
+        for cls, minimal in D.MIN_RESPONSE_BODIES.items():  # each minimum is a body classify() takes for its class
+            data = json.dumps(minimal, separators=(",", ":")).encode()
+            self.assertEqual(len(data), D.MIN_RESPONSE_BYTES[cls])
+            self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
+                                         "error": None}, data)[0], cls)
         good = self.dir / "q46-good.txt"  # control: the same records, in order, are admitted
         write_pair(good, R(h1) + "\n", issued + f"consumed {n1}\n" + ok + f"committed {n1}\n")
         self.assertTrue(D._reserve(good, "9" * 64, tj("9" * 64)))
         self.assertTrue(D._reserve(good, "8" * 64, tj(h1)))  # and the resolved task is released
+        h2 = "b2" * 32  # a second dispatch, of another task
+        issued2 = f"issued {n2} {h2} {'e5' * 32}\n"
+        # control (GPT on bd4bff0, F5): an orphan outcome followed by other activity is read, and stays unresolved
+        busy = self.dir / "q46-orphan-then-activity.txt"
+        ok2 = ok.replace(n1, n2).replace(f" {h1} {tj(h1)} ", f" {h2} {tj(h2)} ")
+        write_pair(busy, R(h1) + "\n" + R(h2) + "\n",
+                   issued + f"consumed {n1}\n" + ok + issued2 + f"consumed {n2}\n" + ok2 + f"committed {n2}\n")
+        self.assertTrue(D._reserve(busy, "7" * 64, tj(h2)))  # the committed one is released
+        with self.assertRaisesRegex(OSError, "commit marker is missing"):
+            D._reserve(busy, "6" * 64, tj(h1))  # the orphan's task is not
         # GPT on 31ce96a, F1: an outcome without its commit marker never releases its task
         pending = self.dir / "q46-uncommitted.txt"
         write_pair(pending, R(h1) + "\n", issued + f"consumed {n1}\n" + ok)
@@ -4684,10 +4907,14 @@ sys.exit(d.main(rest))
         for n, (label, auth_text) in enumerate({  # and a marker that this dispatcher would not write fails closed
                 "a marker before its outcome": issued + f"consumed {n1}\ncommitted {n1}\n" + ok,
                 "a marker twice": issued + f"consumed {n1}\n" + ok + f"committed {n1}\ncommitted {n1}\n",
-                "a marker for another nonce": issued + f"consumed {n1}\n" + ok + f"committed {'d4' * 16}\n"}.items()):
+                "a marker for another nonce": issued + f"consumed {n1}\n" + ok + f"committed {'d4' * 16}\n",
+                # GPT on bd4bff0, F5: the writer holds both locks across an outcome and its marker, so a marker
+                # follows its own outcome at once; one after other records was never written there
+                "a marker after other records": issued + f"consumed {n1}\n" + ok + issued2 + f"committed {n1}\n",
+                }.items()):
             with self.subTest(label):
                 ledger = self.dir / f"q46-marker-{n}.txt"
-                write_pair(ledger, R(h1) + "\n", auth_text)
+                write_pair(ledger, R(h1) + "\n" + R(h2) + "\n", auth_text)
                 with self.assertRaisesRegex(OSError, "did not write"):
                     D._reserve(ledger, "9" * 64, tj("9" * 64))
 
@@ -4705,7 +4932,7 @@ sys.exit(d.main(rest))
                 if cls == "closed":
                     auth += f"outcome {n} {h} {task} closed - - - - -\ncommitted {n}\n"
                 else:
-                    auth += f"consumed {n}\noutcome {n} {h} {task} {cls} 200 {'f6' * 32} 10 - -\ncommitted {n}\n"
+                    auth += f"consumed {n}\noutcome {n} {h} {task} {cls} 200 {'f6' * 32} 120 - -\ncommitted {n}\n"
             write_pair(ledger, led, auth)
             return ledger
         for classes, admitted in ((["closed"], True), (["unverified"], True), (["length"], True),
@@ -4780,7 +5007,7 @@ sys.exit(d.main(rest))
         # choice carried an error, or whose second choice did, was "completed" and released the task id
         brief = self.fix / "brief-general.json"
         for n, reply in enumerate(("choice-error", "choice-error-unfinished", "two-choices", "no-choices",
-                                   "finish-error")):
+                                   "finish-error", "message-error", "role-user")):
             with self.subTest(reply=reply):
                 self.ledger = self.dir / f"q50-{n}-ledger.txt"
                 url, posts, _ = self.outcome_server(reply)
@@ -4805,12 +5032,20 @@ sys.exit(d.main(rest))
                   "a second choice with an error": [ok, dict(ok, index=1, error={"code": 502})],
                   "two clean choices": [ok, dict(ok, index=1)],
                   "no choices": [], "finish_reason error": [dict(ok, finish_reason="error")],
-                  "choices not a list": {"0": ok}}
+                  "choices not a list": {"0": ok},
+                  # GPT on bd4bff0, F1: an error in the message object, or a role other than the assistant's
+                  "an error in the message": [dict(ok, message=dict(ok["message"], error={"code": 500}))],
+                  "a user message": [dict(ok, message=dict(ok["message"], role="user"))],
+                  "a message that is not an object": [dict(ok, message="x")]}
         for label, choices in bodies.items():
             with self.subTest(body=label):
                 data = json.dumps({"mock": True, "choices": choices}).encode()
                 meta = {"status": 200, "content-length": str(len(data)), "received": len(data), "error": None}
                 self.assertIsNone(D.classify(meta, data)[0])
+        no_role = dict(ok, message={"content": "x"})  # control: a message without a role is still the assistant's
+        data = json.dumps({"mock": True, "choices": [no_role]}).encode()
+        self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
+                                     "error": None}, data)[0], "completed")
         data = json.dumps({"mock": True, "choices": [ok]}).encode()  # control: one clean choice is complete
         self.assertEqual(D.classify({"status": 200, "content-length": str(len(data)), "received": len(data),
                                      "error": None}, data)[0], "completed")
@@ -4872,6 +5107,73 @@ sys.exit(d.main(rest))
                     self.assertIn("the outcome is unknown", p.stdout)
                     self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
 
+    def test_q53_a_bare_constant_or_a_duplicate_member_is_malformed(self):
+        # GPT on bd4bff0, F2: json.loads accepted NaN and Infinity, and kept the last of two members with one name, so a
+        # duplicated finish_reason could hide an explicit null; the raw bytes are tested, as a dict cannot hold either
+        D = _load(DISPATCH, "grok_dispatch_q53")
+        for name, body in RAW_REPLIES.items():
+            with self.subTest(body=name):
+                meta = {"status": 200, "content-length": str(len(body)), "received": len(body), "error": None}
+                self.assertIsNone(D.classify(meta, body)[0])
+        clean = b'{"mock": true, "choices": [{"index": 0, "finish_reason": "stop", ' + _MSG + b'}]}'
+        meta = {"status": 200, "content-length": str(len(clean)), "received": len(clean), "error": None}
+        self.assertEqual(D.classify(meta, clean)[0], "completed")  # control: the same reply without them
+        brief = self.fix / "brief-general.json"
+        for n, reply in enumerate(("nan", "duplicate-finish")):
+            with self.subTest(reply=reply):
+                self.ledger = self.dir / f"q53-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server(reply)
+                first, policy = self.repair_decision(brief, f"q53-{n}-original")
+                p = self.run_dispatch(brief, first, policy, url, f"q53-{n}-state")
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("the outcome is unknown", p.stdout)
+                v = self.ledger_view()
+                self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+                second, policy2 = self.repair_decision(brief, f"q53-{n}-repair")
+                self.assertEqual(self.run_dispatch(brief, second, policy2, url, f"q53-{n}-fresh").returncode, 3)
+                self.assertEqual(len(posts()), 1)
+
+    def test_q54_the_child_and_the_parent_share_one_completion_point(self):
+        # GPT on bd4bff0, F4: with only the final directory flush failing, after the completion signal was readable,
+        # the child exited 5 (unknown) while the parent recorded "completed" and exited 0. The completion point is now
+        # one rule for both: the completion signal is there and matches both files
+        brief = self.fix / "brief-general.json"
+        for n, (mode, complete) in enumerate((("fail-final-dir-flush", True), ("marker-flush-fails", True),
+                                              ("marker-write-fails", False), ("marker-torn", False))):
+            with self.subTest(mode=mode):
+                self.ledger = self.dir / f"q54-{n}-ledger.txt"
+                url, posts, _ = self.outcome_server()
+                first, policy = self.repair_decision(brief, f"q54-{n}-original")
+                t, rc, out = self.scripted_parent(f"q54-{n}", brief, first, policy, f"q54-{n}-state", mode, url=url)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(posts()), 1)
+                wd, v = self.watchdog_view(f"q54-{n}-state"), self.ledger_view()
+                if complete:  # both sides: completed
+                    self.assertEqual((rc, wd["last"], wd["terminal"]), (0, "success", None), out)
+                    self.assertEqual((v.outcomes, v.unresolved), ({self.hash_of(first): "completed"}, []))
+                else:  # both sides: unresolved
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("the outcome is unknown", out)
+                    self.assertIn("outcome unknown", wd["terminal"])
+                    self.assertEqual((v.outcomes, v.unresolved), ({}, ["general-task"]))
+
+    @unittest.skipIf(os.name == "nt", "the dispatcher refuses before the supervisor on Windows (q15)")
+    def test_q55_a_childs_closure_without_its_note_is_not_reported_as_an_unused_handoff(self):
+        # GPT on bd4bff0, F10: the child consumed, committed its closure, then stopped before writing its refusal
+        # note; the parent found the closure and reported "no child used the authorization", though the ledger holds
+        # the consumption
+        self.ledger = self.dir / "q55-ledger.txt"
+        brief = self.fix / "brief-general.json"
+        first, policy = self.repair_decision(brief, "q55-original")
+        t, rc, out = self.scripted_parent("q55", brief, first, policy, "q55-state", "refuse-then-stop")
+        self.assertFalse(t.is_alive())
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("no child used the authorization", out)
+        self.assertIn("the child that used the authorization closed it before sending", out)
+        v = self.ledger_view()
+        self.assertEqual(len(v.consumed), 1)
+        self.assertEqual(v.outcomes, {self.hash_of(first): "closed"})
+        self.assertEqual(self.mock.requests(), [])
 
 class BreakTest3d215f8(IncompleteMock):
     """Break test of 3d215f8 (fresh-reader contract probes), mock side and route.py."""

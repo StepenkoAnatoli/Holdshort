@@ -414,13 +414,16 @@ def state_write_problem(path: Path) -> str | None:
             return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
         problem = None
         try:
-            os.fsync(fd)
-        except OSError as e:
-            problem = f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
-        try:
-            os.close(fd)
-        except OSError as e:
-            problem = problem or f"{parent} cannot be closed after its flush ({e.strerror or e})"
+            try:
+                os.fsync(fd)
+            except OSError as e:
+                problem = f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
+        finally:  # closed once, also when the flush is interrupted; the interruption still propagates (GPT on
+            # bd4bff0, F11)
+            try:
+                os.close(fd)
+            except OSError as e:
+                problem = problem or f"{parent} cannot be closed after its flush ({e.strerror or e})"
         if problem:
             return problem
     return None
