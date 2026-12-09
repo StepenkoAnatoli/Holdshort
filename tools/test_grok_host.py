@@ -3961,6 +3961,41 @@ sys.exit(d.main(sys.argv[1:]))
                 self.assertTrue(self.ledger.read_text().startswith("generation "))
         self.assertEqual(len(self.mock.requests()), 2)
 
+    def test_q29c_two_first_reservations_on_a_new_pair_both_reserve(self):
+        # GPT on ee48513, F3: one reservation saw the ledger missing; another then created the whole pair and reserved
+        # in it before the first opened the auth ledger, which it found holding records beside its stale "missing"
+        # ledger: it refused a complete pair as incomplete. The second reservation is run at exactly that point
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_ee4_q29c")
+        ledger = self.dir / "q29c-ledger.txt"
+        auth = ledger.with_name(ledger.name + ".auth")
+        real_open = os.open
+        h1, h2 = "1" * 64, "2" * 64
+        box = {}
+
+        def opening(path, flags, *a, **k):
+            try:
+                return real_open(path, flags, *a, **k)
+            except FileNotFoundError:
+                if Path(path) == ledger and "started" not in box:  # the first call has seen the ledger missing
+                    box["started"] = True
+                    box["second"] = D._reserve(ledger, h2, tj(h2))  # the other dispatch, start to finish
+                raise
+        with mock.patch.object(D.os, "open", opening):
+            first = D._reserve(ledger, h1, tj(h1))
+        self.assertIn("second", box)  # the interleaving happened
+        self.assertTrue(first)
+        self.assertEqual(first, box["second"])  # one common generation
+        self.assertEqual(sorted(reservations(ledger)), [h1, h2])
+        gen = f"generation {first}\n"
+        self.assertTrue(ledger.read_text().startswith(gen))
+        self.assertEqual(auth.read_text(), gen)
+        # control (q29b's stable case): a partner that stays missing beside records is still refused, never created
+        auth.unlink()
+        with self.assertRaisesRegex(OSError, "not a complete pair"):
+            D._reserve(ledger, "3" * 64, tj("3" * 64))
+        self.assertFalse(os.path.lexists(auth))
+
     def test_q30_a_damaged_or_incomplete_pair_is_not_taken_for_a_legacy_one(self):
         brief = self.fix / "brief-general.json"
         dec = self.decision_for(brief)

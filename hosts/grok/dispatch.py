@@ -362,12 +362,28 @@ def _flocked(*paths: Path):
                 fds.append(fd)
                 slots.append(fd)
             if missing:
-                held_records = [path for path, fd in zip(paths, slots) if fd is not None and os.fstat(fd).st_size]
+                held_records = [(path, fd) for path, fd in zip(paths, slots)
+                                if fd is not None and os.fstat(fd).st_size]
                 if held_records:
+                    # the "missing" observation may predate another dispatch creating the whole pair (GPT on ee48513,
+                    # F3): it is confirmed only under the populated files' locks (a writer holds them, and creates both
+                    # names before it writes), with their names still theirs and the missing path still missing;
+                    # otherwise this is a new snapshot, nothing created
+                    for i in sorted((fds.index(fd) for _, fd in held_records),
+                                    key=lambda i: (os.fstat(fds[i]).st_dev, os.fstat(fds[i]).st_ino)):
+                        fcntl.flock(fds[i], fcntl.LOCK_EX)
+                        locked.append(i)
+                    if (not all(_names_locked(path, os.fstat(fd)) for path, fd in held_records)
+                            or any(os.path.lexists(m) for m in missing)):
+                        snapshot, snapshot_locked = fds[:], locked[:]
+                        fds.clear()  # released here, so an error from it never releases them twice
+                        locked.clear()
+                        _release(fcntl, snapshot, snapshot_locked)
+                        continue
                     raise OSError(f"ledger files {', '.join(map(str, paths))} are not a complete pair: "
                                   f"{', '.join(map(str, missing))} does not exist beside "
-                                  f"{', '.join(map(str, held_records))}, which holds records (the two files are created, "
-                                  "kept and moved aside together); nothing created; refusing")
+                                  f"{', '.join(str(path) for path, _ in held_records)}, which holds records (the two "
+                                  "files are created, kept and moved aside together); nothing created; refusing")
                 for i, path in enumerate(paths):
                     if slots[i] is None:
                         slots[i] = os.open(path, flags | os.O_CREAT, 0o600)

@@ -252,7 +252,9 @@ supervision. It does not call the xAI API and does not perform live routing.
   different generations are refused: nothing is reserved, issued or sent.
   A missing file of the pair is created only for a new pair, when the
   other is missing too or empty; beside a file that holds records it is
-  refused and left missing, before the pair is read (legacy pairs too).
+  refused and left missing, before the pair is read (legacy pairs too),
+  once the populated file's lock confirms it: a file another dispatch
+  created meanwhile, with its partner, is opened as part of the pair.
   When a ledger is full, follow "Legacy and full ledgers" below: a new pair
   does not know the old hashes, and nothing reserved or issued in the old
   pair is issued or sent from the new one. A pair holding nothing but its
