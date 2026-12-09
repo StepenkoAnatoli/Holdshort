@@ -654,6 +654,10 @@ After GPT's forty-ninth review of #179 (test code only):
     UTF-8, of any process in its PID view, raised out of the census, and what the case left ran on; an entry it cannot
     read or parse is reported, and a /proc it cannot list or a census that fails names nothing until the deadline
     (the break test of 1a06ad7, H2)
+  - B3's reaper takes ECHILD for none left only once a census after it names no child of its own: with a made-up
+    ECHILD on its wait (a policy on wait4 with pid -1), B3 passed while a process the case left ran on; now the reaper
+    ends what /proc names, and the teardown is unresolved if /proc still names a child, or cannot be read, at its
+    deadline (the break test of 1a06ad7, H3)
 """
 from __future__ import annotations
 
@@ -2635,21 +2639,28 @@ def teardown(until, kill=os.kill, waitpid=os.waitpid, census=children, clock=tim
     showed a child, whatever /proc named (GPT's fiftieth review, F1: an empty census was taken for none left). pending
     is what /proc named as its children then, unreadable {pid: why} the entries it could not read, and refused
     {pid: why} the kills refused. Each is this reaper's own unreaped child when it is signalled (only this reaper reaps
-    them), so its pid names no other process; an entry it cannot read is never signalled."""
+    them), so its pid names no other process; an entry it cannot read is never signalled. ECHILD counts only once a
+    census after it names no child of this reaper and was taken: a made-up ECHILD (a policy on wait4 with pid -1) left
+    the case's leftovers running while B3 passed (the break test of 1a06ad7, H3); with it, "echild" says that the
+    kernel's answer and /proc disagreed."""
     reaped, refused = [], {}
     while True:
+        echild = False
         while True:  # reap each that has ended
             try:
                 pid, _ = waitpid(-1, os.WNOHANG)
-            except ChildProcessError:  # ECHILD: no child at all, the only proof that none is left
-                return {"reaped": reaped, "pending": [], "refused": refused, "unreadable": {}, "no_children": True}
+            except ChildProcessError:  # ECHILD: no child at all, as the kernel answers it; /proc must agree
+                echild = True
+                break
             if not pid:  # a child is left, whether or not /proc names it
                 break
             reaped.append(pid)
         named, unreadable = take_census(census)
+        if echild and not named and not {"census", "/proc"} & set(unreadable):  # both agree: none is left
+            return {"reaped": reaped, "pending": [], "refused": refused, "unreadable": unreadable, "no_children": True}
         if clock() >= until:
             return {"reaped": reaped, "pending": sorted(named), "refused": refused, "unreadable": unreadable,
-                    "no_children": False}
+                    "no_children": False, "echild": echild}
         for pid in named:
             if clock() >= until:  # a batch stops at the deadline too
                 break
@@ -3400,6 +3411,33 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((result["no_children"], result["unreadable"], 10 <= now[0] < 10.1),
                          (False, {"census": "RuntimeError('a census that failed')"}, True))
         self.assertIn("census", unresolved(result))
+        # ECHILD counts only once a census after it names no child: a made-up ECHILD with /proc naming the reaper's
+        # child leaves the teardown unresolved, after the reaper ends what /proc names; an unreadable entry does not
+        # decide, but a census that cannot be taken does (the break test of 1a06ad7, H3)
+        def made_up(pid, flags):
+            raise ChildProcessError(errno.ECHILD, "made up")
+        for census, ends, expected, text in (
+                (lambda: ([41], {}), False, False, ("answered ECHILD, but /proc did not agree by its 10 s deadline: it "
+                                                    "named [41] as the reaper's children")),
+                (lambda: ([], {9: "PermissionError(13, 'denied')"}), False, True, None),
+                (failing, False, False, "its census could not be taken"),
+                (lambda: ([], {"/proc": "PermissionError(13, '/proc')"}), False, False, "could not be taken")):
+            now, kills = [0.0], []
+            result = ns["teardown"](10.0, kill=lambda pid, sig, kills=kills: kills.append(pid), waitpid=made_up,
+                                    census=census, clock=lambda now=now: now[0],
+                                    sleep=lambda seconds, now=now: now.__setitem__(0, now[0] + seconds))
+            self.assertEqual(result["no_children"], expected, result)
+            if expected:
+                self.assertEqual((now[0], kills), (0.0, []))  # at once
+                self.assertIsNone(unresolved(result))
+            else:
+                self.assertTrue(10 <= now[0] < 10.1, now[0])
+                self.assertIn(text, unresolved(result) or "", result)
+                self.assertEqual(set(kills), {41} if result["pending"] else set())  # only what /proc names as its own
+                self.assertEqual(self.b3_verdict(
+                    {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": -int(signal.SIGSYS)},
+                     "timeout": ["verified", ""], "exit": ["none-left", ""]}, None,
+                    dict(result, case=0, unresolved=unresolved(result)))[0], "fail")
         # and a report that does not say no_children (an older or partial one) is no proof either
         self.assertIn("none that /proc named", self.b3_unresolved({"case": 0, "reaped": [], "pending": [],
                                                                     "refused": {}}))
@@ -3865,8 +3903,9 @@ class GroupIdReuse(unittest.TestCase):
     @staticmethod
     def b3_unresolved(report: dict, returncode: int | None = None) -> str | None:
         """Why B3's reaper's REPORT, sent after it started its case, does not show its teardown complete, or None. It is
-        complete only when the reaper's waitpid answered ECHILD (no_children), with no kill refused: a pending list
-        empty is no proof, since /proc names only what it lists and lets the reaper read (GPT's fiftieth review, F1)."""
+        complete only when the reaper's waitpid answered ECHILD and a census after it named no child (no_children), with
+        no kill refused: a pending list empty is no proof, since /proc names only what it lists and lets the reaper read
+        (GPT's fiftieth review, F1), nor is ECHILD that /proc contradicts (the break test of 1a06ad7, H3)."""
         if report.get("error"):
             return f"B3's reaper failed: {report['error']}"
         if "reaped" not in report:
@@ -3875,6 +3914,11 @@ class GroupIdReuse(unittest.TestCase):
         if report.get("no_children") is True:
             return f"none of B3's reaper's children is left, but kills were refused: {refused}" if refused else None
         named, unreadable = report.get("pending") or [], report.get("unreadable") or {}
+        if report.get("echild"):  # the kernel's ECHILD, and /proc did not agree (the break test of 1a06ad7, H3)
+            return ("B3's reaper's wait answered ECHILD, but /proc did not agree by its 10 s deadline: "
+                    + (f"it named {named} as the reaper's children" if named else "its census could not be taken")
+                    + (f"; /proc entries it could not read: {unreadable}" if unreadable else "")
+                    + f"; kills refused: {refused}")
         return ("still B3's reaper's children at its 10 s deadline (its wait answered no ECHILD): "
                 + (f"{named}" if named else "none that /proc named")
                 + (f"; /proc entries it could not read: {unreadable}" if unreadable else "")
