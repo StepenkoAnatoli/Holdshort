@@ -686,17 +686,20 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     """Run the named tests (full unittest ids; all, if none) of FILES in this tree: per-case results and, with
     trace_dir, the acts each case executed. Writes out (JSON).
 
-    A case is a test, keyed by its full unittest id (module, class, method), or one subTest of it, keyed
-    "<id> @<chain> <description>": the chain is every call site from the test method down to the subTest call (each
-    "<path relative to the tree>:<line>", outermost first, joined by " > "), so a row a shared helper opens is told
-    apart by where the test called the helper, and two helper files with one name by their paths. Chain and
+    A case is a test, keyed by its full unittest id (module, class, method), or one subTest of it, keyed by its
+    parent's key (the test's, or the enclosing subtest's: the whole stack of active subtests, outermost first) and
+    " @<chain> <description>": the chain is every call site from the test method down to the subTest call (each
+    "<path relative to the tree>:<line>", outermost first, joined by " > "), the description its message and params,
+    so a row a shared helper opens is told apart by where the test called the helper, two helper files with one name
+    by their paths, and a child row by the parent row it opened under (GPT on 4298e71, F2). Chain and
     description are the same in the baseline and in a mutant (a mutation keeps every line where it was), so a case is
     matched across the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4; on
     eb84b1a, F3; on ccac7d5, F2). A case the mutant never ran is missing (HARNESS). One chain giving one description
-    twice in a test is an ambiguous case, an error, and so is a subTest whose chain does not reach its test method
-    (opened from another thread, say). The trace and the result use the same key, carried on the subtest itself. A key
-    recorded twice, a key holding a tab or a newline, a subtest whose key is unknown, a test id loaded twice and a
-    named test not found are all errors of that case, never a result."""
+    twice under one parent is an ambiguous case, an error, and so is a subTest whose chain does not reach its test
+    method (opened from another thread, say) or whose description holds " @", the separator of the key's levels. The
+    trace and the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a tab or
+    a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all errors of
+    that case, never a result."""
     import unittest
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
@@ -729,8 +732,11 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     @contextlib.contextmanager
     def subTest(self, msg=unittest.case._subtest_msg_sentinel, **params):
         with original_subtest(self, msg, **params):
-            previous = _CASE[0]
-            self._subtest._fault_case = f"{self.id()} @{_call_chain(self)} {self._subtest._subDescription()}"
+            previous = _CASE[0]  # the case open around this subtest: the test, or its enclosing subtest
+            description = self._subtest._subDescription()
+            self._subtest._fault_case = f"{previous} @{_call_chain(self)} {description}"
+            if " @" in description:  # the key's own level separator: the levels could not be told apart
+                self._subtest._fault_case += " @? (a description holding ' @')"
             set_case(self._subtest._fault_case)
             try:
                 yield
@@ -971,8 +977,8 @@ def run_harness(tree: Path, names: list[str], trace: bool, timeout: int) -> dict
 def verdict(case: str, results: dict) -> tuple[str, str]:
     """RED (an assertion failed in the case), GREEN (it passed) or HARNESS (anything else)."""
     r = results.get(case)
-    if r is None and " " not in case:  # a whole test whose subtests reported
-        subs = [v for k, v in results.items() if k.startswith(case + " ")]
+    if r is None:  # a test or a parent row with no record of its own: its subtests reported (a child's failure
+        subs = [v for k, v in results.items() if k.startswith(case + " @")]  # leaves its parent none)
         if subs and all(v["outcome"] in ("pass", "fail") for v in subs) and any(v["outcome"] == "fail" for v in subs):
             return "RED", next(v["detail"] for v in subs if v["outcome"] == "fail")
         if subs and any(v["outcome"] not in ("pass", "fail") for v in subs):
