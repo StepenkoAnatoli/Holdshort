@@ -697,10 +697,18 @@ After GPT's fifty-fifth review of #179 (test code only):
     so the reaper fails, and B3 with it; each was a reason, and B3 skipped
   - the two rename tests take their answer only as their whole output in one line, and skip only on a refusal with an
     errno, or a rename /proc does not show; any other answer fails them
+
+After GPT's fifty-sixth review of #179 (test code only):
+  - the probes run with every message in the C locale (c_locale_env: LC_ALL=C, and LANGUAGE removed), and unshare's
+    refusal is matched with the C locale's errno texts, asked of a child of this Python run with -I -S under the same
+    environment (c_errno_texts): under an inherited locale whose messages are translated, unshare's refusal was not
+    recognized, and an ordinary sandbox denial failed the test. What the probes and B3's children answer is matched by
+    fixed prefixes, tokens and numbers alone; the reasons they carry are shown, never matched
 """
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import os
 import re
@@ -2941,7 +2949,29 @@ else:
     print("CHOOSE_PID ok" if p.pid == 100 else f"CHOOSE_PID gave pid {p.pid}, not 100")
 '''
 
-ERRNO_TEXTS = frozenset(os.strerror(number) for number in errno.errorcode)
+
+
+def c_locale_env() -> dict:
+    """This run's environment with every message in the C locale: LC_ALL=C, and LANGUAGE removed, which gettext would
+    honour over a locale other than C. The probes run under it, so that what unshare prints when it refuses is in the
+    same locale as the errno texts it is matched with (GPT's fifty-sixth review: under an inherited locale whose
+    messages are translated, unshare's refusal was not recognized, and an ordinary sandbox denial failed the test)."""
+    env = {name: value for name, value in os.environ.items() if name != "LANGUAGE"}
+    env["LC_ALL"] = "C"
+    return env
+
+
+@functools.lru_cache(maxsize=1)
+def c_errno_texts() -> frozenset:
+    """Every errno's text in the C locale, as a process under c_locale_env() prints it: asked of this Python in a child
+    of its own (-I -S: no startup hook can add to its output), so this runner's own locale does not decide it."""
+    ran = subprocess.run([sys.executable, "-I", "-S", "-c", ("import errno, json, os\n"
+                                                         "print(json.dumps([os.strerror(n) for n in sorted(errno.errorcode)]))")],
+                         capture_output=True, text=True, timeout=60, check=True, env=c_locale_env())
+    texts = json.loads(ran.stdout)
+    if len(texts) != len(errno.errorcode):
+        raise ValueError(f"the C locale's errno texts are not one for each errno: {ran.stdout[-300:]!r}")
+    return frozenset(texts)
 
 
 @unittest.skipIf(WINDOWS, "process groups are POSIX")
@@ -2980,18 +3010,19 @@ class GroupIdReuse(unittest.TestCase):
         line = re.fullmatch(rf"{name} (ok|unavailable: (\S.*))\n", probe.stdout)
         if probe.returncode == 0 and line:
             return ("ok", "") if line.group(1) == "ok" else ("unavailable", line.group(2))
-        refused = re.fullmatch(r"unshare: (.+): (.+)\n", probe.stderr)
-        if probe.returncode == 1 and not probe.stdout and refused and refused.group(2) in ERRNO_TEXTS:
+        refused = re.fullmatch(r"unshare: (.+): (.+)\n", probe.stderr)  # in the C locale, as need_probe runs it
+        if probe.returncode == 1 and not probe.stdout and refused and refused.group(2) in c_errno_texts():
             return "unavailable", probe.stderr.strip()
         return None, f"it ended with {probe.returncode} and printed {probe.stdout[-200:]!r} and {probe.stderr[-200:]!r}"
 
     def need_probe(self, prefix: tuple[str, ...], name: str, code: str, args: tuple, unavailable: str, cannot,
                    run=subprocess.run) -> None:
-        """Probe NAME (CODE, with ARGS) run under PREFIX, in a process of its own: on "ok" the test goes on; on an
-        identified refusal, CANNOT(UNAVAILABLE: why), a skip or, under the test's strict flag, a failure; on anything
-        else, a failure (probe_answer). RUN is subprocess.run, but in this file's tests of the probes."""
+        """Probe NAME (CODE, with ARGS) run under PREFIX, in a process of its own, with every message in the C locale
+        (c_locale_env): on "ok" the test goes on; on an identified refusal, CANNOT(UNAVAILABLE: why), a skip or, under
+        the test's strict flag, a failure; on anything else, a failure (probe_answer). RUN is subprocess.run, but in this
+        file's tests of the probes."""
         kind, why = self.probe_answer(run([*prefix, sys.executable, "-I", "-c", code, *args], capture_output=True,
-                                          text=True, timeout=60, check=False), name)
+                                          text=True, timeout=60, check=False, env=c_locale_env()), name)
         if kind == "unavailable":
             cannot(f"{unavailable}: {why}")
         elif kind is None:
@@ -3517,12 +3548,12 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(children(listdir=refused, read=read, me=7), ([], {"/proc": "PermissionError(13, '/proc')"}))
         refused = (-1, errno.EPERM)
         for answers, own, owner, expected in (  # prctl's answers by option, own_view's, proc_stat_owner's
-                ({36: refused}, None, (0, None), "cannot become a subreaper: Operation not permitted"),
+                ({36: refused}, None, (0, None), f"cannot become a subreaper: {os.strerror(errno.EPERM)}"),
                 ({}, "/proc is not its own PID view (NSpid 4021 7, pid 7)", (0, None),
                  "cannot tell its children apart: /proc is not its own PID view"),
                 # and not dumpable, seen so outside prctl, before the case starts (the verification of 69c9e8c: a
                 # process the case's children left traced the reaper, dumpable after its exec)
-                ({4: refused}, None, (0, None), "cannot be made non-dumpable: Operation not permitted"),
+                ({4: refused}, None, (0, None), f"cannot be made non-dumpable: {os.strerror(errno.EPERM)}"),
                 ({3: (1, 0)}, None, (0, None), "cannot be shown non-dumpable: PR_GET_DUMPABLE answered 1"),
                 ({}, None, (1000, None), "cannot be shown non-dumpable: PR_GET_DUMPABLE answered 0, and its /proc "
                                          "entries are owned by uid 1000"),
@@ -4319,6 +4350,7 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(self.b3_last_report(b""), {})
 
     def test_probes_skip_only_on_an_identified_refusal(self):
+        from unittest import mock
         # Each probe a test runs before its cases answers by one protocol (probe_answer): its whole stdout one line,
         # "NAME ok" or "NAME unavailable: <why>", or, under a namespace prefix, unshare's own refusal. Only "ok" goes
         # on, and only an identified refusal goes to the test's CANNOT (a skip, or a failure under its strict flag);
@@ -4359,12 +4391,56 @@ class GroupIdReuse(unittest.TestCase):
                         got, why = ("cannot" if str(e).startswith("STRICT=1, but") else "fail"), str(e)
                     row = (name, returncode, stdout, stderr, strict, why)
                     self.assertEqual(got, expected, row)
-                    self.assertEqual(len(asked), 1, row)  # the probe was run, once, as its code, under the prefix
+                    self.assertEqual(len(asked), 1, row)  # the probe was run, once, as its code, under the prefix,
+                    env = asked[0][1].get("env") or {}  # and with its messages in the C locale (c_locale_env)
+                    self.assertEqual((env.get("LC_ALL"), "LANGUAGE" in env), ("C", False), row)
                     self.assertEqual(asked[0][0][:2] + asked[0][0][3:5], ["unshare", "-rpf", "-I", "-c"], row)
                     self.assertEqual(asked[0][0][5], code, row)
                     if expected == "cannot":
                         self.assertTrue(why.startswith("STRICT=1, but " if strict else ""), row)
                         self.assertIn("unshare failed: Operation not permitted" if returncode else "refused", why, row)
+        # And whatever locale this run has: the probes run with their messages in the C locale, and unshare's refusal is
+        # matched with the C locale's errno texts (GPT's fifty-sixth review: an inherited locale whose messages are
+        # translated made an ordinary refusal unrecognized, which failed the test). The stand-in unshare here prints
+        # its refusal translated unless its environment's messages are C, as a translated util-linux does; one that
+        # prints no errno's text in the C locale still fails
+        texts = c_errno_texts()
+        self.assertEqual((len(texts) <= len(errno.errorcode), os.strerror(errno.EPERM) in texts, "Permission denied" in texts),
+                         (True, True, True), sorted(texts)[:5])
+        texts_asked = []  # asked of a child of this Python, -I -S, with its messages in the C locale
+
+        def run_texts(argv, **kwargs):
+            texts_asked.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, json.dumps([str(n) for n in sorted(errno.errorcode)]) + "\n", "")
+        with mock.patch.object(subprocess, "run", run_texts):
+            c_errno_texts.__wrapped__()
+        self.assertEqual(len(texts_asked), 1)
+        argv, kwargs = texts_asked[0]
+        self.assertEqual((argv[0], argv[1:3], kwargs["env"].get("LC_ALL"), "LANGUAGE" in kwargs["env"]),
+                         (sys.executable, ["-I", "-S"], "C", False))
+        with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de", "LC_MESSAGES": "de_DE.UTF-8"}):
+            for odd, expected in ((False, "cannot"), (True, "fail")):
+                for need, name in ((self.need_namespace, "PIDNS"), (self.need_chosen_pid, "CHOOSE_PID"),
+                                   (self.need_subreaper, "SUBREAPER")):
+                    for strict in (False, True):
+                        def unshare(argv, env=None, odd=odd, **kwargs):
+                            c = env is not None and env.get("LC_ALL") == "C" and "LANGUAGE" not in env
+                            step, text = (("unshare failed", "not an errno's text" if odd else "Operation not permitted")
+                                          if c else ("unshare fehlgeschlagen", "Vorgang nicht zul\u00e4ssig"))
+                            return subprocess.CompletedProcess(argv, 1, "", f"unshare: {step}: {text}\n")
+
+                        def cannot(why, strict=strict):
+                            if strict:
+                                self.fail(f"STRICT=1, but {why}")
+                            raise unittest.SkipTest(why)
+                        try:
+                            need(("unshare", "-rpf"), cannot, run=unshare)
+                            got = "go on"
+                        except unittest.SkipTest:
+                            got = "cannot"
+                        except self.failureException as e:
+                            got = "cannot" if str(e).startswith("STRICT=1, but") else "fail"
+                        self.assertEqual(got, expected, (name, odd, strict))
         # B3's control child, by its answer (control_answer): its token's line, "ok" or "unavailable: <why>", or an end
         # by SIGSYS before it answered, or its group not shown empty; a stall, or anything else, is inconclusive
         answer = self.reuse_def("control_answer", {"signal": signal, "ended_with": self.reuse_def("ended_with", {})})
