@@ -1081,22 +1081,23 @@ def conformance_cases():
     out = []
     for form, accepted, refused in [
         ("constant", ['"/usr/lib/python3/json/decoder.py"'], []),
-        ("f-string", ['f"{D}/decoder.py"'], [("part", 'f"{v}/decoder.py"', "v = D", "", "()")]),
-        ("+", ['D + "/decoder.py"'], [("part", 'v + "/decoder.py"', "v = D", "", "()")]),
-        ("/", ['str(Path(D) / "decoder.py")'], [("part", "str(Path(D) / v)", 'v = "decoder.py"', "", "()")]),
+        ("f-string", [], [("refused", 'f"{D}/decoder.py"', "", "", "()")]),  # no longer accepted forms
+        ("+", [], [("refused", 'D + "/decoder.py"', "", "", "()")]),
+        ("os.path.join()", [], [("refused", 'os.path.join(D, "decoder.py")', "", "", "()")]),
+        ("/", ['str(Path(D) / "decoder.py")'], [("part", "str(Path(D) / v)", 'v = "decoder.py"', "", "()"),
+                                                ("part", 'D + "/decoder.py"', "", "", "()"),
+                                                ("part", 'str(D / "decoder.py")', "", "", "()")]),
         ("str()", ["str(F)"], [("local", "str(F)", "str = repr", "", "()"), ("parameter", "str(F)", "", "str", None),
                                ("part", "str(v)", "v = F", "", "()")]),
-        ("pathlib path", ["str(Path(F))", "str(pathlib.Path(F))"],
+        ("pathlib path", ["str(Path(F))"],
          [("local", "str(Path(F))", "Path = pathlib.PurePath", "", "()"),
+          ("refused", "str(pathlib.Path(F))", "", "", "()"), ("refused", 'str(Path(D, "decoder.py"))', "", "", "()"),
           ("parameter", "str(Path(F))", "", "Path", None), ("part", "str(Path(v))", "v = F", "", "()")]),
-        ("os.path.join()", ['os.path.join(D, "decoder.py")'],
-         [("local", 'os.path.join(D, "decoder.py")', "os = pathlib", "", "()"),
-          ("parameter", 'os.path.join(D, "decoder.py")', "", "os", None),
-          ("part", "os.path.join(D, v)", 'v = "decoder.py"', "", "()")]),
-        (".resolve()", ["str(Path(F).resolve())"],
-         [("part", "str(Path(v).resolve())", "v = F", "", "()"),
+        (".resolve()", ["str(Path(__file__).resolve())"],
+         [("part", "str(Path(F).resolve())", "", "", "()"),
           ("part", 'str(Path("decoder.py").resolve())', "", "", "()")]),
-        (".parent", ['str(Path(F).parent / "decoder.py")'], [("part", "str(Path(v).parent)", "v = F", "", "()")]),
+        (".parent", ['str(Path(F).parent / "decoder.py")'], [("part", "str(Path(v).parent)", "v = F", "", "()"),
+                                                              ("part", "str(F.parent)", "", "", "()")]),
         (".parents[k]", ['str(Path(F).parents[0] / "decoder.py")'],
          [("part", "str(Path(v).parents[0])", "v = F", "", "()"), ("part", "str(Path(F).parents[99])", "", "", "()")]),
         ("__file__", ["__file__"], [("local", "__file__", "__file__ = F", "", "()"),
@@ -1119,6 +1120,8 @@ def conformance_cases():
     out.append(("__file__", "global", source("__file__", body="global __file__"), False))
     out.append(("pathlib path", "module", source("str(Path(F))", prelude="Path = pathlib.PurePath\n"), False))
     out.append(("module name", "twice", source("F", prelude='F = "/usr/lib/python3/json/decoder.py"\n'), False))
+    out.append(("module name", "unpacked", source("U", prelude='U, V = (F, "x")\n'), True))
+    out.append(("module name", "unpacked sibling", source("U", prelude="U, V = (F, F.upper())\n"), False))
     return out
 
 
@@ -1152,6 +1155,156 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 3da4cd2, F1, exactly: a parameter's annotation is evaluated in the enclosing scope, where NAME is "sys";
+# beside it the other places the inventory resolves nothing: a default, a decorator, a return annotation, a class
+# base, a lambda, a comprehension. Module-level and function-body calls with an unrelated name are not problems.
+CONTEXTS = '''
+import importlib
+import unittest
+
+NAME = "sys"
+
+
+def f(NAME: importlib.import_module(NAME)):  # EXPECT
+    pass
+
+
+f("json")
+
+
+def default(x=importlib.import_module("json")):  # EXPECT
+    return x
+
+
+def decorate(fn):
+    return fn
+
+
+@decorate(importlib.import_module("json"))  # EXPECT
+def decorated():
+    pass
+
+
+def returns() -> importlib.import_module("json"):  # EXPECT
+    pass
+
+
+class Based(importlib.import_module("json").JSONDecoder):  # EXPECT
+    pass
+
+
+later = lambda: importlib.import_module("json")  # EXPECT
+every = [importlib.import_module(n) for n in ("json",)]  # EXPECT
+at_module = importlib.import_module("json")
+
+
+def body():
+    return importlib.import_module("json")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(body)
+'''
+
+
+# GPT on 3da4cd2, F2, exactly: a wildcard import whose module could export NAME = "sys", after a plain NAME =
+# "json"; and two imports binding one name to two meanings (GPT's os, and Path, the callee the resolver accepts).
+# Never run: the inventory judges it.
+WILDCARD = '''
+import importlib
+import unittest
+
+NAME = "json"
+from fixture_values import *  # EXPECT
+importlib.import_module(NAME)  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+BINDINGS = '''
+import importlib
+import os
+import alternate_os as os  # EXPECT
+import unittest
+from pathlib import Path
+from alternate_pathlib import Path  # EXPECT
+
+
+def through_path():
+    return importlib.import_module(str(Path("json")))  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(os)
+'''
+
+# A judged call's callee rebound otherwise than by its import (a parameter, an assignment), and a module holding a
+# watched callable used as a value.
+CALLEES = '''
+import importlib
+import unittest
+
+
+def through_a_parameter(importlib):
+    return importlib.import_module("json")  # EXPECT
+
+
+held = importlib  # EXPECT
+importlib.import_module("json")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(held)
+'''
+
+
+# GPT on 3da4cd2, F3, exactly: a tuple unpacking whose other element is no accepted form; and its all-constant
+# control.
+TUPLE_UNPACKING = '''
+import importlib
+import unittest
+
+NAME, unused = ("json", object())
+importlib.import_module(NAME)  # EXPECT
+OTHER, TOO = ("json", "decoder")
+importlib.import_module(OTHER)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(TOO)
+'''
+
+
+# GPT on 3da4cd2, F4, exactly: Path("sys/") is "sys" to pathlib, so str(Path("sys/")) names a watched module; with
+# the other normalisations pathlib makes, and the operations a str does not have ("/" and .parent of __file__). An
+# unrelated path normalised alike is not a problem.
+PATH_VALUES = '''
+import importlib
+import unittest
+from pathlib import Path
+
+importlib.import_module(str(Path("sys/")))  # EXPECT
+importlib.import_module(str(Path("./sys")))  # EXPECT
+importlib.import_module(str(Path("sys//")))  # EXPECT
+importlib.import_module(str(Path("json/")))
+HERE = __file__
+importlib.util.spec_from_file_location("m", str(HERE / "x.py"))  # EXPECT
+importlib.util.spec_from_file_location("m", str(HERE.parent))  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(HERE)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1173,7 +1326,8 @@ def judge_matrix(table) -> str:
     and each followed alias. Lines marked EXPECT must be problems, and no others: a watched target is one, an
     unrelated one is not, a refused form always is."""
     head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
-            "import pathlib", "import pkgutil", "import unittest", "", "", "class Holder:", "    now = 1", ""]
+            "import pathlib", "import pkgutil", "import unittest", "from pathlib import Path", "", "",
+            "class Holder:", "    now = 1", ""]
     body = ["", "class T(unittest.TestCase):"]
     rows = []
     for kind in ("import", "file-loader", "getattr"):
@@ -1189,7 +1343,8 @@ def judge_matrix(table) -> str:
         for t, target in enumerate(targets):
             watched = t < len(targets) - 1
             values = ["literal", "local", "constant", "concat", "fstring"] + (["join", "pathlib"] if is_path else [])
-            refused = ["local", "escaped", "posonly", "shadowed", "default", "keyword"]
+            refused = ["local", "escaped", "posonly", "shadowed", "default", "keyword",
+                       "concat", "fstring", "join"]  # no longer accepted forms: no host suite uses them
             for value in values + ["param", "escaped", "posonly", "shadowed", "default", "keyword"]:
                 n += 1
                 callee = member
@@ -1204,7 +1359,7 @@ def judge_matrix(table) -> str:
                         "default": "p", "keyword": "p",
                         "concat": f"{target[:k]!r} + {target[k:]!r}", "fstring": f'f"{{A_{n}}}{{B_{n}}}"',
                         "join": f"os.path.join({os.path.dirname(target)!r}, {os.path.basename(target)!r})",
-                        "pathlib": f"str(pathlib.Path({os.path.dirname(target)!r}) / {os.path.basename(target)!r})",
+                        "pathlib": f"str(Path({os.path.dirname(target)!r}) / {os.path.basename(target)!r})",
                         "param": "p", "escaped": "p"}[value]
                 line = call.replace("{f}", callee or "").replace("{v}", expr)
                 mark = "  # EXPECT" if watched or value in refused else ""
@@ -1768,6 +1923,7 @@ class Inventory(unittest.TestCase):
         cases = conformance_cases()
         forms = {form for form, *_ in cases}
         self.assertEqual(set(tool.ACCEPTED_FORMS) - forms, {"placeholder"})  # a script's: the host suites use it
+        self.assertLessEqual(forms - set(tool.ACCEPTED_FORMS), {"f-string", "+", "os.path.join()"})  # refused now
         for form, case, source, resolves in cases:
             with self.subTest(form=form, case=case):
                 used = set()
@@ -1776,8 +1932,47 @@ class Inventory(unittest.TestCase):
                 if resolves:
                     self.assertEqual(errors, [], source)
                     self.assertIn(form, used, source)
+                    self.assertIn(form, tool.ACCEPTED_FORMS)
                 else:
                     self.assertEqual(sorted({n for n, _ in errors}), loads, source)
+
+    def test_a_judged_call_is_resolved_only_in_module_level_or_function_body_code(self):
+        tree = Tree({"fx_contexts.py": CONTEXTS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_contexts.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_name_is_resolved_only_when_its_binding_is_its_exact_import(self):
+        for name, text in (("fx_wildcard.py", WILDCARD), ("fx_bindings.py", BINDINGS), ("fx_callees.py", CALLEES)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_tuple_unpacking_resolves_only_when_every_element_does(self):
+        tree = Tree({"fx_tuple_unpacking.py": TUPLE_UNPACKING})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_tuple_unpacking.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_path_value_is_pathlib_s_own_and_a_str_has_no_path_operations(self):
+        tree = Tree({"fx_path_values.py": PATH_VALUES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_path_values.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
@@ -1799,8 +1994,8 @@ class Inventory(unittest.TestCase):
 
     def test_the_host_suites_and_the_matrix_use_exactly_the_accepted_forms(self):
         """The resolver is an allowlist (GPT on 0383ee1, F1): the host suites resolve every value they give a judge
-        (their inventory is complete) through accepted forms only, and every accepted form is one the host suites or
-        the judge matrix use."""
+        (their inventory is complete) through accepted forms only, and the accepted forms are exactly the ones the
+        host suites use: the matrix alone justifies none (the coordinator on 3da4cd2)."""
         import ast
         tool = load_tool()
         host = set()
@@ -1811,10 +2006,8 @@ class Inventory(unittest.TestCase):
         matrix = set()
         source = judge_matrix(tool.WATCHED_CALLABLES)
         tool.control_sites(source, ast.parse(source), "tools/fx_judges.py", matrix)
-        self.assertLessEqual(host | matrix, set(tool.ACCEPTED_FORMS))
-        self.assertEqual(set(tool.ACCEPTED_FORMS) - host - matrix, set(), "an accepted form nothing needs")
-        self.assertEqual(host, {"constant", "/", "str()", "pathlib path", ".resolve()", ".parent",
-                                ".parents[k]", "__file__", "module name", "plain parameter", "placeholder"})
+        self.assertLessEqual(matrix, set(tool.ACCEPTED_FORMS))
+        self.assertEqual(host, set(tool.ACCEPTED_FORMS), "every accepted form is one a host suite uses, and only")
 
     def test_the_host_suites_inventory_is_complete(self):
         p = subprocess.run([sys.executable, str(TOOL), "--inventory"], cwd=TOOLS.parent, capture_output=True,

@@ -86,6 +86,9 @@ NAMESPACE_READERS = {"len", "sorted", "list", "dict", "set", "tuple", "frozenset
                      "all", "sum"}
 # modules that hold the patch API, the rebinding builtins or the namespaces: never a value either
 CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
+# the other modules that hold a watched callable: never a value either, so a name bound to one cannot hide a call
+# (GPT on 3da4cd2, F2)
+WATCHED_MODULES = {"importlib", "importlib.util", "importlib.machinery", "pkgutil"}
 # the import functions: a call names the module it returns (GPT on ccac7d5, F1)
 IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__",
              "importlib.util.find_spec", "pkgutil.resolve_name"}
@@ -248,9 +251,9 @@ def parse_markers(text: str, file: str) -> list[Act]:
 
 class Names:
     """What the names of one module (a test file, or a script it runs) are bound to by its imports, anywhere in it:
-    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. A wildcard import of
-    the mock module, or one name bound both to the patch API (or a rebinding builtin) and to something else, is an
-    error: the inventory cannot follow it."""
+    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. Any wildcard import
+    (its bindings are unknown), and any name bound to two different meanings (resolve() could not say which), is an
+    error: the inventory cannot follow it (GPT on 3da4cd2, F2)."""
 
     def __init__(self, tree: ast.AST):
         self.bound: dict[str, set[str]] = {}
@@ -263,21 +266,23 @@ class Names:
                     else:
                         top = a.name.split(".")[0]
                         self._bind(top, self._module(top))
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                self.errors.append((node.lineno, f"a wildcard import (from {'.' * node.level}{node.module or ''} "
+                                                 "import *): the inventory cannot tell what any name means"))
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 for a in node.names:
-                    if a.name == "*":
-                        if self._module(node.module) == "unittest.mock" or node.module == "unittest":
-                            self.errors.append((node.lineno, f"from {node.module} import *"))
-                        continue
                     self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
         for node in ast.walk(tree):  # a followed kind bound to a plain name: followed, so its calls are judged
             if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                     and followed_alias(self.resolve(node.value))):
                 self._bind(node.targets[0].id, self.resolve(node.value))
         for name, meanings in self.bound.items():
-            watched = {m for m in meanings if self._watched(m)}
-            if watched and len(meanings) > 1:
-                self.errors.append((0, f"the name {name} is bound to {sorted(meanings)}"))
+            if len(meanings) > 1:
+                line = max((n.lineno for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                            and any((a.asname or a.name.split(".")[0]) == name for a in n.names)), default=0)
+                self.errors.append((line, f"the name {name} is bound to {sorted(meanings)}"))
+        self.wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+                            for n in ast.walk(tree))
 
     @staticmethod
     def _module(name: str) -> str:
@@ -310,28 +315,28 @@ FAKE_ROOT = "/__repo__"  # a test file's __file__, as the resolver sees it: its 
 PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PosixPath"}
 # The only forms the resolver accepts (GPT on 0383ee1, F1-F3: modelling Python's binding rules case by case left
 # gaps, so the resolver is an allowlist of what the host suites need, and everything else is unresolvable: an error).
-ACCEPTED_FORMS = ("constant", "f-string", "+", "/", "str()", "pathlib path", "os.path.join()", ".resolve()",
-                  ".parent", ".parents[k]", "__file__", "module name", "plain parameter", "placeholder")
+ACCEPTED_FORMS = ("constant", "/", "str()", "pathlib path", ".resolve()", ".parent", ".parents[k]", "__file__",
+                  "module name", "plain parameter", "placeholder")  # exactly the host suites' (coordinator on 3da4cd2)
 # Each accepted form's whole precondition, checked by Resolver before it accepts the form (GPT on 56f2d59, F1-F2: an
 # accepted form whose own preconditions were only partly checked). "Unbound" means: no binding of the name in any
 # enclosing scope (a local, a parameter, a global or nonlocal declaration, an import, a for, with or except target, a
 # comprehension or walrus target, a def or class) nor at module level.
 PRECONDITIONS = {
     "constant": "a str constant holding no placeholder text",
-    "f-string": "no format spec; no conversion, !s or !r; every field an accepted form",
-    "+": "both operands accepted forms",
-    "/": "both operands accepted forms",
-    "str()": "the name str unbound; exactly one positional argument, an accepted form; no keyword",
-    "pathlib path": "the callee's name bound only by imports, at module level, and nowhere else; positional "
-                    "arguments only, each an accepted form",
-    "os.path.join()": "the name os bound only by imports, at module level, and nowhere else; positional arguments "
-                      "only, each an accepted form",
-    ".resolve()": "no argument; its base an accepted form, every value of it absolute",
-    ".parent": "its base an accepted form",
-    ".parents[k]": "a non-negative int constant index within range; its base an accepted form",
+    "/": "a path on the left (a str's / raises), a str or path on the right, both accepted forms; computed by "
+         "pathlib",
+    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path; "
+             "no keyword",
+    "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
+                    "Path`; exactly one positional argument, an accepted str or path; its value pathlib's own "
+                    "(Path('sys/') is 'sys')",
+    ".resolve()": "Path(__file__).resolve() only: the test file's own path, absolute under FAKE_ROOT",
+    ".parent": "its base an accepted path (a str has no .parent)",
+    ".parents[k]": "a non-negative int constant index within range; its base an accepted path",
     "__file__": "the name __file__ unbound (only then is it the module's own file); in a test file only",
-    "module name": "bound exactly once, at module level, by a top-level plain assignment or equal-length tuple "
-                   "unpacking of an accepted form; bound in no enclosing scope; never declared global or nonlocal",
+    "module name": "bound exactly once, at module level, by a top-level plain assignment of an accepted form, or "
+                   "an equal-length tuple unpacking whose every element is an accepted form; bound in no enclosing "
+                   "scope; never declared global or nonlocal",
     "plain parameter": "of a module-level, undecorated function whose parameters are all plain positional ones (no "
                        "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
                        "every call passes exactly one positional argument per parameter, none starred, no keyword, "
@@ -341,23 +346,49 @@ PRECONDITIONS = {
 MAX_VALUES = 64
 
 
+def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
+    """Where node sits, if not in module-level or function-body code: an annotation, a default, a decorator, a
+    class's base or keyword, a lambda or a comprehension. Those are evaluated in a scope other than the one lexically
+    around them, or not at all; the inventory resolves no value there and judges no call there (GPT on 3da4cd2,
+    F1). A class body is resolved as its own scope (a name it binds is refused)."""
+    child, p = node, parents.get(id(node))
+    while p is not None:
+        if isinstance(p, ast.Lambda):
+            return "a lambda"
+        if isinstance(p, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension)):
+            return "a comprehension"
+        if isinstance(p, ast.arg) and child is p.annotation or isinstance(p, ast.AnnAssign) and child is p.annotation:
+            return "an annotation"
+        if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if child is p.returns:
+                return "an annotation"
+            if any(child is d for d in p.decorator_list):
+                return "a decorator"
+            if child is p.args:
+                return "a signature (an annotation or a default)"
+        if isinstance(p, ast.ClassDef) and any(child is x for x in p.decorator_list + p.bases + p.keywords):
+            return "a class's decorator, base or keyword"
+        child, p = p, parents.get(id(p))
+    return None
+
+
 class Resolver:
     """The values a judge reads (an import's name and package, a loader's location, a namespace key, a getattr name),
     resolved statically to the set of strings each can be, or None when the inventory cannot tell: then the judge
     reports a problem. No judge returns on a value it did not classify (GPT on cc3d645, F1).
 
-    An allowlist (ACCEPTED_FORMS; GPT on 0383ee1, F1): a string constant; an f-string of accepted parts (no format
-    spec; no conversion, !s or !r); "+" and "/" of accepted parts; str() and a pathlib path of accepted parts;
-    os.path.join of accepted parts; .resolve() (no arguments, of an absolute path), .parent and .parents[k] of an
-    accepted path; __file__ (in a test file: its path under FAKE_ROOT; unknown in a script); a module-level name bound
-    exactly once, by a top-level plain assignment (or an equal-length tuple unpacking) of an accepted form, and bound
-    nowhere between the use and the module (no local, class or parameter of that name; never declared global or
-    nonlocal); a plain parameter: of a module-level function with no decorator, whose parameters are all plain
-    positional ones (no default, /, *, keyword-only or ** of any kind), whose name is only ever called, every call
-    passing exactly one positional argument per parameter, none starred, no keyword, each of an accepted form in the
-    caller's scope; and, in a script a test writes out, an f-string field with !r the outer file resolves. Anything
-    else is unresolvable: a local variable, a default expression, a keyword argument, an unpacked argument, a method,
-    any other call or operation. self.used records each form accepted."""
+    An allowlist (ACCEPTED_FORMS; GPT on 0383ee1, F1), exactly the forms the host suites use (the coordinator on
+    3da4cd2): a string constant; "/" of accepted parts; str() and Path() of one accepted argument; .resolve() (on
+    Path(__file__) only), .parent and .parents[k] of an accepted path; __file__ (in a test file: its path
+    under FAKE_ROOT; unknown in a script); a module-level name bound exactly once, by a top-level plain assignment (or
+    an equal-length tuple unpacking) of an accepted form, and bound nowhere between the use and the module (no local,
+    class or parameter of that name; never declared global or nonlocal); a plain parameter: of a module-level function
+    with no decorator, whose parameters are all plain positional ones (no default, /, *, keyword-only or ** of any
+    kind), whose name is only ever called, every call passing exactly one positional argument per parameter, none
+    starred, no keyword, each of an accepted form in the caller's scope; and, in a script a test writes out, an f-string
+    field with !r the outer file resolves. Anything else is unresolvable: a local variable, a default expression, a
+    keyword argument, an unpacked argument, a method, any other call or operation. self.used records each form
+    accepted."""
 
     def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
                  placeholders: dict[int, frozenset | None] | None = None):
@@ -366,9 +397,19 @@ class Resolver:
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
-        if expr is None or depth > 40:
+        """The strings expr can be, or None."""
+        typed = self.typed(expr, depth)
+        return None if typed is None else frozenset(text for _, text in typed)
+
+    def typed(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The values expr can be as (kind, text): kind "str", or "path" (a pathlib path, text its str()); every text
+        computed by the real pathlib and posixpath on the resolved inputs (GPT on 3da4cd2, F4). None when any part is
+        no accepted form, or of a type the form does not take (a str's "/" or .parent raises; no value)."""
+        if expr is None or depth > 40 or _context_problem(expr, self.parents):
             return None
-        out = self._value(expr, depth + 1)
+        if self.names.wildcard and any(isinstance(n, ast.Name) for n in ast.walk(expr)):
+            return None  # a wildcard import may bind any name (GPT on 3da4cd2, F2)
+        out = self._typed(expr, depth + 1)
         return out if out is None or len(out) <= MAX_VALUES else None
 
     def _accept(self, form, values):
@@ -376,60 +417,40 @@ class Resolver:
             self.used.add(form)
         return values
 
-    def _product(self, parts, depth, join):
-        sets = [self.value(x, depth) for x in parts]
-        if any(v is None for v in sets):
-            return None
-        out = {""}
-        for k, values in enumerate(sets):
-            out = {join(a, b) if k else b for a in out for b in values}
-            if len(out) > MAX_VALUES:
-                return None
-        return frozenset(out)
+    def _paths(self, expr, depth):
+        """The texts of expr if every value of it is a path, else None."""
+        typed = self.typed(expr, depth)
+        return None if typed is None or any(kind != "path" for kind, _ in typed) else [t for _, t in typed]
 
-    def _value(self, expr, depth):
+    def _typed(self, expr, depth):
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             whole = _PLACEHOLDER.fullmatch(expr.value)
             if whole:
-                return self._accept("placeholder", self.placeholders.get(int(whole.group(1))))
-            return None if _PLACEHOLDER.search(expr.value) else self._accept("constant", frozenset({expr.value}))
-        if isinstance(expr, ast.JoinedStr):
-            out = {""}
-            for part in expr.values:
-                if isinstance(part, ast.Constant):
-                    if _PLACEHOLDER.search(part.value):
-                        return None
-                    values = {part.value}
-                else:
-                    inner = self.value(part.value, depth)
-                    convert = {-1: str, 115: str, 114: repr}.get(part.conversion)
-                    if inner is None or part.format_spec is not None or convert is None:
-                        return None
-                    values = {convert(v) for v in inner}
-                out = {a + b for a in out for b in values}
-                if len(out) > MAX_VALUES:
-                    return None
-            return self._accept("f-string", frozenset(out))
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            return self._accept("+", self._product([expr.left, expr.right], depth, lambda a, b: a + b))
+                held = self.placeholders.get(int(whole.group(1)))
+                return self._accept("placeholder", None if held is None else frozenset(("str", v) for v in held))
+            if _PLACEHOLDER.search(expr.value):
+                return None
+            return self._accept("constant", frozenset({("str", expr.value)}))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-            return self._accept("/", self._product([expr.left, expr.right], depth,
-                                                   lambda a, b: str(PurePosixPath(a) / b)))
+            left, right = self._paths(expr.left, depth), self.typed(expr.right, depth)
+            if left is None or right is None:
+                return None
+            return self._accept("/", frozenset(("path", str(PurePosixPath(a) / b)) for a in left for _, b in right))
         if isinstance(expr, ast.Name):
             if expr.id == "__file__":  # the module's own file only when nothing binds the name (GPT on 56f2d59, F1)
                 unbound = self._lookup(expr) == ("module", [])
-                return self._accept("__file__", frozenset({self.file}) if self.file and unbound else None)
+                return self._accept("__file__", frozenset({("str", self.file)}) if self.file and unbound else None)
             return self._name(expr, depth)
         if isinstance(expr, ast.Attribute) and expr.attr == "parent":
-            inner = self.value(expr.value, depth)
-            return self._accept(".parent", None if inner is None else
-                                frozenset(str(PurePosixPath(v).parent) for v in inner))
+            base = self._paths(expr.value, depth)
+            return self._accept(".parent", None if base is None else
+                                frozenset(("path", str(PurePosixPath(v).parent)) for v in base))
         if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents"
                 and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int and expr.slice.value >= 0):
-            inner = self.value(expr.value.value, depth)
+            base = self._paths(expr.value.value, depth)
             try:
-                return self._accept(".parents[k]", None if inner is None else frozenset(
-                    str(PurePosixPath(v).parents[expr.slice.value]) for v in inner))
+                return self._accept(".parents[k]", None if base is None else frozenset(
+                    ("path", str(PurePosixPath(v).parents[expr.slice.value])) for v in base))
             except IndexError:
                 return None
         if isinstance(expr, ast.Call):
@@ -441,18 +462,21 @@ class Resolver:
             return None
         meaning = self.names.resolve(call.func)
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
-                and self._lookup(call.func) == ("module", [])):
-            return self._accept("str()", self.value(call.args[0], depth))
-        if meaning in PATH_TYPES and call.args and self._import_bound(call.func):
-            return self._accept("pathlib path", self._product(call.args, depth,
-                                                              lambda a, b: str(PurePosixPath(a) / b)))
-        if meaning == "os.path.join" and call.args and self._import_bound(call.func):
-            return self._accept("os.path.join()", self._product(call.args, depth, posixpath.join))
-        if isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args:
-            base = self.value(call.func.value, depth)
-            if base is None or not all(v.startswith("/") for v in base):
-                return None
-            return self._accept(".resolve()", frozenset(posixpath.normpath(v) for v in base))
+                and not _bindings(self.tree, "str", whole=True)):
+            inner = self.typed(call.args[0], depth)  # str() of a str or of a path: its text either way
+            return self._accept("str()", None if inner is None else frozenset(("str", t) for _, t in inner))
+        if (meaning == "pathlib.Path" and isinstance(call.func, ast.Name) and len(call.args) == 1
+                and self._import_bound(call.func)):
+            inner = self.typed(call.args[0], depth)  # Path("sys/") is "sys": pathlib's own normalisation
+            return self._accept("pathlib path", None if inner is None else
+                                frozenset(("path", str(PurePosixPath(t))) for _, t in inner))
+        if (isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args
+                and isinstance(call.func.value, ast.Call) and isinstance(call.func.value.func, ast.Name)
+                and call.func.value.func.id == "Path" and len(call.func.value.args) == 1
+                and isinstance(call.func.value.args[0], ast.Name) and call.func.value.args[0].id == "__file__"):
+            base = self._paths(call.func.value, depth)  # Path(__file__).resolve() only: the test file's own path,
+            return self._accept(".resolve()", None if base is None else  # absolute under FAKE_ROOT
+                                frozenset(("path", str(PurePosixPath(posixpath.normpath(v)))) for v in base))
         return None
 
     def _lookup(self, node: ast.Name):
@@ -476,16 +500,14 @@ class Resolver:
         return ("module", _bindings(self.tree, name))
 
     def _import_bound(self, func) -> bool:
-        """The callee's name (or, for os.path.join, the name os) is bound only by imports at module level."""
-        base = func
-        while isinstance(base, ast.Attribute):
-            base = base.value
-        if not isinstance(base, ast.Name):
+        """Path is bound exactly once in the whole module, by a top-level `from pathlib import Path`, and nowhere
+        else: no second import, alias, assignment or parameter of that name (GPT on 3da4cd2, F2)."""
+        if not (isinstance(func, ast.Name) and func.id == "Path"):
             return False
-        where = self._lookup(base)
-        return (where[0] == "module" and bool(where[1])
-                and all(isinstance(b, (ast.Import, ast.ImportFrom)) and self.parents.get(id(b)) is self.tree
-                        for b in where[1]))
+        found = _bindings(self.tree, "Path", whole=True)
+        return (len(found) == 1 and isinstance(found[0], ast.ImportFrom) and found[0].module == "pathlib"
+                and not found[0].level and self.parents.get(id(found[0])) is self.tree
+                and [(a.name, a.asname) for a in found[0].names if (a.asname or a.name) == "Path"] == [("Path", None)])
 
     def _name(self, node: ast.Name, depth):
         where = self._lookup(node)
@@ -496,13 +518,16 @@ class Resolver:
         target = where[1][0]
         stmt = self.parents.get(id(target))
         if isinstance(stmt, ast.Assign) and stmt.targets == [target] and self.parents.get(id(stmt)) is self.tree:
-            return self._accept("module name", self.value(stmt.value, depth))
+            return self._accept("module name", self.typed(stmt.value, depth))
         whole = self.parents.get(id(stmt))
         if (isinstance(stmt, ast.Tuple) and isinstance(whole, ast.Assign) and whole.targets == [stmt]
                 and self.parents.get(id(whole)) is self.tree and isinstance(whole.value, ast.Tuple)
                 and len(whole.value.elts) == len(stmt.elts)
                 and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
-            return self._accept("module name", self.value(whole.value.elts[stmt.elts.index(target)], depth))
+            values = [self.typed(e, depth) for e in whole.value.elts]  # every element, not only this name's
+            if any(v is None for v in values):  # (GPT on 3da4cd2, F3)
+                return None
+            return self._accept("module name", values[stmt.elts.index(target)])
         return None
 
     def _param(self, fn, name, depth):
@@ -528,7 +553,7 @@ class Resolver:
             if (call.keywords or len(call.args) != len(a.args)
                     or any(isinstance(x, ast.Starred) for x in call.args)):
                 return None
-            given = [self.value(x, depth) for x in call.args]  # every argument, not only this parameter's
+            given = [self.typed(x, depth) for x in call.args]  # every argument, not only this parameter's
             if any(v is None for v in given):  # (GPT on 56f2d59, F2)
                 return None
             out |= given[index]
@@ -603,8 +628,8 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
 def _watched(meaning: str | None) -> bool:
     """A name that must never be a value: the patch API (any member), every watched callable in WATCHED_CALLABLES
     (one of a followed kind, bound to a plain name, is followed instead), and the modules that hold them."""
-    return bool(meaning) and (meaning in CONTAINERS or meaning.startswith("unittest.mock.patch")
-                              or watched_kind(meaning) is not None)
+    return bool(meaning) and (meaning in CONTAINERS or meaning in WATCHED_MODULES
+                              or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
 def _watched_module(name: str) -> bool:
@@ -612,6 +637,24 @@ def _watched_module(name: str) -> bool:
     unittest.mock; any submodule of one counts)."""
     canon = Names._module(name)
     return any(canon == c or canon.startswith(c + ".") for c in CONTAINERS)
+
+
+def _callee_problem(func: ast.AST, tree: ast.AST) -> str | None:
+    """Why a judged call's callee is not proven to mean what its spelling says: its base name must be bound in the
+    whole module only by imports of one meaning (any number of `import importlib.util` lines bind importlib alike),
+    or by exactly one followed alias; never by an assignment, a parameter, a loop or with target, a def or class
+    (GPT on 3da4cd2, F2). A builtin's name (getattr, __import__) must be bound nowhere."""
+    base = func
+    while isinstance(base, ast.Attribute):
+        base = base.value
+    if not isinstance(base, ast.Name):
+        return f"its callee {ast.unparse(func)[:40]} is not a name"
+    found = _bindings(tree, base.id, whole=True)
+    if all(isinstance(b, (ast.Import, ast.ImportFrom)) for b in found):
+        return None  # imports only (Names refuses one name bound to two meanings), or a builtin bound nowhere
+    if len(found) == 1 and isinstance(found[0], ast.Name):
+        return None  # one plain assignment: a followed alias (Names refuses any other value bound to a watched name)
+    return f"the name {base.id} is bound otherwise than by its import"
 
 
 def _call_arg(call: ast.Call, position: int, keyword: str):
@@ -719,6 +762,10 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                             node.args[lead:] + [k.value for k in node.keywords]))
             elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
+            elif kind == "getattr" and not shadowed(node.func) and _context_problem(node, parents):
+                errors.append((node.lineno, f"a judged call in {_context_problem(node, parents)} "
+                                            f"({ast.unparse(node)[:60]}): the inventory resolves only module-level "
+                                            "and function-body code"))
             elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
                          and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
@@ -797,6 +844,10 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             read = parents[id(parent)]
             key = read.args[0] if read.args else None
         if read is not None:  # a namespace item is a value the inventory must know (GPT on ccac7d5, F1)
+            if _context_problem(read, parents):
+                errors.append((node.lineno, f"a namespace read in {_context_problem(read, parents)}: the inventory "
+                                            "resolves only module-level and function-body code"))
+                continue
             keys = resolver.value(key)
             if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
@@ -822,6 +873,15 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
+        if kind in ("file-loader", "import") and not shadowed(node.func) and _callee_problem(node.func, tree):
+            errors.append((node.lineno, f"a judged call whose {_callee_problem(node.func, tree)} "
+                                        f"({ast.unparse(node)[:60]}): the inventory cannot tell what it calls"))
+            continue
+        where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
+        if where and not shadowed(node.func):
+            errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
+                                        "resolves only module-level and function-body code"))
+            continue
         if kind == "file-loader" and not shadowed(node.func):
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
                 errors.append((node.lineno, "a load whose arguments are unpacked: the inventory cannot resolve it"))

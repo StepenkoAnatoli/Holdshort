@@ -801,7 +801,7 @@ class SupervisorPreflight(unittest.TestCase):
                 finally:
                     os.chmod(d, 0o700)
 
-    @unittest.skipIf(__import__("os").name == "nt", "POSIX file types")
+    @unittest.skipIf(sys.platform == "win32", "POSIX file types")
     def test_a_fifo_or_a_link_at_the_old_temporary_name_is_neither_opened_nor_written(self):
         # save_state's old open(<state>.tmp, "w") would block on a FIFO there and write through a symbolic link (the
         # check refused both). It no longer opens any existing name: the check passes, save_state succeeds, and both
@@ -834,7 +834,7 @@ class SupervisorPreflight(unittest.TestCase):
                 self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
                 tmp.unlink()
 
-    @unittest.skipIf(__import__("os").name == "nt", "the sticky bit is POSIX")
+    @unittest.skipIf(sys.platform == "win32", "the sticky bit is POSIX")
     def test_state_write_problem_refuses_a_rename_the_sticky_bit_forbids(self):
         # rename() in a sticky directory needs the caller to own the file or the directory; ownership is faked, since
         # only root could create another user's file, and root is exempt from the rule
@@ -933,7 +933,7 @@ class SupervisorPreflight(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
         self.assertIn(f"--timeout must be at most {bound} seconds", r.stderr)
 
-    @unittest.skipIf(__import__("os").name == "nt", "save_state flushes the directory on POSIX only")
+    @unittest.skipIf(sys.platform == "win32", "save_state flushes the directory on POSIX only")
     def test_state_write_problem_refuses_a_directory_the_filesystem_cannot_flush(self):
         # GPT on d081534, F2: opening the directory does not show that it can be flushed; a filesystem that answers a
         # directory fsync with EINVAL passed the check and failed save_state
@@ -957,7 +957,7 @@ class SupervisorPreflight(unittest.TestCase):
             s.unlink(missing_ok=True)
             self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
 
-    @unittest.skipIf(__import__("os").name == "nt", "save_state flushes the directory on POSIX only")
+    @unittest.skipIf(sys.platform == "win32", "save_state flushes the directory on POSIX only")
     def test_state_write_problem_closes_the_directory_when_its_flush_is_interrupted(self):
         # GPT on bd4bff0, F11: an interruption during the directory fsync left its descriptor open; it is closed
         # exactly once and the interruption still propagates
@@ -1037,7 +1037,7 @@ class SupervisorPreflight(unittest.TestCase):
         self.assertFalse(th.is_alive(), "blocked on a FIFO")
         return box
 
-    @unittest.skipIf(__import__("os").name == "nt", "FIFOs are POSIX")
+    @unittest.skipIf(sys.platform == "win32", "FIFOs are POSIX")
     def test_a_fifo_at_the_lock_or_the_state_is_refused_without_blocking(self):
         # GPT on 1d5ac28, F3: _TaskLock opened <state>.lock and load_state read the state with blocking opens; a FIFO
         # with no writer at either path made the supervisor (and the dispatch preflight) wait forever
@@ -1061,7 +1061,7 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(r.returncode, 3, r.stderr)
             self.assertIn("invalid", r.stderr)
 
-    @unittest.skipIf(__import__("os").name == "nt", "FIFOs are POSIX")
+    @unittest.skipIf(sys.platform == "win32", "FIFOs are POSIX")
     def test_the_escalation_package_neither_reads_nor_writes_through_a_fifo_or_a_link(self):
         # the same sweep for the package the supervisor writes when it stops (by default beside the state): its brief
         # and decision were read with read_text, and the package written with write_text, both blocking on a FIFO
@@ -1091,7 +1091,7 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
 
 
-    @unittest.skipIf(__import__("os").name == "nt", "POSIX modes")
+    @unittest.skipIf(sys.platform == "win32", "POSIX modes")
     def test_a_replaced_report_or_state_is_never_more_open_than_before(self):
         # GPT on a723774, F1 (P1): the new sibling took the umask's mode (0644 under umask 022) and was renamed over an
         # owner-only report, which can hold the brief, the decision and the log tail
@@ -1123,7 +1123,7 @@ class SupervisorPreflight(unittest.TestCase):
         finally:
             os.umask(old_umask)
 
-    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    @unittest.skipIf(sys.platform == "win32", "Windows limits the whole path, not one name")
     def test_a_state_or_report_name_near_the_component_limit_is_written(self):
         # GPT on a723774, F3: the temporary name appended the pid and 16 hex to the whole state name, so a 240-byte
         # state name (its lock and report fit in 255) failed with ENAMETOOLONG
@@ -1143,7 +1143,7 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
 
-    @unittest.skipIf(__import__("os").name == "nt", "creating a symbolic link needs a privilege on Windows")
+    @unittest.skipIf(sys.platform == "win32", "creating a symbolic link needs a privilege on Windows")
     def test_a_link_at_the_lock_is_refused_and_never_followed(self):
         # GPT on a723774, F4: _TaskLock opened <state>.lock with O_CREAT through links, so a dangling symbolic link
         # there made the supervisor (and the dispatch preflight) create its target
@@ -1164,7 +1164,7 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertEqual(wd._TaskLock(s).acquire(), wd._TaskLock.FAILED)
 
 
-    @unittest.skipIf(__import__("os").name == "nt", "POSIX modes")
+    @unittest.skipIf(sys.platform == "win32", "POSIX modes")
     def test_state_write_problem_narrows_its_sibling_as_save_state_does(self):
         # GPT on 26570ad, 4: a 0400 state needs fchmod on the new sibling (the save keeps the mode); where fchmod is
         # denied the preflight passed and the real save failed, after the dispatch had reserved the decision
@@ -1185,7 +1185,7 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertIsNone(wd.state_write_problem(s))  # control: the same file, fchmod allowed
             self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["state.json"])  # no sibling left
 
-    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    @unittest.skipIf(sys.platform == "win32", "Windows limits the whole path, not one name")
     def test_the_default_report_of_a_long_state_name_is_published(self):
         # GPT on 26570ad, 6: a 249-byte state name (its lock is 254 bytes) gave a 257-byte default report name, and the
         # report failed with ENAMETOOLONG after the task had run
@@ -1208,7 +1208,7 @@ class SupervisorPreflight(unittest.TestCase):
             self.assertRegex(wd.package_path(short, "blocked").name, r"^state\.blocked\.[0-9a-f]{16}\.json$")
 
 
-    @unittest.skipIf(__import__("os").name == "nt", "Windows limits the whole path, not one name")
+    @unittest.skipIf(sys.platform == "win32", "Windows limits the whole path, not one name")
     def test_distinct_states_never_share_a_default_report(self):
         # GPT on cf46401, 2 (P1): a long state's shortened report name could be a shorter state's plain one (two .json
         # names of 249 and 247 bytes), and "work.json" and "work.state" shared one: the later report replaced the
