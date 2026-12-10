@@ -361,6 +361,29 @@ class T(unittest.TestCase):
             self.row()
 '''
 
+# GPT on 0383ee1, F4, exactly: one call site, {"a": 1, "b": 2} in the baseline and {"b": 2, "a": 1} in the mutant;
+# the body asserts the order. Equal dicts, different rows: sorted, they shared a key.
+DICT_ORDER = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        value = {"a": 1, "b": 2} if State.flag else {"b": 2, "a": 1}
+        with self.subTest(v=value):
+            arm()
+            self.assertEqual(list(value), ["a", "b"])
+'''
+
 # A test id holding whitespace: the case key's levels begin at " @", so such an id is an error, never a result.
 SPACED_ID = '''
 import unittest
@@ -1109,6 +1132,8 @@ def tagged(value):
         return ["str", value]
     if type(value) is int:
         return ["int", str(value)]
+    if type(value) is dict:  # its items in insertion order (GPT on 0383ee1, F4)
+        return ["dict", [[tagged(k), tagged(v)] for k, v in value.items()]]
     raise AssertionError(f"no fixture uses {value!r}")
 
 
@@ -1297,6 +1322,14 @@ class CaseKeys(unittest.TestCase):
                 self.assertIn(f"    HARNESS\t{m}.{test}{level}\tcase missing", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
+    def test_dicts_in_different_orders_are_different_cases(self):
+        p, keys = self.nested("fx_dict_order.py", DICT_ORDER, [(["self.subTest(v=value)"], ABSENT_MSG,
+                                                                {"v": {"a": 1, "b": 2}})])
+        expected = {"tools.fx_dict_order.T.test_one": "RED", keys[0]: "HARNESS"}  # the baseline's row is missing
+        self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
     def test_two_values_sharing_a_repr_are_an_error_never_a_key(self):
         tree = Tree({"fx_shared_repr.py": SHARED_REPR})
         self.addCleanup(tree.close)
@@ -1322,22 +1355,21 @@ class CaseKeys(unittest.TestCase):
         tool = load_tool()
         absent = tool.ABSENT
 
-        def strict(x):  # equality that tells types apart: 1, True and 1.0; -0.0 and 0.0; list and tuple
-            t = type(x)
+        def strict(x):  # equality that tells types and order apart: 1, True and 1.0; -0.0 and 0.0; list and
+            t = type(x)  # tuple; a dict's insertion order (GPT on 0383ee1, F4)
             if t in (list, tuple):
                 return t.__name__, tuple(strict(v) for v in x)
-            if t in (set, frozenset):
-                return t.__name__, tuple(sorted(repr(strict(v)) for v in x))
             if t is dict:
-                return "dict", tuple(sorted((repr(strict(k)), repr(strict(v))) for k, v in x.items()))
+                return "dict", tuple((strict(k), strict(v)) for k, v in x.items())
             return t.__name__, repr(x)
         here = [("tools/x.py", 3)]
         forged = tool.case_level(here, absent, {})
         msgs = [absent, None, "", "None", "\U0001F600", "x" + forged, ["no-msg"], -0.0, 0.0, 1, True, 1.0, b"", (),
-                [], {}, set(), frozenset(), "\x00\u2028", complex(1, 2), 10 ** 40]
+                [], {}, {"a": 1, "b": 2}, {"b": 2, "a": 1}, "\x00\u2028", complex(1, 2), 10 ** 40]
         params = [{}, {"x": 1, "y": 2}, {"x=1, y": 2}, {"v": 1}, {"v": "1"}, {"v": True}, {"v": 1.0}, {"v": -0.0},
-                  {"v": 0.0}, {"v": (1,)}, {"v": [1]}, {"v": b"1"}, {"v": None}, {"v": {1: 2}}, {"v": {1, 2}},
-                  {"v": frozenset({1, 2})}, {"v": [(1, [True, {"k": -0.0}])]}, {"\U0001F600": 1}, {"": 1},
+                  {"v": 0.0}, {"v": (1,)}, {"v": [1]}, {"v": b"1"}, {"v": None}, {"v": {1: 2}},
+                  {"v": {"a": 1, "b": 2}}, {"v": {"b": 2, "a": 1}}, {"v": {1: "a", "1": "b"}},
+                  {"v": [(1, [True, {"k": -0.0}])]}, {"\U0001F600": 1}, {"": 1},
                   {" @": 1}, {'a"b': 1}, {"v": "\U0001F600"}, {"v": {"\U0001F600": b"\xff"}}, {"msg": None}]
         chains = [here, [("tools/x.py:3", 1)], [("tools/x.py", 31)], [("tools/x.py", 3), ("tools/y.py", 4)],
                   [("/tmp/\u00fc \U0001F600.py", 1)], None]
@@ -1365,8 +1397,9 @@ class CaseKeys(unittest.TestCase):
         for value in (object(), Path("x"), type("Int", (int,), {})(1), type("Real", (float,), {})(1.0),
                       unittest.TestCase, fixed(), [fixed()], {"k": fixed()}, float("nan"), float("inf"),
                       -float("inf"), complex(float("nan"), 0), (1, float("nan")), {float("inf")},
-                      complex(0, -0.0), complex(-0.0, -0.0), complex(1, -0.0), complex(-0.0, 1)):  # their
-            # reprs read back as another signed zero: equal, never the same value
+                      complex(0, -0.0), complex(-0.0, -0.0), complex(1, -0.0), complex(-0.0, 1),  # their
+                      {1, 2}, frozenset({1, 2}), set(), [frozenset()]):  # reprs read back as another signed
+            # zero; a set's order is not its value's
             with self.assertRaises(tool.Unkeyable, msg=repr(value)):
                 tool.case_level(here, absent, {"v": value})
         loop = []

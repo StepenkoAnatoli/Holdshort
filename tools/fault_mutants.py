@@ -1054,15 +1054,16 @@ class Unkeyable(ValueError):
 
 
 def canonical(value, depth: int = 0):
-    """A JSON-able, type-tagged form of value that two values share only when they are equal and of the same exact
-    type: None, bool, int, float, complex, str, bytes, and tuples, lists, dicts, sets and frozensets of them (sets and
-    dicts in the order of their members' encodings). Every scalar inside must be a literal: ast.literal_eval of its
-    repr gives back an equal value of the same exact type and the same repr (so no nan or infinity, whose reprs
-    distinct values share, and no complex whose repr reads back as another signed zero),
-    and every string inside (a dict's keys too) holds no surrogate code point (U+D800-U+DFFF), so its JSON escapes
-    give it back exactly (a lone surrogate pair and the character it would encode share them; GPT on cc3d645, F2).
-    Anything else (another type or a subclass, whatever its repr; an object whose repr is fixed or is its id; a cycle)
-    raises Unkeyable: never a key (GPT on b484f44, F2). from_canonical() is its inverse."""
+    """A JSON-able, type-tagged form of value that two values share only when they are equal and of the same exact type
+    and in the same order: None, bool, int, float, complex, str, bytes, and tuples, lists and dicts of them (a dict as
+    its items in insertion order, which list(d) and a test's assertions see; GPT on 0383ee1, F4). A set or a frozenset
+    is refused: its iteration order is not determined by its value. Every scalar inside must be a literal:
+    ast.literal_eval of its repr gives back an equal value of the same exact type and the same repr (so no nan or
+    infinity, whose reprs distinct values share, and no complex whose repr reads back as another signed zero), and every
+    string inside (a dict's keys too) holds no surrogate code point (U+D800-U+DFFF), so its JSON escapes give it back
+    exactly (a lone surrogate pair and the character it would encode share them; GPT on cc3d645, F2). Anything else
+    (another type or a subclass, whatever its repr; an object whose repr is fixed or is its id; a cycle) raises
+    Unkeyable: never a key (GPT on b484f44, F2). from_canonical() is its inverse."""
     if depth > 32:
         raise Unkeyable("nested too deep, or a cycle")
     t = type(value)
@@ -1087,11 +1088,8 @@ def canonical(value, depth: int = 0):
         return ["bytes", value.hex()]
     if t in (tuple, list):
         return [t.__name__, [canonical(v, depth + 1) for v in value]]
-    if t in (set, frozenset):
-        return [t.__name__, sorted((canonical(v, depth + 1) for v in value), key=_dumps)]
     if t is dict:
-        return ["dict", sorted(([canonical(k, depth + 1), canonical(v, depth + 1)] for k, v in value.items()),
-                               key=_dumps)]
+        return ["dict", [[canonical(k, depth + 1), canonical(v, depth + 1)] for k, v in value.items()]]
     raise Unkeyable(f"a {t.__module__}.{t.__qualname__} value has no canonical form")
 
 
@@ -1119,9 +1117,8 @@ def from_canonical(form):
         return ast.literal_eval(form[1])
     if tag == "bytes":
         return bytes.fromhex(form[1])
-    if tag in ("tuple", "list", "set", "frozenset"):
-        return {"tuple": tuple, "list": list, "set": set, "frozenset": frozenset}[tag](
-            from_canonical(v) for v in form[1])
+    if tag in ("tuple", "list"):
+        return {"tuple": tuple, "list": list}[tag](from_canonical(v) for v in form[1])
     if tag == "dict":
         return {from_canonical(k): from_canonical(v) for k, v in form[1]}
     raise ValueError(f"not a canonical form: {tag!r}")
