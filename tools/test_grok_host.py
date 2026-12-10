@@ -1607,6 +1607,7 @@ class IncompleteMock(Dispatch):
         import threading
         spec = {"finish": finish, "model": model, "choice": choice, "extra": extra}
         faulty = (finish, model, choice, extra) != ("stop", None, None, None)
+        requests, lock = [], threading.Lock()  # the request log: one identity per POST, shared with its emission
 
         def shaped(reply):
             one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
@@ -1625,7 +1626,10 @@ class IncompleteMock(Dispatch):
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
-                self.declared = spec  # no-act: the scenario declared for this request
+                with lock:
+                    n = len(requests)
+                    requests.append(n)  # no-act: the request log
+                self.declared = {**spec, "request": n}  # no-act: the scenario declared for this request, by identity
                 valid = {"mock": True, "model": req.get("model"), "choices": [
                     {"finish_reason": "stop", "message": {"content": "MOCK cut"}}]}
                 if faulty:
@@ -1634,6 +1638,7 @@ class IncompleteMock(Dispatch):
                     self.reply(valid)  # no-act: the valid reply of a fault-free run
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.requests = requests  # site incomplete_mock/request-log owned
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
         self.__dict__.setdefault("_served", []).append(srv)
@@ -1645,7 +1650,19 @@ class IncompleteMock(Dispatch):
         out = super().dispatch(*a, **k)
         served, self._served = self.__dict__.get("_served", []), []  # each server is checked once, after its dispatch
         for srv in served:
-            for declared, raw, _ in getattr(srv, "emitted", []):
+            # every request the server logged has its emission, by identity (#185 round 21, F1): a response is recorded
+            # when its handler finishes, which may come after the dispatch returned, so wait for it, boundedly
+            deadline = time.monotonic() + 10
+            while True:
+                emitted = list(getattr(srv, "emitted", []))
+                got = sorted(d["request"] for d, _, _ in emitted)
+                if got == list(range(len(srv.requests))) or time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            if got != list(range(len(srv.requests))):
+                raise AssertionError(f"the test server logged requests {list(range(len(srv.requests)))} but emitted "
+                                     f"responses for {got}")
+            for declared, raw, _ in emitted:
                 problem = incomplete_emission_problem(declared, raw)
                 if problem:
                     raise AssertionError(f"the test server's response for {declared!r}: {problem}")

@@ -38,11 +38,11 @@ ROWS = [  # id, class, method holding the act, tests to run, act, mutant (marker
  ("A1 budget refusal", C[0], "test_a_child_that_refuses_before_any_request_closes_and_releases",
   ["test_a_child_that_refuses_before_any_request_closes_and_releases"],
   'self._raising(\n                "budget refusal", lambda: OR.BudgetError("worst case over the allowance"))',
-  '(lambda real: lambda *a, **k: (self.fire("budget refusal"), real(*a, **k))[1])(OR.reserve)'),
+  '(lambda real: lambda *a, **k: (self.fire("budget refusal"), real(*a, **k))[1])(OR.reserve)', "budget refusal"),
  ("A2 recheck refusal", C[0], "test_a_child_that_refuses_before_any_request_closes_and_releases",
   ["test_a_child_that_refuses_before_any_request_closes_and_releases"],
   'self._raising(\n                "recheck refusal", lambda: OR.RecheckRefused("Gate 3 failed at the real time; nothing sent"))',
-  '(lambda real: lambda *a, **k: (self.fire("recheck refusal"), real(*a, **k))[1])(OR.chat)'),
+  '(lambda real: lambda *a, **k: (self.fire("recheck refusal"), real(*a, **k))[1])(OR.chat)', "recheck refusal"),
  ("A3 publication failure", C[0], "test_a_publication_failure_is_resolved_never_repaired",
   ["test_a_publication_failure_is_resolved_never_repaired"],
   'setattr(D, "_publish_bundle", unpublished)',
@@ -113,7 +113,7 @@ def reply_rows():
     blocking = next(a for a in classes[C[0]].body if isinstance(a, ast.Assign) and getattr(a.targets[0], "id", None) == "BLOCKING")
     for elt in blocking.value.elts:
         rows.append((f"R {elt.elts[0].value}", C[0], None, ["test_an_ambiguous_real_reply_records_nothing_and_blocks_the_task"],
-                     ast.get_source_segment(text, elt.elts[1]), "lambda s: Recorder(payload=reply())"))
+                     ast.get_source_segment(text, elt.elts[1]), "lambda s: Recorder(payload=reply())", elt.elts[0].value))
     methods = {f.name: f for f in classes["Coord27_RealGapsOfBd4bff0"].body if isinstance(f, ast.FunctionDef)}
     for method, valid in (("test_f1_a_message_with_an_error_or_another_role_blocks", '{"role": "assistant", "content": "x"}'),
                           # valid, and not the control's bytes: the precondition raw != good still holds, so the
@@ -124,7 +124,7 @@ def reply_rows():
         loop = next(n for n in ast.walk(methods[method]) if isinstance(n, ast.For))
         for elt in loop.iter.elts:
             rows.append((f"R {elt.elts[0].value}", "Coord27_RealGapsOfBd4bff0", method, [method],
-                         ast.get_source_segment(text, elt.elts[1]), valid))
+                         ast.get_source_segment(text, elt.elts[1]), valid, elt.elts[0].value))
     return rows
 
 
@@ -168,11 +168,33 @@ for tid in ids:
         out["unmatched"].append(tid)
         continue
     suite.addTest(loaded)
-result = unittest.TestResult()
+# every case keyed by its full unittest id and, for a subTest, its index within this invocation of the test (#185
+# round 21, F4: a description alone can repeat); two subtests of one test with one description are a duplicate,
+# reported, never merged
+class Keyed(unittest.TestResult):
+
+    def __init__(self):
+        super().__init__()
+        self.cases, self.index = [], {}
+
+    def addSubTest(self, test, subtest, err):
+        tid = test.id()
+        i = self.index[tid] = self.index.get(tid, -1) + 1
+        kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
+        self.cases.append([tid, i, subtest._subDescription(), kind])
+        super().addSubTest(test, subtest, err)
+
+
+result = Keyed()
 suite.run(result)
 out["run"], out["skipped"] = result.testsRun, len(result.skipped)
 out["failures"] = [[t.id(), "AssertionError"] for t, _ in result.failures]
 out["errors"] = [[t.id(), tb.strip().splitlines()[-1][:120]] for t, tb in result.errors]
+out["cases"] = result.cases
+seen = {}
+for tid, i, desc, kind in result.cases:
+    seen.setdefault((tid, desc), []).append(i)
+out["duplicates"] = [[tid, desc, ix] for (tid, desc), ix in seen.items() if len(ix) > 1]
 print("RESULT " + json.dumps(out))
 """
 
@@ -197,6 +219,8 @@ def run(path, cls, tests):
         return None, f"ran {res['run']} of {len(ids)}, {res['skipped']} skipped"
     if res["errors"]:
         return None, f"errors, not assertions: {res['errors']}"
+    if res["duplicates"]:
+        return None, f"subtests sharing one description in one test: {res['duplicates']}"
     return res, None
 
 
@@ -230,7 +254,9 @@ if sys.argv[1:]:  # only the rows whose id starts with one of the arguments
     ROWS = [r for r in ROWS if any(r[0].startswith(a) for a in sys.argv[1:])]
 src = open(SRC).read()
 bad = 0
-for rid, cls, where, tests, act, mutant in ROWS:
+for row in ROWS:
+    rid, cls, where, tests, act, mutant = row[:6]
+    expect = row[6] if len(row) > 6 else None  # the case the mutant must fail, by its subtest description
     base, why = run(SRC, cls, tests)
     if why or base["failures"]:
         print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
@@ -252,6 +278,9 @@ for rid, cls, where, tests, act, mutant in ROWS:
         bad += 1
     elif not res["failures"]:
         print(f"GREEN   {rid}: every named test passed with the act removed")
+        bad += 1
+    elif expect is not None and not any(k == "fail" and expect in d for _, _, d, k in res["cases"]):
+        print(f"GREEN   {rid}: its own case ({expect!r}) passed; only others failed")
         bad += 1
     else:
         print(f"RED     {rid}: {len(res['failures'])} assertion failure(s) in {len(tests)} test(s)")
