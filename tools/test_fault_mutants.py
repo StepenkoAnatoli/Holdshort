@@ -209,6 +209,77 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on eb84b1a, F2, exactly: the mock module bound to another name, then patched through it.
+MODULE_ALIAS = '''
+import unittest
+import unittest.mock as m
+alias = m
+class State:
+    flag = False
+class T(unittest.TestCase):
+    def test_one(self):
+        with alias.patch.object(State, "flag", True):
+            self.assertTrue(State.flag)
+'''
+
+# Every other way to let a watched module, builtin or namespace escape (GPT on eb84b1a, F2): each EXPECT line is a
+# problem, either a site found through the alias or a refusal; the reads at the end are not.
+ESCAPES = '''
+import builtins
+import sys
+import unittest
+from builtins import vars as namespace
+from unittest import mock
+
+
+class State:
+    flag = False
+
+
+class T(unittest.TestCase):
+    def test_namespace_bound(self):
+        ns = vars(State)  # EXPECT
+        ns["flag"] = True
+
+    def test_namespace_builtin_alias(self):
+        namespace(State)["flag"] = True  # EXPECT
+
+    def test_namespace_through_the_module(self):
+        builtins.vars(State)["flag"] = True  # EXPECT
+
+    def test_dict_bound(self):
+        d = State.__dict__  # EXPECT
+        self.assertIn("flag", d)
+
+    def test_getattr_dict(self):
+        getattr(State, "__dict__")["flag"] = True  # EXPECT
+
+    def test_sys_modules_bound(self):
+        mods = sys.modules  # EXPECT
+        self.assertIn("sys", mods)
+
+    def test_container_alias(self):
+        u = unittest  # EXPECT
+        self.assertIsNotNone(u.mock)
+
+    def test_stored(self):
+        self.m = mock  # EXPECT
+
+    def test_passed(self):
+        self.assertIsNotNone(getattr(mock, "patch"))  # EXPECT
+
+    def test_builtin_alias(self):
+        v = vars  # EXPECT
+        self.assertIsNotNone(v)
+
+    def test_reads(self):
+        self.assertTrue("flag" in vars(State))
+        self.assertEqual(sorted(k for k in vars(State) if k == "flag"), ["flag"])
+        self.assertTrue(hasattr(sys, "modules"))
+        self.assertIsNotNone(sys.modules.get("sys"))
+'''
+
+
 class Tree:
     def __init__(self, suites: dict[str, str]):
         self.dir = Path(tempfile.mkdtemp(prefix="fault-mutants-fixture-"))
@@ -321,7 +392,8 @@ class CaseKeys(unittest.TestCase):
 class Inventory(unittest.TestCase):
     """GPT on 62999b9, F2: the inventory recognised patch calls by their exact spelling, so an aliased patch was
     neither a site nor a root for its replacements. Sites are now found by what names resolve to, any attribute
-    rebinding is one, and a form the inventory cannot follow is an error."""
+    rebinding is one, and a form the inventory cannot follow is an error. GPT on eb84b1a, F2: an alias of the mock
+    module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes."""
 
     def test_every_form_of_taking_control_is_a_site_or_an_error(self):
         tree = Tree({"fx_inventory.py": ALIASED})
@@ -331,6 +403,25 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
         got = {int(line.split(":")[1]) for line in problems}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_a_watched_module_bound_to_another_name_is_refused(self):
+        tree = Tree({"fx_module_alias.py": MODULE_ALIAS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual([int(line.split(":")[1]) for line in problems], [at(MODULE_ALIAS, "alias = m")], p.stdout)
+        self.assertIn("used as a value", problems[0])
+        self.assertEqual(p.returncode, 1)
+
+    def test_every_escape_of_a_watched_name_or_namespace_is_a_site_or_an_error(self):
+        tree = Tree({"fx_escapes.py": ESCAPES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_escapes.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
         self.assertEqual(p.returncode, 1)
 

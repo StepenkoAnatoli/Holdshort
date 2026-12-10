@@ -77,6 +77,14 @@ NOT_A_REBINDING = {"unittest.mock.patch.stopall"}  # unittest.mock.patch.* that 
 # a call whose name looks like patching but resolves to no API above: a site all the same (marked, its removal given)
 PATCH_LIKE = re.compile(r"(?i)(?:^|_)(?:monkey)?patch(?:es|er|ers|ed|ing)?(?:_|$)")
 NAMESPACE_MUTATORS = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
+# the builtins whose result is a namespace, and what may consume one without the inventory losing it
+# (GPT on eb84b1a, F2)
+NAMESPACE_FUNCS = {"vars", "globals", "locals", "builtins.vars", "builtins.globals", "builtins.locals"}
+GETATTR = {"getattr", "builtins.getattr"}
+NAMESPACE_READERS = {"len", "sorted", "list", "dict", "set", "tuple", "frozenset", "iter", "repr", "str", "bool", "any",
+                     "all", "sum"}
+# modules that hold the patch API, the rebinding builtins or the namespaces: never a value either
+CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
 # calls that only read, record or build values: never an act inside a replacement
 PURE = {"append", "extend", "add", "set", "observed", "fired", "len", "str", "int", "repr", "sorted", "list", "dict",
         "tuple", "isinstance", "getattr", "hasattr", "Path", "loads", "dumps", "read_bytes", "read_text", "exists",
@@ -240,21 +248,35 @@ def _parents(tree: ast.AST) -> dict[int, ast.AST]:
 
 
 def _is_namespace(expr: ast.AST, names: Names) -> bool:
-    """An object whose items are attributes or modules: x.__dict__, vars(...), globals(), sys.modules, builtins'."""
+    """An object whose items are attributes or modules: x.__dict__, vars(...), globals(), locals(), getattr(x,
+    "__dict__"), sys.modules, builtins' (the builtins resolved through the module's imports, under any alias)."""
     if isinstance(expr, ast.Attribute) and expr.attr in ("__dict__", "__builtins__"):
         return True
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in ("vars", "globals",
-                                                                                        "locals"):
-        return True
+    if isinstance(expr, ast.Call):
+        meaning = names.resolve(expr.func)
+        if meaning in NAMESPACE_FUNCS:
+            return True
+        if (meaning in GETATTR and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
+                and expr.args[1].value in ("__dict__", "__builtins__")):
+            return True
     return names.resolve(expr) in ("sys.modules", "builtins.__dict__")
+
+
+def _watched(meaning: str | None) -> bool:
+    """A name that must never be a value: the patch API (any member), the rebinding builtins, the namespace builtins,
+    getattr, and the modules that hold them."""
+    return bool(meaning) and (meaning in CONTAINERS or meaning.startswith("unittest.mock.patch")
+                              or meaning in REBIND_CALLS or meaning in NAMESPACE_FUNCS or meaning in GETATTR)
 
 
 def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST]):
     """(node, line, what, replacement expressions) for every place in tree where a test takes control: a call of the
     patch API (any alias), of a rebinding builtin or of anything named like patching; an attribute bound or deleted
     (outside a method's own self or cls: any statement, loop or with target, at any level); an item of a namespace
-    set, deleted or updated. Everything this cannot follow (the patch API or a rebinding builtin used as a value)
-    is an error, so nothing can take control unseen (GPT on 62999b9, F2)."""
+    set, deleted or updated. Everything this cannot follow is an error, so nothing can take control unseen (GPT on
+    62999b9, F2; on eb84b1a, F2): the patch API, a rebinding or namespace builtin, getattr, or a module holding them
+    (unittest, unittest.mock, builtins, sys) used as a value (an alias by assignment, an argument, a stored value);
+    a namespace bound to a name or passed on, rather than read or changed in place."""
     out, errors = [], []
 
     def enclosing_function(node):
@@ -262,6 +284,18 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         while p is not None and not isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             p = parents.get(id(p))
         return p
+
+    def shadowed(node):
+        """A bare name that is a parameter of an enclosing function: not the builtin or module it would name."""
+        if not isinstance(node, ast.Name):
+            return False
+        fn = enclosing_function(node)
+        while fn is not None:
+            a = fn.args
+            if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
+                return True
+            fn = enclosing_function(fn)
+        return False
 
     def owned_self(node):
         if not (isinstance(node, ast.Name) and node.id in ("self", "cls")):
@@ -296,7 +330,10 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 continue  # part of a longer name, judged as that name
             if isinstance(parent, ast.Call) and parent.func is node:
                 continue
-            if meaning in PATCH_API or meaning in REBIND_CALLS:
+            if (isinstance(parent, ast.Call) and any(a is node for a in parent.args)
+                    and (names.resolve(parent.func) in PATCH_API | REBIND_CALLS | {"hasattr", "builtins.hasattr"})):
+                continue  # the target of a site the inventory sees, or a presence test
+            if _watched(meaning) and not shadowed(node):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -314,6 +351,22 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 value = stmt.value if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
                 out.append((node, node.lineno, "namespace " + ast.unparse(node),
                             [value] if value is not None else []))
+    for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
+        if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names):
+            continue
+        if isinstance(node, ast.Call) and shadowed(node.func):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, (ast.Attribute, ast.Subscript)) and parent.value is node:
+            continue  # its method (a mutator is a site above) or its item (set or deleted: a site above)
+        if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
+            continue  # its keys
+        if isinstance(parent, ast.Compare) and any(c is node for c in parent.comparators):
+            continue  # a membership test
+        if isinstance(parent, ast.Call) and parent.func is not node and names.resolve(parent.func) in NAMESPACE_READERS:
+            continue  # read by a builtin that returns a copy or a value
+        errors.append((node.lineno, f"a namespace ({ast.unparse(node)[:60]}) escapes into a "
+                                    f"{type(parent).__name__}: the inventory cannot follow it"))
     return out, errors + names.errors
 
 
