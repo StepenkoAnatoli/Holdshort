@@ -528,10 +528,10 @@ class Resolver:
             if (call.keywords or len(call.args) != len(a.args)
                     or any(isinstance(x, ast.Starred) for x in call.args)):
                 return None
-            values = self.value(call.args[index], depth)
-            if values is None:
+            given = [self.value(x, depth) for x in call.args]  # every argument, not only this parameter's
+            if any(v is None for v in given):  # (GPT on 56f2d59, F2)
                 return None
-            out |= values
+            out |= given[index]
         return frozenset(out)
 
 

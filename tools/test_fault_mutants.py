@@ -1088,11 +1088,45 @@ def conformance_cases():
             prelude = "G = F.upper()\n" if (form, case) == ("module name", "part") else ""
             out.append((form, case, source(expr, body, params, call, prelude), False))
     out.append(("plain parameter", "accepted", source("p", params="p", call="(F)"), True))
+    out.append(("plain parameter", "two constants", source("p", params="p, q", call='(F, "x")'), True))
+    out.append(("plain parameter", "sibling local", source("p", params="p, q", call=None)
+                + "\n\ndef caller():\n    v = F\n    probe(F, v)\n", False))
+    out.append(("plain parameter", "sibling call", source("p", params="p, q", call="(F, D.upper())"), False))
     out.append(("__file__", "module", source("__file__", prelude="__file__ = F\n"), False))
     out.append(("__file__", "global", source("__file__", body="global __file__"), False))
     out.append(("pathlib path", "module", source("str(Path(F))", prelude="Path = pathlib.PurePath\n"), False))
     out.append(("module name", "twice", source("F", prelude='F = "/usr/lib/python3/json/decoder.py"\n'), False))
     return out
+
+
+# GPT on 56f2d59, F2, exactly: a helper whose first parameter is an import name, called with the unrelated "json"
+# and a caller-local as its second argument: refused, since every argument of every call must be an accepted form;
+# its two-constant control is not a problem.
+PARAM_SIBLING = '''
+import unittest
+from importlib import import_module
+
+
+def load(name, other):
+    return import_module(name)  # EXPECT
+
+
+def control(name, other):
+    return import_module(name)
+
+
+def caller():
+    local = "x"
+    load("json", local)
+
+
+control("json", "y")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(caller)
+'''
 
 
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
@@ -1712,6 +1746,15 @@ class Inventory(unittest.TestCase):
                     self.assertIn(form, used, source)
                 else:
                     self.assertEqual(sorted({n for n, _ in errors}), loads, source)
+
+    def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
+        tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_param_sibling.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_is_resolved_only_when_its_binding_is_plain(self):
         tree = Tree({"fx_binding.py": BINDING})

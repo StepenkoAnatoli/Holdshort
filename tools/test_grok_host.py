@@ -2072,7 +2072,7 @@ class GPTReviewBfd78ba(Dispatch):
         for label, (file, edit, expect) in self.breakages().items():
             with self.subTest(label):
                 self.ledger = self.dir / f"g1b-{label}-ledger.txt"  # one job per task id and ledger (Job identity)
-                D = _load(DISPATCH, f"grok_dispatch_gpt_bfd_g1b_{label.replace('-', '_')}")
+                D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1b")
                 real, captured = D._load, {}
 
                 def load_capturing(name, f):
@@ -2287,7 +2287,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         import contextlib
         import io
         from unittest import mock
-        D = _load(DISPATCH, f"grok_dispatch_gpt_9d8_{label.replace('-', '_')}")
+        D = _load(DISPATCH, "grok_dispatch_gpt_9d8")
         real, captured = D._load, {}
 
         def load_capturing(name, f):
@@ -2375,7 +2375,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
             with self.subTest(label):
                 # a ledger of its own: a reservation never issued blocks its task id (dispatch Job identity)
                 self.ledger = self.dir / f"f2a-{label}-ledger.txt"
-                D = _load(DISPATCH, f"grok_dispatch_gpt_9d8_f2a_{label}")
+                D = _load(DISPATCH, "grok_dispatch_gpt_9d8_f2a")
                 b = json.loads((self.fix / "brief-general.json").read_text())
                 b["objective"] += f" (f2a-{label})"
                 brief = self.write(f"f2a-{label}.json", b)
@@ -2527,7 +2527,7 @@ class GPTReview7e9564d(GPTReview9d89e01):
         }
         for label, (content, bounds, expect) in cases.items():
             with self.subTest(label):
-                D = _load(DISPATCH, f"grok_dispatch_gpt_7e9_l2_{label.replace('-', '_')}")
+                D = _load(DISPATCH, "grok_dispatch_gpt_7e9_l2")
                 ledger = self.dir / f"ledger-{label}.txt"
                 ledger.write_bytes(content)
                 patches = []
@@ -2556,7 +2556,7 @@ class GPTReview7e9564d(GPTReview9d89e01):
     def parent_with_child_record(self, label: str, name: str, data: bytes, rc: int):
         """Run the parent; its supervise() writes `name` (0600) into the private directory and returns rc."""
         from unittest import mock
-        D = _load(DISPATCH, f"grok_dispatch_gpt_7e9_{label}")
+        D = _load(DISPATCH, "grok_dispatch_gpt_7e9")
         real = D._load
 
         def load(name_, f):
@@ -4313,7 +4313,7 @@ sys.exit(d.main(sys.argv[1:]))
         for when, sends in (("after", 0), ("before", 1)):
             with self.subTest(killed=when):
                 self.ledger = self.dir / f"q25-{when}-ledger.txt"
-                D = _load(DISPATCH, f"grok_dispatch_c55_q25_{when}")
+                D = _load(DISPATCH, "grok_dispatch_c55_q25")
                 real = D._load
 
                 def load(name, f, when=when):
@@ -4865,7 +4865,7 @@ sys.exit(rc)
         log, raised, exits = self.dir / "fired.log", self.dir / "raised.log", self.dir / f"{label}-exits.log"
         for f in (log, raised, exits):
             f.unlink(missing_ok=True)
-        D = _load(DISPATCH, f"grok_dispatch_matrix_{label.replace('-', '_')}")
+        D = _load(DISPATCH, "grok_dispatch_matrix")
         real = D._load
 
         def load(name, f):
@@ -5466,7 +5466,7 @@ sys.exit(d.main(rest))
             with self.subTest(closure=fault.__name__):
                 self.ledger = self.dir / f"q44-closure-{n}-ledger.txt"
                 first, policy = self.repair_decision(brief, f"q44-closure-{n}")
-                D = _load(DISPATCH, f"grok_dispatch_q44_closure_{n}")
+                D = _load(DISPATCH, "grok_dispatch_q44_closure")
                 real = D._append_line
                 real_load = D._load
                 args = ["--brief", str(brief), "--policy", str(policy), "--decision", str(first), "--base-url", url,
@@ -5989,7 +5989,7 @@ sys.exit(d.main(rest))
                 self.ledger = self.dir / f"q57-{n}-ledger.txt"
                 auth_ledger = self.ledger.with_name(self.ledger.name + ".auth")
                 first, policy = self.repair_decision(brief, f"q57-{n}")
-                D = _load(DISPATCH, f"grok_dispatch_q57_{n}")
+                D = _load(DISPATCH, "grok_dispatch_q57")
                 real_load = D._load
                 seen = {}
 
@@ -6042,7 +6042,7 @@ sys.exit(d.main(rest))
     def two_handoffs(self, label: str):
         """(D, auths, decs, briefs): two issued hand-offs, a (general-task) and b (read-only-task), for two task ids in
         one ledger pair (self.ledger)."""
-        D = _load(DISPATCH, f"grok_dispatch_{label}")
+        D = _load(DISPATCH, "grok_dispatch")
         base = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
         briefs, decs, auths = {}, {}, {}
         for n in ("a", "b"):
@@ -6154,13 +6154,13 @@ sys.exit(d.main(rest))
                                    "removed, the pair moved aside")):
             with self.subTest(label):
                 self.ledger = self.dir / f"q60-{n}-ledger.txt"
-                b_auth = self.issued_elsewhere(_load(DISPATCH, f"grok_dispatch_q60_b_{n}"), f"q60-{n}-b",
+                b_auth = self.issued_elsewhere(_load(DISPATCH, "grok_dispatch_q60_b"), f"q60-{n}-b",
                                                "read-only-task")
                 b_nonce = json.loads(b_auth.read_bytes())["nonce"]
                 own = self.write(f"q60-{n}-a.json", dict(json.loads(brief.read_text(encoding="utf-8")),
                                                          objective=f"q60 {n}"))
                 decision = self.decision_for(own)
-                D = _load(DISPATCH, f"grok_dispatch_q60_{n}")
+                D = _load(DISPATCH, "grok_dispatch_q60")
                 real_load, real_verify = D._load, D.child_verify
 
                 def verify_then_replace(path):
@@ -6280,7 +6280,7 @@ sys.exit(d.main(rest))
                 b_outcomes = self.ledger_view().outcomes
                 a_brief = self.write(f"q61-{n}-a.json", dict(base, objective=f"q61 {n} a"))
                 a_decision = self.decision_for(a_brief)
-                D = _load(DISPATCH, f"grok_dispatch_q61_{n}")
+                D = _load(DISPATCH, "grok_dispatch_q61")
                 real_load = D._load
 
                 def child_lost(cmd, *a, **k):  # a's child consumes and its delivery is lost; b's files land in a's
