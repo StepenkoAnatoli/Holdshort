@@ -86,6 +86,90 @@ def load_tests(loader, tests, pattern):
 '''
 
 
+# Places a test takes control that a spelling list misses: the patch API under an alias, a rebinding builtin, a
+# namespace item, a deletion, a loop target, a method's self in a nested replacement, a helper named like patching;
+# and what the inventory cannot follow (the API used as a value, a wildcard import). Each line marked EXPECT must be
+# an inventory problem, and no other line (GPT on 62999b9, F2).
+ALIASED = '''
+import os
+import time
+import unittest
+import unittest.mock as um
+from unittest import mock as m2
+from unittest.mock import patch as patcher
+from unittest.mock import *  # EXPECT
+
+
+class Clock:
+    now = staticmethod(time.time)
+
+
+def fake():
+    return 0.0
+
+
+def monkeypatch_clock(cls):
+    cls.now = staticmethod(fake)  # site fx/helper-body act
+
+
+class T(unittest.TestCase):
+    def test_aliased_patch(self):
+        with patcher.object(Clock, "now", fake):  # EXPECT
+            self.assertEqual(Clock.now(), 0.0)
+
+    def test_module_alias(self):
+        with um.patch.object(Clock, "now", fake):  # EXPECT
+            self.assertEqual(Clock.now(), 0.0)
+
+    def test_from_alias(self):
+        with m2.patch.object(Clock, "now", fake):  # EXPECT
+            self.assertEqual(Clock.now(), 0.0)
+
+    def test_marked(self):
+        with patcher.object(Clock, "now", fake):  # site fx/marked act
+            self.assertEqual(Clock.now(), 0.0)
+
+    def test_rebinding_builtin(self):
+        real = Clock.now
+        setattr(Clock, "now", fake)  # EXPECT
+        try:
+            self.assertEqual(Clock.now(), 0.0)
+        finally:
+            setattr(Clock, "now", real)  # EXPECT
+
+    def test_side_effect_is_a_replacement(self):
+        def boom(*a):
+            raise OSError(5, "injected")  # EXPECT
+        with patcher.object(os, "fsync", side_effect=boom):  # site fx/fsync act -> if True:
+            with self.assertRaises(OSError):
+                os.fsync(0)
+
+    def test_the_api_as_a_value(self):
+        p = um.patch.object  # EXPECT
+        self.assertIsNotNone(p)
+
+    def test_namespace_item(self):
+        vars(Clock)["extra"] = 1  # EXPECT
+
+    def test_deletion(self):
+        Clock.extra2 = 1  # EXPECT
+        del Clock.extra2  # EXPECT
+
+    def test_loop_target(self):
+        for Clock.tick in range(2):  # EXPECT
+            pass
+
+    def test_self_in_a_nested_replacement(self):
+        def fake_init(self):
+            self.ready = True  # EXPECT
+        with patcher.object(Clock, "__init__", fake_init):  # site fx/init act
+            self.assertTrue(Clock().ready)
+
+    def test_a_helper_named_like_patching(self):
+        monkeypatch_clock(Clock)  # EXPECT
+'''
+
+
 class Tree:
     def __init__(self, suites: dict[str, str]):
         self.dir = Path(tempfile.mkdtemp(prefix="fault-mutants-fixture-"))
@@ -161,6 +245,30 @@ class CaseKeys(unittest.TestCase):
         self.assertEqual(rows(p.stdout).get("dup/seen", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
         self.assertNotIn("RED\tdup/seen", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
+
+
+class Inventory(unittest.TestCase):
+    """GPT on 62999b9, F2: the inventory recognised patch calls by their exact spelling, so an aliased patch was
+    neither a site nor a root for its replacements. Sites are now found by what names resolve to, any attribute
+    rebinding is one, and a form the inventory cannot follow is an error."""
+
+    def test_every_form_of_taking_control_is_a_site_or_an_error(self):
+        tree = Tree({"fx_inventory.py": ALIASED})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_inventory.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        got = {int(line.split(":")[1]) for line in problems}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_the_host_suites_inventory_is_complete(self):
+        p = subprocess.run([sys.executable, str(TOOL), "--inventory"], cwd=TOOLS.parent, capture_output=True,
+                           text=True, timeout=300,
+                           env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"})
+        self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr)
+        self.assertRegex(p.stdout, r"\n\d+ acts; 0 inventory problems\n")
 
 
 if __name__ == "__main__":

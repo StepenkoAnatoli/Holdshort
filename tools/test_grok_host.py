@@ -114,7 +114,8 @@ class Emitting:
         try:
             super().finish()
         finally:
-            self.server.__dict__.setdefault("emitted", []).append((self.declared, bytes(self._raw), self.held))
+            self.server.__dict__.setdefault(  # site emitted/record owned
+                "emitted", []).append((self.declared, bytes(self._raw), self.held))
 
 
 def parse_http(raw: bytes):
@@ -6119,45 +6120,45 @@ sys.exit(d.main(rest))
         self.assertEqual(self.mock.requests(), [])
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
-    setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
-    setattr(GptRound1, _name, None)
-    setattr(GptRound2, _name, None)
-    setattr(ConsoleSafety, _name, None)
-    setattr(OutputForgingDispatch, _name, None)
-    setattr(BreakTest742, _name, None)
-    setattr(GPTReviewBfd78ba, _name, None)
-    setattr(GPTReview9d89e01, _name, None)
+    setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch; site reshuffle/BreakTest-1 owned
+    setattr(GptRound1, _name, None)  # site reshuffle/GptRound1-1 owned
+    setattr(GptRound2, _name, None)  # site reshuffle/GptRound2-1 owned
+    setattr(ConsoleSafety, _name, None)  # site reshuffle/ConsoleSafety-1 owned
+    setattr(OutputForgingDispatch, _name, None)  # site reshuffle/OutputForgingDispatch-1 owned
+    setattr(BreakTest742, _name, None)  # site reshuffle/BreakTest742-1 owned
+    setattr(GPTReviewBfd78ba, _name, None)  # site reshuffle/GPTReviewBfd78ba-1 owned
+    setattr(GPTReview9d89e01, _name, None)  # site reshuffle/GPTReview9d89e01-1 owned
 for _name in [n for n in vars(GPTReviewBfd78ba) if n.startswith("test_")]:
-    setattr(GPTReview9d89e01, _name, None)
+    setattr(GPTReview9d89e01, _name, None)  # site reshuffle/GPTReview9d89e01-2 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview7e9564d, _name, None)
+        setattr(GPTReview7e9564d, _name, None)  # site reshuffle/GPTReview7e9564d-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview8734a32, _name, None)
+        setattr(GPTReview8734a32, _name, None)  # site reshuffle/GPTReview8734a32-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReviewEb817e9, _name, None)
+        setattr(GPTReviewEb817e9, _name, None)  # site reshuffle/GPTReviewEb817e9-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReviewBde1039, _name, None)
+        setattr(GPTReviewBde1039, _name, None)  # site reshuffle/GPTReviewBde1039-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview6067c87, _name, None)
+        setattr(GPTReview6067c87, _name, None)  # site reshuffle/GPTReview6067c87-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039, GPTReview6067c87):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(BreakTest46fa979, _name, None)
+        setattr(BreakTest46fa979, _name, None)  # site reshuffle/BreakTest46fa979-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(OwnerDecisions46fa979, _name, None)
+        setattr(OwnerDecisions46fa979, _name, None)  # site reshuffle/OwnerDecisions46fa979-1 owned
 
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979, OwnerDecisions46fa979):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview7da420c, _name, None)
+        setattr(GPTReview7da420c, _name, None)  # site reshuffle/GPTReview7da420c-1 owned
 # the loop names go: a module-level name for a test class is a second copy of its tests to the loader (_cls named
 # OwnerDecisions46fa979 last, so its tests ran twice under one id; GPT on 62999b9, F4's duplicate check)
 del _cls, _name

@@ -6,12 +6,19 @@ an exception raised, a process killed, a file written, copied, renamed, replaced
 operation, a substituted value or behaviour that models a failure or a changed observation, or a server's shaping of
 its response. The inventory is built from the places a test takes control, not from a list of spellings:
 
-- control sites: every mock.patch / patch.object call and every replacement of an attribute (in the test files and in
-  the scripted children and parents they run), and every HTTP handler class a test defines. Each carries a marker on
-  its statement: "# site <id> act" (its removal: the real target, derived mechanically, or "-> code"), or one of the
-  exemptions below;
-- acts inside a replacement or a handler: every statement there that raises, or calls anything but a pure read, a
-  record or the real target it replaces, is a candidate; each lies in a marked act ("# act <id> <kind> [-> removal]",
+- control sites, found by what names resolve to through each module's own imports, never by spelling (GPT on
+  62999b9, F2), in the test files and in the scripted children and parents they run: every call of the patch API
+  (unittest.mock.patch, .object, .dict, .multiple, under any alias), of a rebinding builtin (setattr, delattr,
+  object.__setattr__ ...) or of anything named like patching; every attribute bound or deleted (by any statement, loop
+  or with target, at any level), except the self or cls of a method a test class defines; every item of a namespace
+  (__dict__, vars(), globals(), sys.modules) set, deleted or updated; and every HTTP handler class a test defines. The
+  patch API or a rebinding builtin used as a value, a wildcard import of the mock module, or one name bound to it and
+  to something else, is an inventory error: nothing it cannot follow is accepted. Each site carries a marker on its
+  statement: "# site <id> act" (its removal: the real target, derived mechanically, or "-> code"; the inventory fails
+  on a site act whose removal can be neither), or one of the exemptions below;
+- acts inside a replacement or a handler: every statement there (a replacement is any argument a site passes but
+  its target, side_effect and return_value included) that raises, or calls anything but a pure read, a record or the
+  real target it replaces, is a candidate; each lies in a marked act ("# act <id> <kind> [-> removal]",
   or "# act-block ... # act-end" over several lines; a block that holds separately marked acts is "composite") or
   carries "# no-act: <reason>".
 
@@ -36,6 +43,7 @@ import argparse
 import ast
 import concurrent.futures
 import contextlib
+import functools
 import json
 import os
 import re
@@ -58,7 +66,17 @@ END = re.compile(r"#\s*act-end (\S+)\s*$")
 SITE = re.compile(r"site (\S+) (" + "|".join(SITE_CLASSES) + r")(?: -> (.*?))?(?=; site |\s*$)")
 NOACT = re.compile(r"#\s*no-act: \S")
 MARK_IDS = re.compile(r"#\s*(?:act|act-block) (\S+)|site (\S+) act")
-PATCH_FUNCS = ("mock.patch.object", "patch.object", "mock.patch", "patch")
+# The patch API, by what a name resolves to through the file's own imports (import ... as, from ... import ... as),
+# whatever it is called there (GPT on 62999b9, F2). The third-party "mock" package is the same API.
+MOCK_MODULES = {"unittest.mock": "unittest.mock", "mock": "unittest.mock"}
+PATCH_API = {"unittest.mock.patch", "unittest.mock.patch.object", "unittest.mock.patch.dict",
+             "unittest.mock.patch.multiple"}
+REBIND_CALLS = {"setattr", "delattr", "builtins.setattr", "builtins.delattr", "object.__setattr__",
+                "object.__delattr__", "type.__setattr__", "type.__delattr__"}
+NOT_A_REBINDING = {"unittest.mock.patch.stopall"}  # unittest.mock.patch.* that replaces nothing
+# a call whose name looks like patching but resolves to no API above: a site all the same (marked, its removal given)
+PATCH_LIKE = re.compile(r"(?i)(?:^|_)(?:monkey)?patch(?:es|er|ers|ed|ing)?(?:_|$)")
+NAMESPACE_MUTATORS = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 # calls that only read, record or build values: never an act inside a replacement
 PURE = {"append", "extend", "add", "set", "observed", "fired", "len", "str", "int", "repr", "sorted", "list", "dict",
         "tuple", "isinstance", "getattr", "hasattr", "Path", "loads", "dumps", "read_bytes", "read_text", "exists",
@@ -153,31 +171,167 @@ def parse_markers(text: str, file: str) -> list[Act]:
     return out
 
 
-def control_sites(text: str, tree: ast.AST) -> list[tuple[int, str]]:
-    """[(line, what)]: every place a test takes control: a patch call, an attribute replaced inside a function or a
-    script, a handler class."""
-    sites = []
+class Names:
+    """What the names of one module (a test file, or a script it runs) are bound to by its imports, anywhere in it:
+    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. A wildcard import of
+    the mock module, or one name bound both to the patch API (or a rebinding builtin) and to something else, is an
+    error: the inventory cannot follow it."""
+
+    def __init__(self, tree: ast.AST):
+        self.bound: dict[str, set[str]] = {}
+        self.errors: list[tuple[int, str]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.asname:
+                        self._bind(a.asname, self._module(a.name))
+                    else:
+                        top = a.name.split(".")[0]
+                        self._bind(top, self._module(top))
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                for a in node.names:
+                    if a.name == "*":
+                        if self._module(node.module) == "unittest.mock" or node.module == "unittest":
+                            self.errors.append((node.lineno, f"from {node.module} import *"))
+                        continue
+                    self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
+        for name, meanings in self.bound.items():
+            watched = {m for m in meanings if self._watched(m)}
+            if watched and len(meanings) > 1:
+                self.errors.append((0, f"the name {name} is bound to {sorted(meanings)}"))
+
+    @staticmethod
+    def _module(name: str) -> str:
+        for m, canon in MOCK_MODULES.items():
+            if name == m or name.startswith(m + "."):
+                return canon + name[len(m):]
+        return name
+
+    @staticmethod
+    def _watched(meaning: str) -> bool:
+        return meaning == "unittest.mock" or meaning in PATCH_API or meaning in REBIND_CALLS or (
+            meaning.startswith("unittest.mock.patch"))
+
+    def _bind(self, name: str, meaning: str):
+        self.bound.setdefault(name, set()).add(meaning)
+
+    def resolve(self, expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Name):
+            meanings = self.bound.get(expr.id)
+            return next(iter(meanings)) if meanings and len(meanings) == 1 else expr.id
+        if isinstance(expr, ast.Attribute):
+            base = self.resolve(expr.value)
+            return f"{base}.{expr.attr}" if base else None
+        return None
+
+
+def _methods(tree: ast.AST) -> set[int]:
+    """ids of the functions defined directly in a class body: there self and cls are objects of a test's own class."""
+    return {id(f) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for f in c.body
+            if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def _parents(tree: ast.AST) -> dict[int, ast.AST]:
+    out = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and ast.unparse(node.func) in PATCH_FUNCS:
-            sites.append((node.lineno, "patch " + ast.unparse(node)[:80]))
-    for fn in ast.walk(tree):
-        if isinstance(fn, ast.FunctionDef):
-            for node in ast.walk(fn):
-                if isinstance(node, ast.Assign):
-                    for tg in node.targets:
-                        if isinstance(tg, ast.Attribute) and not (isinstance(tg.value, ast.Name)
-                                                                  and tg.value.id in ("self", "cls")):
-                            sites.append((node.lineno, "assign " + ast.unparse(tg)))
+        for child in ast.iter_child_nodes(node):
+            out[id(child)] = node
+    return out
+
+
+def _is_namespace(expr: ast.AST, names: Names) -> bool:
+    """An object whose items are attributes or modules: x.__dict__, vars(...), globals(), sys.modules, builtins'."""
+    if isinstance(expr, ast.Attribute) and expr.attr in ("__dict__", "__builtins__"):
+        return True
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in ("vars", "globals",
+                                                                                        "locals"):
+        return True
+    return names.resolve(expr) in ("sys.modules", "builtins.__dict__")
+
+
+def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST]):
+    """(node, line, what, replacement expressions) for every place in tree where a test takes control: a call of the
+    patch API (any alias), of a rebinding builtin or of anything named like patching; an attribute bound or deleted
+    (outside a method's own self or cls: any statement, loop or with target, at any level); an item of a namespace
+    set, deleted or updated. Everything this cannot follow (the patch API or a rebinding builtin used as a value)
+    is an error, so nothing can take control unseen (GPT on 62999b9, F2)."""
+    out, errors = [], []
+
+    def enclosing_function(node):
+        p = parents.get(id(node))
+        while p is not None and not isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            p = parents.get(id(p))
+        return p
+
+    def owned_self(node):
+        if not (isinstance(node, ast.Name) and node.id in ("self", "cls")):
+            return False
+        fn = enclosing_function(node)
+        return fn is not None and id(fn) in methods
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            meaning = names.resolve(node.func)
+            last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            if meaning in PATCH_API:
+                lead = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2, "unittest.mock.patch.dict": 1,
+                        "unittest.mock.patch.multiple": 1}[meaning]
+                out.append((node, node.lineno, "patch " + ast.unparse(node)[:80],
+                            node.args[lead:] + [k.value for k in node.keywords]))
+            elif meaning in REBIND_CALLS:
+                out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
+            elif meaning and meaning.startswith("unittest.mock.patch") and meaning not in NOT_A_REBINDING:
+                errors.append((node.lineno, f"an unrecognised form of the patch API: {ast.unparse(node.func)}"))
+            elif PATCH_LIKE.search(last or ""):
+                out.append((node, node.lineno, "patch-like " + ast.unparse(node)[:80],
+                            node.args + [k.value for k in node.keywords]))
+            elif (isinstance(node.func, ast.Attribute) and node.func.attr in NAMESPACE_MUTATORS
+                  and _is_namespace(node.func.value, names)):
+                out.append((node, node.lineno, "namespace " + ast.unparse(node)[:80],
+                            node.args + [k.value for k in node.keywords]))
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            meaning = names.resolve(node)
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                continue  # part of a longer name, judged as that name
+            if isinstance(parent, ast.Call) and parent.func is node:
+                continue
+            if meaning in PATCH_API or meaning in REBIND_CALLS:
+                errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
+                                            "inventory cannot follow it"))
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if owned_self(node.value):
+                continue
+            stmt = parents.get(id(node))
+            while stmt is not None and not isinstance(stmt, ast.stmt):
+                stmt = parents.get(id(stmt))
+            value = stmt.value if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
+            out.append((node, node.lineno, ("delete " if isinstance(node.ctx, ast.Del) else "assign ")
+                        + ast.unparse(node), [value] if value is not None else []))
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if _is_namespace(node.value, names):
+                stmt = parents.get(id(node))
+                value = stmt.value if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
+                out.append((node, node.lineno, "namespace " + ast.unparse(node),
+                            [value] if value is not None else []))
+    return out, errors + names.errors
+
+
+def control_sites(text: str, tree: ast.AST) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
+    script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed."""
+    sites, errors = [], []
+    found, errs = site_nodes(tree, Names(tree), _methods(tree), _parents(tree))
+    sites += [(n, what) for _, n, what, _ in found]
+    errors += errs
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     for first, _, code, stree in scripts(text, tree):
-        for node in ast.walk(stree):
-            if isinstance(node, ast.Assign):
-                for tg in node.targets:
-                    if isinstance(tg, ast.Attribute) and isinstance(tg.value, ast.Name) and tg.value.id in ("d", "m"):
-                        sites.append((first + node.lineno - 1, "script assign " + ast.unparse(tg)))
-    return sorted(set(sites))
+        found, errs = site_nodes(stree, Names(stree), _methods(stree), _parents(stree))
+        sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
+        errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
+    return sorted(set(sites)), sorted(set(errors))
 
 
 def _call_name(call: ast.Call) -> str:
@@ -198,27 +352,17 @@ def _is_candidate(stmt: ast.stmt) -> bool:
     return False
 
 
-def _site_exprs(scope: ast.AST):
-    """The replacement expressions of the control sites in scope: a patch call's new value, a replaced attribute's."""
-    for node in ast.walk(scope):
-        if isinstance(node, ast.Call) and ast.unparse(node.func) in PATCH_FUNCS:
-            if len(node.args) > 2:
-                yield node.args[2]
-            yield from (k.value for k in node.keywords if k.arg == "new")
-        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Attribute) and not (
-                isinstance(t.value, ast.Name) and t.value.id in ("self", "cls")) for t in node.targets):
-            yield node.value
-
-
-def replacements(scope: ast.AST) -> list[ast.AST]:
-    """The functions and lambdas a control site in scope puts in place of the real target, and every local function
-    they call by name, transitively."""
+def replacements(scope: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST]) -> list[ast.AST]:
+    """The functions and lambdas a control site in scope puts in place of the real target (any argument of a patch
+    call but its target, side_effect and return_value included; a rebinding's value; an assigned value), and every
+    local function they call by name, transitively."""
     defs: dict[str, list[ast.FunctionDef]] = {}
     for node in ast.walk(scope):
         if isinstance(node, ast.FunctionDef) and node is not scope:
             defs.setdefault(node.name, []).append(node)
     found, todo = [], []
-    for expr in _site_exprs(scope):
+    sites, _ = site_nodes(scope, names, methods, parents)
+    for expr in (e for _, _, _, exprs in sites for e in exprs):
         for node in ast.walk(expr):
             if isinstance(node, ast.Name) and node.id in defs:
                 todo += defs[node.id]
@@ -258,14 +402,15 @@ def candidates(text: str, tree: ast.AST) -> set[int]:
                     continue
                 if _is_candidate(stmt):
                     found.add(stmt.lineno + offset)
+    names, methods, parents = Names(tree), _methods(tree), _parents(tree)
     for outer in ast.walk(tree):
         if isinstance(outer, ast.FunctionDef):
-            scan(replacements(outer))
+            scan(replacements(outer, names, methods, parents))
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             scan([m for m in node.body if isinstance(m, ast.FunctionDef)])
     for first, _, code, stree in scripts(text, tree):
-        scan(replacements(stree), first - 1)
+        scan(replacements(stree, Names(stree), _methods(stree), _parents(stree)), first - 1)
     return found
 
 
@@ -298,7 +443,9 @@ def inventory():
             if a.kind == "composite" and not inner:
                 problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
         covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
-        for n, what in control_sites(text, tree):
+        sites, errors = control_sites(text, tree)
+        problems += [f"{rel}:{n}: {e}" for n, e in errors]
+        for n, what in sites:
             head = heads.get(n, (n, n))
             text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
             if not re.search(r"site \S+ (" + "|".join(SITE_CLASSES) + ")", text_span):
@@ -308,6 +455,12 @@ def inventory():
             text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
             if n not in covered and not NOACT.search(text_span) and not re.search(r"site \S+ \w+", text_span):
                 problems.append(f"{rel}:{n}: unmarked candidate: {lines[n - 1].strip()[:100]}")
+        for a in found:  # every site act has a removal: derived from its site, or given
+            if a.site:
+                try:
+                    mutate(text, a)
+                except SystemExit as e:
+                    problems.append(str(e))
         all_acts += found
     return all_acts, problems
 
@@ -537,6 +690,19 @@ def _statement_span(text: str, line: int) -> tuple[int, int]:
     return line, line
 
 
+@functools.lru_cache(maxsize=4)
+def _analysis(text: str):
+    """(names, statement heads, sites) of the file, and of each script in it ([(first, last, ...)]), lines absolute."""
+    tree = ast.parse(text)
+    sites, _ = site_nodes(tree, Names(tree), _methods(tree), _parents(tree))
+    out = [(1, len(text.split("\n")), Names(tree), statement_heads(tree), sites)]
+    for first, last, code, stree in scripts(text, tree):
+        ssites, _ = site_nodes(stree, Names(stree), _methods(stree), _parents(stree))
+        out.insert(0, (first, last, Names(stree), statement_heads(stree, first - 1),
+                       [(n, line + first - 1, what, exprs) for n, line, what, exprs in ssites]))
+    return out
+
+
 def mutate(text: str, act: Act) -> str:
     lines = text.split("\n")
     first = lines[act.first - 1]
@@ -548,27 +714,43 @@ def mutate(text: str, act: Act) -> str:
     if act.removal:  # an explicit removal replaces the statement the marker is on
         lines[act.first - 1:_statement_span(text, act.first)[1]] = [indent + act.removal]
         return "\n".join(lines)
+    # derived: the real target in place of the replacement, for the site the marker names among the sites of its
+    # statement (in order of position, as the markers are written)
     data = text.encode("utf-8")
     blines = data.split(b"\n")
-    tree = ast.parse(text)
-    spans = [(lo, hi) for lo, hi in statement_heads(tree).values() if lo <= act.first <= hi]
+    in_script, names, heads, sites = next((first > 1, nm, hd, st) for first, last, nm, hd, st in _analysis(text)
+                                          if first <= act.first <= last)
+    spans = [(lo, hi) for lo, hi in heads.values() if lo <= act.first <= hi]
     lo, hi = min(spans, key=lambda s: s[1] - s[0]) if spans else (act.first, act.first)
-    calls = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Call) and lo <= n.lineno <= hi
-                    and ast.unparse(n.func) in PATCH_FUNCS), key=lambda n: (n.lineno, n.col_offset))
+    here = sorted((n for n, line, _, _ in sites if lo <= line <= hi), key=lambda n: (n.lineno, n.col_offset))
     marked = [m.group(1) for k in range(lo, hi + 1) if "#" in lines[k - 1]
               for m in SITE.finditer(lines[k - 1][lines[k - 1].index("#"):])]
-    if calls:
-        if len(marked) != len(calls):
-            raise SystemExit(f"{act.file}:{act.first}: {len(calls)} patch calls, {len(marked)} site markers")
-        call = calls[marked.index(act.id)]
-        target = call.args[2] if len(call.args) > 2 else next(k.value for k in call.keywords if k.arg == "new")
-        obj, name = ast.unparse(call.args[0]), ast.unparse(call.args[1])
-        lo = _abs(blines, target.lineno, target.col_offset)
-        hi = _abs(blines, target.end_lineno, target.end_col_offset)
-        return (data[:lo] + f"getattr({obj}, {name})".encode() + data[hi:]).decode("utf-8")
+    if len(marked) != len(here) or act.id not in marked:
+        raise SystemExit(f"{act.file}:{act.first}: {len(here)} sites, {len(marked)} site markers")
+    node = here[marked.index(act.id)]
+    if in_script and isinstance(node, ast.Call):  # a script's positions are not the file's: give its removal
+        raise SystemExit(f"{act.file}:{act.first}: site {act.id}: a call in a script: give its removal (-> code)")
+
+    def splice(expr, replacement):
+        a = _abs(blines, expr.lineno, expr.col_offset)
+        b = _abs(blines, expr.end_lineno, expr.end_col_offset)
+        return (data[:a] + replacement.encode() + data[b:]).decode("utf-8")
+    if isinstance(node, ast.Call):
+        meaning = names.resolve(node.func)
+        if meaning == "unittest.mock.patch.object" and len(node.args) >= 2:
+            target = node.args[2] if len(node.args) > 2 else next((k.value for k in node.keywords if k.arg == "new"),
+                                                                    None)
+            if target is not None:
+                obj, name = ast.unparse(node.args[0]), ast.unparse(node.args[1])
+                return splice(target, f"getattr({obj}, {name})")
+        if meaning in ("setattr", "builtins.setattr") and len(node.args) == 3:
+            obj, name = ast.unparse(node.args[0]), ast.unparse(node.args[1])
+            return splice(node.args[2], f"getattr({obj}, {name})")
+        raise SystemExit(f"{act.file}:{act.first}: site {act.id}: no removal can be derived for "
+                         f"{ast.unparse(node.func)}: give one (-> code)")
     m = re.match(r"^(\s*)([\w.\[\]\"']+)\s*=\s*(.+?)(\s*#.*)?$", lines[act.first - 1])
-    if not m:
-        raise SystemExit(f"{act.file}:{act.first}: site {act.id}: no removal can be derived")
+    if not (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and m):
+        raise SystemExit(f"{act.file}:{act.first}: site {act.id}: no removal can be derived: give one (-> code)")
     lines[act.first - 1:_statement_span(text, act.first)[1]] = [f"{m.group(1)}{m.group(2)} = {m.group(2)}"]
     return "\n".join(lines)
 
