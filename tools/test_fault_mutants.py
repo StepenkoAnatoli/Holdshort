@@ -1009,6 +1009,92 @@ class T(unittest.TestCase):
         self.assertTrue(ordinary)
 '''
 
+# GPT on 56f2d59, F1, exactly: a function's local named __file__ given to a loader, beside the same with an ordinary
+# local name; and __file__ as a parameter. Each is refused; the module's own unbound __file__ is not a problem.
+FILE_SHADOW = '''
+import importlib.util
+import unittest
+
+
+def ordinary():
+    path = "/usr/lib/python3/json/decoder.py"
+    return importlib.util.spec_from_file_location("m", path)  # EXPECT
+
+
+def shadowed():
+    __file__ = "/usr/lib/python3/json/decoder.py"
+    return importlib.util.spec_from_file_location("m", __file__)  # EXPECT
+
+
+def parameter(__file__):
+    return importlib.util.spec_from_file_location("m", __file__)  # EXPECT
+
+
+def own():
+    return importlib.util.spec_from_file_location("m", __file__)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(own)
+'''
+
+
+def conformance_cases():
+    """[(form, case, source, resolves)]: for each accepted form, (a) the form itself, which resolves; (b) its spelling
+    shadowed by a local, a parameter, a module-level rebinding or a global declaration, which must be refused; (c) a
+    part or sibling argument that is not an accepted form, which must be refused. Each source gives one value to a
+    file loader as its location, an unrelated file whenever it resolves (GPT on 56f2d59, F1-F2)."""
+    head = ("import importlib.util\nimport os\nimport pathlib\nfrom pathlib import Path\n\n"
+            'D = "/usr/lib/python3/json"\nF = "/usr/lib/python3/json/decoder.py"\n')
+
+    def source(expr, body="", params="", call="()", prelude=""):
+        lines = [head + prelude, "", f"def probe({params}):"]
+        lines += [f"    {line}" for line in body.split("\n") if line]
+        lines += [f'    return importlib.util.spec_from_file_location("m", {expr})', ""]
+        if call is not None:
+            lines.append(f"probe{call}")
+        return "\n".join(lines) + "\n"
+    out = []
+    for form, accepted, refused in [
+        ("constant", ['"/usr/lib/python3/json/decoder.py"'], []),
+        ("f-string", ['f"{D}/decoder.py"'], [("part", 'f"{v}/decoder.py"', "v = D", "", "()")]),
+        ("+", ['D + "/decoder.py"'], [("part", 'v + "/decoder.py"', "v = D", "", "()")]),
+        ("/", ['str(Path(D) / "decoder.py")'], [("part", "str(Path(D) / v)", 'v = "decoder.py"', "", "()")]),
+        ("str()", ["str(F)"], [("local", "str(F)", "str = repr", "", "()"), ("parameter", "str(F)", "", "str", None),
+                               ("part", "str(v)", "v = F", "", "()")]),
+        ("pathlib path", ["str(Path(F))", "str(pathlib.Path(F))"],
+         [("local", "str(Path(F))", "Path = pathlib.PurePath", "", "()"),
+          ("parameter", "str(Path(F))", "", "Path", None), ("part", "str(Path(v))", "v = F", "", "()")]),
+        ("os.path.join()", ['os.path.join(D, "decoder.py")'],
+         [("local", 'os.path.join(D, "decoder.py")', "os = pathlib", "", "()"),
+          ("parameter", 'os.path.join(D, "decoder.py")', "", "os", None),
+          ("part", "os.path.join(D, v)", 'v = "decoder.py"', "", "()")]),
+        (".resolve()", ["str(Path(F).resolve())"],
+         [("part", "str(Path(v).resolve())", "v = F", "", "()"),
+          ("part", 'str(Path("decoder.py").resolve())', "", "", "()")]),
+        (".parent", ['str(Path(F).parent / "decoder.py")'], [("part", "str(Path(v).parent)", "v = F", "", "()")]),
+        (".parents[k]", ['str(Path(F).parents[0] / "decoder.py")'],
+         [("part", "str(Path(v).parents[0])", "v = F", "", "()"), ("part", "str(Path(F).parents[99])", "", "", "()")]),
+        ("__file__", ["__file__"], [("local", "__file__", "__file__ = F", "", "()"),
+                                    ("parameter", "__file__", "", "__file__", None)]),
+        ("module name", ["F"], [("local", "F", 'F = "/usr/lib/python3/json/decoder.py"', "", "()"),
+                                ("parameter", "F", "", "F", None), ("part", "G", "", "", "()")]),
+        ("plain parameter", [], []),
+    ]:
+        for k, expr in enumerate(accepted):
+            out.append((form, f"accepted {k}", source(expr), True))
+        for case, expr, body, params, call in refused:
+            prelude = "G = F.upper()\n" if (form, case) == ("module name", "part") else ""
+            out.append((form, case, source(expr, body, params, call, prelude), False))
+    out.append(("plain parameter", "accepted", source("p", params="p", call="(F)"), True))
+    out.append(("__file__", "module", source("__file__", prelude="__file__ = F\n"), False))
+    out.append(("__file__", "global", source("__file__", body="global __file__"), False))
+    out.append(("pathlib path", "module", source("str(Path(F))", prelude="Path = pathlib.PurePath\n"), False))
+    out.append(("module name", "twice", source("F", prelude='F = "/usr/lib/python3/json/decoder.py"\n'), False))
+    return out
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1597,6 +1683,35 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_shadowed_file_name_is_refused_like_any_local(self):
+        tree = Tree({"fx_file_shadow.py": FILE_SHADOW})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_file_shadow.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_every_accepted_form_resolves_only_with_its_whole_precondition(self):
+        """For each accepted form: the form itself resolves; shadowed (a local, a parameter, a module rebinding, a
+        global declaration) or with a part that is not accepted, it is an inventory error (GPT on 56f2d59, F1-F2)."""
+        import ast
+        tool = load_tool()
+        self.assertEqual(set(tool.PRECONDITIONS), set(tool.ACCEPTED_FORMS))
+        cases = conformance_cases()
+        forms = {form for form, *_ in cases}
+        self.assertEqual(set(tool.ACCEPTED_FORMS) - forms, {"placeholder"})  # a script's: the host suites use it
+        for form, case, source, resolves in cases:
+            with self.subTest(form=form, case=case):
+                used = set()
+                _, errors = tool.control_sites(source, ast.parse(source), "tools/fx_conformance.py", used)
+                loads = [n for n, line in enumerate(source.split("\n"), 1) if "spec_from_file_location" in line]
+                if resolves:
+                    self.assertEqual(errors, [], source)
+                    self.assertIn(form, used, source)
+                else:
+                    self.assertEqual(sorted({n for n, _ in errors}), loads, source)
 
     def test_a_parameter_is_resolved_only_when_its_binding_is_plain(self):
         tree = Tree({"fx_binding.py": BINDING})

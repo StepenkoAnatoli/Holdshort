@@ -312,6 +312,32 @@ PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "path
 # gaps, so the resolver is an allowlist of what the host suites need, and everything else is unresolvable: an error).
 ACCEPTED_FORMS = ("constant", "f-string", "+", "/", "str()", "pathlib path", "os.path.join()", ".resolve()",
                   ".parent", ".parents[k]", "__file__", "module name", "plain parameter", "placeholder")
+# Each accepted form's whole precondition, checked by Resolver before it accepts the form (GPT on 56f2d59, F1-F2: an
+# accepted form whose own preconditions were only partly checked). "Unbound" means: no binding of the name in any
+# enclosing scope (a local, a parameter, a global or nonlocal declaration, an import, a for, with or except target, a
+# comprehension or walrus target, a def or class) nor at module level.
+PRECONDITIONS = {
+    "constant": "a str constant holding no placeholder text",
+    "f-string": "no format spec; no conversion, !s or !r; every field an accepted form",
+    "+": "both operands accepted forms",
+    "/": "both operands accepted forms",
+    "str()": "the name str unbound; exactly one positional argument, an accepted form; no keyword",
+    "pathlib path": "the callee's name bound only by imports, at module level, and nowhere else; positional "
+                    "arguments only, each an accepted form",
+    "os.path.join()": "the name os bound only by imports, at module level, and nowhere else; positional arguments "
+                      "only, each an accepted form",
+    ".resolve()": "no argument; its base an accepted form, every value of it absolute",
+    ".parent": "its base an accepted form",
+    ".parents[k]": "a non-negative int constant index within range; its base an accepted form",
+    "__file__": "the name __file__ unbound (only then is it the module's own file); in a test file only",
+    "module name": "bound exactly once, at module level, by a top-level plain assignment or equal-length tuple "
+                   "unpacking of an accepted form; bound in no enclosing scope; never declared global or nonlocal",
+    "plain parameter": "of a module-level, undecorated function whose parameters are all plain positional ones (no "
+                       "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
+                       "every call passes exactly one positional argument per parameter, none starred, no keyword, "
+                       "and every argument of every call is an accepted form in the caller's scope",
+    "placeholder": "an f-string field with !r and no format spec, an accepted form in the outer file",
+}
 MAX_VALUES = 64
 
 
@@ -390,8 +416,9 @@ class Resolver:
             return self._accept("/", self._product([expr.left, expr.right], depth,
                                                    lambda a, b: str(PurePosixPath(a) / b)))
         if isinstance(expr, ast.Name):
-            if expr.id == "__file__":
-                return self._accept("__file__", frozenset({self.file}) if self.file else None)
+            if expr.id == "__file__":  # the module's own file only when nothing binds the name (GPT on 56f2d59, F1)
+                unbound = self._lookup(expr) == ("module", [])
+                return self._accept("__file__", frozenset({self.file}) if self.file and unbound else None)
             return self._name(expr, depth)
         if isinstance(expr, ast.Attribute) and expr.attr == "parent":
             inner = self.value(expr.value, depth)
@@ -413,12 +440,13 @@ class Resolver:
         if call.keywords or any(isinstance(a, ast.Starred) for a in call.args):
             return None
         meaning = self.names.resolve(call.func)
-        if meaning == "str" and len(call.args) == 1 and not _bindings(self.tree, "str", whole=True):
+        if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
+                and self._lookup(call.func) == ("module", [])):
             return self._accept("str()", self.value(call.args[0], depth))
-        if meaning in PATH_TYPES and call.args:
+        if meaning in PATH_TYPES and call.args and self._import_bound(call.func):
             return self._accept("pathlib path", self._product(call.args, depth,
                                                               lambda a, b: str(PurePosixPath(a) / b)))
-        if meaning == "os.path.join" and call.args:
+        if meaning == "os.path.join" and call.args and self._import_bound(call.func):
             return self._accept("os.path.join()", self._product(call.args, depth, posixpath.join))
         if isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args:
             base = self.value(call.func.value, depth)
@@ -427,26 +455,45 @@ class Resolver:
             return self._accept(".resolve()", frozenset(posixpath.normpath(v) for v in base))
         return None
 
-    def _name(self, node: ast.Name, depth):
+    def _lookup(self, node: ast.Name):
+        """Where the name at node is bound, lexically: ("declared",) when any scope declares it global or nonlocal;
+        ("parameter", fn) or ("local",) for the innermost enclosing function or class body that binds it; else
+        ("module", the module-level bindings, possibly none)."""
         name = node.id
         if any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(self.tree)):
-            return None
+            return ("declared",)
         p = self.parents.get(id(node))
-        while p is not None:  # the innermost function or class that binds name decides
+        while p is not None:
             if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 a = p.args
-                params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}
-                if name in params:
-                    return self._accept("plain parameter", self._param(p, name, depth))
+                if name in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
+                    return ("parameter", p)
                 if _bindings(p, name):
-                    return None  # a local: not accepted
+                    return ("local",)
             elif isinstance(p, ast.ClassDef) and _bindings(p, name):
-                return None
+                return ("local",)
             p = self.parents.get(id(p))
-        found = _bindings(self.tree, name)
-        if len(found) != 1:
-            return None
-        target = found[0]
+        return ("module", _bindings(self.tree, name))
+
+    def _import_bound(self, func) -> bool:
+        """The callee's name (or, for os.path.join, the name os) is bound only by imports at module level."""
+        base = func
+        while isinstance(base, ast.Attribute):
+            base = base.value
+        if not isinstance(base, ast.Name):
+            return False
+        where = self._lookup(base)
+        return (where[0] == "module" and bool(where[1])
+                and all(isinstance(b, (ast.Import, ast.ImportFrom)) and self.parents.get(id(b)) is self.tree
+                        for b in where[1]))
+
+    def _name(self, node: ast.Name, depth):
+        where = self._lookup(node)
+        if where[0] == "parameter":
+            return self._accept("plain parameter", self._param(where[1], node.id, depth))
+        if where[0] != "module" or len(where[1]) != 1:
+            return None  # declared global or nonlocal, a local, unbound, or bound more than once
+        target = where[1][0]
         stmt = self.parents.get(id(target))
         if isinstance(stmt, ast.Assign) and stmt.targets == [target] and self.parents.get(id(stmt)) is self.tree:
             return self._accept("module name", self.value(stmt.value, depth))
