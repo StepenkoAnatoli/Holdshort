@@ -7,9 +7,10 @@ Red means an assertion failed, nothing else (#185 round 20, F5): each run loads 
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
 its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
-is a mutant whose subtests (each keyed by its test id, the chain of test-file lines that called subTest(), and its
-description) differ from the baseline run's. Mutants keep every line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated
-file is run the same way first and must pass every named test.
+is a mutant whose subtests (each keyed by its test id, the stack of active subtests, each with the chain of test-file
+lines that called it and its arguments, and its description) differ from the baseline run's. Mutants keep every
+line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated file is run the same
+way first and must pass every named test.
 
 Fake provider replies that model a failure (#185 round 20, F1: a lost, truncated, malformed, misframed or erroring
 reply) are rows too, generated from the tests' own tables (Coord26 BLOCKING; Coord27 F1, F2 and F7): each mutant
@@ -156,7 +157,10 @@ def _subtest(self, *a, **k):
     while frame is not None and frame.f_code.co_filename == path:
         chain.append(frame.f_lineno)
         frame = frame.f_back
-    site = chain
+    # this subTest's own identity: its call chain and its arguments; a case is keyed by the whole stack of active
+    # subtests, so a child opened by one helper under two exclusive outer rows keeps its parent's identity (#185
+    # round 24, F2)
+    site = [chain, repr(a), repr(sorted(k.items()))]
     cm = _orig_subtest(self, *a, **k)
 
     @contextlib.contextmanager
@@ -209,9 +213,9 @@ class Keyed(unittest.TestResult):
 
     def addSubTest(self, test, subtest, err):
         tid = test.id()
-        sites = test.__dict__.get("_sites") or [None]
+        stack = list(test.__dict__.get("_sites") or [])  # every active subtest, outermost first
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
-        self.cases.append([tid, sites[-1], subtest._subDescription(), kind])
+        self.cases.append([tid, stack, subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
 
@@ -223,10 +227,9 @@ out["errors"] = [[t.id(), tb.strip().splitlines()[-1][:120]] for t, tb in result
 out["cases"] = result.cases
 seen = {}
 for tid, site, desc, kind in result.cases:
-    key = (tid, tuple(site) if isinstance(site, list) else site, desc)
+    key = (tid, json.dumps(site), desc)
     seen[key] = seen.get(key, 0) + 1
-out["duplicates"] = [[tid, list(site) if isinstance(site, tuple) else site, desc, n]
-                     for (tid, site, desc), n in seen.items() if n > 1]
+out["duplicates"] = [[tid, json.loads(site), desc, n] for (tid, site, desc), n in seen.items() if n > 1]
 print("RESULT " + json.dumps(out))
 """
 
