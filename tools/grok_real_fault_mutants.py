@@ -161,7 +161,7 @@ _orig_subtest = unittest.TestCase.subTest
 
 
 def _chain(test):
-    # as fault_mutants._call_chain: [[path, line], ...] from the test method down to the subTest call, outermost
+    # as fault_mutants._call_chain: [(path, line), ...] from the test method down to the subTest call, outermost
     # first, None when the stack does not reach the test method; the file run (the baseline or its mutant, which keeps
     # every line number) is named by the test file's path in the tree, so both runs give one chain
     sites, frame = [], sys._getframe(2)
@@ -176,7 +176,7 @@ def _chain(test):
                     where = where.replace(os.sep, "/") if not where.startswith("..") else code.co_filename
                 except ValueError:
                     where = code.co_filename
-            sites.append([where, frame.f_lineno])
+            sites.append((where, frame.f_lineno))  # (path, line) tuples, #185's one chain form (GPT on 0383ee1, F5)
             if code.co_name == test._testMethodName and frame.f_locals.get("self") is test:
                 return sites[::-1]
         frame = frame.f_back
