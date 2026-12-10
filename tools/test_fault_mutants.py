@@ -384,6 +384,29 @@ class T(unittest.TestCase):
             self.assertEqual(list(value), ["a", "b"])
 '''
 
+# GPT on 56f2d59, F3, exactly: one call site, **{"a": 1, "b": 2} in the baseline and **{"b": 2, "a": 1} in the
+# mutant; the body asserts the kwargs' order. Sorted, the top-level params shared a key.
+KWARGS_ORDER = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        kwargs = {"a": 1, "b": 2} if State.flag else {"b": 2, "a": 1}
+        with self.subTest(**kwargs):
+            arm()
+            self.assertEqual(list(kwargs), ["a", "b"])
+'''
+
 # A test id holding whitespace: the case key's levels begin at " @", so such an id is an error, never a result.
 SPACED_ID = '''
 import unittest
@@ -1264,7 +1287,7 @@ def lvl(sites, msg=ABSENT_MSG, **params) -> str:
     """One level of a case key as the tool documents it: " @" and the JSON object of the call chain ([[path, line],
     ...]), the raw message (no "msg" member when none is given) and the params ([[key, value], ...] in key order),
     with ASCII escapes, sorted keys and no spaces."""
-    level = {"at": [list(x) for x in sites], "params": [[k, tagged(v)] for k, v in sorted(params.items())]}
+    level = {"at": [list(x) for x in sites], "params": tagged(dict(params))}
     if msg is not ABSENT_MSG:
         level["msg"] = tagged(msg)
     return " @" + json.dumps(level, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
@@ -1450,6 +1473,14 @@ class CaseKeys(unittest.TestCase):
         self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
+    def test_kwargs_in_different_orders_are_different_cases(self):
+        p, keys = self.nested("fx_kwargs_order.py", KWARGS_ORDER, [(["self.subTest(**kwargs)"], ABSENT_MSG,
+                                                                    {"a": 1, "b": 2})])
+        expected = {"tools.fx_kwargs_order.T.test_one": "RED", keys[0]: "HARNESS"}  # the baseline's row is missing
+        self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
     def test_two_values_sharing_a_repr_are_an_error_never_a_key(self):
         tree = Tree({"fx_shared_repr.py": SHARED_REPR})
         self.addCleanup(tree.close)
@@ -1486,7 +1517,8 @@ class CaseKeys(unittest.TestCase):
         forged = tool.case_level(here, absent, {})
         msgs = [absent, None, "", "None", "\U0001F600", "x" + forged, ["no-msg"], -0.0, 0.0, 1, True, 1.0, b"", (),
                 [], {}, {"a": 1, "b": 2}, {"b": 2, "a": 1}, "\x00\u2028", complex(1, 2), 10 ** 40]
-        params = [{}, {"x": 1, "y": 2}, {"x=1, y": 2}, {"v": 1}, {"v": "1"}, {"v": True}, {"v": 1.0}, {"v": -0.0},
+        params = [{}, {"x": 1, "y": 2}, {"y": 2, "x": 1}, {"x=1, y": 2}, {"v": 1}, {"v": "1"}, {"v": True},
+                  {"v": 1.0}, {"v": -0.0},
                   {"v": 0.0}, {"v": (1,)}, {"v": [1]}, {"v": b"1"}, {"v": None}, {"v": {1: 2}},
                   {"v": {"a": 1, "b": 2}}, {"v": {"b": 2, "a": 1}}, {"v": {1: "a", "1": "b"}},
                   {"v": [(1, [True, {"k": -0.0}])]}, {"\U0001F600": 1}, {"": 1},

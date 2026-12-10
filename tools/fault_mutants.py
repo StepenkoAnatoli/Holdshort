@@ -1180,19 +1180,19 @@ ABSENT = _Absent()  # a subTest given no message: its level has no "msg" member 
 
 
 def case_level(chain, msg, params: dict) -> str:
-    """One level of a case key: " @" and a JSON object {"at": the call chain as [[path, line], ...] (null when it
-    does not reach the test method), "msg": canonical(msg) (absent when no message was given: ABSENT, never the same
-    as None or ""), "params": [[key, canonical(value)], ...] in key order}, encoded with ASCII escapes, sorted keys
-    and no spaces. Every string in it (a path, a message, a param's key or value) holds no surrogate code point, so
-    its escapes give it back exactly. A JSON value ends where its own syntax says, so the levels after a test id
-    (which holds no whitespace) decode one way only (decode_case() is the inverse): the key is injective, and a
-    level's text can never forge another level, a parent or a separator. Raises Unkeyable for a message, param or
-    path that has no canonical form (GPT on b484f44, F2; on cc3d645, F2)."""
+    """One level of a case key: " @" and a JSON object {"at": the call chain as [[path, line], ...] (null when it does
+    not reach the test method), "msg": canonical(msg) (absent when no message was given: ABSENT, never the same as None
+    or ""), "params": canonical(params), the call's keyword arguments in the order given}, encoded with ASCII escapes,
+    sorted keys and no spaces. Every string in it (a path, a message, a param's key or value) holds no surrogate code
+    point, so its escapes give it back exactly. A JSON value ends where its own syntax says, so the levels after a test
+    id (which holds no whitespace) decode one way only (decode_case() is the inverse): the key is injective, and a
+    level's text can never forge another level, a parent or a separator. Raises Unkeyable for a message, param or path
+    that has no canonical form (GPT on b484f44, F2; on cc3d645, F2)."""
     if chain is not None and not (type(chain) is list and all(
             type(x) is tuple and len(x) == 2 and type(x[0]) is str and type(x[1]) is int for x in chain)):
         raise TypeError(f"a call chain is a list of (path, line) tuples, not {chain!r}")  # GPT on 0383ee1, F5
     level = {"at": None if chain is None else [[_plain(path), line] for path, line in chain],
-             "params": [[_plain(k), canonical(v)] for k, v in sorted(params.items())]}
+             "params": canonical(dict(params))}  # one encoder for every mapping, in order (GPT on 56f2d59, F3)
     if msg is not ABSENT:
         level["msg"] = canonical(msg)
     return " @" + _dumps(level)
@@ -1219,7 +1219,10 @@ def decode_case(key: str):
             raise ValueError(f"not a case level: {level!r}")
         chain = None if level["at"] is None else [(path, line) for path, line in level["at"]]
         msg = from_canonical(level["msg"]) if "msg" in level else ABSENT
-        levels.append((chain, msg, {k: from_canonical(v) for k, v in level["params"]}))
+        params = from_canonical(level["params"])
+        if type(params) is not dict:
+            raise ValueError(f"not a case level's params: {level['params']!r}")
+        levels.append((chain, msg, params))
     return test, levels
 
 
