@@ -20,9 +20,9 @@ TOOLS = Path(__file__).resolve().parent
 TOOL = TOOLS / "fault_mutants.py"
 
 # Two classes with the same method name and the same subtest description, and one method repeating a subtest
-# description. In each pair the act runs in the first case only, which passes without it; the second case fails
-# without it although it never runs the act. Keyed by method name and description, the two share one record and
-# the second's failure reads as the first's red (GPT on 62999b9, F4).
+# description at two call sites. In each pair the act runs in the first case only, which passes without it; the
+# second case fails without it although it never runs the act. Keyed by method name and description, the two share
+# one record and the second's failure reads as the first's red (GPT on 62999b9, F4).
 SAME_NAMES = '''
 import unittest
 
@@ -54,12 +54,51 @@ class B(unittest.TestCase):
 
 class C(unittest.TestCase):
     def test_two(self):
-        for n in range(2):
-            with self.subTest("y"):
-                if n == 0:
-                    bump()
-                else:
-                    self.assertEqual(State.twice, 1)
+        with self.subTest("y"):
+            bump()
+        with self.subTest("y"):
+            self.assertEqual(State.twice, 1)
+'''
+
+# GPT on eb84b1a, F3, exactly: a conditional subtest. Without the act, the second "x" never runs and the third takes
+# its place; counted by invocation, the third's failure reads as the second's red. By call site, the second is missing.
+CONDITIONAL = '''
+import unittest
+class State:
+    flag = False
+def arm():
+    State.flag = True  # site fx/flag act
+class T(unittest.TestCase):
+    def test_one(self):
+        with self.subTest("x"):
+            arm()
+            self.assertTrue(State.flag)
+        if State.flag:
+            with self.subTest("x"):
+                arm()
+        with self.subTest("x"):
+            self.assertTrue(State.flag)
+'''
+
+# One call site giving one description twice: the two cases cannot be told apart, in any run.
+REPEATED = '''
+import unittest
+
+
+class State:
+    n = 0
+
+
+def tick():
+    State.n = State.n + 1  # site rep/tick act
+
+
+class R(unittest.TestCase):
+    def test_loop(self):
+        for _ in range(2):
+            with self.subTest("z"):
+                tick()
+        self.assertEqual(State.n, 2)
 '''
 
 # One test loaded twice: two result records for one case.
@@ -191,6 +230,12 @@ class Tree:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def at(text: str, needle: str, nth: int = 0) -> int:
+    """The line number, in the fixture as written to its tree, of the nth line holding needle."""
+    hits = [n for n, line in enumerate(textwrap.dedent(text).lstrip().split("\n"), 1) if needle in line]
+    return hits[nth]
+
+
 def rows(output: str) -> dict[str, tuple[str, dict[str, str]]]:
     """{act id: (overall verdict, {case: verdict})} from the proof's report."""
     out, current = {}, None
@@ -207,9 +252,10 @@ def rows(output: str) -> dict[str, tuple[str, dict[str, str]]]:
 
 class CaseKeys(unittest.TestCase):
     """GPT on 62999b9, F4: results keyed by method name and subtest description let one case's failure stand for
-    another's red. A case is now the full unittest id, or that id with the subtest's invocation number."""
+    another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. A
+    case is the full unittest id, or that id with the subtest's call site (file and line) and description."""
 
-    def test_the_harness_keys_each_case_by_its_full_id_and_invocation(self):
+    def test_the_harness_keys_each_case_by_its_full_id_and_call_site(self):
         tree = Tree({"fx_suite.py": SAME_NAMES})
         self.addCleanup(tree.close)
         out = tree.dir / "h.json"
@@ -218,23 +264,48 @@ class CaseKeys(unittest.TestCase):
         p = tree.run("--harness", str(out), "--trace-dir", str(trace))
         self.assertEqual(p.returncode, 0, p.stderr)
         doc = json.loads(out.read_text(encoding="utf-8"))
-        m = "tools.fx_suite"
+        m, w = "tools.fx_suite", "@fx_suite.py:"
+        x = [at(SAME_NAMES, 'subTest("x")', k) for k in range(2)]
+        y = [at(SAME_NAMES, 'subTest("y")', k) for k in range(2)]
         self.assertEqual(doc["results"], {
-            f"{m}.A.test_one #0 [x]": {"outcome": "pass"}, f"{m}.A.test_one": {"outcome": "pass"},
-            f"{m}.B.test_one #0 [x]": {"outcome": "pass"}, f"{m}.B.test_one": {"outcome": "pass"},
-            f"{m}.C.test_two #0 [y]": {"outcome": "pass"}, f"{m}.C.test_two #1 [y]": {"outcome": "pass"},
+            f"{m}.A.test_one {w}{x[0]} [x]": {"outcome": "pass"}, f"{m}.A.test_one": {"outcome": "pass"},
+            f"{m}.B.test_one {w}{x[1]} [x]": {"outcome": "pass"}, f"{m}.B.test_one": {"outcome": "pass"},
+            f"{m}.C.test_two {w}{y[0]} [y]": {"outcome": "pass"}, f"{m}.C.test_two {w}{y[1]} [y]": {"outcome": "pass"},
             f"{m}.C.test_two": {"outcome": "pass"}})
         self.assertEqual({k: v for k, v in doc["hits"].items() if v},
-                         {f"{m}.A.test_one #0 [x]": ["fx/flag"], f"{m}.C.test_two #0 [y]": ["fx/twice"]})
+                         {f"{m}.A.test_one {w}{x[0]} [x]": ["fx/flag"], f"{m}.C.test_two {w}{y[0]} [y]": ["fx/twice"]})
 
     def test_a_case_that_passes_without_its_act_is_green_whatever_another_case_of_its_name_does(self):
         tree = Tree({"fx_suite.py": SAME_NAMES})
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         got = rows(p.stdout)
-        m = "tools.fx_suite"
-        self.assertEqual(got.get("fx/flag"), ("GREEN", {f"{m}.A.test_one #0 [x]": "GREEN"}), p.stdout + p.stderr)
-        self.assertEqual(got.get("fx/twice"), ("GREEN", {f"{m}.C.test_two #0 [y]": "GREEN"}), p.stdout + p.stderr)
+        m, w = "tools.fx_suite", "@fx_suite.py:"
+        x, y = at(SAME_NAMES, 'subTest("x")'), at(SAME_NAMES, 'subTest("y")')
+        self.assertEqual(got.get("fx/flag"), ("GREEN", {f"{m}.A.test_one {w}{x} [x]": "GREEN"}), p.stdout + p.stderr)
+        self.assertEqual(got.get("fx/twice"), ("GREEN", {f"{m}.C.test_two {w}{y} [y]": "GREEN"}), p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_a_baseline_case_the_mutant_never_ran_is_missing_never_red(self):
+        tree = Tree({"fx_conditional.py": CONDITIONAL})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        got = rows(p.stdout)
+        m, w = "tools.fx_conditional.T.test_one", "@fx_conditional.py:"
+        first, second = (at(CONDITIONAL, 'subTest("x")', k) for k in range(2))
+        expected = {f"{m} {w}{first} [x]": "RED", f"{m} {w}{second} [x]": "HARNESS"}
+        self.assertEqual(got.get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{m} {w}{second} [x]\tcase missing", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_one_call_site_giving_one_description_twice_is_an_error_never_a_result(self):
+        tree = Tree({"fx_repeated.py": REPEATED})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        key = f"tools.fx_repeated.R.test_loop @fx_repeated.py:{at(REPEATED, 'subTest(')} [z]"
+        self.assertIn(f"    {key}\terror\tduplicate result records for one case", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(rows(p.stdout).get("rep/tick", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
+        self.assertNotIn("RED\trep/tick", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
     def test_a_case_recorded_twice_is_an_error_never_a_result(self):

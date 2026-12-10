@@ -3313,9 +3313,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--timeout", "1" + "0" * 400])
         self.assert_refused_before_reservation(out, rc, t, h, st, "--timeout must be > 0")
         st.mkdir(exist_ok=True)
-        for bad in (10 ** 400, -(10 ** 400), 10 ** 5000, float("inf"), float("nan"), True):  # through the function
-            with self.subTest(bad=type(bad).__name__ + ("" if not isinstance(bad, int) or bad is True
-                                                         else f" of {bad.bit_length()} bits")):
+        for label, bad in (("10**400", 10 ** 400), ("-10**400", -(10 ** 400)), ("10**5000", 10 ** 5000),
+                           ("inf", float("inf")), ("nan", float("nan")), ("True", True)):  # through the function
+            with self.subTest(bad=label):  # one label per value: a case is its call site and its label
                 why = D.supervisor_problem(st, "general-task", bad)
                 self.assertIsNotNone(why)
                 self.assertIn("--timeout", why)
@@ -3332,8 +3332,8 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         t, rc, out = self.run_parent(D, self.dispatch_args(brief) + ["--timeout", str(bound + 1)])
         self.assert_refused_before_reservation(out, rc, t, h, st, f"--timeout must be at most {bound} seconds")
         st.mkdir(exist_ok=True)
-        for over in (bound + 1, 10 ** 300, 1e300):
-            with self.subTest(over=over if over < 1e10 else "10**300"):
+        for label, over in (("bound + 1", bound + 1), ("10**300", 10 ** 300), ("1e300", 1e300)):
+            with self.subTest(over=label):
                 self.assertIn(f"at most {bound} seconds", D.supervisor_problem(st, "general-task", over))
         for ok in (bound, 30, 1):  # the bound itself and any timeout anyone would use: accepted
             self.assertIsNone(D.supervisor_problem(st, "general-task", ok))

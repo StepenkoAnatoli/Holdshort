@@ -539,12 +539,14 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     """Run the named tests (full unittest ids; all, if none) of FILES in this tree: per-case results and, with
     trace_dir, the acts each case executed. Writes out (JSON).
 
-    A case is a test, keyed by its full unittest id (module, class, method), or one subTest invocation of it, keyed
-    "<id> #<n> <description>" with n counting that test's subTest invocations from 0 in the order they run: two classes
-    with the same method name, or one method repeating a subTest description, are distinct cases (GPT on 62999b9, F4).
-    The trace and the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a
-    tab or a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all
-    errors of that case, never a result."""
+    A case is a test, keyed by its full unittest id (module, class, method), or one subTest of it, keyed
+    "<id> @<file>:<line> <description>": the source line of the subTest call and the subtest's own description, both
+    the same in the baseline and in a mutant (a mutation keeps every line where it was), so a case is matched across
+    the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4; on eb84b1a, F3). A case
+    the mutant never ran is missing (HARNESS). One call site giving one description twice in a test is an ambiguous
+    case, an error. The trace and the result use the same key, carried on the subtest itself. A key recorded twice, a
+    key holding a tab or a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found
+    are all errors of that case, never a result."""
     import unittest
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
@@ -576,9 +578,11 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     def subTest(self, msg=unittest.case._subtest_msg_sentinel, **params):
         with original_subtest(self, msg, **params):
             previous = _CASE[0]
-            n = self.__dict__.get("_fault_subtests", 0)
-            self.__dict__["_fault_subtests"] = n + 1
-            self._subtest._fault_case = f"{self.id()} #{n} {self._subtest._subDescription()}"
+            caller = sys._getframe(1)
+            while caller is not None and caller.f_code.co_filename in (contextlib.__file__, __file__):
+                caller = caller.f_back
+            where = f"{Path(caller.f_code.co_filename).name}:{caller.f_lineno}" if caller else "?"
+            self._subtest._fault_case = f"{self.id()} @{where} {self._subtest._subDescription()}"
             set_case(self._subtest._fault_case)
             try:
                 yield
@@ -596,7 +600,6 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     class Result(unittest.TestResult):
         def startTest(self, test):
             super().startTest(test)
-            test.__dict__["_fault_subtests"] = 0
             set_case(test.id())
 
         def addSuccess(self, test):
@@ -704,16 +707,30 @@ def _analysis(text: str):
 
 
 def mutate(text: str, act: Act) -> str:
+    """The text with the act replaced by its removal. Every line keeps its number (a removal shorter than what it
+    replaces is padded with blank lines, or newlines inside the call it edits), so line numbers, the subtest call
+    sites the case keys name among them, are the same in the baseline and the mutant (GPT on eb84b1a, F3)."""
+    out = _mutate(text, act)
+    if out.count("\n") != text.count("\n"):
+        raise SystemExit(f"{act.file}:{act.first}: the removal of {act.id} moves lines")
+    return out
+
+
+def _lines_replaced(lines: list[str], first: int, last: int, new: str) -> str:
+    """lines[first - 1:last] replaced by new and blank lines, one per line replaced."""
+    lines[first - 1:last] = [new] + [""] * (last - first)
+    return "\n".join(lines)
+
+
+def _mutate(text: str, act: Act) -> str:
     lines = text.split("\n")
     first = lines[act.first - 1]
     indent = first[:len(first) - len(first.lstrip())]
     if not act.site:  # the marked lines, or the whole statement a one-line marker starts, become the removal
         last = act.last if act.last > act.first else _statement_span(text, act.first)[1]
-        lines[act.first - 1:last] = [indent + (act.removal or "pass")]
-        return "\n".join(lines)
+        return _lines_replaced(lines, act.first, last, indent + (act.removal or "pass"))
     if act.removal:  # an explicit removal replaces the statement the marker is on
-        lines[act.first - 1:_statement_span(text, act.first)[1]] = [indent + act.removal]
-        return "\n".join(lines)
+        return _lines_replaced(lines, act.first, _statement_span(text, act.first)[1], indent + act.removal)
     # derived: the real target in place of the replacement, for the site the marker names among the sites of its
     # statement (in order of position, as the markers are written)
     data = text.encode("utf-8")
@@ -734,7 +751,8 @@ def mutate(text: str, act: Act) -> str:
     def splice(expr, replacement):
         a = _abs(blines, expr.lineno, expr.col_offset)
         b = _abs(blines, expr.end_lineno, expr.end_col_offset)
-        return (data[:a] + replacement.encode() + data[b:]).decode("utf-8")
+        pad = b"\n" * data[a:b].count(b"\n")  # inside the call's parentheses: the lines after keep their numbers
+        return (data[:a] + replacement.encode() + pad + data[b:]).decode("utf-8")
     if isinstance(node, ast.Call):
         meaning = names.resolve(node.func)
         if meaning == "unittest.mock.patch.object" and len(node.args) >= 2:
@@ -751,8 +769,8 @@ def mutate(text: str, act: Act) -> str:
     m = re.match(r"^(\s*)([\w.\[\]\"']+)\s*=\s*(.+?)(\s*#.*)?$", lines[act.first - 1])
     if not (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and m):
         raise SystemExit(f"{act.file}:{act.first}: site {act.id}: no removal can be derived: give one (-> code)")
-    lines[act.first - 1:_statement_span(text, act.first)[1]] = [f"{m.group(1)}{m.group(2)} = {m.group(2)}"]
-    return "\n".join(lines)
+    return _lines_replaced(lines, act.first, _statement_span(text, act.first)[1],
+                           f"{m.group(1)}{m.group(2)} = {m.group(2)}")
 
 
 def compiles(text: str) -> str | None:
