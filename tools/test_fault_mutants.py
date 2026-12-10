@@ -951,6 +951,41 @@ class T(unittest.TestCase):
         self.assertTrue(plain())
 '''
 
+# GPT on 0383ee1, F3, exactly: a spec given a loader and no location, which importlib takes from the loader's own
+# filename; beside it a load with no location at all, a loader beside an explicit location, and an import given a
+# keyword it does not take. An explicit unrelated location with submodule_search_locations is no problem.
+LOADER_KEYWORDS = '''
+import importlib
+import importlib.util
+import unittest
+
+
+def spec(loader):
+    return importlib.util.spec_from_file_location("alias", loader=loader)  # EXPECT
+
+
+def no_location():
+    return importlib.util.spec_from_file_location("alias")  # EXPECT
+
+
+def loader_beside_a_location(loader):
+    return importlib.util.spec_from_file_location("m", "/usr/lib/python3/json/decoder.py", loader=loader)  # EXPECT
+
+
+def unknown_keyword():
+    return importlib.import_module("json", packages="x")  # EXPECT
+
+
+def ordinary():
+    return importlib.util.spec_from_file_location("m", "/usr/lib/python3/json/decoder.py",
+                                                  submodule_search_locations=None)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(ordinary)
+'''
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1486,6 +1521,18 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         text = (tree.dir / "tools" / "fx_getattr_forms.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_load_must_name_its_location_and_a_judged_call_take_only_its_own_keywords(self):
+        tool = load_tool()
+        judged = {m for kind in ("import", "file-loader", "getattr") for m in tool.WATCHED_CALLABLES[kind]["members"]}
+        self.assertEqual(set(tool.JUDGED_KEYWORDS), judged)  # every judged call has its keywords listed
+        tree = Tree({"fx_loader_keywords.py": LOADER_KEYWORDS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_loader_keywords.py").read_text(encoding="utf-8").split("\n")
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)

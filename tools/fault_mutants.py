@@ -92,6 +92,16 @@ IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "im
 # loaders that take a file's location: a constant one inside a watched package loads that module's code afresh
 FILE_LOADERS = {"importlib.util.spec_from_file_location": ("location", 1),
                 "importlib.machinery.SourceFileLoader": ("path", 1)}
+# the keywords each judged call may be given; any other keyword (loader=, whose own filename importlib would use for
+# an omitted location) is an error (GPT on 0383ee1, F3)
+JUDGED_KEYWORDS = {"__import__": {"name", "globals", "locals", "fromlist", "level"},
+                   "builtins.__import__": {"name", "globals", "locals", "fromlist", "level"},
+                   "importlib.__import__": {"name", "globals", "locals", "fromlist", "level"},
+                   "importlib.import_module": {"name", "package"}, "importlib.util.find_spec": {"name", "package"},
+                   "pkgutil.resolve_name": {"name"},
+                   "importlib.util.spec_from_file_location": {"name", "location", "submodule_search_locations"},
+                   "importlib.machinery.SourceFileLoader": {"fullname", "path"},
+                   "getattr": set(), "builtins.getattr": set()}
 # Every watched callable, by kind: one table that the alias, value-escape, mapping-key and call rules all read, so a
 # kind cannot get one rule without the others (GPT on b484f44, F1). alias "refuse": bound to another name it is an
 # inventory error; alias "follow": a plain name bound to it by one assignment is it, and its calls are judged as its
@@ -576,6 +586,9 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     cannot resolve it). GPT on 4298e71, F1; on cc3d645, F1."""
     if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
         return None, "its arguments are unpacked"
+    unexpected = sorted(k.arg for k in call.keywords if k.arg not in JUDGED_KEYWORDS[meaning])
+    if unexpected:
+        return None, f"it is given {unexpected}"
     names = resolver.value(_call_arg(call, 0, "name"))
     if names is None:
         return None, "dynamic"
@@ -766,8 +779,15 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
                 errors.append((node.lineno, "a load whose arguments are unpacked: the inventory cannot resolve it"))
                 continue
+            unexpected = sorted(k.arg for k in node.keywords if k.arg not in JUDGED_KEYWORDS[meaning])
+            if unexpected:
+                errors.append((node.lineno, f"a load given {unexpected}: the inventory cannot tell what it loads"))
+                continue
             location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
-            places = resolver.value(location) if location is not None else frozenset()
+            if location is None:  # importlib would take it from the loader (GPT on 0383ee1, F3)
+                errors.append((node.lineno, "a load with no location: the inventory cannot tell what it loads"))
+                continue
+            places = resolver.value(location)
             if places is None:
                 errors.append((node.lineno, f"a load from a location the inventory cannot resolve "
                                             f"({ast.unparse(location)[:60]}): it could be a watched module's file"))
