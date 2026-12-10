@@ -7,10 +7,10 @@ Red means an assertion failed, nothing else (#185 round 20, F5): each run loads 
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
 its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
-is a mutant whose cases differ from the baseline run's. A case is keyed as #185's runner keys it (059a16e): the test id,
-then " @<chain> <description>" for each open subtest, outermost first (the chain of test-file lines that called
-subTest(), the description its message and params); a parent with no record of its own is judged by the rows under it,
-and a description holding " @" is an error. Mutants keep every
+is a mutant whose cases differ from the baseline run's. A case is keyed under the stack of open subtests, outermost
+first, as #185's runner keys it (059a16e), each level the chain of test-file lines that called subTest() and its raw
+message and own params in a structured encoding (a JSON list, never the display description, which two different
+params can share); a parent with no record of its own is judged by the rows under it. Mutants keep every
 line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated file is run the same
 way first and must pass every named test.
 
@@ -24,6 +24,7 @@ and change nothing. No test in Coord26 to Coord31 pauses.
     python3 tools/grok_real_fault_mutants.py [row id prefix ...]
 
 Writes tools/test_grok_review_fixes_mutant.py while it runs and removes it."""
+import json
 import os
 import re
 import subprocess
@@ -159,8 +160,10 @@ def _subtest(self, *a, **k):
     while frame is not None and frame.f_code.co_filename == path:
         chain.append(frame.f_lineno)
         frame = frame.f_back
-    # this subTest's own level of the key: its call chain and its description (message and params, filled in once it
-    # is open); a case is keyed under the whole stack of open subtests, as #185's runner keys it (059a16e)
+    # this subTest's own level of the key: its call chain, and its raw message and own params in a structured,
+    # injective encoding (repr of the message; [name, repr(value)] pairs, sorted): never the display description,
+    # where {'x': 1, 'y': 2} and {'x=1, y': 2} both show as "(x=1, y=2)" (#185 round 25, F2). A case is keyed
+    # under the whole stack of open subtests, outermost first, as #185's runner keys it (059a16e)
     entry = [chain, None]
     cm = _orig_subtest(self, *a, **k)
 
@@ -170,7 +173,11 @@ def _subtest(self, *a, **k):
         stack.append(entry)
         try:
             with cm:
-                entry[1] = self._subtest._subDescription()
+                st = self._subtest
+                own = st.params.maps[0] if hasattr(st.params, "maps") else dict(st.params)  # not the parent's params
+                msg = st._message
+                entry[1] = [None if msg is unittest.case._subtest_msg_sentinel else repr(msg),
+                            sorted([str(k), repr(v)] for k, v in own.items())]
                 yield
         finally:
             stack.pop()
@@ -217,9 +224,7 @@ class Keyed(unittest.TestResult):
         tid = test.id()
         stack = list(test.__dict__.get("_sites") or [])  # every open subtest, outermost first, this one last
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
-        if any(" @" in (d or "") for _, d in stack):
-            kind = "error"  # " @" separates the key's levels: a description holding it is ambiguous
-        key = tid + "".join(f" @{json.dumps(c)} {d}" for c, d in stack)
+        key = json.dumps([tid, stack])  # structured: no separator a description could hold
         self.cases.append([key, subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
@@ -234,7 +239,7 @@ seen = {}
 for key, desc, kind in result.cases:
     seen[key] = seen.get(key, 0) + 1
 out["duplicates"] = [[key, n] for key, n in seen.items() if n > 1]
-out["errors"] += [[key, "a description holding the key separator ' @'"] for key, _, kind in result.cases
+out["errors"] += [[key, "an error in a subtest"] for key, _, kind in result.cases
                   if kind == "error" and not any(e[0] == key for e in out["errors"])]
 print("RESULT " + json.dumps(out))
 """
@@ -336,7 +341,12 @@ for row in ROWS:
         continue
     base_keys, mut_keys = {k for k, _, _ in base["cases"]}, {k for k, _, _ in res["cases"]}
     extra = sorted(mut_keys - base_keys)
-    missing = sorted(k for k in base_keys - mut_keys if not any(m.startswith(k + " @") for m in mut_keys))
+
+    def under(child, parent):  # child is a case opened inside parent's subtest
+        (ct, cs), (pt, ps) = json.loads(child), json.loads(parent)
+        return ct == pt and len(cs) > len(ps) and cs[:len(ps)] == ps
+
+    missing = sorted(k for k in base_keys - mut_keys if not any(under(m, k) for m in mut_keys))
     if extra or missing:
         print(f"INVALID {rid}: the mutant's cases are not the baseline's (extra {extra[:2]}, missing {missing[:2]})")
         bad += 1
