@@ -3564,8 +3564,7 @@ class GroupIdReuse(unittest.TestCase):
                     cannot(f"this runner's subreaper setting cannot be made {wanted}: "
                            f"{os.strerror(ctypes.get_errno())}")
                 reaper, output = self.b3_reap([sys.executable, "-c", stand_in], limit=30)
-                if reaper.get("unavailable"):
-                    cannot(reaper["unavailable"])
+                self.b3_skip_unavailable(reaper, cannot)
                 shell, sleeper = map(int, output.split()[:2])
                 self.assertEqual(reaper["case"], 0, reaper)
                 self.assertEqual((reaper["dumpable"], reaper["proc_owner"]), (0, 0), reaper)  # before the case started
@@ -3791,8 +3790,7 @@ class GroupIdReuse(unittest.TestCase):
                 finally:
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 signal.signal(signal.SIGCHLD, original)
-                if reaper.get("unavailable"):
-                    self.skipTest(reaper["unavailable"])
+                self.b3_skip_unavailable(reaper)
                 sleeper = int(output.split()[0])
                 self.assertEqual((reaper["case"], reaper["sigchld_ignored"]),
                                  (-int(signal.SIGSYS), disposition == signal.SIG_IGN), reaper)
@@ -3843,17 +3841,17 @@ class GroupIdReuse(unittest.TestCase):
                     "p.stdout.close()\n"
                     "print(p.pid, line.strip(), flush=True)\n")
         reaper, output = self.b3_reap([sys.executable, "-c", stand_in, named], limit=30)
-        if reaper.get("unavailable"):
-            self.skipTest(reaper["unavailable"])
+        self.b3_skip_unavailable(reaper)
         sleeper, rc, name = output.split()[:3]
         sleeper = int(sleeper)
-        if (rc, bytes.fromhex(name)) != ("0", b"\xffleft"):  # its teardown was still checked below; skipped after
-            self.assertIn(sleeper, reaper["reaped"], reaper)
-            self.skipTest(f"the sleeper could not take a name that is not UTF-8 (prctl {rc}, stat shows "
-                          f"{bytes.fromhex(name)!r}): the census's read of such a name is not exercised here")
+        # the run and its teardown first, whatever the rename did: a skip below hides neither (GPT's fifty-third
+        # review, P2: with the rename refused, a report that named the sleeper reaped skipped, an unresolved one too)
         self.assertEqual((reaper["error"], reaper["case"], reaper["no_children"], reaper["unresolved"]),
                          (None, 0, True, None), reaper)
         self.assertIn(sleeper, reaper["reaped"], reaper)
+        if (rc, bytes.fromhex(name)) != ("0", b"\xffleft"):
+            self.skipTest(f"the sleeper could not take a name that is not UTF-8 (prctl {rc}, stat shows "
+                          f"{bytes.fromhex(name)!r}): the census's read of such a name is not exercised here")
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_reaper_tears_down_whatever_ends_its_wait(self):
@@ -3959,8 +3957,7 @@ class GroupIdReuse(unittest.TestCase):
                     started = time.monotonic()
                     reaper, output = self.b3_reap([sys.executable, "-c", stand_in, str(int(number)), str(wait)],
                                                   limit=limit, popen=launcher(defaults))
-                    if reaper.get("unavailable"):
-                        self.skipTest(reaper["unavailable"])
+                    self.b3_skip_unavailable(reaper)
                     sleeper = int(output.split()[0])
                     if error:
                         self.assertIn(error, reaper.get("error") or "", (inherited, reaper))
@@ -3974,6 +3971,61 @@ class GroupIdReuse(unittest.TestCase):
                 for number, handler in saved.items():
                     signal.signal(number, handler)
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_b3_tests_skip_only_once_their_reapers_run_is_shown_clean(self):
+        # Each B3 test that can skip after a real run of B3's reaper shows that run clean first: a skip hides no
+        # teardown, no case status and no error of the reaper's (GPT's fifty-third review, P2: with its sleeper's
+        # rename refused, the name test skipped on any report that named the sleeper reaped, an unresolved teardown
+        # too; and its class audit: every test skipped on an unavailable prerequisite, a reaper not seen to end too).
+        # Each runs here with b3_reap answering a report of the reaper's as b3_reap makes it; only a clean one skips
+        from unittest import mock
+        base = {"unavailable": None, "error": None, "dumpable": None, "proc_owner": None, "case": None,
+                "stalled": False, "reaped": [], "pending": [], "refused": {}, "unreadable": {}, "no_children": False,
+                "sigchld_ignored": None, "cleanup_errors": []}
+
+        def report(records, returncode=0, **kwargs):
+            return self.b3_reaper_report(b"".join(json.dumps(record).encode() + b"\n" for record in records),
+                                         returncode, **kwargs)
+
+        def outcome(name, reaper, output=""):  # how the test NAME ends with b3_reap answering (REAPER, OUTPUT)
+            test = type(self)(name)
+            test.b3_reap = lambda *args, **kwargs: (json.loads(json.dumps(reaper)), output)
+            result = unittest.TestResult()
+            with mock.patch.dict(os.environ):  # a skip is a skip here, whatever this run requires
+                os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)
+                test.run(result)
+            if result.errors:
+                return f"error: {result.errors[0][1][-500:]}"
+            return "skip" if result.skipped else "fail" if result.failures else "pass"
+        missing = dict(base, unavailable="B3's reaper cannot become a subreaper: Operation not permitted")
+        sleeper = 4242
+        torn = dict(base, case=0, dumpable=0, proc_owner=0, reaped=[4241, sleeper], no_children=True)
+        left = dict(torn, no_children=False, pending=[4243])  # still the reaper's child at its deadline
+        renamed, refused = f"{sleeper} 0 " + b"\xffleft".hex(), f"{sleeper} -1 " + b"python3".hex()
+        clean, unresolved = report([{"starting": True}, torn]), report([{"starting": True}, left])
+        self.assertEqual((clean["unresolved"], bool(unresolved["unresolved"])), (None, True), (clean, unresolved))
+        census = "test_b3_reaper_reads_any_name_proc_shows"
+        for reaper, output, expected in ((clean, renamed, "pass"), (clean, refused, "skip"),
+                                         (unresolved, renamed, "fail"), (unresolved, refused, "fail")):
+            self.assertEqual(outcome(census, reaper, output), expected, (reaper, output))
+        # an unavailable prerequisite skips only a reaper seen to end, with case()'s pipes released, that started
+        # nothing: one not seen to end after its SIGKILL, or with the pipes still held, fails each test
+        unended = report([missing], None, hung=32, unended="B3's reaper did not end within 32 s, nor within 10 s of "
+                                                         "its SIGKILL: it and what it held may run on")
+        held = report([missing], 0, held="case()'s pipes were still held once B3's reaper ended: something the "
+                                         "case left runs on")
+        for name in ("test_b3_reaper_ends_what_its_case_leaves_and_leaves_the_runner_as_it_was",
+                     "test_b3_reaper_keeps_its_children_whatever_sigchld_it_inherits", census,
+                     "test_b3_reaper_tears_down_whatever_ends_its_wait"):
+            for reaper, expected in ((report([missing]), "skip"), (unended, "fail"), (held, "fail")):
+                self.assertEqual(outcome(name, reaper), expected, (name, reaper))
+        # and B3 itself, whose skip is b3_verdict's: a report that names an unavailable prerequisite, and a started
+        # case, a status, an error or a child reaped, is no skip
+        self.assertEqual(self.b3_verdict({}, None, report([missing])), ("skip", missing["unavailable"]))
+        for extra in ({"started": True}, {"case": 0}, {"error": "OSError(5, 'Input/output error')"},
+                      {"reaped": [41]}, {"pending": [41]}, {"cleanup_errors": ["x"]}, {"stalled": True}):
+            self.assertEqual(self.b3_verdict({}, None, dict(report([missing]), **extra))[0], "fail", extra)
 
     def test_b3_verdict_puts_an_unresolved_teardown_after_what_was_seen(self):
         # B3's verdict with its reaper's report (b3_verdict): a reaper that cannot run skips B3; a case that ended with
@@ -4205,6 +4257,15 @@ class GroupIdReuse(unittest.TestCase):
             if reaper.get("unresolved"):  # a reaper not seen to end, or pipes held: not a skip
                 return "fail", (f"B3's teardown is unresolved: {reaper['unresolved']} (B3 would have skipped: "
                                 f"{reaper['unavailable']})")
+            # nor one that started its case, or says what a case or a teardown did: a skip hides none of it (GPT's
+            # fifty-third review, the class audit of its P2)
+            did = {key: reaper[key] for key in ("started", "stalled", "error", "reaped", "pending", "cleanup_errors")
+                   if reaper.get(key)}
+            if reaper.get("case") is not None:
+                did["case"] = reaper["case"]
+            if did:
+                return "fail", (f"B3's reaper reported an unavailable prerequisite ({reaper['unavailable']}), and "
+                                f"also what only a run reports: {did}")
             return "skip", reaper["unavailable"]
         if reaper.get("unstarted"):  # nothing of the case's ran, nor can be left
             return "fail", f"B3 is inconclusive: {reaper['unstarted']}"
@@ -4225,6 +4286,17 @@ class GroupIdReuse(unittest.TestCase):
         if verdict and reaper.get("reaped"):
             why = f"{why} (B3's reaper ended and reaped what its case left: {reaper['reaped']})"
         return verdict, why
+
+    def b3_skip_unavailable(self, reaper: dict, cannot=None) -> None:
+        """Where B3's reaper, run by a test, reported an unavailable prerequisite: a skip (CANNOT(why), or skipTest) as
+        B3's own, which b3_verdict gives only for a reaper seen to end, with case()'s pipes released, that started
+        nothing; otherwise a failure, so that the skip hides no teardown (GPT's fifty-third review, the class audit of
+        its P2: each such test skipped on the prerequisite alone)."""
+        if reaper.get("unavailable"):
+            verdict, why = self.b3_verdict({}, None, reaper)
+            if verdict != "skip":
+                self.fail(why)
+            (cannot or self.skipTest)(why)
 
     @staticmethod
     def b3_last_report(stdout) -> dict:
