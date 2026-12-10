@@ -744,6 +744,17 @@ After GPT's sixty-first review of #179 (test code only):
     R9 with pidfd_send_signal refused (EPERM, ENOSYS) in each case's process: B2 passes, R6 and R9 skip or fail so
   - the older kernel's stand-in (OLD_KERNEL) wraps pidfd_send_signal only where this Python has it: it read it
     unchecked, and R6's and R9's older-kernel cases failed at their start on a Python without it
+
+After GPT's sixty-second review of #179 (test code only):
+  - the refused-signal test runs B2, R6 and R9 each as a subtest of its own, so B2's own unmet prerequisites skip only
+    B2's (they skipped the whole test, R6's and R9's checks with it); the reason R6 and R9 must give is the case
+    program's own pidfd_refusal() run in this runner with the same stand-in, so a pidfd_open refused here comes first
+    (it was taken from hasattr alone); and each run's outcomes are counted kind by kind (driven_outcome), every one
+    checked for that reason: one failure and one skip passed for two failures. The other tests that drive a test here
+    (the census tests' outcome(), the control's test) count the same way
+  - the coordinator's audit of assertions that accept more than one outcome: B3's verdict test checked that a reason
+    starts with its first text in every row but the skips (a skip row's first text was not its start: now it is),
+    and the preflight child's test pins the kind of each answer, the three that ended clean included
 """
 from __future__ import annotations
 
@@ -3085,6 +3096,21 @@ class GroupIdReuse(unittest.TestCase):
             self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
         self.skipTest(why)
 
+    @staticmethod
+    def driven_outcome(result: unittest.TestResult, runs: int = 1) -> str:
+        """How a test this file drives (test.run(result)) ended, from RESULT's entries counted kind by kind: "pass" with
+        none; "skip", "fail" or "error" only when all RUNS of its outcomes (one per subtest, or one for a test without
+        subtests) are of that one kind; anything else is "mixed", with the counts and the reasons (GPT's sixty-second
+        review, F3: an aggregate took one failure and one skip for the two failures it expected)."""
+        counts = {"fail": len(result.failures), "error": len(result.errors), "skip": len(result.skipped)}
+        if not any(counts.values()):
+            return "pass"
+        kinds = [kind for kind, count in counts.items() if count]
+        if len(kinds) == 1 and counts[kinds[0]] == runs:
+            return kinds[0]
+        reasons = " | ".join(str(entry[1])[-300:] for entry in result.failures + result.errors + result.skipped)
+        return f"mixed: {counts}: {reasons}"
+
     def pidfds_unusable(self, why: str) -> None:
         """R6 and R9 read the group flag, which needs pidfds that open and signal: where this Python lacks them, or they
         are refused here (an identified refusal, with its errno: the case program's pidfd_refusal), the test skips,
@@ -4313,9 +4339,11 @@ class GroupIdReuse(unittest.TestCase):
             with mock.patch.dict(os.environ), mock.patch.object(ctypes, "CDLL", lambda *args, **kwargs: libc):
                 os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)  # a skip is a skip here, whatever this run requires
                 test.run(result)
-            if result.errors:
-                return f"error: {result.errors[0][1][-500:]}", len(asked), libc.calls
-            return "skip" if result.skipped else "fail" if result.failures else "pass", len(asked), libc.calls
+            kind = self.driven_outcome(result)  # one outcome, counted (GPT's sixty-second review's class audit)
+            if kind not in ("pass", "skip", "fail"):
+                reasons = " | ".join(str(entry[1])[-500:] for entry in result.errors + result.failures)
+                return f"{kind}: {reasons}", len(asked), libc.calls
+            return kind, len(asked), libc.calls
         missing = dict(base, unavailable="B3's reaper cannot become a subreaper: Operation not permitted")
         sleeper = 4242
         torn = dict(base, case=0, dumpable=0, proc_owner=0, reaped=[4241, sleeper], no_children=True)
@@ -4370,7 +4398,7 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(self.b3_verdict(passing, None, dict(clean, reaped=[41])), (None, None))
         for r, stalled, reaper, output, verdict, texts in (
                 (dict(trapped, cleanup_unusable="waitid refused"), None, dict(clean, reaped=[41]), "", "skip",
-                 ["cannot run the cleanup B3 checks: waitid refused", "reaped what its case left: [41]"]),
+                 ["B3's case cannot run the cleanup B3 checks: waitid refused", "reaped what its case left: [41]"]),
                 ({}, None, {"unavailable": "B3's reaper cannot become a subreaper: EPERM"}, "", "skip",
                  ["B3's reaper cannot become a subreaper"]),
                 (went_through, None, unresolved, "", "fail",
@@ -4393,7 +4421,9 @@ class GroupIdReuse(unittest.TestCase):
             self.assertEqual(decided, verdict, (r, reaper, why))
             for text in texts:
                 self.assertIn(text, why)
-            self.assertTrue(why.startswith(texts[0]) or verdict == "skip", why)  # what came first stays first
+            # what came first stays first, in every row: a skip's too (the coordinator's audit after GPT's sixty-second
+            # review: skips were exempt, as one row's first text was not its reason's start)
+            self.assertTrue(why.startswith(texts[0]), why)
 
     def test_b3_decision_keeps_what_was_seen_and_fails_an_inconclusive_preflight(self):
         # B3's verdict on its case's report (b3_decision), in its order (the owner's decision of 2026-12-09, after a
@@ -4661,8 +4691,7 @@ class GroupIdReuse(unittest.TestCase):
                         os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
                     test.run(result)
                 said = (result.skipped or result.failures or result.errors or [(None, "")])[0][1]
-                got_outcome = ("error" if result.errors else "skip" if result.skipped else "fail" if result.failures
-                               else "pass")
+                got_outcome = self.driven_outcome(result)  # one outcome, counted (GPT's sixty-second review)
                 self.assertEqual((got_outcome, text in said, len(asked), libc.calls), (expected, True, 1, [4, 3]),
                                  (removed, strict, said[-600:]))
         # and a stand-in is never an answer: the control that reaches one (no row above removes or replaces anything
@@ -4701,11 +4730,16 @@ class GroupIdReuse(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the case's pidfd calls are Linux")
     def test_a_refused_pidfd_send_signal_skips_only_the_flags_readers(self):
-        """With both pidfd calls present and pidfd_send_signal refused, as a sandbox refuses it (every call answered with
-        EPERM, or ENOSYS, by a stand-in installed in each case's process before the case program runs; production in
-        that process gets the same answer): B2, none of whose cases asks the group flag, reaches its cleanup assertions
-        and passes; R6 and R9, which read the flag, skip with the refusal, or fail with HOLDSHORT_REQUIRE_SECCOMP=1
-        (GPT's sixty-first review: every case asked the flag, and the refusal failed B2's six cases at their start)."""
+        """With pidfd_send_signal refused, as a sandbox refuses it (every call answered with EPERM, or ENOSYS, by a
+        stand-in installed in each case's process before the case program runs; production in that process gets the
+        same answer): B2, none of whose cases asks the group flag, reaches its cleanup assertions and passes; R6 and R9,
+        which read the flag, skip with an identified reason, or fail with HOLDSHORT_REQUIRE_SECCOMP=1 (GPT's sixty-first
+        review: every case asked the flag, and the refusal failed B2's six cases at their start).
+        GPT's sixty-second review: each of B2, R6 and R9 is a subtest of its own, so B2's own unmet prerequisites skip
+        only B2's (F1); the reason R6 and R9 must give is what the case program's own check (pidfd_refusal) gives in
+        this runner with the same stand-in, so a pidfd_open refused or missing here comes first (F2); and each run's
+        outcomes are counted kind by kind, every one checked for that reason (F3)."""
+        import types
         from unittest import mock
         b2 = "test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped"
         r6 = "test_r6_linux_the_fallback_kills_through_the_pidfd_and_never_by_group_id"
@@ -4715,34 +4749,46 @@ class GroupIdReuse(unittest.TestCase):
                        "def refused(*args, **kwargs):\n"
                        f"    raise OSError(errno.{err}, 'pidfd_send_signal refused (a stand-in for a sandbox)')\n"
                        "signal.pidfd_send_signal = refused\n")
-            for name, strict, expected, cases in (
-                    (b2, False, "pass", ["pid-reused-direct-terminate", "pid-reused-direct-exit",
-                                         "pid-reused-adopted-terminate", "pid-reused-adopted-exit",
-                                         "status-kept-reap", "status-kept-killall"]),
-                    (r6, False, "skip", ["alive", "alive"]), (r6, True, "fail", ["alive", "alive"]),
-                    (r9, False, "skip", ["keeper-killed", "keeper-killed"]),
-                    (r9, True, "fail", ["keeper-killed", "keeper-killed"])):
-                test, asked, result = type(self)(name), [], unittest.TestResult()
 
-                def case(case_name, old_kernel=False, prefix=(), real_case=test.case, asked=asked, prelude=prelude):
-                    asked.append(case_name)
-                    return real_case(case_name, old_kernel, prefix, prelude=prelude)
-                test.case = case
-                with mock.patch.dict(os.environ):
-                    os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)
-                    if strict:
-                        os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
-                    test.run(result)
-                if name == b2 and result.skipped and not asked:  # B2's own prerequisites are unmet here
-                    self.skipTest(f"B2 cannot run here: {result.skipped[0][1]}")
-                got = ("error" if result.errors else "fail" if result.failures else "skip" if result.skipped
-                       else "pass")
-                said = " | ".join(str(entry[1]) for entry in result.errors + result.failures + result.skipped)
-                self.assertEqual((got, asked), (expected, cases), (err, name, strict, said[-1500:]))
-                if expected != "pass":  # the identified reason: the refusal, or, on a Python without pidfd_open, that
-                    reason = ("pidfd_send_signal was refused here: " if hasattr(os, "pidfd_open")
-                              else "this Python has no pidfds")  # (the stand-in gives it pidfd_send_signal)
-                    self.assertEqual(said.count(reason), 2, (err, name, said[-1500:]))
+            def refused(*args, err=err, **kwargs):
+                raise OSError(getattr(errno, err), "pidfd_send_signal refused (a stand-in for a sandbox)")
+            # what the cases must report: the case program's own check, run here with the same stand-in; only its
+            # fixed part is matched, so no text formed in two processes is compared
+            why = self.reuse_def("pidfd_refusal", {"os": os, "signal": types.SimpleNamespace(pidfd_send_signal=refused)})()
+            self.assertIsNotNone(why, "the stand-in refuses every call, so something is refused here")
+            reason = why if why == "this Python has no pidfds" else why[:why.index(": ") + 2]
+            for name, strict, expected, runs, cases in (
+                    (b2, False, "pass", 6, ["pid-reused-direct-terminate", "pid-reused-direct-exit",
+                                            "pid-reused-adopted-terminate", "pid-reused-adopted-exit",
+                                            "status-kept-reap", "status-kept-killall"]),
+                    (r6, False, "skip", 2, ["alive", "alive"]), (r6, True, "fail", 2, ["alive", "alive"]),
+                    (r9, False, "skip", 2, ["keeper-killed", "keeper-killed"]),
+                    (r9, True, "fail", 2, ["keeper-killed", "keeper-killed"])):
+                with self.subTest(err=err, test=name[:8], strict=strict):
+                    test, asked, result = type(self)(name), [], unittest.TestResult()
+
+                    def case(case_name, old_kernel=False, prefix=(), real_case=test.case, asked=asked, prelude=prelude):
+                        asked.append(case_name)
+                        return real_case(case_name, old_kernel, prefix, prelude=prelude)
+                    test.case = case
+                    with mock.patch.dict(os.environ):
+                        os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)
+                        if strict:
+                            os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
+                        test.run(result)
+                    if name == b2 and not asked:  # B2's own prerequisites are unmet here: this subtest alone says so
+                        before = self.driven_outcome(result)  # one outcome, before any of its subtests
+                        if before == "skip":
+                            self.skipTest(f"B2 cannot run here: {result.skipped[0][1]}")
+                        self.fail(f"B2 asked none of its cases: {before}")
+                    got = self.driven_outcome(result, runs)
+                    self.assertEqual((got, asked), (expected, cases), (err, name, strict))
+                    for entry in result.failures if strict else result.skipped:  # each one, with the reason
+                        said = str(entry[1])
+                        self.assertIn(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {reason}" if strict else reason, said,
+                                      (err, name, strict))
+                        if not strict:
+                            self.assertTrue(said.startswith(reason), (err, name, said))
 
     def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
                 popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
@@ -5262,7 +5308,7 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("could not be started (its acknowledgement page: OSError(12", why or "")
         self.assertEqual(kinds[-1], "unavailable")
         why, at, kills = ask((42, 0), answer_at=3)  # returned after 3 s: within the limit, so not killed
-        self.assertEqual((why, kills), (None, []))
+        self.assertEqual((kinds[-1], why, kills), (None, None, []))
         self.assertTrue(3 <= at < 3.1, at)
         why, _, _ = ask((42, int(signal.SIGSYS)))  # ended by SIGSYS (a policy that traps the call)
         self.assertIn(f"was ended by signal {int(signal.SIGSYS)} during the preflight", why)
@@ -5298,7 +5344,7 @@ class GroupIdReuse(unittest.TestCase):
             self.assertEqual(kinds[-1], "unavailable")
             self.assertEqual((at, kills), (0.0, []))
         why, at, kills = ask((42, 0), stall=6, answer_at=6.5)  # 6 s stopped, then it answers: not killed
-        self.assertEqual((why, kills), (None, []))
+        self.assertEqual((kinds[-1], why, kills), (None, None, []))
         self.assertTrue(6.5 <= at < 6.6, at)
         why, at, kills = ask((0, 0), slow=0.3)  # every poll 0.3 s late: 0.1 s each counted, so about 16 s of wall time
         self.assertIn("did not end within 5 s", why)
@@ -5306,7 +5352,7 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(kills, [(42, signal.SIGKILL)])
         self.assertTrue(15 <= at < 17, at)  # a heuristic, not a bound in wall time; case()'s 120 s timeout is that
         why, at, kills = ask((0, 0), after_kill=(42, 0))  # it ended normally before SIGKILL reached it
-        self.assertEqual((why, kills), (None, [(42, signal.SIGKILL)]))
+        self.assertEqual((kinds[-1], why, kills), (None, None, [(42, signal.SIGKILL)]))
         why, _, _ = ask((0, 0), after_kill=(42, 3 << 8))  # it ended with status 3 before SIGKILL reached it
         self.assertIn("was not shown to have closed its copies of case()'s stdout and stderr", why or "")
         self.assertEqual(kinds[-1], "inconclusive")
