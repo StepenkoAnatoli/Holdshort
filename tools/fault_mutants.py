@@ -383,12 +383,32 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
 
 
 def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
-    """Run the named test methods (all, if none) of both files in this tree: per-case results and, with trace_dir,
-    the acts each case executed. Writes out (JSON)."""
+    """Run the named tests (full unittest ids; all, if none) of FILES in this tree: per-case results and, with
+    trace_dir, the acts each case executed. Writes out (JSON).
+
+    A case is a test, keyed by its full unittest id (module, class, method), or one subTest invocation of it, keyed
+    "<id> #<n> <description>" with n counting that test's subTest invocations from 0 in the order they run: two classes
+    with the same method name, or one method repeating a subTest description, are distinct cases (GPT on 62999b9, F4).
+    The trace and the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a
+    tab or a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all
+    errors of that case, never a result."""
     import unittest
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
     results: dict[str, dict] = {}
+    broken: dict[str, str] = {}  # case: the first reason its records cannot be trusted (applied at the end)
+
+    def record(key, value):
+        if key in results:
+            broken.setdefault(key, "duplicate result records for one case")
+        if "\t" in key or "\n" in key:
+            broken.setdefault(key, "a case key holding a tab or a newline")
+        results[key] = value
+
+    def key_of(test):
+        if isinstance(test, unittest.case._SubTest):
+            return getattr(test, "_fault_case", None) or f"{test.id()} #? (a subtest outside the harness's subTest)"
+        return test.id()
     if trace_dir is not None:
         os.environ["HOLDSHORT_ACT_TRACE"] = str(trace_dir)
         os.environ["HOLDSHORT_ACT_ROOT"] = str(ROOT)
@@ -403,7 +423,10 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     def subTest(self, msg=unittest.case._subtest_msg_sentinel, **params):
         with original_subtest(self, msg, **params):
             previous = _CASE[0]
-            set_case(f"{self._testMethodName} {self._subtest._subDescription()}")
+            n = self.__dict__.get("_fault_subtests", 0)
+            self.__dict__["_fault_subtests"] = n + 1
+            self._subtest._fault_case = f"{self.id()} #{n} {self._subtest._subDescription()}"
+            set_case(self._subtest._fault_case)
             try:
                 yield
             finally:
@@ -420,45 +443,51 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     class Result(unittest.TestResult):
         def startTest(self, test):
             super().startTest(test)
-            set_case(test._testMethodName)
+            test.__dict__["_fault_subtests"] = 0
+            set_case(test.id())
 
         def addSuccess(self, test):
-            results[test._testMethodName] = {"outcome": "pass"}
+            record(key_of(test), {"outcome": "pass"})
 
         def addFailure(self, test, err):
-            results[test._testMethodName] = {"outcome": "fail", "detail": detail(test, err)}
+            record(key_of(test), {"outcome": "fail", "detail": detail(test, err)})
 
         def addError(self, test, err):
-            name = getattr(test, "_testMethodName", str(test))
-            results[name] = {"outcome": "error", "detail": detail(test, err)}
+            record(key_of(test), {"outcome": "error", "detail": detail(test, err)})
 
         def addSkip(self, test, reason):
-            results[test._testMethodName] = {"outcome": "skip", "detail": reason}
+            record(key_of(test), {"outcome": "skip", "detail": reason})
 
         def addSubTest(self, test, subtest, err):
-            case = f"{test._testMethodName} {subtest._subDescription()}"
+            case = key_of(subtest)
             if err is None:
-                results[case] = {"outcome": "pass"}
+                record(case, {"outcome": "pass"})
             elif issubclass(err[0], test.failureException):
-                results[case] = {"outcome": "fail", "detail": detail(test, err)}
+                record(case, {"outcome": "fail", "detail": detail(test, err)})
             elif issubclass(err[0], unittest.SkipTest):
-                results[case] = {"outcome": "skip", "detail": str(err[1])}
+                record(case, {"outcome": "skip", "detail": str(err[1])})
             else:
-                results[case] = {"outcome": "error", "detail": detail(test, err)}
+                record(case, {"outcome": "error", "detail": detail(test, err)})
 
         def addExpectedFailure(self, test, err):
-            results[test._testMethodName] = {"outcome": "error", "detail": "expected failure"}
+            record(key_of(test), {"outcome": "error", "detail": "expected failure"})
 
         def addUnexpectedSuccess(self, test):
-            results[test._testMethodName] = {"outcome": "error", "detail": "unexpected success"}
+            record(key_of(test), {"outcome": "error", "detail": "unexpected success"})
 
     import importlib
-    suite = unittest.TestSuite()
+    suite, loaded = unittest.TestSuite(), set()
     for rel in FILES:
         module = importlib.import_module(rel[:-3].replace("/", "."))
         for t in _flatten(unittest.defaultTestLoader.loadTestsFromModule(module)):
-            if not names or t._testMethodName in names:
+            if t.id() in loaded:
+                broken.setdefault(t.id(), "a test id loaded twice")
+            loaded.add(t.id())
+            if not names or t.id() in names:
                 suite.addTest(t)
+    for name in names:
+        if name not in loaded:
+            broken.setdefault(name, "a named test not found")
     if trace_dir is not None:
         t = _tracer()
         sys.settrace(t)
@@ -466,6 +495,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     suite.run(Result())
     sys.settrace(None)
     threading.settrace(None)
+    for key, why in broken.items():
+        results[key] = {"outcome": "error", "detail": why}
     hits = {case: sorted(ids) for case, ids in _HITS.items()}
     if trace_dir is not None:
         for f in trace_dir.glob("child-*.tsv"):
@@ -567,14 +598,14 @@ def copy_tree(src: Path, dst: Path):
 def run_harness(tree: Path, names: list[str], trace: bool, timeout: int) -> dict | str:
     out = tree / ".fault-harness.json"
     out.unlink(missing_ok=True)
-    cmd = [sys.executable, str(tree / "tools" / "fault_mutants.py"), "--harness", str(out)]
+    cmd = [sys.executable, str(tree / "tools" / "fault_mutants.py"), "--harness", str(out), "--files", *FILES]
     trace_dir = tree / ".fault-trace"
     if trace:
         shutil.rmtree(trace_dir, ignore_errors=True)
         (trace_dir / "site").mkdir(parents=True)
         (trace_dir / "site" / "sitecustomize.py").write_text(SITECUSTOMIZE, encoding="utf-8")
         cmd += ["--trace-dir", str(trace_dir)]
-    cmd += names
+    cmd += ["--", *names]
     # no bytecode is written or reused: each mutant tree is a fresh copy without __pycache__, and with
     # PYTHONDONTWRITEBYTECODE no cached .pyc (validated only by a whole-second mtime and the size) can stand in for a
     # mutated source in this run or a later one (the coordinator, from #187's runner)
@@ -642,7 +673,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
             if problem:
                 return act, cases, "INVALID", [("-", ("HARNESS", problem))]
             src.write_text(mutated, encoding="utf-8")
-            names = sorted({c.split(" ")[0] for c in cases})
+            names = sorted({c.split(" ")[0] for c in cases})  # full test ids
             res = run_harness(tree, names, False, timeout)
             if isinstance(res, str):
                 return act, cases, "HARNESS", [(c, ("HARNESS", res)) for c in cases]
@@ -669,9 +700,13 @@ def main(argv=None) -> int:
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--dev", action="store_true", help="development only: prove despite inventory problems")
-    ap.add_argument("--dev-tests", nargs="*", default=[], help="development only: trace just these test methods")
+    ap.add_argument("--dev-tests", nargs="*", default=[], help="development only: trace just these tests (full ids)")
+    ap.add_argument("--files", nargs="+", help="the test files, relative to the tree (default: the two host suites)")
     ap.add_argument("ids", nargs="*")
     args = ap.parse_args(argv)
+    if args.files:
+        global FILES
+        FILES = tuple(args.files)
     if args.harness:
         return harness(Path(args.harness), Path(args.trace_dir) if args.trace_dir else None, args.ids)
     found, problems = inventory()

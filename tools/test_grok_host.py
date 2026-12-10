@@ -6158,6 +6158,9 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPT
              GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979, OwnerDecisions46fa979):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
         setattr(GPTReview7da420c, _name, None)
+# the loop names go: a module-level name for a test class is a second copy of its tests to the loader (_cls named
+# OwnerDecisions46fa979 last, so its tests ran twice under one id; GPT on 62999b9, F4's duplicate check)
+del _cls, _name
 
 
 if __name__ == "__main__":
