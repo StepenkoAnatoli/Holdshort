@@ -1117,6 +1117,8 @@ def conformance_cases():
     out.append(("__file__", "global", source("__file__", body="global __file__"), False))
     out.append(("pathlib path", "module", source("str(Path(F))", prelude="Path = pathlib.PurePath\n"), False))
     out.append(("module name", "twice", source("F", prelude='F = "/usr/lib/python3/json/decoder.py"\n'), False))
+    out.append(("module name", "unpacked", source("U", prelude='U, V = (F, "x")\n'), True))
+    out.append(("module name", "unpacked sibling", source("U", prelude="U, V = (F, F.upper())\n"), False))
     return out
 
 
@@ -1256,6 +1258,24 @@ importlib.import_module("json")  # EXPECT
 class T(unittest.TestCase):
     def test_nothing(self):
         self.assertTrue(held)
+'''
+
+
+# GPT on 3da4cd2, F3, exactly: a tuple unpacking whose other element is no accepted form; and its all-constant
+# control.
+TUPLE_UNPACKING = '''
+import importlib
+import unittest
+
+NAME, unused = ("json", object())
+importlib.import_module(NAME)  # EXPECT
+OTHER, TOO = ("json", "decoder")
+importlib.import_module(OTHER)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(TOO)
 '''
 
 
@@ -1909,6 +1929,15 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_tuple_unpacking_resolves_only_when_every_element_does(self):
+        tree = Tree({"fx_tuple_unpacking.py": TUPLE_UNPACKING})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_tuple_unpacking.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

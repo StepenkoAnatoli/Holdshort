@@ -332,8 +332,9 @@ PRECONDITIONS = {
     ".parent": "its base an accepted form",
     ".parents[k]": "a non-negative int constant index within range; its base an accepted form",
     "__file__": "the name __file__ unbound (only then is it the module's own file); in a test file only",
-    "module name": "bound exactly once, at module level, by a top-level plain assignment or equal-length tuple "
-                   "unpacking of an accepted form; bound in no enclosing scope; never declared global or nonlocal",
+    "module name": "bound exactly once, at module level, by a top-level plain assignment of an accepted form, or "
+                   "an equal-length tuple unpacking whose every element is an accepted form; bound in no enclosing "
+                   "scope; never declared global or nonlocal",
     "plain parameter": "of a module-level, undecorated function whose parameters are all plain positional ones (no "
                        "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
                        "every call passes exactly one positional argument per parameter, none starred, no keyword, "
@@ -510,7 +511,10 @@ class Resolver:
                 and self.parents.get(id(whole)) is self.tree and isinstance(whole.value, ast.Tuple)
                 and len(whole.value.elts) == len(stmt.elts)
                 and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
-            return self._accept("module name", self.value(whole.value.elts[stmt.elts.index(target)], depth))
+            values = [self.value(e, depth) for e in whole.value.elts]  # every element, not only this name's
+            if any(v is None for v in values):  # (GPT on 3da4cd2, F3)
+                return None
+            return self._accept("module name", values[stmt.elts.index(target)])
         return None
 
     def _param(self, fn, name, depth):
