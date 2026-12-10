@@ -679,12 +679,31 @@ After GPT's forty-ninth review of #179 (test code only):
   - the reaper's real own_view check compares its answer under a name that is not UTF-8 with its answer before the
     rename, and counts only a rename shown done, as the census's real test now does for its sleeper (GPT's
     fifty-second review, F4: it expected None on any Linux, and an unperformed rename passed it)
+
+After GPT's fifty-fifth review of #179 (test code only):
+  - every probe a test runs before its cases answers by one protocol (probe_answer): its whole stdout is one line,
+    "NAME ok", or "NAME unavailable: <why>" for an identified refusal; under a namespace prefix, unshare's own refusal
+    (it ends with 1, prints nothing on stdout, and its whole stderr is one line naming the step and an errno's text)
+    is one too. Anything else fails the test, never skips it. So for the subreaper probe (B1, B2), the namespace
+    probe (R7, R13, R15, B1, B2, B4) and the next-pid probe (R7, R13, R15, B2): any answer but "ok", a startup line
+    before it included, skipped B1 and B2, and any end but 0 skipped the others
+  - B3's control child answers on a line with its own token, as the trapping filter's probe marks its own: only its
+    "unavailable" with a reason, an end by SIGSYS before it answers, or its group not shown empty, skip B3. Its stall,
+    or any other end or answer, makes the preflight inconclusive, which fails B3; any end but 0, and its stall,
+    skipped it. So does the probe's stall, its output cut before its marker, and any end of it but the two B3
+    knows, each of which skipped B3. B3's case takes a refused subreaper as identified only with production's reason
+    or the call's errno
+  - the reaper's own_view raises on an NSpid line it does not know, and on a read that fails other than by a refusal,
+    so the reaper fails, and B3 with it; each was a reason, and B3 skipped
+  - the two rename tests take their answer only as their whole output in one line, and skip only on a refusal with an
+    errno, or a rename /proc does not show; any other answer fails them
 """
 from __future__ import annotations
 
 import errno
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1667,8 +1686,8 @@ elif case.startswith("send-refused-"):  # B1: a sandbox refuses pidfd_send_signa
     def own_pidfd_calls():  # what this process can do through its own pidfd: (open works, send's errno or None)
         try:
             fd = os.pidfd_open(os.getpid())
-        except OSError:
-            return False, None
+        except OSError as e:
+            return False, e.errno
         try:
             he.signal.pidfd_send_signal(fd, 0)
             return True, None
@@ -2209,6 +2228,39 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     def ended_with(rc):  # how run_bounded's child ended, as its return code says; None: it was not seen to end
         return "was not seen to end" if rc is None else f"ended with {rc}"
 
+    def control_answer(rc, output, errors, timed_out, refused, token):
+        """How B3's control child ended, from run_bounded's RC, OUTPUT, ERRORS, TIMED_OUT and REFUSED, and its answer:
+        a line of its own carrying TOKEN, as the probe's marker does, so that a startup hook's output cannot stand for
+        it. (None, None): it answered "ok" and ended with 0. ("unavailable", why), an identified unmet prerequisite:
+        its group not shown empty after it ended (a refused kill, or a process left), its one answer "unavailable"
+        with its reason (no pidfd_send_signal in this Python, or pidfd_open refused with an errno) and an end with 0,
+        or an end by SIGSYS with no answer (a seccomp trap on what it calls). ("inconclusive", why) for anything else:
+        a stall, another end, no answer, more than one, or one it does not recognize (GPT's fifty-fifth review's class
+        audit: any end other than 0 was taken for a missing prerequisite, and a stall too)."""
+        answers = [line for line in output.splitlines() if line.startswith(f"CONTROL {token} ")]
+        if timed_out is not None:
+            return "inconclusive", ("the control child did not end within 30 s"
+                                    + (f"; {refused}, so it may run on" if refused else ""))
+        if refused is not None:
+            # The control ended, but its group is not shown empty (its kill refused, or a live process left in it):
+            # what it left may run on, and this case cannot clean up after its children here, so nothing it runs next
+            # would start clean (GPT's seventeenth review: B3 went on as if the control had ended clean; the break test
+            # of e7eff8b, H1 and H2: so did it when the kill reached only some of the group). A child not seen to end
+            # (its exit unseen, as waitid was refused, and not reaped within 10 s after its group's kill) is said to be
+            # so: it was reported as "ended with None" (the break test of e9c2101, H4)
+            return "unavailable", (f"the control child {ended_with(rc)}, but {refused}: what it left may run on, and "
+                                   "B3 cannot clean up after its children here")
+        if rc == 0 and answers == [f"CONTROL {token} ok"]:
+            return None, None
+        unavailable = f"CONTROL {token} unavailable: "
+        if rc == 0 and len(answers) == 1 and answers[0].startswith(unavailable) and answers[0][len(unavailable):]:
+            return "unavailable", f"pidfds are not usable here: the control child answered {answers[0][len(unavailable):]}"
+        if rc == -signal.SIGSYS and not answers:
+            return "unavailable", ("pidfds are not usable here: the control child ended by SIGSYS before it answered "
+                                   "(a seccomp trap on pidfd_open, or on its read of pidfd_send_signal)")
+        return "inconclusive", (f"the control child {ended_with(rc)} with no answer that B3 recognizes: its answers "
+                                f"{answers}, its output {output.strip()[-160:]!r}, {errors.strip()[-160:]!r}")
+
     # The positive control the filter's check needs. It shows only that this Python exposes pidfd_send_signal (the
     # attribute is read, the call is not made) and that pidfd_open works; whether pidfd_send_signal reaches seccomp is
     # what the filter's own check below shows (GPT's twelfth review). The signal call is not made here: the check's
@@ -2217,26 +2269,26 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # and missed a regression B3 exists to catch (the break test of 3666d19, contract probe H1 on the delta). Without
     # the signal call in this Python, the check could not pass: skip (GPT's tenth review). The control runs in a
     # child, so a policy that traps or kills on pidfd_open ends the child, not this case (the break test of c9d5db0,
-    # H2 on the delta); one that holds pidfd_open (a notification never answered, a tracer) leaves the child running
-    # past its 30 s, and pidfds are not usable here either (the break test of 5753185, H3 on the delta).
-    rc, _, ctl_err, timed_out, refused, _ = run_bounded(
-        [sys.executable, "-c", "import os, signal; signal.pidfd_send_signal; os.close(os.pidfd_open(os.getpid()))"], 30)
-    if timed_out is not None:
-        out["unusable"] = ("the control child did not end within 30 s (pidfd_open held?)"
-                           + (f"; {refused}, so it may run on" if refused else ""))
-    elif refused is not None:
-        # The control ended, but its group is not shown empty (its kill refused, or a live process left in it): what
-        # it left may run on, and this case cannot clean up after its children here, so nothing it runs next would
-        # start clean (GPT's seventeenth review: B3 went on as if the control had ended clean; the break test of
-        # e7eff8b, H1 and H2: so did it when the kill reached only some of the group)
-        # A child not seen to end (its exit unseen, as waitid was refused, and not reaped within 10 s after its group's
-        # kill) is said to be so: it was reported as "ended with None" (the break test of e9c2101, H4)
-        out["unusable"] = (f"the control child {ended_with(rc)}, but {refused}: what it left may run on, and B3 cannot "
-                           "clean up after its children here")
-    elif rc != 0:  # no pidfd_send_signal in this Python, or pidfd_open missing, refused or trapped
-        out["unusable"] = ("this Python lacks pidfd_send_signal, or pidfd_open does not work here (the control child "
-                           f"ended with {rc}): {ctl_err.strip()[-200:]}")
-    if out.get("unusable"):
+    # H2 on the delta). One that holds pidfd_open (a notification never answered, a tracer) leaves the child running
+    # past its 30 s: that stall, as any answer or end the control does not give, makes B3's preflight inconclusive
+    # (control_answer), which fails B3; only an identified unmet prerequisite skips it.
+    control_token = os.urandom(16).hex()
+    control = ("import os, signal, sys\n"
+               "try:\n"
+               "    signal.pidfd_send_signal\n"
+               "except AttributeError:\n"
+               "    print('CONTROL', sys.argv[1], 'unavailable: this Python has no pidfd_send_signal', flush=True)\n"
+               "    sys.exit(0)\n"
+               "try:\n"
+               "    os.close(os.pidfd_open(os.getpid()))\n"
+               "except OSError as e:\n"
+               "    print('CONTROL', sys.argv[1], 'unavailable: pidfd_open:', os.strerror(e.errno), flush=True)\n"
+               "    sys.exit(0)\n"
+               "print('CONTROL', sys.argv[1], 'ok', flush=True)\n")
+    rc, ctl_out, ctl_err, timed_out, refused, _ = run_bounded([sys.executable, "-c", control, control_token], 30)
+    kind, why = control_answer(rc, ctl_out, ctl_err, timed_out, refused, control_token)
+    if kind:
+        out["unusable" if kind == "unavailable" else "preflight_inconclusive"] = why
         print(json.dumps(out))
         sys.exit(0)
     out["filter"] = deny_pidfd_send_signal(0, trap=True)
@@ -2259,9 +2311,10 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         # notification never answered, as in the control), or pidfd_send_signal after it. That one only a tracer can
         # hold before seccomp: an outer seccomp notifier holds it only if B3's filter does not trap it, since TRAP
         # outranks USER_NOTIF (the break test of e7eff8b, H4), and the two cannot be told apart here. Either way the
-        # filter cannot be shown in force, an unmet prerequisite like a refusal there, as the control's own stall is
-        # (the break test of c6aead8, H3 on the delta); the test names the limit. The timeout and a refused kill are
-        # in the reason, so neither is masked (GPT's thirteenth review)
+        # filter cannot be shown in force, and no refusal is identified: B3's preflight is inconclusive, which fails
+        # it, as the control's own stall now does (GPT's fifty-fifth review's class audit; until then an unmet
+        # prerequisite, the break test of c6aead8, H3 on the delta). The timeout and a refused kill are in the
+        # reason, so neither is masked (GPT's thirteenth review)
         killing = f"; {refused}, so it may run on" if refused else ""
         so_far = (f"; its output so far: {opened.strip()[-80:]!r}, {probe_err.strip()[-120:]!r}"
                   if opened.strip() or probe_err.strip() else "")
@@ -2487,8 +2540,15 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             if reaped == reaps:
                 return f"waitid with P_ALL still answered that it has an ended child after {reaps} were reaped"
             os.waitpid(ended_child.si_pid, 0)  # one it did not start as B3's: reaped, as the cleanup reaps one
+    ctypes.set_errno(0)  # so that an errno read below is the subreaper call's own
     if not he._become_subreaper():
-        out["cleanup_unusable"] = f"it could not become a subreaper (host_execution: {he._why_no_subreaper()})"
+        err = ctypes.get_errno() if he._proc_is_ours() else 0  # no call is made where /proc is another view's
+        if he._proc_is_ours() and not err:  # production said no, with no reason of its own and no errno: not identified
+            out["preflight_inconclusive"] = ("it could not become a subreaper, and neither an errno nor production's "
+                                             f"reason says why (host_execution: {he._why_no_subreaper()})")
+        else:  # /proc is another PID view's, or the call was refused with an errno (GPT's fifty-fifth review's audit)
+            out["cleanup_unusable"] = (f"it could not become a subreaper (host_execution: {he._why_no_subreaper()}"
+                                       + (f": {os.strerror(err)})" if err else ")"))
     else:
         found = ask_in_child()  # an unavailable prerequisite skips B3; an inconclusive preflight fails it
         if found:
@@ -2603,11 +2663,13 @@ def own_view(read=None, getpid=os.getpid):
     class audit of the break test of 1a06ad7, H2)."""
     try:
         status = (read or (lambda path: open(path, "rb").read().decode("ascii", "replace")))("/proc/self/status")
-    except (OSError, ValueError) as e:
+    except OSError as e:
         return f"/proc/self/status cannot be read ({e!r})"
     for line in status.splitlines():
         if line.startswith("NSpid:"):
             ids = line.split()[1:]
+            if not ids or not all(i.isdigit() for i in ids):  # not an answer it knows: raised, so B3 fails, not skips
+                raise ValueError(f"/proc/self/status's NSpid line is not a list of pids: {line!r}")
             if ids == [str(getpid())]:
                 return None
             return f"/proc is not its own PID view (NSpid {' '.join(ids)}, pid {getpid()})"
@@ -2840,25 +2902,46 @@ if __name__ == "__main__":
 
 B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
 
+# The probes a test runs before its cases, each in a process of its own, under the case's prefix. Each answers by one
+# protocol (GroupIdReuse.probe_answer): its whole stdout is one line, "NAME ok" or "NAME unavailable: <why>", the latter only
+# for an identified refusal; any other line, or none, is no answer it gives (GPT's fifty-fifth review)
+# A pid namespace of the test's own: a process started in it answers
+PIDNS_PROBE = 'print("PIDNS ok")'
+
 # Whether a process can become a child subreaper, as production's keeper must for the Linux cleanup it verifies: asked
-# through production's own _become_subreaper, in a process of its own; "ok", or production's reason and the errno
+# through production's own _become_subreaper. Unavailable only with production's reason: /proc another view's (no call
+# is made), or the call refused with its errno
 SUBREAPER_PROBE = r'''
 import ctypes, os, sys
 sys.path.insert(0, sys.argv[1])
 import host_execution as he
-ok = he._become_subreaper()
-err = ctypes.get_errno()
-print("ok" if ok else he._why_no_subreaper() + (f" ({os.strerror(err)})" if err else ""), flush=True)
+ctypes.set_errno(0)
+if he._become_subreaper():
+    print("SUBREAPER ok")
+elif not he._proc_is_ours():
+    print(f"SUBREAPER unavailable: {he._why_no_subreaper()}")
+elif ctypes.get_errno():
+    print(f"SUBREAPER unavailable: {he._why_no_subreaper()} ({os.strerror(ctypes.get_errno())})")
+else:
+    print(f"SUBREAPER said no, with no errno: {he._why_no_subreaper()}")
 '''
 
+# Whether the next pid can be chosen in the namespace: written to ns_last_pid, then shown given. Unavailable only where
+# the write is refused, with its errno; a pid other than the one chosen is no answer the probe knows
 CHOOSE_PID = r'''
-import subprocess
-with open("/proc/sys/kernel/ns_last_pid", "w") as f:
-    f.write("99")
-p = subprocess.Popen(["true"])
-p.wait()
-print(p.pid)
+import os, subprocess
+try:
+    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+        f.write("99")
+except OSError as e:
+    print(f"CHOOSE_PID unavailable: /proc/sys/kernel/ns_last_pid could not be written: {os.strerror(e.errno)}")
+else:
+    p = subprocess.Popen(["true"])
+    p.wait()
+    print("CHOOSE_PID ok" if p.pid == 100 else f"CHOOSE_PID gave pid {p.pid}, not 100")
 '''
+
+ERRNO_TEXTS = frozenset(os.strerror(number) for number in errno.errorcode)
 
 
 @unittest.skipIf(WINDOWS, "process groups are POSIX")
@@ -2886,34 +2969,62 @@ class GroupIdReuse(unittest.TestCase):
         if not shutil.which("unshare"):
             self.no_pid_namespace("unshare is not installed")
 
-    def need_chosen_pids(self, prefix: tuple[str, ...]) -> None:
-        """Two capabilities are probed before a case that reuses pids, and only their absence skips (GPT's fourth review
-        of #175): a pid namespace of the test's own, and choosing the next pid in it. Once both are shown, a case that
-        does not give the chosen pid fails."""
-        self.need_unshare()
-        probe = subprocess.run([*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
-        if probe.returncode != 0:
-            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
-        probe = subprocess.run([*prefix, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
-        if probe.returncode != 0 or probe.stdout.split() != ["100"]:
-            self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+    @staticmethod
+    def probe_answer(probe, name: str) -> tuple[str | None, str]:
+        """A probe's answer (PROBE: its subprocess.CompletedProcess), by the one protocol every probe here keeps: it
+        ended with 0, and its whole stdout is one line, "NAME ok" or "NAME unavailable: <why>". Under a namespace
+        prefix, unshare's own refusal is an answer too: unshare ended with 1, printed nothing on stdout, and its whole
+        stderr is one line of its own naming the step it failed at and an errno's text. ("ok", ""), ("unavailable",
+        why), or (None, what was seen) for anything else, which fails the test that asked, never skips it (GPT's
+        fifty-fifth review: an answer other than "ok", startup output before it included, was taken for a refusal)."""
+        line = re.fullmatch(rf"{name} (ok|unavailable: (\S.*))\n", probe.stdout)
+        if probe.returncode == 0 and line:
+            return ("ok", "") if line.group(1) == "ok" else ("unavailable", line.group(2))
+        refused = re.fullmatch(r"unshare: (.+): (.+)\n", probe.stderr)
+        if probe.returncode == 1 and not probe.stdout and refused and refused.group(2) in ERRNO_TEXTS:
+            return "unavailable", probe.stderr.strip()
+        return None, f"it ended with {probe.returncode} and printed {probe.stdout[-200:]!r} and {probe.stderr[-200:]!r}"
 
-    def need_subreaper(self, prefix: tuple[str, ...], cannot) -> None:
+    def need_probe(self, prefix: tuple[str, ...], name: str, code: str, args: tuple, unavailable: str, cannot,
+                   run=subprocess.run) -> None:
+        """Probe NAME (CODE, with ARGS) run under PREFIX, in a process of its own: on "ok" the test goes on; on an
+        identified refusal, CANNOT(UNAVAILABLE: why), a skip or, under the test's strict flag, a failure; on anything
+        else, a failure (probe_answer). RUN is subprocess.run, but in this file's tests of the probes."""
+        kind, why = self.probe_answer(run([*prefix, sys.executable, "-I", "-c", code, *args], capture_output=True,
+                                          text=True, timeout=60, check=False), name)
+        if kind == "unavailable":
+            cannot(f"{unavailable}: {why}")
+        elif kind is None:
+            self.fail(f"the {name} probe gave no answer it knows (neither '{name} ok' nor an identified refusal): {why}")
+
+    def need_namespace(self, prefix: tuple[str, ...], cannot, run=subprocess.run) -> None:
+        """A pid namespace of the test's own, as PREFIX makes it (PIDNS_PROBE)."""
+        self.need_probe(prefix, "PIDNS", PIDNS_PROBE, (), "no pid namespace here", cannot, run)
+
+    def need_chosen_pid(self, prefix: tuple[str, ...], cannot, run=subprocess.run) -> None:
+        """The next pid chosen in the pid namespace PREFIX makes (CHOOSE_PID)."""
+        self.need_probe(prefix, "CHOOSE_PID", CHOOSE_PID, (), "the next pid cannot be chosen in a pid namespace here",
+                        cannot, run)
+
+    def need_chosen_pids(self, prefix: tuple[str, ...]) -> None:
+        """Two capabilities are probed before a case that reuses pids, and only their identified absence skips (GPT's
+        fourth review of #175; its fifty-fifth review): a pid namespace of the test's own, and choosing the next pid in
+        it. Once both are shown, a case that does not give the chosen pid fails."""
+        self.need_unshare()
+        self.need_namespace(prefix, self.no_pid_namespace)
+        self.need_chosen_pid(prefix, self.no_pid_namespace)
+
+    def need_subreaper(self, prefix: tuple[str, ...], cannot, run=subprocess.run) -> None:
         """B1 and B2 check production's Linux cleanup, which its keeper verifies as a child subreaper. A process started
         as their case is (PREFIX) is asked through production's own _become_subreaper (SUBREAPER_PROBE), in a child of
-        its own, so this runner's setting is never touched. Where it answers that it cannot become one (a sandbox that
-        refuses PR_SET_CHILD_SUBREAPER), the test goes to CANNOT with that answer: a skip, or a failure under the test's
-        strict flag, as for its other prerequisites. A probe that gives no answer fails the test (the coordinator, on the
-        whole file run under that refusal for GPT's fifty-fourth review: B1 and B2 failed there, as production reported
-        the cleanup it could not verify as "failed")."""
-        probe = subprocess.run([*prefix, sys.executable, "-I", "-c", SUBREAPER_PROBE, str(ROOT / "tools")],
-                               capture_output=True, text=True, timeout=60, check=False)
-        answer = probe.stdout.strip()
-        if probe.returncode != 0 or not answer:
-            self.fail(f"whether a process here can become a child subreaper could not be seen: its probe ended with "
-                      f"{probe.returncode}: {(probe.stdout + probe.stderr).strip()[-300:]}")
-        if answer != "ok":
-            cannot(f"a process here cannot become a child subreaper, as production's keeper must: {answer}")
+        its own, so this runner's setting is never touched. Where it answers with production's own reason that it
+        cannot become one (a sandbox that refuses PR_SET_CHILD_SUBREAPER), the test goes to CANNOT: a skip, or a failure
+        under the test's strict flag, as for its other prerequisites. Any other answer fails the test (the coordinator,
+        on the whole file run under that refusal for GPT's fifty-fourth review: B1 and B2 failed there, as production
+        reported the cleanup it could not verify as "failed"; GPT's fifty-fifth review: an unrecognized answer
+        skipped them)."""
+        self.need_probe(prefix, "SUBREAPER", SUBREAPER_PROBE, (str(ROOT / "tools"),),
+                        "a process here cannot become a child subreaper, as production's keeper must", cannot, run)
 
     def case(self, name: str, old_kernel: bool = False, prefix: tuple[str, ...] = ()) -> dict:
         env = dict(os.environ, OLD_KERNEL="1" if old_kernel else "0")
@@ -3179,14 +3290,10 @@ class GroupIdReuse(unittest.TestCase):
         self.need_unshare()
         mounted = ("unshare", "-rpf", "--mount-proc")
         inherited = ("unshare", "-rpf")  # no /proc of its own: the parent namespace's is the one mounted
-        probe = subprocess.run([*inherited, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
-        if probe.returncode != 0:
-            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+        self.need_namespace(inherited, self.no_pid_namespace)
         self.assertTrue(self.case("proc-ours", prefix=mounted)["ours"], "a namespace's own /proc was not taken for its own")
         self.assertFalse(self.case("proc-ours", prefix=inherited)["ours"], "the parent namespace's /proc was taken for its own")
-        probe = subprocess.run([*inherited, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
-        if probe.returncode != 0 or probe.stdout.split() != ["100"]:
-            self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+        self.need_chosen_pid(inherited, self.no_pid_namespace)
         helper = subprocess.Popen([sys.executable, "-c", "import subprocess, time\n"
                                    "c = subprocess.Popen(['sleep', '60'])\nprint(c.pid, flush=True)\ntime.sleep(60)"],
                                   stdout=subprocess.PIPE, text=True)
@@ -3224,10 +3331,9 @@ class GroupIdReuse(unittest.TestCase):
         # The case runs as pid 1 of a pid namespace of its own: what it starts, and anything a failed cleanup leaves,
         # ends with it, and no id of its processes reaches tearDown (the #179 break test's H3; GPT's fourth review).
         prefix = CASE_NS
-        probe = None if not shutil.which("unshare") else subprocess.run(
-            [*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
-        if probe is None or probe.returncode != 0:
-            cannot(f"no pid namespace here: {(probe.stderr.strip()[-200:] if probe else 'unshare is not installed')}")
+        if not shutil.which("unshare"):
+            cannot("no pid namespace here: unshare is not installed")
+        self.need_namespace(prefix, cannot)
         self.need_subreaper(prefix, cannot)  # its cases' "verified" needs the keeper a subreaper
         for how in ("inject", "seccomp"):
             for err in ("enosys", "eperm"):
@@ -3381,7 +3487,11 @@ class GroupIdReuse(unittest.TestCase):
 
         def undecodable(path):
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-        self.assertIn("cannot be read (UnicodeDecodeError", own_view(undecodable, getpid=lambda: 7))
+        with self.assertRaises(UnicodeDecodeError):  # no refusal, so no reason: raised, and B3 fails (GPT's fifty-fifth
+            own_view(undecodable, getpid=lambda: 7)  # review's class audit: it was a reason, and B3 skipped)
+        for nspid in ("NSpid:\n", "NSpid:\tseven\n", "NSpid:\t7 x\n"):  # and an NSpid line it does not know, too
+            with self.assertRaises(ValueError, msg=nspid):
+                own_view(lambda path, nspid=nspid: "Name:\tpython3\n" + nspid, getpid=lambda: 7)
         stats = {"10": "10 (sh) S 7 10 10", "11": "11 (python3) S 99 11 11",  # 11: new, but not the reaper's child
                  "12": "12 (sleep) Z 7 12 12",  # ended and not reaped: still its child
                  "13": FileNotFoundError(errno.ENOENT, "gone"),  # ended and reaped between the listing and its read
@@ -3841,16 +3951,30 @@ class GroupIdReuse(unittest.TestCase):
                   "rc = ctypes.CDLL(None, use_errno=True).prctl(15, b'\\xffx', 0, 0, 0)\n"
                   "name = [line for line in open('/proc/self/status', 'rb').read().splitlines()\n"
                   "        if line.startswith(b'Name:')]\n"
-                  "print(json.dumps({'before': before, 'rc': rc, 'errno': ctypes.get_errno(),\n"
+                  "print('RENAMED', json.dumps({'before': before, 'rc': rc, 'errno': ctypes.get_errno(),\n"
                   "                  'renamed': name == [b'Name:\\t\\xffx'], 'after': own_view()}))\n")
         ran = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60,
                              check=False)
         self.assertEqual(ran.returncode, 0, ran.stderr)
-        seen = json.loads(ran.stdout)
-        if not (seen["rc"] == 0 and seen["renamed"]):  # the rename was not done: nothing here is shown
-            self.skipTest(f"this process could not take a name that is not UTF-8 ({seen}): own_view's real read of "
-                          "such a name is not exercised here")
+        answer = re.fullmatch(r"RENAMED (\{.*\})\n", ran.stdout)  # its whole stdout, one line (GPT's fifty-fifth review)
+        if not answer:
+            self.fail(f"the renamed process gave no answer it knows: {ran.stdout[-300:]!r}, {ran.stderr[-300:]!r}")
+        seen = json.loads(answer.group(1))
+        self.renamed_or_skip(seen["rc"], seen["errno"], seen["renamed"], f"this process ({seen})",
+                             "own_view's real read of such a name")
         self.assertEqual(seen["after"], seen["before"], seen)
+
+    def renamed_or_skip(self, rc: int, err: int, shown: bool, who: str, what: str) -> None:
+        """A rename to a name that is not UTF-8, by prctl's answer (RC, ERRNO) and whether /proc then SHOWN the name:
+        done (RC 0, the name shown), the test goes on; refused (RC -1 with an errno), or not done though prctl answered
+        0 (/proc, which the test reads, is the check), a skip that says WHAT is not exercised; any other answer, a
+        failure (GPT's fifty-fifth review's class audit: any answer but a rename shown done skipped)."""
+        if rc == 0 and shown:
+            return
+        if (rc == -1 and err) or (rc == 0 and not shown):
+            self.skipTest(f"{who} could not take a name that is not UTF-8 (prctl {rc}, errno {err}, the name "
+                          f"{'shown' if shown else 'not shown'} in /proc): {what} is not exercised here")
+        self.fail(f"{who}'s rename gave no answer that prctl gives: {rc}, errno {err}")
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_reaper_reads_any_name_proc_shows(self):
@@ -3859,28 +3983,33 @@ class GroupIdReuse(unittest.TestCase):
         # no child left (the break test of 1a06ad7, H2: its census read stat as UTF-8 text and raised, so the
         # teardown ended and the sleeper ran on; any process in its PID view with such a name was enough)
         named = ("import ctypes, time\n"  # the sleeper: renamed, and saying what its stat shows (GPT's fifty-second
-                 "rc = ctypes.CDLL(None).prctl(15, b'\\xffleft', 0, 0, 0)\n"  # review, F4's class: a rename refused
-                 "stat = open('/proc/self/stat', 'rb').read()\n"  # left it ASCII, and the test passed unexercised)
-                 "print(rc, stat[stat.index(b'(') + 1:stat.rindex(b')')].hex(), flush=True)\n"
+                 "libc = ctypes.CDLL(None, use_errno=True)\n"  # review, F4's class: a rename refused left it ASCII,
+                 "rc = libc.prctl(15, b'\\xffleft', 0, 0, 0)\n"  # and the test passed unexercised)
+                 "stat = open('/proc/self/stat', 'rb').read()\n"
+                 "print('NAMED', rc, ctypes.get_errno(), stat[stat.index(b'(') + 1:stat.rindex(b')')].hex(), "
+                 "flush=True)\n"
                  "time.sleep(20)\n")
         stand_in = ("import subprocess, sys\n"
                     "p = subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdout=subprocess.PIPE, "
                     "stdin=subprocess.DEVNULL, start_new_session=True, text=True)\n"
                     "line = p.stdout.readline()\n"
                     "p.stdout.close()\n"
-                    "print(p.pid, line.strip(), flush=True)\n")
+                    "print('SLEEPER', p.pid, line.strip(), flush=True)\n")
         reaper, output = self.b3_reap([sys.executable, "-c", stand_in, named], limit=30)
         self.b3_skip_unavailable(reaper)
-        sleeper, rc, name = output.split()[:3]
-        sleeper = int(sleeper)
         # the run and its teardown first, whatever the rename did: a skip below hides neither (GPT's fifty-third
         # review, P2: with the rename refused, a report that named the sleeper reaped skipped, an unresolved one too)
         self.assertEqual((reaper["error"], reaper["case"], reaper["no_children"], reaper["unresolved"]),
                          (None, 0, True, None), reaper)
+        # then its answer, the stand-in's whole output in one line (GPT's fifty-fifth review's class audit)
+        answer = re.fullmatch(r"SLEEPER (\d+) NAMED (-?\d+) (\d+) ((?:[0-9a-f]{2})*)\n", output)
+        if not answer:
+            self.fail(f"the stand-in gave no answer it knows: {output[-300:]!r}")
+        sleeper, rc, err, name = (int(answer.group(1)), int(answer.group(2)), int(answer.group(3)),
+                                  bytes.fromhex(answer.group(4)))
         self.assertIn(sleeper, reaper["reaped"], reaper)
-        if (rc, bytes.fromhex(name)) != ("0", b"\xffleft"):
-            self.skipTest(f"the sleeper could not take a name that is not UTF-8 (prctl {rc}, stat shows "
-                          f"{bytes.fromhex(name)!r}): the census's read of such a name is not exercised here")
+        self.renamed_or_skip(rc, err, name == b"\xffleft", f"the sleeper (its stat shows {name!r})",
+                             "the census's read of such a name")
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_reaper_tears_down_whatever_ends_its_wait(self):
@@ -4051,12 +4180,20 @@ class GroupIdReuse(unittest.TestCase):
         sleeper = 4242
         torn = dict(base, case=0, dumpable=0, proc_owner=0, reaped=[4241, sleeper], no_children=True)
         left = dict(torn, no_children=False, pending=[4243])  # still the reaper's child at its deadline
-        renamed, refused = f"{sleeper} 0 " + b"\xffleft".hex(), f"{sleeper} -1 " + b"python3".hex()
+        renamed = f"SLEEPER {sleeper} NAMED 0 0 " + b"\xffleft".hex() + "\n"
+        refused = f"SLEEPER {sleeper} NAMED -1 1 " + b"python3".hex() + "\n"
         clean, unresolved = report([{"starting": True}, torn]), report([{"starting": True}, left])
         self.assertEqual((clean["unresolved"], bool(unresolved["unresolved"])), (None, True), (clean, unresolved))
         census = "test_b3_reaper_reads_any_name_proc_shows"
+        # and only an answer it knows decides (GPT's fifty-fifth review's class audit): its whole output one line, and
+        # a refusal with an errno, or a rename /proc does not show
         for reaper, output, expected in ((clean, renamed, "pass"), (clean, refused, "skip"),
-                                         (unresolved, renamed, "fail"), (unresolved, refused, "fail")):
+                                         (unresolved, renamed, "fail"), (unresolved, refused, "fail"),
+                                         (clean, f"SLEEPER {sleeper} NAMED 0 0 " + b"python3".hex() + "\n", "skip"),
+                                         (clean, "startup diagnostic\n" + renamed, "fail"),
+                                         (clean, renamed.strip(), "fail"), (clean, "unexpected output\n", "fail"),
+                                         (clean, f"SLEEPER {sleeper} NAMED -1 0 " + b"python3".hex() + "\n", "fail"),
+                                         (clean, f"SLEEPER {sleeper} NAMED 1 0 " + b"python3".hex() + "\n", "fail")):
             self.assertEqual(outcome(census, reaper, output), (expected, 1, []), (reaper, output))
         # an unavailable prerequisite skips only a reaper seen to end, with case()'s pipes released, that started
         # nothing: one not seen to end after its SIGKILL, or with the pipes still held, fails each test
@@ -4146,7 +4283,25 @@ class GroupIdReuse(unittest.TestCase):
                  "preflight is inconclusive, not an unmet prerequisite: no acknowledgement"),
                 (dict(trapped, cleanup_unusable="waitid refused"), None, "skip",
                  "cannot run the cleanup B3 checks: waitid refused"),
-                ({"unusable": "no pidfds"}, None, "skip", "no pidfds")):
+                ({"unusable": "no pidfds"}, None, "skip", "no pidfds"),
+                # past the control and the filter, the probe's answer: a stall, an output cut before its marker, an end
+                # B3 does not know, or no probe, is inconclusive, and fails (GPT's fifty-fifth review's class audit:
+                # each was a skip); a trapping probe whose group is not shown empty still skips
+                ({"probe_stalled": "its probe child did not end within 30 s"}, None, "fail",
+                 ("preflight is inconclusive, not an unmet prerequisite: the trapping filter cannot be shown in force "
+                  "here: its probe child did not end")),
+                ({"trap_works": False, "trap_probe": {"marker": "unclear", "returncode": sigsys}}, None, "fail",
+                 ("preflight is inconclusive, not an unmet prerequisite: the trapping filter cannot be shown in force "
+                  "here: its probe child's output was cut")),
+                ({"trap_works": False, "trap_probe": {"marker": "opened", "returncode": 1, "output": "x"}}, None,
+                 "fail", ("preflight is inconclusive, not an unmet prerequisite: the trapping filter cannot be shown "
+                          "in force here: its probe child printed 'x' and ended with 1")),
+                ({"trap_works": False, "trap_probe": {"marker": "", "returncode": 1}}, None, "fail",
+                 "preflight is inconclusive"),
+                ({}, None, "fail", "preflight is inconclusive"),
+                (dict(trapped, probe_cleanup_refused="its kill was refused"), None, "skip",
+                 "B3 cannot clean up after its probe child here: its kill was refused"),
+                ({"filter": "PR_SET_SECCOMP: Invalid argument"}, None, "skip", "no seccomp filter here")):
             decided, why = self.b3_decision(seen, stalled)
             self.assertEqual(decided, verdict, (seen, stalled, why))
             self.assertIn(text, why, (seen, stalled))
@@ -4156,6 +4311,75 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(self.b3_last_report(f"noise\n{first}\n"), trapped)
         self.assertEqual(self.b3_last_report(None), {})
         self.assertEqual(self.b3_last_report(b""), {})
+
+    def test_probes_skip_only_on_an_identified_refusal(self):
+        # Each probe a test runs before its cases answers by one protocol (probe_answer): its whole stdout one line,
+        # "NAME ok" or "NAME unavailable: <why>", or, under a namespace prefix, unshare's own refusal. Only "ok" goes
+        # on, and only an identified refusal goes to the test's CANNOT (a skip, or a failure under its strict flag);
+        # anything else fails the test in either mode (GPT's fifty-fifth review: with its subreaper probe printing a
+        # startup line before "ok", or "unexpected output", B1 and B2 skipped). Here each probe's run is the test's own
+        unshare = "unshare: unshare failed: Operation not permitted\n"
+        for need, name, code in ((self.need_namespace, "PIDNS", PIDNS_PROBE), (self.need_chosen_pid, "CHOOSE_PID", CHOOSE_PID),
+                                 (self.need_subreaper, "SUBREAPER", SUBREAPER_PROBE)):
+            for returncode, stdout, stderr, expected in (
+                    (0, f"{name} ok\n", "", "go on"),
+                    (0, f"{name} unavailable: refused (Operation not permitted)\n", "", "cannot"),
+                    (1, "", unshare, "cannot"),  # unshare's own refusal, the step and an errno's text
+                    (0, f"startup diagnostic\n{name} ok\n", "", "fail"),  # GPT's two rows
+                    (0, "unexpected output\n", "", "fail"),
+                    (0, "ok\n", "", "fail"), (0, f"{name} ok", "", "fail"), (0, "", "", "fail"),
+                    (0, f"{name} ok\n{name} unavailable: x\n", "", "fail"), (0, f"{name} unavailable: \n", "", "fail"),
+                    (2, f"{name} ok\n", "", "fail"), (1, "", "Traceback (most recent call last):\n", "fail"),
+                    (127, "", "unshare: error while loading shared libraries\n", "fail"),
+                    (1, "", "unshare: unshare failed: not an errno's text\n", "fail"),
+                    (1, "x\n", unshare, "fail"), (1, "", unshare + unshare, "fail")):
+                for strict in (False, True):
+                    asked = []
+
+                    def run(argv, asked=asked, answer=(returncode, stdout, stderr), **kwargs):
+                        asked.append((argv, kwargs))
+                        return subprocess.CompletedProcess(argv, *answer)
+
+                    def cannot(why, strict=strict):
+                        if strict:
+                            self.fail(f"STRICT=1, but {why}")
+                        raise unittest.SkipTest(why)
+                    try:
+                        need(("unshare", "-rpf"), cannot, run=run)
+                        got, why = "go on", ""
+                    except unittest.SkipTest as e:
+                        got, why = "cannot", str(e)
+                    except self.failureException as e:
+                        got, why = ("cannot" if str(e).startswith("STRICT=1, but") else "fail"), str(e)
+                    row = (name, returncode, stdout, stderr, strict, why)
+                    self.assertEqual(got, expected, row)
+                    self.assertEqual(len(asked), 1, row)  # the probe was run, once, as its code, under the prefix
+                    self.assertEqual(asked[0][0][:2] + asked[0][0][3:5], ["unshare", "-rpf", "-I", "-c"], row)
+                    self.assertEqual(asked[0][0][5], code, row)
+                    if expected == "cannot":
+                        self.assertTrue(why.startswith("STRICT=1, but " if strict else ""), row)
+                        self.assertIn("unshare failed: Operation not permitted" if returncode else "refused", why, row)
+        # B3's control child, by its answer (control_answer): its token's line, "ok" or "unavailable: <why>", or an end
+        # by SIGSYS before it answered, or its group not shown empty; a stall, or anything else, is inconclusive
+        answer = self.reuse_def("control_answer", {"signal": signal, "ended_with": self.reuse_def("ended_with", {})})
+        token, sigsys = "t0ken", -int(signal.SIGSYS)
+        for rc, output, timed_out, refused, kind in (
+                (0, f"CONTROL {token} ok\n", None, None, None),
+                (0, f"a startup hook's line\nCONTROL {token} ok\n", None, None, None),
+                (0, f"CONTROL {token} unavailable: pidfd_open: Operation not permitted\n", None, None, "unavailable"),
+                (sigsys, "", None, None, "unavailable"),
+                (0, f"CONTROL {token} ok\n", None, "its kill was refused", "unavailable"),
+                (None, "", 30, None, "inconclusive"), (None, "", 30, "its kill was refused", "inconclusive"),
+                (1, "", None, None, "inconclusive"), (0, "", None, None, "inconclusive"),
+                (0, "CONTROL other ok\n", None, None, "inconclusive"),
+                (0, f"CONTROL {token} ok\nCONTROL {token} unavailable: x\n", None, None, "inconclusive"),
+                (0, f"CONTROL {token} unavailable: \n", None, None, "inconclusive"),
+                (0, f"CONTROL {token} odd\n", None, None, "inconclusive"),
+                (sigsys, f"CONTROL {token} ok\n", None, None, "inconclusive"),
+                (1, f"CONTROL {token} ok\n", None, None, "inconclusive")):
+            got, why = answer(rc, output, "", timed_out, refused, token)
+            self.assertEqual(got, kind, (rc, output, timed_out, refused, why))
+            self.assertEqual(why is None, kind is None, why)
 
     def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
                 popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
@@ -4387,24 +4611,29 @@ class GroupIdReuse(unittest.TestCase):
         if r.get("preflight_inconclusive"):
             return "fail", ("B3's preflight is inconclusive, not an unmet prerequisite: "
                             f"{r['preflight_inconclusive']}: {r}")
+        # Past the control and the filter, what the trapping filter's probe showed: its one answer B3 knows is the
+        # marker, then an end by SIGSYS (trap_works; the other two it knows failed B3 above). A stall, an output cut
+        # before the marker could be seen, any other end, or no probe at all, is no identified unmet prerequisite: B3's
+        # preflight is inconclusive, which fails it (GPT's fifty-fifth review's class audit: each skipped B3)
+        if not (r.get("unusable") or r.get("filter")):
+            inconclusive = "B3's preflight is inconclusive, not an unmet prerequisite: the trapping filter cannot be shown "
+            if r.get("probe_stalled"):
+                return "fail", f"{inconclusive}in force here: {r['probe_stalled']}: {r}"
+            # a cut output without the marker says only that the marker cannot be seen, whatever the probe's end (the
+            # break test of 71dbfc5, H3)
+            if not r.get("trap_works") and probe.get("marker") == "unclear":
+                return "fail", (f"{inconclusive}in force here: its probe child's output was cut (it exceeded 64 KiB, "
+                                "changed while it was read, or could not be read completely: the break test of 1cd1d18, "
+                                "H4; GPT's thirtieth review), and what was read holds no marker ('opened' with this "
+                                "run's token), so whether the call after the marker was reached cannot be seen (the "
+                                f"probe ended with {probe.get('returncode')}): {r}")
+            if not r.get("trap_works"):
+                return "fail", (f"{inconclusive}in force here: its probe child printed {probe.get('output')!r} and "
+                                f"ended with {probe.get('returncode')} (the marker 'opened' with this run's token, and "
+                                f"SIGSYS, -{int(signal.SIGSYS)}, expected): {r}")
         why = (r.get("unusable") or (r.get("filter") and f"no seccomp filter here: {r['filter']}")
-               or (r.get("probe_stalled")
-                   and f"the trapping filter cannot be shown in force here: {r['probe_stalled']}")
                or (r.get("probe_cleanup_refused")
                    and f"B3 cannot clean up after its probe child here: {r['probe_cleanup_refused']}: {r}")
-               # a cut output without the marker says only that the marker cannot be seen, whatever the probe's end:
-               # its skip blamed something before seccomp when the probe ended by SIGSYS, as expected, and only its
-               # output had been cut (the break test of 71dbfc5, H3)
-               or (not r.get("trap_works") and probe.get("marker") == "unclear"
-                   and "the trapping filter cannot be shown in force here: its probe child's output was cut (it "
-                   "exceeded 64 KiB, changed while it was read, or could not be read completely: the break test of "
-                   "1cd1d18, H4; GPT's thirtieth review), and what was read holds no marker ('opened' with this run's "
-                   "token), so whether the call after the marker was reached cannot be seen (the probe ended with "
-                   f"{probe.get('returncode')}): {r}")
-               or (not r.get("trap_works") and "the trapping filter cannot be shown in force here: its probe child "
-                   f"printed {probe.get('output')!r} and ended with {probe.get('returncode')} (the marker "
-                   f"'opened' with this run's token, and SIGSYS, -{int(signal.SIGSYS)}, expected); something may "
-                   f"refuse or handle pidfd_send_signal before seccomp: {r}")
                # and the cleanup's own prerequisites: a subreaper, and the kernel's answer on the case's children (the
                # break tests of 652c581, H1 and H3, and of 29e724b, H2)
                or (r.get("cleanup_unusable")
@@ -4900,9 +5129,7 @@ class GroupIdReuse(unittest.TestCase):
         except OSError as e:
             self.no_pid_namespace(f"pidfds are not usable here: {e}")
         self.need_unshare()
-        probe = subprocess.run([*CASE_NS, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
-        if probe.returncode != 0:
-            self.no_pid_namespace(f"no pid namespace here: {probe.stderr.strip()[-200:]}")
+        self.need_namespace(CASE_NS, self.no_pid_namespace)
         # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
         code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
 
