@@ -310,22 +310,18 @@ FAKE_ROOT = "/__repo__"  # a test file's __file__, as the resolver sees it: its 
 PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PosixPath"}
 # The only forms the resolver accepts (GPT on 0383ee1, F1-F3: modelling Python's binding rules case by case left
 # gaps, so the resolver is an allowlist of what the host suites need, and everything else is unresolvable: an error).
-ACCEPTED_FORMS = ("constant", "f-string", "+", "/", "str()", "pathlib path", "os.path.join()", ".resolve()",
-                  ".parent", ".parents[k]", "__file__", "module name", "plain parameter", "placeholder")
+ACCEPTED_FORMS = ("constant", "/", "str()", "pathlib path", ".resolve()", ".parent", ".parents[k]", "__file__",
+                  "module name", "plain parameter", "placeholder")  # exactly the host suites' (coordinator on 3da4cd2)
 # Each accepted form's whole precondition, checked by Resolver before it accepts the form (GPT on 56f2d59, F1-F2: an
 # accepted form whose own preconditions were only partly checked). "Unbound" means: no binding of the name in any
 # enclosing scope (a local, a parameter, a global or nonlocal declaration, an import, a for, with or except target, a
 # comprehension or walrus target, a def or class) nor at module level.
 PRECONDITIONS = {
     "constant": "a str constant holding no placeholder text",
-    "f-string": "no format spec; no conversion, !s or !r; every field an accepted form",
-    "+": "both operands accepted forms",
     "/": "both operands accepted forms",
     "str()": "the name str unbound; exactly one positional argument, an accepted form; no keyword",
-    "pathlib path": "the callee's name bound only by imports, at module level, and nowhere else; positional "
-                    "arguments only, each an accepted form",
-    "os.path.join()": "the name os bound only by imports, at module level, and nowhere else; positional arguments "
-                      "only, each an accepted form",
+    "pathlib path": "Path(x): the name Path bound only by imports, at module level, and nowhere else; exactly one "
+                    "positional argument, an accepted form",
     ".resolve()": "no argument; its base an accepted form, every value of it absolute",
     ".parent": "its base an accepted form",
     ".parents[k]": "a non-negative int constant index within range; its base an accepted form",
@@ -346,18 +342,17 @@ class Resolver:
     resolved statically to the set of strings each can be, or None when the inventory cannot tell: then the judge
     reports a problem. No judge returns on a value it did not classify (GPT on cc3d645, F1).
 
-    An allowlist (ACCEPTED_FORMS; GPT on 0383ee1, F1): a string constant; an f-string of accepted parts (no format
-    spec; no conversion, !s or !r); "+" and "/" of accepted parts; str() and a pathlib path of accepted parts;
-    os.path.join of accepted parts; .resolve() (no arguments, of an absolute path), .parent and .parents[k] of an
-    accepted path; __file__ (in a test file: its path under FAKE_ROOT; unknown in a script); a module-level name bound
-    exactly once, by a top-level plain assignment (or an equal-length tuple unpacking) of an accepted form, and bound
-    nowhere between the use and the module (no local, class or parameter of that name; never declared global or
-    nonlocal); a plain parameter: of a module-level function with no decorator, whose parameters are all plain
-    positional ones (no default, /, *, keyword-only or ** of any kind), whose name is only ever called, every call
-    passing exactly one positional argument per parameter, none starred, no keyword, each of an accepted form in the
-    caller's scope; and, in a script a test writes out, an f-string field with !r the outer file resolves. Anything
-    else is unresolvable: a local variable, a default expression, a keyword argument, an unpacked argument, a method,
-    any other call or operation. self.used records each form accepted."""
+    An allowlist (ACCEPTED_FORMS; GPT on 0383ee1, F1), exactly the forms the host suites use (the coordinator on
+    3da4cd2): a string constant; "/" of accepted parts; str() and Path() of one accepted argument; .resolve() (no
+    arguments, of an absolute path), .parent and .parents[k] of an accepted path; __file__ (in a test file: its path
+    under FAKE_ROOT; unknown in a script); a module-level name bound exactly once, by a top-level plain assignment (or
+    an equal-length tuple unpacking) of an accepted form, and bound nowhere between the use and the module (no local,
+    class or parameter of that name; never declared global or nonlocal); a plain parameter: of a module-level function
+    with no decorator, whose parameters are all plain positional ones (no default, /, *, keyword-only or ** of any
+    kind), whose name is only ever called, every call passing exactly one positional argument per parameter, none
+    starred, no keyword, each of an accepted form in the caller's scope; and, in a script a test writes out, an f-string
+    field with !r the outer file resolves. Anything else is unresolvable: a local variable, a default expression, a
+    keyword argument, an unpacked argument, a method, any other call or operation. self.used records each form accepted."""
 
     def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
                  placeholders: dict[int, frozenset | None] | None = None):
@@ -393,25 +388,6 @@ class Resolver:
             if whole:
                 return self._accept("placeholder", self.placeholders.get(int(whole.group(1))))
             return None if _PLACEHOLDER.search(expr.value) else self._accept("constant", frozenset({expr.value}))
-        if isinstance(expr, ast.JoinedStr):
-            out = {""}
-            for part in expr.values:
-                if isinstance(part, ast.Constant):
-                    if _PLACEHOLDER.search(part.value):
-                        return None
-                    values = {part.value}
-                else:
-                    inner = self.value(part.value, depth)
-                    convert = {-1: str, 115: str, 114: repr}.get(part.conversion)
-                    if inner is None or part.format_spec is not None or convert is None:
-                        return None
-                    values = {convert(v) for v in inner}
-                out = {a + b for a in out for b in values}
-                if len(out) > MAX_VALUES:
-                    return None
-            return self._accept("f-string", frozenset(out))
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            return self._accept("+", self._product([expr.left, expr.right], depth, lambda a, b: a + b))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
             return self._accept("/", self._product([expr.left, expr.right], depth,
                                                    lambda a, b: str(PurePosixPath(a) / b)))
@@ -443,11 +419,10 @@ class Resolver:
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and self._lookup(call.func) == ("module", [])):
             return self._accept("str()", self.value(call.args[0], depth))
-        if meaning in PATH_TYPES and call.args and self._import_bound(call.func):
+        if (meaning == "pathlib.Path" and isinstance(call.func, ast.Name) and len(call.args) == 1
+                and self._import_bound(call.func)):
             return self._accept("pathlib path", self._product(call.args, depth,
                                                               lambda a, b: str(PurePosixPath(a) / b)))
-        if meaning == "os.path.join" and call.args and self._import_bound(call.func):
-            return self._accept("os.path.join()", self._product(call.args, depth, posixpath.join))
         if isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args:
             base = self.value(call.func.value, depth)
             if base is None or not all(v.startswith("/") for v in base):
