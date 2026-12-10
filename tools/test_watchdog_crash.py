@@ -2840,6 +2840,17 @@ if __name__ == "__main__":
 
 B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
 
+# Whether a process can become a child subreaper, as production's keeper must for the Linux cleanup it verifies: asked
+# through production's own _become_subreaper, in a process of its own; "ok", or production's reason and the errno
+SUBREAPER_PROBE = r'''
+import ctypes, os, sys
+sys.path.insert(0, sys.argv[1])
+import host_execution as he
+ok = he._become_subreaper()
+err = ctypes.get_errno()
+print("ok" if ok else he._why_no_subreaper() + (f" ({os.strerror(err)})" if err else ""), flush=True)
+'''
+
 CHOOSE_PID = r'''
 import subprocess
 with open("/proc/sys/kernel/ns_last_pid", "w") as f:
@@ -2886,6 +2897,23 @@ class GroupIdReuse(unittest.TestCase):
         probe = subprocess.run([*prefix, sys.executable, "-c", CHOOSE_PID], capture_output=True, text=True, timeout=60)
         if probe.returncode != 0 or probe.stdout.split() != ["100"]:
             self.no_pid_namespace(f"the next pid cannot be chosen in a pid namespace here: {(probe.stdout + probe.stderr)[-300:]}")
+
+    def need_subreaper(self, prefix: tuple[str, ...], cannot) -> None:
+        """B1 and B2 check production's Linux cleanup, which its keeper verifies as a child subreaper. A process started
+        as their case is (PREFIX) is asked through production's own _become_subreaper (SUBREAPER_PROBE), in a child of
+        its own, so this runner's setting is never touched. Where it answers that it cannot become one (a sandbox that
+        refuses PR_SET_CHILD_SUBREAPER), the test goes to CANNOT with that answer: a skip, or a failure under the test's
+        strict flag, as for its other prerequisites. A probe that gives no answer fails the test (the coordinator, on the
+        whole file run under that refusal for GPT's fifty-fourth review: B1 and B2 failed there, as production reported
+        the cleanup it could not verify as "failed")."""
+        probe = subprocess.run([*prefix, sys.executable, "-I", "-c", SUBREAPER_PROBE, str(ROOT / "tools")],
+                               capture_output=True, text=True, timeout=60, check=False)
+        answer = probe.stdout.strip()
+        if probe.returncode != 0 or not answer:
+            self.fail(f"whether a process here can become a child subreaper could not be seen: its probe ended with "
+                      f"{probe.returncode}: {(probe.stdout + probe.stderr).strip()[-300:]}")
+        if answer != "ok":
+            cannot(f"a process here cannot become a child subreaper, as production's keeper must: {answer}")
 
     def case(self, name: str, old_kernel: bool = False, prefix: tuple[str, ...] = ()) -> dict:
         env = dict(os.environ, OLD_KERNEL="1" if old_kernel else "0")
@@ -3200,6 +3228,7 @@ class GroupIdReuse(unittest.TestCase):
             [*prefix, sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60)
         if probe is None or probe.returncode != 0:
             cannot(f"no pid namespace here: {(probe.stderr.strip()[-200:] if probe else 'unshare is not installed')}")
+        self.need_subreaper(prefix, cannot)  # its cases' "verified" needs the keeper a subreaper
         for how in ("inject", "seccomp"):
             for err in ("enosys", "eperm"):
                 with self.subTest(how=how, err=err):
@@ -4964,6 +4993,7 @@ class GroupIdReuse(unittest.TestCase):
     def test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped(self):
         prefix = CASE_NS
         self.need_chosen_pids(prefix)
+        self.need_subreaper(prefix, self.no_pid_namespace)  # its cases' "verified" needs the keeper a subreaper
         for shape in ("direct", "adopted"):
             for fn in ("terminate", "exit"):
                 with self.subTest(shape=shape, fn=fn):
