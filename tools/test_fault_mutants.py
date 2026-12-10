@@ -335,7 +335,92 @@ class T(unittest.TestCase):
         self.assertTrue("flag" in vars(State))
         self.assertEqual(sorted(k for k in vars(State) if k == "flag"), ["flag"])
         self.assertTrue(hasattr(sys, "modules"))
-        self.assertIsNotNone(sys.modules.get("sys"))
+        self.assertIsNotNone(sys.modules.get("os"))
+'''
+
+
+# GPT on ccac7d5, F1, exactly: the mock module read out of sys.modules, then patched through.
+MODULES_ITEM = '''
+import sys
+import unittest
+import unittest.mock
+
+class State:
+    flag = False
+
+class T(unittest.TestCase):
+    def test_one(self):
+        alias = sys.modules["unittest.mock"]
+        with alias.patch.object(State, "flag", True):
+            self.assertTrue(State.flag)
+'''
+
+# Every other way to read a watched object out of a mapping or an import (GPT on ccac7d5, F1): each EXPECT line is a
+# problem; the reads at the end, by constant keys naming nothing watched or used only in comparisons, are not.
+ITEM_READS = '''
+import builtins
+import importlib
+import sys
+import unittest
+import unittest.mock
+
+
+class State:
+    flag = False
+
+
+class T(unittest.TestCase):
+    def test_get(self):
+        alias = sys.modules.get("unittest.mock")  # EXPECT
+        self.assertIsNotNone(alias)
+
+    def test_pop(self):
+        alias = sys.modules.pop("unittest.mock")  # EXPECT
+        sys.modules["unittest.mock"] = alias  # EXPECT
+
+    def test_getattr_of_an_item(self):
+        p = getattr(sys.modules["unittest.mock"], "patch")  # EXPECT
+        self.assertIsNotNone(p)
+
+    def test_import_module(self):
+        m = importlib.import_module("unittest.mock")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_dunder_import(self):
+        m = __import__("unittest.mock")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_an_importer_alias(self):
+        imp = importlib.import_module
+        m = imp("unittest.mock")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_a_dynamic_key(self):
+        name = "unittest" + ".mock"
+        m = sys.modules[name]  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_a_dynamic_import(self):
+        name = "unittest" + ".mock"
+        m = importlib.import_module(name)  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_a_builtin_by_key(self):
+        rebind = builtins.__dict__["setattr"]  # EXPECT
+        self.assertIsNotNone(rebind)
+
+    def test_a_global_by_key(self):
+        g = globals()["unittest"]  # EXPECT
+        self.assertIsNotNone(g)
+
+    def test_reads(self):
+        self.assertTrue("unittest.mock" in sys.modules)
+        self.assertIsNotNone(sys.modules["os"])
+        self.assertTrue(vars(State)["flag"] is False)
+        name = "flag"
+        self.assertTrue(vars(State)[name] is False)
+        self.assertEqual(len(vars(State)), len(dict(vars(State))))
+        self.assertIsNotNone(importlib.import_module("json"))
 '''
 
 
@@ -485,7 +570,8 @@ class Inventory(unittest.TestCase):
     """GPT on 62999b9, F2: the inventory recognised patch calls by their exact spelling, so an aliased patch was
     neither a site nor a root for its replacements. Sites are now found by what names resolve to, any attribute
     rebinding is one, and a form the inventory cannot follow is an error. GPT on eb84b1a, F2: an alias of the mock
-    module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes."""
+    module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes. GPT on
+    ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call."""
 
     def test_every_form_of_taking_control_is_a_site_or_an_error(self):
         tree = Tree({"fx_inventory.py": ALIASED})
@@ -512,6 +598,26 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         text = (tree.dir / "tools" / "fx_escapes.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_a_watched_module_read_out_of_sys_modules_is_refused(self):
+        tree = Tree({"fx_modules_item.py": MODULES_ITEM})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual([int(line.split(":")[1]) for line in problems],
+                         [at(MODULES_ITEM, 'alias = sys.modules["unittest.mock"]')], p.stdout)
+        self.assertIn("returns a watched object", problems[0])
+        self.assertEqual(p.returncode, 1)
+
+    def test_every_read_of_a_watched_object_from_a_mapping_or_an_import_is_refused(self):
+        tree = Tree({"fx_item_reads.py": ITEM_READS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_item_reads.py").read_text(encoding="utf-8").split("\n")
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)

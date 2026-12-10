@@ -85,6 +85,12 @@ NAMESPACE_READERS = {"len", "sorted", "list", "dict", "set", "tuple", "frozenset
                      "all", "sum"}
 # modules that hold the patch API, the rebinding builtins or the namespaces: never a value either
 CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
+# the import functions: a call names the module it returns (GPT on ccac7d5, F1)
+IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__"}
+# a namespace item that is one of these by its key is a watched object read out of a mapping
+WATCHED_KEYS = {"setattr", "delattr", "vars", "globals", "locals", "getattr", "__import__", "__builtins__",
+                "import_module", "patch"}
+NAMESPACE_ITEM_READS = {"get", "pop", "setdefault", "popitem", "__getitem__"}
 # calls that only read, record or build values: never an act inside a replacement
 PURE = {"append", "extend", "add", "set", "observed", "fired", "len", "str", "int", "repr", "sorted", "list", "dict",
         "tuple", "isinstance", "getattr", "hasattr", "Path", "loads", "dumps", "read_bytes", "read_text", "exists",
@@ -203,6 +209,10 @@ class Names:
                             self.errors.append((node.lineno, f"from {node.module} import *"))
                         continue
                     self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
+        for node in ast.walk(tree):  # an import function bound to a plain name: followed, so its calls are judged
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and self.resolve(node.value) in IMPORTERS):
+                self._bind(node.targets[0].id, self.resolve(node.value))
         for name, meanings in self.bound.items():
             watched = {m for m in meanings if self._watched(m)}
             if watched and len(meanings) > 1:
@@ -218,7 +228,7 @@ class Names:
     @staticmethod
     def _watched(meaning: str) -> bool:
         return meaning == "unittest.mock" or meaning in PATCH_API or meaning in REBIND_CALLS or (
-            meaning.startswith("unittest.mock.patch"))
+            meaning.startswith("unittest.mock.patch")) or meaning in IMPORTERS
 
     def _bind(self, name: str, meaning: str):
         self.bound.setdefault(name, set()).add(meaning)
@@ -264,9 +274,24 @@ def _is_namespace(expr: ast.AST, names: Names) -> bool:
 
 def _watched(meaning: str | None) -> bool:
     """A name that must never be a value: the patch API (any member), the rebinding builtins, the namespace builtins,
-    getattr, and the modules that hold them."""
+    getattr, the import functions (bound to a plain name they are followed instead), and the modules that hold
+    them."""
     return bool(meaning) and (meaning in CONTAINERS or meaning.startswith("unittest.mock.patch")
-                              or meaning in REBIND_CALLS or meaning in NAMESPACE_FUNCS or meaning in GETATTR)
+                              or meaning in REBIND_CALLS or meaning in NAMESPACE_FUNCS or meaning in GETATTR
+                              or meaning in IMPORTERS)
+
+
+def _watched_module(name: str) -> bool:
+    """A module name whose module holds the patch API, the rebinding builtins or the namespaces (the mock package is
+    unittest.mock; any submodule of one counts)."""
+    canon = Names._module(name)
+    return any(canon == c or canon.startswith(c + ".") for c in CONTAINERS)
+
+
+def _watched_key(key: str, names: Names) -> bool:
+    """A namespace key whose item is a watched object: a watched module (sys.modules), a watched builtin, or a name
+    this module binds to one (globals())."""
+    return _watched_module(key) or key in WATCHED_KEYS or _watched(names.resolve(ast.Name(key)))
 
 
 def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST]):
@@ -333,6 +358,9 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             if (isinstance(parent, ast.Call) and any(a is node for a in parent.args)
                     and (names.resolve(parent.func) in PATCH_API | REBIND_CALLS | {"hasattr", "builtins.hasattr"})):
                 continue  # the target of a site the inventory sees, or a presence test
+            if (meaning in IMPORTERS and isinstance(parent, ast.Assign) and len(parent.targets) == 1
+                    and isinstance(parent.targets[0], ast.Name)):
+                continue  # an import function bound to a plain name: Names follows it, its calls are judged
             if _watched(meaning) and not shadowed(node):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
@@ -357,6 +385,23 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         if isinstance(node, ast.Call) and shadowed(node.func):
             continue
         parent = parents.get(id(node))
+        read = key = None  # an item read out of the namespace, and the expression that names the item
+        if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load):
+            read, key = parent, parent.slice
+        elif (isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_ITEM_READS
+              and isinstance(parents.get(id(parent)), ast.Call) and parents[id(parent)].func is parent):
+            read = parents[id(parent)]
+            key = read.args[0] if read.args else None
+        if read is not None:  # a namespace item is a value the inventory must know (GPT on ccac7d5, F1)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                if _watched_key(key.value, names):
+                    errors.append((node.lineno, f"a namespace read of {key.value!r} returns a watched object: the "
+                                                "inventory cannot follow it"))
+                continue
+            if not _read_only_use(read, parents, names):
+                errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
+                                            f"({ast.unparse(read)[:60]}) escapes: it could be a watched object"))
+            continue
         if isinstance(parent, (ast.Attribute, ast.Subscript)) and parent.value is node:
             continue  # its method (a mutator is a site above) or its item (set or deleted: a site above)
         if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
@@ -367,7 +412,36 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             continue  # read by a builtin that returns a copy or a value
         errors.append((node.lineno, f"a namespace ({ast.unparse(node)[:60]}) escapes into a "
                                     f"{type(parent).__name__}: the inventory cannot follow it"))
+    import_replacements = {  # the functions a patch installs in place of an import function
+        n.args[2].id for n in ast.walk(tree) if isinstance(n, ast.Call) and names.resolve(n.func) in PATCH_API
+        and len(n.args) >= 3 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
+        and n.args[1].value in ("__import__", "import_module")}
+    for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1)
+        if not (isinstance(node, ast.Call) and names.resolve(node.func) in IMPORTERS) or shadowed(node.func):
+            continue
+        name = node.args[0] if node.args else None
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            if _watched_module(name.value):
+                errors.append((node.lineno, f"an import of {name.value!r} by call returns a watched module: the "
+                                            "inventory cannot follow it"))
+            continue
+        fn = enclosing_function(node)
+        if (isinstance(parents.get(id(node)), ast.Return) and isinstance(fn, ast.FunctionDef)
+                and fn.name in import_replacements):
+            continue  # a replacement installed for an import function, forwarding to the real one
+        errors.append((node.lineno, f"an import by a name the inventory cannot resolve ({ast.unparse(node)[:60]}): "
+                                    "it could return a watched module"))
     return out, errors + names.errors
+
+
+def _read_only_use(expr: ast.AST, parents: dict[int, ast.AST], names: Names) -> bool:
+    """expr's value is only compared, or read by a builtin that returns a copy or a value: never bound, stored,
+    passed on or called through."""
+    parent = parents.get(id(expr))
+    if isinstance(parent, ast.Compare):
+        return True
+    return (isinstance(parent, ast.Call) and parent.func is not expr and any(a is expr for a in parent.args)
+            and names.resolve(parent.func) in NAMESPACE_READERS)
 
 
 def control_sites(text: str, tree: ast.AST) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
