@@ -7,7 +7,8 @@ Red means an assertion failed, nothing else (#185 round 20, F5): each run loads 
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
 its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
-is a mutant whose subtests (each keyed by its test id, index and description) differ from the baseline run's. The unmutated
+is a mutant whose subtests (each keyed by its test id, the chain of test-file lines that called subTest(), and its
+description) differ from the baseline run's. Mutants keep every line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated
 file is run the same way first and must pass every named test.
 
 Fake provider replies that model a failure (#185 round 20, F1: a lost, truncated, malformed, misframed or erroring
@@ -142,8 +143,35 @@ def span(text, cls, name):
 
 
 RUNNER = r"""
-import importlib.util, json, sys, unittest
+import contextlib, importlib.util, json, sys, unittest
 path, ids = sys.argv[1], sys.argv[2:]
+_orig_subtest = unittest.TestCase.subTest
+
+
+def _subtest(self, *a, **k):
+    # the call site is half of a case's identity (#185 round 23): the whole chain of lines in the test file that led
+    # to this subTest() call, innermost first, so a helper shared by two tests or two rows never gives them one key
+    # (#185 round 23, F2)
+    frame, chain = sys._getframe(1), []
+    while frame is not None and frame.f_code.co_filename == path:
+        chain.append(frame.f_lineno)
+        frame = frame.f_back
+    site = chain
+    cm = _orig_subtest(self, *a, **k)
+
+    @contextlib.contextmanager
+    def sited():
+        stack = self.__dict__.setdefault("_sites", [])
+        stack.append(site)
+        try:
+            with cm:
+                yield
+        finally:
+            stack.pop()
+    return sited()
+
+
+unittest.TestCase.subTest = _subtest
 out = {"unmatched": [], "run": 0, "skipped": 0, "failures": [], "errors": []}
 try:
     # compiled from the source every time, never from a cached .pyc: two mutants of one size written within the same
@@ -181,9 +209,9 @@ class Keyed(unittest.TestResult):
 
     def addSubTest(self, test, subtest, err):
         tid = test.id()
-        i = self.index[tid] = self.index.get(tid, -1) + 1
+        sites = test.__dict__.get("_sites") or [None]
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
-        self.cases.append([tid, i, subtest._subDescription(), kind])
+        self.cases.append([tid, sites[-1], subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
 
@@ -194,9 +222,11 @@ out["failures"] = [[t.id(), "AssertionError"] for t, _ in result.failures]
 out["errors"] = [[t.id(), tb.strip().splitlines()[-1][:120]] for t, tb in result.errors]
 out["cases"] = result.cases
 seen = {}
-for tid, i, desc, kind in result.cases:
-    seen.setdefault((tid, desc), []).append(i)
-out["duplicates"] = [[tid, desc, ix] for (tid, desc), ix in seen.items() if len(ix) > 1]
+for tid, site, desc, kind in result.cases:
+    key = (tid, tuple(site) if isinstance(site, list) else site, desc)
+    seen[key] = seen.get(key, 0) + 1
+out["duplicates"] = [[tid, list(site) if isinstance(site, tuple) else site, desc, n]
+                     for (tid, site, desc), n in seen.items() if n > 1]
 print("RESULT " + json.dumps(out))
 """
 
@@ -222,7 +252,7 @@ def run(path, cls, tests):
     if res["errors"]:
         return None, f"errors, not assertions: {res['errors']}"
     if res["duplicates"]:
-        return None, f"subtests sharing one description in one test: {res['duplicates']}"
+        return None, f"subtests sharing one call site and description in one test: {res['duplicates']}"
     return res, None
 
 
@@ -275,18 +305,24 @@ for row in ROWS:
         print(f"INVALID {rid}: act not found once ({body.count(act)})")
         bad += 1
         continue
-    body = body.replace(act, mutant)
-    if "real_chat" in mutant:  # the stub replaced OR.chat: keep the real one to delegate to
-        body = body.replace("            OR.chat = chat", "            real_chat = OR.chat\n            OR.chat = chat", 1)
+    # every line keeps its number (#185 round 23): the mutant is padded to the act's line count, so the call sites
+    # that key the cases are the baseline's
+    if mutant.count("\n") > act.count("\n"):
+        print(f"INVALID {rid}: the mutant has more lines than the act")
+        bad += 1
+        continue
+    body = body.replace(act, mutant + "\n" * (act.count("\n") - mutant.count("\n")))
+    if "real_chat" in mutant:  # the stub replaced OR.chat: keep the real one to delegate to, on the same line
+        body = body.replace("            OR.chat = chat", "            real_chat = OR.chat; OR.chat = chat", 1)
     open(MUT, "w").write(src[:a] + body + src[b:])
     res, why = run(MUT, cls, tests)
     # a subtest is keyed by its index within the run, so the keys mean the same cases only when the mutant ran the
     # baseline's subtests, in order (#185 round 22, F3): otherwise the row is INVALID, never a result
-    seq = [(tid, i, d) for tid, i, d, _ in (res or {}).get("cases", [])]
+    seq = [(tid, site, d) for tid, site, d, _ in (res or {}).get("cases", [])]
     if why:
         print(f"INVALID {rid}: {why}")
         bad += 1
-    elif seq != [(tid, i, d) for tid, i, d, _ in base["cases"]]:
+    elif seq != [(tid, site, d) for tid, site, d, _ in base["cases"]]:
         print(f"INVALID {rid}: the mutant's subtests differ from the baseline's ({len(seq)} against "
               f"{len(base['cases'])}, or in order or description)")
         bad += 1
