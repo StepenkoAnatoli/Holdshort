@@ -86,6 +86,9 @@ NAMESPACE_READERS = {"len", "sorted", "list", "dict", "set", "tuple", "frozenset
                      "all", "sum"}
 # modules that hold the patch API, the rebinding builtins or the namespaces: never a value either
 CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
+# the other modules that hold a watched callable: never a value either, so a name bound to one cannot hide a call
+# (GPT on 3da4cd2, F2)
+WATCHED_MODULES = {"importlib", "importlib.util", "importlib.machinery", "pkgutil"}
 # the import functions: a call names the module it returns (GPT on ccac7d5, F1)
 IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__",
              "importlib.util.find_spec", "pkgutil.resolve_name"}
@@ -248,9 +251,9 @@ def parse_markers(text: str, file: str) -> list[Act]:
 
 class Names:
     """What the names of one module (a test file, or a script it runs) are bound to by its imports, anywhere in it:
-    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. A wildcard import of
-    the mock module, or one name bound both to the patch API (or a rebinding builtin) and to something else, is an
-    error: the inventory cannot follow it."""
+    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. Any wildcard import
+    (its bindings are unknown), and any name bound to two different meanings (resolve() could not say which), is an
+    error: the inventory cannot follow it (GPT on 3da4cd2, F2)."""
 
     def __init__(self, tree: ast.AST):
         self.bound: dict[str, set[str]] = {}
@@ -263,21 +266,23 @@ class Names:
                     else:
                         top = a.name.split(".")[0]
                         self._bind(top, self._module(top))
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                self.errors.append((node.lineno, f"a wildcard import (from {'.' * node.level}{node.module or ''} "
+                                                 "import *): the inventory cannot tell what any name means"))
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 for a in node.names:
-                    if a.name == "*":
-                        if self._module(node.module) == "unittest.mock" or node.module == "unittest":
-                            self.errors.append((node.lineno, f"from {node.module} import *"))
-                        continue
                     self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
         for node in ast.walk(tree):  # a followed kind bound to a plain name: followed, so its calls are judged
             if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                     and followed_alias(self.resolve(node.value))):
                 self._bind(node.targets[0].id, self.resolve(node.value))
         for name, meanings in self.bound.items():
-            watched = {m for m in meanings if self._watched(m)}
-            if watched and len(meanings) > 1:
-                self.errors.append((0, f"the name {name} is bound to {sorted(meanings)}"))
+            if len(meanings) > 1:
+                line = max((n.lineno for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                            and any((a.asname or a.name.split(".")[0]) == name for a in n.names)), default=0)
+                self.errors.append((line, f"the name {name} is bound to {sorted(meanings)}"))
+        self.wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+                            for n in ast.walk(tree))
 
     @staticmethod
     def _module(name: str) -> str:
@@ -319,9 +324,10 @@ ACCEPTED_FORMS = ("constant", "/", "str()", "pathlib path", ".resolve()", ".pare
 PRECONDITIONS = {
     "constant": "a str constant holding no placeholder text",
     "/": "both operands accepted forms",
-    "str()": "the name str unbound; exactly one positional argument, an accepted form; no keyword",
-    "pathlib path": "Path(x): the name Path bound only by imports, at module level, and nowhere else; exactly one "
-                    "positional argument, an accepted form",
+    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted form; no "
+             "keyword",
+    "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
+                    "Path`; exactly one positional argument, an accepted form",
     ".resolve()": "no argument; its base an accepted form, every value of it absolute",
     ".parent": "its base an accepted form",
     ".parents[k]": "a non-negative int constant index within range; its base an accepted form",
@@ -390,6 +396,8 @@ class Resolver:
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         if expr is None or depth > 40 or _context_problem(expr, self.parents):
             return None
+        if self.names.wildcard and any(isinstance(n, ast.Name) for n in ast.walk(expr)):
+            return None  # a wildcard import may bind any name (GPT on 3da4cd2, F2)
         out = self._value(expr, depth + 1)
         return out if out is None or len(out) <= MAX_VALUES else None
 
@@ -444,7 +452,7 @@ class Resolver:
             return None
         meaning = self.names.resolve(call.func)
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
-                and self._lookup(call.func) == ("module", [])):
+                and not _bindings(self.tree, "str", whole=True)):
             return self._accept("str()", self.value(call.args[0], depth))
         if (meaning == "pathlib.Path" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and self._import_bound(call.func)):
@@ -478,16 +486,14 @@ class Resolver:
         return ("module", _bindings(self.tree, name))
 
     def _import_bound(self, func) -> bool:
-        """The callee's name (or, for os.path.join, the name os) is bound only by imports at module level."""
-        base = func
-        while isinstance(base, ast.Attribute):
-            base = base.value
-        if not isinstance(base, ast.Name):
+        """Path is bound exactly once in the whole module, by a top-level `from pathlib import Path`, and nowhere
+        else: no second import, alias, assignment or parameter of that name (GPT on 3da4cd2, F2)."""
+        if not (isinstance(func, ast.Name) and func.id == "Path"):
             return False
-        where = self._lookup(base)
-        return (where[0] == "module" and bool(where[1])
-                and all(isinstance(b, (ast.Import, ast.ImportFrom)) and self.parents.get(id(b)) is self.tree
-                        for b in where[1]))
+        found = _bindings(self.tree, "Path", whole=True)
+        return (len(found) == 1 and isinstance(found[0], ast.ImportFrom) and found[0].module == "pathlib"
+                and not found[0].level and self.parents.get(id(found[0])) is self.tree
+                and [(a.name, a.asname) for a in found[0].names if (a.asname or a.name) == "Path"] == [("Path", None)])
 
     def _name(self, node: ast.Name, depth):
         where = self._lookup(node)
@@ -605,8 +611,8 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
 def _watched(meaning: str | None) -> bool:
     """A name that must never be a value: the patch API (any member), every watched callable in WATCHED_CALLABLES
     (one of a followed kind, bound to a plain name, is followed instead), and the modules that hold them."""
-    return bool(meaning) and (meaning in CONTAINERS or meaning.startswith("unittest.mock.patch")
-                              or watched_kind(meaning) is not None)
+    return bool(meaning) and (meaning in CONTAINERS or meaning in WATCHED_MODULES
+                              or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
 def _watched_module(name: str) -> bool:
@@ -614,6 +620,24 @@ def _watched_module(name: str) -> bool:
     unittest.mock; any submodule of one counts)."""
     canon = Names._module(name)
     return any(canon == c or canon.startswith(c + ".") for c in CONTAINERS)
+
+
+def _callee_problem(func: ast.AST, tree: ast.AST) -> str | None:
+    """Why a judged call's callee is not proven to mean what its spelling says: its base name must be bound in the
+    whole module only by imports of one meaning (any number of `import importlib.util` lines bind importlib alike),
+    or by exactly one followed alias; never by an assignment, a parameter, a loop or with target, a def or class
+    (GPT on 3da4cd2, F2). A builtin's name (getattr, __import__) must be bound nowhere."""
+    base = func
+    while isinstance(base, ast.Attribute):
+        base = base.value
+    if not isinstance(base, ast.Name):
+        return f"its callee {ast.unparse(func)[:40]} is not a name"
+    found = _bindings(tree, base.id, whole=True)
+    if all(isinstance(b, (ast.Import, ast.ImportFrom)) for b in found):
+        return None  # imports only (Names refuses one name bound to two meanings), or a builtin bound nowhere
+    if len(found) == 1 and isinstance(found[0], ast.Name):
+        return None  # one plain assignment: a followed alias (Names refuses any other value bound to a watched name)
+    return f"the name {base.id} is bound otherwise than by its import"
 
 
 def _call_arg(call: ast.Call, position: int, keyword: str):
@@ -832,6 +856,10 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
+        if kind in ("file-loader", "import") and not shadowed(node.func) and _callee_problem(node.func, tree):
+            errors.append((node.lineno, f"a judged call whose {_callee_problem(node.func, tree)} "
+                                        f"({ast.unparse(node)[:60]}): the inventory cannot tell what it calls"))
+            continue
         where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
         if where and not shadowed(node.func):
             errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "

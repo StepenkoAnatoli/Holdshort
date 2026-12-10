@@ -1203,6 +1203,62 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 3da4cd2, F2, exactly: a wildcard import whose module could export NAME = "sys", after a plain NAME =
+# "json"; and two imports binding one name to two meanings (GPT's os, and Path, the callee the resolver accepts).
+# Never run: the inventory judges it.
+WILDCARD = '''
+import importlib
+import unittest
+
+NAME = "json"
+from fixture_values import *  # EXPECT
+importlib.import_module(NAME)  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+BINDINGS = '''
+import importlib
+import os
+import alternate_os as os  # EXPECT
+import unittest
+from pathlib import Path
+from alternate_pathlib import Path  # EXPECT
+
+
+def through_path():
+    return importlib.import_module(str(Path("json")))  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(os)
+'''
+
+# A judged call's callee rebound otherwise than by its import (a parameter, an assignment), and a module holding a
+# watched callable used as a value.
+CALLEES = '''
+import importlib
+import unittest
+
+
+def through_a_parameter(importlib):
+    return importlib.import_module("json")  # EXPECT
+
+
+held = importlib  # EXPECT
+importlib.import_module("json")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(held)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1842,6 +1898,17 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_name_is_resolved_only_when_its_binding_is_its_exact_import(self):
+        for name, text in (("fx_wildcard.py", WILDCARD), ("fx_bindings.py", BINDINGS), ("fx_callees.py", CALLEES)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
