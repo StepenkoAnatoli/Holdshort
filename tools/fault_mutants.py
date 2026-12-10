@@ -86,7 +86,11 @@ NAMESPACE_READERS = {"len", "sorted", "list", "dict", "set", "tuple", "frozenset
 # modules that hold the patch API, the rebinding builtins or the namespaces: never a value either
 CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
 # the import functions: a call names the module it returns (GPT on ccac7d5, F1)
-IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__"}
+IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__",
+             "importlib.util.find_spec", "pkgutil.resolve_name"}
+# loaders that take a file's location: a constant one inside a watched package loads that module's code afresh
+FILE_LOADERS = {"importlib.util.spec_from_file_location": ("location", 1),
+                "importlib.machinery.SourceFileLoader": ("path", 1)}
 # a namespace item that is one of these by its key is a watched object read out of a mapping
 WATCHED_KEYS = {"setattr", "delattr", "vars", "globals", "locals", "getattr", "__import__", "__builtins__",
                 "import_module", "patch"}
@@ -288,6 +292,40 @@ def _watched_module(name: str) -> bool:
     return any(canon == c or canon.startswith(c + ".") for c in CONTAINERS)
 
 
+def _call_arg(call: ast.Call, position: int, keyword: str):
+    if len(call.args) > position:
+        return call.args[position]
+    return next((k.value for k in call.keywords if k.arg == keyword), None)
+
+
+def _import_target(call: ast.Call, meaning: str) -> tuple[str | None, str | None]:
+    """(the module name an import call imports, None), resolved as importlib resolves it: a relative name against
+    its package (given as a keyword or positionally, as constants), __import__ only at level 0; or (None, "dynamic")
+    when the name itself is not a constant; or (None, why the inventory cannot resolve it). GPT on 4298e71, F1."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None, "its arguments are unpacked"
+    name = _call_arg(call, 0, "name")
+    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+        return None, "dynamic"
+    if meaning == "pkgutil.resolve_name":  # "pkg.mod:obj", or a dotted path whose prefix is the module
+        return name.value.partition(":")[0], None
+    if meaning in ("importlib.import_module", "importlib.util.find_spec"):
+        if not name.value.startswith("."):
+            return name.value, None
+        package = _call_arg(call, 1, "package")
+        if not (isinstance(package, ast.Constant) and isinstance(package.value, str)):
+            return None, f"the relative name {name.value!r} with no package the inventory can read"
+        import importlib.util
+        try:
+            return importlib.util.resolve_name(name.value, package.value), None
+        except (ImportError, ValueError) as e:
+            return None, f"the relative name {name.value!r} in {package.value!r}: {e}"
+    level = _call_arg(call, 4, "level")  # __import__(name, globals, locals, fromlist, level)
+    if level is not None and not (isinstance(level, ast.Constant) and level.value == 0):
+        return None, f"__import__ at level {ast.unparse(level)}: relative to the caller's own package"
+    return name.value, None
+
+
 def _watched_key(key: str, names: Names) -> bool:
     """A namespace key whose item is a watched object: a watched module (sys.modules), a watched builtin, or a name
     this module binds to one (globals())."""
@@ -361,6 +399,12 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             if (meaning in IMPORTERS and isinstance(parent, ast.Assign) and len(parent.targets) == 1
                     and isinstance(parent.targets[0], ast.Name)):
                 continue  # an import function bound to a plain name: Names follows it, its calls are judged
+            base, _, attr = (meaning or "").rpartition(".")
+            if (attr.startswith("__") and attr.endswith("__") and attr not in ("__dict__", "__import__")
+                    and _watched_module(base) and not shadowed(node)):  # its file, spec, loader, path: a copy's source
+                errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) is a watched module's own location or "
+                                            "identity: the inventory cannot follow it"))
+                continue
             if _watched(meaning) and not shadowed(node):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
@@ -415,15 +459,27 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     import_replacements = {  # the functions a patch installs in place of an import function
         n.args[2].id for n in ast.walk(tree) if isinstance(n, ast.Call) and names.resolve(n.func) in PATCH_API
         and len(n.args) >= 3 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
-        and n.args[1].value in ("__import__", "import_module")}
-    for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1)
-        if not (isinstance(node, ast.Call) and names.resolve(node.func) in IMPORTERS) or shadowed(node.func):
+        and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")}
+    for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
+        meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
+        if meaning in FILE_LOADERS and not shadowed(node.func):
+            location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
+            if (isinstance(location, ast.Constant) and isinstance(location.value, str)
+                    and any(_watched_module(".".join(Path(location.value).with_suffix("").parts[k:]))
+                            for k in range(len(Path(location.value).parts)))):
+                errors.append((node.lineno, f"a load of {location.value!r}, a watched module's file: the inventory "
+                                            "cannot follow it"))
             continue
-        name = node.args[0] if node.args else None
-        if isinstance(name, ast.Constant) and isinstance(name.value, str):
-            if _watched_module(name.value):
-                errors.append((node.lineno, f"an import of {name.value!r} by call returns a watched module: the "
+        if meaning not in IMPORTERS or shadowed(node.func):
+            continue
+        target, problem = _import_target(node, meaning)
+        if target is not None:
+            if _watched_module(target):
+                errors.append((node.lineno, f"an import of {target!r} by call returns a watched module: the "
                                             "inventory cannot follow it"))
+            continue
+        if problem != "dynamic":
+            errors.append((node.lineno, f"an import the inventory cannot resolve: {problem}"))
             continue
         fn = enclosing_function(node)
         if (isinstance(parents.get(id(node)), ast.Return) and isinstance(fn, ast.FunctionDef)

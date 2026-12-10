@@ -501,6 +501,100 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 4298e71, F1: the mock module imported by a name relative to its package.
+RELATIVE_IMPORT = '''
+import importlib
+import unittest
+
+class State:
+    flag = False
+
+class T(unittest.TestCase):
+    def test_one(self):
+        alias = importlib.import_module(".mock", package="unittest")
+        with alias.patch.object(State, "flag", True):
+            self.assertTrue(State.flag)
+'''
+
+# Every import form resolved as importlib resolves it, and what cannot be resolved statically (GPT on 4298e71, F1):
+# each EXPECT line is a problem; the controls, the same forms in an unrelated package, are not.
+IMPORT_FORMS = '''
+import importlib
+import importlib.util
+import pkgutil
+import sys
+import unittest
+import unittest.mock
+
+
+class T(unittest.TestCase):
+    def test_relative_by_keyword(self):
+        m = importlib.import_module(".mock", package="unittest")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_relative_positionally(self):
+        m = importlib.import_module(".mock", "unittest")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_two_levels_up(self):
+        m = importlib.import_module("..mock", "unittest.case")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_relative_without_a_package(self):
+        m = importlib.import_module(".mock")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_relative_with_a_dynamic_package(self):
+        package = "unit" + "test"
+        m = importlib.import_module(".mock", package=package)  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_dunder_import_at_a_level(self):
+        m = __import__("mock", None, None, (), 1)  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_dunder_import_with_a_fromlist(self):
+        m = __import__("unittest", fromlist=["mock"])  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_find_spec(self):
+        spec = importlib.util.find_spec("unittest.mock")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_relative_find_spec(self):
+        spec = importlib.util.find_spec(".mock", "unittest")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_pkgutil_resolve_name(self):
+        p = pkgutil.resolve_name("unittest.mock:patch")  # EXPECT
+        self.assertIsNotNone(p)
+
+    def test_a_watched_module_s_own_file(self):
+        path = unittest.mock.__file__  # EXPECT
+        self.assertIsNotNone(path)
+
+    def test_a_watched_module_s_file_by_path(self):
+        spec = importlib.util.spec_from_file_location("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_a_key_built_by_a_join(self):
+        m = sys.modules["unittest" + ".mock"]  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_reload(self):
+        importlib.reload(unittest.mock)  # EXPECT
+
+    def test_controls(self):
+        self.assertIsNotNone(importlib.import_module(".decoder", package="json"))
+        self.assertIsNotNone(importlib.import_module("..decoder", "json.scanner"))
+        self.assertIsNotNone(__import__("os", fromlist=["path"]))
+        self.assertIsNotNone(importlib.util.find_spec("json"))
+        self.assertIsNotNone(importlib.util.find_spec(".decoder", "json"))
+        self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
+        self.assertTrue("unittest" + ".mock" in sys.modules)
+'''
+
+
 class Tree:
     def __init__(self, suites: dict[str, str]):
         self.dir = Path(tempfile.mkdtemp(prefix="fault-mutants-fixture-"))
@@ -688,7 +782,9 @@ class Inventory(unittest.TestCase):
     neither a site nor a root for its replacements. Sites are now found by what names resolve to, any attribute
     rebinding is one, and a form the inventory cannot follow is an error. GPT on eb84b1a, F2: an alias of the mock
     module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes. GPT on
-    ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call."""
+    ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call. GPT on
+    4298e71, F1: an import call is resolved as importlib resolves it (a relative name against its package, __import__'s
+    level), and refused when it cannot be."""
 
     def test_every_form_of_taking_control_is_a_site_or_an_error(self):
         tree = Tree({"fx_inventory.py": ALIASED})
@@ -735,6 +831,26 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         text = (tree.dir / "tools" / "fx_item_reads.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_a_watched_module_imported_by_a_relative_name_is_refused(self):
+        tree = Tree({"fx_relative_import.py": RELATIVE_IMPORT})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual([int(line.split(":")[1]) for line in problems],
+                         [at(RELATIVE_IMPORT, 'import_module(".mock"')], p.stdout)
+        self.assertIn("'unittest.mock' by call returns a watched module", problems[0])
+        self.assertEqual(p.returncode, 1)
+
+    def test_every_import_form_is_resolved_or_refused(self):
+        tree = Tree({"fx_import_forms.py": IMPORT_FORMS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_import_forms.py").read_text(encoding="utf-8").split("\n")
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
