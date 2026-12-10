@@ -99,16 +99,22 @@ class EmittingServer(http.server.ThreadingHTTPServer):
     """A test's loopback server for an Emitting handler (GPT on 62999b9, F1). Each connection is one exchange with its
     own number (HTTP/1.0: one request per connection). The handler logs the request's metadata under that number
     (record_request) before it answers, and publishes what its response put on the wire under the same number once
-    it has finished (publish). ServerLog pairs the two by number. Both go through one lock, so a reader sees every
-    published exchange's request already logged."""
+    it has finished (publish). ServerLog pairs the two by number. All three go through one lock: begun() counts the
+    exchanges handed a number, so a reader can wait until every one of them has published (GPT on eb84b1a, F1)."""
 
     def __init__(self, address, handler, log: Path):
         super().__init__(address, handler)
         self.log, self.emitted, self.changed, self._numbers = log, [], threading.Condition(), itertools.count()
+        self._begun = 0
 
     def number(self) -> int:
         with self.changed:
+            self._begun += 1
             return next(self._numbers)
+
+    def begun(self) -> int:
+        """The exchanges handed a number so far (call with self.changed held)."""
+        return self._begun
 
     def record_request(self, number: int, metadata) -> None:
         with self.changed:
@@ -284,42 +290,50 @@ class Pause:
 
 
 class ServerLog:
-    """posts() of a test's EmittingServer: the request metadata it logged, once every logged request is paired with
-    the response published under its exchange number and that response is the scenario declared for it (GPT on
-    62999b9, F1). A response is published only when its handler has finished, which can be after the client has its
-    bytes and has exited, so posts() waits for each logged request's response, up to deadline seconds in all. A
-    request without its response by then, a response published for no logged request, two requests or two responses
-    under one number, and a response that is not its declared scenario are each an AssertionError: the test fails
-    where it reads the count. waiting, if given, is set when posts() has to wait."""
+    """posts() of a test's EmittingServer: the request metadata it logged, once every exchange the server has begun has
+    published its response, and every logged request and every published response are one exchange, the response the
+    scenario declared for it (GPT on 62999b9, F1; on eb84b1a, F1).
+
+    The cutoff: posts() waits, up to deadline seconds, until every exchange handed a number so far has published (a
+    completion barrier: a response is published only when its handler has finished, which can be after its client has
+    exited, and a handler still in flight when posts() is called, or one that begins while it waits, is waited for
+    too). Then, in one snapshot taken under the server's lock, it reads the log and the published responses and
+    requires: no two requests or two responses under one number, no response without its logged request, no request
+    logged under a number no exchange had, and each response its declared scenario. Anything else is an
+    AssertionError: the test fails where it reads the count. waiting, if given, is set when posts() has to wait."""
 
     def __init__(self, server: EmittingServer, deadline: float = 10, waiting=None):
         self.server, self.deadline, self.waiting = server, deadline, waiting
 
     def __call__(self):
         srv = self.server
-        with srv.changed:  # the published numbers first: each was logged before it was published
-            published = [record[0] for record in srv.emitted]
-            logged = ([json.loads(line) for line in srv.log.read_text(encoding="utf-8").splitlines()]
-                      if srv.log.exists() else [])
-        numbers = [entry["exchange"] for entry in logged]
-        if len(set(numbers)) != len(numbers):
-            raise AssertionError(f"two requests logged under one exchange number: {numbers}")
-        extra = sorted(set(published) - set(numbers))
-        if extra:
-            raise AssertionError(f"responses published for exchanges no request was logged for: {extra}")
         end = time.monotonic() + self.deadline
         with srv.changed:
-            while True:
-                missing = [n for n in numbers if n not in {record[0] for record in srv.emitted}]
-                if not missing:
+            while True:  # re-read on every wake: an exchange may begin, and publish, while posts() waits
+                unfinished = sorted(set(range(srv.begun())) - {record[0] for record in srv.emitted})
+                if not unfinished:
                     break
                 if self.waiting is not None:
                     self.waiting.set()
                 left = end - time.monotonic()
                 if left <= 0:
-                    raise AssertionError(f"no response published for exchange(s) {missing} within {self.deadline} s")
+                    raise AssertionError(f"no response published for exchange(s) {unfinished} within "
+                                         f"{self.deadline} s")
                 srv.changed.wait(left)
-            records = list(srv.emitted)
+            records = list(srv.emitted)  # the one snapshot every check below reads
+            logged = ([json.loads(line) for line in srv.log.read_text(encoding="utf-8").splitlines()]
+                      if srv.log.exists() else [])
+        numbers, published = [entry["exchange"] for entry in logged], [record[0] for record in records]
+        if len(set(numbers)) != len(numbers):
+            raise AssertionError(f"two requests logged under one exchange number: {numbers}")
+        if len(set(published)) != len(published):
+            raise AssertionError(f"two responses published under one exchange number: {published}")
+        orphans = sorted(set(published) - set(numbers))
+        if orphans:
+            raise AssertionError(f"responses published for exchanges no request was logged for: {orphans}")
+        unknown = sorted(set(numbers) - set(published))
+        if unknown:
+            raise AssertionError(f"requests logged under exchange numbers no handler had: {unknown}")
         for n in numbers:
             mine = [record for record in records if record[0] == n]
             if len(mine) != 1:
@@ -333,23 +347,27 @@ class ServerLog:
 
 class ServerLogPairing(unittest.TestCase):
     """GPT on 62999b9, F1: posts() checked only the responses already published, so a handler that finished after the
-    client had exited left its response unchecked while the request count passed. Each case: one POST to an
-    EmittingServer whose handler is set up for it, then posts()."""
+    client had exited left its response unchecked while the request count passed. GPT on eb84b1a, F1: it checked for
+    orphans only in its first snapshot, so one published while it waited went unchecked. Each case: POSTs to an
+    EmittingServer whose handler does what each request's metadata asks ("hold": its publication waits for the test;
+    "orphan": its request is logged under another number; "mismatch": declared as a scenario its reply is not), then
+    posts()."""
 
-    def serve(self, *, mismatch=False, late=None, misnumbered=False):
-        import urllib.request
+    def serve(self, late=None):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
 
         class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site serverlog/server owned
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
-                if misnumbered:  # the request logged under a number no response has
+                asked = body["metadata"]
+                self.hold_publication = bool(asked.get("hold"))  # no-act: what this request asks, kept for finish()
+                if asked.get("orphan"):  # the request logged under a number no response has
                     self.server.record_request(self.exchange + 1000, body["metadata"])  # act serverlog/misnumbered substitute -> self.server.record_request(self.exchange, body["metadata"])
                 else:
                     self.server.record_request(self.exchange, body["metadata"])  # no-act: the test's own log
                 self.declared = "mock"  # no-act: the scenario declared for the reply below
-                if mismatch:  # declared as a scenario the reply below is not
+                if asked.get("mismatch"):  # declared as a scenario the reply below is not
                     self.declared = "two-choices"  # act serverlog/mismatch substitute -> self.declared = "mock"
                 data = json.dumps({"mock": True, "choices": [{"index": 0, "finish_reason": "stop", "message": {
                     "role": "assistant", "content": "MOCK reply"}}]}).encode()
@@ -359,7 +377,7 @@ class ServerLogPairing(unittest.TestCase):
                 self.wfile.write(data)  # no-act: the valid reply
 
             def finish(self):
-                if late is not None:  # the response is on the wire; its publication waits
+                if late is not None and self.hold_publication:  # the response is on the wire; its publication waits
                     late.hold()  # act serverlog/late pause
                 super().finish()  # no-act: the real finish, which publishes
 
@@ -369,11 +387,14 @@ class ServerLogPairing(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
+        return srv
+
+    def post(self, srv, **metadata):
+        import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}", method="POST",
-                                     data=json.dumps({"metadata": {"task-id": "t"}}).encode())
+                                     data=json.dumps({"metadata": {"task-id": "t", **metadata}}).encode())
         with urllib.request.urlopen(req, timeout=10) as r:
             self.assertEqual((r.status, json.loads(r.read())["mock"]), (200, True))  # the client has its reply
-        return srv
 
     def call(self, posts):
         box = {}
@@ -389,7 +410,8 @@ class ServerLogPairing(unittest.TestCase):
 
     def test_a_response_published_after_the_client_left_is_still_checked(self):
         late, waiting = Pause(10), threading.Event()
-        srv = self.serve(mismatch=True, late=late)
+        srv = self.serve(late)
+        self.post(srv, mismatch=True, hold=True)
         self.assertTrue(late.entered())  # the reply is with the client, its publication held
         th, box = self.call(ServerLog(srv, deadline=10, waiting=waiting))
         self.assertTrue(waiting.wait(10))  # posts() waits for it
@@ -401,7 +423,8 @@ class ServerLogPairing(unittest.TestCase):
 
     def test_a_response_never_published_fails_at_the_deadline(self):
         late = Pause(10)
-        srv = self.serve(late=late)
+        srv = self.serve(late)
+        self.post(srv, hold=True)
         self.assertTrue(late.entered())
         th, box = self.call(ServerLog(srv, deadline=0.5))
         th.join(5)
@@ -411,14 +434,47 @@ class ServerLogPairing(unittest.TestCase):
         self.assertEqual(late.waits, [(False, True)])
 
     def test_a_response_for_no_logged_request_fails(self):
-        srv = self.serve(misnumbered=True)
+        srv = self.serve()
+        self.post(srv, orphan=True)
         th, box = self.call(ServerLog(srv, deadline=2))
         th.join(10)
         self.assertEqual(box, {"error": "responses published for exchanges no request was logged for: [0]"})
 
+    def test_a_held_orphan_is_reported_as_an_orphan_once_it_publishes(self):
+        # its publication held until posts() waits: never the missing-response diagnostic (GPT on eb84b1a, F1)
+        late, waiting = Pause(10), threading.Event()
+        srv = self.serve(late)
+        self.post(srv, orphan=True, hold=True)
+        self.assertTrue(late.entered())
+        th, box = self.call(ServerLog(srv, deadline=10, waiting=waiting))
+        self.assertTrue(waiting.wait(10))
+        late.release()
+        th.join(15)
+        self.assertEqual(late.waits, [(False, True)])
+        self.assertEqual(box, {"error": "responses published for exchanges no request was logged for: [0]"})
+
+    def test_an_orphan_published_while_posts_waits_for_another_response_fails(self):
+        # request 0 logged, its publication held; posts() waits for it; exchange 1, with no logged request, publishes
+        # during the wait; then 0 publishes (GPT on eb84b1a, F1: the final records were [1, 0], only 0 was checked)
+        late, waiting = Pause(10), threading.Event()
+        srv = self.serve(late)
+        self.post(srv, hold=True)
+        self.assertTrue(late.entered())
+        th, box = self.call(ServerLog(srv, deadline=10, waiting=waiting))
+        self.assertTrue(waiting.wait(10))
+        self.post(srv, orphan=True)
+        with srv.changed:  # published during the wait, while 0 is still held
+            self.assertTrue(srv.changed.wait_for(lambda: [record[0] for record in srv.emitted] == [1], 10))
+        late.release()
+        th.join(15)
+        self.assertEqual(late.waits, [(False, True)])
+        self.assertEqual(box, {"error": "responses published for exchanges no request was logged for: [1]"})
+
     def test_the_declared_reply_published_on_time_passes(self):
         srv = self.serve()
-        self.assertEqual(ServerLog(srv, deadline=10)(), [{"task-id": "t"}])
+        self.post(srv)
+        self.post(srv, task="second")
+        self.assertEqual(ServerLog(srv, deadline=10)(), [{"task-id": "t"}, {"task-id": "t", "task": "second"}])
 
 
 def R(h: str) -> str:
