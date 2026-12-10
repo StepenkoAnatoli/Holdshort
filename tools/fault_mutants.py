@@ -588,18 +588,41 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
 """
 
 
+def _call_chain(test) -> str:
+    """The call sites from test's own test method down to the subTest call, outermost first, each as
+    "<path relative to the tree>:<line>" (an absolute path outside it); "?" when the stack does not reach the test
+    method. The harness's own frames and contextlib's are not call sites."""
+    sites, frame = [], sys._getframe(2)
+    while frame is not None:
+        code = frame.f_code
+        if code.co_filename not in (contextlib.__file__, __file__):
+            path = Path(code.co_filename)
+            try:
+                where = path.resolve().relative_to(ROOT.resolve()).as_posix()
+            except ValueError:
+                where = str(path)
+            sites.append(f"{where}:{frame.f_lineno}")
+            if code.co_name == test._testMethodName and frame.f_locals.get("self") is test:
+                return " > ".join(reversed(sites))
+        frame = frame.f_back
+    return "?"
+
+
 def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     """Run the named tests (full unittest ids; all, if none) of FILES in this tree: per-case results and, with
     trace_dir, the acts each case executed. Writes out (JSON).
 
     A case is a test, keyed by its full unittest id (module, class, method), or one subTest of it, keyed
-    "<id> @<file>:<line> <description>": the source line of the subTest call and the subtest's own description, both
-    the same in the baseline and in a mutant (a mutation keeps every line where it was), so a case is matched across
-    the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4; on eb84b1a, F3). A case
-    the mutant never ran is missing (HARNESS). One call site giving one description twice in a test is an ambiguous
-    case, an error. The trace and the result use the same key, carried on the subtest itself. A key recorded twice, a
-    key holding a tab or a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found
-    are all errors of that case, never a result."""
+    "<id> @<chain> <description>": the chain is every call site from the test method down to the subTest call (each
+    "<path relative to the tree>:<line>", outermost first, joined by " > "), so a row a shared helper opens is told
+    apart by where the test called the helper, and two helper files with one name by their paths. Chain and
+    description are the same in the baseline and in a mutant (a mutation keeps every line where it was), so a case is
+    matched across the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4; on
+    eb84b1a, F3; on ccac7d5, F2). A case the mutant never ran is missing (HARNESS). One chain giving one description
+    twice in a test is an ambiguous case, an error, and so is a subTest whose chain does not reach its test method
+    (opened from another thread, say). The trace and the result use the same key, carried on the subtest itself. A key
+    recorded twice, a key holding a tab or a newline, a subtest whose key is unknown, a test id loaded twice and a
+    named test not found are all errors of that case, never a result."""
     import unittest
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
@@ -611,6 +634,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
             broken.setdefault(key, "duplicate result records for one case")
         if "\t" in key or "\n" in key:
             broken.setdefault(key, "a case key holding a tab or a newline")
+        if " @? " in key:
+            broken.setdefault(key, "a subtest whose call chain does not reach its test method")
         results[key] = value
 
     def key_of(test):
@@ -631,11 +656,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     def subTest(self, msg=unittest.case._subtest_msg_sentinel, **params):
         with original_subtest(self, msg, **params):
             previous = _CASE[0]
-            caller = sys._getframe(1)
-            while caller is not None and caller.f_code.co_filename in (contextlib.__file__, __file__):
-                caller = caller.f_back
-            where = f"{Path(caller.f_code.co_filename).name}:{caller.f_lineno}" if caller else "?"
-            self._subtest._fault_case = f"{self.id()} @{where} {self._subtest._subDescription()}"
+            self._subtest._fault_case = f"{self.id()} @{_call_chain(self)} {self._subtest._subDescription()}"
             set_case(self._subtest._fault_case)
             try:
                 yield

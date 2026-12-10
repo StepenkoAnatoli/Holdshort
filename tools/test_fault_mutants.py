@@ -80,6 +80,65 @@ class T(unittest.TestCase):
             self.assertTrue(State.flag)
 '''
 
+# GPT on ccac7d5, F2, exactly: one helper opens the row for two branches of the test. Without the act the first call
+# never runs and the second fails; by the helper's own line alone the two rows share a key.
+SHARED_HELPER = '''
+import unittest
+
+class State:
+    flag = False
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+class T(unittest.TestCase):
+    def row(self, fn):
+        with self.subTest("x"):
+            fn()
+
+    def test_one(self):
+        arm()
+        if State.flag:
+            self.row(arm)
+        else:
+            self.row(lambda: self.fail("different row"))
+'''
+
+# Two helper files with one name, in two directories, each opening the same row from the same line of the test:
+# told apart by their paths, not by their basename.
+SAME_BASENAME = {
+    "fx_basename.py": '''
+import unittest
+
+from tools.hx import helper as first
+from tools.hy import helper as second
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        (first if State.flag else second).row(self, arm if State.flag else (lambda: self.fail("other")))
+''',
+    "hx/helper.py": '''
+def row(test, fn):
+    with test.subTest("x"):
+        fn()
+''',
+    "hy/helper.py": '''
+def row(test, fn):
+    with test.subTest("x"):
+        fn()
+''',
+}
+
 # One call site giving one description twice: the two cases cannot be told apart, in any run.
 REPEATED = '''
 import unittest
@@ -288,8 +347,13 @@ class Tree:
         shutil.copy2(TOOL, self.dir / "tools" / "fault_mutants.py")
         self.files = []
         for name, text in suites.items():
-            (self.dir / "tools" / name).write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
-            self.files.append(f"tools/{name}")
+            path = self.dir / "tools" / name
+            for d in list(path.relative_to(self.dir / "tools").parents)[:-1]:  # a helper's package
+                (self.dir / "tools" / d).mkdir(exist_ok=True)
+                (self.dir / "tools" / d / "__init__.py").touch()
+            path.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+            if "/" not in name:  # a test module; one in a package is a helper
+                self.files.append(f"tools/{name}")
 
     def run(self, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if k not in ("OPENROUTER_API_KEY", "PYTHONPATH")}
@@ -323,8 +387,10 @@ def rows(output: str) -> dict[str, tuple[str, dict[str, str]]]:
 
 class CaseKeys(unittest.TestCase):
     """GPT on 62999b9, F4: results keyed by method name and subtest description let one case's failure stand for
-    another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. A
-    case is the full unittest id, or that id with the subtest's call site (file and line) and description."""
+    another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. GPT
+    on ccac7d5, F2: a shared helper's own line is not the row either. A case is the full unittest id, or that id with
+    the subtest's call chain from the test method (each site a path relative to the tree and a line) and its
+    description."""
 
     def test_the_harness_keys_each_case_by_its_full_id_and_call_site(self):
         tree = Tree({"fx_suite.py": SAME_NAMES})
@@ -335,7 +401,7 @@ class CaseKeys(unittest.TestCase):
         p = tree.run("--harness", str(out), "--trace-dir", str(trace))
         self.assertEqual(p.returncode, 0, p.stderr)
         doc = json.loads(out.read_text(encoding="utf-8"))
-        m, w = "tools.fx_suite", "@fx_suite.py:"
+        m, w = "tools.fx_suite", "@tools/fx_suite.py:"
         x = [at(SAME_NAMES, 'subTest("x")', k) for k in range(2)]
         y = [at(SAME_NAMES, 'subTest("y")', k) for k in range(2)]
         self.assertEqual(doc["results"], {
@@ -351,7 +417,7 @@ class CaseKeys(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         got = rows(p.stdout)
-        m, w = "tools.fx_suite", "@fx_suite.py:"
+        m, w = "tools.fx_suite", "@tools/fx_suite.py:"
         x, y = at(SAME_NAMES, 'subTest("x")'), at(SAME_NAMES, 'subTest("y")')
         self.assertEqual(got.get("fx/flag"), ("GREEN", {f"{m}.A.test_one {w}{x} [x]": "GREEN"}), p.stdout + p.stderr)
         self.assertEqual(got.get("fx/twice"), ("GREEN", {f"{m}.C.test_two {w}{y} [y]": "GREEN"}), p.stdout + p.stderr)
@@ -362,18 +428,44 @@ class CaseKeys(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         got = rows(p.stdout)
-        m, w = "tools.fx_conditional.T.test_one", "@fx_conditional.py:"
+        m, w = "tools.fx_conditional.T.test_one", "@tools/fx_conditional.py:"
         first, second = (at(CONDITIONAL, 'subTest("x")', k) for k in range(2))
         expected = {f"{m} {w}{first} [x]": "RED", f"{m} {w}{second} [x]": "HARNESS"}
         self.assertEqual(got.get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{m} {w}{second} [x]\tcase missing", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
+    def test_a_row_a_shared_helper_opens_is_keyed_by_where_the_test_called_it(self):
+        tree = Tree({"fx_shared.py": SHARED_HELPER})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        m, f = "tools.fx_shared.T.test_one", "tools/fx_shared.py"
+        inner = at(SHARED_HELPER, 'subTest("x")')
+        first = f"{m} @{f}:{at(SHARED_HELPER, 'self.row(arm)')} > {f}:{inner} [x]"
+        second = f"{m} @{f}:{at(SHARED_HELPER, 'self.row(lambda')} > {f}:{inner} [x]"
+        got = rows(p.stdout)
+        self.assertEqual(got.get("fx/flag"), ("HARNESS", {m: "RED", first: "HARNESS"}), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
+        self.assertNotIn(second, got.get("fx/flag", ("", {}))[1])
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_two_helper_files_with_one_name_are_told_apart_by_their_paths(self):
+        tree = Tree(SAME_BASENAME)
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        m, t = "tools.fx_basename.T.test_one", SAME_BASENAME["fx_basename.py"]
+        call = f"tools/fx_basename.py:{at(t, '.row(self')}"
+        first = f"{m} @{call} > tools/hx/helper.py:2 [x]"
+        got = rows(p.stdout)
+        self.assertEqual(got.get("fx/flag"), ("HARNESS", {m: "RED", first: "HARNESS"}), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
     def test_one_call_site_giving_one_description_twice_is_an_error_never_a_result(self):
         tree = Tree({"fx_repeated.py": REPEATED})
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
-        key = f"tools.fx_repeated.R.test_loop @fx_repeated.py:{at(REPEATED, 'subTest(')} [z]"
+        key = f"tools.fx_repeated.R.test_loop @tools/fx_repeated.py:{at(REPEATED, 'subTest(')} [z]"
         self.assertIn(f"    {key}\terror\tduplicate result records for one case", p.stdout, p.stdout + p.stderr)
         self.assertEqual(rows(p.stdout).get("rep/tick", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
         self.assertNotIn("RED\trep/tick", p.stdout)
