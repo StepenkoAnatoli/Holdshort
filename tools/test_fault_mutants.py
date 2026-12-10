@@ -577,6 +577,11 @@ class T(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
         self.assertIsNotNone(spec)
 
+    def test_a_watched_module_s_file_by_path_through_an_alias(self):  # GPT on b484f44, F1, exactly
+        load = importlib.util.spec_from_file_location
+        spec = load("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
+        self.assertIsNotNone(spec)
+
     def test_a_key_built_by_a_join(self):
         m = sys.modules["unittest" + ".mock"]  # EXPECT
         self.assertIsNotNone(m)
@@ -593,6 +598,84 @@ class T(unittest.TestCase):
         self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
         self.assertTrue("unittest" + ".mock" in sys.modules)
 '''
+
+
+# Every member of every kind in the tool's WATCHED_CALLABLES, called as a test would to take control or load a
+# watched module ("{f}" is the callee). A kind or member added to the table without a row here fails the matrix test,
+# so no kind can be judged when called directly but not through an alias, an import, a value or a mapping (GPT on
+# b484f44, F1).
+CALLS = {
+    "unittest.mock.patch": '{f}("os.getcwd", lambda: "/")',
+    "unittest.mock.patch.object": '{f}(os, "getcwd", lambda: "/")',
+    "unittest.mock.patch.dict": '{f}("os.environ", {"A": "1"})',
+    "unittest.mock.patch.multiple": '{f}("os", getcwd=lambda: "/")',
+    "setattr": '{f}(os, "sep", "/")',
+    "delattr": '{f}(os, "sep")',
+    "builtins.setattr": '{f}(os, "sep", "/")',
+    "builtins.delattr": '{f}(os, "sep")',
+    "object.__setattr__": '{f}(os, "sep", "/")',
+    "object.__delattr__": '{f}(os, "sep")',
+    "type.__setattr__": '{f}(T, "x", 1)',
+    "type.__delattr__": '{f}(T, "x")',
+    "vars": '{f}(os)["sep"] = "/"',
+    "builtins.vars": '{f}(os)["sep"] = "/"',
+    "globals": '{f}()["x"] = 1',
+    "builtins.globals": '{f}()["x"] = 1',
+    "locals": '{f}()["x"] = 1',
+    "builtins.locals": '{f}()["x"] = 1',
+    "getattr": '{f}(os, "__dict__")["sep"] = "/"',
+    "builtins.getattr": '{f}(os, "__dict__")["sep"] = "/"',
+    "__import__": '{f}("unittest.mock")',
+    "builtins.__import__": '{f}("unittest.mock")',
+    "importlib.import_module": '{f}("unittest.mock")',
+    "importlib.__import__": '{f}("unittest.mock")',
+    "importlib.util.find_spec": '{f}("unittest.mock")',
+    "pkgutil.resolve_name": '{f}("unittest.mock:patch")',
+    "importlib.util.spec_from_file_location": '{f}("m", "/usr/lib/python3/unittest/mock.py")',
+    "importlib.machinery.SourceFileLoader": '{f}("m", "/usr/lib/python3/unittest/mock.py")',
+}
+IMPORTABLE = ("builtins", "importlib", "importlib.util", "importlib.machinery", "pkgutil", "unittest.mock")
+
+
+def load_tool():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fault_mutants_under_test", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def watched_matrix(table) -> str:
+    """A fixture holding, for every member of every kind: a direct call; a call through a name imported from its
+    module under another name; an alias (refused where its kind refuses aliases, else followed: its call judged); the
+    member escaping as a value; and the member read out of its module's namespace. Every line marked EXPECT must be
+    an inventory problem (an unmarked site or an error), and no other line."""
+    head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
+            "import pkgutil", "import unittest", "import unittest.mock"]
+    body = ["", "", "class T(unittest.TestCase):"]
+    for k, (kind, spec) in enumerate((kind, spec) for kind in sorted(table) for spec in [table[kind]]):
+        for j, member in enumerate(sorted(spec["members"])):
+            n = f"{k}_{j}"
+            call = CALLS[member]
+            prefix, _, last = member.rpartition(".")
+            module = prefix or "builtins"
+            body += [f"    def test_{n}_direct(self):  # {kind}: {member}",
+                     f"        {call.replace('{f}', member)}  # EXPECT", ""]
+            if module in IMPORTABLE:
+                head.append(f"from {module} import {last} as imported_{n}")
+                body += [f"    def test_{n}_imported(self):",
+                         f"        {call.replace('{f}', f'imported_{n}')}  # EXPECT", ""]
+            follow = spec["alias"] == "follow"
+            body += [f"    def test_{n}_alias(self):",
+                     f"        alias_{n} = {member}" + ("" if follow else "  # EXPECT"),
+                     f"        {call.replace('{f}', f'alias_{n}')}" + ("  # EXPECT" if follow else ""), "",
+                     f"    def test_{n}_escape(self):",
+                     f"        kept = [{member}]  # EXPECT",
+                     f"        self.assertTrue(kept)", "",
+                     f"    def test_{n}_mapping(self):",
+                     f"        found = vars({module})[{last!r}]  # EXPECT",
+                     f"        self.assertTrue(found)", ""]
+    return "\n".join(head + body) + "\n"
 
 
 class Tree:
@@ -784,7 +867,8 @@ class Inventory(unittest.TestCase):
     module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes. GPT on
     ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call. GPT on
     4298e71, F1: an import call is resolved as importlib resolves it (a relative name against its package, __import__'s
-    level), and refused when it cannot be."""
+    level), and refused when it cannot be. GPT on b484f44, F1: a file loader was judged only when called directly; every
+    watched callable is now one table that every rule reads, and every member is tried in every form."""
 
     def test_every_form_of_taking_control_is_a_site_or_an_error(self):
         tree = Tree({"fx_inventory.py": ALIASED})
@@ -854,6 +938,23 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_every_watched_callable_is_judged_in_every_form(self):
+        tool = load_tool()
+        members = {m for spec in tool.WATCHED_CALLABLES.values() for m in spec["members"]}
+        self.assertEqual(sorted(members), sorted(CALLS), "every watched callable needs its row in CALLS, and no more")
+        self.assertEqual({spec["alias"] for spec in tool.WATCHED_CALLABLES.values()} - {"refuse", "follow"}, set())
+        source = watched_matrix(tool.WATCHED_CALLABLES)
+        tree = Tree({"fx_matrix.py": source})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_matrix.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        missing = sorted(expected - got)
+        self.assertEqual(missing, [], "\n".join(text[n - 1] for n in missing))
+        self.assertEqual(sorted(got - expected), [], p.stdout)
         self.assertEqual(p.returncode, 1)
 
     def test_the_host_suites_inventory_is_complete(self):

@@ -91,9 +91,44 @@ IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "im
 # loaders that take a file's location: a constant one inside a watched package loads that module's code afresh
 FILE_LOADERS = {"importlib.util.spec_from_file_location": ("location", 1),
                 "importlib.machinery.SourceFileLoader": ("path", 1)}
-# a namespace item that is one of these by its key is a watched object read out of a mapping
-WATCHED_KEYS = {"setattr", "delattr", "vars", "globals", "locals", "getattr", "__import__", "__builtins__",
-                "import_module", "patch"}
+# Every watched callable, by kind: one table that the alias, value-escape, mapping-key and call rules all read, so a
+# kind cannot get one rule without the others (GPT on b484f44, F1). alias "refuse": bound to another name it is an
+# inventory error; alias "follow": a plain name bound to it by one assignment is it, and its calls are judged as its
+# own. Every member is judged when called (a site, or its arguments resolved), and is never a value otherwise.
+# tools/test_fault_mutants.py generates a direct call, an import under another name, an alias, an escaped value and a
+# mapping read for every member of every kind, and requires each to be a site or an error.
+WATCHED_CALLABLES = {
+    "patch": {"members": frozenset(PATCH_API), "alias": "refuse"},
+    "rebind": {"members": frozenset(REBIND_CALLS), "alias": "refuse"},
+    "namespace": {"members": frozenset(NAMESPACE_FUNCS), "alias": "refuse"},
+    "getattr": {"members": frozenset(GETATTR), "alias": "refuse"},
+    "import": {"members": frozenset(IMPORTERS), "alias": "follow"},
+    "file-loader": {"members": frozenset(FILE_LOADERS), "alias": "follow"},
+}
+
+
+# the kinds site_nodes judges when called: a site (patch, rebind), a namespace's use (namespace, getattr), the module
+# or file a call loads (import, file-loader). A kind in the table without its judge is refused at import.
+JUDGED_KINDS = ("patch", "rebind", "namespace", "getattr", "import", "file-loader")
+if set(WATCHED_CALLABLES) != set(JUDGED_KINDS):
+    raise SystemExit(f"watched kinds without a call judge: {sorted(set(WATCHED_CALLABLES) ^ set(JUDGED_KINDS))}")
+
+
+def watched_kind(meaning: str | None) -> str | None:
+    """The kind of a watched callable in WATCHED_CALLABLES, or None."""
+    return next((k for k, v in WATCHED_CALLABLES.items() if meaning in v["members"]), None)
+
+
+def followed_alias(meaning: str | None) -> bool:
+    """A watched callable whose plain-name alias is followed rather than refused."""
+    kind = watched_kind(meaning)
+    return kind is not None and WATCHED_CALLABLES[kind]["alias"] == "follow"
+
+
+# a namespace item that is one of these by its key is a watched object read out of a mapping: the last part of
+# every watched callable (a member of the patch API is read out of patch, itself refused as a value), and builtins'
+WATCHED_KEYS = {m.rpartition(".")[2] for v in WATCHED_CALLABLES.values() for m in v["members"]
+                if not m.startswith("unittest.mock.patch.")} | {"__builtins__"}
 NAMESPACE_ITEM_READS = {"get", "pop", "setdefault", "popitem", "__getitem__"}
 # calls that only read, record or build values: never an act inside a replacement
 PURE = {"append", "extend", "add", "set", "observed", "fired", "len", "str", "int", "repr", "sorted", "list", "dict",
@@ -213,9 +248,9 @@ class Names:
                             self.errors.append((node.lineno, f"from {node.module} import *"))
                         continue
                     self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
-        for node in ast.walk(tree):  # an import function bound to a plain name: followed, so its calls are judged
+        for node in ast.walk(tree):  # a followed kind bound to a plain name: followed, so its calls are judged
             if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                    and self.resolve(node.value) in IMPORTERS):
+                    and followed_alias(self.resolve(node.value))):
                 self._bind(node.targets[0].id, self.resolve(node.value))
         for name, meanings in self.bound.items():
             watched = {m for m in meanings if self._watched(m)}
@@ -231,8 +266,8 @@ class Names:
 
     @staticmethod
     def _watched(meaning: str) -> bool:
-        return meaning == "unittest.mock" or meaning in PATCH_API or meaning in REBIND_CALLS or (
-            meaning.startswith("unittest.mock.patch")) or meaning in IMPORTERS
+        return (meaning == "unittest.mock" or meaning.startswith("unittest.mock.patch")
+                or watched_kind(meaning) is not None)
 
     def _bind(self, name: str, meaning: str):
         self.bound.setdefault(name, set()).add(meaning)
@@ -268,21 +303,19 @@ def _is_namespace(expr: ast.AST, names: Names) -> bool:
         return True
     if isinstance(expr, ast.Call):
         meaning = names.resolve(expr.func)
-        if meaning in NAMESPACE_FUNCS:
+        if watched_kind(meaning) == "namespace":
             return True
-        if (meaning in GETATTR and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
+        if (watched_kind(meaning) == "getattr" and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
                 and expr.args[1].value in ("__dict__", "__builtins__")):
             return True
     return names.resolve(expr) in ("sys.modules", "builtins.__dict__")
 
 
 def _watched(meaning: str | None) -> bool:
-    """A name that must never be a value: the patch API (any member), the rebinding builtins, the namespace builtins,
-    getattr, the import functions (bound to a plain name they are followed instead), and the modules that hold
-    them."""
+    """A name that must never be a value: the patch API (any member), every watched callable in WATCHED_CALLABLES
+    (one of a followed kind, bound to a plain name, is followed instead), and the modules that hold them."""
     return bool(meaning) and (meaning in CONTAINERS or meaning.startswith("unittest.mock.patch")
-                              or meaning in REBIND_CALLS or meaning in NAMESPACE_FUNCS or meaning in GETATTR
-                              or meaning in IMPORTERS)
+                              or watched_kind(meaning) is not None)
 
 
 def _watched_module(name: str) -> bool:
@@ -370,12 +403,13 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         if isinstance(node, ast.Call):
             meaning = names.resolve(node.func)
             last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if meaning in PATCH_API:
+            kind = watched_kind(meaning)
+            if kind == "patch":
                 lead = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2, "unittest.mock.patch.dict": 1,
                         "unittest.mock.patch.multiple": 1}[meaning]
                 out.append((node, node.lineno, "patch " + ast.unparse(node)[:80],
                             node.args[lead:] + [k.value for k in node.keywords]))
-            elif meaning in REBIND_CALLS:
+            elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
             elif meaning and meaning.startswith("unittest.mock.patch") and meaning not in NOT_A_REBINDING:
                 errors.append((node.lineno, f"an unrecognised form of the patch API: {ast.unparse(node.func)}"))
@@ -396,9 +430,9 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             if (isinstance(parent, ast.Call) and any(a is node for a in parent.args)
                     and (names.resolve(parent.func) in PATCH_API | REBIND_CALLS | {"hasattr", "builtins.hasattr"})):
                 continue  # the target of a site the inventory sees, or a presence test
-            if (meaning in IMPORTERS and isinstance(parent, ast.Assign) and len(parent.targets) == 1
+            if (followed_alias(meaning) and isinstance(parent, ast.Assign) and len(parent.targets) == 1
                     and isinstance(parent.targets[0], ast.Name)):
-                continue  # an import function bound to a plain name: Names follows it, its calls are judged
+                continue  # a followed kind bound to a plain name: Names follows it, its calls are judged
             base, _, attr = (meaning or "").rpartition(".")
             if (attr.startswith("__") and attr.endswith("__") and attr not in ("__dict__", "__import__")
                     and _watched_module(base) and not shadowed(node)):  # its file, spec, loader, path: a copy's source
@@ -462,7 +496,8 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")}
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
-        if meaning in FILE_LOADERS and not shadowed(node.func):
+        kind = watched_kind(meaning)
+        if kind == "file-loader" and not shadowed(node.func):
             location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
             if (isinstance(location, ast.Constant) and isinstance(location.value, str)
                     and any(_watched_module(".".join(Path(location.value).with_suffix("").parts[k:]))
@@ -470,7 +505,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 errors.append((node.lineno, f"a load of {location.value!r}, a watched module's file: the inventory "
                                             "cannot follow it"))
             continue
-        if meaning not in IMPORTERS or shadowed(node.func):
+        if kind != "import" or shadowed(node.func):
             continue
         target, problem = _import_target(node, meaning)
         if target is not None:
