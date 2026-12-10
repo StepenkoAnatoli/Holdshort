@@ -10,7 +10,9 @@ its own case (a subtest description) must fail that case; a row naming a case it
 is a mutant whose cases differ from the baseline run's. A case is keyed under the stack of open subtests, outermost
 first, as #185's runner keys it (059a16e), each level the chain of test-file lines that called subTest() and its raw
 message and own params in a structured encoding (a JSON list, never the display description, which two different
-params can share); a parent with no record of its own is judged by the rows under it. Mutants keep every
+params can share); a parent with no record of its own is judged by the rows under it. A message or param value counts
+only when its repr is canonical (literal types throughout, read back by ast.literal_eval as an equal value of the same
+type); any other makes its case an error, never a key. Mutants keep every
 line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated file is run the same
 way first and must pass every named test.
 
@@ -147,8 +149,26 @@ def span(text, cls, name):
 
 
 RUNNER = r"""
-import contextlib, importlib.util, json, sys, unittest
+import ast, contextlib, importlib.util, json, sys, unittest
 path, ids = sys.argv[1], sys.argv[2:]
+_LITERALS = (str, bytes, int, float, bool, type(None), tuple, list, dict)
+
+
+def _canonical(v):
+    # a value whose repr names it alone: literal types all the way down, and repr read back as an equal value of the
+    # same type; anything else (a class with its own __repr__, a float subclass, an id-bearing repr) could give two
+    # different values one key, or one value two keys (the coordinator on 5d9c25a)
+    if type(v) not in _LITERALS:
+        return False
+    if type(v) in (tuple, list) and not all(_canonical(x) for x in v):
+        return False
+    if type(v) is dict and not all(_canonical(k) and _canonical(x) for k, x in v.items()):
+        return False
+    try:
+        back = ast.literal_eval(repr(v))
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return False
+    return type(back) is type(v) and back == v
 _orig_subtest = unittest.TestCase.subTest
 
 
@@ -176,8 +196,14 @@ def _subtest(self, *a, **k):
                 st = self._subtest
                 own = st.params.maps[0] if hasattr(st.params, "maps") else dict(st.params)  # not the parent's params
                 msg = st._message
-                entry[1] = [None if msg is unittest.case._subtest_msg_sentinel else repr(msg),
-                            sorted([str(k), repr(v)] for k, v in own.items())]
+                msg = None if msg is unittest.case._subtest_msg_sentinel else msg
+                bad = [k for k, v in own.items() if not _canonical(v)] + (
+                    ["<message>"] if msg is not None and not _canonical(msg) else [])
+                if bad:  # no key for it: the case is an error, never merged with another
+                    entry[1] = ["<not canonical>", sorted(map(str, bad))]
+                    entry.append(bad)
+                else:
+                    entry[1] = [None if msg is None else repr(msg), sorted([str(k), repr(v)] for k, v in own.items())]
                 yield
         finally:
             stack.pop()
@@ -224,7 +250,9 @@ class Keyed(unittest.TestResult):
         tid = test.id()
         stack = list(test.__dict__.get("_sites") or [])  # every open subtest, outermost first, this one last
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
-        key = json.dumps([tid, stack])  # structured: no separator a description could hold
+        if any(len(level) > 2 for level in stack):
+            kind = "error"  # a level whose message or params have no canonical repr
+        key = json.dumps([tid, [level[:2] for level in stack]])  # structured: no separator a description could hold
         self.cases.append([key, subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
@@ -239,8 +267,8 @@ seen = {}
 for key, desc, kind in result.cases:
     seen[key] = seen.get(key, 0) + 1
 out["duplicates"] = [[key, n] for key, n in seen.items() if n > 1]
-out["errors"] += [[key, "an error in a subtest"] for key, _, kind in result.cases
-                  if kind == "error" and not any(e[0] == key for e in out["errors"])]
+out["errors"] += [[key, "an error in a subtest, or a message or params with no canonical repr"]
+                  for key, _, kind in result.cases if kind == "error" and not any(e[0] == key for e in out["errors"])]
 print("RESULT " + json.dumps(out))
 """
 
