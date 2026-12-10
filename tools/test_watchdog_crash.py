@@ -710,6 +710,11 @@ After GPT's fifty-seventh review of #179 (test code only):
     runner's strerror(EPERM) for one of the C child's texts, which a runner whose own messages are translated fails.
     EPERM's C spelling is now asked of a second -I -S child under c_locale_env, and the test runs with this runner's
     strerror answering in German
+
+After GPT's fifty-eighth review of #179 (test code only):
+  - the check that EACCES's C text is among c_errno_texts is back: that change had dropped it, so C texts without
+    "Permission denied" passed. The second C child now answers both EPERM's and EACCES's C spellings, and the test
+    checks each against glibc's, musl's and macOS's text and finds each among c_errno_texts
 """
 from __future__ import annotations
 
@@ -4424,8 +4429,9 @@ class GroupIdReuse(unittest.TestCase):
         # And this runner's own messages may be translated too, as where it set LC_MESSAGES to an installed translated
         # locale: here its strerror answers EPERM in German. Nothing in this test compares text formed in this runner
         # with text formed in a C-locale child (GPT's fifty-seventh review: it asserted this runner's strerror(EPERM)
-        # among the child's texts). EPERM's C spelling is asked of a second -I -S child under c_locale_env, checked
-        # with the C text glibc, musl and macOS give, and found among c_errno_texts
+        # among the child's texts). The C spellings of EPERM and EACCES, the two refusals an ordinary sandbox gives,
+        # are asked of a second -I -S child under c_locale_env, checked with the C texts glibc, musl and macOS give,
+        # and each found among c_errno_texts (GPT's fifty-eighth review: the EACCES check had been dropped)
         real_strerror = os.strerror
 
         def translated(number):
@@ -4433,10 +4439,14 @@ class GroupIdReuse(unittest.TestCase):
         with mock.patch.object(os, "strerror", translated), \
                 mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de", "LC_MESSAGES": "de_DE.UTF-8"}):
             texts = c_errno_texts()
-            c_eperm = subprocess.run([sys.executable, "-I", "-S", "-c", "import errno, os; print(os.strerror(errno.EPERM))"],
-                                     capture_output=True, text=True, timeout=60, check=True, env=c_locale_env()).stdout
-            self.assertEqual((c_eperm, len(texts) <= len(errno.errorcode), c_eperm.strip() in texts),
-                             ("Operation not permitted\n", True, True), (os.strerror(errno.EPERM), sorted(texts)[:5]))
+            c_refusals = json.loads(subprocess.run(
+                [sys.executable, "-I", "-S", "-c",
+                 "import errno, json, os; print(json.dumps([os.strerror(errno.EPERM), os.strerror(errno.EACCES)]))"],
+                capture_output=True, text=True, timeout=60, check=True, env=c_locale_env()).stdout)
+            self.assertEqual((c_refusals, len(texts) <= len(errno.errorcode), [text in texts for text in c_refusals],
+                              "Permission denied" in texts),
+                             (["Operation not permitted", "Permission denied"], True, [True, True], True),
+                             sorted(texts)[:5])
             for odd, expected in ((False, "cannot"), (True, "fail")):
                 for need, name in ((self.need_namespace, "PIDNS"), (self.need_chosen_pid, "CHOOSE_PID"),
                                    (self.need_subreaper, "SUBREAPER")):
