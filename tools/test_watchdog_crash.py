@@ -704,6 +704,12 @@ After GPT's fifty-sixth review of #179 (test code only):
     environment (c_errno_texts): under an inherited locale whose messages are translated, unshare's refusal was not
     recognized, and an ordinary sandbox denial failed the test. What the probes and B3's children answer is matched by
     fixed prefixes, tokens and numbers alone; the reasons they carry are shown, never matched
+
+After GPT's fifty-seventh review of #179 (test code only):
+  - no assertion compares text formed in this runner with text formed in a C-locale child: the probe test took this
+    runner's strerror(EPERM) for one of the C child's texts, which a runner whose own messages are translated fails.
+    EPERM's C spelling is now asked of a second -I -S child under c_locale_env, and the test runs with this runner's
+    strerror answering in German
 """
 from __future__ import annotations
 
@@ -4404,9 +4410,6 @@ class GroupIdReuse(unittest.TestCase):
         # translated made an ordinary refusal unrecognized, which failed the test). The stand-in unshare here prints
         # its refusal translated unless its environment's messages are C, as a translated util-linux does; one that
         # prints no errno's text in the C locale still fails
-        texts = c_errno_texts()
-        self.assertEqual((len(texts) <= len(errno.errorcode), os.strerror(errno.EPERM) in texts, "Permission denied" in texts),
-                         (True, True, True), sorted(texts)[:5])
         texts_asked = []  # asked of a child of this Python, -I -S, with its messages in the C locale
 
         def run_texts(argv, **kwargs):
@@ -4418,7 +4421,22 @@ class GroupIdReuse(unittest.TestCase):
         argv, kwargs = texts_asked[0]
         self.assertEqual((argv[0], argv[1:3], kwargs["env"].get("LC_ALL"), "LANGUAGE" in kwargs["env"]),
                          (sys.executable, ["-I", "-S"], "C", False))
-        with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de", "LC_MESSAGES": "de_DE.UTF-8"}):
+        # And this runner's own messages may be translated too, as where it set LC_MESSAGES to an installed translated
+        # locale: here its strerror answers EPERM in German. Nothing in this test compares text formed in this runner
+        # with text formed in a C-locale child (GPT's fifty-seventh review: it asserted this runner's strerror(EPERM)
+        # among the child's texts). EPERM's C spelling is asked of a second -I -S child under c_locale_env, checked
+        # with the C text glibc, musl and macOS give, and found among c_errno_texts
+        real_strerror = os.strerror
+
+        def translated(number):
+            return "Vorgang nicht zul\u00e4ssig" if number == errno.EPERM else real_strerror(number)
+        with mock.patch.object(os, "strerror", translated), \
+                mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de", "LC_MESSAGES": "de_DE.UTF-8"}):
+            texts = c_errno_texts()
+            c_eperm = subprocess.run([sys.executable, "-I", "-S", "-c", "import errno, os; print(os.strerror(errno.EPERM))"],
+                                     capture_output=True, text=True, timeout=60, check=True, env=c_locale_env()).stdout
+            self.assertEqual((c_eperm, len(texts) <= len(errno.errorcode), c_eperm.strip() in texts),
+                             ("Operation not permitted\n", True, True), (os.strerror(errno.EPERM), sorted(texts)[:5]))
             for odd, expected in ((False, "cannot"), (True, "fail")):
                 for need, name in ((self.need_namespace, "PIDNS"), (self.need_chosen_pid, "CHOOSE_PID"),
                                    (self.need_subreaper, "SUBREAPER")):
