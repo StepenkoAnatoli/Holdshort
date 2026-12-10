@@ -728,7 +728,8 @@ class SupervisorPreflight(unittest.TestCase):
         # F2: math.isfinite(10**400) raised OverflowError instead of refusing; the watchdog itself reads --timeout with
         # float(), which makes such a value inf, and refuses it
         for bad in (0, -5, 10 ** 400, -(10 ** 400), float("inf"), float("-inf"), float("nan"), None, "30"):
-            with self.subTest(bad=bad if not isinstance(bad, int) or abs(bad) < 10 ** 20 else "10**400"):
+            with self.subTest(bad=repr(bad) if not isinstance(bad, int) or abs(bad) < 10 ** 20
+                              else ("-" if bad < 0 else "") + "10**400"):
                 self.assertEqual(wd.timeout_problem(bad), "--timeout must be > 0")
         for good in (30, 0.5):  # 10**300 is finite but longer than the executor can wait: refused, by the next test
             self.assertIsNone(wd.timeout_problem(good))
@@ -883,8 +884,9 @@ class SupervisorPreflight(unittest.TestCase):
         self.assertEqual(bound, 4294965)
         self.assertIsNone(wd.timeout_problem(bound))  # the bound itself is accepted
         self.assertIsNone(wd.timeout_problem(30))
-        for over in (math.nextafter(bound, math.inf), bound + 1, 10 ** 300, 1e300):
-            with self.subTest(over=over if over < 1e10 else "10**300"):
+        for label, over in (("nextafter(bound)", math.nextafter(bound, math.inf)), ("bound + 1", bound + 1),
+                            ("10**300", 10 ** 300), ("1e300", 1e300)):
+            with self.subTest(over=label):  # one label per value: a case is its call site and its label
                 self.assertIn(f"--timeout must be at most {bound} seconds", wd.timeout_problem(over))
         # the preflight's verdict for 1e300 against an isolated select, on a local socket pair that is already readable
         a, b = socket.socketpair()
