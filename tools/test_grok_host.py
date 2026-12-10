@@ -3431,6 +3431,40 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 self.assertIsNone(D._consume(L, g, doc["nonce"], h, D._sha(auth.read_bytes())))
             self.assertEqual(A.stat().st_size, len(GEN_LINE) + 170 + 42)  # within the bound, its outcome's room kept
 
+    def test_q11b_both_roles_lock_the_two_files_in_the_same_order(self):
+        # GPT on 62999b9, F3: the lock order itself, without threads or a deadlock to wait for. The same two files
+        # locked as (ledger, auth ledger) and with the roles reversed: every exclusive lock, by the file it is on, in
+        # the order taken; both sequences are the files by (device, inode).
+        import fcntl
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_629_q11b")
+        x = self.dir / "q11b-x.txt"
+        for f in (x, x.with_name(x.name + ".auth")):
+            os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        y = self.dir / "q11b-y.txt"
+        try:
+            os.link(x.with_name(x.name + ".auth"), y)
+            os.link(x, y.with_name(y.name + ".auth"))
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        pair = sorted((os.stat(f).st_dev, os.stat(f).st_ino) for f in (x, y))
+        self.assertEqual(len(set(pair)), 2)
+        order, seen, real = [], {}, fcntl.flock
+
+        def flock(fd, op):
+            if op == fcntl.LOCK_EX:
+                st = os.fstat(fd)
+                order.append((st.st_dev, st.st_ino))
+            return real(fd, op)
+        with mock.patch.object(fcntl, "flock", flock):  # site q11b/flock instrument
+            for name, ledger in (("x", x), ("y", y)):
+                order.clear()
+                with D._flocked(ledger, ledger.with_name(ledger.name + ".auth")):
+                    pass
+                seen[name] = list(order)
+        self.assertEqual(seen, {"x": pair, "y": pair})
+
     def test_q11_two_ledger_pairs_with_their_roles_reversed_do_not_deadlock(self):
         # GPT on 26570ad, 3: two configurations can name the same two files with the ledger and auth ledger roles
         # reversed (hard links). Each reservation took its own ledger first and waited forever for the other's.
@@ -3451,16 +3485,24 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         # GPT on 8f6150e, F4: x takes its first lock and holds it until y has tried to take its own first lock (y
         # starts only once x holds, and releases x as it tries); with the common (device, inode) order that is the
         # same file, so y's lock is granted only after x let go. The events record that order
-        pause, events, lock = Pause(10), [], threading.Lock()
+        # GPT on 62999b9, F3: the events alone do not show that both took the same first lock (x could finish before
+        # y reached the kernel), so each worker's first lock is recorded by the file it is on, before the call
+        pause, events, lock, firsts = Pause(10), [], threading.Lock(), {}
+        tried = threading.Event()
         real = fcntl.flock
         mine = threading.local()
+        pair = sorted((os.stat(f).st_dev, os.stat(f).st_ino) for f in (x, y))  # (device, inode): the lock order
 
         def flock(fd, op):
             me = threading.current_thread().name
             first = op == fcntl.LOCK_EX and not getattr(mine, "first", False)
             if first:
                 mine.first = True  # site q11/first owned
+                st = os.fstat(fd)
+                with lock:
+                    firsts[me] = (st.st_dev, st.st_ino)
                 if me == "y":
+                    tried.set()  # no-act: records that y has tried
                     with lock:
                         events.append(("y", "tries its first lock"))
                     pause.release()  # no-act: the handshake: y has tried
@@ -3485,6 +3527,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             threads[0].start()
             self.assertTrue(pause.entered())  # x holds its first lock
             threads[1].start()
+            self.assertTrue(tried.wait(10))
+            # both first locks are on the lower (device, inode) of the two files, whichever role names it
+            self.assertEqual(firsts, {"x": pair[0], "y": pair[0]})
             for th in threads:
                 th.join(15)
         self.assertFalse(any(th.is_alive() for th in threads), "two reservations deadlocked")
