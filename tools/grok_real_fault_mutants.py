@@ -188,10 +188,11 @@ def _subtest(self, msg=_SENTINEL, **params):
     with _orig_subtest(self, msg, **params):
         previous = self.__dict__.get("_case_key") or self.id()  # the case open around it: the test, or a subtest
         chain = _chain(self)
+        given = FM.ABSENT if msg is _SENTINEL else msg  # no message is not msg=None (#185 on cc3d645, F2)
         try:
-            key, bad = previous + FM.case_level(chain, None if msg is _SENTINEL else msg, params), chain is None
+            key, bad = previous + FM.case_level(chain, given, params), chain is None
         except FM.Unkeyable:  # no key that could match this row, and only it, in another run: an error
-            key, bad = previous + " @" + FM._dumps({"at": chain, "unkeyable": True}), True
+            key, bad = previous + FM.UNKEYABLE_LEVEL, True
         self._subtest._fault_case, self._subtest._fault_bad = key, bad
         saved, self._case_key = self.__dict__.get("_case_key"), key
         try:
@@ -227,6 +228,15 @@ for tid in ids:
         out["unmatched"].append(tid)
         continue
     suite.addTest(loaded)
+def _reencoded(key):
+    # the property every keyed case must have: decode_case(key) encoded again by case_level is key itself
+    try:
+        test, levels = FM.decode_case(key)
+        return test + "".join(FM.case_level(chain, msg, dict(params)) for chain, msg, params in levels)
+    except (ValueError, TypeError, FM.Unkeyable):
+        return None
+
+
 # every case keyed by its full unittest id and, for a subTest, its index within this invocation of the test (#185
 # round 21, F4: a description alone can repeat); two subtests of one test with one description are a duplicate,
 # reported, never merged
@@ -241,6 +251,8 @@ class Keyed(unittest.TestResult):
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
         if getattr(subtest, "_fault_bad", True):
             kind = "error"  # unkeyable (no canonical message or params), or a chain that does not reach the test
+        elif _reencoded(key) != key:
+            kind = "error"  # the key does not decode back to itself: it could name two cases
         self.cases.append([key, subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
