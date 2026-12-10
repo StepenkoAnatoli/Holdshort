@@ -1084,17 +1084,20 @@ def conformance_cases():
         ("f-string", [], [("refused", 'f"{D}/decoder.py"', "", "", "()")]),  # no longer accepted forms
         ("+", [], [("refused", 'D + "/decoder.py"', "", "", "()")]),
         ("os.path.join()", [], [("refused", 'os.path.join(D, "decoder.py")', "", "", "()")]),
-        ("/", ['str(Path(D) / "decoder.py")'], [("part", "str(Path(D) / v)", 'v = "decoder.py"', "", "()")]),
+        ("/", ['str(Path(D) / "decoder.py")'], [("part", "str(Path(D) / v)", 'v = "decoder.py"', "", "()"),
+                                                ("part", 'D + "/decoder.py"', "", "", "()"),
+                                                ("part", 'str(D / "decoder.py")', "", "", "()")]),
         ("str()", ["str(F)"], [("local", "str(F)", "str = repr", "", "()"), ("parameter", "str(F)", "", "str", None),
                                ("part", "str(v)", "v = F", "", "()")]),
         ("pathlib path", ["str(Path(F))"],
          [("local", "str(Path(F))", "Path = pathlib.PurePath", "", "()"),
           ("refused", "str(pathlib.Path(F))", "", "", "()"), ("refused", 'str(Path(D, "decoder.py"))', "", "", "()"),
           ("parameter", "str(Path(F))", "", "Path", None), ("part", "str(Path(v))", "v = F", "", "()")]),
-        (".resolve()", ["str(Path(F).resolve())"],
-         [("part", "str(Path(v).resolve())", "v = F", "", "()"),
+        (".resolve()", ["str(Path(__file__).resolve())"],
+         [("part", "str(Path(F).resolve())", "", "", "()"),
           ("part", 'str(Path("decoder.py").resolve())', "", "", "()")]),
-        (".parent", ['str(Path(F).parent / "decoder.py")'], [("part", "str(Path(v).parent)", "v = F", "", "()")]),
+        (".parent", ['str(Path(F).parent / "decoder.py")'], [("part", "str(Path(v).parent)", "v = F", "", "()"),
+                                                              ("part", "str(F.parent)", "", "", "()")]),
         (".parents[k]", ['str(Path(F).parents[0] / "decoder.py")'],
          [("part", "str(Path(v).parents[0])", "v = F", "", "()"), ("part", "str(Path(F).parents[99])", "", "", "()")]),
         ("__file__", ["__file__"], [("local", "__file__", "__file__ = F", "", "()"),
@@ -1276,6 +1279,29 @@ importlib.import_module(OTHER)
 class T(unittest.TestCase):
     def test_nothing(self):
         self.assertTrue(TOO)
+'''
+
+
+# GPT on 3da4cd2, F4, exactly: Path("sys/") is "sys" to pathlib, so str(Path("sys/")) names a watched module; with
+# the other normalisations pathlib makes, and the operations a str does not have ("/" and .parent of __file__). An
+# unrelated path normalised alike is not a problem.
+PATH_VALUES = '''
+import importlib
+import unittest
+from pathlib import Path
+
+importlib.import_module(str(Path("sys/")))  # EXPECT
+importlib.import_module(str(Path("./sys")))  # EXPECT
+importlib.import_module(str(Path("sys//")))  # EXPECT
+importlib.import_module(str(Path("json/")))
+HERE = __file__
+importlib.util.spec_from_file_location("m", str(HERE / "x.py"))  # EXPECT
+importlib.util.spec_from_file_location("m", str(HERE.parent))  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(HERE)
 '''
 
 
@@ -1935,6 +1961,15 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         text = (tree.dir / "tools" / "fx_tuple_unpacking.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_path_value_is_pathlib_s_own_and_a_str_has_no_path_operations(self):
+        tree = Tree({"fx_path_values.py": PATH_VALUES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_path_values.py").read_text(encoding="utf-8").split("\n")
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)

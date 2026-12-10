@@ -323,14 +323,16 @@ ACCEPTED_FORMS = ("constant", "/", "str()", "pathlib path", ".resolve()", ".pare
 # comprehension or walrus target, a def or class) nor at module level.
 PRECONDITIONS = {
     "constant": "a str constant holding no placeholder text",
-    "/": "both operands accepted forms",
-    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted form; no "
-             "keyword",
+    "/": "a path on the left (a str's / raises), a str or path on the right, both accepted forms; computed by "
+         "pathlib",
+    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path; "
+             "no keyword",
     "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
-                    "Path`; exactly one positional argument, an accepted form",
-    ".resolve()": "no argument; its base an accepted form, every value of it absolute",
-    ".parent": "its base an accepted form",
-    ".parents[k]": "a non-negative int constant index within range; its base an accepted form",
+                    "Path`; exactly one positional argument, an accepted str or path; its value pathlib's own "
+                    "(Path('sys/') is 'sys')",
+    ".resolve()": "Path(__file__).resolve() only: the test file's own path, absolute under FAKE_ROOT",
+    ".parent": "its base an accepted path (a str has no .parent)",
+    ".parents[k]": "a non-negative int constant index within range; its base an accepted path",
     "__file__": "the name __file__ unbound (only then is it the module's own file); in a test file only",
     "module name": "bound exactly once, at module level, by a top-level plain assignment of an accepted form, or "
                    "an equal-length tuple unpacking whose every element is an accepted form; bound in no enclosing "
@@ -376,8 +378,8 @@ class Resolver:
     reports a problem. No judge returns on a value it did not classify (GPT on cc3d645, F1).
 
     An allowlist (ACCEPTED_FORMS; GPT on 0383ee1, F1), exactly the forms the host suites use (the coordinator on
-    3da4cd2): a string constant; "/" of accepted parts; str() and Path() of one accepted argument; .resolve() (no
-    arguments, of an absolute path), .parent and .parents[k] of an accepted path; __file__ (in a test file: its path
+    3da4cd2): a string constant; "/" of accepted parts; str() and Path() of one accepted argument; .resolve() (on
+    Path(__file__) only), .parent and .parents[k] of an accepted path; __file__ (in a test file: its path
     under FAKE_ROOT; unknown in a script); a module-level name bound exactly once, by a top-level plain assignment (or
     an equal-length tuple unpacking) of an accepted form, and bound nowhere between the use and the module (no local,
     class or parameter of that name; never declared global or nonlocal); a plain parameter: of a module-level function
@@ -395,11 +397,19 @@ class Resolver:
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The strings expr can be, or None."""
+        typed = self.typed(expr, depth)
+        return None if typed is None else frozenset(text for _, text in typed)
+
+    def typed(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The values expr can be as (kind, text): kind "str", or "path" (a pathlib path, text its str()); every text
+        computed by the real pathlib and posixpath on the resolved inputs (GPT on 3da4cd2, F4). None when any part is
+        no accepted form, or of a type the form does not take (a str's "/" or .parent raises; no value)."""
         if expr is None or depth > 40 or _context_problem(expr, self.parents):
             return None
         if self.names.wildcard and any(isinstance(n, ast.Name) for n in ast.walk(expr)):
             return None  # a wildcard import may bind any name (GPT on 3da4cd2, F2)
-        out = self._value(expr, depth + 1)
+        out = self._typed(expr, depth + 1)
         return out if out is None or len(out) <= MAX_VALUES else None
 
     def _accept(self, form, values):
@@ -407,41 +417,40 @@ class Resolver:
             self.used.add(form)
         return values
 
-    def _product(self, parts, depth, join):
-        sets = [self.value(x, depth) for x in parts]
-        if any(v is None for v in sets):
-            return None
-        out = {""}
-        for k, values in enumerate(sets):
-            out = {join(a, b) if k else b for a in out for b in values}
-            if len(out) > MAX_VALUES:
-                return None
-        return frozenset(out)
+    def _paths(self, expr, depth):
+        """The texts of expr if every value of it is a path, else None."""
+        typed = self.typed(expr, depth)
+        return None if typed is None or any(kind != "path" for kind, _ in typed) else [t for _, t in typed]
 
-    def _value(self, expr, depth):
+    def _typed(self, expr, depth):
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             whole = _PLACEHOLDER.fullmatch(expr.value)
             if whole:
-                return self._accept("placeholder", self.placeholders.get(int(whole.group(1))))
-            return None if _PLACEHOLDER.search(expr.value) else self._accept("constant", frozenset({expr.value}))
+                held = self.placeholders.get(int(whole.group(1)))
+                return self._accept("placeholder", None if held is None else frozenset(("str", v) for v in held))
+            if _PLACEHOLDER.search(expr.value):
+                return None
+            return self._accept("constant", frozenset({("str", expr.value)}))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-            return self._accept("/", self._product([expr.left, expr.right], depth,
-                                                   lambda a, b: str(PurePosixPath(a) / b)))
+            left, right = self._paths(expr.left, depth), self.typed(expr.right, depth)
+            if left is None or right is None:
+                return None
+            return self._accept("/", frozenset(("path", str(PurePosixPath(a) / b)) for a in left for _, b in right))
         if isinstance(expr, ast.Name):
             if expr.id == "__file__":  # the module's own file only when nothing binds the name (GPT on 56f2d59, F1)
                 unbound = self._lookup(expr) == ("module", [])
-                return self._accept("__file__", frozenset({self.file}) if self.file and unbound else None)
+                return self._accept("__file__", frozenset({("str", self.file)}) if self.file and unbound else None)
             return self._name(expr, depth)
         if isinstance(expr, ast.Attribute) and expr.attr == "parent":
-            inner = self.value(expr.value, depth)
-            return self._accept(".parent", None if inner is None else
-                                frozenset(str(PurePosixPath(v).parent) for v in inner))
+            base = self._paths(expr.value, depth)
+            return self._accept(".parent", None if base is None else
+                                frozenset(("path", str(PurePosixPath(v).parent)) for v in base))
         if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents"
                 and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int and expr.slice.value >= 0):
-            inner = self.value(expr.value.value, depth)
+            base = self._paths(expr.value.value, depth)
             try:
-                return self._accept(".parents[k]", None if inner is None else frozenset(
-                    str(PurePosixPath(v).parents[expr.slice.value]) for v in inner))
+                return self._accept(".parents[k]", None if base is None else frozenset(
+                    ("path", str(PurePosixPath(v).parents[expr.slice.value])) for v in base))
             except IndexError:
                 return None
         if isinstance(expr, ast.Call):
@@ -454,16 +463,20 @@ class Resolver:
         meaning = self.names.resolve(call.func)
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and not _bindings(self.tree, "str", whole=True)):
-            return self._accept("str()", self.value(call.args[0], depth))
+            inner = self.typed(call.args[0], depth)  # str() of a str or of a path: its text either way
+            return self._accept("str()", None if inner is None else frozenset(("str", t) for _, t in inner))
         if (meaning == "pathlib.Path" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and self._import_bound(call.func)):
-            return self._accept("pathlib path", self._product(call.args, depth,
-                                                              lambda a, b: str(PurePosixPath(a) / b)))
-        if isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args:
-            base = self.value(call.func.value, depth)
-            if base is None or not all(v.startswith("/") for v in base):
-                return None
-            return self._accept(".resolve()", frozenset(posixpath.normpath(v) for v in base))
+            inner = self.typed(call.args[0], depth)  # Path("sys/") is "sys": pathlib's own normalisation
+            return self._accept("pathlib path", None if inner is None else
+                                frozenset(("path", str(PurePosixPath(t))) for _, t in inner))
+        if (isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args
+                and isinstance(call.func.value, ast.Call) and isinstance(call.func.value.func, ast.Name)
+                and call.func.value.func.id == "Path" and len(call.func.value.args) == 1
+                and isinstance(call.func.value.args[0], ast.Name) and call.func.value.args[0].id == "__file__"):
+            base = self._paths(call.func.value, depth)  # Path(__file__).resolve() only: the test file's own path,
+            return self._accept(".resolve()", None if base is None else  # absolute under FAKE_ROOT
+                                frozenset(("path", str(PurePosixPath(posixpath.normpath(v)))) for v in base))
         return None
 
     def _lookup(self, node: ast.Name):
@@ -505,13 +518,13 @@ class Resolver:
         target = where[1][0]
         stmt = self.parents.get(id(target))
         if isinstance(stmt, ast.Assign) and stmt.targets == [target] and self.parents.get(id(stmt)) is self.tree:
-            return self._accept("module name", self.value(stmt.value, depth))
+            return self._accept("module name", self.typed(stmt.value, depth))
         whole = self.parents.get(id(stmt))
         if (isinstance(stmt, ast.Tuple) and isinstance(whole, ast.Assign) and whole.targets == [stmt]
                 and self.parents.get(id(whole)) is self.tree and isinstance(whole.value, ast.Tuple)
                 and len(whole.value.elts) == len(stmt.elts)
                 and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
-            values = [self.value(e, depth) for e in whole.value.elts]  # every element, not only this name's
+            values = [self.typed(e, depth) for e in whole.value.elts]  # every element, not only this name's
             if any(v is None for v in values):  # (GPT on 3da4cd2, F3)
                 return None
             return self._accept("module name", values[stmt.elts.index(target)])
@@ -540,7 +553,7 @@ class Resolver:
             if (call.keywords or len(call.args) != len(a.args)
                     or any(isinstance(x, ast.Starred) for x in call.args)):
                 return None
-            given = [self.value(x, depth) for x in call.args]  # every argument, not only this parameter's
+            given = [self.typed(x, depth) for x in call.args]  # every argument, not only this parameter's
             if any(v is None for v in given):  # (GPT on 56f2d59, F2)
                 return None
             out |= given[index]
