@@ -6,7 +6,8 @@ tests do not witness it. Exit 0 when all are red.
 Red means an assertion failed, nothing else (#185 round 20, F5): each run loads exactly the named tests (an unmatched id
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
-its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID. The unmutated
+its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
+is a mutant whose subtests (each keyed by its test id, index and description) differ from the baseline run's. The unmutated
 file is run the same way first and must pass every named test.
 
 Fake provider replies that model a failure (#185 round 20, F1: a lost, truncated, malformed, misframed or erroring
@@ -279,8 +280,15 @@ for row in ROWS:
         body = body.replace("            OR.chat = chat", "            real_chat = OR.chat\n            OR.chat = chat", 1)
     open(MUT, "w").write(src[:a] + body + src[b:])
     res, why = run(MUT, cls, tests)
+    # a subtest is keyed by its index within the run, so the keys mean the same cases only when the mutant ran the
+    # baseline's subtests, in order (#185 round 22, F3): otherwise the row is INVALID, never a result
+    seq = [(tid, i, d) for tid, i, d, _ in (res or {}).get("cases", [])]
     if why:
         print(f"INVALID {rid}: {why}")
+        bad += 1
+    elif seq != [(tid, i, d) for tid, i, d, _ in base["cases"]]:
+        print(f"INVALID {rid}: the mutant's subtests differ from the baseline's ({len(seq)} against "
+              f"{len(base['cases'])}, or in order or description)")
         bad += 1
     elif not res["failures"]:
         print(f"GREEN   {rid}: every named test passed with the act removed")
