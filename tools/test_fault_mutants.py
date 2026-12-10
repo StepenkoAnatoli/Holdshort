@@ -139,6 +139,83 @@ def row(test, fn):
 ''',
 }
 
+# GPT on 4298e71, F2: two outer rows open at one line with different labels, and each calls the same helper from one
+# line, which opens "check". Without the act the outer row changes; by the child's own chain and description alone the
+# two "check" rows share a key.
+NESTED = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def check(self, fn):
+        with self.subTest("check"):
+            fn()
+
+    def test_one(self):
+        arm()
+        with self.subTest("a" if State.flag else "b"):
+            self.check(arm if State.flag else (lambda: self.fail("other branch")))
+'''
+
+# The same, three levels deep: only the outermost row differs.
+DEEP = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def inner(self, fn):
+        with self.subTest("leaf"):
+            fn()
+
+    def middle(self, fn):
+        with self.subTest("mid"):
+            self.inner(fn)
+
+    def test_one(self):
+        arm()
+        with self.subTest("a" if State.flag else "b"):
+            self.middle(arm if State.flag else (lambda: self.fail("other branch")))
+'''
+
+# Two rows at one line that differ only in their params.
+PARAMS = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        with self.subTest(row=1 if State.flag else 2):
+            if State.flag:
+                arm()
+            else:
+                self.fail("other row")
+'''
+
 # One call site giving one description twice: the two cases cannot be told apart, in any run.
 REPEATED = '''
 import unittest
@@ -424,6 +501,100 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 4298e71, F1: the mock module imported by a name relative to its package.
+RELATIVE_IMPORT = '''
+import importlib
+import unittest
+
+class State:
+    flag = False
+
+class T(unittest.TestCase):
+    def test_one(self):
+        alias = importlib.import_module(".mock", package="unittest")
+        with alias.patch.object(State, "flag", True):
+            self.assertTrue(State.flag)
+'''
+
+# Every import form resolved as importlib resolves it, and what cannot be resolved statically (GPT on 4298e71, F1):
+# each EXPECT line is a problem; the controls, the same forms in an unrelated package, are not.
+IMPORT_FORMS = '''
+import importlib
+import importlib.util
+import pkgutil
+import sys
+import unittest
+import unittest.mock
+
+
+class T(unittest.TestCase):
+    def test_relative_by_keyword(self):
+        m = importlib.import_module(".mock", package="unittest")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_relative_positionally(self):
+        m = importlib.import_module(".mock", "unittest")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_two_levels_up(self):
+        m = importlib.import_module("..mock", "unittest.case")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_relative_without_a_package(self):
+        m = importlib.import_module(".mock")  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_relative_with_a_dynamic_package(self):
+        package = "unit" + "test"
+        m = importlib.import_module(".mock", package=package)  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_dunder_import_at_a_level(self):
+        m = __import__("mock", None, None, (), 1)  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_dunder_import_with_a_fromlist(self):
+        m = __import__("unittest", fromlist=["mock"])  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_find_spec(self):
+        spec = importlib.util.find_spec("unittest.mock")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_relative_find_spec(self):
+        spec = importlib.util.find_spec(".mock", "unittest")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_pkgutil_resolve_name(self):
+        p = pkgutil.resolve_name("unittest.mock:patch")  # EXPECT
+        self.assertIsNotNone(p)
+
+    def test_a_watched_module_s_own_file(self):
+        path = unittest.mock.__file__  # EXPECT
+        self.assertIsNotNone(path)
+
+    def test_a_watched_module_s_file_by_path(self):
+        spec = importlib.util.spec_from_file_location("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_a_key_built_by_a_join(self):
+        m = sys.modules["unittest" + ".mock"]  # EXPECT
+        self.assertIsNotNone(m)
+
+    def test_reload(self):
+        importlib.reload(unittest.mock)  # EXPECT
+
+    def test_controls(self):
+        self.assertIsNotNone(importlib.import_module(".decoder", package="json"))
+        self.assertIsNotNone(importlib.import_module("..decoder", "json.scanner"))
+        self.assertIsNotNone(__import__("os", fromlist=["path"]))
+        self.assertIsNotNone(importlib.util.find_spec("json"))
+        self.assertIsNotNone(importlib.util.find_spec(".decoder", "json"))
+        self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
+        self.assertTrue("unittest" + ".mock" in sys.modules)
+'''
+
+
 class Tree:
     def __init__(self, suites: dict[str, str]):
         self.dir = Path(tempfile.mkdtemp(prefix="fault-mutants-fixture-"))
@@ -473,8 +644,9 @@ def rows(output: str) -> dict[str, tuple[str, dict[str, str]]]:
 class CaseKeys(unittest.TestCase):
     """GPT on 62999b9, F4: results keyed by method name and subtest description let one case's failure stand for
     another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. GPT
-    on ccac7d5, F2: a shared helper's own line is not the row either. A case is the full unittest id, or that id with
-    the subtest's call chain from the test method (each site a path relative to the tree and a line) and its
+    on ccac7d5, F2: a shared helper's own line is not the row either. GPT on 4298e71, F2: nor is a child row without
+    its parent. A case is the full unittest id, or its parent's key (the test's, or the enclosing subtest's) with the
+    subtest's call chain from the test method (each site a path relative to the tree and a line) and its
     description."""
 
     def test_the_harness_keys_each_case_by_its_full_id_and_call_site(self):
@@ -546,6 +718,45 @@ class CaseKeys(unittest.TestCase):
         self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
+    def nested(self, name, text, levels):
+        """Run the proof on a nested fixture; levels: [(needles of the call sites from the test method down to the
+        row's subTest call, description)] from the outermost. Returns the keys of the rows of the baseline's branch,
+        outermost first."""
+        tree = Tree({name: text})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        f = f"tools/{name}"
+        key, keys = f"tools.{name[:-3]}.T.test_one", []
+        for needles, description in levels:
+            chain = " > ".join(f"{f}:{at(text, n)}" for n in needles)
+            key = f"{key} @{chain} {description}"
+            keys.append(key)
+        return p, keys
+
+    def test_a_child_row_is_keyed_under_the_parent_row_it_opened_in(self):
+        p, keys = self.nested("fx_nested.py", NESTED, [
+            (['self.subTest("a"'], "[a]"),
+            (["self.check(", 'subTest("check")'], "[check]")])
+        expected = {"tools.fx_nested.T.test_one": "RED", keys[-1]: "HARNESS"}  # the act runs in the innermost row
+        self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{keys[1]}\tcase missing", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_rows_three_levels_deep_are_keyed_by_the_whole_stack(self):
+        p, keys = self.nested("fx_deep.py", DEEP, [
+            (['self.subTest("a"'], "[a]"),
+            (["self.middle(", 'subTest("mid")'], "[mid]"),
+            (["self.middle(", "self.inner(fn)", 'subTest("leaf")'], "[leaf]")])
+        expected = {"tools.fx_deep.T.test_one": "RED", keys[-1]: "HARNESS"}  # the act runs in the innermost row
+        self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_rows_that_differ_only_in_params_stay_distinct(self):
+        p, keys = self.nested("fx_params.py", PARAMS, [(["self.subTest(row="], "(row=1)")])
+        expected = {"tools.fx_params.T.test_one": "RED", keys[0]: "HARNESS"}
+        self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
     def test_one_call_site_giving_one_description_twice_is_an_error_never_a_result(self):
         tree = Tree({"fx_repeated.py": REPEATED})
         self.addCleanup(tree.close)
@@ -571,7 +782,9 @@ class Inventory(unittest.TestCase):
     neither a site nor a root for its replacements. Sites are now found by what names resolve to, any attribute
     rebinding is one, and a form the inventory cannot follow is an error. GPT on eb84b1a, F2: an alias of the mock
     module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes. GPT on
-    ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call."""
+    ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call. GPT on
+    4298e71, F1: an import call is resolved as importlib resolves it (a relative name against its package, __import__'s
+    level), and refused when it cannot be."""
 
     def test_every_form_of_taking_control_is_a_site_or_an_error(self):
         tree = Tree({"fx_inventory.py": ALIASED})
@@ -618,6 +831,26 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         text = (tree.dir / "tools" / "fx_item_reads.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_a_watched_module_imported_by_a_relative_name_is_refused(self):
+        tree = Tree({"fx_relative_import.py": RELATIVE_IMPORT})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual([int(line.split(":")[1]) for line in problems],
+                         [at(RELATIVE_IMPORT, 'import_module(".mock"')], p.stdout)
+        self.assertIn("'unittest.mock' by call returns a watched module", problems[0])
+        self.assertEqual(p.returncode, 1)
+
+    def test_every_import_form_is_resolved_or_refused(self):
+        tree = Tree({"fx_import_forms.py": IMPORT_FORMS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_import_forms.py").read_text(encoding="utf-8").split("\n")
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
