@@ -911,6 +911,46 @@ class T(unittest.TestCase):
         self.assertTrue(True)
 '''
 
+# GPT on 0383ee1, F2, exactly: getattr given its object and name unpacked, so its second written argument is the
+# default, not the name; and the forms beside it: unpacked alone, by keyword, the namespace through unpacking. The
+# plain two- and three-argument forms with an unrelated name are not problems.
+GETATTR_FORMS = '''
+import unittest
+
+
+class Holder:
+    now = 1
+
+
+def unpacked_with_default():
+    args = (Holder, "setattr")
+    return getattr(*args, "fallback")  # EXPECT
+
+
+def unpacked():
+    args = (Holder, "now")
+    return getattr(*args)  # EXPECT
+
+
+def by_keyword():
+    return getattr(Holder, "now", **{"default": None})  # EXPECT
+
+
+def namespace_unpacked():
+    args = (Holder, "__dict__")
+    found = getattr(*args)  # EXPECT
+    return found
+
+
+def plain():
+    return getattr(Holder, "now"), getattr(Holder, "now", None)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(plain())
+'''
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1440,6 +1480,15 @@ class Inventory(unittest.TestCase):
         self.assertEqual(extra, [], "\n".join(line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")
                                                and int(line.split(":")[1]) in extra))
         self.assertGreater(len(expected), 400)  # the matrix is not empty
+
+    def test_getattr_is_judged_only_in_its_plain_positional_form(self):
+        tree = Tree({"fx_getattr_forms.py": GETATTR_FORMS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_getattr_forms.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_is_resolved_only_when_its_binding_is_plain(self):
         tree = Tree({"fx_binding.py": BINDING})

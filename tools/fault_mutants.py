@@ -534,7 +534,8 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
         meaning = names.resolve(expr.func)
         if watched_kind(meaning) == "namespace":
             return True
-        if watched_kind(meaning) == "getattr" and len(expr.args) >= 2:
+        if (watched_kind(meaning) == "getattr" and 2 <= len(expr.args) <= 3 and not expr.keywords
+                and not any(isinstance(a, ast.Starred) for a in expr.args)):  # else the getattr judge refuses it
             attr = (resolver.value(expr.args[1]) if resolver else
                     frozenset({expr.args[1].value}) if isinstance(expr.args[1], ast.Constant) else None)
             if attr and attr & {"__dict__", "__builtins__"}:
@@ -659,13 +660,18 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
             elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
-                attrs = resolver.value(node.args[1]) if len(node.args) >= 2 and not node.keywords else None
+                plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
+                         and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
+                attrs = resolver.value(node.args[1]) if plain else None
                 fn = enclosing_function(node)
-                forwarding = (attrs is None and isinstance(fn, ast.FunctionDef) and fn.name == "__getattr__"
-                              and len(fn.args.args) == 2 and isinstance(node.args[1], ast.Name)
-                              and node.args[1].id == fn.args.args[1].arg
+                forwarding = (plain and attrs is None and len(node.args) == 2 and isinstance(fn, ast.FunctionDef)
+                              and fn.name == "__getattr__" and len(fn.args.args) == 2
+                              and isinstance(node.args[1], ast.Name) and node.args[1].id == fn.args.args[1].arg
                               and isinstance(parents.get(id(node)), ast.Return))
-                if attrs is None and not forwarding:
+                if not plain:
+                    errors.append((node.lineno, f"getattr with unpacked or keyword arguments "
+                                                f"({ast.unparse(node)[:60]}): the inventory cannot tell which name"))
+                elif attrs is None and not forwarding:
                     errors.append((node.lineno, f"getattr by a name the inventory cannot resolve "
                                                 f"({ast.unparse(node)[:60]}): it could be a watched object"))
                 elif attrs and attrs & WATCHED_KEYS:
