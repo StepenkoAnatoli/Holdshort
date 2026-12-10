@@ -715,6 +715,14 @@ After GPT's fifty-eighth review of #179 (test code only):
   - the check that EACCES's C text is among c_errno_texts is back: that change had dropped it, so C texts without
     "Permission denied" passed. The second C child now answers both EPERM's and EACCES's C spellings, and the test
     checks each against glibc's, musl's and macOS's text and finds each among c_errno_texts
+
+After GPT's fifty-ninth review of #179 (test code only):
+  - B3's control child checks each API it needs as an attribute before it uses it: a Python without os.pidfd_open
+    ended it with 1, which is no answer, and B3 failed where 6dbc5f5 skipped. Either pidfd call missing is now its
+    answer "unavailable: <module>.<name> is not available in this Python": B3 skips, or fails with
+    HOLDSHORT_REQUIRE_SECCOMP=1. Its source is B3_CONTROL, which the case gets as it is, and a test runs it with each
+    API removed and B3 to its verdict; an error it does not expect still fails B3
+  - the probe test looks up the two C literals among c_errno_texts, each as a term of its own
 """
 from __future__ import annotations
 
@@ -1218,6 +1226,7 @@ def group_flag():  # whether this kernel (or the simulated one) signals the grou
         leader.kill()
         leader.wait()
 #@PROC_STAT_OWNER@
+#@B3_CONTROL@
 def deny_pidfd_send_signal(err, trap=False):  # B1, B3: a real seccomp filter on this process and its children; why not
     # it could not be installed, or None. With trap, the call raises SIGSYS (SECCOMP_RET_TRAP) instead of failing with err
     import ctypes, platform, struct
@@ -2252,10 +2261,11 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         a line of its own carrying TOKEN, as the probe's marker does, so that a startup hook's output cannot stand for
         it. (None, None): it answered "ok" and ended with 0. ("unavailable", why), an identified unmet prerequisite:
         its group not shown empty after it ended (a refused kill, or a process left), its one answer "unavailable"
-        with its reason (no pidfd_send_signal in this Python, or pidfd_open refused with an errno) and an end with 0,
-        or an end by SIGSYS with no answer (a seccomp trap on what it calls). ("inconclusive", why) for anything else:
-        a stall, another end, no answer, more than one, or one it does not recognize (GPT's fifty-fifth review's class
-        audit: any end other than 0 was taken for a missing prerequisite, and a stall too)."""
+        with its reason (pidfd_send_signal or pidfd_open missing from this Python, or pidfd_open refused with an
+        errno) and an end with 0, or an end by SIGSYS with no answer (a seccomp trap on what it calls).
+        ("inconclusive", why) for anything else: a stall, another end, no answer, more than one, or one it does not
+        recognize (GPT's fifty-fifth review's class audit: any end other than 0 was taken for a missing prerequisite,
+        and a stall too)."""
         answers = [line for line in output.splitlines() if line.startswith(f"CONTROL {token} ")]
         if timed_out is not None:
             return "inconclusive", ("the control child did not end within 30 s"
@@ -2292,19 +2302,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     # past its 30 s: that stall, as any answer or end the control does not give, makes B3's preflight inconclusive
     # (control_answer), which fails B3; only an identified unmet prerequisite skips it.
     control_token = os.urandom(16).hex()
-    control = ("import os, signal, sys\n"
-               "try:\n"
-               "    signal.pidfd_send_signal\n"
-               "except AttributeError:\n"
-               "    print('CONTROL', sys.argv[1], 'unavailable: this Python has no pidfd_send_signal', flush=True)\n"
-               "    sys.exit(0)\n"
-               "try:\n"
-               "    os.close(os.pidfd_open(os.getpid()))\n"
-               "except OSError as e:\n"
-               "    print('CONTROL', sys.argv[1], 'unavailable: pidfd_open:', os.strerror(e.errno), flush=True)\n"
-               "    sys.exit(0)\n"
-               "print('CONTROL', sys.argv[1], 'ok', flush=True)\n")
-    rc, ctl_out, ctl_err, timed_out, refused, _ = run_bounded([sys.executable, "-c", control, control_token], 30)
+    # its source is the runner's B3_CONTROL, which the runner's tests run as it is, with each API it needs removed
+    rc, ctl_out, ctl_err, timed_out, refused, _ = run_bounded([sys.executable, "-c", B3_CONTROL, control_token], 30)
     kind, why = control_answer(rc, ctl_out, ctl_err, timed_out, refused, control_token)
     if kind:
         out["unusable" if kind == "unavailable" else "preflight_inconclusive"] = why
@@ -2648,7 +2647,26 @@ elif case.startswith("status-kept-"):  # B2, as PID 1 of a pid namespace of its 
 out["killpg"] = calls
 print(json.dumps(out))
 '''
+# B3's control child (its case runs it before its filter; control_answer reads its answer): this Python has the two
+# pidfd calls B3 needs, and pidfd_open works here (pidfd_send_signal is read, not called). Each API is checked as an
+# attribute before it is used: a build of Python can lack either one, as their syscalls came in different kernels, and
+# that is an unmet prerequisite (GPT's fifty-ninth review: os.pidfd_open was not checked, so its absence ended the child
+# with 1, which is no answer, and failed B3 where 6dbc5f5 skipped). Anything else it raises stays no answer
+B3_CONTROL = r'''
+import os, signal, sys
+for module, name in ((signal, "pidfd_send_signal"), (os, "pidfd_open")):
+    if not hasattr(module, name):
+        print("CONTROL", sys.argv[1], f"unavailable: {module.__name__}.{name} is not available in this Python", flush=True)
+        sys.exit(0)
+try:
+    os.close(os.pidfd_open(os.getpid()))
+except OSError as e:
+    print("CONTROL", sys.argv[1], "unavailable: pidfd_open:", os.strerror(e.errno), flush=True)
+    sys.exit(0)
+print("CONTROL", sys.argv[1], "ok", flush=True)
+'''
 REUSE = REUSE.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))
+REUSE = REUSE.replace("#@B3_CONTROL@\n", f"B3_CONTROL = {B3_CONTROL!r}\n")
 
 
 # Run as PID 1 of a new pid namespace: whether the next pid can be chosen there (/proc/sys/kernel/ns_last_pid), as R7
@@ -4430,8 +4448,9 @@ class GroupIdReuse(unittest.TestCase):
         # locale: here its strerror answers EPERM in German. Nothing in this test compares text formed in this runner
         # with text formed in a C-locale child (GPT's fifty-seventh review: it asserted this runner's strerror(EPERM)
         # among the child's texts). The C spellings of EPERM and EACCES, the two refusals an ordinary sandbox gives,
-        # are asked of a second -I -S child under c_locale_env, checked with the C texts glibc, musl and macOS give,
-        # and each found among c_errno_texts (GPT's fifty-eighth review: the EACCES check had been dropped)
+        # are asked of a second -I -S child under c_locale_env and checked with the C texts glibc, musl and macOS give;
+        # those two literals are each found among c_errno_texts (GPT's fifty-eighth review: the EACCES check had been
+        # dropped; its fifty-ninth: the literals, not the second child's texts, are what is looked up in the first's)
         real_strerror = os.strerror
 
         def translated(number):
@@ -4443,10 +4462,9 @@ class GroupIdReuse(unittest.TestCase):
                 [sys.executable, "-I", "-S", "-c",
                  "import errno, json, os; print(json.dumps([os.strerror(errno.EPERM), os.strerror(errno.EACCES)]))"],
                 capture_output=True, text=True, timeout=60, check=True, env=c_locale_env()).stdout)
-            self.assertEqual((c_refusals, len(texts) <= len(errno.errorcode), [text in texts for text in c_refusals],
+            self.assertEqual((c_refusals, len(texts) <= len(errno.errorcode), "Operation not permitted" in texts,
                               "Permission denied" in texts),
-                             (["Operation not permitted", "Permission denied"], True, [True, True], True),
-                             sorted(texts)[:5])
+                             (["Operation not permitted", "Permission denied"], True, True, True), sorted(texts)[:5])
             for odd, expected in ((False, "cannot"), (True, "fail")):
                 for need, name in ((self.need_namespace, "PIDNS"), (self.need_chosen_pid, "CHOOSE_PID"),
                                    (self.need_subreaper, "SUBREAPER")):
@@ -4490,6 +4508,64 @@ class GroupIdReuse(unittest.TestCase):
             got, why = answer(rc, output, "", timed_out, refused, token)
             self.assertEqual(got, kind, (rc, output, timed_out, refused, why))
             self.assertEqual(why is None, kind is None, why)
+
+    @unittest.skipUnless(LINUX, "B3 is Linux")
+    def test_b3_control_answers_a_missing_pidfd_api_as_unavailable(self):
+        """B3's control child, its source as its case runs it (B3_CONTROL), run here in a child of this Python with an
+        API it needs removed, as a build of Python can lack either pidfd call (their syscalls came in different
+        kernels): its answer is an identified unmet prerequisite, and B3, run to its verdict with the report its case
+        writes on that answer, skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1. An error the control does not expect
+        is no answer, and fails B3 either way (GPT's fifty-ninth review: os.pidfd_open was not checked, so its absence
+        ended the control with 1 and failed B3, where 6dbc5f5 skipped)."""
+        import ctypes
+        from unittest import mock
+        self.assertEqual(REUSE.count(f"B3_CONTROL = {B3_CONTROL!r}\n"), 1)  # the case runs this source, as it is
+        answer = self.reuse_def("control_answer", {"signal": signal, "ended_with": self.reuse_def("ended_with", {})})
+        token = os.urandom(16).hex()
+        torn = {"unavailable": None, "error": None, "dumpable": 0, "proc_owner": 0, "case": 0, "stalled": False,
+                "reaped": [], "pending": [], "refused": {}, "unreadable": {}, "no_children": True,
+                "sigchld_ignored": None, "cleanup_errors": []}
+        reaper = self.b3_reaper_report(b"".join(json.dumps(record).encode() + b"\n"
+                                                for record in ({"starting": True}, torn)), 0)
+
+        class Libc:  # this runner's prctl, as B3 asks it before its run: made non-dumpable, and so read back
+            def __init__(self):
+                self.calls = []
+
+            def prctl(self, option, *rest):
+                self.calls.append(option)
+                if option not in (3, 4):  # PR_GET_DUMPABLE, PR_SET_DUMPABLE
+                    raise AssertionError(f"prctl {option} was not expected here")
+                return 0
+        b3 = "test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left"
+        for removed, kind, text in (
+                ("del os.pidfd_open", "unavailable", "os.pidfd_open is not available in this Python"),
+                ("del signal.pidfd_send_signal", "unavailable", "signal.pidfd_send_signal is not available in this Python"),
+                ("del os.pidfd_open, signal.pidfd_send_signal", "unavailable",
+                 "signal.pidfd_send_signal is not available in this Python"),
+                ("def broken(pid):\n    raise ValueError('not an errno')\nos.pidfd_open = broken", "inconclusive",
+                 "ValueError: not an errno")):
+            ran = subprocess.run([sys.executable, "-I", "-c", f"import os, signal, sys\n{removed}\nexec(sys.argv.pop(1))",
+                                  B3_CONTROL, token], capture_output=True, text=True, timeout=60, check=False)
+            got, why = answer(ran.returncode, ran.stdout, ran.stderr, None, None, token)
+            self.assertEqual((got, text in (why or "")), (kind, True), (removed, why, ran))
+            r = {"unusable" if got == "unavailable" else "preflight_inconclusive": why}  # as the case reports it
+            for strict, expected in ((False, "skip" if kind == "unavailable" else "fail"), (True, "fail")):
+                test, asked, libc, result = type(self)(b3), [], Libc(), unittest.TestResult()
+                test.b3_run = lambda r=r, asked=asked: asked.append(1) or (dict(r), None, json.loads(json.dumps(reaper)),
+                                                                            json.dumps(r) + "\n")
+                with mock.patch.dict(os.environ), \
+                        mock.patch.object(ctypes, "CDLL", lambda *args, libc=libc, **kwargs: libc), \
+                        mock.patch.dict(globals(), {"proc_stat_owner": lambda: (0, None)}):
+                    os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)
+                    if strict:
+                        os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
+                    test.run(result)
+                said = (result.skipped or result.failures or result.errors or [(None, "")])[0][1]
+                got_outcome = ("error" if result.errors else "skip" if result.skipped else "fail" if result.failures
+                               else "pass")
+                self.assertEqual((got_outcome, text in said, len(asked), libc.calls), (expected, True, 1, [4, 3]),
+                                 (removed, strict, said[-600:]))
 
     def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
                 popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
