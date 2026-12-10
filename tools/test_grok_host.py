@@ -1963,6 +1963,41 @@ class IncompleteMock(Dispatch):
         self.assertEqual(len(metas), 1)
         self.assertTrue(metas[0]["error"])
 
+    def _pairing(self, orphan: bool):
+        """ServerLog with IncompleteMock's check over one serve() server: exchange 0 logged and still unanswered while
+        it waits; on the wait a thread publishes (if orphan) a response for exchange 7, which no request was logged for,
+        then exchange 0's valid reply. (#185 round 22, F1, through ServerLog: an orphan published during the wait.)"""
+        self.serve("stop")
+        srv, self.served = self.served[-1], []  # checked here, not by dispatch()
+        n = srv.number()
+        srv.record_request(n, {"task-id": "general-task"})
+        spec = {"finish": "stop", "model": None, "choice": None, "extra": None}
+        body = json.dumps({"mock": True, "model": "m", "choices": [
+            {"finish_reason": "stop", "message": {"content": "MOCK cut"}}]}).encode()
+        raw = b"HTTP/1.0 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        waiting = threading.Event()
+
+        def late():
+            waiting.wait(10)
+            if orphan:
+                srv.publish(7, spec, raw, None)
+            srv.publish(n, spec, raw, None)
+        t = threading.Thread(target=late, daemon=True)
+        t.start()
+        try:
+            return ServerLog(srv, waiting=waiting,
+                             check=lambda declared, raw, held: incomplete_emission_problem(declared, raw))()
+        finally:
+            t.join(10)
+            self.assertTrue(waiting.is_set(), "ServerLog never waited for the unanswered exchange")
+
+    def test_i7_an_orphan_published_while_the_pairing_waits_fails(self):
+        with self.assertRaisesRegex(AssertionError, r"no request was logged for: \[7\]"):
+            self._pairing(orphan=True)
+
+    def test_i7_control_the_pairing_waits_and_passes_without_an_orphan(self):
+        self.assertEqual(self._pairing(orphan=False), [{"task-id": "general-task"}])
+
     def test_i1_control_a_stop_mock_reply_is_a_success(self):
         brief = self.fix / "brief-general.json"
         p, _ = self.dispatch(brief, self.decision_for(brief), url=self.serve("stop"))
