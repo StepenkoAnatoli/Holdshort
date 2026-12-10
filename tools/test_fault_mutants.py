@@ -653,7 +653,7 @@ class T(unittest.TestCase):
         self.assertIsNotNone(sys.modules["os"])
         self.assertTrue(vars(State)["flag"] is False)
         name = "flag"
-        self.assertTrue(vars(State)[name] is False)
+        self.assertTrue(vars(State)[name] is False)  # EXPECT (a local key: no accepted form; GPT on 0383ee1, F1)
         self.assertEqual(len(vars(State)), len(dict(vars(State))))
         self.assertIsNotNone(importlib.import_module("json"))
 '''
@@ -838,7 +838,8 @@ def watched_matrix(table) -> str:
 
 # GPT on cc3d645, F1, exactly: the watched file's path given to the loader through a local variable, beside the
 # direct literal it already refused; and the same through the followed alias, each with a watched and an unrelated
-# path. Never run: the inventory judges it.
+# path. A local is no accepted form (GPT on 0383ee1, F1), so each is refused, whatever it holds. Never run: the
+# inventory judges it.
 LOADER_LOCATIONS = '''
 import importlib.util
 import unittest
@@ -856,7 +857,11 @@ class T(unittest.TestCase):
 
     def test_direct_unrelated(self):
         path = "/usr/lib/python3/json/decoder.py"
-        spec = importlib.util.spec_from_file_location("m", path)
+        spec = importlib.util.spec_from_file_location("m", path)  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_direct_unrelated_literal(self):
+        spec = importlib.util.spec_from_file_location("m", "/usr/lib/python3/json/decoder.py")
         self.assertIsNotNone(spec)
 
     def test_alias_variable(self):
@@ -868,8 +873,42 @@ class T(unittest.TestCase):
     def test_alias_unrelated(self):
         load = importlib.util.spec_from_file_location
         path = "/usr/lib/python3/json/decoder.py"
-        spec = load("m", path)
+        spec = load("m", path)  # EXPECT
         self.assertIsNotNone(spec)
+'''
+
+# GPT on 0383ee1, F1, exactly: a parameter whose value Python binds differently from a naive reading. (1) A
+# positional-only parameter with a watched default, called with that name as a keyword (which goes to **kwargs); (2)
+# a default naming a module constant that the function shadows with a local. Both are refused; a plain parameter
+# every call passes positionally is resolved.
+BINDING = '''
+import unittest
+from importlib import import_module
+
+target = "unittest.mock"
+
+
+def load(name="unittest.mock", /, **kwargs):
+    return import_module(name)  # EXPECT
+
+
+def load_default(name=target):
+    target = "json"
+    return import_module(name)  # EXPECT
+
+
+def load_plain(name):
+    return import_module(name)
+
+
+load(name="json")
+load_default()
+load_plain("json")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
 '''
 
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
@@ -885,11 +924,13 @@ JUDGED = {
 
 
 def judge_matrix(table) -> str:
-    """A fixture driving every judge with each form of value: a literal, a local, a module constant, "+", an
-    f-string, os.path.join and a pathlib path (paths only), a parameter every call resolves, and a parameter of a
-    helper that escapes (unresolvable); each with a watched and an unrelated target; through the direct call, a name
-    imported under another name, and each followed alias. Lines marked EXPECT must be problems, and no others: a
-    watched target is one, an unrelated one is not, an unresolvable value always is."""
+    """A fixture driving every judge with each form of value: a literal, a module constant, "+", an f-string,
+    os.path.join and a pathlib path (paths only) and a plain parameter every call passes positionally (accepted
+    forms); and a local, a parameter of a helper that escapes, a positional-only parameter with a default called by
+    keyword, a default naming a constant the helper shadows, a default, and a keyword call (refused: GPT on 0383ee1,
+    F1); each with a watched and an unrelated target; through the direct call, a name imported under another name,
+    and each followed alias. Lines marked EXPECT must be problems, and no others: a watched target is one, an
+    unrelated one is not, a refused form always is."""
     head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
             "import pathlib", "import pkgutil", "import unittest", "", "", "class Holder:", "    now = 1", ""]
     body = ["", "class T(unittest.TestCase):"]
@@ -907,7 +948,8 @@ def judge_matrix(table) -> str:
         for t, target in enumerate(targets):
             watched = t < len(targets) - 1
             values = ["literal", "local", "constant", "concat", "fstring"] + (["join", "pathlib"] if is_path else [])
-            for value in values + ["param", "escaped"]:
+            refused = ["local", "escaped", "posonly", "shadowed", "default", "keyword"]
+            for value in values + ["param", "escaped", "posonly", "shadowed", "default", "keyword"]:
                 n += 1
                 callee = member
                 if form == "imported":
@@ -917,23 +959,33 @@ def judge_matrix(table) -> str:
                     head.append(f"alias_{n} = {member}")
                     callee = f"alias_{n}"
                 k = len(target) // 2
-                expr = {"literal": repr(target), "local": "v", "constant": f"C_{n}",
+                expr = {"literal": repr(target), "local": "v", "constant": f"C_{n}", "posonly": "p", "shadowed": "p",
+                        "default": "p", "keyword": "p",
                         "concat": f"{target[:k]!r} + {target[k:]!r}", "fstring": f'f"{{A_{n}}}{{B_{n}}}"',
                         "join": f"os.path.join({os.path.dirname(target)!r}, {os.path.basename(target)!r})",
                         "pathlib": f"str(pathlib.Path({os.path.dirname(target)!r}) / {os.path.basename(target)!r})",
                         "param": "p", "escaped": "p"}[value]
                 line = call.replace("{f}", callee or "").replace("{v}", expr)
-                mark = "  # EXPECT" if watched or value == "escaped" else ""
+                mark = "  # EXPECT" if watched or value in refused else ""
                 if value == "constant":
                     head.append(f"C_{n} = {target!r}")
                 if value == "fstring":
                     head += [f"A_{n} = {target[:k]!r}", f"B_{n} = {target[k:]!r}"]
-                if value in ("param", "escaped"):
-                    head += ["", "", f"def helper_{n}(p):", f"    return {line}{mark}", ""]
+                if value in ("param", "escaped", "posonly", "shadowed", "default", "keyword"):
+                    signature = {"posonly": f"p={targets[0]!r}, /, **kwargs", "shadowed": f"p=S_{n}",
+                                 "default": f"p={target!r}"}.get(value, "p")
+                    call_args = {"posonly": f"p={target!r}", "shadowed": "", "default": "",
+                                 "keyword": f"p={target!r}"}.get(value, repr(target))
+                    if value == "shadowed":
+                        head.append(f"S_{n} = {targets[0]!r}")
+                    head += ["", "", f"def helper_{n}({signature}):"]
+                    if value == "shadowed":
+                        head.append(f"    S_{n} = {target!r}")
+                    head += [f"    return {line}{mark}", ""]
                     if value == "escaped":
                         head.append(f"ESCAPED_{n} = [helper_{n}]")
                     body += [f"    def test_{n}(self):  # {member or 'vars'} {form} {value} {target}",
-                             f"        self.assertTrue(helper_{n}({target!r}))", ""]
+                             f"        self.assertTrue(helper_{n}({call_args}))", ""]
                     continue
                 body += [f"    def test_{n}(self):  # {member or 'vars'} {form} {value} {target}"]
                 if value == "local":
@@ -1387,7 +1439,35 @@ class Inventory(unittest.TestCase):
         self.assertEqual(missing, [], "\n".join(f"{n}: {text[n - 1].strip()}" for n in missing))
         self.assertEqual(extra, [], "\n".join(line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")
                                                and int(line.split(":")[1]) in extra))
-        self.assertGreater(len(expected), 200)  # the matrix is not empty: 250 problem lines as written
+        self.assertGreater(len(expected), 400)  # the matrix is not empty
+
+    def test_a_parameter_is_resolved_only_when_its_binding_is_plain(self):
+        tree = Tree({"fx_binding.py": BINDING})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_binding.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_and_the_matrix_use_exactly_the_accepted_forms(self):
+        """The resolver is an allowlist (GPT on 0383ee1, F1): the host suites resolve every value they give a judge
+        (their inventory is complete) through accepted forms only, and every accepted form is one the host suites or
+        the judge matrix use."""
+        import ast
+        tool = load_tool()
+        host = set()
+        for rel in ("tools/test_grok_host.py", "tools/test_host_watchdog.py"):
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            _, errors = tool.control_sites(text, ast.parse(text), rel, host)
+            self.assertEqual(errors, [], rel)
+        matrix = set()
+        source = judge_matrix(tool.WATCHED_CALLABLES)
+        tool.control_sites(source, ast.parse(source), "tools/fx_judges.py", matrix)
+        self.assertLessEqual(host | matrix, set(tool.ACCEPTED_FORMS))
+        self.assertEqual(set(tool.ACCEPTED_FORMS) - host - matrix, set(), "an accepted form nothing needs")
+        self.assertEqual(host, {"constant", "/", "str()", "pathlib path", ".resolve()", ".parent",
+                                ".parents[k]", "__file__", "module name", "plain parameter", "placeholder"})
 
     def test_the_host_suites_inventory_is_complete(self):
         p = subprocess.run([sys.executable, str(TOOL), "--inventory"], cwd=TOOLS.parent, capture_output=True,

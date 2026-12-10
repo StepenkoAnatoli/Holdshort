@@ -298,10 +298,10 @@ PLACEHOLDER = "__fault_mutants_placeholder_%d__"
 _PLACEHOLDER = re.compile(r"__fault_mutants_placeholder_(\d+)__")
 FAKE_ROOT = "/__repo__"  # a test file's __file__, as the resolver sees it: its path under a root no checkout shares
 PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PosixPath"}
-PATH_FUNCS = {"os.path.join": posixpath.join, "posixpath.join": posixpath.join, "os.path.dirname": posixpath.dirname,
-              "posixpath.dirname": posixpath.dirname, "os.path.basename": posixpath.basename,
-              "posixpath.basename": posixpath.basename, "os.path.normpath": posixpath.normpath,
-              "posixpath.normpath": posixpath.normpath}
+# The only forms the resolver accepts (GPT on 0383ee1, F1-F3: modelling Python's binding rules case by case left
+# gaps, so the resolver is an allowlist of what the host suites need, and everything else is unresolvable: an error).
+ACCEPTED_FORMS = ("constant", "f-string", "+", "/", "str()", "pathlib path", "os.path.join()", ".resolve()",
+                  ".parent", ".parents[k]", "__file__", "module name", "plain parameter", "placeholder")
 MAX_VALUES = 64
 
 
@@ -310,26 +310,35 @@ class Resolver:
     resolved statically to the set of strings each can be, or None when the inventory cannot tell: then the judge
     reports a problem. No judge returns on a value it did not classify (GPT on cc3d645, F1).
 
-    Resolved: a string constant; an f-string, "+" and "/" of resolved parts; str(), os.fspath(), pathlib paths and their
-    parent, parents[k], name, joinpath(), resolve() and absolute() (of an absolute path), os.path.join, dirname,
-    basename and normpath; __file__ (in a test file: its path under FAKE_ROOT; unknown in a script); a name bound
-    once in its scope by a plain assignment, or by unpacking a tuple display of the same length (a function's local,
-    a class body's, the module's; never one a function declares global or nonlocal); a parameter of a plain function
-    (not a method, a lambda or a decorated one) whose name is only ever called, never used as a value, each call
-    giving it (or its default) a resolved value; and, in a script a test writes out, a placeholder the outer file
-    resolves (an f-string field with !r). Anything else, including a constant holding a placeholder's text, is
-    unresolvable."""
+    An allowlist (ACCEPTED_FORMS; GPT on 0383ee1, F1): a string constant; an f-string of accepted parts (no format
+    spec; no conversion, !s or !r); "+" and "/" of accepted parts; str() and a pathlib path of accepted parts;
+    os.path.join of accepted parts; .resolve() (no arguments, of an absolute path), .parent and .parents[k] of an
+    accepted path; __file__ (in a test file: its path under FAKE_ROOT; unknown in a script); a module-level name bound
+    exactly once, by a top-level plain assignment (or an equal-length tuple unpacking) of an accepted form, and bound
+    nowhere between the use and the module (no local, class or parameter of that name; never declared global or
+    nonlocal); a plain parameter: of a module-level function with no decorator, whose parameters are all plain
+    positional ones (no default, /, *, keyword-only or ** of any kind), whose name is only ever called, every call
+    passing exactly one positional argument per parameter, none starred, no keyword, each of an accepted form in the
+    caller's scope; and, in a script a test writes out, an f-string field with !r the outer file resolves. Anything
+    else is unresolvable: a local variable, a default expression, a keyword argument, an unpacked argument, a method,
+    any other call or operation. self.used records each form accepted."""
 
     def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
                  placeholders: dict[int, frozenset | None] | None = None):
         self.tree, self.parents, self.names, self.file = tree, parents, names, file
         self.placeholders = placeholders or {}
+        self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         if expr is None or depth > 40:
             return None
         out = self._value(expr, depth + 1)
         return out if out is None or len(out) <= MAX_VALUES else None
+
+    def _accept(self, form, values):
+        if values is not None:
+            self.used.add(form)
+        return values
 
     def _product(self, parts, depth, join):
         sets = [self.value(x, depth) for x in parts]
@@ -346,8 +355,8 @@ class Resolver:
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             whole = _PLACEHOLDER.fullmatch(expr.value)
             if whole:
-                return self.placeholders.get(int(whole.group(1)))
-            return None if _PLACEHOLDER.search(expr.value) else frozenset({expr.value})
+                return self._accept("placeholder", self.placeholders.get(int(whole.group(1))))
+            return None if _PLACEHOLDER.search(expr.value) else self._accept("constant", frozenset({expr.value}))
         if isinstance(expr, ast.JoinedStr):
             out = {""}
             for part in expr.values:
@@ -357,33 +366,33 @@ class Resolver:
                     values = {part.value}
                 else:
                     inner = self.value(part.value, depth)
-                    if inner is None or part.format_spec is not None:
-                        return None
-                    convert = {-1: str, 115: str, 114: repr, 97: ascii}.get(part.conversion)
-                    if convert is None:
+                    convert = {-1: str, 115: str, 114: repr}.get(part.conversion)
+                    if inner is None or part.format_spec is not None or convert is None:
                         return None
                     values = {convert(v) for v in inner}
                 out = {a + b for a in out for b in values}
                 if len(out) > MAX_VALUES:
                     return None
-            return frozenset(out)
+            return self._accept("f-string", frozenset(out))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            return self._product([expr.left, expr.right], depth, lambda a, b: a + b)
+            return self._accept("+", self._product([expr.left, expr.right], depth, lambda a, b: a + b))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-            return self._product([expr.left, expr.right], depth, lambda a, b: str(PurePosixPath(a) / b))
+            return self._accept("/", self._product([expr.left, expr.right], depth,
+                                                   lambda a, b: str(PurePosixPath(a) / b)))
         if isinstance(expr, ast.Name):
             if expr.id == "__file__":
-                return frozenset({self.file}) if self.file else None
+                return self._accept("__file__", frozenset({self.file}) if self.file else None)
             return self._name(expr, depth)
-        if isinstance(expr, ast.Attribute) and expr.attr in ("parent", "name", "stem"):
+        if isinstance(expr, ast.Attribute) and expr.attr == "parent":
             inner = self.value(expr.value, depth)
-            return None if inner is None else frozenset(str(getattr(PurePosixPath(v), expr.attr)) for v in inner)
+            return self._accept(".parent", None if inner is None else
+                                frozenset(str(PurePosixPath(v).parent) for v in inner))
         if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents"
-                and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int):
+                and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int and expr.slice.value >= 0):
             inner = self.value(expr.value.value, depth)
             try:
-                return None if inner is None else frozenset(str(PurePosixPath(v).parents[expr.slice.value])
-                                                            for v in inner)
+                return self._accept(".parents[k]", None if inner is None else frozenset(
+                    str(PurePosixPath(v).parents[expr.slice.value]) for v in inner))
             except IndexError:
                 return None
         if isinstance(expr, ast.Call):
@@ -394,85 +403,59 @@ class Resolver:
         if call.keywords or any(isinstance(a, ast.Starred) for a in call.args):
             return None
         meaning = self.names.resolve(call.func)
-        if meaning in ("str", "os.fspath") and len(call.args) == 1 and not self._bound(call.func):
-            return self.value(call.args[0], depth)
+        if meaning == "str" and len(call.args) == 1 and not _bindings(self.tree, "str", whole=True):
+            return self._accept("str()", self.value(call.args[0], depth))
         if meaning in PATH_TYPES and call.args:
-            return self._product(call.args, depth, lambda a, b: str(PurePosixPath(a) / b))
-        if meaning in PATH_FUNCS and call.args:
-            fn = PATH_FUNCS[meaning]
-            if fn is posixpath.join:
-                return self._product(call.args, depth, posixpath.join)
-            if len(call.args) != 1:
-                return None
-            inner = self.value(call.args[0], depth)
-            return None if inner is None else frozenset(fn(v) for v in inner)
-        if isinstance(call.func, ast.Attribute) and call.func.attr in ("resolve", "absolute", "joinpath"):
+            return self._accept("pathlib path", self._product(call.args, depth,
+                                                              lambda a, b: str(PurePosixPath(a) / b)))
+        if meaning == "os.path.join" and call.args:
+            return self._accept("os.path.join()", self._product(call.args, depth, posixpath.join))
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args:
             base = self.value(call.func.value, depth)
-            if base is None:
+            if base is None or not all(v.startswith("/") for v in base):
                 return None
-            if call.func.attr in ("resolve", "absolute") and not call.args:
-                return frozenset(posixpath.normpath(v) for v in base) if all(v.startswith("/") for v in base) \
-                    else None
-            if call.func.attr == "joinpath" and call.args:
-                rest = self._product(call.args, depth, lambda a, b: str(PurePosixPath(a) / b))
-                return None if rest is None else frozenset(str(PurePosixPath(a) / b) for a in base for b in rest)
+            return self._accept(".resolve()", frozenset(posixpath.normpath(v) for v in base))
         return None
-
-    def _bound(self, node: ast.Name) -> bool:
-        """A builtin's name rebound anywhere in the module: not the builtin."""
-        return isinstance(node, ast.Name) and bool(_bindings(self.tree, node.id, whole=True))
-
-    def _scopes(self, node):
-        """The scopes a name at node is looked up in, innermost first: enclosing functions, the class body it is
-        directly in (a class body is no scope for the functions inside it), the module."""
-        out, p, first = [], self.parents.get(id(node)), True
-        while p is not None:
-            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                out.append(p)
-                first = False
-            elif isinstance(p, ast.ClassDef) and first:
-                out.append(p)
-                first = False
-            p = self.parents.get(id(p))
-        return out + [self.tree]
 
     def _name(self, node: ast.Name, depth):
         name = node.id
         if any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(self.tree)):
             return None
-        for scope in self._scopes(node):
-            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                a = scope.args
-                if name in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
-                    return self._param(scope, name, depth)
-            found = _bindings(scope, name)
-            if found:
-                if len(found) != 1:
-                    return None
-                target = found[0]
-                stmt = self.parents.get(id(target))
-                if (isinstance(stmt, ast.Assign) and stmt.targets == [target]) or (
-                        isinstance(stmt, ast.AnnAssign) and stmt.target is target and stmt.value is not None):
-                    return self.value(stmt.value, depth)
-                whole = self.parents.get(id(stmt))
-                if (isinstance(stmt, ast.Tuple) and isinstance(whole, ast.Assign) and whole.targets == [stmt]
-                        and isinstance(whole.value, ast.Tuple) and len(whole.value.elts) == len(stmt.elts)
-                        and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
-                    return self.value(whole.value.elts[stmt.elts.index(target)], depth)
-                return None  # a loop, with, import, def or any other binding: its value is not a constant
+        p = self.parents.get(id(node))
+        while p is not None:  # the innermost function or class that binds name decides
+            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                a = p.args
+                params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}
+                if name in params:
+                    return self._accept("plain parameter", self._param(p, name, depth))
+                if _bindings(p, name):
+                    return None  # a local: not accepted
+            elif isinstance(p, ast.ClassDef) and _bindings(p, name):
+                return None
+            p = self.parents.get(id(p))
+        found = _bindings(self.tree, name)
+        if len(found) != 1:
+            return None
+        target = found[0]
+        stmt = self.parents.get(id(target))
+        if isinstance(stmt, ast.Assign) and stmt.targets == [target] and self.parents.get(id(stmt)) is self.tree:
+            return self._accept("module name", self.value(stmt.value, depth))
+        whole = self.parents.get(id(stmt))
+        if (isinstance(stmt, ast.Tuple) and isinstance(whole, ast.Assign) and whole.targets == [stmt]
+                and self.parents.get(id(whole)) is self.tree and isinstance(whole.value, ast.Tuple)
+                and len(whole.value.elts) == len(stmt.elts)
+                and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
+            return self._accept("module name", self.value(whole.value.elts[stmt.elts.index(target)], depth))
         return None
 
     def _param(self, fn, name, depth):
         a = fn.args
-        if (isinstance(fn, ast.Lambda) or fn.decorator_list or isinstance(self.parents.get(id(fn)), ast.ClassDef)
-                or name in {x.arg for x in [a.vararg, a.kwarg] if x}):
+        if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list or self.parents.get(id(fn)) is not self.tree
+                or a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or a.defaults or a.kw_defaults
+                or _bindings(fn, name)):
             return None
-        positional = [x.arg for x in a.posonlyargs + a.args]
-        index = positional.index(name) if name in positional else None
-        defaults = dict(zip(positional[len(positional) - len(a.defaults):], a.defaults))
-        defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
-        scope = next((s for s in self._scopes(fn)), self.tree)
-        if _bindings(scope, fn.name) != [fn]:
+        index = [x.arg for x in a.args].index(name)
+        if _bindings(self.tree, fn.name) != [fn]:
             return None
         calls = []
         for n in ast.walk(self.tree):
@@ -485,11 +468,10 @@ class Resolver:
             return None
         out = set()
         for call in calls:
-            if any(isinstance(x, ast.Starred) for x in call.args) or any(k.arg is None for k in call.keywords):
+            if (call.keywords or len(call.args) != len(a.args)
+                    or any(isinstance(x, ast.Starred) for x in call.args)):
                 return None
-            given = call.args[index] if index is not None and index < len(call.args) else next(
-                (k.value for k in call.keywords if k.arg == name), defaults.get(name))
-            values = self.value(given, depth)
+            values = self.value(call.args[index], depth)
             if values is None:
                 return None
             out |= values
@@ -809,12 +791,13 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     return out, errors + names.errors
 
 
-def control_sites(text: str, tree: ast.AST, rel: str | None = None) -> tuple[list[tuple[int, str]],
-                                                                             list[tuple[int, str]]]:
+def control_sites(text: str, tree: ast.AST, rel: str | None = None,
+                  used: set | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
     script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed.
     rel, the file's path in the tree, is its __file__ to the resolver; a script's placeholders are resolved in the
-    file (an f-string field with !r is the string it gives; any other is unresolvable)."""
+    file (an f-string field with !r is the string it gives; any other is unresolvable). used, if given, collects
+    the forms the resolvers accepted (ACCEPTED_FORMS)."""
     sites, errors = [], []
     names, parents = Names(tree), _parents(tree)
     outer = Resolver(tree, parents, names, file=f"{FAKE_ROOT}/{rel}" if rel else None)
@@ -828,10 +811,14 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None) -> tuple[lis
         held = {k: outer.value(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
         snames, sparents = Names(stree), _parents(stree)
-        found, errs = site_nodes(stree, snames, _methods(stree), sparents, Resolver(stree, sparents, snames,
-                                                                                    placeholders=held))
+        inner = Resolver(stree, sparents, snames, placeholders=held)
+        found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
+        if used is not None:
+            used |= inner.used
         sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
         errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
+    if used is not None:
+        used |= outer.used
     return sorted(set(sites)), sorted(set(errors))
 
 
