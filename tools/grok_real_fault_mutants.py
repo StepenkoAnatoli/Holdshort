@@ -7,8 +7,10 @@ Red means an assertion failed, nothing else (#185 round 20, F5): each run loads 
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
 its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
-is a mutant whose subtests (each keyed by its test id, the stack of active subtests, each with the chain of test-file
-lines that called it and its arguments, and its description) differ from the baseline run's. Mutants keep every
+is a mutant whose cases differ from the baseline run's. A case is keyed as #185's runner keys it (059a16e): the test id,
+then " @<chain> <description>" for each open subtest, outermost first (the chain of test-file lines that called
+subTest(), the description its message and params); a parent with no record of its own is judged by the rows under it,
+and a description holding " @" is an error. Mutants keep every
 line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated file is run the same
 way first and must pass every named test.
 
@@ -157,18 +159,18 @@ def _subtest(self, *a, **k):
     while frame is not None and frame.f_code.co_filename == path:
         chain.append(frame.f_lineno)
         frame = frame.f_back
-    # this subTest's own identity: its call chain and its arguments; a case is keyed by the whole stack of active
-    # subtests, so a child opened by one helper under two exclusive outer rows keeps its parent's identity (#185
-    # round 24, F2)
-    site = [chain, repr(a), repr(sorted(k.items()))]
+    # this subTest's own level of the key: its call chain and its description (message and params, filled in once it
+    # is open); a case is keyed under the whole stack of open subtests, as #185's runner keys it (059a16e)
+    entry = [chain, None]
     cm = _orig_subtest(self, *a, **k)
 
     @contextlib.contextmanager
     def sited():
         stack = self.__dict__.setdefault("_sites", [])
-        stack.append(site)
+        stack.append(entry)
         try:
             with cm:
+                entry[1] = self._subtest._subDescription()
                 yield
         finally:
             stack.pop()
@@ -213,9 +215,12 @@ class Keyed(unittest.TestResult):
 
     def addSubTest(self, test, subtest, err):
         tid = test.id()
-        stack = list(test.__dict__.get("_sites") or [])  # every active subtest, outermost first
+        stack = list(test.__dict__.get("_sites") or [])  # every open subtest, outermost first, this one last
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
-        self.cases.append([tid, stack, subtest._subDescription(), kind])
+        if any(" @" in (d or "") for _, d in stack):
+            kind = "error"  # " @" separates the key's levels: a description holding it is ambiguous
+        key = tid + "".join(f" @{json.dumps(c)} {d}" for c, d in stack)
+        self.cases.append([key, subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
 
@@ -226,10 +231,11 @@ out["failures"] = [[t.id(), "AssertionError"] for t, _ in result.failures]
 out["errors"] = [[t.id(), tb.strip().splitlines()[-1][:120]] for t, tb in result.errors]
 out["cases"] = result.cases
 seen = {}
-for tid, site, desc, kind in result.cases:
-    key = (tid, json.dumps(site), desc)
+for key, desc, kind in result.cases:
     seen[key] = seen.get(key, 0) + 1
-out["duplicates"] = [[tid, json.loads(site), desc, n] for (tid, site, desc), n in seen.items() if n > 1]
+out["duplicates"] = [[key, n] for key, n in seen.items() if n > 1]
+out["errors"] += [[key, "a description holding the key separator ' @'"] for key, _, kind in result.cases
+                  if kind == "error" and not any(e[0] == key for e in out["errors"])]
 print("RESULT " + json.dumps(out))
 """
 
@@ -255,7 +261,7 @@ def run(path, cls, tests):
     if res["errors"]:
         return None, f"errors, not assertions: {res['errors']}"
     if res["duplicates"]:
-        return None, f"subtests sharing one call site and description in one test: {res['duplicates']}"
+        return None, f"one key for two cases (one chain giving one description twice under one parent): {res['duplicates']}"
     return res, None
 
 
@@ -297,7 +303,7 @@ for row in ROWS:
         print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
         bad += 1
         continue
-    if expect is not None and not any(expect in d for _, _, d, _ in base["cases"]):
+    if expect is not None and not any(expect in d for _, d, _ in base["cases"]):
         # a row naming a case its tests do not have tests nothing: a harness error, never a result
         print(f"INVALID {rid}: no case {expect!r} in its tests")
         bad += 1
@@ -321,21 +327,26 @@ for row in ROWS:
     res, why = run(MUT, cls, tests)
     # a subtest is keyed by its index within the run, so the keys mean the same cases only when the mutant ran the
     # baseline's subtests, in order (#185 round 22, F3): otherwise the row is INVALID, never a result
-    seq = [(tid, site, d) for tid, site, d, _ in (res or {}).get("cases", [])]
+    # the mutant's cases must be the baseline's (#185's rule): a key the baseline never had, or a baseline key with
+    # neither its own record nor any record under it, is INVALID; a parent with no record of its own (unittest
+    # gives none when a child failed) is judged by the rows under it
     if why:
         print(f"INVALID {rid}: {why}")
         bad += 1
-    elif seq != [(tid, site, d) for tid, site, d, _ in base["cases"]]:
-        print(f"INVALID {rid}: the mutant's subtests differ from the baseline's ({len(seq)} against "
-              f"{len(base['cases'])}, or in order or description)")
+        continue
+    base_keys, mut_keys = {k for k, _, _ in base["cases"]}, {k for k, _, _ in res["cases"]}
+    extra = sorted(mut_keys - base_keys)
+    missing = sorted(k for k in base_keys - mut_keys if not any(m.startswith(k + " @") for m in mut_keys))
+    if extra or missing:
+        print(f"INVALID {rid}: the mutant's cases are not the baseline's (extra {extra[:2]}, missing {missing[:2]})")
         bad += 1
     elif not res["failures"]:
         print(f"GREEN   {rid}: every named test passed with the act removed")
         bad += 1
-    elif expect is not None and not any(expect in d for _, _, d, _ in res["cases"]):
+    elif expect is not None and not any(expect in d for _, d, _ in res["cases"]):
         print(f"INVALID {rid}: the mutated run has no case {expect!r}")
         bad += 1
-    elif expect is not None and not any(k == "fail" and expect in d for _, _, d, k in res["cases"]):
+    elif expect is not None and not any(k == "fail" and expect in d for _, d, k in res["cases"]):
         print(f"GREEN   {rid}: its own case ({expect!r}) passed; only others failed")
         bad += 1
     else:
