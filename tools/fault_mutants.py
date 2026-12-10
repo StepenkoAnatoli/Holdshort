@@ -1044,9 +1044,12 @@ def canonical(value, depth: int = 0):
     """A JSON-able, type-tagged form of value that two values share only when they are equal and of the same exact
     type: None, bool, int, float, complex, str, bytes, and tuples, lists, dicts, sets and frozensets of them (sets and
     dicts in the order of their members' encodings). Every scalar inside must be a literal: ast.literal_eval of its
-    repr gives back an equal value of the same exact type (so no nan or infinity, whose reprs distinct values share).
+    repr gives back an equal value of the same exact type and the same repr (so no nan or infinity, whose reprs
+    distinct values share, and no complex whose repr reads back as another signed zero),
+    and every string inside (a dict's keys too) holds no surrogate code point (U+D800-U+DFFF), so its JSON escapes
+    give it back exactly (a lone surrogate pair and the character it would encode share them; GPT on cc3d645, F2).
     Anything else (another type or a subclass, whatever its repr; an object whose repr is fixed or is its id; a cycle)
-    raises Unkeyable: never a key (GPT on b484f44, F2)."""
+    raises Unkeyable: never a key (GPT on b484f44, F2). from_canonical() is its inverse."""
     if depth > 32:
         raise Unkeyable("nested too deep, or a cycle")
     t = type(value)
@@ -1057,8 +1060,8 @@ def canonical(value, depth: int = 0):
             back = ast.literal_eval(repr(value))
         except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
             raise Unkeyable(f"a {t.__name__} whose repr is not a literal: {type(e).__name__}") from None
-        if type(back) is not t or back != value:
-            raise Unkeyable(f"a {t.__name__} whose repr does not give it back")
+        if type(back) is not t or back != value or repr(back) != repr(value):  # complex(0, -0.0) reads back
+            raise Unkeyable(f"a {t.__name__} whose repr does not give it back")    # as (-0-0j): equal, not it
     if t is bool:
         return ["bool", value]
     if t is int:
@@ -1066,7 +1069,7 @@ def canonical(value, depth: int = 0):
     if t in (float, complex):
         return [t.__name__, repr(value)]
     if t is str:
-        return ["str", value]
+        return ["str", _plain(value)]
     if t is bytes:
         return ["bytes", value.hex()]
     if t in (tuple, list):
@@ -1083,18 +1086,81 @@ def _dumps(value) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-NO_MSG = ["no-msg"]  # a subTest given no message (never the encoding of a value: those are tagged by type)
+def _plain(text: str) -> str:
+    """text, if it holds no surrogate code point; else Unkeyable."""
+    if any("\ud800" <= c <= "\udfff" for c in text):
+        raise Unkeyable("a str holding a surrogate code point")
+    return text
+
+
+def from_canonical(form):
+    """The value canonical() encoded, of the same exact type."""
+    tag = form[0]
+    if tag == "none":
+        return None
+    if tag in ("bool", "str"):
+        return form[1]
+    if tag == "int":
+        return int(form[1])
+    if tag in ("float", "complex"):
+        return ast.literal_eval(form[1])
+    if tag == "bytes":
+        return bytes.fromhex(form[1])
+    if tag in ("tuple", "list", "set", "frozenset"):
+        return {"tuple": tuple, "list": list, "set": set, "frozenset": frozenset}[tag](
+            from_canonical(v) for v in form[1])
+    if tag == "dict":
+        return {from_canonical(k): from_canonical(v) for k, v in form[1]}
+    raise ValueError(f"not a canonical form: {tag!r}")
+
+
+class _Absent:
+    def __repr__(self):
+        return "ABSENT"
+
+
+ABSENT = _Absent()  # a subTest given no message: its level has no "msg" member at all
 
 
 def case_level(chain, msg, params: dict) -> str:
-    """One level of a case key: " @" and a JSON object {"at": the call chain as [[path, line], ...] (None when it
-    does not reach the test method), "msg": canonical(msg) or NO_MSG, "params": [[key, canonical(value)], ...] in key
-    order}, encoded with ASCII escapes, sorted keys and no spaces. A JSON value ends where its own syntax says, so the
-    levels after a test id (which holds no whitespace) decode one way only: the key is injective, and a level's text
-    can never forge another level, a parent or a separator. Raises Unkeyable for a message or param that has no
-    canonical form (GPT on b484f44, F2)."""
-    return " @" + _dumps({"at": chain, "msg": NO_MSG if msg is None else canonical(msg),
-                          "params": [[k, canonical(v)] for k, v in sorted(params.items())]})
+    """One level of a case key: " @" and a JSON object {"at": the call chain as [[path, line], ...] (null when it
+    does not reach the test method), "msg": canonical(msg) (absent when no message was given: ABSENT, never the same
+    as None or ""), "params": [[key, canonical(value)], ...] in key order}, encoded with ASCII escapes, sorted keys
+    and no spaces. Every string in it (a path, a message, a param's key or value) holds no surrogate code point, so
+    its escapes give it back exactly. A JSON value ends where its own syntax says, so the levels after a test id
+    (which holds no whitespace) decode one way only (decode_case() is the inverse): the key is injective, and a
+    level's text can never forge another level, a parent or a separator. Raises Unkeyable for a message, param or
+    path that has no canonical form (GPT on b484f44, F2; on cc3d645, F2)."""
+    level = {"at": None if chain is None else [[_plain(path), line] for path, line in chain],
+             "params": [[_plain(k), canonical(v)] for k, v in sorted(params.items())]}
+    if msg is not ABSENT:
+        level["msg"] = canonical(msg)
+    return " @" + _dumps(level)
+
+
+UNKEYABLE_LEVEL = " @" + _dumps({"unkeyable": True})  # a row with no key: its case an error (no keyed row has it)
+
+
+def decode_case(key: str):
+    """(test id, [(chain, msg, params) or "unkeyable", ...]) from a case key: the inverse of case_level(), each value
+    of its exact type (chain a list of (path, line) or None; msg ABSENT when none was given)."""
+    test, sep, rest = key.partition(" @")
+    levels, rest = [], sep + rest
+    decoder = json.JSONDecoder()
+    while rest:
+        if not rest.startswith(" @"):
+            raise ValueError(f"not a case key: {key!r}")
+        level, end = decoder.raw_decode(rest, 2)
+        rest = rest[end:]
+        if level == {"unkeyable": True}:
+            levels.append("unkeyable")
+            continue
+        if set(level) - {"at", "msg", "params"} or not {"at", "params"} <= set(level):
+            raise ValueError(f"not a case level: {level!r}")
+        chain = None if level["at"] is None else [(path, line) for path, line in level["at"]]
+        msg = from_canonical(level["msg"]) if "msg" in level else ABSENT
+        levels.append((chain, msg, {k: from_canonical(v) for k, v in level["params"]}))
+    return test, levels
 
 
 def _call_chain(test):
@@ -1168,14 +1234,14 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
         with original_subtest(self, msg, **params):
             previous = _CASE[0]  # the case open around this subtest: the test, or its enclosing subtest
             chain = _call_chain(self)
-            given = None if msg is unittest.case._subtest_msg_sentinel else msg
+            given = ABSENT if msg is unittest.case._subtest_msg_sentinel else msg
             try:
                 key = previous + case_level(chain, given, params)
                 if chain is None:
                     broken.setdefault(key, "a subtest whose call chain does not reach its test method")
             except Unkeyable as e:  # no key that could match this row, and only it, in another run
-                key = previous + " @" + _dumps({"at": chain, "unkeyable": True})  # no row's level has this shape
-                broken.setdefault(key, f"a subtest whose message or params cannot be keyed: {e}")
+                key = previous + UNKEYABLE_LEVEL  # no keyed row's level has this shape
+                broken.setdefault(key, f"a subtest whose message, params or call chain cannot be keyed: {e}")
             self._subtest._fault_case = key
             set_case(key)
             try:
