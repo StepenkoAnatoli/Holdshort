@@ -1150,6 +1150,59 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 3da4cd2, F1, exactly: a parameter's annotation is evaluated in the enclosing scope, where NAME is "sys";
+# beside it the other places the inventory resolves nothing: a default, a decorator, a return annotation, a class
+# base, a lambda, a comprehension. Module-level and function-body calls with an unrelated name are not problems.
+CONTEXTS = '''
+import importlib
+import unittest
+
+NAME = "sys"
+
+
+def f(NAME: importlib.import_module(NAME)):  # EXPECT
+    pass
+
+
+f("json")
+
+
+def default(x=importlib.import_module("json")):  # EXPECT
+    return x
+
+
+def decorate(fn):
+    return fn
+
+
+@decorate(importlib.import_module("json"))  # EXPECT
+def decorated():
+    pass
+
+
+def returns() -> importlib.import_module("json"):  # EXPECT
+    pass
+
+
+class Based(importlib.import_module("json").JSONDecoder):  # EXPECT
+    pass
+
+
+later = lambda: importlib.import_module("json")  # EXPECT
+every = [importlib.import_module(n) for n in ("json",)]  # EXPECT
+at_module = importlib.import_module("json")
+
+
+def body():
+    return importlib.import_module("json")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(body)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1780,6 +1833,15 @@ class Inventory(unittest.TestCase):
                     self.assertIn(form, tool.ACCEPTED_FORMS)
                 else:
                     self.assertEqual(sorted({n for n, _ in errors}), loads, source)
+
+    def test_a_judged_call_is_resolved_only_in_module_level_or_function_body_code(self):
+        tree = Tree({"fx_contexts.py": CONTEXTS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_contexts.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

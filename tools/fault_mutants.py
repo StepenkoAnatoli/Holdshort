@@ -337,6 +337,32 @@ PRECONDITIONS = {
 MAX_VALUES = 64
 
 
+def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
+    """Where node sits, if not in module-level or function-body code: an annotation, a default, a decorator, a
+    class's base or keyword, a lambda or a comprehension. Those are evaluated in a scope other than the one lexically
+    around them, or not at all; the inventory resolves no value there and judges no call there (GPT on 3da4cd2,
+    F1). A class body is resolved as its own scope (a name it binds is refused)."""
+    child, p = node, parents.get(id(node))
+    while p is not None:
+        if isinstance(p, ast.Lambda):
+            return "a lambda"
+        if isinstance(p, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension)):
+            return "a comprehension"
+        if isinstance(p, ast.arg) and child is p.annotation or isinstance(p, ast.AnnAssign) and child is p.annotation:
+            return "an annotation"
+        if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if child is p.returns:
+                return "an annotation"
+            if any(child is d for d in p.decorator_list):
+                return "a decorator"
+            if child is p.args:
+                return "a signature (an annotation or a default)"
+        if isinstance(p, ast.ClassDef) and any(child is x for x in p.decorator_list + p.bases + p.keywords):
+            return "a class's decorator, base or keyword"
+        child, p = p, parents.get(id(p))
+    return None
+
+
 class Resolver:
     """The values a judge reads (an import's name and package, a loader's location, a namespace key, a getattr name),
     resolved statically to the set of strings each can be, or None when the inventory cannot tell: then the judge
@@ -352,7 +378,8 @@ class Resolver:
     kind), whose name is only ever called, every call passing exactly one positional argument per parameter, none
     starred, no keyword, each of an accepted form in the caller's scope; and, in a script a test writes out, an f-string
     field with !r the outer file resolves. Anything else is unresolvable: a local variable, a default expression, a
-    keyword argument, an unpacked argument, a method, any other call or operation. self.used records each form accepted."""
+    keyword argument, an unpacked argument, a method, any other call or operation. self.used records each form
+    accepted."""
 
     def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
                  placeholders: dict[int, frozenset | None] | None = None):
@@ -361,7 +388,7 @@ class Resolver:
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
-        if expr is None or depth > 40:
+        if expr is None or depth > 40 or _context_problem(expr, self.parents):
             return None
         out = self._value(expr, depth + 1)
         return out if out is None or len(out) <= MAX_VALUES else None
@@ -694,6 +721,10 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                             node.args[lead:] + [k.value for k in node.keywords]))
             elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
+            elif kind == "getattr" and not shadowed(node.func) and _context_problem(node, parents):
+                errors.append((node.lineno, f"a judged call in {_context_problem(node, parents)} "
+                                            f"({ast.unparse(node)[:60]}): the inventory resolves only module-level "
+                                            "and function-body code"))
             elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
                          and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
@@ -772,6 +803,10 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             read = parents[id(parent)]
             key = read.args[0] if read.args else None
         if read is not None:  # a namespace item is a value the inventory must know (GPT on ccac7d5, F1)
+            if _context_problem(read, parents):
+                errors.append((node.lineno, f"a namespace read in {_context_problem(read, parents)}: the inventory "
+                                            "resolves only module-level and function-body code"))
+                continue
             keys = resolver.value(key)
             if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
@@ -797,6 +832,11 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
+        where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
+        if where and not shadowed(node.func):
+            errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
+                                        "resolves only module-level and function-body code"))
+            continue
         if kind == "file-loader" and not shadowed(node.func):
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
                 errors.append((node.lineno, "a load whose arguments are unpacked: the inventory cannot resolve it"))
