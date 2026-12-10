@@ -4301,6 +4301,12 @@ class GroupIdReuse(unittest.TestCase):
                 ({}, None, "fail", "preflight is inconclusive"),
                 (dict(trapped, probe_cleanup_refused="its kill was refused"), None, "skip",
                  "B3 cannot clean up after its probe child here: its kill was refused"),
+                # and one whose end is that refusal's doing: killed before its marker, its exit unseen as waitid was
+                # refused, skips as the refusal it is (the verification of 42a296f, k-w2pid)
+                ({"trap_works": False, "trap_probe": {"marker": "", "returncode": -9},
+                  "probe_cleanup_refused": ("its probe child ended with -9, but its exit could not be seen without "
+                                            "reaping it (waitid was refused: PermissionError(1))")}, None, "skip",
+                 "B3 cannot clean up after its probe child here: its probe child ended with -9"),
                 ({"filter": "PR_SET_SECCOMP: Invalid argument"}, None, "skip", "no seccomp filter here")):
             decided, why = self.b3_decision(seen, stalled)
             self.assertEqual(decided, verdict, (seen, stalled, why))
@@ -4614,8 +4620,11 @@ class GroupIdReuse(unittest.TestCase):
         # Past the control and the filter, what the trapping filter's probe showed: its one answer B3 knows is the
         # marker, then an end by SIGSYS (trap_works; the other two it knows failed B3 above). A stall, an output cut
         # before the marker could be seen, any other end, or no probe at all, is no identified unmet prerequisite: B3's
-        # preflight is inconclusive, which fails it (GPT's fifty-fifth review's class audit: each skipped B3)
-        if not (r.get("unusable") or r.get("filter")):
+        # preflight is inconclusive, which fails it (GPT's fifty-fifth review's class audit: each skipped B3). Not so
+        # where the probe's cleanup was refused, an identified unmet prerequisite (its kill refused, its exit unseen as
+        # waitid was refused, or a process left): how the probe ended may be that refusal's doing, as when a refused
+        # waitid had it killed before its marker, and B3 skips below (the verification of 42a296f, k-w2pid)
+        if not (r.get("unusable") or r.get("filter") or r.get("probe_cleanup_refused")):
             inconclusive = "B3's preflight is inconclusive, not an unmet prerequisite: the trapping filter cannot be shown "
             if r.get("probe_stalled"):
                 return "fail", f"{inconclusive}in force here: {r['probe_stalled']}: {r}"
