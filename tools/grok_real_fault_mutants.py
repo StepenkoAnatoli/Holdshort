@@ -9,10 +9,10 @@ import or syntax error, a timeout, a skip or an exception other than an assertio
 its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
 is a mutant whose cases differ from the baseline run's. A case is keyed under the stack of open subtests, outermost
 first, as #185's runner keys it (059a16e), each level the chain of test-file lines that called subTest() and its raw
-message and own params in a structured encoding (a JSON list, never the display description, which two different
-params can share); a parent with no record of its own is judged by the rows under it. A message or param value counts
-only when its repr is canonical (literal types throughout, read back by ast.literal_eval as an equal value of the same
-type); any other makes its case an error, never a key. Mutants keep every
+message and own params, in #185's one format (tools/fault_mutants.py's case_level: " @" and canonical JSON {at, msg,
+params}, literal-only scalars, nan and infinity refused); a parent with no record of its own is judged by the rows
+under it. A message or param with no canonical form, or a call chain that does not reach the test method, makes its
+case an error, never a key. Mutants keep every
 line number (a shorter replacement is padded), so the call sites are the baseline's. The unmutated file is run the same
 way first and must pass every named test.
 
@@ -149,65 +149,55 @@ def span(text, cls, name):
 
 
 RUNNER = r"""
-import ast, contextlib, importlib.util, json, sys, unittest
-path, ids = sys.argv[1], sys.argv[2:]
-_LITERALS = (str, bytes, int, float, bool, type(None), tuple, list, dict)
-
-
-def _canonical(v):
-    # a value whose repr names it alone: literal types all the way down, and repr read back as an equal value of the
-    # same type; anything else (a class with its own __repr__, a float subclass, an id-bearing repr) could give two
-    # different values one key, or one value two keys (the coordinator on 5d9c25a)
-    if type(v) not in _LITERALS:
-        return False
-    if type(v) in (tuple, list) and not all(_canonical(x) for x in v):
-        return False
-    if type(v) is dict and not all(_canonical(k) and _canonical(x) for k, x in v.items()):
-        return False
-    try:
-        back = ast.literal_eval(repr(v))
-    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
-        return False
-    return type(back) is type(v) and back == v
+import contextlib, importlib.util, json, os, sys, unittest
+path, label, root, ids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+# one key format, #185's (the coordinator on cc3d645): case_level, canonical and Unkeyable come from
+# tools/fault_mutants.py itself, never a second copy
+_fm_spec = importlib.util.spec_from_file_location("fault_mutants_keys", os.path.join(root, "tools", "fault_mutants.py"))
+FM = importlib.util.module_from_spec(_fm_spec)
+_fm_spec.loader.exec_module(FM)
+_SENTINEL = unittest.case._subtest_msg_sentinel
 _orig_subtest = unittest.TestCase.subTest
 
 
-def _subtest(self, *a, **k):
-    # the call site is half of a case's identity (#185 round 23): the whole chain of lines in the test file that led
-    # to this subTest() call, innermost first, so a helper shared by two tests or two rows never gives them one key
-    # (#185 round 23, F2)
-    frame, chain = sys._getframe(1), []
-    while frame is not None and frame.f_code.co_filename == path:
-        chain.append(frame.f_lineno)
+def _chain(test):
+    # as fault_mutants._call_chain: [[path, line], ...] from the test method down to the subTest call, outermost
+    # first, None when the stack does not reach the test method; the file run (the baseline or its mutant, which keeps
+    # every line number) is named by the test file's path in the tree, so both runs give one chain
+    sites, frame = [], sys._getframe(2)
+    while frame is not None:
+        code = frame.f_code
+        if code.co_filename not in (contextlib.__file__, "<string>"):
+            if code.co_filename == path:
+                where = label
+            else:
+                try:
+                    where = os.path.relpath(os.path.realpath(code.co_filename), os.path.realpath(root))
+                    where = where.replace(os.sep, "/") if not where.startswith("..") else code.co_filename
+                except ValueError:
+                    where = code.co_filename
+            sites.append([where, frame.f_lineno])
+            if code.co_name == test._testMethodName and frame.f_locals.get("self") is test:
+                return sites[::-1]
         frame = frame.f_back
-    # this subTest's own level of the key: its call chain, and its raw message and own params in a structured,
-    # injective encoding (repr of the message; [name, repr(value)] pairs, sorted): never the display description,
-    # where {'x': 1, 'y': 2} and {'x=1, y': 2} both show as "(x=1, y=2)" (#185 round 25, F2). A case is keyed
-    # under the whole stack of open subtests, outermost first, as #185's runner keys it (059a16e)
-    entry = [chain, None]
-    cm = _orig_subtest(self, *a, **k)
+    return None
 
-    @contextlib.contextmanager
-    def sited():
-        stack = self.__dict__.setdefault("_sites", [])
-        stack.append(entry)
+
+@contextlib.contextmanager
+def _subtest(self, msg=_SENTINEL, **params):
+    with _orig_subtest(self, msg, **params):
+        previous = self.__dict__.get("_case_key") or self.id()  # the case open around it: the test, or a subtest
+        chain = _chain(self)
         try:
-            with cm:
-                st = self._subtest
-                own = st.params.maps[0] if hasattr(st.params, "maps") else dict(st.params)  # not the parent's params
-                msg = st._message
-                msg = None if msg is unittest.case._subtest_msg_sentinel else msg
-                bad = [k for k, v in own.items() if not _canonical(v)] + (
-                    ["<message>"] if msg is not None and not _canonical(msg) else [])
-                if bad:  # no key for it: the case is an error, never merged with another
-                    entry[1] = ["<not canonical>", sorted(map(str, bad))]
-                    entry.append(bad)
-                else:
-                    entry[1] = [None if msg is None else repr(msg), sorted([str(k), repr(v)] for k, v in own.items())]
-                yield
+            key, bad = previous + FM.case_level(chain, None if msg is _SENTINEL else msg, params), chain is None
+        except FM.Unkeyable:  # no key that could match this row, and only it, in another run: an error
+            key, bad = previous + " @" + FM._dumps({"at": chain, "unkeyable": True}), True
+        self._subtest._fault_case, self._subtest._fault_bad = key, bad
+        saved, self._case_key = self.__dict__.get("_case_key"), key
+        try:
+            yield
         finally:
-            stack.pop()
-    return sited()
+            self._case_key = saved
 
 
 unittest.TestCase.subTest = _subtest
@@ -247,12 +237,10 @@ class Keyed(unittest.TestResult):
         self.cases, self.index = [], {}
 
     def addSubTest(self, test, subtest, err):
-        tid = test.id()
-        stack = list(test.__dict__.get("_sites") or [])  # every open subtest, outermost first, this one last
+        key = getattr(subtest, "_fault_case", None) or f"{test.id()} #? (a subtest outside the runner's subTest)"
         kind = "pass" if err is None else "fail" if issubclass(err[0], test.failureException) else "error"
-        if any(len(level) > 2 for level in stack):
-            kind = "error"  # a level whose message or params have no canonical repr
-        key = json.dumps([tid, [level[:2] for level in stack]])  # structured: no separator a description could hold
+        if getattr(subtest, "_fault_bad", True):
+            kind = "error"  # unkeyable (no canonical message or params), or a chain that does not reach the test
         self.cases.append([key, subtest._subDescription(), kind])
         super().addSubTest(test, subtest, err)
 
@@ -275,10 +263,10 @@ print("RESULT " + json.dumps(out))
 
 def run(path, cls, tests):
     """The named tests' result, or None and why it is no valid run."""
-    import json
     ids = [f"{t[0]}.{t[1]}" if isinstance(t, tuple) else f"{cls}.{t}" for t in tests]
     try:
-        r = subprocess.run([sys.executable, "-c", RUNNER, path, *ids], cwd=ROOT, capture_output=True, text=True,
+        r = subprocess.run([sys.executable, "-c", RUNNER, path, "tools/test_grok_review_fixes.py", ROOT, *ids], cwd=ROOT,
+                           capture_output=True, text=True,
                            env={**{k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"},
                                 "PYTHONDONTWRITEBYTECODE": "1"}, timeout=900)
     except subprocess.TimeoutExpired:
@@ -370,9 +358,8 @@ for row in ROWS:
     base_keys, mut_keys = {k for k, _, _ in base["cases"]}, {k for k, _, _ in res["cases"]}
     extra = sorted(mut_keys - base_keys)
 
-    def under(child, parent):  # child is a case opened inside parent's subtest
-        (ct, cs), (pt, ps) = json.loads(child), json.loads(parent)
-        return ct == pt and len(cs) > len(ps) and cs[:len(ps)] == ps
+    def under(child, parent):  # child is a case opened inside parent's subtest: #185's keys decode one way only
+        return child.startswith(parent + " @")
 
     missing = sorted(k for k in base_keys - mut_keys if not any(under(m, k) for m in mut_keys))
     if extra or missing:
