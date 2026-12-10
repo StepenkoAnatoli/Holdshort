@@ -13,13 +13,16 @@ on 127.0.0.1; nothing here can reach xAI or any other real endpoint.
 from __future__ import annotations
 
 import contextlib
+import http.server
 import importlib.util
 import io
+import itertools
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -94,10 +97,38 @@ RAW_REPLIES = {  # raw MOCK replies a Python dict cannot express (GPT on bd4bff0
 }
 
 
+class EmittingServer(http.server.ThreadingHTTPServer):
+    """A test's loopback server for an Emitting handler (GPT on 62999b9, F1). Each connection is one exchange with its
+    own number (HTTP/1.0: one request per connection). The handler logs the request's metadata under that number
+    (record_request) before it answers, and publishes what its response put on the wire under the same number once
+    it has finished (publish). ServerLog pairs the two by number. Both go through one lock, so a reader sees every
+    published exchange's request already logged."""
+
+    def __init__(self, address, handler, log: Path):
+        super().__init__(address, handler)
+        self.log, self.emitted, self.changed, self._numbers = log, [], threading.Condition(), itertools.count()
+
+    def number(self) -> int:
+        with self.changed:
+            return next(self._numbers)
+
+    def record_request(self, number: int, metadata) -> None:
+        with self.changed:
+            with open(self.log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"exchange": number, "metadata": metadata}) + "\n")
+
+    def publish(self, number: int, declared, raw: bytes, held) -> None:
+        with self.changed:
+            self.emitted.append((number, declared, raw, held))
+            self.changed.notify_all()
+
+
 class Emitting:
-    """Mixin for a test's own HTTP handler: records, per request, the raw bytes its response put on the wire, with
-    the scenario the test declared for it (self.declared) and any record of a hold (self.held), in
-    server.emitted. Instrumentation: every write reaches the client unchanged (GPT on 8f6150e, F1)."""
+    """Mixin for a test's own HTTP handler, served by an EmittingServer: records the raw bytes its response put on the
+    wire, with the scenario the test declared for it (self.declared) and any record of a hold (self.held), and
+    publishes them under this exchange's number when the handler has finished. Instrumentation: every write reaches
+    the client unchanged (GPT on 8f6150e, F1). A second request on one connection publishes an undeclared scenario,
+    which no check accepts."""
 
     def setup(self):
         super().setup()
@@ -111,12 +142,19 @@ class Emitting:
             def __getattr__(self, name):
                 return getattr(real, name)
         self._raw, self.wfile, self.declared, self.held = raw, Tee(), None, None
+        self.exchange, self._requests = self.server.number(), 0
+
+    def handle_one_request(self):
+        self._requests += 1
+        super().handle_one_request()
+        if self._requests > 1:
+            self.declared = "(a second request on one connection)"
 
     def finish(self):
         try:
             super().finish()
         finally:
-            self.server.__dict__.setdefault("emitted", []).append((self.declared, bytes(self._raw), self.held))
+            self.server.publish(self.exchange, self.declared, bytes(self._raw), self.held)
 
 
 def parse_http(raw: bytes):
@@ -160,6 +198,9 @@ def emission_problem(declared: str, raw: bytes, held=None):
     status, headers, body = parsed
     lengths = [v for k, v in headers if k == "content-length"]
     chunked = [v for k, v in headers if k == "transfer-encoding"]
+    if declared == "redirect":
+        ok = status == 302 and [k for k, _ in headers].count("location") == 1 and lengths == ["0"] and body == b""
+        return None if ok and not chunked else f"not a bodiless 302 with one Location: {status}, {lengths}"
     if declared == "two-lengths":
         ok = len(lengths) == 2 and lengths[0] != lengths[1] and int(lengths[0]) == len(body) and not chunked
         return None if ok and status == 200 else f"not two different lengths framing the body: {lengths}, {status}"
@@ -278,18 +319,144 @@ class Pause:
 
 
 class ServerLog:
-    """posts() of a test server: the request metadata it logged, after checking that every response it has emitted
-    is the scenario declared for it (an AssertionError otherwise: the test fails where it reads the count)."""
+    """posts() of a test's EmittingServer: the request metadata it logged, once every logged request is paired with
+    the response published under its exchange number and that response is the scenario declared for it (GPT on
+    62999b9, F1). A response is published only when its handler has finished, which can be after the client has its
+    bytes and has exited, so posts() waits for each logged request's response, up to deadline seconds in all. A
+    request without its response by then, a response published for no logged request, two requests or two responses
+    under one number, and a response that is not its declared scenario are each an AssertionError: the test fails
+    where it reads the count. waiting, if given, is set when posts() has to wait."""
 
-    def __init__(self, log: Path, server):
-        self.log, self.server = log, server
+    def __init__(self, server: EmittingServer, deadline: float = 10, waiting=None, check=None):
+        # check: the emission check for this server's scenarios (#187's IncompleteMock declares its own); by default
+        # emission_problem
+        self.server, self.deadline, self.waiting = server, deadline, waiting
+        self.check = check or emission_problem
 
     def __call__(self):
-        for declared, raw, held in list(getattr(self.server, "emitted", [])):
-            problem = emission_problem(declared, raw, held)
+        srv = self.server
+        with srv.changed:  # the published numbers first: each was logged before it was published
+            published = [record[0] for record in srv.emitted]
+            logged = ([json.loads(line) for line in srv.log.read_text(encoding="utf-8").splitlines()]
+                      if srv.log.exists() else [])
+        numbers = [entry["exchange"] for entry in logged]
+        if len(set(numbers)) != len(numbers):
+            raise AssertionError(f"two requests logged under one exchange number: {numbers}")
+        extra = sorted(set(published) - set(numbers))
+        if extra:
+            raise AssertionError(f"responses published for exchanges no request was logged for: {extra}")
+        end = time.monotonic() + self.deadline
+        with srv.changed:
+            while True:
+                missing = [n for n in numbers if n not in {record[0] for record in srv.emitted}]
+                if not missing:
+                    break
+                if self.waiting is not None:
+                    self.waiting.set()
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise AssertionError(f"no response published for exchange(s) {missing} within {self.deadline} s")
+                srv.changed.wait(left)
+            records = list(srv.emitted)
+        for n in numbers:
+            mine = [record for record in records if record[0] == n]
+            if len(mine) != 1:
+                raise AssertionError(f"{len(mine)} responses published for exchange {n}")
+            _, declared, raw, held = mine[0]
+            problem = self.check(declared, raw, held)
             if problem:
-                raise AssertionError(f"the test server's response for {declared!r}: {problem}")
-        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+                raise AssertionError(f"the test server's response for {declared!r} (exchange {n}): {problem}")
+        return [entry["metadata"] for entry in logged]
+
+
+class ServerLogPairing(unittest.TestCase):
+    """GPT on 62999b9, F1: posts() checked only the responses already published, so a handler that finished after the
+    client had exited left its response unchecked while the request count passed. Each case: one POST to an
+    EmittingServer whose handler is set up for it, then posts()."""
+
+    def serve(self, *, mismatch=False, late=None, misnumbered=False):
+        import urllib.request
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+
+        class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site serverlog/server owned
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
+                if misnumbered:  # the request logged under a number no response has
+                    self.server.record_request(self.exchange + 1000, body["metadata"])  # act serverlog/misnumbered substitute -> self.server.record_request(self.exchange, body["metadata"])
+                else:
+                    self.server.record_request(self.exchange, body["metadata"])  # no-act: the test's own log
+                self.declared = "mock"  # no-act: the scenario declared for the reply below
+                if mismatch:  # declared as a scenario the reply below is not
+                    self.declared = "two-choices"  # act serverlog/mismatch substitute -> self.declared = "mock"
+                data = json.dumps({"mock": True, "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": "MOCK reply"}}]}).encode()
+                self.send_response(200)  # no-act: the valid reply
+                self.send_header("Content-Length", str(len(data)))  # no-act: the valid reply
+                self.end_headers()  # no-act: the valid reply
+                self.wfile.write(data)  # no-act: the valid reply
+
+            def finish(self):
+                if late is not None:  # the response is on the wire; its publication waits
+                    late.hold()  # act serverlog/late pause
+                super().finish()  # no-act: the real finish, which publishes
+
+            def log_message(self, *a):
+                pass
+        srv = EmittingServer(("127.0.0.1", 0), Handler, Path(td.name) / "requests.jsonl")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}", method="POST",
+                                     data=json.dumps({"metadata": {"task-id": "t"}}).encode())
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual((r.status, json.loads(r.read())["mock"]), (200, True))  # the client has its reply
+        return srv
+
+    def call(self, posts):
+        box = {}
+
+        def run():
+            try:
+                box["posts"] = posts()
+            except AssertionError as e:
+                box["error"] = str(e)
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        return th, box
+
+    def test_a_response_published_after_the_client_left_is_still_checked(self):
+        late, waiting = Pause(10), threading.Event()
+        srv = self.serve(mismatch=True, late=late)
+        self.assertTrue(late.entered())  # the reply is with the client, its publication held
+        th, box = self.call(ServerLog(srv, deadline=10, waiting=waiting))
+        self.assertTrue(waiting.wait(10))  # posts() waits for it
+        late.release()
+        th.join(15)
+        self.assertEqual(late.waits, [(False, True)])
+        self.assertNotIn("posts", box)
+        self.assertIn("the test server's response for 'two-choices' (exchange 0)", box.get("error", ""))
+
+    def test_a_response_never_published_fails_at_the_deadline(self):
+        late = Pause(10)
+        srv = self.serve(late=late)
+        self.assertTrue(late.entered())
+        th, box = self.call(ServerLog(srv, deadline=0.5))
+        th.join(5)
+        late.release()
+        self.assertEqual(box, {"error": "no response published for exchange(s) [0] within 0.5 s"})
+        self.assertTrue(late.left())
+        self.assertEqual(late.waits, [(False, True)])
+
+    def test_a_response_for_no_logged_request_fails(self):
+        srv = self.serve(misnumbered=True)
+        th, box = self.call(ServerLog(srv, deadline=2))
+        th.join(10)
+        self.assertEqual(box, {"error": "responses published for exchanges no request was logged for: [0]"})
+
+    def test_the_declared_reply_published_on_time_passes(self):
+        srv = self.serve()
+        self.assertEqual(ServerLog(srv, deadline=10)(), [{"task-id": "t"}])
 
 
 def R(h: str) -> str:
@@ -873,14 +1040,16 @@ class BreakTest(Dispatch):
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))  # no-act: the request
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
+                self.server.record_request(self.exchange, body["metadata"])  # no-act: the test's own log
+                self.declared = "redirect"  # no-act: the scenario declared for this request
                 self.send_response(302)  # act-block b2r/redirect shape -> self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
                 self.send_header("Location", f"http://127.0.0.2:{trap.server_address[1]}/escaped")
                 self.send_header("Content-Length", "0")
                 self.end_headers()  # act-end b2r/redirect
 
         trap = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Trap)
-        red = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        red = EmittingServer(("127.0.0.1", 0), Redirect, self.dir / "b2-redirect.jsonl")
         for srv in (trap, red):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(trap.shutdown)
@@ -888,8 +1057,10 @@ class BreakTest(Dispatch):
         brief = self.fix / "brief-general.json"
         p, _ = self.dispatch(brief, self.decision_for(brief), url=f"http://127.0.0.1:{red.server_address[1]}")
         self.assertNotEqual(p.returncode, 0, p.stdout)
-        # the redirect was on the wire (GPT on 8f6150e, F1): one 302 to the other loopback host, nothing followed it
-        sent = [parse_http(raw) for _, raw, _ in getattr(red, "emitted", [])]
+        # the redirect was on the wire (GPT on 8f6150e, F1): one 302 to the other loopback host, nothing followed it;
+        # its publication paired with the one request and awaited (GPT on 62999b9, F1)
+        self.assertEqual(len(ServerLog(red)()), 1)
+        sent = [parse_http(raw) for _, _, raw, _ in red.emitted]
         self.assertEqual([(status, dict(headers).get("location")) for status, headers, _ in sent],
                          [(302, f"http://127.0.0.2:{trap.server_address[1]}/escaped")])
         self.assertEqual(hits, [], "dispatch followed a redirect to a host loopback_problem refuses")
@@ -1607,7 +1778,6 @@ class IncompleteMock(Dispatch):
         import threading
         spec = {"finish": finish, "model": model, "choice": choice, "extra": extra}
         faulty = (finish, model, choice, extra) != ("stop", None, None, None)
-        requests, lock = [], threading.Lock()  # the request log: one identity per POST, shared with its emission
 
         def shaped(reply):
             one = choice if choice is not None else {"finish_reason": finish, "message": {"content": "MOCK cut"}}
@@ -1626,10 +1796,8 @@ class IncompleteMock(Dispatch):
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
-                with lock:
-                    n = len(requests)
-                    requests.append(n)  # no-act: the request log
-                self.declared = {**spec, "request": n}  # no-act: the scenario declared for this request, by identity
+                self.server.record_request(self.exchange, req.get("metadata"))  # no-act: the request log, by exchange
+                self.declared = spec  # no-act: the scenario declared for this exchange
                 valid = {"mock": True, "model": req.get("model"), "choices": [
                     {"finish_reason": "stop", "message": {"content": "MOCK cut"}}]}
                 if faulty:
@@ -1637,35 +1805,21 @@ class IncompleteMock(Dispatch):
                 else:
                     self.reply(valid)  # no-act: the valid reply of a fault-free run
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        srv.requests = requests  # site incomplete_mock/request-log owned
+        log = self.dir / f"incomplete-mock-{len(list(self.dir.glob('incomplete-mock-*')))}.jsonl"
+        srv = EmittingServer(("127.0.0.1", 0), Handler, log)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
-        self.__dict__.setdefault("_served", []).append(srv)
+        self.served = [*getattr(self, "served", []), srv]  # site incomplete_mock/served owned
         return f"http://127.0.0.1:{srv.server_address[1]}"
 
     def dispatch(self, *a, **k):
-        """Dispatch, then check that every response a serve() server emitted is the scenario its arguments declared
-        (an AssertionError where the test reads the result, as #185's ServerLog does)."""
+        """Dispatch, then check every serve() server through #185's ServerLog: each logged request paired with the
+        response published under its exchange number (waited for, boundedly), and that response the scenario its
+        arguments declared (incomplete_emission_problem). An AssertionError where the test reads the result."""
         out = super().dispatch(*a, **k)
-        served, self._served = self.__dict__.get("_served", []), []  # each server is checked once, after its dispatch
-        for srv in served:
-            # every request the server logged has its emission, by identity (#185 round 21, F1): a response is recorded
-            # when its handler finishes, which may come after the dispatch returned, so wait for it, boundedly
-            deadline = time.monotonic() + 10
-            while True:
-                emitted = list(getattr(srv, "emitted", []))
-                got = sorted(d["request"] for d, _, _ in emitted)
-                if got == list(range(len(srv.requests))) or time.monotonic() > deadline:
-                    break
-                time.sleep(0.01)
-            if got != list(range(len(srv.requests))):
-                raise AssertionError(f"the test server logged requests {list(range(len(srv.requests)))} but emitted "
-                                     f"responses for {got}")
-            for declared, raw, _ in emitted:
-                problem = incomplete_emission_problem(declared, raw)
-                if problem:
-                    raise AssertionError(f"the test server's response for {declared!r}: {problem}")
+        served, self.served = getattr(self, "served", []), []  # site incomplete_mock/checked owned
+        for srv in served:  # each server is checked once, after its dispatch
+            ServerLog(srv, check=lambda declared, raw, held: incomplete_emission_problem(declared, raw))()
         return out
 
     def test_i1_a_length_cut_mock_reply_is_incomplete(self):
@@ -3634,6 +3788,40 @@ class GPTReview7da420c(OwnerDecisions46fa979):
                 self.assertIsNone(D._consume(L, g, doc["nonce"], h, D._sha(auth.read_bytes())))
             self.assertEqual(A.stat().st_size, len(GEN_LINE) + 170 + 42)  # within the bound, its outcome's room kept
 
+    def test_q11b_both_roles_lock_the_two_files_in_the_same_order(self):
+        # GPT on 62999b9, F3: the lock order itself, without threads or a deadlock to wait for. The same two files
+        # locked as (ledger, auth ledger) and with the roles reversed: every exclusive lock, by the file it is on, in
+        # the order taken; both sequences are the files by (device, inode).
+        import fcntl
+        import os
+        from unittest import mock
+        D = _load(DISPATCH, "grok_dispatch_gpt_629_q11b")
+        x = self.dir / "q11b-x.txt"
+        for f in (x, x.with_name(x.name + ".auth")):
+            os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        y = self.dir / "q11b-y.txt"
+        try:
+            os.link(x.with_name(x.name + ".auth"), y)
+            os.link(x, y.with_name(y.name + ".auth"))
+        except OSError as e:
+            self.skipTest(f"no hard links here ({e})")
+        pair = sorted((os.stat(f).st_dev, os.stat(f).st_ino) for f in (x, y))
+        self.assertEqual(len(set(pair)), 2)
+        order, seen, real = [], {}, fcntl.flock
+
+        def flock(fd, op):
+            if op == fcntl.LOCK_EX:
+                st = os.fstat(fd)
+                order.append((st.st_dev, st.st_ino))
+            return real(fd, op)
+        with mock.patch.object(fcntl, "flock", flock):  # site q11b/flock instrument
+            for name, ledger in (("x", x), ("y", y)):
+                order.clear()
+                with D._flocked(ledger, ledger.with_name(ledger.name + ".auth")):
+                    pass
+                seen[name] = list(order)
+        self.assertEqual(seen, {"x": pair, "y": pair})
+
     def test_q11_two_ledger_pairs_with_their_roles_reversed_do_not_deadlock(self):
         # GPT on 26570ad, 3: two configurations can name the same two files with the ledger and auth ledger roles
         # reversed (hard links). Each reservation took its own ledger first and waited forever for the other's.
@@ -3654,16 +3842,24 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         # GPT on 8f6150e, F4: x takes its first lock and holds it until y has tried to take its own first lock (y
         # starts only once x holds, and releases x as it tries); with the common (device, inode) order that is the
         # same file, so y's lock is granted only after x let go. The events record that order
-        pause, events, lock = Pause(10), [], threading.Lock()
+        # GPT on 62999b9, F3: the events alone do not show that both took the same first lock (x could finish before
+        # y reached the kernel), so each worker's first lock is recorded by the file it is on, before the call
+        pause, events, lock, firsts = Pause(10), [], threading.Lock(), {}
+        tried = threading.Event()
         real = fcntl.flock
         mine = threading.local()
+        pair = sorted((os.stat(f).st_dev, os.stat(f).st_ino) for f in (x, y))  # (device, inode): the lock order
 
         def flock(fd, op):
             me = threading.current_thread().name
             first = op == fcntl.LOCK_EX and not getattr(mine, "first", False)
             if first:
                 mine.first = True  # site q11/first owned
+                st = os.fstat(fd)
+                with lock:
+                    firsts[me] = (st.st_dev, st.st_ino)
                 if me == "y":
+                    tried.set()  # no-act: records that y has tried
                     with lock:
                         events.append(("y", "tries its first lock"))
                     pause.release()  # no-act: the handshake: y has tried
@@ -3688,6 +3884,9 @@ class GPTReview7da420c(OwnerDecisions46fa979):
             threads[0].start()
             self.assertTrue(pause.entered())  # x holds its first lock
             threads[1].start()
+            self.assertTrue(tried.wait(10))
+            # both first locks are on the lower (device, inode) of the two files, whichever role names it
+            self.assertEqual(firsts, {"x": pair[0], "y": pair[0]})
             for th in threads:
                 th.join(15)
         self.assertFalse(any(th.is_alive() for th in threads), "two reservations deadlocked")
@@ -4081,8 +4280,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         class Handler(Emitting, http.server.BaseHTTPRequestHandler):  # site drop_server/server owned
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
-                with open(log, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(body["metadata"]) + "\n")  # no-act: the test's own log
+                self.server.record_request(self.exchange, body["metadata"])  # no-act: the test's own log
                 self.declared = "drop" if body["metadata"]["task-id"] == drop_task else "mock"  # no-act: the scenario declared for this request
                 if self.declared == "drop":
                     self.close_connection = True  # act-block drop-server/drop shape
@@ -4097,11 +4295,11 @@ class GPTReview7da420c(OwnerDecisions46fa979):
 
             def log_message(self, *a):
                 pass
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv = EmittingServer(("127.0.0.1", 0), Handler, log)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(log, srv)
+        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(srv)
 
     def edited_policy(self, name: str, base: Path | None = None) -> Path:
         """A copy of the policy with its description edited: route, profile and task id stay, the decision hash moves."""
@@ -5069,8 +5267,7 @@ sys.exit(d.main(rest))
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))  # no-act: the request
-                with open(log, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(body["metadata"]) + "\n")  # no-act: the test's own log
+                self.server.record_request(self.exchange, body["metadata"])  # no-act: the test's own log
                 how = self.declared = queue.pop(0) if queue else "mock"  # no-act: the scenario declared for this request
                 self.requested_model = body.get("model")  # no-act: #187's send() names it in every reply, as mock_xai.py
                 choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "reply"}}
@@ -5126,11 +5323,11 @@ sys.exit(d.main(rest))
 
             def log_message(self, *a):
                 pass
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv = EmittingServer(("127.0.0.1", 0), Handler, log)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(log, srv), pause
+        return f"http://127.0.0.1:{srv.server_address[1]}", ServerLog(srv), pause
 
     def ledger_view(self):
         """The pair as recorded: reservations [(hash, task)], issued {nonce: hash}, consumed nonces, outcomes
@@ -6633,50 +6830,53 @@ def TGH_load_dispatch():
 
 
 for _name in [n for n in vars(Dispatch) if n.startswith("test_")]:
-    setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch
-    setattr(GptRound1, _name, None)
-    setattr(GptRound2, _name, None)
-    setattr(ConsoleSafety, _name, None)
-    setattr(OutputForgingDispatch, _name, None)
-    setattr(BreakTest742, _name, None)
-    setattr(GPTReviewBfd78ba, _name, None)
-    setattr(GPTReview9d89e01, _name, None)
-    setattr(IncompleteMock, _name, None)
-    setattr(BreakTest3d215f8, _name, None)
-    setattr(GPT8StateDir, _name, None)
+    setattr(BreakTest, _name, None)  # Dispatch's own tests run once, in Dispatch; site reshuffle/BreakTest-1 owned
+    setattr(GptRound1, _name, None)  # site reshuffle/GptRound1-1 owned
+    setattr(GptRound2, _name, None)  # site reshuffle/GptRound2-1 owned
+    setattr(ConsoleSafety, _name, None)  # site reshuffle/ConsoleSafety-1 owned
+    setattr(OutputForgingDispatch, _name, None)  # site reshuffle/OutputForgingDispatch-1 owned
+    setattr(BreakTest742, _name, None)  # site reshuffle/BreakTest742-1 owned
+    setattr(GPTReviewBfd78ba, _name, None)  # site reshuffle/GPTReviewBfd78ba-1 owned
+    setattr(GPTReview9d89e01, _name, None)  # site reshuffle/GPTReview9d89e01-1 owned
+    setattr(IncompleteMock, _name, None)  # site reshuffle/IncompleteMock-1 owned
+    setattr(BreakTest3d215f8, _name, None)  # site reshuffle/BreakTest3d215f8-1 owned
+    setattr(GPT8StateDir, _name, None)  # site reshuffle/GPT8StateDir-1 owned
 for _name in [n for n in vars(IncompleteMock) if n.startswith("test_")]:
-    setattr(BreakTest3d215f8, _name, None)  # IncompleteMock's own tests run once, in IncompleteMock
+    setattr(BreakTest3d215f8, _name, None)  # IncompleteMock's own tests run once, in IncompleteMock; site reshuffle/BreakTest3d215f8-2 owned
 for _name in [n for n in vars(GPTReviewBfd78ba) if n.startswith("test_")]:
-    setattr(GPTReview9d89e01, _name, None)
+    setattr(GPTReview9d89e01, _name, None)  # site reshuffle/GPTReview9d89e01-2 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview7e9564d, _name, None)
+        setattr(GPTReview7e9564d, _name, None)  # site reshuffle/GPTReview7e9564d-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview8734a32, _name, None)
+        setattr(GPTReview8734a32, _name, None)  # site reshuffle/GPTReview8734a32-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReviewEb817e9, _name, None)
+        setattr(GPTReviewEb817e9, _name, None)  # site reshuffle/GPTReviewEb817e9-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReviewBde1039, _name, None)
+        setattr(GPTReviewBde1039, _name, None)  # site reshuffle/GPTReviewBde1039-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview6067c87, _name, None)
+        setattr(GPTReview6067c87, _name, None)  # site reshuffle/GPTReview6067c87-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039, GPTReview6067c87):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(BreakTest46fa979, _name, None)
+        setattr(BreakTest46fa979, _name, None)  # site reshuffle/BreakTest46fa979-1 owned
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(OwnerDecisions46fa979, _name, None)
+        setattr(OwnerDecisions46fa979, _name, None)  # site reshuffle/OwnerDecisions46fa979-1 owned
 
 for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPTReview8734a32, GPTReviewEb817e9,
              GPTReviewBde1039, GPTReview6067c87, BreakTest46fa979, OwnerDecisions46fa979):
     for _name in [n for n in vars(_cls) if n.startswith("test_")]:
-        setattr(GPTReview7da420c, _name, None)
+        setattr(GPTReview7da420c, _name, None)  # site reshuffle/GPTReview7da420c-1 owned
+# the loop names go: a module-level name for a test class is a second copy of its tests to the loader (_cls named
+# OwnerDecisions46fa979 last, so its tests ran twice under one id; GPT on 62999b9, F4's duplicate check)
+del _cls, _name
 
 
 if __name__ == "__main__":
