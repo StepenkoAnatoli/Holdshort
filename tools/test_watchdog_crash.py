@@ -723,6 +723,17 @@ After GPT's fifty-ninth review of #179 (test code only):
     HOLDSHORT_REQUIRE_SECCOMP=1. Its source is B3_CONTROL, which the case gets as it is, and a test runs it with each
     API removed and B3 to its verdict; an error it does not expect still fails B3
   - the probe test looks up the two C literals among c_errno_texts, each as a term of its own
+
+After GPT's sixtieth review of #179 (test code only):
+  - the control's test no longer assumes both pidfd APIs: its rows removed them from a child of this Python, which
+    failed where this Python lacks either, the case the test is for. Its child first gives an API it lacks a stand-in
+    that raises if the control reaches it, then applies the row; and each row is also run with either API deleted, or
+    both, at the child's start, so the four cases run wherever the test does. A control that reaches a stand-in is
+    no answer
+  - the class check, the whole file run by Pythons that lack either call or both: the case program called
+    group_flag() wherever os.pidfd_open exists, and it signals through pidfd_send_signal unchecked, so with only that
+    one missing every case failed at its start, B2's among them. group_flag() now runs only where both exist, and a
+    test runs the case program with either call, or both, deleted at its start
 """
 from __future__ import annotations
 
@@ -1259,7 +1270,11 @@ def killpg(pgid, sig):
     return real_killpg(pgid, sig)
 he.os.killpg = killpg
 out = {}
-if he.LINUX and hasattr(os, "pidfd_open") and not case.startswith(("send-refused-", "send-trapped")):
+# group_flag() opens a pidfd and signals through it: only where this Python has both calls (the class check of GPT's
+# sixtieth review: with pidfd_send_signal missing and pidfd_open present, it raised AttributeError, and every case that
+# reached it failed, B2's among them)
+if he.LINUX and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal") \
+        and not case.startswith(("send-refused-", "send-trapped")):
     out["group_flag"] = group_flag()  # B1 and B3 read no flag: they check themselves whether pidfds are usable
 if case in ("exit", "timeout"):
     he._become_subreaper()
@@ -4538,6 +4553,26 @@ class GroupIdReuse(unittest.TestCase):
                     raise AssertionError(f"prctl {option} was not expected here")
                 return 0
         b3 = "test_b3_linux_a_policy_that_traps_pidfd_send_signal_is_not_reached_when_nothing_is_left"
+        # Each row starts from both APIs present, whatever this Python has: one it lacks is first given a stand-in,
+        # which raises if the control reaches it, then the row removes or replaces what it names (GPT's sixtieth
+        # review: the rows' removals assumed both, and the test failed on a Python that lacks either, the case it is
+        # for). B3_CONTROL itself runs as it is. Each row is also run as on a Python that lacks either API, or both:
+        # LACKS deletes it at the child's start, before anything else, so these four cases are run wherever the test
+        # is, not only where a Python lacks one
+        lacks = {combo: "".join(f"if hasattr({module}, '{name}'):\n    delattr({module}, '{name}')\n"
+                                for module, name in combo)
+                 for combo in ((), (("os", "pidfd_open"),), (("signal", "pidfd_send_signal"),),
+                               (("os", "pidfd_open"), ("signal", "pidfd_send_signal")))}
+
+        def control(prelude):  # B3_CONTROL in a child of this Python, after PRELUDE: control_answer's (kind, why)
+            ran = subprocess.run([sys.executable, "-I", "-c", f"import os, signal, sys\n{prelude}exec(sys.argv.pop(1))",
+                                  B3_CONTROL, token], capture_output=True, text=True, timeout=60, check=False)
+            return answer(ran.returncode, ran.stdout, ran.stderr, None, None, token), ran
+        normalize = ("def unexpected(*args):\n"
+                     "    raise RuntimeError('the control reached a stand-in for an API this Python lacks')\n"
+                     "for module, name in ((os, 'pidfd_open'), (signal, 'pidfd_send_signal')):\n"
+                     "    if not hasattr(module, name):\n"
+                     "        setattr(module, name, unexpected)\n")
         for removed, kind, text in (
                 ("del os.pidfd_open", "unavailable", "os.pidfd_open is not available in this Python"),
                 ("del signal.pidfd_send_signal", "unavailable", "signal.pidfd_send_signal is not available in this Python"),
@@ -4545,10 +4580,9 @@ class GroupIdReuse(unittest.TestCase):
                  "signal.pidfd_send_signal is not available in this Python"),
                 ("def broken(pid):\n    raise ValueError('not an errno')\nos.pidfd_open = broken", "inconclusive",
                  "ValueError: not an errno")):
-            ran = subprocess.run([sys.executable, "-I", "-c", f"import os, signal, sys\n{removed}\nexec(sys.argv.pop(1))",
-                                  B3_CONTROL, token], capture_output=True, text=True, timeout=60, check=False)
-            got, why = answer(ran.returncode, ran.stdout, ran.stderr, None, None, token)
-            self.assertEqual((got, text in (why or "")), (kind, True), (removed, why, ran))
+            for combo, lacking in lacks.items():
+                (got, why), ran = control(f"{lacking}{normalize}{removed}\n")
+                self.assertEqual((got, text in (why or "")), (kind, True), (combo, removed, why, ran))
             r = {"unusable" if got == "unavailable" else "preflight_inconclusive": why}  # as the case reports it
             for strict, expected in ((False, "skip" if kind == "unavailable" else "fail"), (True, "fail")):
                 test, asked, libc, result = type(self)(b3), [], Libc(), unittest.TestResult()
@@ -4566,6 +4600,32 @@ class GroupIdReuse(unittest.TestCase):
                                else "pass")
                 self.assertEqual((got_outcome, text in said, len(asked), libc.calls), (expected, True, 1, [4, 3]),
                                  (removed, strict, said[-600:]))
+        # and a stand-in is never an answer: the control that reaches one (no row above removes or replaces anything
+        # here) raises, which is no answer, as any error it does not expect
+        for combo in ((("os", "pidfd_open"),), (("os", "pidfd_open"), ("signal", "pidfd_send_signal"))):
+            (got, why), ran = control(f"{lacks[combo]}{normalize}")
+            self.assertEqual((got, "the control reached a stand-in for an API this Python lacks" in (why or "")),
+                             ("inconclusive", True), (combo, why, ran))
+
+    @unittest.skipUnless(LINUX, "the case's pidfd calls are Linux")
+    def test_a_case_runs_whatever_pidfd_apis_this_python_has(self):
+        """The case program (REUSE), run by a Python that lacks either pidfd call, or both (each deleted at its start,
+        before the case program runs): it reaches its case and reports, without group_flag(), which needs both (the
+        class check of GPT's sixtieth review: with pidfd_send_signal missing and pidfd_open present, group_flag()
+        raised AttributeError at every case's start, and B2 failed where its prerequisites hold)."""
+        for combo in ((("os", "pidfd_open"),), (("signal", "pidfd_send_signal"),),
+                      (("os", "pidfd_open"), ("signal", "pidfd_send_signal"))):
+            lacking = "".join(f"if hasattr({module}, '{name}'):\n    delattr({module}, '{name}')\n"
+                              for module, name in combo)
+            start = (f"import os, runpy, signal, sys\n{lacking}sys.argv = sys.argv[1:]\n"
+                     "runpy.run_path(sys.argv[0], run_name='__main__')")
+            done = subprocess.run([sys.executable, "-c", start, str(self.dir / "reuse.py"), str(ROOT / "tools"),
+                                   str(self.dir), str(self.dir / "tree.py"), "proc-ours"],
+                                  capture_output=True, text=True, timeout=120, check=False,
+                                  env=dict(os.environ, OLD_KERNEL="0"))
+            self.assertEqual(done.returncode, 0, (combo, done.stdout[-500:], done.stderr[-1500:]))
+            r = json.loads(done.stdout.strip().splitlines()[-1])
+            self.assertEqual(("ours" in r, "group_flag" in r), (True, False), (combo, r))
 
     def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
                 popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
