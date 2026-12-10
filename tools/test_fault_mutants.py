@@ -1407,6 +1407,34 @@ class CaseKeys(unittest.TestCase):
         with self.assertRaises(tool.Unkeyable):
             tool.case_level(here, loop, {})
 
+    def test_the_live_call_chain_and_every_harness_key_round_trip(self):
+        """GPT on 0383ee1, F5: the chain the harness makes is the one form the key takes and gives back, and every
+        key the harness writes decodes and re-encodes to itself."""
+        tool = load_tool()
+
+        def probe(test):
+            return tool._call_chain(test)
+        chain, line = probe(self), sys._getframe().f_lineno
+        self.assertIs(type(chain), list)
+        self.assertEqual([tuple(type(x) for x in site) for site in chain], [(str, int)])
+        self.assertTrue(all(type(site) is tuple for site in chain))
+        self.assertEqual(chain, [("tools/test_fault_mutants.py", line)])
+        _, levels = tool.decode_case(self.id() + tool.case_level(chain, tool.ABSENT, {}))
+        self.assertTrue(levels[0][0] == chain and all(type(site) is tuple for site in levels[0][0]))
+        with self.assertRaises(TypeError):  # the list form the harness used to make
+            tool.case_level([["tools/test_fault_mutants.py", line]], tool.ABSENT, {})
+        tree = Tree({"fx_nested.py": NESTED, "fx_suite.py": SAME_NAMES})
+        self.addCleanup(tree.close)
+        out = tree.dir / "h.json"
+        p = tree.run("--harness", str(out))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        keys = list(json.loads(out.read_text(encoding="utf-8"))["results"])
+        self.assertEqual(sum(1 for k in keys if " @" in k), 6, keys)
+        for key in keys:
+            test, levels = tool.decode_case(key)
+            self.assertEqual(test + "".join(tool.case_level(*level) for level in levels), key)
+            self.assertTrue(all(type(site) is tuple for level in levels for site in level[0]), key)
+
     def test_one_call_site_giving_one_description_twice_is_an_error_never_a_result(self):
         tree = Tree({"fx_repeated.py": REPEATED})
         self.addCleanup(tree.close)

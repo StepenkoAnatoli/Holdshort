@@ -1141,6 +1141,9 @@ def case_level(chain, msg, params: dict) -> str:
     (which holds no whitespace) decode one way only (decode_case() is the inverse): the key is injective, and a
     level's text can never forge another level, a parent or a separator. Raises Unkeyable for a message, param or
     path that has no canonical form (GPT on b484f44, F2; on cc3d645, F2)."""
+    if chain is not None and not (type(chain) is list and all(
+            type(x) is tuple and len(x) == 2 and type(x[0]) is str and type(x[1]) is int for x in chain)):
+        raise TypeError(f"a call chain is a list of (path, line) tuples, not {chain!r}")  # GPT on 0383ee1, F5
     level = {"at": None if chain is None else [[_plain(path), line] for path, line in chain],
              "params": [[_plain(k), canonical(v)] for k, v in sorted(params.items())]}
     if msg is not ABSENT:
@@ -1174,9 +1177,10 @@ def decode_case(key: str):
 
 
 def _call_chain(test):
-    """The call sites from test's own test method down to the subTest call, outermost first, each as
-    [path relative to the tree (an absolute path outside it), line]; None when the stack does not reach the test
-    method. The harness's own frames and contextlib's are not call sites."""
+    """The call sites from test's own test method down to the subTest call, outermost first: a list of (path
+    relative to the tree (an absolute path outside it), line) tuples, the one form case_level() takes and
+    decode_case() gives back (GPT on 0383ee1, F5); None when the stack does not reach the test method. The
+    harness's own frames and contextlib's are not call sites."""
     sites, frame = [], sys._getframe(2)
     while frame is not None:
         code = frame.f_code
@@ -1186,7 +1190,7 @@ def _call_chain(test):
                 where = path.resolve().relative_to(ROOT.resolve()).as_posix()
             except ValueError:
                 where = str(path)
-            sites.append([where, frame.f_lineno])
+            sites.append((where, frame.f_lineno))
             if code.co_name == test._testMethodName and frame.f_locals.get("self") is test:
                 return sites[::-1]
         frame = frame.f_back
