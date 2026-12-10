@@ -5,7 +5,8 @@ tests do not witness it. Exit 0 when all are red.
 
 Red means an assertion failed, nothing else (#185 round 20, F5): each run loads exactly the named tests (an unmatched id
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
-import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. The unmutated
+import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
+its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID. The unmutated
 file is run the same way first and must pass every named test.
 
 Fake provider replies that model a failure (#185 round 20, F1: a lost, truncated, malformed, misframed or erroring
@@ -262,6 +263,11 @@ for row in ROWS:
         print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
         bad += 1
         continue
+    if expect is not None and not any(expect in d for _, _, d, _ in base["cases"]):
+        # a row naming a case its tests do not have tests nothing: a harness error, never a result
+        print(f"INVALID {rid}: no case {expect!r} in its tests")
+        bad += 1
+        continue
     a, b = span(src, cls, where)
     body = src[a:b]
     if body.count(act) != 1:
@@ -278,6 +284,9 @@ for row in ROWS:
         bad += 1
     elif not res["failures"]:
         print(f"GREEN   {rid}: every named test passed with the act removed")
+        bad += 1
+    elif expect is not None and not any(expect in d for _, _, d, _ in res["cases"]):
+        print(f"INVALID {rid}: the mutated run has no case {expect!r}")
         bad += 1
     elif expect is not None and not any(k == "fail" and expect in d for _, _, d, k in res["cases"]):
         print(f"GREEN   {rid}: its own case ({expect!r}) passed; only others failed")
