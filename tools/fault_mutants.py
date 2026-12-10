@@ -753,9 +753,64 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
 """
 
 
-def _call_chain(test) -> str:
+class Unkeyable(ValueError):
+    """A subtest part with no canonical, deterministic encoding: the case cannot be keyed."""
+
+
+def canonical(value, depth: int = 0):
+    """A JSON-able, type-tagged form of value that two values share only when they are equal and of the same exact
+    type: None, bool, int, float, complex, str, bytes, and tuples, lists, dicts, sets and frozensets of them (sets and
+    dicts in the order of their members' encodings). Anything else (a subclass, an object whose repr is its id, a
+    cycle) raises Unkeyable: never a key (GPT on b484f44, F2)."""
+    if depth > 32:
+        raise Unkeyable("nested too deep, or a cycle")
+    t = type(value)
+    if value is None:
+        return ["none"]
+    if t is bool:
+        return ["bool", value]
+    if t is int:
+        try:
+            return ["int", str(value)]
+        except ValueError as e:  # over the int-to-str digit limit
+            raise Unkeyable(str(e)) from None
+    if t in (float, complex):
+        return [t.__name__, repr(value)]
+    if t is str:
+        return ["str", value]
+    if t is bytes:
+        return ["bytes", value.hex()]
+    if t in (tuple, list):
+        return [t.__name__, [canonical(v, depth + 1) for v in value]]
+    if t in (set, frozenset):
+        return [t.__name__, sorted((canonical(v, depth + 1) for v in value), key=_dumps)]
+    if t is dict:
+        return ["dict", sorted(([canonical(k, depth + 1), canonical(v, depth + 1)] for k, v in value.items()),
+                               key=_dumps)]
+    raise Unkeyable(f"a {t.__module__}.{t.__qualname__} value has no canonical form")
+
+
+def _dumps(value) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+NO_MSG = ["no-msg"]  # a subTest given no message (never the encoding of a value: those are tagged by type)
+
+
+def case_level(chain, msg, params: dict) -> str:
+    """One level of a case key: " @" and a JSON object {"at": the call chain as [[path, line], ...] (None when it
+    does not reach the test method), "msg": canonical(msg) or NO_MSG, "params": [[key, canonical(value)], ...] in key
+    order}, encoded with ASCII escapes, sorted keys and no spaces. A JSON value ends where its own syntax says, so the
+    levels after a test id (which holds no whitespace) decode one way only: the key is injective, and a level's text
+    can never forge another level, a parent or a separator. Raises Unkeyable for a message or param that has no
+    canonical form (GPT on b484f44, F2)."""
+    return " @" + _dumps({"at": chain, "msg": NO_MSG if msg is None else canonical(msg),
+                          "params": [[k, canonical(v)] for k, v in sorted(params.items())]})
+
+
+def _call_chain(test):
     """The call sites from test's own test method down to the subTest call, outermost first, each as
-    "<path relative to the tree>:<line>" (an absolute path outside it); "?" when the stack does not reach the test
+    [path relative to the tree (an absolute path outside it), line]; None when the stack does not reach the test
     method. The harness's own frames and contextlib's are not call sites."""
     sites, frame = [], sys._getframe(2)
     while frame is not None:
@@ -766,31 +821,32 @@ def _call_chain(test) -> str:
                 where = path.resolve().relative_to(ROOT.resolve()).as_posix()
             except ValueError:
                 where = str(path)
-            sites.append(f"{where}:{frame.f_lineno}")
+            sites.append([where, frame.f_lineno])
             if code.co_name == test._testMethodName and frame.f_locals.get("self") is test:
-                return " > ".join(reversed(sites))
+                return sites[::-1]
         frame = frame.f_back
-    return "?"
+    return None
 
 
 def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     """Run the named tests (full unittest ids; all, if none) of FILES in this tree: per-case results and, with
     trace_dir, the acts each case executed. Writes out (JSON).
 
-    A case is a test, keyed by its full unittest id (module, class, method), or one subTest of it, keyed by its
-    parent's key (the test's, or the enclosing subtest's: the whole stack of active subtests, outermost first) and
-    " @<chain> <description>": the chain is every call site from the test method down to the subTest call (each
-    "<path relative to the tree>:<line>", outermost first, joined by " > "), the description its message and params,
-    so a row a shared helper opens is told apart by where the test called the helper, two helper files with one name
-    by their paths, and a child row by the parent row it opened under (GPT on 4298e71, F2). Chain and
-    description are the same in the baseline and in a mutant (a mutation keeps every line where it was), so a case is
-    matched across the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4; on
-    eb84b1a, F3; on ccac7d5, F2). A case the mutant never ran is missing (HARNESS). One chain giving one description
-    twice under one parent is an ambiguous case, an error, and so is a subTest whose chain does not reach its test
-    method (opened from another thread, say) or whose description holds " @", the separator of the key's levels. The
-    trace and the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a tab or
-    a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all errors of
-    that case, never a result."""
+    A case is a test, keyed by its full unittest id (module, class, method; one holding whitespace is an error), or
+    one subTest of it, keyed by its parent's key (the test's, or the enclosing subtest's: the whole stack of active
+    subtests, outermost first) and case_level(): its call chain from the test method down to the subTest call (each
+    site a path relative to the tree and a line), its raw message and its own params, as structured JSON, never as
+    unittest's display text, which two different rows can share (GPT on b484f44, F2). So a row a shared helper opens
+    is told apart by where the test called the helper, two helper files with one name by their paths, a child row by
+    the parent row it opened under (GPT on 4298e71, F2), and rows whose params display alike by their params. Chain,
+    message and params are the same in the baseline and in a mutant (a mutation keeps every line where it was), so a
+    case is matched across the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4;
+    on eb84b1a, F3; on ccac7d5, F2). A case the mutant never ran is missing (HARNESS). One chain giving one message and
+    params twice under one parent is an ambiguous case, an error, and so is a subTest whose chain does not reach its
+    test method (opened from another thread, say) or whose message or params have no canonical form. The trace and
+    the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a tab or a
+    newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all errors of that
+    case, never a result."""
     import unittest
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
@@ -802,8 +858,6 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
             broken.setdefault(key, "duplicate result records for one case")
         if "\t" in key or "\n" in key:
             broken.setdefault(key, "a case key holding a tab or a newline")
-        if " @? " in key:
-            broken.setdefault(key, "a subtest whose call chain does not reach its test method")
         results[key] = value
 
     def key_of(test):
@@ -824,11 +878,17 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     def subTest(self, msg=unittest.case._subtest_msg_sentinel, **params):
         with original_subtest(self, msg, **params):
             previous = _CASE[0]  # the case open around this subtest: the test, or its enclosing subtest
-            description = self._subtest._subDescription()
-            self._subtest._fault_case = f"{previous} @{_call_chain(self)} {description}"
-            if " @" in description:  # the key's own level separator: the levels could not be told apart
-                self._subtest._fault_case += " @? (a description holding ' @')"
-            set_case(self._subtest._fault_case)
+            chain = _call_chain(self)
+            given = None if msg is unittest.case._subtest_msg_sentinel else msg
+            try:
+                key = previous + case_level(chain, given, params)
+                if chain is None:
+                    broken.setdefault(key, "a subtest whose call chain does not reach its test method")
+            except Unkeyable as e:  # no key that could match this row, and only it, in another run
+                key = previous + " @" + _dumps({"at": chain, "unkeyable": True})  # no row's level has this shape
+                broken.setdefault(key, f"a subtest whose message or params cannot be keyed: {e}")
+            self._subtest._fault_case = key
+            set_case(key)
             try:
                 yield
             finally:
@@ -883,6 +943,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
         for t in _flatten(unittest.defaultTestLoader.loadTestsFromModule(module)):
             if t.id() in loaded:
                 broken.setdefault(t.id(), "a test id loaded twice")
+            if any(c.isspace() for c in t.id()):  # a case key's levels begin at " @": a test id must hold no space
+                broken.setdefault(t.id(), "a test id holding whitespace")
             loaded.add(t.id())
             if not names or t.id() in names:
                 suite.addTest(t)
