@@ -216,6 +216,100 @@ class T(unittest.TestCase):
                 self.fail("other row")
 '''
 
+# GPT on b484f44, F2, exactly: at one subTest call site, params {'x': 1, 'y': 2} and {'x=1, y': 2} both display
+# "(x=1, y=2)". Without the act the other row runs and fails; keyed by display text it reads as the first row's red.
+DISPLAY_TWINS = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        params = {"x": 1, "y": 2} if State.flag else {"x=1, y": 2}
+        with self.subTest(**params):
+            if State.flag:
+                arm()
+            else:
+                self.fail("other row")
+'''
+
+# A param with no canonical form (an object whose repr is its id): never a key, so never a result.
+UNKEYABLE = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+class Opaque:
+    pass
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        with self.subTest(thing=Opaque()):
+            arm()
+            self.assertTrue(State.flag)
+'''
+
+# The coordinator's addendum: two objects of a class whose __repr__ is fixed share every display text; such a value
+# is no literal, so the case is an error, never a key.
+SHARED_REPR = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+class Same:
+    def __init__(self, n):
+        self.n = n
+
+    def __repr__(self):
+        return "1"
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        with self.subTest(v=Same(1) if State.flag else Same(2)):
+            if State.flag:
+                arm()
+            else:
+                self.fail("other row")
+'''
+
+# A test id holding whitespace: the case key's levels begin at " @", so such an id is an error, never a result.
+SPACED_ID = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def id(self):
+        return "tools.fx_spaced.T.test one"
+
+    def test_one(self):
+        self.assertTrue(True)
+'''
+
 # One call site giving one description twice: the two cases cannot be told apart, in any run.
 REPEATED = '''
 import unittest
@@ -577,6 +671,11 @@ class T(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
         self.assertIsNotNone(spec)
 
+    def test_a_watched_module_s_file_by_path_through_an_alias(self):  # GPT on b484f44, F1, exactly
+        load = importlib.util.spec_from_file_location
+        spec = load("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
+        self.assertIsNotNone(spec)
+
     def test_a_key_built_by_a_join(self):
         m = sys.modules["unittest" + ".mock"]  # EXPECT
         self.assertIsNotNone(m)
@@ -593,6 +692,84 @@ class T(unittest.TestCase):
         self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
         self.assertTrue("unittest" + ".mock" in sys.modules)
 '''
+
+
+# Every member of every kind in the tool's WATCHED_CALLABLES, called as a test would to take control or load a
+# watched module ("{f}" is the callee). A kind or member added to the table without a row here fails the matrix test,
+# so no kind can be judged when called directly but not through an alias, an import, a value or a mapping (GPT on
+# b484f44, F1).
+CALLS = {
+    "unittest.mock.patch": '{f}("os.getcwd", lambda: "/")',
+    "unittest.mock.patch.object": '{f}(os, "getcwd", lambda: "/")',
+    "unittest.mock.patch.dict": '{f}("os.environ", {"A": "1"})',
+    "unittest.mock.patch.multiple": '{f}("os", getcwd=lambda: "/")',
+    "setattr": '{f}(os, "sep", "/")',
+    "delattr": '{f}(os, "sep")',
+    "builtins.setattr": '{f}(os, "sep", "/")',
+    "builtins.delattr": '{f}(os, "sep")',
+    "object.__setattr__": '{f}(os, "sep", "/")',
+    "object.__delattr__": '{f}(os, "sep")',
+    "type.__setattr__": '{f}(T, "x", 1)',
+    "type.__delattr__": '{f}(T, "x")',
+    "vars": '{f}(os)["sep"] = "/"',
+    "builtins.vars": '{f}(os)["sep"] = "/"',
+    "globals": '{f}()["x"] = 1',
+    "builtins.globals": '{f}()["x"] = 1',
+    "locals": '{f}()["x"] = 1',
+    "builtins.locals": '{f}()["x"] = 1',
+    "getattr": '{f}(os, "__dict__")["sep"] = "/"',
+    "builtins.getattr": '{f}(os, "__dict__")["sep"] = "/"',
+    "__import__": '{f}("unittest.mock")',
+    "builtins.__import__": '{f}("unittest.mock")',
+    "importlib.import_module": '{f}("unittest.mock")',
+    "importlib.__import__": '{f}("unittest.mock")',
+    "importlib.util.find_spec": '{f}("unittest.mock")',
+    "pkgutil.resolve_name": '{f}("unittest.mock:patch")',
+    "importlib.util.spec_from_file_location": '{f}("m", "/usr/lib/python3/unittest/mock.py")',
+    "importlib.machinery.SourceFileLoader": '{f}("m", "/usr/lib/python3/unittest/mock.py")',
+}
+IMPORTABLE = ("builtins", "importlib", "importlib.util", "importlib.machinery", "pkgutil", "unittest.mock")
+
+
+def load_tool():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fault_mutants_under_test", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def watched_matrix(table) -> str:
+    """A fixture holding, for every member of every kind: a direct call; a call through a name imported from its
+    module under another name; an alias (refused where its kind refuses aliases, else followed: its call judged); the
+    member escaping as a value; and the member read out of its module's namespace. Every line marked EXPECT must be
+    an inventory problem (an unmarked site or an error), and no other line."""
+    head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
+            "import pkgutil", "import unittest", "import unittest.mock"]
+    body = ["", "", "class T(unittest.TestCase):"]
+    for k, (kind, spec) in enumerate((kind, spec) for kind in sorted(table) for spec in [table[kind]]):
+        for j, member in enumerate(sorted(spec["members"])):
+            n = f"{k}_{j}"
+            call = CALLS[member]
+            prefix, _, last = member.rpartition(".")
+            module = prefix or "builtins"
+            body += [f"    def test_{n}_direct(self):  # {kind}: {member}",
+                     f"        {call.replace('{f}', member)}  # EXPECT", ""]
+            if module in IMPORTABLE:
+                head.append(f"from {module} import {last} as imported_{n}")
+                body += [f"    def test_{n}_imported(self):",
+                         f"        {call.replace('{f}', f'imported_{n}')}  # EXPECT", ""]
+            follow = spec["alias"] == "follow"
+            body += [f"    def test_{n}_alias(self):",
+                     f"        alias_{n} = {member}" + ("" if follow else "  # EXPECT"),
+                     f"        {call.replace('{f}', f'alias_{n}')}" + ("  # EXPECT" if follow else ""), "",
+                     f"    def test_{n}_escape(self):",
+                     f"        kept = [{member}]  # EXPECT",
+                     f"        self.assertTrue(kept)", "",
+                     f"    def test_{n}_mapping(self):",
+                     f"        found = vars({module})[{last!r}]  # EXPECT",
+                     f"        self.assertTrue(found)", ""]
+    return "\n".join(head + body) + "\n"
 
 
 class Tree:
@@ -627,6 +804,24 @@ def at(text: str, needle: str, nth: int = 0) -> int:
     return hits[nth]
 
 
+def tagged(value):
+    """The tool's documented canonical form, for the values these fixtures use (built here, not borrowed)."""
+    if type(value) is str:
+        return ["str", value]
+    if type(value) is int:
+        return ["int", str(value)]
+    raise AssertionError(f"no fixture uses {value!r}")
+
+
+def lvl(sites, msg=None, **params) -> str:
+    """One level of a case key as the tool documents it: " @" and the JSON object of the call chain ([[path, line],
+    ...]), the raw message (["no-msg"] when none is given) and the params ([[key, value], ...] in key order), with ASCII
+    escapes, sorted keys and no spaces."""
+    return " @" + json.dumps({"at": [list(x) for x in sites], "msg": ["no-msg"] if msg is None else tagged(msg),
+                              "params": [[k, tagged(v)] for k, v in sorted(params.items())]},
+                             ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
 def rows(output: str) -> dict[str, tuple[str, dict[str, str]]]:
     """{act id: (overall verdict, {case: verdict})} from the proof's report."""
     out, current = {}, None
@@ -645,9 +840,10 @@ class CaseKeys(unittest.TestCase):
     """GPT on 62999b9, F4: results keyed by method name and subtest description let one case's failure stand for
     another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. GPT
     on ccac7d5, F2: a shared helper's own line is not the row either. GPT on 4298e71, F2: nor is a child row without
-    its parent. A case is the full unittest id, or its parent's key (the test's, or the enclosing subtest's) with the
-    subtest's call chain from the test method (each site a path relative to the tree and a line) and its
-    description."""
+    its parent. GPT on b484f44, F2: nor is unittest's display text, which two rows' params can share. A case is the
+    full unittest id, or its parent's key (the test's, or the enclosing subtest's) with one level of structured JSON:
+    the subtest's call chain from the test method (each site a path relative to the tree and a line), its raw message
+    and its params, each value in a type-tagged canonical form; a value with none is an error."""
 
     def test_the_harness_keys_each_case_by_its_full_id_and_call_site(self):
         tree = Tree({"fx_suite.py": SAME_NAMES})
@@ -658,26 +854,26 @@ class CaseKeys(unittest.TestCase):
         p = tree.run("--harness", str(out), "--trace-dir", str(trace))
         self.assertEqual(p.returncode, 0, p.stderr)
         doc = json.loads(out.read_text(encoding="utf-8"))
-        m, w = "tools.fx_suite", "@tools/fx_suite.py:"
-        x = [at(SAME_NAMES, 'subTest("x")', k) for k in range(2)]
-        y = [at(SAME_NAMES, 'subTest("y")', k) for k in range(2)]
+        m, f = "tools.fx_suite", "tools/fx_suite.py"
+        x = [lvl([(f, at(SAME_NAMES, 'subTest("x")', k))], "x") for k in range(2)]
+        y = [lvl([(f, at(SAME_NAMES, 'subTest("y")', k))], "y") for k in range(2)]
         self.assertEqual(doc["results"], {
-            f"{m}.A.test_one {w}{x[0]} [x]": {"outcome": "pass"}, f"{m}.A.test_one": {"outcome": "pass"},
-            f"{m}.B.test_one {w}{x[1]} [x]": {"outcome": "pass"}, f"{m}.B.test_one": {"outcome": "pass"},
-            f"{m}.C.test_two {w}{y[0]} [y]": {"outcome": "pass"}, f"{m}.C.test_two {w}{y[1]} [y]": {"outcome": "pass"},
+            f"{m}.A.test_one{x[0]}": {"outcome": "pass"}, f"{m}.A.test_one": {"outcome": "pass"},
+            f"{m}.B.test_one{x[1]}": {"outcome": "pass"}, f"{m}.B.test_one": {"outcome": "pass"},
+            f"{m}.C.test_two{y[0]}": {"outcome": "pass"}, f"{m}.C.test_two{y[1]}": {"outcome": "pass"},
             f"{m}.C.test_two": {"outcome": "pass"}})
         self.assertEqual({k: v for k, v in doc["hits"].items() if v},
-                         {f"{m}.A.test_one {w}{x[0]} [x]": ["fx/flag"], f"{m}.C.test_two {w}{y[0]} [y]": ["fx/twice"]})
+                         {f"{m}.A.test_one{x[0]}": ["fx/flag"], f"{m}.C.test_two{y[0]}": ["fx/twice"]})
 
     def test_a_case_that_passes_without_its_act_is_green_whatever_another_case_of_its_name_does(self):
         tree = Tree({"fx_suite.py": SAME_NAMES})
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         got = rows(p.stdout)
-        m, w = "tools.fx_suite", "@tools/fx_suite.py:"
-        x, y = at(SAME_NAMES, 'subTest("x")'), at(SAME_NAMES, 'subTest("y")')
-        self.assertEqual(got.get("fx/flag"), ("GREEN", {f"{m}.A.test_one {w}{x} [x]": "GREEN"}), p.stdout + p.stderr)
-        self.assertEqual(got.get("fx/twice"), ("GREEN", {f"{m}.C.test_two {w}{y} [y]": "GREEN"}), p.stdout + p.stderr)
+        m, f = "tools.fx_suite", "tools/fx_suite.py"
+        x, y = lvl([(f, at(SAME_NAMES, 'subTest("x")'))], "x"), lvl([(f, at(SAME_NAMES, 'subTest("y")'))], "y")
+        self.assertEqual(got.get("fx/flag"), ("GREEN", {f"{m}.A.test_one{x}": "GREEN"}), p.stdout + p.stderr)
+        self.assertEqual(got.get("fx/twice"), ("GREEN", {f"{m}.C.test_two{y}": "GREEN"}), p.stdout + p.stderr)
         self.assertEqual(p.returncode, 1, p.stdout)
 
     def test_a_baseline_case_the_mutant_never_ran_is_missing_never_red(self):
@@ -685,11 +881,11 @@ class CaseKeys(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         got = rows(p.stdout)
-        m, w = "tools.fx_conditional.T.test_one", "@tools/fx_conditional.py:"
-        first, second = (at(CONDITIONAL, 'subTest("x")', k) for k in range(2))
-        expected = {f"{m} {w}{first} [x]": "RED", f"{m} {w}{second} [x]": "HARNESS"}
+        m, f = "tools.fx_conditional.T.test_one", "tools/fx_conditional.py"
+        first, second = (m + lvl([(f, at(CONDITIONAL, 'subTest("x")', k))], "x") for k in range(2))
+        expected = {first: "RED", second: "HARNESS"}
         self.assertEqual(got.get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
-        self.assertIn(f"    HARNESS\t{m} {w}{second} [x]\tcase missing", p.stdout)
+        self.assertIn(f"    HARNESS\t{second}\tcase missing", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
     def test_a_row_a_shared_helper_opens_is_keyed_by_where_the_test_called_it(self):
@@ -698,8 +894,8 @@ class CaseKeys(unittest.TestCase):
         p = tree.run("--jobs", "1", "--timeout", "120")
         m, f = "tools.fx_shared.T.test_one", "tools/fx_shared.py"
         inner = at(SHARED_HELPER, 'subTest("x")')
-        first = f"{m} @{f}:{at(SHARED_HELPER, 'self.row(arm)')} > {f}:{inner} [x]"
-        second = f"{m} @{f}:{at(SHARED_HELPER, 'self.row(lambda')} > {f}:{inner} [x]"
+        first = m + lvl([(f, at(SHARED_HELPER, 'self.row(arm)')), (f, inner)], "x")
+        second = m + lvl([(f, at(SHARED_HELPER, 'self.row(lambda')), (f, inner)], "x")
         got = rows(p.stdout)
         self.assertEqual(got.get("fx/flag"), ("HARNESS", {m: "RED", first: "HARNESS"}), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
@@ -711,8 +907,7 @@ class CaseKeys(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         m, t = "tools.fx_basename.T.test_one", SAME_BASENAME["fx_basename.py"]
-        call = f"tools/fx_basename.py:{at(t, '.row(self')}"
-        first = f"{m} @{call} > tools/hx/helper.py:2 [x]"
+        first = m + lvl([("tools/fx_basename.py", at(t, ".row(self")), ("tools/hx/helper.py", 2)], "x")
         got = rows(p.stdout)
         self.assertEqual(got.get("fx/flag"), ("HARNESS", {m: "RED", first: "HARNESS"}), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
@@ -720,23 +915,22 @@ class CaseKeys(unittest.TestCase):
 
     def nested(self, name, text, levels):
         """Run the proof on a nested fixture; levels: [(needles of the call sites from the test method down to the
-        row's subTest call, description)] from the outermost. Returns the keys of the rows of the baseline's branch,
-        outermost first."""
+        row's subTest call, message, params)] from the outermost. Returns the keys of the rows of the baseline's
+        branch, outermost first."""
         tree = Tree({name: text})
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
         f = f"tools/{name}"
         key, keys = f"tools.{name[:-3]}.T.test_one", []
-        for needles, description in levels:
-            chain = " > ".join(f"{f}:{at(text, n)}" for n in needles)
-            key = f"{key} @{chain} {description}"
+        for needles, msg, params in levels:
+            key += lvl([(f, at(text, n)) for n in needles], msg, **params)
             keys.append(key)
         return p, keys
 
     def test_a_child_row_is_keyed_under_the_parent_row_it_opened_in(self):
         p, keys = self.nested("fx_nested.py", NESTED, [
-            (['self.subTest("a"'], "[a]"),
-            (["self.check(", 'subTest("check")'], "[check]")])
+            (['self.subTest("a"'], "a", {}),
+            (["self.check(", 'subTest("check")'], "check", {})])
         expected = {"tools.fx_nested.T.test_one": "RED", keys[-1]: "HARNESS"}  # the act runs in the innermost row
         self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{keys[1]}\tcase missing", p.stdout)
@@ -744,24 +938,103 @@ class CaseKeys(unittest.TestCase):
 
     def test_rows_three_levels_deep_are_keyed_by_the_whole_stack(self):
         p, keys = self.nested("fx_deep.py", DEEP, [
-            (['self.subTest("a"'], "[a]"),
-            (["self.middle(", 'subTest("mid")'], "[mid]"),
-            (["self.middle(", "self.inner(fn)", 'subTest("leaf")'], "[leaf]")])
+            (['self.subTest("a"'], "a", {}),
+            (["self.middle(", 'subTest("mid")'], "mid", {}),
+            (["self.middle(", "self.inner(fn)", 'subTest("leaf")'], "leaf", {})])
         expected = {"tools.fx_deep.T.test_one": "RED", keys[-1]: "HARNESS"}  # the act runs in the innermost row
         self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertEqual(p.returncode, 1, p.stdout)
 
     def test_rows_that_differ_only_in_params_stay_distinct(self):
-        p, keys = self.nested("fx_params.py", PARAMS, [(["self.subTest(row="], "(row=1)")])
+        p, keys = self.nested("fx_params.py", PARAMS, [(["self.subTest(row="], None, {"row": 1})])
         expected = {"tools.fx_params.T.test_one": "RED", keys[0]: "HARNESS"}
         self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_rows_whose_params_display_alike_are_distinct_cases(self):
+        p, keys = self.nested("fx_twins.py", DISPLAY_TWINS, [(["self.subTest(**params)"], None, {"x": 1, "y": 2})])
+        expected = {"tools.fx_twins.T.test_one": "RED", keys[0]: "HARNESS"}  # the baseline's row is missing, not red
+        self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
+        self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_a_param_with_no_canonical_form_is_an_error_never_a_result(self):
+        tree = Tree({"fx_unkeyable.py": UNKEYABLE})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        self.assertRegex(p.stdout, r"\terror\ta subtest whose message or params cannot be keyed: a "
+                                   r"tools\.fx_unkeyable\.Opaque value has no canonical form", p.stdout + p.stderr)
+        self.assertEqual(rows(p.stdout).get("fx/flag", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
+        self.assertNotIn("RED\tfx/flag", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_two_values_sharing_a_repr_are_an_error_never_a_key(self):
+        tree = Tree({"fx_shared_repr.py": SHARED_REPR})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        self.assertRegex(p.stdout, r"\terror\ta subtest whose message or params cannot be keyed: a "
+                                   r"tools\.fx_shared_repr\.Same value has no canonical form", p.stdout + p.stderr)
+        self.assertEqual(rows(p.stdout).get("fx/flag", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
+        self.assertNotIn("RED\tfx/flag", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_a_test_id_holding_whitespace_is_an_error(self):
+        tree = Tree({"fx_spaced.py": SPACED_ID})
+        self.addCleanup(tree.close)
+        out = tree.dir / "h.json"
+        p = tree.run("--harness", str(out))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["results"],
+                         {"tools.fx_spaced.T.test one": {"outcome": "error", "detail": "a test id holding whitespace"}})
+
+    def test_the_key_is_injective_and_decodes_one_way(self):
+        tool = load_tool()
+        here = [["tools/x.py", 3]]
+        forged_child = tool.case_level(here, None, {})
+        levels = [  # (chain, message, params): each a different row
+            (here, None, {"x": 1, "y": 2}), (here, None, {"x=1, y": 2}),  # GPT's pair
+            (here, None, {"v": 1}), (here, None, {"v": "1"}), (here, None, {"v": True}), (here, None, {"v": 1.0}),
+            (here, None, {"v": (1,)}), (here, None, {"v": [1]}), (here, None, {"v": b"1"}), (here, None, {"v": None}),
+            (here, None, {"v": {1: 2}}), (here, None, {"v": {1, 2}}), (here, None, {"v": frozenset({1, 2})}),
+            (here, None, {}), (here, "", {}), (here, "None", {}), (here, ["no-msg"], {}),
+            (here, "x" + forged_child, {}),  # a message holding another level's text
+            ([["tools/x.py:3", 1]], None, {}), ([["tools/x.py", 31]], None, {}), (None, None, {}),
+            ([["tools/x.py", 3], ["tools/y.py", 4]], None, {}), ([["tools/x.py", "3"]], None, {}),
+        ]
+        keys = ["t.T.test_one" + tool.case_level(*level) for level in levels]
+        self.assertEqual(len(set(keys)), len(keys), keys)
+        nested = "t.T.test_one" + tool.case_level(here, "x", {}) + forged_child
+        self.assertNotIn(nested, keys)  # a parent with a child is no single row, however the row's text reads
+        decoder = json.JSONDecoder()
+
+        def decode(key):
+            test, rest, out = key.split(" @", 1)[0], key[len(key.split(" @", 1)[0]):], []
+            while rest:
+                self.assertTrue(rest.startswith(" @"), rest)
+                value, end = decoder.raw_decode(rest, 2)
+                out.append(value)
+                rest = rest[end:]
+            return test, out
+        for key, (chain, msg, params) in zip(keys, levels):
+            test, decoded = decode(key)
+            self.assertEqual((test, len(decoded), decoded[0]["at"]), ("t.T.test_one", 1, chain))
+        self.assertEqual(len(decode(nested)[1]), 2)
+        fixed = type("Fixed", (), {"__repr__": lambda self: "1"})
+        for value in (object(), Path("x"), type("Int", (int,), {})(1), type("Real", (float,), {})(1.0),
+                      unittest.TestCase, fixed(), [fixed()], {"k": fixed()}, float("nan"), float("inf"),
+                      -float("inf"), complex(float("nan"), 0), (1, float("nan")), {float("inf")}):
+            with self.assertRaises(tool.Unkeyable, msg=repr(value)):
+                tool.case_level(here, None, {"v": value})
+        loop = []
+        loop.append(loop)
+        with self.assertRaises(tool.Unkeyable):
+            tool.case_level(here, loop, {})
 
     def test_one_call_site_giving_one_description_twice_is_an_error_never_a_result(self):
         tree = Tree({"fx_repeated.py": REPEATED})
         self.addCleanup(tree.close)
         p = tree.run("--jobs", "1", "--timeout", "120")
-        key = f"tools.fx_repeated.R.test_loop @tools/fx_repeated.py:{at(REPEATED, 'subTest(')} [z]"
+        key = "tools.fx_repeated.R.test_loop" + lvl([("tools/fx_repeated.py", at(REPEATED, "subTest("))], "z")
         self.assertIn(f"    {key}\terror\tduplicate result records for one case", p.stdout, p.stdout + p.stderr)
         self.assertEqual(rows(p.stdout).get("rep/tick", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
         self.assertNotIn("RED\trep/tick", p.stdout)
@@ -784,7 +1057,8 @@ class Inventory(unittest.TestCase):
     module itself, or of a namespace, was still invisible; such a value is now refused wherever it escapes. GPT on
     ccac7d5, F1: so is a watched object read out of a mapping (sys.modules, a namespace) or imported by a call. GPT on
     4298e71, F1: an import call is resolved as importlib resolves it (a relative name against its package, __import__'s
-    level), and refused when it cannot be."""
+    level), and refused when it cannot be. GPT on b484f44, F1: a file loader was judged only when called directly; every
+    watched callable is now one table that every rule reads, and every member is tried in every form."""
 
     def test_every_form_of_taking_control_is_a_site_or_an_error(self):
         tree = Tree({"fx_inventory.py": ALIASED})
@@ -854,6 +1128,23 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_every_watched_callable_is_judged_in_every_form(self):
+        tool = load_tool()
+        members = {m for spec in tool.WATCHED_CALLABLES.values() for m in spec["members"]}
+        self.assertEqual(sorted(members), sorted(CALLS), "every watched callable needs its row in CALLS, and no more")
+        self.assertEqual({spec["alias"] for spec in tool.WATCHED_CALLABLES.values()} - {"refuse", "follow"}, set())
+        source = watched_matrix(tool.WATCHED_CALLABLES)
+        tree = Tree({"fx_matrix.py": source})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_matrix.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        missing = sorted(expected - got)
+        self.assertEqual(missing, [], "\n".join(text[n - 1] for n in missing))
+        self.assertEqual(sorted(got - expected), [], p.stdout)
         self.assertEqual(p.returncode, 1)
 
     def test_the_host_suites_inventory_is_complete(self):

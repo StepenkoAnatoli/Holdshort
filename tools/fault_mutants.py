@@ -91,9 +91,44 @@ IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "im
 # loaders that take a file's location: a constant one inside a watched package loads that module's code afresh
 FILE_LOADERS = {"importlib.util.spec_from_file_location": ("location", 1),
                 "importlib.machinery.SourceFileLoader": ("path", 1)}
-# a namespace item that is one of these by its key is a watched object read out of a mapping
-WATCHED_KEYS = {"setattr", "delattr", "vars", "globals", "locals", "getattr", "__import__", "__builtins__",
-                "import_module", "patch"}
+# Every watched callable, by kind: one table that the alias, value-escape, mapping-key and call rules all read, so a
+# kind cannot get one rule without the others (GPT on b484f44, F1). alias "refuse": bound to another name it is an
+# inventory error; alias "follow": a plain name bound to it by one assignment is it, and its calls are judged as its
+# own. Every member is judged when called (a site, or its arguments resolved), and is never a value otherwise.
+# tools/test_fault_mutants.py generates a direct call, an import under another name, an alias, an escaped value and a
+# mapping read for every member of every kind, and requires each to be a site or an error.
+WATCHED_CALLABLES = {
+    "patch": {"members": frozenset(PATCH_API), "alias": "refuse"},
+    "rebind": {"members": frozenset(REBIND_CALLS), "alias": "refuse"},
+    "namespace": {"members": frozenset(NAMESPACE_FUNCS), "alias": "refuse"},
+    "getattr": {"members": frozenset(GETATTR), "alias": "refuse"},
+    "import": {"members": frozenset(IMPORTERS), "alias": "follow"},
+    "file-loader": {"members": frozenset(FILE_LOADERS), "alias": "follow"},
+}
+
+
+# the kinds site_nodes judges when called: a site (patch, rebind), a namespace's use (namespace, getattr), the module
+# or file a call loads (import, file-loader). A kind in the table without its judge is refused at import.
+JUDGED_KINDS = ("patch", "rebind", "namespace", "getattr", "import", "file-loader")
+if set(WATCHED_CALLABLES) != set(JUDGED_KINDS):
+    raise SystemExit(f"watched kinds without a call judge: {sorted(set(WATCHED_CALLABLES) ^ set(JUDGED_KINDS))}")
+
+
+def watched_kind(meaning: str | None) -> str | None:
+    """The kind of a watched callable in WATCHED_CALLABLES, or None."""
+    return next((k for k, v in WATCHED_CALLABLES.items() if meaning in v["members"]), None)
+
+
+def followed_alias(meaning: str | None) -> bool:
+    """A watched callable whose plain-name alias is followed rather than refused."""
+    kind = watched_kind(meaning)
+    return kind is not None and WATCHED_CALLABLES[kind]["alias"] == "follow"
+
+
+# a namespace item that is one of these by its key is a watched object read out of a mapping: the last part of
+# every watched callable (a member of the patch API is read out of patch, itself refused as a value), and builtins'
+WATCHED_KEYS = {m.rpartition(".")[2] for v in WATCHED_CALLABLES.values() for m in v["members"]
+                if not m.startswith("unittest.mock.patch.")} | {"__builtins__"}
 NAMESPACE_ITEM_READS = {"get", "pop", "setdefault", "popitem", "__getitem__"}
 # calls that only read, record or build values: never an act inside a replacement
 PURE = {"append", "extend", "add", "set", "observed", "fired", "len", "str", "int", "repr", "sorted", "list", "dict",
@@ -213,9 +248,9 @@ class Names:
                             self.errors.append((node.lineno, f"from {node.module} import *"))
                         continue
                     self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
-        for node in ast.walk(tree):  # an import function bound to a plain name: followed, so its calls are judged
+        for node in ast.walk(tree):  # a followed kind bound to a plain name: followed, so its calls are judged
             if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                    and self.resolve(node.value) in IMPORTERS):
+                    and followed_alias(self.resolve(node.value))):
                 self._bind(node.targets[0].id, self.resolve(node.value))
         for name, meanings in self.bound.items():
             watched = {m for m in meanings if self._watched(m)}
@@ -231,8 +266,8 @@ class Names:
 
     @staticmethod
     def _watched(meaning: str) -> bool:
-        return meaning == "unittest.mock" or meaning in PATCH_API or meaning in REBIND_CALLS or (
-            meaning.startswith("unittest.mock.patch")) or meaning in IMPORTERS
+        return (meaning == "unittest.mock" or meaning.startswith("unittest.mock.patch")
+                or watched_kind(meaning) is not None)
 
     def _bind(self, name: str, meaning: str):
         self.bound.setdefault(name, set()).add(meaning)
@@ -268,21 +303,19 @@ def _is_namespace(expr: ast.AST, names: Names) -> bool:
         return True
     if isinstance(expr, ast.Call):
         meaning = names.resolve(expr.func)
-        if meaning in NAMESPACE_FUNCS:
+        if watched_kind(meaning) == "namespace":
             return True
-        if (meaning in GETATTR and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
+        if (watched_kind(meaning) == "getattr" and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
                 and expr.args[1].value in ("__dict__", "__builtins__")):
             return True
     return names.resolve(expr) in ("sys.modules", "builtins.__dict__")
 
 
 def _watched(meaning: str | None) -> bool:
-    """A name that must never be a value: the patch API (any member), the rebinding builtins, the namespace builtins,
-    getattr, the import functions (bound to a plain name they are followed instead), and the modules that hold
-    them."""
+    """A name that must never be a value: the patch API (any member), every watched callable in WATCHED_CALLABLES
+    (one of a followed kind, bound to a plain name, is followed instead), and the modules that hold them."""
     return bool(meaning) and (meaning in CONTAINERS or meaning.startswith("unittest.mock.patch")
-                              or meaning in REBIND_CALLS or meaning in NAMESPACE_FUNCS or meaning in GETATTR
-                              or meaning in IMPORTERS)
+                              or watched_kind(meaning) is not None)
 
 
 def _watched_module(name: str) -> bool:
@@ -370,12 +403,13 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         if isinstance(node, ast.Call):
             meaning = names.resolve(node.func)
             last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if meaning in PATCH_API:
+            kind = watched_kind(meaning)
+            if kind == "patch":
                 lead = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2, "unittest.mock.patch.dict": 1,
                         "unittest.mock.patch.multiple": 1}[meaning]
                 out.append((node, node.lineno, "patch " + ast.unparse(node)[:80],
                             node.args[lead:] + [k.value for k in node.keywords]))
-            elif meaning in REBIND_CALLS:
+            elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
             elif meaning and meaning.startswith("unittest.mock.patch") and meaning not in NOT_A_REBINDING:
                 errors.append((node.lineno, f"an unrecognised form of the patch API: {ast.unparse(node.func)}"))
@@ -396,9 +430,9 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             if (isinstance(parent, ast.Call) and any(a is node for a in parent.args)
                     and (names.resolve(parent.func) in PATCH_API | REBIND_CALLS | {"hasattr", "builtins.hasattr"})):
                 continue  # the target of a site the inventory sees, or a presence test
-            if (meaning in IMPORTERS and isinstance(parent, ast.Assign) and len(parent.targets) == 1
+            if (followed_alias(meaning) and isinstance(parent, ast.Assign) and len(parent.targets) == 1
                     and isinstance(parent.targets[0], ast.Name)):
-                continue  # an import function bound to a plain name: Names follows it, its calls are judged
+                continue  # a followed kind bound to a plain name: Names follows it, its calls are judged
             base, _, attr = (meaning or "").rpartition(".")
             if (attr.startswith("__") and attr.endswith("__") and attr not in ("__dict__", "__import__")
                     and _watched_module(base) and not shadowed(node)):  # its file, spec, loader, path: a copy's source
@@ -462,7 +496,8 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")}
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
-        if meaning in FILE_LOADERS and not shadowed(node.func):
+        kind = watched_kind(meaning)
+        if kind == "file-loader" and not shadowed(node.func):
             location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
             if (isinstance(location, ast.Constant) and isinstance(location.value, str)
                     and any(_watched_module(".".join(Path(location.value).with_suffix("").parts[k:]))
@@ -470,7 +505,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 errors.append((node.lineno, f"a load of {location.value!r}, a watched module's file: the inventory "
                                             "cannot follow it"))
             continue
-        if meaning not in IMPORTERS or shadowed(node.func):
+        if kind != "import" or shadowed(node.func):
             continue
         target, problem = _import_target(node, meaning)
         if target is not None:
@@ -718,9 +753,70 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
 """
 
 
-def _call_chain(test) -> str:
+class Unkeyable(ValueError):
+    """A subtest part with no canonical, deterministic encoding: the case cannot be keyed."""
+
+
+def canonical(value, depth: int = 0):
+    """A JSON-able, type-tagged form of value that two values share only when they are equal and of the same exact
+    type: None, bool, int, float, complex, str, bytes, and tuples, lists, dicts, sets and frozensets of them (sets and
+    dicts in the order of their members' encodings). Every scalar inside must be a literal: ast.literal_eval of its
+    repr gives back an equal value of the same exact type (so no nan or infinity, whose reprs distinct values share).
+    Anything else (another type or a subclass, whatever its repr; an object whose repr is fixed or is its id; a cycle)
+    raises Unkeyable: never a key (GPT on b484f44, F2)."""
+    if depth > 32:
+        raise Unkeyable("nested too deep, or a cycle")
+    t = type(value)
+    if value is None:
+        return ["none"]
+    if t in (bool, int, float, complex, str, bytes):
+        try:
+            back = ast.literal_eval(repr(value))
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
+            raise Unkeyable(f"a {t.__name__} whose repr is not a literal: {type(e).__name__}") from None
+        if type(back) is not t or back != value:
+            raise Unkeyable(f"a {t.__name__} whose repr does not give it back")
+    if t is bool:
+        return ["bool", value]
+    if t is int:
+        return ["int", str(value)]
+    if t in (float, complex):
+        return [t.__name__, repr(value)]
+    if t is str:
+        return ["str", value]
+    if t is bytes:
+        return ["bytes", value.hex()]
+    if t in (tuple, list):
+        return [t.__name__, [canonical(v, depth + 1) for v in value]]
+    if t in (set, frozenset):
+        return [t.__name__, sorted((canonical(v, depth + 1) for v in value), key=_dumps)]
+    if t is dict:
+        return ["dict", sorted(([canonical(k, depth + 1), canonical(v, depth + 1)] for k, v in value.items()),
+                               key=_dumps)]
+    raise Unkeyable(f"a {t.__module__}.{t.__qualname__} value has no canonical form")
+
+
+def _dumps(value) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+NO_MSG = ["no-msg"]  # a subTest given no message (never the encoding of a value: those are tagged by type)
+
+
+def case_level(chain, msg, params: dict) -> str:
+    """One level of a case key: " @" and a JSON object {"at": the call chain as [[path, line], ...] (None when it
+    does not reach the test method), "msg": canonical(msg) or NO_MSG, "params": [[key, canonical(value)], ...] in key
+    order}, encoded with ASCII escapes, sorted keys and no spaces. A JSON value ends where its own syntax says, so the
+    levels after a test id (which holds no whitespace) decode one way only: the key is injective, and a level's text
+    can never forge another level, a parent or a separator. Raises Unkeyable for a message or param that has no
+    canonical form (GPT on b484f44, F2)."""
+    return " @" + _dumps({"at": chain, "msg": NO_MSG if msg is None else canonical(msg),
+                          "params": [[k, canonical(v)] for k, v in sorted(params.items())]})
+
+
+def _call_chain(test):
     """The call sites from test's own test method down to the subTest call, outermost first, each as
-    "<path relative to the tree>:<line>" (an absolute path outside it); "?" when the stack does not reach the test
+    [path relative to the tree (an absolute path outside it), line]; None when the stack does not reach the test
     method. The harness's own frames and contextlib's are not call sites."""
     sites, frame = [], sys._getframe(2)
     while frame is not None:
@@ -731,31 +827,32 @@ def _call_chain(test) -> str:
                 where = path.resolve().relative_to(ROOT.resolve()).as_posix()
             except ValueError:
                 where = str(path)
-            sites.append(f"{where}:{frame.f_lineno}")
+            sites.append([where, frame.f_lineno])
             if code.co_name == test._testMethodName and frame.f_locals.get("self") is test:
-                return " > ".join(reversed(sites))
+                return sites[::-1]
         frame = frame.f_back
-    return "?"
+    return None
 
 
 def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     """Run the named tests (full unittest ids; all, if none) of FILES in this tree: per-case results and, with
     trace_dir, the acts each case executed. Writes out (JSON).
 
-    A case is a test, keyed by its full unittest id (module, class, method), or one subTest of it, keyed by its
-    parent's key (the test's, or the enclosing subtest's: the whole stack of active subtests, outermost first) and
-    " @<chain> <description>": the chain is every call site from the test method down to the subTest call (each
-    "<path relative to the tree>:<line>", outermost first, joined by " > "), the description its message and params,
-    so a row a shared helper opens is told apart by where the test called the helper, two helper files with one name
-    by their paths, and a child row by the parent row it opened under (GPT on 4298e71, F2). Chain and
-    description are the same in the baseline and in a mutant (a mutation keeps every line where it was), so a case is
-    matched across the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4; on
-    eb84b1a, F3; on ccac7d5, F2). A case the mutant never ran is missing (HARNESS). One chain giving one description
-    twice under one parent is an ambiguous case, an error, and so is a subTest whose chain does not reach its test
-    method (opened from another thread, say) or whose description holds " @", the separator of the key's levels. The
-    trace and the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a tab or
-    a newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all errors of
-    that case, never a result."""
+    A case is a test, keyed by its full unittest id (module, class, method; one holding whitespace is an error), or
+    one subTest of it, keyed by its parent's key (the test's, or the enclosing subtest's: the whole stack of active
+    subtests, outermost first) and case_level(): its call chain from the test method down to the subTest call (each
+    site a path relative to the tree and a line), its raw message and its own params, as structured JSON, never as
+    unittest's display text, which two different rows can share (GPT on b484f44, F2). So a row a shared helper opens
+    is told apart by where the test called the helper, two helper files with one name by their paths, a child row by
+    the parent row it opened under (GPT on 4298e71, F2), and rows whose params display alike by their params. Chain,
+    message and params are the same in the baseline and in a mutant (a mutation keeps every line where it was), so a
+    case is matched across the two runs by what it is, never by how many subtests ran before it (GPT on 62999b9, F4;
+    on eb84b1a, F3; on ccac7d5, F2). A case the mutant never ran is missing (HARNESS). One chain giving one message and
+    params twice under one parent is an ambiguous case, an error, and so is a subTest whose chain does not reach its
+    test method (opened from another thread, say) or whose message or params have no canonical form. The trace and
+    the result use the same key, carried on the subtest itself. A key recorded twice, a key holding a tab or a
+    newline, a subtest whose key is unknown, a test id loaded twice and a named test not found are all errors of that
+    case, never a result."""
     import unittest
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
@@ -767,8 +864,6 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
             broken.setdefault(key, "duplicate result records for one case")
         if "\t" in key or "\n" in key:
             broken.setdefault(key, "a case key holding a tab or a newline")
-        if " @? " in key:
-            broken.setdefault(key, "a subtest whose call chain does not reach its test method")
         results[key] = value
 
     def key_of(test):
@@ -789,11 +884,17 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     def subTest(self, msg=unittest.case._subtest_msg_sentinel, **params):
         with original_subtest(self, msg, **params):
             previous = _CASE[0]  # the case open around this subtest: the test, or its enclosing subtest
-            description = self._subtest._subDescription()
-            self._subtest._fault_case = f"{previous} @{_call_chain(self)} {description}"
-            if " @" in description:  # the key's own level separator: the levels could not be told apart
-                self._subtest._fault_case += " @? (a description holding ' @')"
-            set_case(self._subtest._fault_case)
+            chain = _call_chain(self)
+            given = None if msg is unittest.case._subtest_msg_sentinel else msg
+            try:
+                key = previous + case_level(chain, given, params)
+                if chain is None:
+                    broken.setdefault(key, "a subtest whose call chain does not reach its test method")
+            except Unkeyable as e:  # no key that could match this row, and only it, in another run
+                key = previous + " @" + _dumps({"at": chain, "unkeyable": True})  # no row's level has this shape
+                broken.setdefault(key, f"a subtest whose message or params cannot be keyed: {e}")
+            self._subtest._fault_case = key
+            set_case(key)
             try:
                 yield
             finally:
@@ -848,6 +949,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
         for t in _flatten(unittest.defaultTestLoader.loadTestsFromModule(module)):
             if t.id() in loaded:
                 broken.setdefault(t.id(), "a test id loaded twice")
+            if any(c.isspace() for c in t.id()):  # a case key's levels begin at " @": a test id must hold no space
+                broken.setdefault(t.id(), "a test id holding whitespace")
             loaded.add(t.id())
             if not names or t.id() in names:
                 suite.addTest(t)
