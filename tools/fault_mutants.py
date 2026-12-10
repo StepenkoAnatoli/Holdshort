@@ -760,20 +760,26 @@ class Unkeyable(ValueError):
 def canonical(value, depth: int = 0):
     """A JSON-able, type-tagged form of value that two values share only when they are equal and of the same exact
     type: None, bool, int, float, complex, str, bytes, and tuples, lists, dicts, sets and frozensets of them (sets and
-    dicts in the order of their members' encodings). Anything else (a subclass, an object whose repr is its id, a
-    cycle) raises Unkeyable: never a key (GPT on b484f44, F2)."""
+    dicts in the order of their members' encodings). Every scalar inside must be a literal: ast.literal_eval of its
+    repr gives back an equal value of the same exact type (so no nan or infinity, whose reprs distinct values share).
+    Anything else (another type or a subclass, whatever its repr; an object whose repr is fixed or is its id; a cycle)
+    raises Unkeyable: never a key (GPT on b484f44, F2)."""
     if depth > 32:
         raise Unkeyable("nested too deep, or a cycle")
     t = type(value)
     if value is None:
         return ["none"]
+    if t in (bool, int, float, complex, str, bytes):
+        try:
+            back = ast.literal_eval(repr(value))
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
+            raise Unkeyable(f"a {t.__name__} whose repr is not a literal: {type(e).__name__}") from None
+        if type(back) is not t or back != value:
+            raise Unkeyable(f"a {t.__name__} whose repr does not give it back")
     if t is bool:
         return ["bool", value]
     if t is int:
-        try:
-            return ["int", str(value)]
-        except ValueError as e:  # over the int-to-str digit limit
-            raise Unkeyable(str(e)) from None
+        return ["int", str(value)]
     if t in (float, complex):
         return [t.__name__, repr(value)]
     if t is str:

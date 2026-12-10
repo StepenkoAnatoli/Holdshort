@@ -265,6 +265,38 @@ class T(unittest.TestCase):
             self.assertTrue(State.flag)
 '''
 
+# The coordinator's addendum: two objects of a class whose __repr__ is fixed share every display text; such a value
+# is no literal, so the case is an error, never a key.
+SHARED_REPR = '''
+import unittest
+
+
+class State:
+    flag = False
+
+
+class Same:
+    def __init__(self, n):
+        self.n = n
+
+    def __repr__(self):
+        return "1"
+
+
+def arm():
+    State.flag = True  # site fx/flag act
+
+
+class T(unittest.TestCase):
+    def test_one(self):
+        arm()
+        with self.subTest(v=Same(1) if State.flag else Same(2)):
+            if State.flag:
+                arm()
+            else:
+                self.fail("other row")
+'''
+
 # A test id holding whitespace: the case key's levels begin at " @", so such an id is an error, never a result.
 SPACED_ID = '''
 import unittest
@@ -936,6 +968,16 @@ class CaseKeys(unittest.TestCase):
         self.assertNotIn("RED\tfx/flag", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
+    def test_two_values_sharing_a_repr_are_an_error_never_a_key(self):
+        tree = Tree({"fx_shared_repr.py": SHARED_REPR})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        self.assertRegex(p.stdout, r"\terror\ta subtest whose message or params cannot be keyed: a "
+                                   r"tools\.fx_shared_repr\.Same value has no canonical form", p.stdout + p.stderr)
+        self.assertEqual(rows(p.stdout).get("fx/flag", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
+        self.assertNotIn("RED\tfx/flag", p.stdout)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
     def test_a_test_id_holding_whitespace_is_an_error(self):
         tree = Tree({"fx_spaced.py": SPACED_ID})
         self.addCleanup(tree.close)
@@ -977,8 +1019,10 @@ class CaseKeys(unittest.TestCase):
             test, decoded = decode(key)
             self.assertEqual((test, len(decoded), decoded[0]["at"]), ("t.T.test_one", 1, chain))
         self.assertEqual(len(decode(nested)[1]), 2)
+        fixed = type("Fixed", (), {"__repr__": lambda self: "1"})
         for value in (object(), Path("x"), type("Int", (int,), {})(1), type("Real", (float,), {})(1.0),
-                      unittest.TestCase):
+                      unittest.TestCase, fixed(), [fixed()], {"k": fixed()}, float("nan"), float("inf"),
+                      -float("inf"), complex(float("nan"), 0), (1, float("nan")), {float("inf")}):
             with self.assertRaises(tool.Unkeyable, msg=repr(value)):
                 tool.case_level(here, None, {"v": value})
         loop = []
