@@ -772,6 +772,112 @@ def watched_matrix(table) -> str:
     return "\n".join(head + body) + "\n"
 
 
+# GPT on cc3d645, F1, exactly: the watched file's path given to the loader through a local variable, beside the
+# direct literal it already refused; and the same through the followed alias, each with a watched and an unrelated
+# path. Never run: the inventory judges it.
+LOADER_LOCATIONS = '''
+import importlib.util
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_direct_literal(self):
+        spec = importlib.util.spec_from_file_location("m", "/usr/lib/python3/unittest/mock.py")  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_direct_variable(self):
+        path = "/usr/lib/python3/unittest/mock.py"
+        spec = importlib.util.spec_from_file_location("m", path)  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_direct_unrelated(self):
+        path = "/usr/lib/python3/json/decoder.py"
+        spec = importlib.util.spec_from_file_location("m", path)
+        self.assertIsNotNone(spec)
+
+    def test_alias_variable(self):
+        load = importlib.util.spec_from_file_location
+        path = "/usr/lib/python3/unittest/mock.py"
+        spec = load("m", path)  # EXPECT
+        self.assertIsNotNone(spec)
+
+    def test_alias_unrelated(self):
+        load = importlib.util.spec_from_file_location
+        path = "/usr/lib/python3/json/decoder.py"
+        spec = load("m", path)
+        self.assertIsNotNone(spec)
+'''
+
+# Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
+# value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
+JUDGED = {
+    "import": ('{f}({v})', ["unittest.mock", "json.decoder"], False),
+    "pkgutil.resolve_name": ('{f}({v})', ["unittest.mock:patch", "json:loads"], False),
+    "file-loader": ('{f}("m", {v})', ["/usr/lib/python3/unittest/mock.py", "/usr/lib/python3/json/decoder.py"], True),
+    "getattr": ('{f}(Holder, {v})', ["__setattr__", "__dict__", "now"], False),
+    "namespace-key": ('vars(Holder)[{v}]', ["setattr", "now"], False),
+    "namespace-get": ('vars(Holder).get({v})', ["setattr", "now"], False),
+}
+
+
+def judge_matrix(table) -> str:
+    """A fixture driving every judge with each form of value: a literal, a local, a module constant, "+", an
+    f-string, os.path.join and a pathlib path (paths only), a parameter every call resolves, and a parameter of a
+    helper that escapes (unresolvable); each with a watched and an unrelated target; through the direct call, a name
+    imported under another name, and each followed alias. Lines marked EXPECT must be problems, and no others: a
+    watched target is one, an unrelated one is not, an unresolvable value always is."""
+    head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
+            "import pathlib", "import pkgutil", "import unittest", "", "", "class Holder:", "    now = 1", ""]
+    body = ["", "class T(unittest.TestCase):"]
+    rows = []
+    for kind in ("import", "file-loader", "getattr"):
+        spec = table[kind]
+        for member in sorted(spec["members"]):
+            judge = JUDGED["pkgutil.resolve_name" if member == "pkgutil.resolve_name" else kind]
+            forms = ["direct"] + (["imported", "alias"] if spec["alias"] == "follow" else [])
+            rows += [(member, form, judge) for form in forms]
+    rows += [(None, "direct", JUDGED["namespace-key"]), (None, "direct", JUDGED["namespace-get"])]
+    n = 0
+    for member, form, (call, targets, is_path) in rows:
+        prefix, _, last = (member or "").rpartition(".")
+        for t, target in enumerate(targets):
+            watched = t < len(targets) - 1
+            values = ["literal", "local", "constant", "concat", "fstring"] + (["join", "pathlib"] if is_path else [])
+            for value in values + ["param", "escaped"]:
+                n += 1
+                callee = member
+                if form == "imported":
+                    head.append(f"from {prefix or 'builtins'} import {last} as imported_{n}")
+                    callee = f"imported_{n}"
+                elif form == "alias":
+                    head.append(f"alias_{n} = {member}")
+                    callee = f"alias_{n}"
+                k = len(target) // 2
+                expr = {"literal": repr(target), "local": "v", "constant": f"C_{n}",
+                        "concat": f"{target[:k]!r} + {target[k:]!r}", "fstring": f'f"{{A_{n}}}{{B_{n}}}"',
+                        "join": f"os.path.join({os.path.dirname(target)!r}, {os.path.basename(target)!r})",
+                        "pathlib": f"str(pathlib.Path({os.path.dirname(target)!r}) / {os.path.basename(target)!r})",
+                        "param": "p", "escaped": "p"}[value]
+                line = call.replace("{f}", callee or "").replace("{v}", expr)
+                mark = "  # EXPECT" if watched or value == "escaped" else ""
+                if value == "constant":
+                    head.append(f"C_{n} = {target!r}")
+                if value == "fstring":
+                    head += [f"A_{n} = {target[:k]!r}", f"B_{n} = {target[k:]!r}"]
+                if value in ("param", "escaped"):
+                    head += ["", "", f"def helper_{n}(p):", f"    return {line}{mark}", ""]
+                    if value == "escaped":
+                        head.append(f"ESCAPED_{n} = [helper_{n}]")
+                    body += [f"    def test_{n}(self):  # {member or 'vars'} {form} {value} {target}",
+                             f"        self.assertTrue(helper_{n}({target!r}))", ""]
+                    continue
+                body += [f"    def test_{n}(self):  # {member or 'vars'} {form} {value} {target}"]
+                if value == "local":
+                    body.append(f"        v = {target!r}")
+                body += [f"        found = {line}{mark}", "        self.assertTrue(found)", ""]
+    return "\n".join(head + body) + "\n"
+
+
 class Tree:
     def __init__(self, suites: dict[str, str]):
         self.dir = Path(tempfile.mkdtemp(prefix="fault-mutants-fixture-"))
@@ -1146,6 +1252,31 @@ class Inventory(unittest.TestCase):
         self.assertEqual(missing, [], "\n".join(text[n - 1] for n in missing))
         self.assertEqual(sorted(got - expected), [], p.stdout)
         self.assertEqual(p.returncode, 1)
+
+    def test_a_loader_location_is_resolved_or_refused(self):
+        tree = Tree({"fx_loader_locations.py": LOADER_LOCATIONS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_loader_locations.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_every_judge_classifies_every_form_of_value_or_refuses_it(self):
+        tool = load_tool()
+        self.assertEqual({"import", "file-loader", "getattr", "namespace"} - set(tool.WATCHED_CALLABLES), set())
+        source = judge_matrix(tool.WATCHED_CALLABLES)
+        tree = Tree({"fx_judges.py": source})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_judges.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        missing, extra = sorted(expected - got), sorted(got - expected)
+        self.assertEqual(missing, [], "\n".join(f"{n}: {text[n - 1].strip()}" for n in missing))
+        self.assertEqual(extra, [], "\n".join(line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")
+                                               and int(line.split(":")[1]) in extra))
+        self.assertGreater(len(expected), 200)  # the matrix is not empty: 250 problem lines as written
 
     def test_the_host_suites_inventory_is_complete(self):
         p = subprocess.run([sys.executable, str(TOOL), "--inventory"], cwd=TOOLS.parent, capture_output=True,

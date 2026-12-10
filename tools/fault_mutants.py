@@ -46,6 +46,7 @@ import contextlib
 import functools
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -53,7 +54,7 @@ import sys
 import tempfile
 import threading
 import traceback
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ("tools/test_grok_host.py", "tools/test_host_watchdog.py")
@@ -162,13 +163,23 @@ def _with_alternatives(file, first, last, ident, kind, removal):
 
 def scripts(text: str, tree: ast.AST):
     """[(first line, last line, code)]: every string in the file that is Python code a test writes out and runs (a
-    scripted child or parent), its f-string placeholders replaced by a constant so it parses."""
+    scripted child or parent), its f-string placeholders replaced by a constant so it parses: the k-th by the string
+    PLACEHOLDER % k, which only Resolver reads (as the outer file's value of that placeholder, or as unresolvable). The
+    script's tree keeps the placeholders' own nodes (fm_placeholders)."""
     out = []
     for node in ast.walk(tree):
+        held = []
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             code = node.value
         elif isinstance(node, ast.JoinedStr):
-            code = "".join(v.value if isinstance(v, ast.Constant) else "'X'" for v in node.values)
+            parts = []
+            for v in node.values:
+                if isinstance(v, ast.Constant):
+                    parts.append(v.value)
+                else:
+                    parts.append(repr(PLACEHOLDER % len(held)))
+                    held.append(v)
+            code = "".join(parts)
         else:
             continue
         if node.end_lineno - node.lineno < 3 or "import " not in code:
@@ -178,6 +189,7 @@ def scripts(text: str, tree: ast.AST):
         except SyntaxError:
             continue
         if any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in stree.body):
+            stree.fm_placeholders = held
             out.append((node.lineno, node.end_lineno, code, stree))
     return out
 
@@ -282,6 +294,241 @@ class Names:
         return None
 
 
+PLACEHOLDER = "__fault_mutants_placeholder_%d__"
+_PLACEHOLDER = re.compile(r"__fault_mutants_placeholder_(\d+)__")
+FAKE_ROOT = "/__repo__"  # a test file's __file__, as the resolver sees it: its path under a root no checkout shares
+PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PosixPath"}
+PATH_FUNCS = {"os.path.join": posixpath.join, "posixpath.join": posixpath.join, "os.path.dirname": posixpath.dirname,
+              "posixpath.dirname": posixpath.dirname, "os.path.basename": posixpath.basename,
+              "posixpath.basename": posixpath.basename, "os.path.normpath": posixpath.normpath,
+              "posixpath.normpath": posixpath.normpath}
+MAX_VALUES = 64
+
+
+class Resolver:
+    """The values a judge reads (an import's name and package, a loader's location, a namespace key, a getattr name),
+    resolved statically to the set of strings each can be, or None when the inventory cannot tell: then the judge
+    reports a problem. No judge returns on a value it did not classify (GPT on cc3d645, F1).
+
+    Resolved: a string constant; an f-string, "+" and "/" of resolved parts; str(), os.fspath(), pathlib paths and their
+    parent, parents[k], name, joinpath(), resolve() and absolute() (of an absolute path), os.path.join, dirname,
+    basename and normpath; __file__ (in a test file: its path under FAKE_ROOT; unknown in a script); a name bound
+    once in its scope by a plain assignment, or by unpacking a tuple display of the same length (a function's local,
+    a class body's, the module's; never one a function declares global or nonlocal); a parameter of a plain function
+    (not a method, a lambda or a decorated one) whose name is only ever called, never used as a value, each call
+    giving it (or its default) a resolved value; and, in a script a test writes out, a placeholder the outer file
+    resolves (an f-string field with !r). Anything else, including a constant holding a placeholder's text, is
+    unresolvable."""
+
+    def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
+                 placeholders: dict[int, frozenset | None] | None = None):
+        self.tree, self.parents, self.names, self.file = tree, parents, names, file
+        self.placeholders = placeholders or {}
+
+    def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        if expr is None or depth > 40:
+            return None
+        out = self._value(expr, depth + 1)
+        return out if out is None or len(out) <= MAX_VALUES else None
+
+    def _product(self, parts, depth, join):
+        sets = [self.value(x, depth) for x in parts]
+        if any(v is None for v in sets):
+            return None
+        out = {""}
+        for k, values in enumerate(sets):
+            out = {join(a, b) if k else b for a in out for b in values}
+            if len(out) > MAX_VALUES:
+                return None
+        return frozenset(out)
+
+    def _value(self, expr, depth):
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            whole = _PLACEHOLDER.fullmatch(expr.value)
+            if whole:
+                return self.placeholders.get(int(whole.group(1)))
+            return None if _PLACEHOLDER.search(expr.value) else frozenset({expr.value})
+        if isinstance(expr, ast.JoinedStr):
+            out = {""}
+            for part in expr.values:
+                if isinstance(part, ast.Constant):
+                    if _PLACEHOLDER.search(part.value):
+                        return None
+                    values = {part.value}
+                else:
+                    inner = self.value(part.value, depth)
+                    if inner is None or part.format_spec is not None:
+                        return None
+                    convert = {-1: str, 115: str, 114: repr, 97: ascii}.get(part.conversion)
+                    if convert is None:
+                        return None
+                    values = {convert(v) for v in inner}
+                out = {a + b for a in out for b in values}
+                if len(out) > MAX_VALUES:
+                    return None
+            return frozenset(out)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self._product([expr.left, expr.right], depth, lambda a, b: a + b)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            return self._product([expr.left, expr.right], depth, lambda a, b: str(PurePosixPath(a) / b))
+        if isinstance(expr, ast.Name):
+            if expr.id == "__file__":
+                return frozenset({self.file}) if self.file else None
+            return self._name(expr, depth)
+        if isinstance(expr, ast.Attribute) and expr.attr in ("parent", "name", "stem"):
+            inner = self.value(expr.value, depth)
+            return None if inner is None else frozenset(str(getattr(PurePosixPath(v), expr.attr)) for v in inner)
+        if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents"
+                and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int):
+            inner = self.value(expr.value.value, depth)
+            try:
+                return None if inner is None else frozenset(str(PurePosixPath(v).parents[expr.slice.value])
+                                                            for v in inner)
+            except IndexError:
+                return None
+        if isinstance(expr, ast.Call):
+            return self._call(expr, depth)
+        return None
+
+    def _call(self, call, depth):
+        if call.keywords or any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        meaning = self.names.resolve(call.func)
+        if meaning in ("str", "os.fspath") and len(call.args) == 1 and not self._bound(call.func):
+            return self.value(call.args[0], depth)
+        if meaning in PATH_TYPES and call.args:
+            return self._product(call.args, depth, lambda a, b: str(PurePosixPath(a) / b))
+        if meaning in PATH_FUNCS and call.args:
+            fn = PATH_FUNCS[meaning]
+            if fn is posixpath.join:
+                return self._product(call.args, depth, posixpath.join)
+            if len(call.args) != 1:
+                return None
+            inner = self.value(call.args[0], depth)
+            return None if inner is None else frozenset(fn(v) for v in inner)
+        if isinstance(call.func, ast.Attribute) and call.func.attr in ("resolve", "absolute", "joinpath"):
+            base = self.value(call.func.value, depth)
+            if base is None:
+                return None
+            if call.func.attr in ("resolve", "absolute") and not call.args:
+                return frozenset(posixpath.normpath(v) for v in base) if all(v.startswith("/") for v in base) \
+                    else None
+            if call.func.attr == "joinpath" and call.args:
+                rest = self._product(call.args, depth, lambda a, b: str(PurePosixPath(a) / b))
+                return None if rest is None else frozenset(str(PurePosixPath(a) / b) for a in base for b in rest)
+        return None
+
+    def _bound(self, node: ast.Name) -> bool:
+        """A builtin's name rebound anywhere in the module: not the builtin."""
+        return isinstance(node, ast.Name) and bool(_bindings(self.tree, node.id, whole=True))
+
+    def _scopes(self, node):
+        """The scopes a name at node is looked up in, innermost first: enclosing functions, the class body it is
+        directly in (a class body is no scope for the functions inside it), the module."""
+        out, p, first = [], self.parents.get(id(node)), True
+        while p is not None:
+            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                out.append(p)
+                first = False
+            elif isinstance(p, ast.ClassDef) and first:
+                out.append(p)
+                first = False
+            p = self.parents.get(id(p))
+        return out + [self.tree]
+
+    def _name(self, node: ast.Name, depth):
+        name = node.id
+        if any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(self.tree)):
+            return None
+        for scope in self._scopes(node):
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                a = scope.args
+                if name in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
+                    return self._param(scope, name, depth)
+            found = _bindings(scope, name)
+            if found:
+                if len(found) != 1:
+                    return None
+                target = found[0]
+                stmt = self.parents.get(id(target))
+                if (isinstance(stmt, ast.Assign) and stmt.targets == [target]) or (
+                        isinstance(stmt, ast.AnnAssign) and stmt.target is target and stmt.value is not None):
+                    return self.value(stmt.value, depth)
+                whole = self.parents.get(id(stmt))
+                if (isinstance(stmt, ast.Tuple) and isinstance(whole, ast.Assign) and whole.targets == [stmt]
+                        and isinstance(whole.value, ast.Tuple) and len(whole.value.elts) == len(stmt.elts)
+                        and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
+                    return self.value(whole.value.elts[stmt.elts.index(target)], depth)
+                return None  # a loop, with, import, def or any other binding: its value is not a constant
+        return None
+
+    def _param(self, fn, name, depth):
+        a = fn.args
+        if (isinstance(fn, ast.Lambda) or fn.decorator_list or isinstance(self.parents.get(id(fn)), ast.ClassDef)
+                or name in {x.arg for x in [a.vararg, a.kwarg] if x}):
+            return None
+        positional = [x.arg for x in a.posonlyargs + a.args]
+        index = positional.index(name) if name in positional else None
+        defaults = dict(zip(positional[len(positional) - len(a.defaults):], a.defaults))
+        defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        scope = next((s for s in self._scopes(fn)), self.tree)
+        if _bindings(scope, fn.name) != [fn]:
+            return None
+        calls = []
+        for n in ast.walk(self.tree):
+            if isinstance(n, ast.Name) and n.id == fn.name and isinstance(n.ctx, ast.Load):
+                call = self.parents.get(id(n))
+                if not (isinstance(call, ast.Call) and call.func is n):
+                    return None  # the function used as a value: its callers are unknown
+                calls.append(call)
+        if not calls:
+            return None
+        out = set()
+        for call in calls:
+            if any(isinstance(x, ast.Starred) for x in call.args) or any(k.arg is None for k in call.keywords):
+                return None
+            given = call.args[index] if index is not None and index < len(call.args) else next(
+                (k.value for k in call.keywords if k.arg == name), defaults.get(name))
+            values = self.value(given, depth)
+            if values is None:
+                return None
+            out |= values
+        return frozenset(out)
+
+
+def _bindings(scope: ast.AST, name: str, whole: bool = False) -> list[ast.AST]:
+    """Every node binding name directly in scope (not inside a nested function, lambda or class, whose own name is a
+    binding; anywhere, with whole): an assignment, deletion, loop, with or walrus target, an import, a def or class,
+    an except or match name. A comprehension's target counts too."""
+    out, todo = [], list(ast.iter_child_nodes(scope))
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                out.append(node)
+            if not whole:  # what the enclosing scope evaluates: decorators, defaults, bases
+                todo += node.decorator_list + (node.bases + [k.value for k in node.keywords]
+                                               if isinstance(node, ast.ClassDef) else
+                                               [d for d in node.args.defaults + node.args.kw_defaults if d])
+                continue
+        if isinstance(node, ast.Lambda) and not whole:
+            continue
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+            out.append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            out += [node for x in node.names if (x.asname or x.name.split(".")[0]) == name]
+        elif isinstance(node, ast.ExceptHandler) and node.name == name:
+            out.append(node)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
+            out.append(node)
+        elif isinstance(node, ast.MatchMapping) and node.rest == name:
+            out.append(node)
+        elif whole and isinstance(node, ast.arg) and node.arg == name:
+            out.append(node)
+        todo += list(ast.iter_child_nodes(node))
+    return out
+
+
 def _methods(tree: ast.AST) -> set[int]:
     """ids of the functions defined directly in a class body: there self and cls are objects of a test's own class."""
     return {id(f) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for f in c.body
@@ -296,7 +543,7 @@ def _parents(tree: ast.AST) -> dict[int, ast.AST]:
     return out
 
 
-def _is_namespace(expr: ast.AST, names: Names) -> bool:
+def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None) -> bool:
     """An object whose items are attributes or modules: x.__dict__, vars(...), globals(), locals(), getattr(x,
     "__dict__"), sys.modules, builtins' (the builtins resolved through the module's imports, under any alias)."""
     if isinstance(expr, ast.Attribute) and expr.attr in ("__dict__", "__builtins__"):
@@ -305,9 +552,11 @@ def _is_namespace(expr: ast.AST, names: Names) -> bool:
         meaning = names.resolve(expr.func)
         if watched_kind(meaning) == "namespace":
             return True
-        if (watched_kind(meaning) == "getattr" and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
-                and expr.args[1].value in ("__dict__", "__builtins__")):
-            return True
+        if watched_kind(meaning) == "getattr" and len(expr.args) >= 2:
+            attr = (resolver.value(expr.args[1]) if resolver else
+                    frozenset({expr.args[1].value}) if isinstance(expr.args[1], ast.Constant) else None)
+            if attr and attr & {"__dict__", "__builtins__"}:
+                return True
     return names.resolve(expr) in ("sys.modules", "builtins.__dict__")
 
 
@@ -331,32 +580,43 @@ def _call_arg(call: ast.Call, position: int, keyword: str):
     return next((k.value for k in call.keywords if k.arg == keyword), None)
 
 
-def _import_target(call: ast.Call, meaning: str) -> tuple[str | None, str | None]:
-    """(the module name an import call imports, None), resolved as importlib resolves it: a relative name against
-    its package (given as a keyword or positionally, as constants), __import__ only at level 0; or (None, "dynamic")
-    when the name itself is not a constant; or (None, why the inventory cannot resolve it). GPT on 4298e71, F1."""
+def _watched_file(location: str) -> bool:
+    """A file location inside a watched package: some tail of its path, without the suffix, names a watched module."""
+    parts = PurePosixPath(location).with_suffix("").parts if location else ()
+    return any(_watched_module(".".join(parts[k:])) for k in range(len(parts)))
+
+
+def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[frozenset | None, str | None]:
+    """(every module name an import call can import, None), resolved as importlib resolves it: the name (and a
+    relative name's package, given as a keyword or positionally) by resolver, a relative name against each package,
+    __import__ only at level 0; or (None, "dynamic") when the name cannot be resolved; or (None, why the inventory
+    cannot resolve it). GPT on 4298e71, F1; on cc3d645, F1."""
     if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
         return None, "its arguments are unpacked"
-    name = _call_arg(call, 0, "name")
-    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+    names = resolver.value(_call_arg(call, 0, "name"))
+    if names is None:
         return None, "dynamic"
     if meaning == "pkgutil.resolve_name":  # "pkg.mod:obj", or a dotted path whose prefix is the module
-        return name.value.partition(":")[0], None
+        return frozenset(n.partition(":")[0] for n in names), None
     if meaning in ("importlib.import_module", "importlib.util.find_spec"):
-        if not name.value.startswith("."):
-            return name.value, None
-        package = _call_arg(call, 1, "package")
-        if not (isinstance(package, ast.Constant) and isinstance(package.value, str)):
-            return None, f"the relative name {name.value!r} with no package the inventory can read"
+        if not any(n.startswith(".") for n in names):
+            return names, None
+        packages = resolver.value(_call_arg(call, 1, "package"))
+        if packages is None:
+            return None, f"a relative name in {sorted(names)} with no package the inventory can resolve"
         import importlib.util
-        try:
-            return importlib.util.resolve_name(name.value, package.value), None
-        except (ImportError, ValueError) as e:
-            return None, f"the relative name {name.value!r} in {package.value!r}: {e}"
+        out = set()
+        for n in names:
+            for package in (packages if n.startswith(".") else [None]):
+                try:
+                    out.add(importlib.util.resolve_name(n, package) if package is not None else n)
+                except (ImportError, ValueError) as e:
+                    return None, f"the relative name {n!r} in {package!r}: {e}"
+        return frozenset(out), None
     level = _call_arg(call, 4, "level")  # __import__(name, globals, locals, fromlist, level)
     if level is not None and not (isinstance(level, ast.Constant) and level.value == 0):
         return None, f"__import__ at level {ast.unparse(level)}: relative to the caller's own package"
-    return name.value, None
+    return names, None
 
 
 def _watched_key(key: str, names: Names) -> bool:
@@ -365,15 +625,20 @@ def _watched_key(key: str, names: Names) -> bool:
     return _watched_module(key) or key in WATCHED_KEYS or _watched(names.resolve(ast.Name(key)))
 
 
-def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST]):
+def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
+               resolver: Resolver | None = None):
     """(node, line, what, replacement expressions) for every place in tree where a test takes control: a call of the
     patch API (any alias), of a rebinding builtin or of anything named like patching; an attribute bound or deleted
     (outside a method's own self or cls: any statement, loop or with target, at any level); an item of a namespace
     set, deleted or updated. Everything this cannot follow is an error, so nothing can take control unseen (GPT on
     62999b9, F2; on eb84b1a, F2): the patch API, a rebinding or namespace builtin, getattr, or a module holding them
     (unittest, unittest.mock, builtins, sys) used as a value (an alias by assignment, an argument, a stored value);
-    a namespace bound to a name or passed on, rather than read or changed in place."""
+    a namespace bound to a name or passed on, rather than read or changed in place. Every value a judge reads (an
+    import's name and package, a loader's location, a namespace key, a getattr name) is resolved by resolver and
+    classified as watched (an error), unrelated, or unresolvable (an error): no judge returns on a value it did not
+    classify (GPT on cc3d645, F1)."""
     out, errors = [], []
+    resolver = resolver or Resolver(tree, parents, names)
 
     def enclosing_function(node):
         p = parents.get(id(node))
@@ -411,13 +676,26 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                             node.args[lead:] + [k.value for k in node.keywords]))
             elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
+            elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
+                attrs = resolver.value(node.args[1]) if len(node.args) >= 2 and not node.keywords else None
+                fn = enclosing_function(node)
+                forwarding = (attrs is None and isinstance(fn, ast.FunctionDef) and fn.name == "__getattr__"
+                              and len(fn.args.args) == 2 and isinstance(node.args[1], ast.Name)
+                              and node.args[1].id == fn.args.args[1].arg
+                              and isinstance(parents.get(id(node)), ast.Return))
+                if attrs is None and not forwarding:
+                    errors.append((node.lineno, f"getattr by a name the inventory cannot resolve "
+                                                f"({ast.unparse(node)[:60]}): it could be a watched object"))
+                elif attrs and attrs & WATCHED_KEYS:
+                    errors.append((node.lineno, f"getattr of {sorted(attrs & WATCHED_KEYS)} returns a watched "
+                                                "object: the inventory cannot follow it"))
             elif meaning and meaning.startswith("unittest.mock.patch") and meaning not in NOT_A_REBINDING:
                 errors.append((node.lineno, f"an unrecognised form of the patch API: {ast.unparse(node.func)}"))
             elif PATCH_LIKE.search(last or ""):
                 out.append((node, node.lineno, "patch-like " + ast.unparse(node)[:80],
                             node.args + [k.value for k in node.keywords]))
             elif (isinstance(node.func, ast.Attribute) and node.func.attr in NAMESPACE_MUTATORS
-                  and _is_namespace(node.func.value, names)):
+                  and _is_namespace(node.func.value, names, resolver)):
                 out.append((node, node.lineno, "namespace " + ast.unparse(node)[:80],
                             node.args + [k.value for k in node.keywords]))
         elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
@@ -452,13 +730,13 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             out.append((node, node.lineno, ("delete " if isinstance(node.ctx, ast.Del) else "assign ")
                         + ast.unparse(node), [value] if value is not None else []))
         elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            if _is_namespace(node.value, names):
+            if _is_namespace(node.value, names, resolver):
                 stmt = parents.get(id(node))
                 value = stmt.value if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
                 out.append((node, node.lineno, "namespace " + ast.unparse(node),
                             [value] if value is not None else []))
     for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
-        if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names):
+        if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):
             continue
         if isinstance(node, ast.Call) and shadowed(node.func):
             continue
@@ -471,14 +749,13 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             read = parents[id(parent)]
             key = read.args[0] if read.args else None
         if read is not None:  # a namespace item is a value the inventory must know (GPT on ccac7d5, F1)
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                if _watched_key(key.value, names):
-                    errors.append((node.lineno, f"a namespace read of {key.value!r} returns a watched object: the "
-                                                "inventory cannot follow it"))
-                continue
-            if not _read_only_use(read, parents, names):
+            keys = resolver.value(key)
+            if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
-                                            f"({ast.unparse(read)[:60]}) escapes: it could be a watched object"))
+                                            f"({ast.unparse(read)[:60]}): it could be a watched object"))
+            elif any(_watched_key(k, names) for k in keys):
+                errors.append((node.lineno, f"a namespace read of {sorted(keys)} returns a watched object: the "
+                                            "inventory cannot follow it"))
             continue
         if isinstance(parent, (ast.Attribute, ast.Subscript)) and parent.value is node:
             continue  # its method (a mutator is a site above) or its item (set or deleted: a site above)
@@ -498,19 +775,26 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
         if kind == "file-loader" and not shadowed(node.func):
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                errors.append((node.lineno, "a load whose arguments are unpacked: the inventory cannot resolve it"))
+                continue
             location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
-            if (isinstance(location, ast.Constant) and isinstance(location.value, str)
-                    and any(_watched_module(".".join(Path(location.value).with_suffix("").parts[k:]))
-                            for k in range(len(Path(location.value).parts)))):
-                errors.append((node.lineno, f"a load of {location.value!r}, a watched module's file: the inventory "
-                                            "cannot follow it"))
+            places = resolver.value(location) if location is not None else frozenset()
+            if places is None:
+                errors.append((node.lineno, f"a load from a location the inventory cannot resolve "
+                                            f"({ast.unparse(location)[:60]}): it could be a watched module's file"))
+            elif any(_watched_file(v) for v in places):
+                watched = ", ".join(repr(v) for v in sorted(places) if _watched_file(v))
+                errors.append((node.lineno, f"a load of {watched}, a watched module's file: the inventory cannot "
+                                            "follow it"))
             continue
         if kind != "import" or shadowed(node.func):
             continue
-        target, problem = _import_target(node, meaning)
-        if target is not None:
-            if _watched_module(target):
-                errors.append((node.lineno, f"an import of {target!r} by call returns a watched module: the "
+        targets, problem = _import_target(node, meaning, resolver)
+        if targets is not None:
+            if any(_watched_module(t) for t in targets):
+                watched = ", ".join(repr(t) for t in sorted(targets) if _watched_module(t))
+                errors.append((node.lineno, f"an import of {watched} by call returns a watched module: the "
                                             "inventory cannot follow it"))
             continue
         if problem != "dynamic":
@@ -525,28 +809,27 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     return out, errors + names.errors
 
 
-def _read_only_use(expr: ast.AST, parents: dict[int, ast.AST], names: Names) -> bool:
-    """expr's value is only compared, or read by a builtin that returns a copy or a value: never bound, stored,
-    passed on or called through."""
-    parent = parents.get(id(expr))
-    if isinstance(parent, ast.Compare):
-        return True
-    return (isinstance(parent, ast.Call) and parent.func is not expr and any(a is expr for a in parent.args)
-            and names.resolve(parent.func) in NAMESPACE_READERS)
-
-
-def control_sites(text: str, tree: ast.AST) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+def control_sites(text: str, tree: ast.AST, rel: str | None = None) -> tuple[list[tuple[int, str]],
+                                                                             list[tuple[int, str]]]:
     """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
-    script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed."""
+    script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed.
+    rel, the file's path in the tree, is its __file__ to the resolver; a script's placeholders are resolved in the
+    file (an f-string field with !r is the string it gives; any other is unresolvable)."""
     sites, errors = [], []
-    found, errs = site_nodes(tree, Names(tree), _methods(tree), _parents(tree))
+    names, parents = Names(tree), _parents(tree)
+    outer = Resolver(tree, parents, names, file=f"{FAKE_ROOT}/{rel}" if rel else None)
+    found, errs = site_nodes(tree, names, _methods(tree), parents, outer)
     sites += [(n, what) for _, n, what, _ in found]
     errors += errs
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     for first, _, code, stree in scripts(text, tree):
-        found, errs = site_nodes(stree, Names(stree), _methods(stree), _parents(stree))
+        held = {k: outer.value(v.value) if v.conversion == 114 and v.format_spec is None else None
+                for k, v in enumerate(stree.fm_placeholders)}
+        snames, sparents = Names(stree), _parents(stree)
+        found, errs = site_nodes(stree, snames, _methods(stree), sparents, Resolver(stree, sparents, snames,
+                                                                                    placeholders=held))
         sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
         errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
     return sorted(set(sites)), sorted(set(errors))
@@ -661,7 +944,7 @@ def inventory():
             if a.kind == "composite" and not inner:
                 problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
         covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
-        sites, errors = control_sites(text, tree)
+        sites, errors = control_sites(text, tree, rel)
         problems += [f"{rel}:{n}: {e}" for n, e in errors]
         for n, what in sites:
             head = heads.get(n, (n, n))

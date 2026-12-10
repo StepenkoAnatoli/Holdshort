@@ -4729,8 +4729,8 @@ sys.exit(d.main(sys.argv[1:]))
     # The owner's acceptance matrix for the guard (2026-12-08): one ledger pair per row, cumulative counts from the
     # server's own log or the mock's, with the decision hash of each request.
 
-    CHILD_SCRIPT = """import importlib.util, os, signal, sys, time
-spec = importlib.util.spec_from_file_location("scripted_child", sys.argv[1])
+    CHILD_SCRIPT = f"""import importlib.util, os, signal, sys, time
+spec = importlib.util.spec_from_file_location("scripted_child", {str(DISPATCH)!r})
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 mode, rest = sys.argv[2], sys.argv[3:]
@@ -5077,8 +5077,8 @@ sys.exit(rc)
     # own; each row also checks the active task state, the used hashes and nonces, the outcome records and the
     # watchdog's classification.
 
-    PARENT_SCRIPT = """import importlib.util, os, signal, sys
-spec = importlib.util.spec_from_file_location("scripted_parent", sys.argv[1])
+    PARENT_SCRIPT = f"""import importlib.util, os, signal, sys
+spec = importlib.util.spec_from_file_location("scripted_parent", {str(DISPATCH)!r})
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 mode, rest = sys.argv[2], sys.argv[3:]
