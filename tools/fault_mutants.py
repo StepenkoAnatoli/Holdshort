@@ -770,9 +770,11 @@ def _call_arg(call: ast.Call, position: int, keyword: str):
 
 def _watched_file(location: str) -> bool:
     """A file location inside a watched package: some tail of its path, without the suffix, names a watched module,
-    under the POSIX or the Windows flavor (GPT on 5fdb3ed, F6)."""
+    under the POSIX or the Windows flavor (GPT on 5fdb3ed, F6). A path with no name ("", ".", "/") has no suffix to
+    drop (GPT on 5fdb3ed, F7: with_suffix raised on it)."""
     for flavor in (PurePosixPath, PureWindowsPath):
-        parts = flavor(location).with_suffix("").parts if location else ()
+        path = flavor(location)
+        parts = (path.with_suffix("") if path.name else path).parts
         if any(_watched_module(".".join(parts[k:])) for k in range(len(parts))):
             return True
     return False
@@ -822,6 +824,18 @@ def _watched_key(key: str, names: Names) -> bool:
 
 def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
                resolver: Resolver | None = None):
+    """_site_nodes, never raising: an exception while judging a node is an inventory error at that node's line, and
+    the file is not judged past it (GPT on 5fdb3ed, F7: an odd path crashed the whole inventory)."""
+    at = [None]
+    try:
+        return _site_nodes(tree, names, methods, parents, resolver, at)
+    except Exception as e:  # any failure to judge is the inventory's error, never a crash
+        return [], [(getattr(at[0], "lineno", 1), f"the inventory failed judging this code ({type(e).__name__}: "
+                                                   f"{e}); nothing after it in this file is judged")]
+
+
+def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
+                resolver: Resolver | None, at: list):
     """(node, line, what, replacement expressions) for every place in tree where a test takes control: a call of the
     patch API (any alias), of a rebinding builtin or of anything named like patching; an attribute bound or deleted
     (outside a method's own self or cls: any statement, loop or with target, at any level); an item of a namespace
@@ -865,6 +879,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         return fn is not None and id(fn) in methods
 
     for node in ast.walk(tree):
+        at[0] = node
         if isinstance(node, ast.Call):
             meaning = names.resolve(node.func)
             last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
@@ -945,6 +960,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 out.append((node, node.lineno, "namespace " + ast.unparse(node),
                             [value] if value is not None else []))
     for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
+        at[0] = node
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):
             continue
         if isinstance(node, ast.Call) and shadowed(node.func):
@@ -985,6 +1001,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         and len(n.args) >= 3 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
         and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")}
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
+        at[0] = node
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
         where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
@@ -1178,7 +1195,10 @@ def inventory():
             if a.kind == "composite" and not inner:
                 problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
         covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
-        sites, errors = control_sites(text, tree, rel)
+        try:
+            sites, errors = control_sites(text, tree, rel)
+        except Exception as e:  # the inventory reports what it cannot judge, never crashes
+            sites, errors = [], [(1, f"the inventory failed reading this file ({type(e).__name__}: {e})")]
         problems += [f"{rel}:{n}: {e}" for n, e in errors]
         for n, what in sites:
             head = heads.get(n, (n, n))

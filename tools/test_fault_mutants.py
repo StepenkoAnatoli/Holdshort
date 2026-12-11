@@ -1496,6 +1496,43 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F7, exactly: spec_from_file_location("m", str(Path(""))) crashed the inventory (with_suffix on a
+# path with no name). It is no watched file: no problem. Never run: the inventory judges it.
+NAMELESS_PATH = '''
+import importlib.util
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("m", str(Path("")))
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+# Odd constants in every judge's value, and in every path form the resolver computes (F7: the inventory never
+# crashes; whatever it cannot classify is a problem, never a traceback).
+ODD_VALUES = ["", ".", "..", "/", "\\", "\x00", "C:", "C:/", "//", "//s/share", "a/..", "./", "~", ".py", "a.", ":"]
+ODD_FORMS = ['importlib.import_module({v})', 'importlib.import_module(".x", {v})', '__import__({v})',
+             'pkgutil.resolve_name({v})', 'importlib.util.find_spec({v})', 'getattr(Path, {v})',
+             'held = sys.modules[{v}]', 'importlib.util.spec_from_file_location("m", {v})',
+             'importlib.machinery.SourceFileLoader("m", {v})', 'importlib.import_module(str(Path({v})))',
+             'importlib.util.spec_from_file_location("m", str(Path({v})))',
+             'importlib.util.spec_from_file_location("m", Path({v}).parent)',
+             'importlib.util.spec_from_file_location("m", Path({v}).parents[0])',
+             'importlib.util.spec_from_file_location("m", Path("a") / {v})',
+             'importlib.util.spec_from_file_location("m", Path({v}) / "x.py")']
+
+
+def odd_values_fixture():
+    lines = ["import importlib", "import importlib.machinery", "import importlib.util", "import pkgutil",
+             "import sys", "import unittest", "from pathlib import Path", ""]
+    lines += [form.format(v=repr(v)) for form in ODD_FORMS for v in ODD_VALUES]
+    lines += ["", "", "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
+    return "\n".join(lines)
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2238,6 +2275,33 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_path_with_no_name_is_judged_without_a_crash(self):
+        tree = Tree({"fx_nameless_path.py": NAMELESS_PATH})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertIn("acts; 0 inventory problems", p.stdout, p.stdout + p.stderr)
+
+    def test_the_inventory_never_crashes_on_an_odd_value_in_any_judge(self):
+        tree = Tree({"fx_odd_values.py": odd_values_fixture()})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"\d+ acts; \d+ inventory problems", p.stdout[-2000:] + p.stderr[-2000:])
+        self.assertNotIn("the inventory failed", p.stdout, p.stdout)
+
+    def test_an_exception_judging_a_node_is_an_inventory_error_at_its_line(self):
+        tool = load_tool()  # its own module: the judge replaced below is this copy's alone
+
+        def failing_judge(location):
+            raise RuntimeError("judge failed")
+        tool._watched_file = failing_judge
+        tree = tool.ast.parse('import importlib.util\n\nspec = importlib.util.spec_from_file_location("m", "a.py")\n')
+        sites, errors = tool.site_nodes(tree, tool.Names(tree), tool._methods(tree), tool._parents(tree))
+        self.assertEqual(sites, [])
+        self.assertEqual([line for line, _ in errors], [3], errors)
+        self.assertIn("the inventory failed judging this code (RuntimeError: judge failed)", errors[0][1])
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
