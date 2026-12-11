@@ -79,6 +79,15 @@ failure). Exit 0 only when ALL pass; nonzero reports which check failed first.
 Extra checks can be added to CHECKS; keep order cheap→expensive for fast
 feedback.
 
+Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
+content being committed, and passes the user's checkout with --local-state-root. The checks
+in LOCAL_STATE_ARGS audit local state git does not track (the live-fill sheet, the messages
+store), which that worktree does not hold. With the option, each of them runs twice: as
+always, on the checkout the gate runs in (where a tracked copy of that state is the
+committed one), and again on the named checkout. The option must name the top of a
+checkout of the same repository as the gate's own, or the gate fails before any check runs.
+Without it, each check reads the checkout the gate runs in, as before.
+
 Note: tools/check_clone_freshness.py itself is deliberately NOT a gate step —
 it can only answer with the remote reachable, and this gate must run offline
 (on every commit). Its hermetic test above is what joins this list; the
@@ -86,6 +95,7 @@ checker itself is the operator's runbook §0 precondition.
 """
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import subprocess
 import sys
@@ -122,6 +132,7 @@ CHECKS = [
     ("test_run_regression", [sys.executable, "tools/test_run_regression.py"]),
     ("test_install_hooks", [sys.executable, "tools/test_install_hooks.py"]),
     ("test_hook_wiring", [sys.executable, "tools/test_hook_wiring.py"]),
+    ("test_pre_commit_hook", [sys.executable, "tools/test_pre_commit_hook.py"]),
     ("test_strict_canary", [sys.executable, "tools/test_strict_canary.py"]),
     ("test_clone_freshness", [sys.executable, "tools/test_clone_freshness.py"]),
     ("live_fill_sheet_integrity", [sys.executable, "tools/live_fill_tally.py", "--mode", "gate"]),
@@ -179,6 +190,65 @@ CHECKS = [
 ]
 
 
+# The checks that audit local state git does not track, and the arguments that point a copy
+# of each at the checkout named by LOCAL_STATE_OPTION (passed by .githooks/pre-commit).
+LOCAL_STATE_OPTION = "--local-state-root"
+LOCAL_STATE_ARGS = {
+    "live_fill_sheet_integrity": lambda root: ["--sheet", str(root / "tools" / "live_fill_sheet.json")],
+    "message_schema": lambda root: ["--store", str(root / ".local" / "messages.db")],
+}
+
+
+def _git_path(cwd: Path, *args: str) -> Path | None:
+    """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there.
+
+    Git finds the repository from `cwd` alone: a GIT_DIR from the caller would name the same
+    repository for any directory. Only git's own line ending is taken off the output: a path
+    may end in spaces."""
+    env = {k: v for k, v in check_env().items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+    try:
+        done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
+                              capture_output=True, text=True, env=env, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = done.stdout[:-1] if done.stdout.endswith("\n") else done.stdout
+    return Path(out).resolve() if done.returncode == 0 and out else None
+
+
+def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
+    """The checkout named by LOCAL_STATE_OPTION, checked.
+
+    Raises ValueError unless `value` is an absolute path to the top of a checkout of the same
+    repository as `gate_checkout`: an unrelated directory holds no local state, and both
+    redirected checks would pass on it."""
+    root = Path(value)
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not an absolute path to a directory")
+    top = _git_path(root, "--show-toplevel")
+    if top is None or top != root.resolve():
+        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not the top of a git checkout")
+    theirs = _git_path(root, "--git-common-dir")
+    mine = _git_path(gate_checkout, "--git-common-dir")
+    if mine is None or theirs != mine:
+        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not a checkout of the repository "
+                         f"the gate runs in ({gate_checkout})")
+    return root
+
+
+def commands(root: Path | None = None) -> list:
+    """CHECKS; with a local-state checkout, each local-state check also runs on it, right after
+    the same check on the checkout the gate runs in."""
+    if root is None:
+        return list(CHECKS)
+    out = []
+    for name, cmd in CHECKS:
+        out.append((name, cmd))
+        if name in LOCAL_STATE_ARGS:
+            out.append((f"{name} (local state in {root})", cmd + LOCAL_STATE_ARGS[name](root)))
+    return out
+
+
 # Each check runs without config given on a git command line; see tools/git_env.py.
 _spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
 git_env = importlib.util.module_from_spec(_spec)
@@ -190,10 +260,23 @@ def check_env(environ=None) -> dict:
     return git_env.without_command_line_config(environ)
 
 
-def main() -> int:
+def main(argv=()) -> int:
+    parser = argparse.ArgumentParser(description="Run every repository check in order.")
+    parser.add_argument(LOCAL_STATE_OPTION, dest="local_state_root", metavar="CHECKOUT",
+                        help="also audit the local state git does not track in this checkout "
+                             "(passed by .githooks/pre-commit)")
+    args = parser.parse_args(list(argv))
     failures = []
     env = check_env()
-    for name, cmd in CHECKS:
+    root = None
+    if args.local_state_root is not None:
+        try:
+            root = local_state_root(args.local_state_root)
+        except ValueError as e:
+            print(f"REGRESSION GATE: {e} — no check run")
+            return 1
+        print(f"(local state also audited in {root})")
+    for name, cmd in commands(root):
         print(f"== {name} ==")
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
@@ -211,4 +294,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

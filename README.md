@@ -136,6 +136,10 @@ python tools/run_regression.py
 
 The installer sets this clone's `core.hooksPath` to `.githooks`. Each subsequent
 commit runs the gate against the content being committed and refuses on failure.
+The hook runs the gate in a temporary worktree checked out from that content, so
+untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
+progress are left as they are. Content staged while the gate runs refuses the
+commit; commit again to gate it.
 The gate includes local credential and application-store checks; an untriaged
 finding can stop a commit. Keep credentials out of tracked files.
 

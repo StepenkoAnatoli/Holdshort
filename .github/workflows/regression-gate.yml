@@ -58,6 +58,14 @@ name: regression-gate
 # gate-older-toolchain runs the same gate on ubuntu-22.04 (Git 2.34, Python 3.10),
 # the toolchain a contributor may actually have; see the job's comment.
 #
+# pre-commit-hook-macos runs the pre-commit hook's suite on macOS, under Homebrew's
+# and the system's bash and git; see the job's comment. Not a required context.
+#
+# pre-commit-hook-git-2.34 runs the same suite on Git 2.34 in an Ubuntu 22.04
+# container. gate-older-toolchain does not: the ubuntu-22.04 runner's /usr/bin/git
+# is the image's current Git (2.56.1 on 2026-12-09), not the distribution's 2.34.
+# Not a required context.
+#
 # adapter-tests (display name claude-code-adapter-tests) runs the Claude Code host
 # adapter's Node suite (node --test hosts/claude-code/route.test.mjs) on every
 # trigger the gate job runs on, because the Python regression gate has no Node
@@ -148,6 +156,60 @@ jobs:
           node-version: '24'
       - name: Claude Code host adapter suite (node --test)
         run: node --test hosts/claude-code/route.test.mjs
+
+  # The pre-commit hook's own suite (tools/test_pre_commit_hook.py) on macOS, where no gate job
+  # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
+  # user's files alone, and still refuses on a failing gate. The second step runs it under the
+  # system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the suite
+  # inside the gate (regression-gate and gate-older-toolchain, on the runner image's Git) and
+  # on Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
+  pre-commit-hook-macos:
+    name: pre-commit-hook-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Pre-commit hook suite
+        run: python tools/test_pre_commit_hook.py
+      - name: Pre-commit hook suite under the system bash and git
+        if: ${{ !cancelled() }}
+        run: |
+          PY="$(command -v python)"
+          export PATH="/bin:/usr/bin:$PATH"
+          command -v bash git python3
+          bash --version | head -n 1
+          git --version
+          "$PY" tools/test_pre_commit_hook.py
+
+  # The hook's suite on Git 2.34, the distribution Git of Ubuntu 22.04, with its
+  # Python 3.10. The step fails if the Git it installs is not 2.34. Run as root, then
+  # as a user without root's file-permission override, for whom the test of a
+  # worktree that cannot be removed runs instead of skipping.
+  pre-commit-hook-git-2-34:
+    name: pre-commit-hook-git-2.34
+    runs-on: ubuntu-24.04
+    # ubuntu:22.04 as pulled by this job's first run (2026-12-09)
+    container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    steps:
+      - name: Install the distribution's git and python3
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git python3 ca-certificates
+          git --version
+          python3 --version
+          git --version | grep -q '^git version 2\.34\.' || { echo "expected Git 2.34"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pre-commit hook suite on Git 2.34 (root)
+        run: python3 tools/test_pre_commit_hook.py
+      - name: Pre-commit hook suite on Git 2.34 (a user without root's override)
+        if: ${{ !cancelled() }}
+        run: |
+          useradd -m tester
+          chown -R tester .
+          su tester -c 'python3 tools/test_pre_commit_hook.py'
 
   # Windows check of the git isolation the gate's tests rely on (tools/git_env.py):
   # caller and personal git config kept out, the empty stand-in config file, and a

@@ -20,13 +20,22 @@ Pins:
   * every test file that starts git drops that config itself when it loads (tools/git_env.py),
     so it is isolated when run on its own too: checked over the source of each test file, and
     end to end by running tools/test_task_ids.py under `-c commit.gpgsign=true`, which made
-    its fixture commits ask for a signing key before the drop was added.
+    its fixture commits ask for a signing key before the drop was added;
+  * the checks that audit local state git does not track (the live-fill sheet, the messages
+    store) also run on the checkout named by --local-state-root. The pre-commit hook runs the
+    gate in a temporary worktree that holds none of that state, so without the copies both
+    checks passed whatever the user's checkout held. The original checks still run first, on
+    the gate's own checkout: where that state is tracked, the committed copy is the one there.
+    A value that is not the top of a checkout of the gate's own repository fails the gate
+    before any check runs (an unrelated directory holds no state, so both copies would pass),
+    and the real checkers, given the added arguments, fail on bad state in the named checkout.
 """
 from __future__ import annotations
 
 import ast
 import importlib.util
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -109,12 +118,163 @@ class MainUsesCheckEnv(unittest.TestCase):
                 mock.patch.object(gate, "CHECKS", checks), \
                 mock.patch.object(gate.subprocess, "run", side_effect=fake_run), \
                 mock.patch("builtins.print"):
-            self.assertEqual(gate.main(), 0)
+            self.assertEqual(gate.main([]), 0)
         self.assertEqual(len(calls), len(checks))
         for kwargs in calls:
             self.assertIn("env", kwargs)
             for name in INJECTED:
                 self.assertNotIn(name, kwargs["env"])
+
+
+def _git(*args, cwd):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=60)
+
+
+class LocalState(unittest.TestCase):
+    """The checks that audit untracked local state also run on the checkout the hook names."""
+
+    def test_without_a_checkout_every_check_is_as_it_is(self):
+        self.assertEqual(gate.commands(), gate.CHECKS)
+        self.assertEqual(gate.commands(None), gate.CHECKS)
+
+    def test_a_checkout_adds_a_copy_of_each_local_state_check_after_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            got = gate.commands(root)
+            added = {"live_fill_sheet_integrity": ["--sheet", str(root / "tools" / "live_fill_sheet.json")],
+                     "message_schema": ["--store", str(root / ".local" / "messages.db")]}
+            expected = []
+            for name, cmd in gate.CHECKS:
+                # The check itself, unchanged: it audits the gate's own checkout, where a
+                # tracked copy of the state is the one being committed.
+                expected.append((name, cmd))
+                if name in added:
+                    expected.append((f"{name} (local state in {root})", cmd + added[name]))
+            self.assertEqual(got, expected)
+            self.assertEqual(len(got), len(gate.CHECKS) + len(added))
+
+    def test_every_local_state_check_is_a_gate_check(self):
+        # Renaming a check must not silently drop its copy.
+        self.assertEqual(set(gate.LOCAL_STATE_ARGS) - {n for n, _ in gate.CHECKS}, set())
+
+    def test_only_the_top_of_a_checkout_of_the_same_repository_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            main, other = tmp / "main", tmp / "other"
+            for repo in (main, other):
+                repo.mkdir()
+                _git("init", "-q", cwd=repo)
+                _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                     "commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+            linked = tmp / "linked"
+            _git("worktree", "add", "-q", "--detach", str(linked), cwd=main)
+            # Checkouts whose paths end in spaces: git prints them whole, and only its line
+            # ending may be taken off. Not on Windows, where no path ends in a space.
+            spaced_accepted, spaced_refused = [], []
+            if sys.platform != "win32":
+                spaced = tmp / "spaced  "
+                spaced.mkdir()
+                _git("init", "-q", cwd=spaced)
+                _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                     "commit", "-q", "--allow-empty", "-m", "base", cwd=spaced)
+                spaced_linked = tmp / "spaced linked "
+                _git("worktree", "add", "-q", "--detach", str(spaced_linked), cwd=spaced)
+                spaced_accepted = [(spaced, spaced), (spaced_linked, spaced), (spaced, spaced_linked)]
+                spaced_refused = [spaced]
+            # A checkout whose .git is a file naming a git directory elsewhere.
+            separate = tmp / "separate"
+            _git("init", "-q", f"--separate-git-dir={tmp / 'separate.git'}", str(separate), cwd=tmp)
+            _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-q", "--allow-empty", "-m", "base", cwd=separate)
+            separate_linked = tmp / "separate-linked"
+            _git("worktree", "add", "-q", "--detach", str(separate_linked), cwd=separate)
+            (main / "sub").mkdir()
+            (tmp / "plain").mkdir()
+            (tmp / "file").write_text("x", encoding="utf-8")
+            for value, gate_checkout in [(main, main), (linked, main), (main, linked),
+                                         (separate, separate), (separate, separate_linked),
+                                         (separate_linked, separate)] + spaced_accepted:
+                with self.subTest(accepted=value.name, gate=gate_checkout.name):
+                    self.assertEqual(gate.local_state_root(str(value), gate_checkout), value)
+            for value in [other, main / "sub", tmp / "plain", tmp / "file", tmp / "missing",
+                          Path("relative-dir"), separate] + spaced_refused:
+                with self.subTest(refused=str(value)):
+                    with self.assertRaises(ValueError) as caught:
+                        gate.local_state_root(str(value), main)
+                    self.assertIn(gate.LOCAL_STATE_OPTION, str(caught.exception))
+
+    def test_a_refused_checkout_fails_the_gate_before_any_check(self):
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp:
+            unrelated = Path(tmp).resolve() / "unrelated"
+            unrelated.mkdir()
+            _git("init", "-q", cwd=unrelated)
+            for value in (str(unrelated), str(Path(tmp) / "missing"), "relative-dir"):
+                with self.subTest(value=value):
+                    checks = []
+
+                    def run(cmd, **kwargs):
+                        if cmd[:1] == ["git"]:
+                            return real_run(cmd, **kwargs)  # the gate's own check of the value
+                        checks.append(cmd)
+                        return subprocess.CompletedProcess(cmd, 0)
+
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                            mock.patch("builtins.print") as printed:
+                        self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, value]), 1)
+                    self.assertEqual(checks, [], "no check may run")
+                    self.assertIn(gate.LOCAL_STATE_OPTION, str(printed.call_args_list))
+
+    def test_the_gate_runs_both_copies_for_its_own_checkout(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            if cmd[:1] == ["git"]:
+                return real_run(cmd, **kwargs)
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        real_run = subprocess.run
+        checks = [("live_fill_sheet_integrity", ["sheet-check"]), ("other", ["other-check"])]
+        root = gate.REPO_ROOT.resolve()
+        with mock.patch.object(gate, "CHECKS", checks), \
+                mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                mock.patch("builtins.print"):
+            self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root)]), 0)
+        self.assertEqual(calls, [["sheet-check"],
+                                 ["sheet-check", "--sheet", str(root / "tools" / "live_fill_sheet.json")],
+                                 ["other-check"]])
+
+    def test_the_redirected_checkers_audit_the_named_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            original = dict(gate.CHECKS)
+            redirected = {n: c for n, c in gate.commands(root) if n not in original}
+            self.assertEqual(len(redirected), len(gate.LOCAL_STATE_ARGS))
+
+            def run(name):
+                return subprocess.run(redirected[name], cwd=gate.REPO_ROOT, env=gate.check_env(),
+                                      capture_output=True, text=True, timeout=120)
+
+            for name in redirected:
+                with self.subTest(state="none", check=name):
+                    done = run(name)
+                    self.assertEqual(done.returncode, 0,
+                                     "precondition: a checkout with no local state passes\n"
+                                     + done.stdout + done.stderr)
+            (root / "tools").mkdir()
+            (root / "tools" / "live_fill_sheet.json").write_text("{not json", encoding="utf-8")
+            (root / ".local").mkdir()
+            conn = sqlite3.connect(str(root / ".local" / "messages.db"))
+            conn.execute("CREATE TABLE messages (body TEXT)")  # no redaction triggers
+            conn.commit()
+            conn.close()
+            for name in redirected:
+                with self.subTest(state="bad", check=name):
+                    done = run(name)
+                    self.assertNotEqual(done.returncode, 0,
+                                        "bad local state in the named checkout must fail the check\n"
+                                        + done.stdout + done.stderr)
 
 
 # Which test files must call isolate_git_config(), read from their syntax trees. This is

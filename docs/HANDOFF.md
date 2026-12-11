@@ -132,7 +132,7 @@ Closed on 2026-11-30:
   - Node 24 is at `/opt/node24/bin`.
 - **Commits.**
   - Author Claude <noreply@anthropic.com>.
-  - The pre-commit hook runs the full gate. Run commits under `env -i PATH="$PATH" HOME="$HOME"`, and stage before committing: `commit -a` fails the hook's isolation.
+  - The pre-commit hook runs the full gate. Run commits under `env -i PATH="$PATH" HOME="$HOME"`. The gate runs in a temporary worktree checked out from the index being committed, so `commit -a`, `commit -- <paths>`, untracked files and a merge in progress are fine (until 2026-12-09 the hook stashed the tree, refused `commit -a`, and deleted MERGE_HEAD). Do not stage anything while the gate runs: a changed index refuses the commit.
 - **Pushing.**
   - Push with `git push origin HEAD:<branch>`.
   - CI also runs `node --test hosts/claude-code/route.test.mjs`, which the local gate does not. Run it when the trace or the policy changes.

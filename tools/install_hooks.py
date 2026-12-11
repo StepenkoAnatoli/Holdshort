@@ -6,7 +6,7 @@ Every fresh clone must run this once (done automatically by
 
 What it does:
   1. Sets the REPO-LOCAL core.hooksPath to `.githooks` (the tracked, canonical
-     hook: stashes worktree-only state, runs the full gate on HEAD+index,
+     hook: runs the full gate on HEAD+index in a temporary worktree,
      fail-closed). No global git config is touched.
   2. Verifies a conflicting GLOBAL core.hooksPath does not silently win —
      repo-local config always overrides global, but we still warn explicitly
