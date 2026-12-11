@@ -4816,10 +4816,10 @@ class GroupIdReuse(unittest.TestCase):
         parameters it was asked with, older kernel's stand-in included (F2: counts by kind). Which call the cases must
         find refused, and with which errno, is what this runner sees itself (os.pidfd_open, asked here directly) and the
         errno the stand-in is given; the stand-in records each call it answers, so the record shows whether it was
-        reached (once in each of R6's and R9's cases, with signal 0; in B2's, once in each adopted shape, by production,
-        and nowhere else); the cases report the call and the errno as data (pidfds_refused), and their reason must start
-        with the words for that call, written here (F3: the expectation was the case program's own pidfd_refusal, run
-        here)."""
+        reached (once in each of R6's and R9's cases, with signal 0; in B2's, in each adopted shape, by production's own
+        check, at least once and only with signal 0, and nowhere else); the cases report the call and the errno as data
+        (pidfds_refused), and their reason must start with the words for that call, written here (F3: the expectation
+        was the case program's own pidfd_refusal, run here)."""
         import itertools
         from unittest import mock
         b2 = "test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped"
@@ -4889,10 +4889,15 @@ class GroupIdReuse(unittest.TestCase):
                                       f"handler was called with {handled}")
                         self.assertEqual(result.rows, b2_rows, err)
                         # and the stand-in's own record: no B2 case asks the group flag's check (every case did
-                        # before); production met the refusal once in each adopted shape, where a live process (X) is
-                        # left for its cleanup to end, and passed there by its fallback; nowhere else is it asked
-                        self.assertEqual([(c["case"], c["old_kernel"], c["refused"], c["standin"]) for c in calls],
-                                         [(c, False, None, reached if "adopted" in c else []) for c in b2_cases], err)
+                        # before). In each adopted shape, where a live process (X) is left for its cleanup to end,
+                        # production met the refusal and passed by its fallback: its check (signal 0) is asked once in
+                        # each sweep that still finds a live process, so at least once, a number timing decides (once
+                        # here, twice on CI's 3.10 runner), and never a signal through a pidfd. Nowhere else is it asked
+                        check = {"call": "pidfd_send_signal", "signal": 0, "errno": number}
+                        self.assertEqual([(c["case"], c["old_kernel"], c["refused"], bool(c["standin"]),
+                                           all(entry == check for entry in c["standin"])) for c in calls],
+                                         [(c, False, None, bool(reached) and "adopted" in c, True) for c in b2_cases],
+                                         (err, [(c["case"], c["standin"]) for c in calls]))
                         continue
                     asked = "alive" if name == r6 else "keeper-killed"
                     self.assertEqual([(c["case"], c["old_kernel"], c["refused"], c["standin"]) for c in calls],
