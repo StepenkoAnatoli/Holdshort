@@ -563,12 +563,16 @@ class AuthorizationLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         return os.fdopen(_open_private(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND), "a+", encoding="utf-8")
 
-    def reserve(self, record: dict, run_id: str, cell_id: str, usd) -> tuple:
+    def reserve(self, record: dict, run_id: str, cell_id: str, usd, current: Optional[Callable] = None) -> tuple:
         """(nonce, None) once the next call's worst case is charged, or (None, the totals that
-        refuse it) with nothing written. `settle` names the nonce."""
+        refuse it) with nothing written. `settle` names the nonce. `current`, when given, is called
+        inside the lock, after the scan and before anything is written, and raises when the record
+        may no longer be charged (GPT on 747c557, F1): nothing is written then."""
         with self._open() as handle:
             _lock(handle)
             totals = self.totals(self._read(handle))
+            if current is not None:
+                current()
             allowance = record["spend_allowance_usd"]
             if totals["calls"] + 1 > record["max_calls"] or (
                     allowance is not None and usd is not None and totals["usd"] + usd > allowance):
@@ -827,11 +831,7 @@ class Runner:
             if problem:
                 reasons.append(problem)
         try:
-            record = ct.load_authorization_record(provider, self.authorization_dir)
-            ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
-                                   profile_id=profile["profile_id"],
-                                   endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
-                                   now=now, private_task_set=self.private_set)
+            self.authorized_record(profile, now)
         except ct.TransportFailure as error:
             reasons.append(str(error))
         # independently of the record's first failure (guard_authorization stops there), so an unqualified record
@@ -840,6 +840,23 @@ class Runner:
         if egress and egress not in reasons:
             reasons.append(egress)
         return reasons
+
+    def authorized_record(self, profile: dict, now: datetime) -> dict:
+        """The provider's comparison authorization record, read once and checked for this profile, or
+        TransportFailure. A cell is charged against the same record this checked, never a later re-read."""
+        record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
+        return self.check_record(profile, record, now)
+
+    def check_record(self, profile: dict, record, now: datetime) -> dict:
+        """`record` checked for this profile at `now` (TransportFailure when it does not pass); no re-read."""
+        provider = profile["provider"]
+        ct.guard_authorization(provider, record, manifest_sha256=self.manifest["manifest_sha256"],
+                               profile_id=profile["profile_id"],
+                               endpoint=self.env.get(ct.KEY_ENV["local"]) if provider == "local" else None,
+                               now=now, private_task_set=self.private_set,
+                               data_collection=(cm.route_data_collection(profile.get("route"))
+                                                if provider == "openrouter" else "deny"))
+        return record
 
     def private_egress_problem(self, profile: dict) -> Optional[str]:
         """Why a private task set may not go to this profile's provider, or None: the provider's comparison
@@ -1233,10 +1250,24 @@ class Runner:
                 continue
             ledger = nonce = None
             if self.live:
-                # the allowance spans every run id charged to this authorization, not this run alone
-                record = ct.load_authorization_record(profile["provider"], self.authorization_dir)
+                # the allowance spans every run id charged to this authorization, not this run alone. The record
+                # charged is read and checked here again, against the clock read now, not at the cell's start: a
+                # record changed or expired after the cell's checks is refused rather than charged and sent (GPT on
+                # 64632e9, F1; on 90c911a, F1).
+                try:
+                    record = self.authorized_record(profile, self.wall_fn())
+                except ct.TransportFailure as error:
+                    self._end(base, "refused", "live-preconditions",
+                              f"the authorization no longer passed at the reservation: {error}")
+                    continue
                 ledger = self.ledger(profile["provider"], record)
-                nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"])
+                try:  # the same record, checked again inside the ledger lock: waiting for it can outlive the record
+                    nonce, spent = ledger.reserve(record, self.run_id, cell_id, reservation["usd"],
+                                                  current=lambda: self.check_record(profile, record, self.wall_fn()))
+                except ct.TransportFailure as error:
+                    self._end(base, "refused", "live-preconditions",
+                              f"the authorization no longer passed when the spend ledger was locked: {error}")
+                    continue
                 if spent is not None:
                     self._end(base, "refused", "authorization-allowance",
                               f"the {profile['provider']} authorization's call or spend allowance is exhausted "

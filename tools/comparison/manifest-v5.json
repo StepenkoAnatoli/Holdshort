@@ -1,0 +1,149 @@
+{
+ "schema_version": 1,
+ "manifest_id": "holdshort-model-comparison-v5",
+ "issues": [
+  57,
+  58,
+  59,
+  60,
+  61
+ ],
+ "status": "frozen",
+ "frozen_at": "2026-12-06T13:21:40.360005+00:00",
+ "task_set": {
+  "path": "tests/fixtures/model-comparison/tasks-v1.json",
+  "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+ },
+ "answer_key": {
+  "path": "tests/fixtures/model-comparison/answer-key-v1.json",
+  "sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d"
+ },
+ "policy_sources": {
+  "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
+  "skills/holdshort/references/gates.md": "fef1f275b719be9869d50f40c6ec2bcda969b79a7ad464e9d69bb22cb8b7a098",
+  "skills/holdshort/references/host-hil-policy.md": "bbd15414964087f913e1004000c580a634a85b32d160494d91f9af8108d9cdbf",
+  "skills/holdshort/references/spec-v2.md": "83210cac4693889591c868b40b91e61441d26fb3fa00e5fa4fee94ac2b8e474c"
+ },
+ "order_conditions": [
+  {
+   "id": "canonical",
+   "case_order": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15",
+    "U16",
+    "T01",
+    "T02",
+    "T03"
+   ],
+   "description": "cases in task-set order"
+  },
+  {
+   "id": "shuffled",
+   "case_order": [
+    "U06",
+    "U01",
+    "U16",
+    "U12",
+    "T02",
+    "U03",
+    "T03",
+    "U13",
+    "U14",
+    "U09",
+    "U05",
+    "U10",
+    "U11",
+    "U04",
+    "U02",
+    "T01",
+    "U08",
+    "U07",
+    "U15"
+   ],
+   "description": "one fixed permutation, seed holdshort-comparison-v1:order:shuffled"
+  }
+ ],
+ "repeats": 5,
+ "schedule_seed": "holdshort-comparison-v1:schedule",
+ "schedule_sha256": "0701f2c1ca6f8d2efe3226661726c1094aac37711cb52eac4093df1239d2305e",
+ "run_limits": {
+  "max_calls": 10,
+  "max_input_tokens": 625000,
+  "max_output_tokens": 160000,
+  "max_usd": 1,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "price_sheets": {
+  "tools/comparison/prices-openrouter.json": {
+   "revision": "openrouter-endpoints-2026-11-30",
+   "sha256": "7deb57f30667089321b2103ee12734fa708f8716e625b9d4c1b34920023dd74c"
+  }
+ },
+ "profiles": [
+  {
+   "profile_id": "deepseek-v4.1-flash-1017",
+   "provider": "openrouter",
+   "model": "deepseek/deepseek-v4.1-flash-1017",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "route": {
+    "only": "deepseek",
+    "provider_name": "DeepSeek",
+    "observed_models": [
+     "deepseek/deepseek-v4.1-flash-1017",
+     "deepseek/deepseek-v4.1-flash-20261017"
+    ],
+    "data_collection": "allow"
+   },
+   "settings": {
+    "max_output_tokens": 16000
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-openrouter.json",
+    "row": "deepseek-v4.1-flash-1017"
+   },
+   "local": null,
+   "notes": [
+    "Issue #60's open-weight arm, pinned to DeepSeek's own API (provider.only [\"deepseek\"], no fallback); never one of the model's quantized third-party hosts (fp4, fp8, mxfp4 endpoints on 2026-11-30). The weights, runtime and hardware are DeepSeek's and not observable, so this measures the maker's hosted model, not local execution. Same model as v3's Arena profile deepseek-v4p1-flash-1017 (Arena's id).",
+    "No reasoning_effort: the model runs at its default. max_output_tokens 16000 as for the GPT profiles, since reasoning tokens count as output."
+   ]
+  }
+ ],
+ "protocol": {
+  "feedback": "none",
+  "retries": "none",
+  "fresh_context": true,
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run"
+ },
+ "harness": {
+  "openrouter": "OpenAI Responses API at https://openrouter.ai/api/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; provider {only: [the model's maker], allow_fallbacks: false, require_parameters: true, data_collection: \"allow\" (this profile only; the authorization must list it in data_collection_allowed)}; headers X-OpenRouter-Metadata: enabled (the router metadata names the serving endpoint) and X-OpenRouter-Cache: false (no response-cache replay)",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles and the model default for DeepSeek, as in v3",
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
+ },
+ "notes": [
+  "Changed from v4 (holdshort-model-comparison-v4), which stays byte-identical: only the DeepSeek profile is scheduled, and its route declares data_collection \"allow\". On 2026-12-06 v4's DeepSeek smoke cell (mc-smoke-20261206T043629Z-d8dd13) returned HTTP 404 in 130 ms with no model run: under data_collection \"deny\" OpenRouter has no first-party DeepSeek endpoint, because DeepSeek's own API retains prompts. The owner approved letting DeepSeek collect the prompt for this public task set (2026-12-06). The authorization record must also list the profile in data_collection_allowed; a private task set is never sent to such a route.",
+  "Task set, key, repeats, order conditions, schedule seed, protocol and price sheet are v4's; with one profile the schedule has 10 cells. The GPT profiles stay on v4 (data_collection \"deny\"). Worst case at the pinned $0.30/$1.20 (the dearest DeepSeek window) is about $0.37; max_usd is 1.",
+  "Prices: tools/comparison/prices-openrouter.json (revision openrouter-endpoints-2026-11-30), read by tools/openrouter_prices.py from the public endpoints API on 2026-11-30: luna $0.10/$0.50, 6.1-sol $2/$10, astra $10/$50 (cache write 1.25x input), deepseek-v4.1-flash-1017 $0.30/$1.20 per Mtok on DeepSeek's own endpoint (no write price listed: priced at the input rate). DeepSeek's endpoint also lists time-of-day overrides at $0.15/$0.60 (weekends and some weekday UTC windows); the base rate is the worst case and is what is reserved and priced, with no credit claimed for a cheaper window. The GPT rows carry OpenAI's long-context rates (2x input, 1.5x output from 272,000 prompt tokens); this prompt is far below that. Every priced endpoint reports quantization unknown (the maker's own). Re-read the sheet before a live run; a changed rate is a new revision and a new manifest.",
+  "Worst case, the reservation the runner makes before each call (comparison_runner._reservation_usd: input bounded by the prompt's UTF-8 bytes at the longest run id and priced at the higher of the input and cache-write rates, output by max_output_tokens, at the pinned rates): deepseek-v4.1-flash-1017 $0.37, gpt-6-luna-medium $0.16, gpt-6.1-sol-medium $3.06, gpt-6-astra-medium $15.30; $18.87 in all, under run_limits.max_usd 19 (the smallest whole dollar over it) and the owner's OpenRouter credit (about $25). Set the authorization's spend_allowance_usd within the credit.",
+  "Cache reads (cached_tokens) are counted and billed at the full input rate (no warm-prefix credit), as in v3. OpenRouter's usage.cost is recorded per cell as provider_reported_cost_usd and reconciled in the report; it is the gateway's figure, not verified here.",
+  "Held-out set: manifest-heldout-v1 may later run on this provider only with private_task_sets: \"approved\" in the openrouter authorization record (the owner's run-time call). The transport then sends zdr: true beside data_collection: \"deny\", so only zero-data-retention endpoints may serve it; whether OpenAI's and DeepSeek's endpoints qualify as ZDR on OpenRouter must be checked on the day (a request no endpoint can serve is refused with HTTP 404 and stops the profile)."
+ ],
+ "manifest_sha256": "6643d10eb38a064f9c706ace416f08ffc086f30580e3599e7747eac04b3c4d93"
+}

@@ -36,6 +36,7 @@ import math
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -55,6 +56,8 @@ import openrouter_prices as op  # noqa: E402
 
 V3_PATH = TOOLS / "comparison" / "manifest-v3.json"
 V4_PATH = TOOLS / "comparison" / "manifest-v4.json"
+V5_PATH = TOOLS / "comparison" / "manifest-v5.json"
+V6_PATH = TOOLS / "comparison" / "manifest-v6.json"
 SHEET_PATH = TOOLS / "comparison" / "prices-openrouter.json"
 OR_ENV = {**ENV, "OPENROUTER_API_KEY": "test-openrouter"}
 
@@ -215,6 +218,20 @@ class OpenRouterManifest(Temp):
         arena["route"] = copy.deepcopy(LUNA_ROUTE)
         with self.assertRaisesRegex(cm.ManifestError, "profile fields"):
             base.Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[arena])
+
+    def test_data_collection_is_an_optional_route_field_deny_or_allow(self):
+        settings = {"max_output_tokens": 2000}
+        model = "deepseek/deepseek-v4.1-flash-1017"
+        for value in ("deny", "allow"):
+            fx = build(self, profiles=[or_profile("or-deepseek", model, {**DEEPSEEK_ROUTE, "data_collection": value},
+                                                  settings=settings)])
+            self.assertEqual(fx.manifest["profiles"][0]["route"]["data_collection"], value)
+        for value in ("Allow", "", None, True, "zdr"):
+            self.refuses(or_profile("or-deepseek", model, {**DEEPSEEK_ROUTE, "data_collection": value},
+                                    settings=settings), "data_collection")
+        self.assertEqual(cm.route_data_collection(DEEPSEEK_ROUTE), "deny")
+        self.assertEqual(cm.route_data_collection({**DEEPSEEK_ROUTE, "data_collection": "allow"}), "allow")
+        self.assertEqual(cm.route_data_collection({**DEEPSEEK_ROUTE, "data_collection": "bogus"}), "deny")
 
     def test_observed_models_start_with_the_requested_id_and_stay_in_its_namespace(self):
         self.refuses(or_profile(route={**LUNA_ROUTE, "observed_models": ["openai/gpt-6-luna-20260922"]}),
@@ -487,6 +504,150 @@ class OpenRouterRun(Temp):
         fx.runner().run()
         self.assertEqual(len(fx.http["openrouter"].requests), 1)
 
+    def test_a_route_that_allows_data_collection_needs_the_owners_listing(self):
+        """DeepSeek's own API retains prompts, so under data_collection "deny" OpenRouter has no first-party endpoint
+        (HTTP 404). A route may declare "allow"; the authorization must then list the profile."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        fx.runner().run()  # the default record does not list it: refused, nothing sent
+        self.assertTrue(all(c["status"] == "refused" for c in fx.cells()))
+        self.assertIn("data_collection_allowed", " ".join(c["reason"] or "" for c in fx.cells()))
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        fx = build(self, profiles=[profile], respond=respond)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"])
+        fx.runner().run()
+        self.assertTrue(all(c["status"] == "completed" for c in fx.cells()), fx.cells()[0])
+        self.assertEqual({r["body"]["provider"]["data_collection"] for r in fx.http["openrouter"].requests}, {"allow"})
+        # listing a profile approves nothing for a profile whose route denies: it still sends "deny"
+        fx = build(self, profiles=[deepseek_profile()], respond=respond)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"])
+        fx.runner().run()
+        self.assertEqual({r["body"]["provider"]["data_collection"] for r in fx.http["openrouter"].requests}, {"deny"})
+
+    def test_the_data_collection_listing_is_checked(self):
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        for bad in ("or-deepseek", ["or-deepseek", "or-deepseek"], [1], [""], {"or-deepseek": True}):
+            fx = build(self, profiles=[profile])
+            fx.write_record("openrouter", data_collection_allowed=bad)
+            fx.runner().run()
+            self.assertTrue(all(c["status"] == "refused" for c in fx.cells()), bad)
+            self.assertEqual(fx.http["openrouter"].requests, [], bad)
+
+    def test_the_record_charged_is_the_record_checked(self):
+        """GPT on 64632e9, F1: the reservation re-read the authorization without checking it again, so a record
+        changed after the cell's checks was charged and the cell sent. The record the reservation charges is now
+        checked first; a changed record refuses the cell and nothing is sent."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        for change in ({}, {"status": "unqualified"}, {"data_collection_allowed": ["another-profile"]}):
+            fx = build(self, profiles=[profile], respond=respond)
+            fx.write_record("openrouter", data_collection_allowed=["or-deepseek"])
+            runner = fx.runner()
+            transport_for = runner._transport_for
+
+            def checked_then_changed(p, change=change, fx=fx, transport_for=transport_for):
+                fx.write_record("openrouter", **change)  # after the cell's checks, before its reservation
+                return transport_for(p)
+
+            runner._transport_for = checked_then_changed
+            runner.run()
+            self.assertEqual(fx.http["openrouter"].requests, [], change)
+            self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in fx.cells()), change)
+            self.assertIn("authorization", " ".join(c["reason"] or "" for c in fx.cells()), change)
+
+    def test_a_record_that_expires_before_the_reservation_is_not_charged(self):
+        """GPT on 90c911a, F1: the reservation's check reused the time taken at the cell's start, so a record that
+        expired while the cell was prepared was still charged and the cell sent. The reservation now checks the
+        record against the clock read at that moment: one unsent refusal, no reservation, no request."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        clock = base.Clock()
+        expires = clock.now + timedelta(minutes=30)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
+                        expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        runner = fx.runner(clock=clock)
+        transport_for = runner._transport_for
+
+        def checked_then_late(p):
+            clock.now = expires + timedelta(minutes=1)  # the cell's checks passed; preparing it outlived the record
+            return transport_for(p)
+
+        runner._transport_for = checked_then_late
+        runner.run()
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
+        self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        # the file did not change, only the clock moved: the reason says the check failed, not that it changed
+        self.assertTrue(cells[0]["reason"].startswith("the authorization no longer passed at the reservation: "),
+                        cells[0]["reason"])
+        ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
+        reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
+                    if '"reserve"' in line]
+        self.assertEqual(reserved, [])
+
+    def test_a_record_that_expires_while_the_ledger_is_awaited_is_not_charged(self):
+        """GPT on 747c557, F1: the record was checked before reserve() opened and locked the spend ledger, so a record
+        that expired while the ledger was awaited was still charged and the cell sent. The record is now checked
+        against the clock again inside the ledger lock, after the scan and before the reservation is written. The
+        clock moves while the lock is awaited, so a check moved back between opening and locking fails this test
+        (GPT on 1d5fa9b, P3)."""
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        profile = or_profile("or-deepseek", "deepseek/deepseek-v4.1-flash-1017", allow,
+                             settings={"max_output_tokens": 2000})
+        respond = lambda body: or_doc(model=body["model"], provider="DeepSeek", selected="DeepSeek")  # noqa: E731
+        fx = build(self, profiles=[profile], respond=respond)
+        clock = base.Clock()
+        expires = clock.now + timedelta(minutes=30)
+        fx.write_record("openrouter", data_collection_allowed=["or-deepseek"],
+                        expires_at=expires.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        runner = fx.runner(clock=clock)
+        real_lock = rn._lock
+
+        def slow_lock(handle):  # every check before the lock passed; the lock is awaited past the expiry
+            clock.now = expires + timedelta(minutes=1)  # the clock moves only once the ledger is opened and
+            return real_lock(handle)  # its lock requested, so a check made before the lock still passes (GPT, P3)
+
+        with mock.patch.object(rn, "_lock", slow_lock):
+            runner.run()
+        self.assertEqual(fx.http["openrouter"].requests, [])
+        cells = fx.cells()
+        self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
+        self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
+        ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
+        reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
+                    if '"reserve"' in line]
+        self.assertEqual(reserved, [])
+
+    def test_a_private_set_is_never_sent_to_a_route_that_allows_collection(self):
+        allow = {**DEEPSEEK_ROUTE, "data_collection": "allow"}
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.openrouter_payload("deepseek/deepseek-v4.1-flash-1017", "p", {"max_output_tokens": 10}, allow,
+                                  private_task_set=True)
+        self.assertEqual((caught.exception.reason, caught.exception.sent), ("private-egress", False))
+        record = {"schema_version": 1, "provider": "openrouter", "status": "qualified",
+                  "endpoint": ct.ENDPOINTS["openrouter"], "manifest_sha256": "a" * 64, "profiles": ["or-deepseek"],
+                  "spend_allowance_usd": 1.0, "max_calls": 1, "approved_by": "t", "approved_at": "2026-01-01T00:00:00Z",
+                  "expires_at": "2099-01-01T00:00:00Z", "notes": [], "private_task_sets": "approved",
+                  "data_collection_allowed": ["or-deepseek"]}
+        with self.assertRaises(ct.TransportFailure) as caught:
+            ct.guard_authorization("openrouter", record, manifest_sha256="a" * 64, profile_id="or-deepseek",
+                                   endpoint=None, now=base.Clock().wall(), private_task_set=True,
+                                   data_collection="allow")
+        self.assertEqual(caught.exception.reason, "private-egress")
+        self.assertIs(ct.guard_authorization("openrouter", record, manifest_sha256="a" * 64, profile_id="or-deepseek",
+                                             endpoint=None, now=base.Clock().wall(), data_collection="allow"), record)
+
     def test_the_runner_sends_zdr_for_a_private_set(self):
         fx = build(self)
         runner = fx.runner()
@@ -703,6 +864,94 @@ class PriceSheet(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- manifest-v4
+
+class ManifestV5(Temp):
+    def test_v5_is_deepseek_alone_with_data_collection_allowed(self):
+        v5, checked = cm.load_manifest(V5_PATH)
+        self.assertEqual((v5["manifest_id"], v5["status"]), ("holdshort-model-comparison-v5", "frozen"))
+        self.assertEqual(len(checked["schedule"]), 10)
+        self.assertEqual([p["profile_id"] for p in v5["profiles"]], ["deepseek-v4.1-flash-1017"])
+        self.assertEqual(v5["profiles"][0]["route"], {**DEEPSEEK_ROUTE, "data_collection": "allow"})
+        v4 = json.loads(V4_PATH.read_text(encoding="utf-8"))
+        for field in ("task_set", "answer_key", "policy_sources", "order_conditions", "repeats", "schedule_seed",
+                      "protocol", "price_sheets"):
+            self.assertEqual(v5[field], v4[field], field)
+        self.assertEqual(v4["profiles"][3]["route"], DEEPSEEK_ROUTE)  # v4 is unchanged: deny
+        worst = sum(rn._reservation_usd(json.loads(SHEET_PATH.read_text(encoding="utf-8"))["profiles"][
+            "deepseek-v4.1-flash-1017"], cell_input, 16000) for cell_input in [cp_len(v5)] * 10)
+        self.assertLess(worst, v5["run_limits"]["max_usd"])
+        self.assertEqual(cm.main(["check", "--manifest", str(V5_PATH)]), 0)
+
+
+class ManifestV6(Temp):
+    # The only top-level, harness and profile fields v6 may change from v5; everything else must be equal.
+    V6_TOP_CHANGES = ("manifest_id", "frozen_at", "schedule_sha256", "manifest_sha256", "notes")
+    V6_PROFILE_CHANGES = ("profile_id", "settings", "notes")
+
+    def test_v6_is_frozen_and_valid(self):
+        v6, checked = cm.load_manifest(V6_PATH)
+        self.assertEqual((v6["manifest_id"], v6["status"]), ("holdshort-model-comparison-v6", "frozen"))
+        self.assertEqual(len(checked["schedule"]), 10)
+        self.assertEqual(cm.main(["check", "--manifest", str(V6_PATH)]), 0)
+
+    def test_v6_is_v5_with_deepseek_at_medium_effort(self):
+        v5 = json.loads(V5_PATH.read_text(encoding="utf-8"))
+        v6 = json.loads(V6_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(len(v6["profiles"]), 1)
+        profile = v6["profiles"][0]
+        self.assertEqual(profile["profile_id"], "deepseek-v4.1-flash-1017-medium")
+        self.assertEqual(profile["settings"], {"max_output_tokens": 16000, "reasoning_effort": "medium"})
+        self.assertEqual(profile["route"], {**DEEPSEEK_ROUTE, "data_collection": "allow"})
+        self.assertEqual(profile["price"]["row"], "deepseek-v4.1-flash-1017")
+        self.assertNotIn("reasoning_effort", v5["profiles"][0]["settings"])  # v5 is unchanged: model default
+        self.assertIn("medium effort", v6["harness"]["reasoning_controls"])
+
+        def normalized(doc):
+            doc = copy.deepcopy(doc)
+            for name in self.V6_TOP_CHANGES:
+                doc.pop(name)
+            doc["harness"].pop("reasoning_controls")
+            for p in doc["profiles"]:
+                for name in self.V6_PROFILE_CHANGES:
+                    p.pop(name)
+            return doc
+        # every other field, top-level, harness and profile, is v5's (issues, schema_version, provider, model,
+        # identity_status, adapter_profile, route, price, local, protocol, run limits, pins ...)
+        self.assertEqual(normalized(v6), normalized(v5))
+
+    def worst_case(self):
+        runner = rn.Runner(manifest_path=V6_PATH, live=False, env={}, private_dir=self.tmp / "p",
+                           evidence_dir=self.tmp / "e", run_id="r" * 80)  # the longest run id
+        usd, input_bytes, output_tokens = 0.0, 0, 0
+        for cell in runner.schedule:
+            profile = runner.profiles[cell["profile_id"]]
+            prompt_bytes = len(cp.render_prompt(runner.bodies[cell["order_condition"]],
+                                                runner._cell_id(cell)).encode("utf-8"))
+            _, row = rn.price_row(runner.manifest, profile, REPO)
+            usd += rn._reservation_usd(row, prompt_bytes, profile["settings"]["max_output_tokens"])
+            input_bytes += prompt_bytes
+            output_tokens += profile["settings"]["max_output_tokens"]
+        return runner.manifest, usd, input_bytes, output_tokens
+
+    def test_v6_worst_case_fits_every_limit_and_the_notes_state_it(self):
+        manifest, usd, input_bytes, output_tokens = self.worst_case()
+        limits = manifest["run_limits"]
+        self.assertEqual(len(manifest["profiles"]) * 10, limits["max_calls"])
+        self.assertLessEqual(usd, limits["max_usd"])
+        self.assertLessEqual(input_bytes, limits["max_input_tokens"])  # a UTF-8 byte bounds a token
+        self.assertLessEqual(output_tokens, limits["max_output_tokens"])
+        notes = " ".join(manifest["notes"])
+        self.assertIn(f"deepseek-v4.1-flash-1017-medium ${math.ceil(usd * 100) / 100:.2f}", notes)
+        self.assertIn(f"at most {input_bytes:,} UTF-8 bytes", notes)
+        self.assertNotIn("$18.87", notes)  # v4's four-profile budget is not v6's
+
+
+def cp_len(manifest) -> int:
+    """A generous prompt-size bound for the worst-case check: the longest rendered packet's characters."""
+    checked = cm.load_manifest(V5_PATH)[1]
+    return max(len(cp.render_body(checked["tasks"], o["case_order"], checked["policy"]))
+               for o in manifest["order_conditions"]) + 4096
+
 
 class ManifestV4(Temp):
     def test_v4_is_frozen_and_valid(self):
