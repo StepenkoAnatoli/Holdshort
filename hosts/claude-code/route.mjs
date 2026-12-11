@@ -861,15 +861,18 @@ function lockHolder(path) {
 // of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
 // unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
 // null when the lock is gone, or cannot stand (as lockHolder: GPT review of #193, round 12, N2), else why it stands. A
-// lock replaced by a link that leads nowhere stands, and is named. One that is not a regular file is not this run's, and
-// is left (readRegular)
+// lock replaced by a link that leads nowhere stands, and is named. One that is not a regular file (a FIFO, a socket, a
+// folder) is not this run's, and is left (readRegular), and so is a file that is not a lock: this run's own was written
+// whole when it was taken, so one that does not parse is another's, such as another run's lock in the instant between
+// its create and its write (fifth break test of #193: H3; before, a folder or such a file was named as this run's lock
+// that could not be removed, and the lead told to remove it)
 function unlock(path, owner) {
   try {
     if (JSON.parse(readRegular(path).bytes.toString('utf8'))?.owner !== owner) return null;
     unlinkSync(path);
     return null;
   } catch (e) {
-    if (e?.code === NOT_A_FILE) return null;
+    if (e?.code === NOT_A_FILE || e?.code === 'EISDIR' || e instanceof SyntaxError) return null;
     return ['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path) ? null : `could not be removed (${e?.code ?? 'error'})`;
   }
 }

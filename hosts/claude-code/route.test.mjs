@@ -2326,6 +2326,26 @@ test('fifth break test of #193 (H2): after a failed append the decision or Outco
     { code: 4, message: `${refusal}; outcome b5-0-3.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
   assert.equal(readFileSync(ofile, 'utf8'), 'theirs');
 });
+// fifth break test of #193 (at 73afc6c), H3, reproduced there: at the release, a folder or a file that does not parse at
+// route.lock was named as this run's lock that could not be removed (exit 4), and the lead told to remove it, though it
+// is not this run's: it may be another run's lock, created and not yet written
+test('fifth break test of #193 (H3): at the release, a folder or a file that does not parse at route.lock is not this run\'s lock, and is left', () => {
+  // the run's own lock replaced, as it reads, by a folder, an empty file or a file that does not parse: the command
+  // answers, and what stands at route.lock is left, as a FIFO or a socket is (GPT review of #193, round 15)
+  for (const [what, put, left] of [
+    ['a folder', (p) => FS.mkdirSync(p), (p) => FS.lstatSync(p).isDirectory()],
+    ['an empty file', (p) => FS.writeFileSync(p, ''), (p) => readFileSync(p, 'utf8') === ''],
+    ['a file that does not parse', (p) => FS.writeFileSync(p, '{"pid":'), (p) => readFileSync(p, 'utf8') === '{"pid":']
+  ]) {
+    const u = tmp();
+    run(req({ taskId: 'b5-3' }), { traceDir: u });
+    const lock = join(u, 'route.lock');
+    const answer = withFs(afterRead(join(u, 'ledger.jsonl'), () => { FS.rmSync(lock); put(lock); }), () => status('b5-3', { traceDir: u, policyPath: POLICY_PATH }));
+    assert.ok(answer, `${what}: the command answers`);
+    assert.ok(left(lock), `${what}: left as it is`);
+  }
+});
+
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed
