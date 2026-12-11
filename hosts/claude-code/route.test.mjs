@@ -2264,6 +2264,68 @@ test('GPT review of #193, round 18 (R18-1): an append does not wait on a lease a
   assert.ok(!existsSync(join(t, 'decisions', 'r18-3-1.json')));
 });
 
+// fifth break test of #193 (at 73afc6c), H2, reproduced there: after a failed append, the decision or Outcome file was
+// removed by its path whatever stood there, so a file another process put at the path was removed, and one already gone
+// was named as one that stands, for the lead to remove
+test('fifth break test of #193 (H2): after a failed append the decision or Outcome file is removed only while its path names the file this run wrote: one another process put there is left, and one it removed is said to be gone', () => {
+  // the append refuses: the ledger was replaced meanwhile (the same bytes, another file), so nothing was appended
+  const replaced = (ledger) => { FS.writeFileSync(`${ledger}.new`, FS.readFileSync(ledger)); FS.renameSync(`${ledger}.new`, ledger); };
+  const refusal = 'cannot append to ledger.jsonl: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again';
+  const t = tmp();
+  const kept = run(req({ taskId: 'b5-0' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  const held = readFileSync(ledger);
+  const file = join(t, 'decisions', 'b5-1-1.json');
+  // decide: another process puts its own file at the decision file's path, which is left as it is
+  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); replaced(ledger); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
+  assert.equal(readFileSync(file, 'utf8'), 'theirs');
+  FS.rmSync(file);
+  // another process removes it: it is gone, not a file that stands
+  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(file); replaced(ledger); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  // the ledger replaced alone: the file this run wrote is removed again, as before
+  assert.throws(() => withFs(atAppend(t, () => replaced(ledger)), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json was removed again, so nothing is recorded` });
+  assert.ok(!existsSync(file));
+  // removed between that check and the removal: gone, as well
+  let armed = false;
+  const between = { ...atAppend(t, () => { replaced(ledger); armed = true; }), lstatSync: (orig) => (p, ...rest) => { const st = orig(p, ...rest); if (armed && String(p) === file) { armed = false; FS.rmSync(file); } return st; } };
+  assert.throws(() => withFs(between, () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  // replaced, or removed, as it is written (before the descriptor that holds it is opened): one put there is left as it
+  // is, one removed is gone, and nothing is appended
+  const onHold = (want, act) => ({ openSync: (orig) => { let done = false; return (p, flags, ...rest) => { if (!done && String(p) === want && flags === READ_ONLY) { done = true; act(); } return orig(p, flags, ...rest); }; } });
+  assert.throws(() => withFs(onHold(file, () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: 'cannot write decision file b5-1-1.json: another process replaced it as it was written, so it is left as it is and nothing is recorded' });
+  assert.equal(readFileSync(file, 'utf8'), 'theirs');
+  FS.rmSync(file);
+  assert.throws(() => withFs(onHold(file, () => FS.rmSync(file)), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: 'cannot write decision file b5-1-1.json (ENOENT); it is gone (another process removed it meanwhile), so nothing is recorded' });
+  assert.ok(readFileSync(ledger).equals(held), 'nothing was appended');
+  assert.ok(!existsSync(join(t, 'route.lock')), 'the lock is released');
+  // its folder replaced by a file: it is gone too
+  const v = tmp();
+  run(req({ taskId: 'b5-0' }), { traceDir: v });
+  const folder = join(v, 'decisions');
+  assert.throws(() => withFs(atAppend(v, () => { FS.rmSync(folder, { recursive: true }); FS.writeFileSync(folder, 'theirs'); replaced(join(v, 'ledger.jsonl')); }), () => run(req({ taskId: 'b5-1' }), { traceDir: v })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  assert.equal(readFileSync(folder, 'utf8'), 'theirs');
+  // and as it is written
+  const w = tmp();
+  run(req({ taskId: 'b5-0' }), { traceDir: w });
+  const wfolder = join(w, 'decisions');
+  assert.throws(() => withFs(onHold(join(wfolder, 'b5-1-1.json'), () => { FS.rmSync(wfolder, { recursive: true }); FS.writeFileSync(wfolder, 'theirs'); }), () => run(req({ taskId: 'b5-1' }), { traceDir: w })),
+    { code: 4, message: 'cannot write decision file b5-1-1.json (ENOTDIR); it is gone (another process removed it meanwhile), so nothing is recorded' });
+  assert.equal(readFileSync(wfolder, 'utf8'), 'theirs');
+  // outcome: the same for an Outcome file
+  dispatch('b5-0', 'cc-opus-high', API(t));
+  const o = outcome({ 'task-id': 'b5-0', 'original-brief-fingerprint': kept.briefFingerprint });
+  const ofile = join(t, 'outcomes', 'b5-0-3.json');
+  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(ofile); FS.writeFileSync(ofile, 'theirs'); replaced(ledger); }), () => recordOutcome(o, { traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+    { code: 4, message: `${refusal}; outcome b5-0-3.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
+  assert.equal(readFileSync(ofile, 'utf8'), 'theirs');
+});
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

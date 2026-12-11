@@ -1377,8 +1377,12 @@ function appendLine(traceDir, line, read) {
 // file's own write, such as a full disk or a file size limit). It is created with 'wx', so it is this run's own, and a
 // write or close that fails after the create removes it again. EEXIST (a file already stands there) is thrown as it
 // is, and main refuses to overwrite; any other failure of the create is exit 4 (second break test: H5; before, an
-// unexpected error with exit 1). A removal that fails is named with the write's failure
-function writeNew(name, path, text, unchanged) {
+// unexpected error with exit 1). A removal that fails is named with the write's failure, and a file another process
+// removed meanwhile is said to be gone. With keep, the file written is held: a read-only descriptor on it is returned,
+// opened before the one it was written through is closed, so it holds that file, and its inode number cannot be
+// another's while it is open. A file another process put at the path before that open is left as it is, and one that
+// cannot be opened fails the write (fifth break test of #193: H2)
+function writeNew(name, path, text, unchanged, { keep = false } = {}) {
   let fd;
   try {
     fd = openSync(path, 'wx');
@@ -1387,12 +1391,32 @@ function writeNew(name, path, text, unchanged) {
     throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}); it was not created, so ${unchanged}`);
   }
   let failure = null;
+  let held = null;
   try { writeFileSync(fd, text); } catch (e) { failure = e; }
+  if (keep && failure === null) {
+    try {
+      held = openSync(path, READ_ONLY);
+      const a = fstatSync(fd, { bigint: true });
+      const b = fstatSync(held, { bigint: true });
+      if (a.dev !== b.dev || a.ino !== b.ino) {
+        shut(held);
+        shut(fd);
+        throw new RouterError(4, `cannot write ${name}: another process replaced it as it was written, so it is left as it is and ${unchanged}`);
+      }
+    } catch (e) {
+      if (e instanceof RouterError) throw e;
+      if (held !== null) shut(held);
+      held = null;
+      failure = e;
+    }
+  }
   try { closeSync(fd); } catch (e) { failure ??= e; }
-  if (failure === null) return;
+  if (failure === null) return held;
+  if (held !== null) shut(held);
   try {
     unlinkSync(path);
   } catch (r) {
+    if (['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(path)) throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); it is gone (another process removed it meanwhile), so ${unchanged}`);
     throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written could not be removed (${r.code ?? 'error'}): remove it, then run the command again`);
   }
   throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written was removed again, so ${unchanged}`);
@@ -1416,8 +1440,12 @@ function replaceWhole(path, text) {
 }
 // a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
 // append fails and the ledger is as it was, the file is removed again, so no file stands without its line and the same
-// command can run again (GPT review of #193, round 5). The file is created with 'wx', so it is this run's own: the
-// removal never takes another run's. A removal that fails is named with the append's failure. The file is removed only
+// command can run again (GPT review of #193, round 5). The file is created with 'wx', so it is this run's own, and it is
+// removed only while its path still names that file (the descriptor writeNew keeps on it): one another process removed
+// meanwhile is gone, said so, and one it put at the path is left as it is (fifth break test of #193: H2; before, the
+// path was removed whatever it named, and a file already gone was named as one that stands). Between that check and the
+// removal, a file put at the path is removed too (node:fs has no remove-only-if-it-is-this-one; the lock's limit). A
+// removal that fails is named with the append's failure. The file is removed only
 // when the ledger was read back as it was (GPT review of #193, round 9: a whole line that could not be cut off left a
 // record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
 // is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
@@ -1428,19 +1456,30 @@ function writeRecorded(name, path, text, traceDir, line, read) {
   } catch (e) {
     throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}): its folder cannot be made, so nothing is recorded`);
   }
-  writeNew(name, path, text, 'nothing is recorded');
+  const held = writeNew(name, path, text, 'nothing is recorded', { keep: true });
   try {
     appendLine(traceDir, line, read);
   } catch (e) {
     const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
     if (e?.left === 'whole') throw new RouterError(4, `${failed}; ${name} is kept with it`);
     if (e?.left !== 'restored') throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
+    let at = null;
+    try {
+      at = names(path, held, true);
+    } catch (r) {
+      // its folder replaced by a file: nothing stands at the path, and the removal below finds it gone
+      if (r?.code !== 'ENOTDIR' || stands(path)) throw new RouterError(4, `${failed}; ${name} could not be checked (${r?.code ?? 'error'}), so it is kept: remove it only if no whole line of ledger.jsonl records it`);
+    }
+    if (at === false) throw new RouterError(4, `${failed}; ${name} is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded`);
     try {
       unlinkSync(path);
     } catch (r) {
+      if (['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(path)) throw new RouterError(4, `${failed}; ${name} is gone (another process removed it meanwhile), so nothing is recorded`);
       throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
     }
     throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
+  } finally {
+    shut(held);
   }
 }
 function appendRecord(traceDir, policy, rec, read) {

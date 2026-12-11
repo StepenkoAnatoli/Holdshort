@@ -136,7 +136,9 @@ before the lock is taken, as given (a pipe, as from `<(...)`, is read whole).
 The file is then read back through the descriptor, and is called restored only when it is byte for byte what
 it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
-command can run again (if the removal fails too, the message names the file to remove). When the whole line was written
+command can run again (if the removal fails too, the message names the file to remove). It is removed only while its path
+names the file this run wrote, held open until then: one another process removed meanwhile is said to be gone, and one
+it put at the path is left as it is, and the message says so. When the whole line was written
 and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the path no
 longer names the file appended to (another process removed or replaced it meanwhile), what stands there is left as it is,
 and the message says so. An append that succeeds is checked once its line is written, before the file is closed: if the
