@@ -2281,9 +2281,13 @@ test('fifth break test of #193 (H2): after a failed append the decision or Outco
     { code: 4, message: `${refusal}; decision file b5-1-1.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
   assert.equal(readFileSync(file, 'utf8'), 'theirs');
   FS.rmSync(file);
-  // another process removes it: it is gone, not a file that stands
-  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(file); replaced(ledger); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+  // another process removes it: it is gone, not a file that stands, and no removal is tried (GPT review of #193, round
+  // 20: R20-3; it was tried, and its ENOENT read as gone)
+  const removals = (want, count) => ({ unlinkSync: (orig) => (p, ...rest) => { if (String(p) === want) count.n += 1; return orig(p, ...rest); } });
+  const tried = { n: 0 };
+  assert.throws(() => withFs({ ...atAppend(t, () => { FS.rmSync(file); replaced(ledger); }), ...removals(file, tried) }, () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
     { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  assert.equal(tried.n, 0, 'no removal tried');
   // the ledger replaced alone: the file this run wrote is removed again, as before
   assert.throws(() => withFs(atAppend(t, () => replaced(ledger)), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
     { code: 4, message: `${refusal}; decision file b5-1-1.json was removed again, so nothing is recorded` });
@@ -2304,27 +2308,40 @@ test('fifth break test of #193 (H2): after a failed append the decision or Outco
     { code: 4, message: 'cannot write decision file b5-1-1.json (ENOENT); it is gone (another process removed it meanwhile), so nothing is recorded' });
   assert.ok(readFileSync(ledger).equals(held), 'nothing was appended');
   assert.ok(!existsSync(join(t, 'route.lock')), 'the lock is released');
+  // after each case below, nothing was appended and the lock is released (GPT review of #193, round 20: R20-4)
+  const unchangedIn = (trace, bytes, what) => {
+    assert.ok(readFileSync(join(trace, 'ledger.jsonl')).equals(bytes), `${what}: nothing was appended`);
+    assert.ok(!existsSync(join(trace, 'route.lock')), `${what}: the lock is released`);
+  };
   // its folder replaced by a file: it is gone too
   const v = tmp();
   run(req({ taskId: 'b5-0' }), { traceDir: v });
   const folder = join(v, 'decisions');
-  assert.throws(() => withFs(atAppend(v, () => { FS.rmSync(folder, { recursive: true }); FS.writeFileSync(folder, 'theirs'); replaced(join(v, 'ledger.jsonl')); }), () => run(req({ taskId: 'b5-1' }), { traceDir: v })),
+  const vheld = readFileSync(join(v, 'ledger.jsonl'));
+  const vtried = { n: 0 };
+  assert.throws(() => withFs({ ...atAppend(v, () => { FS.rmSync(folder, { recursive: true }); FS.writeFileSync(folder, 'theirs'); replaced(join(v, 'ledger.jsonl')); }), ...removals(join(folder, 'b5-1-1.json'), vtried) }, () => run(req({ taskId: 'b5-1' }), { traceDir: v })),
     { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
   assert.equal(readFileSync(folder, 'utf8'), 'theirs');
+  assert.equal(vtried.n, 0, 'no removal tried');
+  unchangedIn(v, vheld, 'its folder replaced at the append');
   // and as it is written
   const w = tmp();
   run(req({ taskId: 'b5-0' }), { traceDir: w });
   const wfolder = join(w, 'decisions');
+  const wheld = readFileSync(join(w, 'ledger.jsonl'));
   assert.throws(() => withFs(onHold(join(wfolder, 'b5-1-1.json'), () => { FS.rmSync(wfolder, { recursive: true }); FS.writeFileSync(wfolder, 'theirs'); }), () => run(req({ taskId: 'b5-1' }), { traceDir: w })),
     { code: 4, message: 'cannot write decision file b5-1-1.json (ENOTDIR); it is gone (another process removed it meanwhile), so nothing is recorded' });
   assert.equal(readFileSync(wfolder, 'utf8'), 'theirs');
+  unchangedIn(w, wheld, 'its folder replaced as it is written');
   // outcome: the same for an Outcome file
   dispatch('b5-0', 'cc-opus-high', API(t));
   const o = outcome({ 'task-id': 'b5-0', 'original-brief-fingerprint': kept.briefFingerprint });
   const ofile = join(t, 'outcomes', 'b5-0-3.json');
+  const theld = readFileSync(ledger);
   assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(ofile); FS.writeFileSync(ofile, 'theirs'); replaced(ledger); }), () => recordOutcome(o, { traceDir: t, policyPath: POLICY_PATH, now: NOW })),
     { code: 4, message: `${refusal}; outcome b5-0-3.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
   assert.equal(readFileSync(ofile, 'utf8'), 'theirs');
+  unchangedIn(t, theld, 'the Outcome file replaced');
 });
 // fifth break test of #193 (at 73afc6c), H3, reproduced there: at the release, a folder or a file that does not parse at
 // route.lock was named as this run's lock that could not be removed (exit 4), and the lead told to remove it, though it
@@ -2343,6 +2360,81 @@ test('fifth break test of #193 (H3): at the release, a folder or a file that doe
     const answer = withFs(afterRead(join(u, 'ledger.jsonl'), () => { FS.rmSync(lock); put(lock); }), () => status('b5-3', { traceDir: u, policyPath: POLICY_PATH }));
     assert.ok(answer, `${what}: the command answers`);
     assert.ok(left(lock), `${what}: left as it is`);
+  }
+});
+
+// GPT review of #193, round 20 (R20-1), reproduced at f20ddba: a file this run created was removed after a failure by
+// its path whatever stood there once the check that it was this run's could not be made (the open of the descriptor
+// that holds it failed: a link put at the path that leads nowhere, or no permission), and so was one put there as its
+// write failed; qualification-stats.json's copy was renamed over the stats, or removed after a failed rename, whatever
+// stood at its path. The path's own entry is now compared with the descriptor the file was written through, while it
+// is open, and only that file is removed or renamed
+test('GPT review of #193, round 20 (R20-1): after a failure a file this run created is removed only while its path names it, looked at while its descriptor is open: a replacement that cannot be opened, or one put there as the write fails, is left, and qualification-stats.json\'s copy is renamed or removed only while its path names it', () => {
+  const t = tmp();
+  run(req({ taskId: 'b20-0' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  const lock = join(t, 'route.lock');
+  const file = join(t, 'decisions', 'b20-1-1.json');
+  const theirs = (p) => { FS.rmSync(p); FS.writeFileSync(p, 'theirs'); };
+  const replacedBy = 'another process replaced it meanwhile, so it is left as it is and nothing is recorded';
+  // the hold's open: the first read-only open of the decision file
+  const onHold = (act) => ({ openSync: (orig) => { let done = false; return (p, flags, ...rest) => { if (!done && String(p) === file && flags === READ_ONLY) { done = true; act(); } return orig(p, flags, ...rest); }; } });
+  const onWrite = (hooks) => onFds(file, (flags) => flags === 'wx', hooks);
+  const standsAt = (p) => { try { FS.lstatSync(p); return true; } catch { return false; } };
+  for (const [what, fs, message, left] of [
+    ['a link that leads nowhere, put at the path as the file is held', onHold(() => { FS.rmSync(file); FS.symlinkSync(join(t, 'nowhere'), file); }),
+      `cannot write decision file b20-1-1.json (ENOENT); ${replacedBy}`, () => FS.lstatSync(file).isSymbolicLink()],
+    ['a link to itself', onHold(() => { FS.rmSync(file); FS.symlinkSync(file, file); }),
+      `cannot write decision file b20-1-1.json (ELOOP); ${replacedBy}`, () => FS.lstatSync(file).isSymbolicLink()],
+    ['a file the hold cannot open (EACCES)', { openSync: (orig) => { let done = false; return (p, flags, ...rest) => { if (!done && String(p) === file && flags === READ_ONLY) { done = true; theirs(file); throw fsError('EACCES'); } return orig(p, flags, ...rest); }; } },
+      `cannot write decision file b20-1-1.json (EACCES); ${replacedBy}`, () => readFileSync(file, 'utf8') === 'theirs'],
+    ['a file put there as the write fails', onWrite({ writeFileSync: () => () => { theirs(file); throw fsError('ENOSPC'); } }),
+      `cannot write decision file b20-1-1.json (ENOSPC); ${replacedBy}`, () => readFileSync(file, 'utf8') === 'theirs'],
+    ['the path that cannot be checked as the write fails', { ...onWrite({ writeFileSync: () => () => { throw fsError('ENOSPC'); } }), lstatSync: (orig) => (p, ...rest) => { if (String(p) === file) throw fsError('EIO'); return orig(p, ...rest); } },
+      'cannot write decision file b20-1-1.json (ENOSPC); whether decision file b20-1-1.json is still the file this run created could not be checked (EIO), so it is left as it is and nothing is recorded: check it before the next run', () => existsSync(file)],
+    // the file this run wrote, still at its path, whose hold cannot be opened: removed, as a failed write's file is
+    ['the hold\'s open that fails on the file this run wrote', { openSync: (orig) => { let done = false; return (p, flags, ...rest) => { if (!done && String(p) === file && flags === READ_ONLY) { done = true; throw fsError('EMFILE'); } return orig(p, flags, ...rest); }; } },
+      'cannot write decision file b20-1-1.json (EMFILE); the part written was removed again, so nothing is recorded', () => !standsAt(file)]
+  ]) {
+    const before = readFileSync(ledger);
+    assert.throws(() => withFs(fs, () => run(req({ taskId: 'b20-1' }), { traceDir: t })), { code: 4, message }, what);
+    assert.ok(left(), `${what}: what stands at the path`);
+    assert.ok(readFileSync(ledger).equals(before), `${what}: nothing appended`);
+    assert.ok(!existsSync(lock), `${what}: the lock is released`);
+    FS.rmSync(file, { force: true });
+  }
+  // qualification-stats.json's copy, written beside it and renamed over it: one put at the copy's path as it was written,
+  // before the rename or as the rename failed, is left, and the stats are as they were (before, it was renamed over them,
+  // or removed). A copy this run wrote whose close fails is removed, as before
+  rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  const statsPath = join(t, 'qualification-stats.json');
+  const stats = readFileSync(statsPath);
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const copy = join(t, tmpName);
+  const onCopy = (hooks) => onFds(copy, (flags) => flags === 'wx', hooks);
+  const thenTheirs = (orig) => (fd, ...rest) => { orig(fd, ...rest); theirs(copy); };
+  // the look before the rename is the second look at the copy's own entry (the first is the write's, before its close)
+  const atLook = (n, act) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === copy && ++seen === n) act(); return orig(p, ...rest); }; } });
+  for (const [what, fs, message, left] of [
+    ['the write that fails', onCopy({ writeFileSync: (orig) => (fd, ...rest) => { thenTheirs(orig)(fd, ...rest); throw fsError('ENOSPC'); } }),
+      `cannot write ${tmpName} (ENOSPC); another process replaced it meanwhile, so it is left as it is and qualification-stats.json is as it was`, true],
+    ['the write', onCopy({ writeFileSync: thenTheirs }),
+      `cannot write ${tmpName}: another process replaced it as it was written, so it is left as it is and qualification-stats.json is as it was`, true],
+    ['before the rename', atLook(2, () => theirs(copy)),
+      `cannot replace qualification-stats.json: ${tmpName} is not the copy this run wrote (another process replaced it meanwhile), so it is left as it is, and qualification-stats.json is as it was`, true],
+    ['the rename that fails', { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) { theirs(copy); throw fsError('EXDEV'); } return orig(from, ...rest); } },
+      `cannot replace qualification-stats.json (EXDEV); it is as it was, and ${tmpName} is not the copy this run wrote (another process replaced it meanwhile), so it is left as it is`, true],
+    ['removed before the rename', atLook(2, () => FS.rmSync(copy)),
+      `cannot replace qualification-stats.json: ${tmpName} is gone (another process removed it meanwhile), and qualification-stats.json is as it was`, false],
+    ['the close that fails on the copy this run wrote', onCopy({ closeSync: (orig) => (fd) => { orig(fd); throw fsError('EIO'); } }),
+      `cannot write ${tmpName} (EIO); the part written was removed again, so qualification-stats.json is as it was`, false]
+  ]) {
+    assert.throws(() => withFs(fs, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })), { code: 4, message }, what);
+    if (left) assert.equal(readFileSync(copy, 'utf8'), 'theirs', `${what}: left`);
+    else assert.ok(!standsAt(copy), `${what}: no copy stands`);
+    assert.ok(readFileSync(statsPath).equals(stats), `${what}: the stats are as they were`);
+    assert.ok(!existsSync(lock), `${what}: the lock is released`);
+    FS.rmSync(copy, { force: true });
   }
 });
 

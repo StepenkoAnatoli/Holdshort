@@ -1339,6 +1339,16 @@ function names(path, fd, entry) {
   }
   return at.dev === held.dev && at.ino === held.ino;
 }
+// names with entry, and null too when a folder of the path is now a file (ENOTDIR): nothing can stand there. Any other
+// failure to look is thrown: then whether the path names the file is not known
+function entryIs(path, fd) {
+  try {
+    return names(path, fd, true);
+  } catch (e) {
+    if (e?.code === 'ENOTDIR' && !stands(path)) return null;
+    throw e;
+  }
+}
 function undoAppend(fd, path, created, original, line) {
   const base = original ?? Buffer.alloc(0);
   // the most the file can hold is what it held with the whole line after it: one byte past that is another's
@@ -1380,12 +1390,18 @@ function appendLine(traceDir, line, read) {
 // file's own write, such as a full disk or a file size limit). It is created with 'wx', so it is this run's own, and a
 // write or close that fails after the create removes it again. EEXIST (a file already stands there) is thrown as it
 // is, and main refuses to overwrite; any other failure of the create is exit 4 (second break test: H5; before, an
-// unexpected error with exit 1). A removal that fails is named with the write's failure, and a file another process
-// removed meanwhile is said to be gone. With keep, the file written is held: a read-only descriptor on it is returned,
-// opened before the one it was written through is closed, so it holds that file, and its inode number cannot be
-// another's while it is open. A file another process put at the path before that open is left as it is, and one that
-// cannot be opened fails the write (fifth break test of #193: H2)
-function writeNew(name, path, text, unchanged, { keep = false } = {}) {
+// unexpected error with exit 1). A removal that fails is named with the write's failure. The file written is held: a
+// read-only descriptor on it is returned, opened before the one it was written through is closed, so it holds that
+// file, and its inode number cannot be another's while it is open; one that cannot be opened fails the write (fifth
+// break test of #193: H2), and the caller closes it. After a failure the file is removed only while the path's own
+// entry is the file created, looked at before the descriptor it was written through is closed, so the file cannot have
+// been freed and its number taken by another (GPT review of #193, round 20: R20-1; before, a hold that could not be
+// opened, such as on a link put at the path that leads nowhere, and a write or close that failed, removed the path
+// whatever stood there). One another process put at the path is left as it is, one it removed is said to be gone, and
+// one that cannot be looked at is left and named. Between that look and the removal, a file put at the path is removed
+// too (node:fs has no remove-only-if-it-is-this-one; the lock's limit)
+const REPLACED = Symbol('replaced');
+function writeNew(name, path, text, unchanged) {
   let fd;
   try {
     fd = openSync(path, 'wx');
@@ -1396,49 +1412,73 @@ function writeNew(name, path, text, unchanged, { keep = false } = {}) {
   let failure = null;
   let held = null;
   try { writeFileSync(fd, text); } catch (e) { failure = e; }
-  if (keep && failure === null) {
+  if (failure === null) {
     try {
       held = openSync(path, READ_ONLY);
       const a = fstatSync(fd, { bigint: true });
       const b = fstatSync(held, { bigint: true });
-      if (a.dev !== b.dev || a.ino !== b.ino) {
-        shut(held);
-        shut(fd);
-        throw new RouterError(4, `cannot write ${name}: another process replaced it as it was written, so it is left as it is and ${unchanged}`);
-      }
+      if (a.dev !== b.dev || a.ino !== b.ino) failure = REPLACED;
     } catch (e) {
-      if (e instanceof RouterError) throw e;
-      if (held !== null) shut(held);
-      held = null;
       failure = e;
     }
   }
+  // looked at whether it is needed or not: the close can fail too
+  let at = null;
+  let unknown = null;
+  try { at = entryIs(path, fd); } catch (e) { unknown = e; }
   try { closeSync(fd); } catch (e) { failure ??= e; }
   if (failure === null) return held;
   if (held !== null) shut(held);
+  const head = failure === REPLACED ? `cannot write ${name}: another process replaced it as it was written` : `cannot write ${name} (${failure?.code ?? 'error'})`;
+  if (unknown !== null) throw new RouterError(4, `${head}; whether ${name} is still the file this run created could not be checked (${unknown?.code ?? 'error'}), so it is left as it is and ${unchanged}: check it before the next run`);
+  if (at === false) throw new RouterError(4, `${head}${failure === REPLACED ? '' : '; another process replaced it meanwhile'}, so it is left as it is and ${unchanged}`);
+  if (at === null) throw new RouterError(4, `${head}; it is gone (another process removed it meanwhile), so ${unchanged}`);
   try {
     unlinkSync(path);
   } catch (r) {
-    if (['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(path)) throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); it is gone (another process removed it meanwhile), so ${unchanged}`);
-    throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written could not be removed (${r.code ?? 'error'}): remove it, then run the command again`);
+    if (['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(path)) throw new RouterError(4, `${head}; it is gone (another process removed it meanwhile), so ${unchanged}`);
+    throw new RouterError(4, `${head}; the part written could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`);
   }
-  throw new RouterError(4, `cannot write ${name} (${failure.code ?? 'error'}); the part written was removed again, so ${unchanged}`);
+  throw new RouterError(4, `${head}; the part written was removed again, so ${unchanged}`);
 }
 // a file rewritten whole (qualification-stats.json) is written beside it and renamed over it, so a failed write leaves
-// the old file as it was
+// the old file as it was. The copy is held from its write (writeNew), and renamed, or removed after a failed rename,
+// only while its path names it (GPT review of #193, round 20: R20-1's class; before, the copy's path was renamed or
+// removed whatever stood there). A copy another process put at the path is left as it is, one it removed is gone; one
+// put there between that look and the rename or the removal is renamed or removed too (the lock's limit)
 function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
-  writeNew(basename(tmp), tmp, text, `${name} is as it was`);
-  try {
-    renameSync(tmp, path);
-  } catch (e) {
+  const copy = basename(tmp);
+  const held = writeNew(copy, tmp, text, `${name} is as it was`);
+  // null when the copy is this run's, else why it is not renamed or removed
+  const notOurs = () => {
+    let at;
     try {
-      unlinkSync(tmp);
+      at = entryIs(tmp, held);
     } catch (r) {
-      throw new RouterError(4, `cannot replace ${name} (${e.code ?? 'error'}); it is as it was, but ${basename(tmp)} could not be removed (${r.code ?? 'error'}): remove it`);
+      return `whether ${copy} is still the copy this run wrote could not be checked (${r?.code ?? 'error'}), so it is left as it is`;
     }
-    throw new RouterError(4, `cannot replace ${name} (${e.code ?? 'error'}); it is as it was`);
+    if (at === null) return `${copy} is gone (another process removed it meanwhile)`;
+    return at ? null : `${copy} is not the copy this run wrote (another process replaced it meanwhile), so it is left as it is`;
+  };
+  try {
+    const before = notOurs();
+    if (before !== null) throw new RouterError(4, `cannot replace ${name}: ${before}, and ${name} is as it was`);
+    try {
+      renameSync(tmp, path);
+    } catch (e) {
+      const after = notOurs();
+      if (after !== null) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, and ${after}`);
+      try {
+        unlinkSync(tmp);
+      } catch (r) {
+        if (!(['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(tmp))) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, but ${copy} could not be removed (${r?.code ?? 'error'}): remove it`);
+      }
+      throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was`);
+    }
+  } finally {
+    shut(held);
   }
 }
 // a decision or an Outcome file and its ledger line are one record: the file is created, then its line appended. When the
@@ -1459,20 +1499,21 @@ function writeRecorded(name, path, text, traceDir, line, read) {
   } catch (e) {
     throw new RouterError(4, `cannot write ${name} (${e?.code ?? 'error'}): its folder cannot be made, so nothing is recorded`);
   }
-  const held = writeNew(name, path, text, 'nothing is recorded', { keep: true });
+  const held = writeNew(name, path, text, 'nothing is recorded');
   try {
     appendLine(traceDir, line, read);
   } catch (e) {
     const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
     if (e?.left === 'whole') throw new RouterError(4, `${failed}; ${name} is kept with it`);
     if (e?.left !== 'restored') throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
-    let at = null;
+    let at;
     try {
-      at = names(path, held, true);
+      at = entryIs(path, held);
     } catch (r) {
-      // its folder replaced by a file: nothing stands at the path, and the removal below finds it gone
-      if (r?.code !== 'ENOTDIR' || stands(path)) throw new RouterError(4, `${failed}; ${name} could not be checked (${r?.code ?? 'error'}), so it is kept: remove it only if no whole line of ledger.jsonl records it`);
+      throw new RouterError(4, `${failed}; ${name} could not be checked (${r?.code ?? 'error'}), so it is kept: remove it only if no whole line of ledger.jsonl records it`);
     }
+    // removed only while the path names it (GPT review of #193, round 20: R20-3; a file already gone was looked for again)
+    if (at === null) throw new RouterError(4, `${failed}; ${name} is gone (another process removed it meanwhile), so nothing is recorded`);
     if (at === false) throw new RouterError(4, `${failed}; ${name} is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded`);
     try {
       unlinkSync(path);
