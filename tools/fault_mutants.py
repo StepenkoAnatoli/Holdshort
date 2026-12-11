@@ -408,7 +408,8 @@ PRECONDITIONS = {
                        "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
                        "every call passes exactly one positional argument per parameter, none starred, no keyword, "
                        "and every argument of every call is an accepted form in the caller's scope",
-    "placeholder": "an f-string field with !r and no format spec, an accepted form in the outer file",
+    "placeholder": "an f-string field with !r and no format spec, an accepted str in the outer file (a path's repr "
+                   "is no str literal)",
 }
 MAX_VALUES = 64
 
@@ -473,9 +474,15 @@ class Resolver:
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
-        """The strings expr can be, or None."""
+        """The texts expr can be, a str or a path (a loader's location takes either), or None."""
         typed = self.typed(expr, depth)
         return None if typed is None else frozenset(text for _, text in typed)
+
+    def strings(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The strings expr can be when every value of it is a str, else None: an import's name and package, a getattr
+        name and a namespace key are str only (import_module(Path("json")) raises; GPT on 5fdb3ed, F5)."""
+        typed = self.typed(expr, depth)
+        return None if typed is None or any(kind != "str" for kind, _ in typed) else frozenset(t for _, t in typed)
 
     def typed(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         """The values expr can be as (kind, text): kind "str", or "path" (a pathlib path, text its str()); every text
@@ -695,7 +702,7 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
             return True
         if (watched_kind(meaning) == "getattr" and 2 <= len(expr.args) <= 3 and not expr.keywords
                 and not any(isinstance(a, ast.Starred) for a in expr.args)):  # else the getattr judge refuses it
-            attr = (resolver.value(expr.args[1]) if resolver else
+            attr = (resolver.strings(expr.args[1]) if resolver else
                     frozenset({expr.args[1].value}) if isinstance(expr.args[1], ast.Constant) else None)
             if attr and attr & {"__dict__", "__builtins__"}:
                 return True
@@ -756,7 +763,7 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     unexpected = sorted(k.arg for k in call.keywords if k.arg not in JUDGED_KEYWORDS[meaning])
     if unexpected:
         return None, f"it is given {unexpected}"
-    names = resolver.value(_call_arg(call, 0, "name"))
+    names = resolver.strings(_call_arg(call, 0, "name"))
     if names is None:
         return None, "dynamic"
     if meaning == "pkgutil.resolve_name":  # "pkg.mod:obj", or a dotted path whose prefix is the module
@@ -764,7 +771,7 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     if meaning in ("importlib.import_module", "importlib.util.find_spec"):
         if not any(n.startswith(".") for n in names):
             return names, None
-        packages = resolver.value(_call_arg(call, 1, "package"))
+        packages = resolver.strings(_call_arg(call, 1, "package"))
         if packages is None:
             return None, f"a relative name in {sorted(names)} with no package the inventory can resolve"
         import importlib.util
@@ -851,7 +858,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
             elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
                          and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
-                attrs = resolver.value(node.args[1]) if plain else None
+                attrs = resolver.strings(node.args[1]) if plain else None
                 fn = enclosing_function(node)
                 forwarding = (plain and attrs is None and len(node.args) == 2 and isinstance(fn, ast.FunctionDef)
                               and fn.name == "__getattr__" and len(fn.args.args) == 2
@@ -930,7 +937,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 errors.append((node.lineno, f"a namespace read in {_context_problem(read, parents)}: the inventory "
                                             "resolves only module-level and function-body code"))
                 continue
-            keys = resolver.value(key)
+            keys = resolver.strings(key)
             if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
                                             f"({ast.unparse(read)[:60]}): it could be a watched object"))
@@ -1023,7 +1030,7 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     for first, _, code, stree in scripts(text, tree):
-        held = {k: outer.value(v.value) if v.conversion == 114 and v.format_spec is None else None
+        held = {k: outer.strings(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
         snames, sparents = Names(stree), _parents(stree)
         inner = Resolver(stree, sparents, snames, placeholders=held)

@@ -1442,6 +1442,38 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F5, exactly: importlib.import_module(Path("json")) was accepted (it raises: an import's name is a
+# str); and a script's {P!r} placeholder with P = Path("json") became the str "json" (its text is PosixPath('json')).
+# With them, a path as a package, a getattr name and a namespace key. Never run: the inventory judges them.
+PATH_KINDS = '''
+import importlib
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+P = Path("json")
+importlib.import_module(Path("json"))  # EXPECT
+importlib.import_module(".decoder", Path("json"))  # EXPECT
+getattr(P, Path("parent"))  # EXPECT
+held = sys.modules[Path("json")]  # EXPECT
+SCRIPT = f"""
+import importlib
+importlib.import_module({P!r})  # EXPECT
+importlib.import_module("json")
+"""
+
+
+def run():
+    return subprocess.run([sys.executable, "-c", SCRIPT], check=True)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2154,6 +2186,17 @@ class Inventory(unittest.TestCase):
 
     def test_a_tuple_unpacking_resolves_only_into_a_flat_tuple_of_plain_names(self):
         for name, text in (("fx_nested_tuple.py", NESTED_TUPLE),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_an_import_name_a_getattr_name_and_a_namespace_key_must_be_a_str(self):
+        for name, text in (("fx_path_kinds.py", PATH_KINDS),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
