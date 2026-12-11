@@ -2199,9 +2199,15 @@ fd = os.open(path, os.O_RDONLY if kind == 'read' else os.O_RDWR)
 fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK if kind == 'read' else fcntl.F_WRLCK)
 open(ready, 'w').close()
 time.sleep(60)`;
-function leased(path, kind, fn) {
+async function leased(path, kind, fn) {
   const ready = join(tmp(), 'ready');
   const holder = spawn('python3', ['-I', '-c', LEASE, path, kind, ready], { stdio: 'ignore' });
+  // 'exit' is emitted once Node has reaped the holder, so its descriptors are closed and the lease that goes with them is
+  // gone; 'error' only names a holder that never started. Both are listened for at once, so neither is missed
+  const exited = new Promise((resolve) => {
+    holder.once('exit', () => resolve('exited'));
+    holder.once('error', (e) => resolve(`error ${e.code}`));
+  });
   try {
     const until = Date.now() + 10000;
     while (!existsSync(ready)) {
@@ -2210,25 +2216,26 @@ function leased(path, kind, fn) {
     }
     return fn();
   } finally {
-    // the lease goes with the holder's descriptor, which is closed once the holder has exited (a zombie holds no file):
-    // what follows waits for that, so it does not meet the lease
-    holder.kill('SIGKILL');
-    const gone = () => { try { return readFileSync(`/proc/${holder.pid}/stat`, 'utf8').split(') ').pop().startsWith('Z'); } catch { return true; } };
-    const until = Date.now() + 5000;
-    while (!gone()) {
-      assert.ok(Date.now() < until, 'the lease holder has exited');
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    // what follows waits for the holder's own exit, so it does not meet the lease. That observes the child itself: a
+    // pid looked up in /proc may name another process, or none, where /proc belongs to another pid namespace (GPT
+    // review of #193, round 19: R19-1)
+    if (holder.pid !== undefined) {
+      holder.kill('SIGKILL');
+      let timer;
+      const end = await Promise.race([exited, new Promise((resolve) => { timer = setTimeout(resolve, 5000, 'still running after 5 s'); })]);
+      clearTimeout(timer);
+      assert.equal(end, 'exited', 'the lease holder has exited');
     }
   }
 }
-test('GPT review of #193, round 18 (R18-1): an append does not wait on a lease another process holds on the file: decide, dispatch, outcome and a usage reading refuse at once, remove what they wrote first and release the lock', { skip: process.platform !== 'linux' }, () => {
+test('GPT review of #193, round 18 (R18-1): an append does not wait on a lease another process holds on the file: decide, dispatch, outcome and a usage reading refuse at once, remove what they wrote first and release the lock', { skip: process.platform !== 'linux' }, async () => {
   const call = (expr) => inChild(`
     const r = await import(${JSON.stringify(ROUTE)});
     try { ${expr}; console.log('answered'); }
     catch (e) { console.log('refused', e.code, e.message); }`);
-  const refuses = (path, kind, expr, want, what) => {
+  const refuses = async (path, kind, expr, want, what) => {
     const held = readFileSync(path);
-    const c = leased(path, kind, () => call(expr));
+    const c = await leased(path, kind, () => call(expr));
     assert.equal(c.signal, null, `${what}: ends on its own (${c.stderr})`);
     assert.equal(c.stdout.trim(), want, what);
     assert.ok(readFileSync(path).equals(held), `${what}: ${basename(path)} is left as it is`);
@@ -2239,21 +2246,21 @@ test('GPT review of #193, round 18 (R18-1): an append does not wait on a lease a
   const t = tmp();
   const kept = run(req({ taskId: 'r18-1' }), { traceDir: t });
   const ledger = join(t, 'ledger.jsonl');
-  refuses(ledger, 'read', `r.decide(${JSON.stringify(req({ taskId: 'r18-2' }))}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); decision file r18-2-1.json was removed again, so nothing is recorded', 'decide');
+  await refuses(ledger, 'read', `r.decide(${JSON.stringify(req({ taskId: 'r18-2' }))}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); decision file r18-2-1.json was removed again, so nothing is recorded', 'decide');
   assert.ok(!existsSync(join(t, 'decisions', 'r18-2-1.json')));
   // dispatch, which writes nothing else
-  refuses(ledger, 'read', `r.dispatch('r18-1', 'cc-opus-high', ${opts(t, `, projectStop: ${CLEAR_JSON}`)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN)', 'dispatch');
+  await refuses(ledger, 'read', `r.dispatch('r18-1', 'cc-opus-high', ${opts(t, `, projectStop: ${CLEAR_JSON}`)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN)', 'dispatch');
   // outcome: the Outcome file it wrote is removed again
   dispatch('r18-1', 'cc-opus-high', API(t));
   const o = outcome({ 'task-id': 'r18-1', 'original-brief-fingerprint': kept.briefFingerprint });
-  refuses(ledger, 'read', `r.recordOutcome(${JSON.stringify(o)}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); outcome r18-1-3.json was removed again, so nothing is recorded', 'outcome');
+  await refuses(ledger, 'read', `r.recordOutcome(${JSON.stringify(o)}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); outcome r18-1-3.json was removed again, so nothing is recorded', 'outcome');
   assert.ok(!existsSync(join(t, 'outcomes', 'r18-1-3.json')));
   // a usage reading, on usage.jsonl
   const u = tmp();
   route.recordUsage(READING, { traceDir: u, policyPath: USAGE_POLICY_PATH, now: NOW });
-  refuses(join(u, 'usage.jsonl'), 'read', `r.recordUsage(${JSON.stringify(READING)}, { traceDir: ${JSON.stringify(u)}, policyPath: ${JSON.stringify(USAGE_POLICY_PATH)}, now: '2026-10-17T19:05:00Z' })`, 'refused 4 cannot append to usage.jsonl (EAGAIN)', 'usage');
+  await refuses(join(u, 'usage.jsonl'), 'read', `r.recordUsage(${JSON.stringify(READING)}, { traceDir: ${JSON.stringify(u)}, policyPath: ${JSON.stringify(USAGE_POLICY_PATH)}, now: '2026-10-17T19:05:00Z' })`, 'refused 4 cannot append to usage.jsonl (EAGAIN)', 'usage');
   // the class: a write lease on the ledger as it is read, which was already opened without blocking
-  refuses(ledger, 'write', `r.decide(${JSON.stringify(req({ taskId: 'r18-3' }))}, ${opts(t)})`, `refused 4 cannot read ledger.jsonl (EAGAIN); refusing to read or append (${ledger})`, 'a write lease at the read');
+  await refuses(ledger, 'write', `r.decide(${JSON.stringify(req({ taskId: 'r18-3' }))}, ${opts(t)})`, `refused 4 cannot read ledger.jsonl (EAGAIN); refusing to read or append (${ledger})`, 'a write lease at the read');
   assert.ok(!existsSync(join(t, 'decisions', 'r18-3-1.json')));
 });
 
