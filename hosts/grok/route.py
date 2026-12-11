@@ -8,6 +8,7 @@ unknown usage, or an exhausted budget.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -58,8 +59,10 @@ def run_policy_check() -> int:
         return 1
 
 
-def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) -> int:
-    """Run a bounded command under the local supervisor (no model call)."""
+def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30,
+              repair_exit_codes: tuple[int, ...] = ()) -> int:
+    """Run a bounded command under the local supervisor (no model call). repair_exit_codes: opt in to the supervisor's
+    --repair-exit-code, once per code (only those exits make a failed attempt repairable; host_watchdog.py)."""
     if sys.stdout is not None:  # None with no stdout at all (pythonw, or fd 1 closed at start)
         sys.stdout.flush()  # the supervisor writes to the same stdout: what was printed before it must come out first
     return subprocess.call(
@@ -73,6 +76,7 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30) 
             "--timeout",
             str(timeout),
             "--cleanup-on-exit",
+            *[arg for code in repair_exit_codes for arg in ("--repair-exit-code", str(code))],
             "--",
             *command,
         ]
@@ -466,6 +470,42 @@ def run_supervise_demo() -> int:
         return 1
 
 
+def _brief_module():
+    spec = importlib.util.spec_from_file_location("grok_brief_route", Path(__file__).resolve().parent / "brief_route.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
+    """Brief-aware decision. A missing or malformed brief is blocked at Gate 1 and exits 1."""
+    br = _brief_module()
+    print("Task brief:")
+    try:
+        brief = br.load_brief(brief_path)
+    except br.BriefError as exc:
+        print(br.shown(f"  error: {exc}"))
+        for line in br.decision_lines(br.blocked_for_brief_error(str(exc))):
+            print(line)
+        print(ineligible_closing_line([]))
+        return 1
+    print(br.shown(f"  task: {brief['taskId']} (category {brief['category']}), workspace {brief['workspace']}"))
+    dec = br.decide(brief, policy)
+    for line in br.decision_lines(dec):
+        print(line)
+    if dec["route"] == "blocked":
+        print(ineligible_closing_line(list(dec["candidates"])))  # it escapes each id itself (shown once, not twice)
+    elif decision_out is not None:
+        # the bytes checked are the bytes written: write_text() would translate "\n" to "\r\n" on Windows
+        data = br.decision_bytes(dec)
+        if len(data) > br.DECISION_MAX_BYTES:  # unreachable: decide() blocks such a decision; kept as a backstop
+            print(f"  error: the decision exceeds {br.DECISION_MAX_BYTES} bytes; not written")
+            return 1
+        decision_out.write_bytes(data)
+        print(f"Decision written: {decision_out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Grok / xAI host adapter skeleton (no model calls)."
@@ -481,7 +521,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run a harmless local command under tools/host_watchdog.py (no model call)",
     )
+    parser.add_argument(
+        "--brief",
+        type=Path,
+        help="task brief JSON: walk Gates 1-5 for this task (hosts/grok/brief_route.py)",
+    )
+    parser.add_argument(
+        "--decision-out",
+        type=Path,
+        help="with --brief: write the bound decision JSON here, only when the route is not blocked",
+    )
     args = parser.parse_args(argv)
+    if args.decision_out is not None and args.brief is None:
+        parser.error("--decision-out requires --brief")
 
     # Printed text can hold characters the stdout encoding lacks (a piped stdout on Windows without PYTHONUTF8 uses
     # the ANSI code page, such as cp1252 or cp932): write those as escapes instead of failing in the middle of the
@@ -496,7 +548,9 @@ def main(argv: list[str] | None = None) -> int:
     check_rc = run_policy_check()
 
     policy, error = load_host_policy(args.policy)
-    if policy is not None:
+    if policy is not None and args.brief is not None:
+        policy_rc = run_brief(policy, args.brief, args.decision_out)
+    elif policy is not None:
         print_assessment(assess_policy(policy), None)
         policy_rc = 0
     else:

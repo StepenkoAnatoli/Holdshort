@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -39,7 +40,7 @@ TOOL = REPO / "tools" / "host_watchdog.py"
 def _load(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
+    sys.modules[name] = mod  # site loader/sys-modules owned
     spec.loader.exec_module(mod)
     return mod
 
@@ -57,6 +58,21 @@ def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str] | None = No
                           cwd=cwd or REPO)
 
 
+
+def observed(log: list, target: str, fn):
+    """fn, with each exception it raises recorded in log as (target, call number, errno or exception name) where the
+    exception leaves fn: a witness, apart from the fault's own code, that an injected fault raised (GPT on 680fb49)."""
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)
+        except BaseException as e:
+            log.append((target, len(calls), getattr(e, "errno", None) or type(e).__name__))
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+
 class Watchdog(unittest.TestCase):
 
     def test_invalid_budget_configuration_never_launches_or_changes_state(self):
@@ -72,7 +88,7 @@ class Watchdog(unittest.TestCase):
                                    "repairs_used": 0, "history": []}).encode()
             state.write_bytes(original)
             for flags in cases:
-                with self.subTest(flags=flags), patch.object(wd.subprocess, "run") as run:
+                with self.subTest(flags=flags), patch.object(wd.subprocess, "run") as run:  # site wd-budget/run tripwire
                     with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                         result = wd.main(["--task-id", "validated", "--state", str(state),
                                           "--timeout", "10", *flags, "--", "synthetic-command"])
@@ -148,7 +164,7 @@ class Watchdog(unittest.TestCase):
             synced.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
             return real(fd)
 
-        with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.os, "fsync", fsync):  # site wd-flush/fsync instrument
             wd.save_state(Path(td) / "state.json", {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []})
         self.assertEqual(synced, ["file"] if os.name == "nt" else ["file", "dir"])
 
@@ -169,10 +185,10 @@ class Watchdog(unittest.TestCase):
 
             def run(cmd, timeout, **_):
                 events.append(("run", json.loads(state.read_text(encoding="utf-8")).get("in_flight") is not None))
-                return wd.host_execution.Result(0, "ran\n", "", 0.1, False)
+                return wd.host_execution.Result(0, "ran\n", "", 0.1, False)  # no-act: the result the site wd-in-flight/run substitutes; its removal is the site's
 
             with patch.object(wd.os, "fsync", fsync), patch.object(wd.host_execution, "run", run), \
-                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):  # site wd-in-flight/fsync instrument; site wd-in-flight/run act
                 self.assertEqual(wd.main(["--task-id", "ordered", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
         launch = events.index(("run", True))
         self.assertEqual(events[:launch], ["file"] if os.name == "nt" else ["file", "dir"], events)
@@ -187,7 +203,7 @@ class Watchdog(unittest.TestCase):
             result = wd.host_execution.Result(0, "ran\n", "", 0.1, False, note=note)
             err = io.StringIO()
             with patch.object(wd.host_execution, "run", lambda cmd, timeout, **_: result), redirect_stderr(err), \
-                    redirect_stdout(io.StringIO()):
+                    redirect_stdout(io.StringIO()):  # site wd-note/run act
                 self.assertEqual(wd.main(["--task-id", "noted", "--state", str(state), "--timeout", "10", "--", "cmd"]), 0)
             self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["history"][0]["outcome"], "success")
         self.assertIn(f"host_watchdog: note — {note}", err.getvalue())
@@ -208,7 +224,7 @@ class Watchdog(unittest.TestCase):
                 def run(cmd, timeout, cleanup_on_exit=False, _result=result):
                     seen.append(cleanup_on_exit)
                     return _result
-                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):
+                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):  # site wd-cleanup/run act
                     self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
                                               "cmd"]), code)
             lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
@@ -305,7 +321,7 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             for name, doc in cases:
-                with self.subTest(name=name), patch.object(wd.subprocess, "run") as run:
+                with self.subTest(name=name), patch.object(wd.subprocess, "run") as run:  # site wd-invalid-state/run tripwire
                     original = json.dumps(doc).encode()
                     state.write_bytes(original)
                     with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
@@ -324,7 +340,7 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state.json"
             for original in cases:
-                with self.subTest(original=original), patch.object(wd.subprocess, "run") as run:
+                with self.subTest(original=original), patch.object(wd.subprocess, "run") as run:  # site wd-ambiguous-state/run tripwire
                     state.write_bytes(original)
                     with redirect_stderr(io.StringIO()):
                         result = wd.main(["--task-id", "validated", "--state", str(state),
@@ -334,7 +350,7 @@ class Watchdog(unittest.TestCase):
                     self.assertEqual(state.read_bytes(), original)
 
     def test_existing_directory_is_not_initialized_as_new_state(self):
-        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:  # site wd-existing-dir/run tripwire
             with redirect_stderr(io.StringIO()):
                 result = wd.main(["--task-id", "validated", "--state", td,
                                   "--timeout", "10", "--", "synthetic-command"])
@@ -353,7 +369,7 @@ class Watchdog(unittest.TestCase):
             ]
             state.write_text(json.dumps({"task_id": "legacy", "attempts": 2,
                                          "repairs_used": 1, "history": history}))
-            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):
+            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):  # site wd-legacy/run act -> with patch.object(wd.host_execution, "run", wd.host_execution.run):
                 with redirect_stdout(io.StringIO()):
                     result = wd.main(["--task-id", "legacy", "--state", str(state),
                                       "--timeout", "10", "--", "synthetic-command"])
@@ -375,7 +391,7 @@ class Watchdog(unittest.TestCase):
             self.assertEqual(json.loads(received.read_text()), ["--", "-literal", "--"])
 
     def test_zero_cash_ceiling_blocks_without_launching(self):
-        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:
+        with tempfile.TemporaryDirectory() as td, patch.object(wd.subprocess, "run") as run:  # site wd-zero-cash/run tripwire
             with redirect_stderr(io.StringIO()):
                 result = wd.main(["--task-id", "zero", "--state", str(Path(td) / "state.json"),
                                   "--timeout", "10", "--cash-spent=0", "--cash-cap=0",
@@ -392,7 +408,7 @@ class Watchdog(unittest.TestCase):
                                    "history": [record, dict(record, ts=2, diff_hash="b")],
                                    "repair_pending": True}).encode()
             state.write_bytes(original)
-            with patch.object(wd.subprocess, "run") as run, redirect_stderr(io.StringIO()):
+            with patch.object(wd.subprocess, "run") as run, redirect_stderr(io.StringIO()):  # site wd-repair-pending/run tripwire
                 result = wd.main(["--task-id", "bounded", "--state", str(state),
                                   "--timeout", "10", "--", "synthetic-command"])
             self.assertEqual(result, 3)
@@ -409,7 +425,7 @@ class Watchdog(unittest.TestCase):
             ]
             state.write_text(json.dumps({"task_id": "bounded", "attempts": 2, "repairs_used": 1,
                                          "history": history, "repair_pending": True}))
-            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):
+            with patch.object(wd.host_execution, "run", return_value=wd.host_execution.Result(0, "ok", "", 0.1, False)):  # site wd-first-failed/run act -> with patch.object(wd.host_execution, "run", wd.host_execution.run):
                 with redirect_stdout(io.StringIO()):
                     result = wd.main(["--task-id", "bounded", "--state", str(state),
                                       "--timeout", "10", "--", "synthetic-command"])
@@ -428,8 +444,8 @@ class Watchdog(unittest.TestCase):
                 with self.subTest(child_exit=child_exit):
                     state = root / f"state-{child_exit}.json"
                     command = [sys.executable, "-c",
-                               "import os,sys; os.write(1,b'output-\\xff-tail'); "
-                               "os.write(2,b'error-\\xff-tail'); " + f"sys.exit({child_exit})"]
+                               "import os,sys; os.write(1,b'output-\\xff-tail'); "  # no-act: the command under supervision, its output under test
+                               "os.write(2,b'error-\\xff-tail'); " + f"sys.exit({child_exit})"]  # no-act: the command under supervision, its output under test
                     result = subprocess.run(
                         [sys.executable, "-X", "utf8", str(TOOL), "--task-id", "bytes",
                          "--state", str(state), "--timeout", "10", "--allowance", "0", "--", *command],
@@ -444,7 +460,7 @@ class Watchdog(unittest.TestCase):
                     self.assertIn("output-\ufffd-tail", saved["history"][0]["log_tail"])
                     if child_exit == 1:
                         self.assertIn("error-\ufffd-tail", saved["history"][0]["log_tail"])
-                        package = json.loads((root / f"state-{child_exit}.blocked.json").read_text(encoding="utf-8"))
+                        package = json.loads(wd.package_path(state, "blocked").read_text(encoding="utf-8"))
                         self.assertIn("output-\ufffd-tail", package["log_tail"])
                         self.assertIn("error-\ufffd-tail", package["log_tail"])
 
@@ -701,6 +717,792 @@ class Watchdog(unittest.TestCase):
             for text in (state.read_text(), package.read_text(), result.stdout, result.stderr):
                 self.assertNotIn(fixture, text, "synthetic credential reached a writer")
 
+
+class SupervisorPreflight(unittest.TestCase):
+    """The predicates a dispatcher checks before it commits to a run (hosts/grok/dispatch.py supervisor_problem). GPT on
+    7da420c: they must refuse what the watchdog would refuse, by the same paths and the same representation."""
+
+    STATE = {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []}
+
+    def test_timeout_problem_refuses_a_number_outside_float_range_cleanly(self):
+        # F2: math.isfinite(10**400) raised OverflowError instead of refusing; the watchdog itself reads --timeout with
+        # float(), which makes such a value inf, and refuses it
+        for bad in (0, -5, 10 ** 400, -(10 ** 400), float("inf"), float("-inf"), float("nan"), None, "30"):
+            with self.subTest(bad=repr(bad) if not isinstance(bad, int) or abs(bad) < 10 ** 20
+                              else ("-" if bad < 0 else "") + "10**400"):
+                self.assertEqual(wd.timeout_problem(bad), "--timeout must be > 0")
+        for good in (30, 0.5):  # 10**300 is finite but longer than the executor can wait: refused, by the next test
+            self.assertIsNone(wd.timeout_problem(good))
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", "1" + "0" * 400, cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog's own refusal of the same value: unchanged
+        self.assertIn("--timeout must be > 0", r.stderr)
+
+    def _fixtures(self):
+        """(label, prepare(dir, state)) for the paths save_state creates or replaces before a launch."""
+        import os
+
+        def tmp_dir(d, s):
+            (d / (s.name + ".tmp")).mkdir()
+
+        def state_dir(d, s):
+            s.mkdir()
+
+        def tmp_regular(d, s):
+            (d / (s.name + ".tmp")).write_text("left by a crash")  # no-act: a fixture, prepared before the call
+
+        def tmp_readonly(d, s):
+            t = d / (s.name + ".tmp")
+            t.write_text("x")  # no-act: a fixture, prepared before the call
+            os.chmod(t, 0o400)
+
+        def dir_unreadable(d, s):
+            os.chmod(d, 0o300)
+
+        def dir_unwritable(d, s):
+            os.chmod(d, 0o500)
+
+        fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),  # no-act: a fixture, prepared before the call
+              ("a leftover temporary file", tmp_regular), ("the temporary file is a directory", tmp_dir),
+              ("the state is a directory", state_dir)]
+        if os.name != "nt":
+            fx += [("a read-only leftover temporary file", tmp_readonly),
+                   ("a directory that cannot be read (its flush)", dir_unreadable),
+                   ("a directory that cannot be written", dir_unwritable)]
+        return fx
+
+    def test_state_write_problem_agrees_with_save_state(self):
+        # GPT on 7da420c, F1: the preflight probed a random sibling while save_state wrote a fixed <state>.tmp. Since
+        # GPT on 1d5ac28 (F1) save_state writes a new, exclusively created sibling and renames it over the state; the
+        # check creates one the same way. For each fixture the check's verdict must be save_state's, and an entry at
+        # the old fixed name (a leftover file, a directory, a read-only file) obstructs neither.
+        import os
+        for label, prepare in self._fixtures():
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                d = Path(td) / "st"
+                d.mkdir()
+                s = d / "watchdog-state.json"
+                prepare(d, s)
+                try:
+                    listing = sorted(p.name for p in d.iterdir()) if os.access(d, os.R_OK) else None
+                    tmp = d / (s.name + ".tmp")
+                    before = tmp.read_bytes() if tmp.is_file() and os.access(tmp, os.R_OK) else None
+                    problem = wd.state_write_problem(s)
+                    if listing is not None:  # the check leaves the directory as it found it
+                        self.assertEqual(sorted(p.name for p in d.iterdir()), listing)
+                    if before is not None:
+                        self.assertEqual(tmp.read_bytes(), before)  # opened for writing, never truncated
+                    try:
+                        wd.save_state(s, self.STATE)
+                        saved = None
+                    except OSError as e:
+                        saved = e
+                    self.assertEqual(problem is None, saved is None, f"check: {problem!r}; save_state: {saved!r}")
+                finally:
+                    os.chmod(d, 0o700)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file types")
+    def test_a_fifo_or_a_link_at_the_old_temporary_name_is_neither_opened_nor_written(self):
+        # save_state's old open(<state>.tmp, "w") would block on a FIFO there and write through a symbolic link (the
+        # check refused both). It no longer opens any existing name: the check passes, save_state succeeds, and both
+        # entries are left as they were.
+        import os
+        import stat
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "watchdog-state.json"
+            tmp = d / (s.name + ".tmp")
+            target = d / "elsewhere"
+            target.write_text("keep")
+            for make in (lambda: os.mkfifo(tmp), lambda: os.symlink(target, tmp)):
+                make()
+                box = {}
+
+                def both():
+                    box["p"] = wd.state_write_problem(s)
+                    wd.save_state(s, self.STATE)
+                    box["saved"] = True
+                th = threading.Thread(target=both, daemon=True)
+                th.start()
+                th.join(10)
+                self.assertFalse(th.is_alive(), "blocked on the entry at the old temporary name")
+                self.assertIsNone(box["p"])
+                self.assertTrue(box.get("saved"))
+                self.assertEqual(target.read_text(), "keep")
+                self.assertTrue(stat.S_ISFIFO(os.lstat(tmp).st_mode) or tmp.is_symlink())
+                self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+                tmp.unlink()
+
+    @unittest.skipIf(sys.platform == "win32", "the sticky bit is POSIX")
+    def test_state_write_problem_refuses_a_rename_the_sticky_bit_forbids(self):
+        # rename() in a sticky directory needs the caller to own the file or the directory; ownership is faked, since
+        # only root could create another user's file, and root is exempt from the rule
+        import os
+        import stat
+        real_lstat = os.lstat
+        me = 4242
+        for owner, expect in ((me + 2, "sticky"), (me, None)):
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                s = d / "watchdog-state.json"
+                s.write_text("{}")
+                os.chmod(d, 0o1777)
+
+                def faked(real, name):
+                    def call(p, *a, **k):
+                        seen.add((name, Path(p)))  # what the check asked: the witness that it saw this owner
+                        st = real(p, *a, **k)
+                        uid = me + 1 if Path(p) == d else owner if Path(p) == s else me
+                        return os.stat_result(tuple(st)[:4] + (uid,) + tuple(st)[5:10])  # no-act: the value the sites wd-sticky/* substitute; their removal is theirs
+                    return call
+                seen = set()
+                try:
+                    with patch.object(wd.os, "lstat", faked(real_lstat, "lstat")), patch.object(wd.os, "stat", faked(os.stat, "stat")), \
+                            patch.object(wd.os, "geteuid", lambda: seen.add(("geteuid", None)) or me):  # site wd-sticky/lstat act; site wd-sticky/stat act; site wd-sticky/geteuid act
+                        p = wd.state_write_problem(s)
+                finally:
+                    os.chmod(d, 0o700)
+                # the check saw the faked owners of the state and the directory, and the faked euid (GPT on 8f6150e, F2)
+                self.assertLessEqual({("lstat", s), ("stat", d), ("geteuid", None)}, seen, seen)
+                if expect is None:
+                    self.assertIsNone(p)
+                else:
+                    self.assertIn(expect, p or "")
+                self.assertTrue(stat.S_ISREG(real_lstat(s).st_mode))
+
+    def test_the_timeout_bound_is_the_longest_wait_the_executor_makes_on_every_platform(self):
+        # GPT on d081534, F1: a finite --timeout such as 10**300 passed the predicate, and the supervisor's wait for it
+        # (select.select on POSIX, after the reservation and the issued authorization) could not represent it
+        import math
+        import select
+        import socket
+        import threading
+        he = wd.host_execution
+        bound = he.TIMEOUT_MAX_S
+        self.assertEqual(bound, 0xFFFFFFFE // 1000 - math.ceil(he.GRACE_S))  # Windows' longest wait less one grace
+        self.assertEqual(bound, 4294965)
+        self.assertIsNone(wd.timeout_problem(bound))  # the bound itself is accepted
+        self.assertIsNone(wd.timeout_problem(30))
+        for label, over in (("nextafter(bound)", math.nextafter(bound, math.inf)), ("bound + 1", bound + 1),
+                            ("10**300", 10 ** 300), ("1e300", 1e300)):
+            with self.subTest(over=label):  # one label per value: a case is its call site and its label
+                self.assertIn(f"--timeout must be at most {bound} seconds", wd.timeout_problem(over))
+        # the preflight's verdict for 1e300 against an isolated select, on a local socket pair that is already readable
+        a, b = socket.socketpair()
+        try:
+            b.send(b"x")
+            with self.assertRaises((OverflowError, ValueError, OSError)):
+                select.select([a], [], [], 1e300)
+            # every wait the executor makes for the longest accepted timeout takes it on this platform, without
+            # blocking: select (POSIX, timeout plus one grace period), a finished thread's join (both)
+            self.assertEqual(select.select([a], [], [], bound + he.GRACE_S)[0], [a])
+        finally:
+            a.close()
+            b.close()
+        t = threading.Thread(target=lambda: None)
+        t.start()
+        t.join(bound + he.GRACE_S)
+        self.assertFalse(t.is_alive())
+        if wd.os.name == "nt":  # Popen.wait: WaitForSingleObject in milliseconds, at most 0xFFFFFFFE
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            while p.poll() is None:
+                pass
+            p.returncode = None  # make wait() ask Windows again, with the longest timeout  # site wd-timeout-bound/returncode owned
+            self.assertEqual(p.wait(timeout=bound + he.GRACE_S), 0)
+            # beyond the limit the wait is not honoured: for a process still running, a wait of 2**32 milliseconds is
+            # refused (OverflowError) or ends at once (TimeoutExpired: the count wraps), where an honoured one would
+            # block for 49.7 days. CI's Windows runner did not refuse the value (run 48028514355 on 6ec6bbb).
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            box = {}
+
+            def over():
+                try:
+                    live.wait(timeout=4294967.296)
+                    box["r"] = "returned"
+                except Exception as e:  # recorded, asserted below
+                    box["r"] = type(e).__name__
+            th = threading.Thread(target=over, daemon=True)
+            th.start()
+            th.join(15)
+            live.kill()
+            live.wait()
+            self.assertIn(box.get("r"), ("OverflowError", "TimeoutExpired"), "a wait beyond the limit was honoured")
+        r = run_watchdog(Path(tempfile.gettempdir()) / "unused-preflight-state.json", "t",
+                         "--timeout", str(bound + 1), cmd=[sys.executable, "-c", "pass"])
+        self.assertEqual(r.returncode, 3, r.stderr)  # the watchdog refuses it itself, before its lock or state
+        self.assertIn(f"--timeout must be at most {bound} seconds", r.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "save_state flushes the directory on POSIX only")
+    def test_state_write_problem_refuses_a_directory_the_filesystem_cannot_flush(self):
+        # GPT on d081534, F2: opening the directory does not show that it can be flushed; a filesystem that answers a
+        # directory fsync with EINVAL passed the check and failed save_state
+        import errno
+        import os
+        import stat
+        real = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Invalid argument")  # act wd-dir-flush/raise raise
+            return real(fd)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            with patch.object(wd.os, "fsync", fsync):  # site wd-dir-flush/fsync act
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("cannot be flushed", problem)
+            s.unlink(missing_ok=True)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
+
+    @unittest.skipIf(sys.platform == "win32", "save_state flushes the directory on POSIX only")
+    def test_state_write_problem_closes_the_directory_when_its_flush_is_interrupted(self):
+        # GPT on bd4bff0, F11: an interruption during the directory fsync left its descriptor open; it is closed
+        # exactly once and the interruption still propagates
+        import os
+        import stat
+        real_fsync, real_close = os.fsync, os.close
+        dir_fds, closes = [], []
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_fds.append(fd)
+                raise KeyboardInterrupt  # act wd-dir-flush-interrupt/raise raise
+            return real_fsync(fd)
+
+        def close(fd):
+            if fd in dir_fds:
+                closes.append(fd)
+            return real_close(fd)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            with patch.object(wd.os, "fsync", fsync), patch.object(wd.os, "close", close):  # site wd-dir-flush-interrupt/fsync act; site wd-dir-flush-interrupt/close instrument
+                with self.assertRaises(KeyboardInterrupt):
+                    wd.state_write_problem(s)
+            self.assertEqual(len(dir_fds), 1)
+            self.assertEqual(closes, dir_fds)  # closed, once
+            with self.assertRaises(OSError):  # and no longer open
+                os.fstat(dir_fds[0])
+            self.assertEqual(list(Path(td).iterdir()), [])
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same directory, flushed for real
+
+
+    def test_save_state_never_writes_through_another_name_for_an_existing_file(self):
+        # GPT on 1d5ac28, F1 (P1): save_state opened the fixed <state>.tmp with truncation. A hard link there made the
+        # save overwrite the file at the other name, or truncate the previous state in place before the rename.
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "watchdog-state.json"
+            tmp = d / (s.name + ".tmp")
+            other = d / "elsewhere.txt"
+            other.write_bytes(b"another file\n")
+            try:
+                os.link(other, tmp)
+            except OSError as e:
+                self.skipTest(f"no hard links here ({e})")
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, self.STATE)
+            self.assertEqual(other.read_bytes(), b"another file\n")  # the other file, byte for byte
+            self.assertEqual(tmp.read_bytes(), b"another file\n")
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+            # the previous state, aliased at the old temporary name and kept at a third name
+            old = s.read_bytes()
+            tmp.unlink()
+            os.link(s, tmp)
+            backup = d / "state.bak"
+            os.link(s, backup)
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, dict(self.STATE, attempts=1))
+            self.assertEqual(backup.read_bytes(), old)  # the previous state's file, byte for byte
+            self.assertEqual(tmp.read_bytes(), old)
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8"))["attempts"], 1)
+            self.assertEqual(sorted(p.name for p in d.iterdir()), sorted([s.name, tmp.name, other.name, backup.name]))
+
+    def _bounded(self, fn, seconds=10):
+        """fn() in a thread: {"r": result} or {"e": exception}; fails the test instead of hanging on a blocking open."""
+        import threading
+        box = {}
+
+        def go():
+            try:
+                box["r"] = fn()
+            except BaseException as e:  # SystemExit included: load_state reports with it
+                box["e"] = e
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(seconds)
+        self.assertFalse(th.is_alive(), "blocked on a FIFO")
+        return box
+
+    @unittest.skipIf(sys.platform == "win32", "FIFOs are POSIX")
+    def test_a_fifo_at_the_lock_or_the_state_is_refused_without_blocking(self):
+        # GPT on 1d5ac28, F3: _TaskLock opened <state>.lock and load_state read the state with blocking opens; a FIFO
+        # with no writer at either path made the supervisor (and the dispatch preflight) wait forever
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            os.mkfifo(s.with_name(s.name + ".lock"))
+            lock = wd._TaskLock(s)
+            self.assertEqual(self._bounded(lock.acquire).get("r"), wd._TaskLock.FAILED)
+            self.assertIn("not a regular file", lock.error)
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("cannot lock", r.stderr)
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "watchdog-state.json"
+            os.mkfifo(s)
+            e = self._bounded(lambda: wd.load_state(s, "t")).get("e")
+            self.assertIsInstance(e, SystemExit)
+            self.assertIn("not a regular file", str(e))
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("invalid", r.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "FIFOs are POSIX")
+    def test_the_escalation_package_neither_reads_nor_writes_through_a_fifo_or_a_link(self):
+        # the same sweep for the package the supervisor writes when it stops (by default beside the state): its brief
+        # and decision were read with read_text, and the package written with write_text, both blocking on a FIFO
+        # and the write following a hard or symbolic link
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "state.json"
+            brief = d / "brief.json"
+            os.mkfifo(brief)
+            out = d / "stop.json"
+            other = d / "elsewhere.json"
+            other.write_text("keep")
+            os.link(other, out)
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--brief", str(brief),
+                             "--escalation-out", str(out), cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+                             timeout=30)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["brief"], {"_unparsed_path": str(brief)})
+            self.assertEqual(other.read_text(), "keep")
+            out.unlink()
+            os.mkfifo(out)
+            s.unlink()
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out),
+                             cmd=[sys.executable, "-c", "import sys; sys.exit(1)"], timeout=30)
+            self.assertEqual(r.returncode, 2, r.stderr)  # the FIFO is replaced by the package, never opened
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
+
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX modes")
+    def test_a_replaced_report_or_state_is_never_more_open_than_before(self):
+        # GPT on a723774, F1 (P1): the new sibling took the umask's mode (0644 under umask 022) and was renamed over an
+        # owner-only report, which can hold the brief, the decision and the log tail
+        import os
+        import stat
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        old_umask = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                s = d / "state.json"
+                out = d / "stop.json"
+                out.write_text("{}")
+                os.chmod(out, 0o600)
+                for _ in range(2):  # the second run stops the stopped task again and replaces the report again
+                    r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out),
+                                     cmd=fail)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(s).st_mode), 0o600)  # the state: owner-only
+                os.chmod(out, 0o400)  # narrower than the default: kept
+                r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o400)
+                default = wd.package_path(s, "blocked")  # a new report beside the state: owner-only from the start
+                r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(stat.S_IMODE(os.stat(default).st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows limits the whole path, not one name")
+    def test_a_state_or_report_name_near_the_component_limit_is_written(self):
+        # GPT on a723774, F3: the temporary name appended the pid and 16 hex to the whole state name, so a 240-byte
+        # state name (its lock and report fit in 255) failed with ENAMETOOLONG
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / ("s" * 235 + ".json")  # 240 bytes; the lock is 245 and the default report 248
+            self.assertIsNone(wd.state_write_problem(s))
+            wd.save_state(s, self.STATE)
+            self.assertEqual(json.loads(s.read_text(encoding="utf-8")), self.STATE)
+            fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", cmd=fail)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue(wd.package_path(s, "blocked").is_file())
+            out = d / ("p" * 250 + ".json")  # an explicit report name of 255 bytes
+            r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", "--escalation-out", str(out), cmd=fail)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue(out.is_file())
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
+
+    @unittest.skipIf(sys.platform == "win32", "creating a symbolic link needs a privilege on Windows")
+    def test_a_link_at_the_lock_is_refused_and_never_followed(self):
+        # GPT on a723774, F4: _TaskLock opened <state>.lock with O_CREAT through links, so a dangling symbolic link
+        # there made the supervisor (and the dispatch preflight) create its target
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s = d / "state.json"
+            target = d / "made-through-the-link"
+            os.symlink(target, s.with_name(s.name + ".lock"))
+            lock = wd._TaskLock(s)
+            self.assertEqual(lock.acquire(), wd._TaskLock.FAILED)
+            self.assertIn("link", lock.error)
+            self.assertFalse(os.path.lexists(target))
+            r = run_watchdog(s, "t", "--timeout", "5", cmd=[sys.executable, "-c", "pass"], timeout=30)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertFalse(os.path.lexists(target))
+            target.write_text("")  # a link to an existing file is refused too
+            self.assertEqual(wd._TaskLock(s).acquire(), wd._TaskLock.FAILED)
+
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX modes")
+    def test_state_write_problem_narrows_its_sibling_as_save_state_does(self):
+        # GPT on 26570ad, 4: a 0400 state needs fchmod on the new sibling (the save keeps the mode); where fchmod is
+        # denied the preflight passed and the real save failed, after the dispatch had reserved the decision
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            wd.save_state(s, self.STATE)
+            os.chmod(s, 0o400)
+
+            def deny(fd, mode):
+                raise PermissionError(1, "Operation not permitted")  # act wd-fchmod/raise raise
+            with patch.object(wd.os, "fchmod", deny):  # site wd-fchmod/fchmod act
+                problem = wd.state_write_problem(s)
+                with self.assertRaises(OSError):
+                    wd.save_state(s, self.STATE)
+            self.assertIsNotNone(problem)
+            self.assertIn("mode", problem)
+            self.assertIsNone(wd.state_write_problem(s))  # control: the same file, fchmod allowed
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["state.json"])  # no sibling left
+
+    @unittest.skipIf(sys.platform == "win32", "Windows limits the whole path, not one name")
+    def test_the_default_report_of_a_long_state_name_is_published(self):
+        # GPT on 26570ad, 6: a 249-byte state name (its lock is 254 bytes) gave a 257-byte default report name, and the
+        # report failed with ENAMETOOLONG after the task had run
+        import os
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / ("s" * 244 + ".json")
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(status):
+                    if s.exists():
+                        s.unlink()
+                    r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    out = wd.package_path(s, status)
+                    self.assertLessEqual(len(os.fsencode(out.name)), 255)
+                    self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], status)
+                    self.assertIn(out, wd.supervisor_paths(s))
+                    self.assertEqual(wd.package_path(s, status), out)  # deterministic
+            short = Path(td) / "state.json"  # a name that fits keeps its stem whole
+            self.assertRegex(wd.package_path(short, "blocked").name, r"^state\.blocked\.[0-9a-f]{16}\.json$")
+
+
+    @unittest.skipIf(sys.platform == "win32", "Windows limits the whole path, not one name")
+    def test_distinct_states_never_share_a_default_report(self):
+        # GPT on cf46401, 2 (P1): a long state's shortened report name could be a shorter state's plain one (two .json
+        # names of 249 and 247 bytes), and "work.json" and "work.state" shared one: the later report replaced the
+        # earlier task's
+        import hashlib
+        long_stem = "s" * 244
+        short_stem = "s" * 225 + "~" + hashlib.sha256(long_stem.encode()).hexdigest()[:16]
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        for a_name, b_name in ((long_stem + ".json", short_stem + ".json"), ("work.json", "work.state")):
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(a=a_name[:12], b=b_name[:12], status=status), tempfile.TemporaryDirectory() as td:
+                    a, b = Path(td) / a_name, Path(td) / b_name
+                    self.assertNotEqual(wd.package_path(a, status), wd.package_path(b, status))
+                    for s in (a, b):
+                        r = run_watchdog(s, "t", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                    for s in (a, b):  # both reports kept, each where its own state names it
+                        self.assertEqual(json.loads(wd.package_path(s, status).read_text(encoding="utf-8"))["status"],
+                                         status)
+
+    def test_the_default_report_fits_the_directorys_own_name_limit(self):
+        # GPT on cf46401, 6: on a directory with a 143-byte name limit, a 136-byte state (its lock is 141) gave a
+        # 144-byte report name; the limit is the directory's (os.pathconf PC_NAME_MAX), with 255 bytes as the fallback
+        import errno
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / ("s" * 131 + ".json")
+            with patch.object(wd.os, "pathconf", lambda path, name: 143, create=True):  # site wd-name-limit/pathconf-143 act
+                for status in ("blocked", "needs-human"):
+                    out = wd.package_path(s, status)
+                    self.assertLessEqual(len(os.fsencode(out.name)), 143)
+                    self.assertIn(out, wd.supervisor_paths(s))
+
+            def unknown(path, name):
+                raise OSError(errno.EINVAL, "Invalid argument")  # act wd-pathconf/raise raise -> return 255
+            long, failures = Path(td) / ("s" * 244 + ".json"), []
+            with patch.object(wd.os, "pathconf", observed(failures, "pathconf", unknown), create=True):  # not reported  # site wd-name-limit/pathconf-unknown act
+                self.assertLessEqual(len(os.fsencode(wd.package_path(long, "blocked").name)), 255)
+                self.assertEqual(wd._name_max(Path(td)), 255)
+            self.assertEqual(failures, [("pathconf", 1, errno.EINVAL), ("pathconf", 2, errno.EINVAL)])  # the filesystem did not report it (GPT on 680fb49)
+
+
+    def test_state_write_problem_refuses_and_removes_its_sibling_when_a_close_fails(self):
+        # GPT on cf46401, 7: a close of the probe sibling that reported EIO skipped its removal, and the error escaped
+        # the preflight instead of refusing
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            real, failed = os.close, []
+
+            def close(fd):
+                real(fd)
+                if not failed:
+                    failed.append(fd)
+                    raise OSError(5, "Input/output error")  # act wd-probe-close/raise raise
+            with patch.object(wd.os, "close", close):  # site wd-probe-close/close act
+                try:
+                    problem = wd.state_write_problem(s)
+                except OSError as e:
+                    problem = e
+            self.assertIsInstance(problem, str)
+            self.assertIn("Input/output error", problem)
+            self.assertEqual(list(Path(td).iterdir()), [])  # the sibling it created is gone
+
+
+    def test_state_write_problem_removes_its_sibling_when_interrupted(self):
+        # GPT on c5e4566, F6: an interruption during the probe sibling's flush skipped both its close and its removal
+        # (they followed the try block); each cleanup is attempted once, and the interruption is what is raised
+        import os
+        for where in ("fsync", "close"):
+            with self.subTest(where), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                real_fsync, real_close, real_new = os.fsync, os.close, wd._new_sibling
+                sibling, closed = [], []
+
+                def new_sibling(path):
+                    fd, tmp = real_new(path)
+                    sibling.append(fd)
+                    return fd, tmp
+
+                def fsync(fd):
+                    if where == "fsync" and sibling and fd == sibling[0]:
+                        raise KeyboardInterrupt  # act wd-sibling-interrupt/fsync-raise raise
+                    return real_fsync(fd)
+
+                def close(fd):
+                    real_close(fd)
+                    if sibling and fd == sibling[0]:
+                        closed.append(fd)
+                        if where == "close":
+                            raise KeyboardInterrupt  # act wd-sibling-interrupt/close-raise raise
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(wd, "_new_sibling", new_sibling))  # site wd-sibling-interrupt/new-sibling instrument
+                    stack.enter_context(patch.object(wd.os, "close", close))  # site wd-sibling-interrupt/close act
+                    if where == "fsync":  # only where the flush is interrupted (GPT on 8f6150e, F2)
+                        stack.enter_context(patch.object(wd.os, "fsync", fsync))  # site wd-sibling-interrupt/fsync act
+                    with self.assertRaises(KeyboardInterrupt):
+                        wd.state_write_problem(s)
+                self.assertEqual(closed, sibling)  # closed once
+                self.assertEqual(list(Path(td).iterdir()), [])  # and removed
+
+    def test_a_save_that_cannot_open_its_sibling_still_removes_it_when_the_close_fails(self):
+        # GPT on c5e4566, F6 (the same pattern in _write_replacing): a failing close skipped the removal
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            real_close, real_fdopen = os.close, os.fdopen
+
+            def close(fd):
+                real_close(fd)
+                raise OSError(5, "Input/output error")  # act wd-save-close/raise raise
+
+            def fdopen(*a, **k):
+                raise OSError(24, "Too many open files")  # act wd-save-fdopen/raise raise -> return real_fdopen(*a, **k)
+            failures = []
+            with patch.object(wd.os, "fdopen", observed(failures, "fdopen", fdopen)), \
+                    patch.object(wd.os, "close", observed(failures, "close", close)):  # site wd-save/fdopen act; site wd-save/close act
+                with self.assertRaisesRegex(OSError, "Too many open files"):  # the original error
+                    wd.save_state(s, dict(SupervisorPreflight.STATE))
+            self.assertEqual(failures, [("fdopen", 1, 24), ("close", 1, 5)])  # both faults raised, each once (GPT on 680fb49)
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_a_state_named_like_a_default_report_is_refused(self):
+        # GPT on c5e4566, F4: "work.json"'s blocked report is "work.blocked.<16 hex>.json"; another task whose state was
+        # that path had it replaced by work.json's escalation, which holds only work.json's lock. Report names are
+        # reserved: a state named like one is refused, by the watchdog and by the preflight's predicate
+        fail = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        ok = [sys.executable, "-c", "pass"]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            a = d / "work.json"
+            for status in ("blocked", "needs-human"):
+                report = wd.package_path(a, status)
+                tail = report.name[len("work"):]
+                spellings = {  # the report's own name, and names a case-insensitive filesystem takes for it
+                    "exact": report.name, "upper case": report.name.upper(),
+                    "kelvin sign for k": "work" + tail.replace("k", "\u212a"),
+                    "no stem": tail, "another stem": "other" + tail,
+                }
+                for label, name in spellings.items():
+                    with self.subTest(status=status, spelling=label):
+                        b = d / name
+                        r = run_watchdog(b, "b", "--timeout", "5", cmd=ok)
+                        self.assertEqual(r.returncode, 3, r.stderr)
+                        self.assertIn("named like a default escalation report", r.stderr)
+                        self.assertEqual(list(d.iterdir()), [])  # refused before its lock: nothing created
+                        self.assertIn("named like a default escalation report", wd.state_name_problem(b))
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                r = run_watchdog(a, "a", "--timeout", "5", "--allowance", "0", *extra, cmd=fail)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                a.unlink()
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.suffix == ".json"),
+                             sorted(wd.package_path(a, st).name for st in ("blocked", "needs-human")))
+            for name in ("work.blocked.json", "work.blocked.c35b.json", "blocked.c35b8a9e4d122e8c.json",
+                         "work.blocked.c35b8a9e4d122e8c.json.bak", "work.failed.c35b8a9e4d122e8c.json"):
+                with self.subTest(control=name):  # names that only resemble a report are states as before
+                    self.assertIsNone(wd.state_name_problem(d / name))
+                    r = run_watchdog(d / name, "c", "--timeout", "5", cmd=ok)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_directory_too_short_for_a_default_report_is_refused_before_the_command(self):
+        # GPT on c5e4566, F5: shortening the stem to nothing could still leave a report name over the directory's
+        # limit: at 32 bytes "s.json"'s needs-human report was 34 bytes, while the state, its lock and the 24-byte
+        # sibling all fit. The supervisor now refuses such a directory before the command runs; the smallest limit it
+        # accepts is the length of ".needs-human.<16 hex>.json", and there both reports are written
+        import os
+        minimum = len(os.fsencode(".needs-human." + "0" * 16 + ".json"))
+        self.assertEqual(minimum, 34)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s, marker = d / "s.json", d / "ran"
+            cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close(); import sys; sys.exit(1)"]
+            for limit in (32, minimum - 1):
+                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
+                    for extra in ((), ("--human-requested",)):
+                        rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                      *extra, "--", *cmd])
+                        self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
+                        self.assertEqual(rc, 3)
+                    self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
+                    out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
+                    out.mkdir()
+                    rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                  "--escalation-out", str(out / "r.json"), "--", *cmd])
+                    self.assertEqual(rc, 2)
+                    self.assertTrue(marker.exists())
+                    for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
+                        f.unlink()
+                    out.rmdir()
+            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):  # site wd-short-dir/pathconf-minimum act
+                self.assertIsNone(wd.state_name_problem(s))
+                for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                    with self.subTest(status=status):
+                        self.assertEqual(wd.os.pathconf(d, "PC_NAME_MAX"), minimum)  # the limit in force (F2)
+                        if s.exists():
+                            s.unlink()
+                        rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                      *extra, "--", *cmd])
+                        self.assertEqual(rc, 2)
+                        report = wd.package_path(s, status)
+                        self.assertLessEqual(len(os.fsencode(report.name)), minimum)
+                        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], status)
+
+
+class RepairExitCode(unittest.TestCase):
+    """--repair-exit-code (owner decision 2026-12-08, option c): a caller that opts in names the one exit code that
+    proves its command sent nothing (the Grok dispatcher's child: it closed its handoff before any request). With it,
+    only that code makes a failed attempt repairable; every other failure is terminal. Without it, nothing changes.
+    These run on Linux, macOS and Windows (the watchdog-containment job)."""
+
+    CODE = 6
+
+    def exiting(self, code: int) -> list[str]:
+        return [sys.executable, "-c", f"import sys; sys.exit({code})"]
+
+    def state(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_without_opting_in_the_code_is_an_ordinary_failure(self):
+        # the shared contract: an ordinary command exiting with the chosen code keeps today's repair behaviour
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", cmd=self.exiting(self.CODE))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("caller may retry once", r.stderr)
+            self.assertNotIn("conditional", r.stderr)  # not opted in: today's report
+            self.assertTrue(self.state(s)["repair_pending"])
+            r = run_watchdog(s, "t", "--timeout", "30", "--diff-hash", "changed", cmd=self.exiting(0))  # the repair runs
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_opted_in_only_the_named_code_grants_the_repair(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(self.CODE))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("caller may retry once", r.stderr)
+            # opted in, the grant is conditional: the caller's own record decides (owner decision 2026-12-08)
+            self.assertIn("conditional: the caller admits the repair only if its own record holds a valid terminal "
+                          "outcome for this attempt", r.stderr)
+            self.assertTrue(self.state(s)["repair_pending"])
+
+    def test_opted_in_with_several_codes_each_grants_the_repair(self):
+        for code in (6, 7):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", "6", "--repair-exit-code", "7",
+                                 cmd=self.exiting(code))
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertTrue(self.state(s)["repair_pending"])
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", "6", "--repair-exit-code", "7",
+                             cmd=self.exiting(5))
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("not 6, 7", self.state(s)["terminal_reason"])
+
+    def test_opted_in_any_other_failure_is_terminal(self):
+        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]
+        for code in (1, 3, 5, 7, 255):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
+                                 cmd=self.exiting(code))
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertNotIn("caller may retry", r.stderr)
+                self.assertIn(f"outcome unknown: the command exited {code}", r.stderr)
+                st = self.state(s)
+                self.assertFalse(st["repair_pending"])
+                self.assertIn("outcome unknown", st["terminal_reason"])
+                self.assertEqual(st["repairs_used"], 0)
+                marker = Path(td) / "ran"  # and nothing runs again for the task
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
+                                 cmd=marker_cmd + [str(marker)])
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertFalse(marker.exists())
+
+    def test_opted_in_success_and_timeout_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Path(td) / "state.json"
+            r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE), cmd=self.exiting(0))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            s2 = Path(td) / "state2.json"
+            r = run_watchdog(s2, "t", "--timeout", "1", "--repair-exit-code", str(self.CODE),
+                             cmd=[sys.executable, "-c", "import time; time.sleep(30)"])
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("wall-clock timeout", self.state(s2)["terminal_reason"])
+
+    def test_an_invalid_code_is_refused_before_anything_runs(self):
+        for bad in ("0", "256", "-1", "x"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", bad, cmd=self.exiting(0))
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertEqual(list(Path(td).iterdir()), [])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
