@@ -755,6 +755,23 @@ After GPT's sixty-second review of #179 (test code only):
   - the coordinator's audit of assertions that accept more than one outcome: B3's verdict test checked that a reason
     starts with its first text in every row but the skips (a skip row's first text was not its start: now it is),
     and the preflight child's test pins the kind of each answer, the three that ended clean included
+
+After GPT's sixty-third review of #179 (test code only): nothing a test expects is taken from the code it tests
+  - the refused-signal test accepts B2's skip only from B2's own prerequisite handler (no_pid_namespace, recorded as B2
+    calls it), with that handler's reason, and never with HOLDSHORT_REQUIRE_PIDNS=1: any skip before B2's first case
+    passed, one B2 gave itself included
+  - each test it drives is compared row by row (DrivenRows: every subtest's outcome and the test's own, successes
+    included) with a list written there, and each case it asked with the older kernel's stand-in flag it was asked
+    with: an extra passing subtest, and R6 run as (False, False), passed
+  - which call the cases must find refused, and with which errno, is what the runner sees itself and the errno the
+    stand-in is given; the stand-in records each call it answers; the cases report the call and the errno as data
+    (pidfds_refused). The expectation was the case program's own pidfd_refusal(), so changing what it reports changed
+    what was expected with it
+  - the class audit of expected values taken from the code under test: the case program's group-flag check sends the
+    kernel's value (include/uapi/linux/pidfd.h), not production's constant, and that constant is pinned to it (a
+    value the kernel refuses read as an older kernel on both sides: C8, R6, R9, R12, R12b and R16 passed); R9 names
+    the keeper's outcome in words written here, not any text of production's table (two texts swapped passed); the
+    census tests and the control's test take their driven test's one row (DrivenRows) too
 """
 from __future__ import annotations
 
@@ -1250,7 +1267,9 @@ def group_flag():  # whether this kernel (or the simulated one) signals the grou
         leader.wait()
         raise
     try:
-        he.signal.pidfd_send_signal(fd, 0, None, he.PIDFD_SIGNAL_PROCESS_GROUP)
+        # PIDFD_SIGNAL_PROCESS_GROUP, as include/uapi/linux/pidfd.h defines it: written here, not production's constant,
+        # which a wrong value would make both sides read as an older kernel (the class audit of GPT's sixty-third review)
+        he.signal.pidfd_send_signal(fd, 0, None, 1 << 2)
         return True
     except OSError as e:  # only EINVAL is an older kernel; anything else is raised: a refusal to its caller
         if e.errno == errno.EINVAL:
@@ -1302,35 +1321,35 @@ out = {}
 # ends, and its test skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1. Only EINVAL from the group signal is an older
 # kernel (no flag); any other error fails the case
 GROUP_FLAG_CASES = ("alive", "member-after-reap", "keeper-killed")
-def pidfd_refusal():  # why pidfds cannot be used by this process here (a missing call, or an errno), or None
+def pidfd_refusal():  # (why, the call, its errno) where pidfds cannot be used by this process here, or None
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
-        return "this Python has no pidfds"
+        return "this Python has no pidfds", "python", None
     try:
         fd = os.pidfd_open(os.getpid())
     except OSError as e:
         if e.errno is None:
             raise
-        return f"pidfd_open was refused here: {os.strerror(e.errno)}"
+        return f"pidfd_open was refused here: {os.strerror(e.errno)}", "pidfd_open", e.errno
     try:
         signal.pidfd_send_signal(fd, 0)
     except OSError as e:
         if e.errno is None:
             raise
-        return f"pidfd_send_signal was refused here: {os.strerror(e.errno)}"
+        return f"pidfd_send_signal was refused here: {os.strerror(e.errno)}", "pidfd_send_signal", e.errno
     finally:
         os.close(fd)
     return None
 if he.LINUX and case in GROUP_FLAG_CASES:
-    unusable = pidfd_refusal()
-    if unusable is None:
+    refusal = pidfd_refusal()
+    if refusal is None:
         try:
             out["group_flag"] = group_flag()
         except OSError as e:
             if e.errno is None:
                 raise
-            unusable = f"the group flag's probe was refused here: {os.strerror(e.errno)}"
-    if unusable:
-        out["pidfds_unusable"] = unusable
+            refusal = (f"the group flag's probe was refused here: {os.strerror(e.errno)}", "group_flag", e.errno)
+    if refusal:  # the reason, shown; and what was refused, as data its test checks (GPT's sixty-third review)
+        out["pidfds_unusable"], out["pidfds_refused"] = refusal[0], {"call": refusal[1], "errno": refusal[2]}
         print(json.dumps(out))
         sys.exit(0)
 if case in ("exit", "timeout"):
@@ -1490,8 +1509,7 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
     time.sleep(0.5)
     out["opened_by_pid"] = [pid for pid in opened if pid != os.getpid()]
     out["keeper_fd_used"] = keeper_fds
-    tail = (out["error"] or "").partition("; the keeper: ")[2]  # what was done to the keeper's own group
-    out["keeper_kill_named"] = tail in getattr(he, "KEEPER_KILL_TEXT", {}).values()
+    out["keeper_kill"] = (out["error"] or "").partition("; the keeper: ")[2]  # what was done to the keeper's own group
     out["child"] = wait_file("child.pid")
     out["command_alive"], out["member_alive"] = alive(out["child"]), alive(wait_file("grandchild.pid"))
 elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores SIGCHLD, so the kernel reaps the keeper
@@ -3075,6 +3093,46 @@ def c_errno_texts() -> frozenset:
     return frozenset(texts)
 
 
+class DrivenRows(unittest.TestResult):
+    """Every outcome a test this file drives (DRIVEN, run with test.run(this)) reports, in the order it reports them, as
+    rows: (its subtest's parameters, or "whole" for the test itself; "pass", "skip", "fail" or "error"; the skip's
+    reason, the failure's message, the error's repr, or None). Successful subtests and the whole test's own success are
+    rows too, so a test's complete outcome is compared, not only its failures and skips (GPT's sixty-third review, F2:
+    counts by kind missed an extra passing subtest, and a subtest run with the wrong parameters)."""
+
+    def __init__(self, driven: unittest.TestCase):
+        super().__init__()
+        self.driven, self.rows = driven, []
+
+    def where(self, test) -> object:
+        return "whole" if test is self.driven else dict(test.params)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.rows.append((self.where(test), "pass", None))
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.rows.append((self.where(test), "skip", reason))
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.rows.append((self.where(test), "fail", str(err[1])))
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.rows.append((self.where(test), "error", repr(err[1])))
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is None:
+            self.rows.append((self.where(subtest), "pass", None))
+        elif issubclass(err[0], test.failureException):
+            self.rows.append((self.where(subtest), "fail", str(err[1])))
+        else:
+            self.rows.append((self.where(subtest), "error", repr(err[1])))
+
+
 @unittest.skipIf(WINDOWS, "process groups are POSIX")
 class GroupIdReuse(unittest.TestCase):
     def setUp(self):
@@ -3097,19 +3155,14 @@ class GroupIdReuse(unittest.TestCase):
         self.skipTest(why)
 
     @staticmethod
-    def driven_outcome(result: unittest.TestResult, runs: int = 1) -> str:
-        """How a test this file drives (test.run(result)) ended, from RESULT's entries counted kind by kind: "pass" with
-        none; "skip", "fail" or "error" only when all RUNS of its outcomes (one per subtest, or one for a test without
-        subtests) are of that one kind; anything else is "mixed", with the counts and the reasons (GPT's sixty-second
-        review, F3: an aggregate took one failure and one skip for the two failures it expected)."""
-        counts = {"fail": len(result.failures), "error": len(result.errors), "skip": len(result.skipped)}
-        if not any(counts.values()):
-            return "pass"
-        kinds = [kind for kind, count in counts.items() if count]
-        if len(kinds) == 1 and counts[kinds[0]] == runs:
-            return kinds[0]
-        reasons = " | ".join(str(entry[1])[-300:] for entry in result.failures + result.errors + result.skipped)
-        return f"mixed: {counts}: {reasons}"
+    def driven_outcome(result: DrivenRows) -> str:
+        """How a test this file drives, one without subtests, ended: its one row's kind ("pass", "skip", "fail" or
+        "error"); anything else, a subtest's row or more than one row, is "mixed", with every row (GPT's sixty-second
+        review, F3: one failure and one skip passed for two failures; its sixty-third, F2: a passing subtest is a row
+        too, and was not counted)."""
+        if len(result.rows) == 1 and result.rows[0][0] == "whole":
+            return result.rows[0][1]
+        return f"mixed: {result.rows}"
 
     def pidfds_unusable(self, why: str) -> None:
         """R6 and R9 read the group flag, which needs pidfds that open and signal: where this Python lacks them, or they
@@ -3317,7 +3370,17 @@ class GroupIdReuse(unittest.TestCase):
                 if LINUX:  # the keeper's group is killed through the pidfd the keeper sent for itself (GPT's fifth review)
                     self.assertTrue(r["keeper_fd_used"] and all(r["keeper_fd_used"]), r)
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
-                self.assertTrue(r["keeper_kill_named"], f"the reason does not say what was done to the keeper's group: {r}")
+                # what was done to the keeper's own group, in words written here (the class audit of GPT's sixty-third
+                # review: any text of production's own table passed): on Linux, through the keeper's pidfd, its group
+                # (6.9 or later) or, by its id while the supervisor holds the keeper unreaped, its group; elsewhere,
+                # without a pidfd, by its id while held, or nothing
+                said = ((("SIGKILL was sent to its own process group through its pidfd",) if r["group_flag"] else
+                         ("SIGKILL was sent to its own process group",)) if LINUX else
+                        ("SIGKILL was sent to its own process group", "its own process group had no member left",
+                         ("the kernel refused SIGKILL to its own process group (EPERM), so a member may still run (macOS "
+                          "also answers so for a group with only zombies left)"),
+                         "nothing was sent to its own process group, which could not be signalled safely"))
+                self.assertIn(r["keeper_kill"], said, f"the reason does not say what was done to the keeper's group: {r}")
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
                 if not LINUX:  # no pidfd: nothing is sent, and the reason says so
                     self.assertIn("nothing was signalled", r["error"])
@@ -4335,11 +4398,11 @@ class GroupIdReuse(unittest.TestCase):
             # how many times b3_reap was asked, and the prctl options it asked of this runner
             test, asked, libc = type(self)(name), [], Libc()
             test.b3_reap = lambda *args, **kwargs: asked.append(args) or (json.loads(json.dumps(reaper)), output)
-            result = unittest.TestResult()
+            result = DrivenRows(test)
             with mock.patch.dict(os.environ), mock.patch.object(ctypes, "CDLL", lambda *args, **kwargs: libc):
                 os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)  # a skip is a skip here, whatever this run requires
                 test.run(result)
-            kind = self.driven_outcome(result)  # one outcome, counted (GPT's sixty-second review's class audit)
+            kind = self.driven_outcome(result)  # its one row (GPT's sixty-second and sixty-third reviews)
             if kind not in ("pass", "skip", "fail"):
                 reasons = " | ".join(str(entry[1])[-500:] for entry in result.errors + result.failures)
                 return f"{kind}: {reasons}", len(asked), libc.calls
@@ -4680,7 +4743,8 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual((got, text in (why or "")), (kind, True), (combo, removed, why, ran))
             r = {"unusable" if got == "unavailable" else "preflight_inconclusive": why}  # as the case reports it
             for strict, expected in ((False, "skip" if kind == "unavailable" else "fail"), (True, "fail")):
-                test, asked, libc, result = type(self)(b3), [], Libc(), unittest.TestResult()
+                test, asked, libc = type(self)(b3), [], Libc()
+                result = DrivenRows(test)
                 test.b3_run = lambda r=r, asked=asked: asked.append(1) or (dict(r), None, json.loads(json.dumps(reaper)),
                                                                             json.dumps(r) + "\n")
                 with mock.patch.dict(os.environ), \
@@ -4691,7 +4755,7 @@ class GroupIdReuse(unittest.TestCase):
                         os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
                     test.run(result)
                 said = (result.skipped or result.failures or result.errors or [(None, "")])[0][1]
-                got_outcome = self.driven_outcome(result)  # one outcome, counted (GPT's sixty-second review)
+                got_outcome = self.driven_outcome(result)  # its one row (GPT's sixty-second and sixty-third reviews)
                 self.assertEqual((got_outcome, text in said, len(asked), libc.calls), (expected, True, 1, [4, 3]),
                                  (removed, strict, said[-600:]))
         # and a stand-in is never an answer: the control that reaches one (no row above removes or replaces anything
@@ -4700,6 +4764,14 @@ class GroupIdReuse(unittest.TestCase):
             (got, why), ran = control(f"{lacks[combo]}{normalize}")
             self.assertEqual((got, "the control reached a stand-in for an API this Python lacks" in (why or "")),
                              ("inconclusive", True), (combo, why, ran))
+
+    def test_the_group_flag_is_the_kernels_value(self):
+        """Production's PIDFD_SIGNAL_PROCESS_GROUP is the kernel's (include/uapi/linux/pidfd.h: 1 << 2). The tests that
+        choose their branch by what the kernel does with that flag (C8, R12 and R12b through pidfd_kill_reach, which
+        sends production's constant) would otherwise read a wrong value, refused with EINVAL, as an older kernel, and
+        expect what production then does (the class audit of GPT's sixty-third review)."""
+        import host_execution as he
+        self.assertEqual(he.PIDFD_SIGNAL_PROCESS_GROUP, 1 << 2)
 
     @unittest.skipUnless(LINUX, "the case's pidfd calls are Linux")
     def test_a_case_runs_whatever_pidfd_apis_this_python_has(self):
@@ -4725,8 +4797,9 @@ class GroupIdReuse(unittest.TestCase):
                 if name == "proc-ours":
                     self.assertEqual(("ours" in r, "group_flag" in r), (True, False), (combo, r))
                 else:
-                    self.assertEqual((r.get("pidfds_unusable"), "group_flag" in r),
-                                     ("this Python has no pidfds", False), (combo, old_kernel, r))
+                    self.assertEqual((r.get("pidfds_unusable"), r.get("pidfds_refused"), "group_flag" in r),
+                                     ("this Python has no pidfds", {"call": "python", "errno": None}, False),
+                                     (combo, old_kernel, r))
 
     @unittest.skipUnless(LINUX, "the case's pidfd calls are Linux")
     def test_a_refused_pidfd_send_signal_skips_only_the_flags_readers(self):
@@ -4734,61 +4807,104 @@ class GroupIdReuse(unittest.TestCase):
         stand-in installed in each case's process before the case program runs; production in that process gets the
         same answer): B2, none of whose cases asks the group flag, reaches its cleanup assertions and passes; R6 and R9,
         which read the flag, skip with an identified reason, or fail with HOLDSHORT_REQUIRE_SECCOMP=1 (GPT's sixty-first
-        review: every case asked the flag, and the refusal failed B2's six cases at their start).
-        GPT's sixty-second review: each of B2, R6 and R9 is a subtest of its own, so B2's own unmet prerequisites skip
-        only B2's (F1); the reason R6 and R9 must give is what the case program's own check (pidfd_refusal) gives in
-        this runner with the same stand-in, so a pidfd_open refused or missing here comes first (F2); and each run's
-        outcomes are counted kind by kind, every one checked for that reason (F3)."""
-        import types
+        review: every case asked the flag, and the refusal failed B2's six cases at their start). Each of B2, R6 and R9
+        is a subtest of its own, so B2's own unmet prerequisites skip only B2's (GPT's sixty-second review, F1).
+        GPT's sixty-third review: nothing this test expects is taken from the code it tests. B2's skip is accepted only
+        as its own prerequisite handler's (no_pid_namespace, recorded here as B2 calls it), with that handler's reason,
+        and never with HOLDSHORT_REQUIRE_PIDNS=1 (F1). Each driven test's complete outcome, its passing subtests and its
+        own success included, is compared row by row with a list written here, and each case it asked with the
+        parameters it was asked with, older kernel's stand-in included (F2: counts by kind). Which call the cases must
+        find refused, and with which errno, is what this runner sees itself (os.pidfd_open, asked here directly) and the
+        errno the stand-in is given; the stand-in records each call it answers, so the record shows whether it was
+        reached (once in each of R6's and R9's cases, with signal 0; in B2's, once in each adopted shape, by production,
+        and nowhere else); the cases report the call and the errno as data (pidfds_refused), and their reason must start
+        with the words for that call, written here (F3: the expectation was the case program's own pidfd_refusal, run
+        here)."""
+        import itertools
         from unittest import mock
         b2 = "test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped"
         r6 = "test_r6_linux_the_fallback_kills_through_the_pidfd_and_never_by_group_id"
         r9 = "test_r9_the_supervisor_kills_only_through_the_pidfd_the_keeper_sent"
+        b2_cases = ["pid-reused-direct-terminate", "pid-reused-direct-exit", "pid-reused-adopted-terminate",
+                    "pid-reused-adopted-exit", "status-kept-reap", "status-kept-killall"]
+        b2_rows = ([({"shape": shape, "fn": fn}, "pass", None) for shape in ("direct", "adopted")
+                    for fn in ("terminate", "exit")]
+                   + [({"keeper": how}, "pass", None) for how in ("reap", "kill_all")] + [("whole", "pass", None)])
+        words = {"python": "this Python has no pidfds", "pidfd_open": "pidfd_open was refused here: ",
+                 "pidfd_send_signal": "pidfd_send_signal was refused here: "}
+        # what this runner sees itself: a pidfd_open this Python lacks, or one refused here, is what the cases find
+        # first (the stand-in is never reached); otherwise the stand-in's own refusal
+        first = ("python", None) if not hasattr(os, "pidfd_open") else None
+        if first is None:
+            try:
+                fd = os.pidfd_open(os.getpid())
+            except OSError as e:
+                first = ("pidfd_open", e.errno)
+            else:
+                os.close(fd)
+        serial = itertools.count()
         for err in ("EPERM", "ENOSYS"):
-            prelude = ("import errno, signal\n"
-                       "def refused(*args, **kwargs):\n"
-                       f"    raise OSError(errno.{err}, 'pidfd_send_signal refused (a stand-in for a sandbox)')\n"
-                       "signal.pidfd_send_signal = refused\n")
-
-            def refused(*args, err=err, **kwargs):
-                raise OSError(getattr(errno, err), "pidfd_send_signal refused (a stand-in for a sandbox)")
-            # what the cases must report: the case program's own check, run here with the same stand-in; only its
-            # fixed part is matched, so no text formed in two processes is compared
-            why = self.reuse_def("pidfd_refusal", {"os": os, "signal": types.SimpleNamespace(pidfd_send_signal=refused)})()
-            self.assertIsNotNone(why, "the stand-in refuses every call, so something is refused here")
-            reason = why if why == "this Python has no pidfds" else why[:why.index(": ") + 2]
-            for name, strict, expected, runs, cases in (
-                    (b2, False, "pass", 6, ["pid-reused-direct-terminate", "pid-reused-direct-exit",
-                                            "pid-reused-adopted-terminate", "pid-reused-adopted-exit",
-                                            "status-kept-reap", "status-kept-killall"]),
-                    (r6, False, "skip", 2, ["alive", "alive"]), (r6, True, "fail", 2, ["alive", "alive"]),
-                    (r9, False, "skip", 2, ["keeper-killed", "keeper-killed"]),
-                    (r9, True, "fail", 2, ["keeper-killed", "keeper-killed"])):
+            number = getattr(errno, err)
+            call, call_errno = first or ("pidfd_send_signal", number)
+            reached = [{"call": "pidfd_send_signal", "signal": 0, "errno": number}] if first is None else []
+            for name, strict in ((b2, False), (r6, False), (r6, True), (r9, False), (r9, True)):
                 with self.subTest(err=err, test=name[:8], strict=strict):
-                    test, asked, result = type(self)(name), [], unittest.TestResult()
+                    test = type(self)(name)
+                    result, calls, handled = DrivenRows(test), [], []
 
-                    def case(case_name, old_kernel=False, prefix=(), real_case=test.case, asked=asked, prelude=prelude):
-                        asked.append(case_name)
-                        return real_case(case_name, old_kernel, prefix, prelude=prelude)
+                    def case(case_name, old_kernel=False, prefix=(), real_case=test.case, calls=calls, err=err):
+                        log = self.dir / f"standin-{next(serial)}.log"
+                        prelude = ("import errno, json, signal\n"
+                                   "def refused(fd, sig, *args, **kwargs):\n"
+                                   f"    with open({str(log)!r}, 'a') as record:\n"
+                                   "        record.write(json.dumps({'call': 'pidfd_send_signal', 'signal': int(sig), "
+                                   f"'errno': errno.{err}}}) + '\\n')\n"
+                                   f"    raise OSError(errno.{err}, 'pidfd_send_signal refused (a stand-in for a sandbox)')\n"
+                                   "signal.pidfd_send_signal = refused\n")
+                        asked = {"case": case_name, "old_kernel": old_kernel}
+                        calls.append(asked)
+                        r = real_case(case_name, old_kernel, prefix, prelude=prelude)
+                        asked.update(refused=r.get("pidfds_refused"), unusable=r.get("pidfds_unusable"),
+                                     standin=[json.loads(line) for line in
+                                              (log.read_text().splitlines() if log.exists() else [])])
+                        return r
                     test.case = case
+                    if name == b2:  # B2's prerequisite handler, as B2 calls it: the one skip B2 may give here
+
+                        def no_pid_namespace(why, real=test.no_pid_namespace, handled=handled):
+                            handled.append(why)
+                            real(why)
+                        test.no_pid_namespace = no_pid_namespace
                     with mock.patch.dict(os.environ):
                         os.environ.pop("HOLDSHORT_REQUIRE_SECCOMP", None)
                         if strict:
                             os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
                         test.run(result)
-                    if name == b2 and not asked:  # B2's own prerequisites are unmet here: this subtest alone says so
-                        before = self.driven_outcome(result)  # one outcome, before any of its subtests
-                        if before == "skip":
-                            self.skipTest(f"B2 cannot run here: {result.skipped[0][1]}")
-                        self.fail(f"B2 asked none of its cases: {before}")
-                    got = self.driven_outcome(result, runs)
-                    self.assertEqual((got, asked), (expected, cases), (err, name, strict))
-                    for entry in result.failures if strict else result.skipped:  # each one, with the reason
-                        said = str(entry[1])
-                        self.assertIn(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {reason}" if strict else reason, said,
-                                      (err, name, strict))
-                        if not strict:
-                            self.assertTrue(said.startswith(reason), (err, name, said))
+                    if name == b2:
+                        if not calls:  # B2's own prerequisites are unmet here: only its handler's skip says so
+                            if (os.environ.get("HOLDSHORT_REQUIRE_PIDNS") != "1" and len(handled) == 1
+                                    and result.rows == [("whole", "skip", handled[0])]):
+                                self.skipTest(f"B2 cannot run here: {handled[0]}")
+                            self.fail(f"B2 asked none of its cases; it reported {result.rows}, and its prerequisite "
+                                      f"handler was called with {handled}")
+                        self.assertEqual(result.rows, b2_rows, err)
+                        # and the stand-in's own record: no B2 case asks the group flag's check (every case did
+                        # before); production met the refusal once in each adopted shape, where a live process (X) is
+                        # left for its cleanup to end, and passed there by its fallback; nowhere else is it asked
+                        self.assertEqual([(c["case"], c["old_kernel"], c["refused"], c["standin"]) for c in calls],
+                                         [(c, False, None, reached if "adopted" in c else []) for c in b2_cases], err)
+                        continue
+                    asked = "alive" if name == r6 else "keeper-killed"
+                    self.assertEqual([(c["case"], c["old_kernel"], c["refused"], c["standin"]) for c in calls],
+                                     [(asked, old, {"call": call, "errno": call_errno}, reached) for old in (False, True)],
+                                     (err, name, strict))
+                    for c in calls:  # in the case program's words for that call; its errno is checked as a number
+                        self.assertTrue(c["unusable"] == words[call] if call == "python"
+                                        else (c["unusable"] or "").startswith(words[call]), (err, name, c))
+                    self.assertEqual(result.rows, [({"old_kernel": old}, "fail" if strict else "skip",
+                                                    f"HOLDSHORT_REQUIRE_SECCOMP=1, but {c['unusable']}" if strict
+                                                    else c["unusable"]) for old, c in zip((False, True), calls)],
+                                     (err, name, strict))
 
     def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
                 popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
