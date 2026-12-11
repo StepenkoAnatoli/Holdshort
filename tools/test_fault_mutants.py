@@ -14,7 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 TOOLS = Path(__file__).resolve().parent
 TOOL = TOOLS / "fault_mutants.py"
@@ -697,7 +697,7 @@ class T(unittest.TestCase):
     def test_reads(self):
         self.assertTrue("unittest.mock" in sys.modules)
         self.assertIsNotNone(sys.modules["os"])
-        self.assertTrue(vars(State)["flag"] is False)
+        self.assertTrue(vars(State)["flag"] is False)  # EXPECT (vars(x) by key: not resolved; b0804b5, F3)
         name = "flag"
         self.assertTrue(vars(State)[name] is False)  # EXPECT (a local key: no accepted form; GPT on 0383ee1, F1)
         self.assertEqual(len(vars(State)), len(dict(vars(State))))
@@ -1255,7 +1255,7 @@ def through_a_parameter(importlib):
 
 
 held = importlib  # EXPECT
-importlib.import_module("json")  # EXPECT
+importlib.import_module("json")  # the parameter above binds only in its own function's scope chain (b0804b5, F1)
 
 
 class T(unittest.TestCase):
@@ -1525,12 +1525,503 @@ ODD_FORMS = ['importlib.import_module({v})', 'importlib.import_module(".x", {v})
              'importlib.util.spec_from_file_location("m", Path({v}) / "x.py")']
 
 
+# The classification each form gives each value (GPT on b0804b5, F7: the fuzz checks each one, not only that the scan
+# finishes): the values that are a problem, by form. From Python's own semantics, not the tool's: a value holding a
+# backslash or NUL is no accepted form; import_module and find_spec need a package for a relative name;
+# resolve_name(".x", package) needs a package it can resolve against; str() of a path read by a str-only judge must
+# hold no separator (and be no relative name); every pathlib step must give the same path under the POSIX and the
+# Windows flavor (C:/, a UNC root and a drive change it), and .parents[0] of a path with no parent raises.
+ODD_PROBLEMS = [
+    [".", "..", "\\", "\x00", "./", ".py"],
+    ["", "\\", "\x00"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    [".", "..", "\\", "\x00", "./", ".py"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    ["", ".", "..", "/", "\\", "\x00", "C:/", "//", "//s/share", "a/..", "./", ".py"],
+    ["\\", "\x00", "C:/", "//s/share"],
+    ["\\", "\x00", "C:", "C:/", "//s/share"],
+    ["", ".", "/", "\\", "\x00", "C:", "C:/", "//", "//s/share", "./"],
+    ["\\", "\x00", "C:", "C:/", "//s/share"],
+    ["\\", "\x00", "C:", "C:/", "//s/share"],
+]
+# "//" is the one value whose Windows path depends on the running pathlib: 3.10's and 3.11's PureWindowsPath make it
+# the root "/" (POSIX keeps "//": no one path, a problem), 3.13's keeps "//" (the same path). Where they differ, the
+# four forms that compute a path from it without a separator check of their own are problems too.
+if PureWindowsPath("//").as_posix() != PurePosixPath("//").as_posix():
+    for _form in (10, 11, 13, 14):
+        ODD_PROBLEMS[_form] = ODD_PROBLEMS[_form] + ["//"]
+
+
 def odd_values_fixture():
     lines = ["import importlib", "import importlib.machinery", "import importlib.util", "import pkgutil",
              "import sys", "import unittest", "from pathlib import Path", ""]
-    lines += [form.format(v=repr(v)) for form in ODD_FORMS for v in ODD_VALUES]
+    lines += [form.format(v=repr(v)) + ("  # EXPECT" if v in ODD_PROBLEMS[f] else "")
+              for f, form in enumerate(ODD_FORMS) for v in ODD_VALUES]
     lines += ["", "", "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
     return "\n".join(lines)
+
+
+# GPT on b0804b5, F1, exactly: a parameter beside a local import of the same name, the import called; with its
+# control, the parameter alone. The class: every other binding form beside a watched import of the callee's name
+# (each call reads an unrelated module, so only the binding can be the problem), a builtin's name bound, and the
+# import alone (no problem). Never run: the inventory judges it.
+CALLEE_BINDINGS = """
+import unittest
+from importlib import import_module as fetch_g
+
+
+def f(fetch):
+    from importlib import import_module as fetch
+    return fetch("sys")  # EXPECT
+
+
+f(None)
+
+
+def control_parameter(fetch):
+    return fetch("sys")
+
+
+def control_import():
+    from importlib import import_module as fetch
+    return fetch("json")
+
+
+def positional_only(fetch, /):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def keyword_only(*, fetch):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def star(*fetch):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def star_star(**fetch):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def assigned():
+    from importlib import import_module as fetch
+    fetch = None
+    return fetch("json")  # EXPECT
+
+
+def augmented():
+    from importlib import import_module as fetch
+    fetch += None
+    return fetch("json")  # EXPECT
+
+
+def annotated():
+    from importlib import import_module as fetch
+    fetch: object = None
+    return fetch("json")  # EXPECT
+
+
+def loop():
+    from importlib import import_module as fetch
+    for fetch in ():
+        pass
+    return fetch("json")  # EXPECT
+
+
+def within():
+    from importlib import import_module as fetch
+    with open(__file__) as fetch:
+        pass
+    return fetch("json")  # EXPECT
+
+
+def caught():
+    from importlib import import_module as fetch
+    try:
+        pass
+    except Exception as fetch:
+        pass
+    return fetch("json")  # EXPECT
+
+
+def walrus():
+    from importlib import import_module as fetch
+    (fetch := None)
+    return fetch("json")  # EXPECT
+
+
+def comprehension():
+    from importlib import import_module as fetch
+    [0 for fetch in ()]
+    return fetch("json")  # EXPECT
+
+
+def deleted():
+    from importlib import import_module as fetch
+    del fetch
+    return fetch("json")  # EXPECT
+
+
+def defined():
+    from importlib import import_module as fetch
+
+    def fetch():
+        pass
+    return fetch("json")  # EXPECT
+
+
+def classed():
+    from importlib import import_module as fetch
+
+    class fetch:
+        pass
+    return fetch("json")  # EXPECT
+
+
+def imported_otherwise():
+    from importlib import import_module as fetch
+    from json import loads as fetch  # EXPECT
+    return fetch("json")  # EXPECT
+
+
+def matched():
+    from importlib import import_module as fetch
+    match 0:
+        case fetch:
+            pass
+    return fetch("json")  # EXPECT
+
+
+def outer():
+    from importlib import import_module as fetch
+
+    def inner():
+        nonlocal fetch
+        fetch = None
+    inner()
+    return fetch("json")  # EXPECT
+
+
+def rebinds_the_global():
+    global fetch_g
+    fetch_g = None
+
+
+fetch_g("json")  # EXPECT
+lam = lambda fetch_g: fetch_g("json")  # EXPECT
+
+
+def builtin_parameter(__import__):
+    return __import__("json")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+
+# GPT on b0804b5, F2, exactly: an alias whose base, in Python, is a closer parameter, not the module's import. The
+# class: every other name the inventory relies on, beside a closer binding: an alias's base bound by assignment or by
+# another import; a watched module read as a value or by attribute beside a parameter of its name. Controls: an
+# unrelated parameter read and called (no problem). Never run: the inventory judges it.
+NAME_BINDINGS = '''
+import importlib
+import unittest
+
+
+def f(importlib):
+    loader = importlib.import_module  # EXPECT
+    return loader("json")
+
+
+f(object())
+
+
+def base_assigned():
+    importlib = object()
+    loader = importlib.import_module  # EXPECT
+    return loader("json")
+
+
+def base_imported_otherwise():
+    import json as importlib
+    loader = importlib.import_module  # EXPECT
+    return loader("json")
+
+
+def value_beside_parameter(sys):
+    import sys
+    return sys  # EXPECT
+
+
+def attribute_beside_parameter(importlib):
+    return importlib.util  # EXPECT
+
+
+def control(handle):
+    return handle.import_module("json"), handle
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+# GPT on b0804b5, F2, the second hole exactly: a type parameter named as a module constant, the constant read in the
+# generic function's body; with a generic class and a type alias. Every generic scope is refused (Python 3.12).
+GENERIC_SCOPES = '''
+import importlib
+import unittest
+
+NAME = "json"
+
+
+def f[NAME]():  # EXPECT
+    return importlib.import_module(NAME)  # EXPECT
+
+
+class Box[T]:  # EXPECT
+    pass
+
+
+type Alias = int  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on b0804b5, F3, exactly: a local import read back out of locals() by key and called. The class: every namespace
+# read by key: locals() by subscript and by .get, vars() given nothing, globals() of a module alias, vars(x),
+# x.__dict__ and getattr(x, "__dict__") (never resolved: errors); controls: an unrelated local and module constant
+# read out of locals() and globals(), sys.modules and builtins.__dict__ by an unrelated key (no problem).
+NAMESPACE_KEYS = '''
+import builtins
+import sys
+import unittest
+from importlib import import_module as fetch_g
+
+CONST = 1
+
+
+class Holder:
+    now = 1
+
+
+def f():
+    from importlib import import_module as fetch
+    return locals()["fetch"]("sys")  # EXPECT
+
+
+f()
+
+
+def by_get():
+    from importlib import import_module as fetch
+    return locals().get("fetch")("json")  # EXPECT
+
+
+def by_vars():
+    from importlib import import_module as fetch
+    return vars()["fetch"]("json")  # EXPECT
+
+
+def by_globals():
+    return globals()["fetch_g"]("json")  # EXPECT
+
+
+def other_namespaces():
+    a = vars(Holder)["now"]  # EXPECT
+    b = Holder.__dict__["now"]  # EXPECT
+    c = getattr(Holder, "__dict__")["now"]  # EXPECT
+    return a, b, c
+
+
+def controls():
+    value = 1
+    return locals()["value"], globals()["CONST"], sys.modules["json"], builtins.__dict__["len"], value
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on b0804b5, F4, exactly: a watched package's submodule bound by import and stored as a value. The class: the
+# same module bound by a from-import, read as an attribute, and other watched submodules (errors); every other judge
+# given the same submodule (already errors: an import by call, a sys.modules key, a loader's location); controls: an
+# ordinary member of a watched module (unittest.TestCase, sys.argv) as a value (no problem). Never run.
+WATCHED_SUBMODULES = '''
+import importlib
+import importlib.metadata
+import importlib.resources as resources
+import importlib.util
+import sys
+import unittest
+import unittest.case
+from importlib import resources as found
+
+saved = resources  # EXPECT
+held = found  # EXPECT
+meta = importlib.metadata  # EXPECT
+case = unittest.case  # EXPECT
+by_call = importlib.import_module("importlib.resources")  # EXPECT
+by_key = sys.modules["importlib.resources"]  # EXPECT
+by_file = importlib.util.spec_from_file_location("copy", "lib/importlib/resources/__init__.py")  # EXPECT
+base = unittest.TestCase
+argv = sys.argv
+
+
+class T(base):
+    def test_nothing(self):
+        self.assertTrue(argv)
+'''
+
+
+# GPT on b0804b5, F5, exactly: a duplicate keyword beside a positional name, a duplicate location, and a float level.
+# The class: every judged callee that reads a value, given an argument Python would refuse (an extra positional, a
+# duplicate, a missing one, a bool level); controls: the same calls bound correctly (no problem). Never run.
+SIGNATURE_BINDING = '''
+import importlib
+import importlib.machinery
+import importlib.util
+import pkgutil
+import unittest
+
+
+class Holder:
+    now = 1
+
+
+importlib.import_module("json", name="sys")  # EXPECT
+importlib.util.spec_from_file_location("m", "a.py", location="sys.py")  # EXPECT
+__import__("json", level=0.0)  # EXPECT
+importlib.import_module("json", None, None)  # EXPECT
+importlib.util.find_spec("json", None, None)  # EXPECT
+importlib.__import__("json", None, None, (), 0, 1)  # EXPECT
+__import__("json", level=True)  # EXPECT
+pkgutil.resolve_name("json:loads", "extra")  # EXPECT
+importlib.machinery.SourceFileLoader("m", "a.py", path="b.py")  # EXPECT
+importlib.util.spec_from_file_location()  # EXPECT
+getattr(Holder)  # EXPECT
+vars(Holder, Holder)  # EXPECT
+globals(Holder)  # EXPECT
+importlib.import_module("json", package=None)
+importlib.util.spec_from_file_location("m", location="a.py")
+__import__("json", None, None, (), 0)
+__import__("json", level=0)
+importlib.machinery.SourceFileLoader("m", path="a.py")
+pkgutil.resolve_name("json:loads")
+getattr(Holder, "now", None)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on b0804b5, F6, exactly: a loader's location under a case-insensitive Windows installation, spelled IMPORTLIB.
+# The class: every path comparison: mixed case in the package and the module, under a drive and relative (errors);
+# an unrelated module in upper case (no problem); and str() of a path read by a str-only judge: with a separator
+# (its Windows text differs: an error) and without (the same text: no problem). Never run.
+CASE_AND_TEXT = '''
+import importlib
+import importlib.util
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("copy", "C:/Python313/Lib/IMPORTLIB/util.py")  # EXPECT
+mixed = importlib.util.spec_from_file_location("copy", "lib/ImportLib/Machinery.py")  # EXPECT
+upper = importlib.util.spec_from_file_location("copy", "lib/UNITTEST/MOCK.PY")  # EXPECT
+unrelated = importlib.util.spec_from_file_location("copy", "C:/Python313/Lib/JSON/decoder.py")
+importlib.import_module(str(Path("json/decoder")))  # EXPECT
+importlib.import_module(str(Path("json")))
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on b0804b5, F8, exactly: a -c argument of one physical line holding two script lines (escaped), the second a
+# watched import; and a short two-line script. The class: every script carrier, each holding a watched import: a
+# one-line -c argument, a -c argument named by a module constant, exec, eval and compile, a literal written to a
+# .py file (errors where the import is); a -c argument the inventory cannot read, one that does not parse, and any
+# runpy call (errors); controls: harmless one-line -c scripts (no problem). Never run: the inventory judges it.
+SCRIPT_CARRIERS = """
+import runpy
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+CODE = "import importlib; importlib.import_module('sys')"  # EXPECT
+
+
+def run():
+    return subprocess.run([sys.executable, "-c",
+                           "import importlib\\nimportlib.import_module('sys')"],  # EXPECT
+                          check=True)
+
+
+def short():
+    return subprocess.run([sys.executable, "-c", '''import importlib
+importlib.import_module('sys')'''], check=True)  # EXPECT
+
+
+def one_line():
+    return subprocess.run([sys.executable, "-c", "import importlib; importlib.import_module('sys')"])  # EXPECT
+
+
+def named():
+    return subprocess.run([sys.executable, "-c", CODE])
+
+
+def runners():
+    exec("import importlib; importlib.import_module('sys')")  # EXPECT
+    eval("__import__('sys')")  # EXPECT
+    return compile("import importlib; importlib.import_module('sys')", "<s>", "exec")  # EXPECT
+
+
+def written(root):
+    (Path(root) / "x.py").write_text("import importlib; importlib.import_module('sys')")  # EXPECT
+
+
+def unreadable(code):
+    return subprocess.run([sys.executable, "-c", code])  # EXPECT
+
+
+def unparsed():
+    return subprocess.run([sys.executable, "-c", "def ("])  # EXPECT
+
+
+def through_runpy():
+    return runpy.run_path("x.py")  # EXPECT
+
+
+def controls():
+    subprocess.run([sys.executable, "-c", "import time; time.sleep(0)"])
+    return subprocess.run([sys.executable, "-c", "print('ok')"])
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
 
 
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
@@ -1590,7 +2081,8 @@ def judge_matrix(table) -> str:
                         "pathlib": f"str(Path({os.path.dirname(target)!r}) / {os.path.basename(target)!r})",
                         "param": "p", "escaped": "p"}[value]
                 line = call.replace("{f}", callee or "").replace("{v}", expr)
-                mark = "  # EXPECT" if watched or value in refused else ""
+                mark = "  # EXPECT" if watched or value in refused or member is None else ""  # vars(x) by key
+                # is never resolved (GPT on b0804b5, F3)
                 if value == "constant":
                     head.append(f"C_{n} = {target!r}")
                 if value == "fstring":
@@ -2290,6 +2782,10 @@ class Inventory(unittest.TestCase):
         self.assertNotIn("Traceback", p.stdout + p.stderr)
         self.assertRegex(p.stdout, r"\d+ acts; \d+ inventory problems", p.stdout[-2000:] + p.stderr[-2000:])
         self.assertNotIn("the inventory failed", p.stdout, p.stdout)
+        lines = (tree.dir / "tools" / "fx_odd_values.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_an_exception_judging_a_node_is_an_inventory_error_at_its_line(self):
         tool = load_tool()  # its own module: the judge replaced below is this copy's alone
@@ -2302,6 +2798,131 @@ class Inventory(unittest.TestCase):
         self.assertEqual(sites, [])
         self.assertEqual([line for line, _ in errors], [3], errors)
         self.assertIn("the inventory failed judging this code (RuntimeError: judge failed)", errors[0][1])
+
+    def test_a_name_relied_on_has_one_binding_in_its_whole_scope_chain(self):
+        for name, text in (("fx_callee_bindings.py", CALLEE_BINDINGS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_every_name_relied_on_has_one_binding_and_an_alias_base_its_import(self):
+        tree = Tree({"fx_name_bindings.py": NAME_BINDINGS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_name_bindings.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "PEP 695 syntax needs Python 3.12")
+    def test_a_generic_scope_is_refused(self):
+        tree = Tree({"fx_generic_scopes.py": GENERIC_SCOPES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_generic_scopes.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_namespace_key_is_resolved_in_the_scope_the_namespace_holds(self):
+        for name, text in (("fx_namespace_keys.py", NAMESPACE_KEYS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_watched_submodule_never_escapes_as_a_value(self):
+        for name, text in (("fx_watched_submodules.py", WATCHED_SUBMODULES),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_judged_call_binds_to_its_callee_s_pinned_signature(self):
+        for name, text in (("fx_signature_binding.py", SIGNATURE_BINDING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_windows_locations_compare_case_folded_and_a_path_s_text_needs_one_text(self):
+        for name, text in (("fx_case_and_text.py", CASE_AND_TEXT),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_file_that_cannot_be_read_or_parsed_is_a_problem_never_a_crash(self):
+        tree = Tree({"fx_broken.py": "import unittest\n\n\ndef broken(:\n    pass\n", "fx_bytes.py": "pass\n"})
+        self.addCleanup(tree.close)
+        (tree.dir / "tools" / "fx_bytes.py").write_bytes(b"import unittest\nNAME = '\xff\xfe'\n")
+        p = tree.run("--inventory")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual(len(problems), 2, p.stdout)
+        self.assertTrue(problems[0].startswith("PROBLEM tools/fx_broken.py:4: the inventory failed on this file "
+                                               "(SyntaxError"), problems)
+        self.assertTrue(problems[1].startswith("PROBLEM tools/fx_bytes.py:1: the inventory failed on this file "
+                                               "(UnicodeDecodeError"), problems)
+        p = tree.run("--inventory", "--files", "tools/missing.py")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("PROBLEM tools/missing.py:1: the inventory failed on this file (FileNotFoundError", p.stdout)
+
+    def test_a_stage_that_raises_is_a_problem_and_an_interruption_propagates(self):
+        tool = load_tool()  # its own module: the stage replaced below is this copy's alone
+        root = Path(tempfile.mkdtemp(prefix="fault-mutants-stage-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "tools").mkdir()
+        (root / "tools" / "fx_stage.py").write_text("import unittest\n", encoding="utf-8")
+        tool.ROOT, tool.FILES = root, ("tools/fx_stage.py",)
+
+        def failing(*args):
+            raise RuntimeError("stage failed")
+        tool.candidates = failing
+        found, problems = tool.inventory()
+        self.assertEqual(found, [])
+        self.assertEqual(problems, ["tools/fx_stage.py:1: the inventory failed on this file (RuntimeError: stage "
+                                    "failed); nothing in it is judged"])
+
+        def interrupted(*args):
+            raise KeyboardInterrupt
+        tool.candidates = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            tool.inventory()
+
+    def test_every_script_a_test_runs_is_judged_whatever_its_line_count(self):
+        for name, text in (("fx_script_carriers.py", SCRIPT_CARRIERS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

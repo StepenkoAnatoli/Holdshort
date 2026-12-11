@@ -45,6 +45,7 @@ import builtins
 import concurrent.futures
 import contextlib
 import functools
+import inspect
 import json
 import os
 import posixpath
@@ -178,37 +179,150 @@ def _with_alternatives(file, first, last, ident, kind, removal):
 
 # ---- markers and the static inventory ----
 
-def scripts(text: str, tree: ast.AST):
-    """[(first line, last line, code)]: every string in the file that is Python code a test writes out and runs (a
-    scripted child or parent), its f-string placeholders replaced by a constant so it parses: the k-th by the string
-    PLACEHOLDER % k, which only Resolver reads (as the outer file's value of that placeholder, or as unresolvable). The
-    script's tree keeps the placeholders' own nodes (fm_placeholders)."""
+RUNNERS = {"exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtins.compile"}
+_TRIPLE = re.compile(r"""^[rRbBuUfF]{0,2}(\"\"\"|\'\'\')""")
+
+
+def _literal(expr: ast.AST | None, tree: ast.AST):
+    """(code, placeholder nodes) of a str literal: a constant, an f-string (each field a placeholder), a "+" of them,
+    or a module-level name bound once, by a plain assignment, to one; else None."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value, []
+    if isinstance(expr, ast.JoinedStr):
+        parts, held = [], []
+        for v in expr.values:
+            if isinstance(v, ast.Constant):
+                parts.append(v.value)
+            else:
+                parts.append(repr(PLACEHOLDER % len(held)))
+                held.append(v)
+        return "".join(parts), held
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left, right = _literal(expr.left, tree), _literal(expr.right, tree)
+        if left is None or right is None:
+            return None
+        shift = len(left[1])  # the right side's placeholders are numbered after the left side's
+        code = re.sub(r"__fault_mutants_placeholder_(\d+)__",
+                      lambda m: PLACEHOLDER % (int(m.group(1)) + shift), right[0])
+        return left[0] + code, left[1] + right[1]
+    if isinstance(expr, ast.Name):
+        bound = _bindings(tree, expr.id)
+        if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, expr.id, whole=True)[1:]
+                and isinstance(getattr(bound[0], "fm_parent", None), ast.Assign)):
+            return _literal(bound[0].fm_parent.value, tree)
+    return None
+
+
+def _carriers(tree: ast.AST):
+    """[(node naming the script, its expression or None, what carries it, must it be read)]: every argument after
+    "-c" in a list or tuple, the source given to exec, eval or compile (each must be a script the inventory reads),
+    and the content written to a .py file (a script when it is a literal; any other value is a file's own text)."""
     out = []
     for node in ast.walk(tree):
-        held = []
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            code = node.value
-        elif isinstance(node, ast.JoinedStr):
-            parts = []
-            for v in node.values:
-                if isinstance(v, ast.Constant):
-                    parts.append(v.value)
-                else:
-                    parts.append(repr(PLACEHOLDER % len(held)))
-                    held.append(v)
-            code = "".join(parts)
-        else:
-            continue
-        if node.end_lineno - node.lineno < 3 or "import " not in code:
-            continue
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for i, e in enumerate(node.elts):
+                if isinstance(e, ast.Constant) and e.value == "-c":
+                    nxt = node.elts[i + 1] if i + 1 < len(node.elts) else None
+                    out.append((nxt or node, nxt, "a -c argument", True))
+        elif isinstance(node, ast.Call):
+            callee = ast.unparse(node.func)
+            if callee in RUNNERS:
+                src = node.args[0] if node.args else next(
+                    (k.value for k in node.keywords if k.arg in ("source", "expression", "object")), None)
+                out.append((src or node, src, f"the source given to {callee}", True))
+            elif (isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes")
+                  and node.args and any(isinstance(c, ast.Constant) and isinstance(c.value, str)
+                                        and c.value.endswith(".py") for c in ast.walk(node.func.value))):
+                out.append((node.args[0], node.args[0], "a .py file's content", False))
+            elif (len(node.args) >= 2 and isinstance(node.args[0], ast.Constant)
+                  and isinstance(node.args[0].value, str) and node.args[0].value.endswith(".py")):
+                out.append((node.args[1], node.args[1], "a .py file's content", False))
+    return out
+
+
+def _mapped(text: str, node: ast.AST, code: str, stree: ast.AST) -> bool:
+    """The script's lines are the file's lines from node's first: one triple-quoted token whose line breaks are the
+    code's own, or code all on its first line (any literal)."""
+    seg = ast.get_source_segment(text, node) or ""
+    m = _TRIPLE.match(seg)
+    if (m and isinstance(node, (ast.Constant, ast.JoinedStr)) and seg.count(m.group(1)) == 2
+            and seg.endswith(m.group(1)) and seg.count("\n") == code.count("\n")):
+        return True
+    return max((getattr(n, "end_lineno", None) or 1 for n in ast.walk(stree)), default=1) <= 1
+
+
+def _scripts(text: str, tree: ast.AST):
+    """(scripts, problems): every script the file runs (see scripts()), and every carrier the inventory cannot read,
+    parse or map to the file's lines, an error (GPT on b0804b5, F8)."""
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            child.fm_parent = node
+    out, problems, seen = [], [], set()
+
+    def take(node, code, held, must):
         try:
             stree = ast.parse(code)
-        except SyntaxError:
+        except SyntaxError as e:
+            if must:
+                problems.append((node.lineno, f"a script that does not parse ({e.msg}): the inventory cannot judge it"))
+            return
+        stree.fm_coarse = not _mapped(text, node, code, stree)
+        if stree.fm_coarse:  # every line is the literal's first: each problem points at it, and a control site,
+            for n in ast.walk(stree):  # whose marker has no line, is an error (control_sites)
+                if hasattr(n, "lineno"):
+                    n.lineno = n.end_lineno = 1
+        stree.fm_placeholders = held
+        out.append((node.lineno, node.end_lineno, code, stree))
+
+    for node, expr, what, must in _carriers(tree):
+        lit = _literal(expr, tree)
+        if lit is None:
+            if must:
+                problems.append((node.lineno, f"{what} that is no literal the inventory can read: a script it cannot "
+                                              "judge"))
             continue
-        if any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in stree.body):
-            stree.fm_placeholders = held
-            out.append((node.lineno, node.end_lineno, code, stree))
-    return out
+        seen.update(id(n) for n in ast.walk(expr))
+        target = expr
+        if isinstance(expr, ast.Name):  # judged where it is written
+            target = _bindings(tree, expr.id)[0].fm_parent.value
+            seen.update(id(n) for n in ast.walk(target))
+        take(target, lit[0], lit[1], True)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("runpy."):
+            problems.append((node.lineno, f"{ast.unparse(node.func)}: a script the inventory cannot read"))
+        if id(node) in seen or isinstance(getattr(node, "fm_parent", None), ast.JoinedStr):
+            continue
+        if isinstance(node, (ast.Constant, ast.JoinedStr)) and (not isinstance(node, ast.Constant)
+                                                                or isinstance(node.value, str)):
+            code, held = _literal(node, tree)
+            if "import " not in code:
+                continue
+            try:
+                stree = ast.parse(code)
+            except SyntaxError:
+                continue
+            if any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in stree.body):
+                take(node, code, held, True)
+    unique, at = [], set()
+    for s in sorted(out, key=lambda s: (s[0], s[1], s[2])):
+        if (s[0], s[1], s[2]) not in at:
+            at.add((s[0], s[1], s[2]))
+            unique.append(s)
+    return unique, sorted(set(problems))
+
+
+def scripts(text: str, tree: ast.AST):
+    """[(first line, last line, code, tree)]: every piece of Python a test runs, whatever its line count: every -c
+    argument, the source given to exec, eval or compile, a literal written to a .py file, and any other string
+    literal holding a top-level import (a scripted child or parent). Its f-string placeholders are replaced by a
+    constant so it parses: the k-th by the string PLACEHOLDER % k, which only Resolver reads (as the outer file's
+    value of that placeholder, or as unresolvable); the script's tree keeps the placeholders' own nodes
+    (fm_placeholders). A carrier the inventory cannot read, parse or map is a problem (script_problems)."""
+    return _scripts(text, tree)[0]
+
+
+def script_problems(text: str, tree: ast.AST) -> list[tuple[int, str]]:
+    return _scripts(text, tree)[1]
 
 
 def statement_heads(tree: ast.AST, offset: int = 0) -> dict[int, tuple[int, int]]:
@@ -272,6 +386,8 @@ class Names:
         self.lines: dict[tuple[int, str], list[int]] = {}
         self.errors: list[tuple[int, str]] = []
         self.declared: dict[int, set[str]] = {}  # names a scope declares global or nonlocal
+        self.aliases: dict[int, str] = {}  # id of a followed alias's target Name -> the meaning bound to it
+        self._maps: dict[int, dict[str, list[ast.AST]]] = {}
         for node in ast.walk(tree):
             if isinstance(node, (ast.Global, ast.Nonlocal)):
                 self.declared.setdefault(id(self.scope_of(node)), set()).update(node.names)
@@ -297,10 +413,15 @@ class Names:
                     and followed_alias(self.resolve(node.value))):
                 if self._verified(node.value):
                     self._bind(node, node.targets[0].id, self.resolve(node.value))
+                    self.aliases[id(node.targets[0])] = self.resolve(node.value)
                 else:
                     self.errors.append((node.lineno, f"{node.targets[0].id} = {ast.unparse(node.value)[:80]}: an "
                                                      "alias whose right-hand side is not an import binding: the "
                                                      "inventory cannot follow it"))
+        for node in ast.walk(tree):  # a generic scope (PEP 695): its own type-parameter scope, never needed
+            if getattr(node, "type_params", None) or type(node).__name__ == "TypeAlias":
+                self.errors.append((node.lineno, "a generic def, class or type alias (PEP 695): the inventory "
+                                                 "does not model its type-parameter scope"))
         for (scope, name), meanings in self.bound.items():
             if len(meanings) > 1:
                 self.errors.append((max(self.lines[scope, name]), f"the name {name} is bound to {sorted(meanings)}"))
@@ -342,6 +463,101 @@ class Names:
         self.bound.setdefault((id(scope), name), set()).add(meaning)
         self.lines.setdefault((id(scope), name), []).append(node.lineno)
 
+    def binding_map(self, scope: ast.AST) -> dict[str, list[ast.AST]]:
+        """Every binding made directly in scope, by name, in every binding form: a parameter of any kind (of the
+        function or lambda that is the scope), a type parameter, an assignment, augmented or annotated assignment,
+        for, with, walrus or comprehension target, a deletion, an import, a def or class, an except or match name, a
+        global or nonlocal declaration (a nested function's global declaration binds at module level, its nonlocal
+        one in the enclosing function). A nested def's, class's or lambda's own body is its own scope; their
+        decorators, defaults, bases and keywords are evaluated here."""
+        if id(scope) in self._maps:
+            return self._maps[id(scope)]
+        out: dict[str, list[ast.AST]] = {}
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = scope.args
+            for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]:
+                if x:
+                    out.setdefault(x.arg, []).append(x)
+        for x in getattr(scope, "type_params", None) or []:
+            out.setdefault(x.name, []).append(x)
+        todo = list(scope.body) if isinstance(scope.body, list) else [scope.body]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                for inner in ast.walk(node):  # a nested scope's declaration binds here: global names at module
+                    if (isinstance(inner, ast.Global) and scope is self.tree  # level, nonlocal ones in a function
+                            or isinstance(inner, ast.Nonlocal) and not isinstance(scope, (ast.Module, ast.ClassDef))):
+                        for n in inner.names:
+                            out.setdefault(n, []).append(inner)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                out.setdefault(node.name, []).append(node)
+                todo += node.decorator_list
+                todo += (node.bases + [k.value for k in node.keywords] if isinstance(node, ast.ClassDef) else
+                         [d for d in node.args.defaults + node.args.kw_defaults if d])
+                continue
+            if isinstance(node, ast.Lambda):
+                todo += [d for d in node.args.defaults + node.args.kw_defaults if d]
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                out.setdefault(node.id, []).append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    if a.name != "*":
+                        out.setdefault(a.asname or a.name.split(".")[0], []).append(node)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                out.setdefault(node.name, []).append(node)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                out.setdefault(node.rest, []).append(node)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for n in node.names:
+                    out.setdefault(n, []).append(node)
+            todo += list(ast.iter_child_nodes(node))
+        self._maps[id(scope)] = out
+        return out
+
+    def chain_bindings(self, node: ast.AST, name: str) -> list[ast.AST]:
+        """Every binding of name in every scope node's names are looked up in, innermost first."""
+        return [b for scope in self.scopes(node) for b in self.binding_map(scope).get(name, [])]
+
+    def import_meaning(self, node: ast.AST, name: str) -> str | None:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname == name or not a.asname and a.name.split(".")[0] == name:
+                    return self._module(a.name if a.asname else name)
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                if (a.asname or a.name) == name:
+                    return f"{self._module(node.module)}.{a.name}"
+        return None
+
+    def binding_problem(self, node: ast.Name) -> str | None:
+        """Why the inventory cannot rely on what node names: a name whose meaning is watched (by any of its imports
+        or followed aliases in the scope chain, or as a builtin) must be bound in its whole visible scope chain only
+        by imports of that one meaning, by exactly one followed alias, or (a builtin) not at all. Any other binding
+        of the name, by any form, anywhere in the chain is an error, whichever binding Python would use (GPT on
+        b0804b5, F1)."""
+        found = self.chain_bindings(node, node.id)
+        imports = [b for b in found if isinstance(b, (ast.Import, ast.ImportFrom))]
+        aliases = [b for b in found if id(b) in self.aliases]
+        meanings = {self.import_meaning(b, node.id) for b in imports} | {self.aliases[id(b)] for b in aliases}
+        if not (any(_relied(m) for m in meanings) or not meanings and _relied(node.id)):
+            return None
+        if (not found or len(imports) == len(found) and len(meanings) == 1
+                or len(aliases) == 1 and len(found) == 1):
+            return None
+        forms = ", ".join(sorted({type(b).__name__ for b in found}))
+        named = ", ".join(sorted(m for m in meanings if m)) or "a builtin"
+        return (f"the name {node.id} ({named}) has {len(found)} bindings in its scope chain ({forms}): the inventory "
+                "relies on exactly one")
+
+    def resolve_at(self, name: str, node: ast.AST) -> str:
+        """What name means where node is: its import or followed alias in node's scope chain, or itself."""
+        for scope in self.scopes(node):
+            meanings = self.bound.get((id(scope), name))
+            if meanings:
+                return next(iter(meanings)) if len(meanings) == 1 else name
+        return name
+
     def _lookup(self, node: ast.Name) -> set[str] | None:
         for scope in self.scopes(node):
             meanings = self.bound.get((id(scope), node.id))
@@ -350,21 +566,18 @@ class Names:
         return None
 
     def _verified(self, expr: ast.AST) -> bool:
-        """expr is a dotted name whose base is bound by an import of its scope chain, with one meaning, or is a
-        builtin no scope of the module binds at all."""
+        """expr is a dotted name whose base is bound in its whole visible scope chain only by imports of one meaning,
+        or is a builtin the chain does not bind at all: a closer parameter or any other binding is never trusted
+        (GPT on b0804b5, F2)."""
         while isinstance(expr, ast.Attribute):
             expr = expr.value
         if not isinstance(expr, ast.Name):
             return False
-        meanings = self._lookup(expr)
-        if meanings is not None:
-            return len(meanings) == 1
-        return expr.id in dir(builtins) and not any(
-            isinstance(n, ast.Name) and n.id == expr.id and not isinstance(n.ctx, ast.Load)
-            or isinstance(n, ast.arg) and n.arg == expr.id
-            or isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == expr.id
-            or isinstance(n, (ast.Global, ast.Nonlocal)) and expr.id in n.names
-            for n in ast.walk(self.tree))
+        found = self.chain_bindings(expr, expr.id)
+        if not found:
+            return expr.id in dir(builtins)
+        return (all(isinstance(b, (ast.Import, ast.ImportFrom)) for b in found)
+                and len({self.import_meaning(b, expr.id) for b in found}) == 1)
 
     def resolve(self, expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name):
@@ -392,7 +605,8 @@ PRECONDITIONS = {
     "constant": "a str constant holding no placeholder text, no backslash and no NUL",
     "/": "a path on the left (a str's / raises), a str or path on the right, both accepted forms; computed by "
          "pathlib, the same path under the POSIX and the Windows flavor",
-    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path; "
+    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path "
+             "(a path's text stays marked: a str-only judge takes it only without a separator); "
              "no keyword",
     "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
                     "Path`; exactly one positional argument, an accepted str or path; its value pathlib's own "
@@ -409,8 +623,8 @@ PRECONDITIONS = {
                        "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
                        "every call passes exactly one positional argument per parameter, none starred, no keyword, "
                        "and every argument of every call is an accepted form in the caller's scope",
-    "placeholder": "an f-string field with !r and no format spec, an accepted str in the outer file (a path's repr "
-                   "is no str literal)",
+    "placeholder": "an f-string field with !r and no format spec, an accepted str or path's text in the outer file "
+                   "(a path's repr is no str literal)",
 }
 MAX_VALUES = 64
 
@@ -500,12 +714,22 @@ class Resolver:
 
     def strings(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         """The strings expr can be when every value of it is a str, else None: an import's name and package, a getattr
-        name and a namespace key are str only (import_module(Path("json")) raises; GPT on 5fdb3ed, F5)."""
+        name and a namespace key are str only (import_module(Path("json")) raises; GPT on 5fdb3ed, F5). A path's
+        text (str() of a path) counts only when POSIX and Windows give the same text: one without a separator
+        (GPT on b0804b5, F6)."""
         typed = self.typed(expr, depth)
-        return None if typed is None or any(kind != "str" for kind, _ in typed) else frozenset(t for _, t in typed)
+        return None if typed is None or any(kind == "path" or kind == "pathstr" and "/" in t for kind, t in typed) \
+            else frozenset(t for _, t in typed)
+
+    def texts(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The typed values expr can be when none is a path: a str, or a path's text (a script's !r placeholder
+        carries either into the script; a path's repr is no str literal)."""
+        typed = self.typed(expr, depth)
+        return None if typed is None or any(kind == "path" for kind, _ in typed) else typed
 
     def typed(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
-        """The values expr can be as (kind, text): kind "str", or "path" (a pathlib path, text its str()); every text
+        """The values expr can be as (kind, text): kind "str", "path" (a pathlib path, text its str()) or
+        "pathstr" (str() of a path: a str whose Windows text differs by its separators); every text
         computed by the real pathlib and posixpath on the resolved inputs (GPT on 3da4cd2, F4). None when any part is
         no accepted form, or of a type the form does not take (a str's "/" or .parent raises; no value)."""
         if expr is None or depth > 40 or _context_problem(expr, self.parents):
@@ -530,7 +754,7 @@ class Resolver:
             whole = _PLACEHOLDER.fullmatch(expr.value)
             if whole:
                 held = self.placeholders.get(int(whole.group(1)))
-                return self._accept("placeholder", None if held is None else frozenset(("str", v) for v in held))
+                return self._accept("placeholder", held)
             if _PLACEHOLDER.search(expr.value) or "\\" in expr.value or "\x00" in expr.value:
                 return None  # a backslash is a separator on Windows only; a NUL is no path (GPT on 5fdb3ed, F6)
             return self._accept("constant", frozenset({("str", expr.value)}))
@@ -568,7 +792,8 @@ class Resolver:
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and not _bindings(self.tree, "str", whole=True)):
             inner = self.typed(call.args[0], depth)  # str() of a str or of a path: its text either way
-            return self._accept("str()", None if inner is None else frozenset(("str", t) for _, t in inner))
+            return self._accept("str()", None if inner is None else  # a path's text stays marked as one (F6)
+                                frozenset(("pathstr" if k in ("path", "pathstr") else "str", t) for k, t in inner))
         if (meaning == "pathlib.Path" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and self._import_bound(call.func)):
             inner = self.typed(call.args[0], depth)  # Path("sys/") is "sys": pathlib's own normalisation
@@ -692,6 +917,8 @@ def _bindings(scope: ast.AST, name: str, whole: bool = False) -> list[ast.AST]:
             out.append(node)
         elif isinstance(node, ast.MatchMapping) and node.rest == name:
             out.append(node)
+        elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and node.name == name:
+            out.append(node)  # a type parameter (PEP 695): refused too, but never read as the outer name
         elif whole and isinstance(node, ast.arg) and node.arg == name:
             out.append(node)
         todo += list(ast.iter_child_nodes(node))
@@ -737,6 +964,34 @@ def _watched(meaning: str | None) -> bool:
                               or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
+@functools.lru_cache(maxsize=None)
+def _is_module(dotted: str) -> bool:
+    """dotted names a module (a package's submodule included), not a member of one: importlib's own answer for the
+    running Python. Asked only of names inside a watched package, whose parents are those packages; an answer it
+    cannot give is taken as a module (fail closed)."""
+    import importlib.util
+    try:
+        return importlib.util.find_spec(dotted) is not None
+    except ModuleNotFoundError:  # a member of a module that is not a package (sys.argv): not a module
+        return False
+    except Exception:
+        return True
+
+
+def _watched_value(meaning: str | None) -> bool:
+    """A value that must never escape: a watched callable or the patch API (_watched), or a module that is watched
+    or any submodule of one (importlib.resources; GPT on b0804b5, F4). An ordinary member of a watched module
+    (unittest.TestCase, sys.argv) is not a module, and stays allowed."""
+    return _watched(meaning) or bool(meaning) and _watched_module(meaning) and _is_module(meaning)
+
+
+def _relied(meaning: str | None) -> bool:
+    """A meaning the inventory relies on a name for: a watched callable, the patch API, or a watched module or any of
+    its members."""
+    return bool(meaning) and (watched_kind(meaning) is not None or meaning.startswith("unittest.mock")
+                              or _watched_module(meaning))
+
+
 def _watched_module(name: str) -> bool:
     """A module name whose module holds the patch API, the rebinding builtins, the namespaces or another watched
     callable (the mock package is unittest.mock; any submodule of one counts): WATCHED, for every judge."""
@@ -744,37 +999,54 @@ def _watched_module(name: str) -> bool:
     return any(canon == c or canon.startswith(c + ".") for c in WATCHED)
 
 
-def _callee_problem(func: ast.AST, tree: ast.AST) -> str | None:
-    """Why a judged call's callee is not proven to mean what its spelling says: its base name must be bound in the
-    whole module only by imports of one meaning (any number of `import importlib.util` lines bind importlib alike),
-    or by exactly one followed alias; never by an assignment, a parameter, a loop or with target, a def or class
-    (GPT on 3da4cd2, F2). A builtin's name (getattr, __import__) must be bound nowhere."""
-    base = func
-    while isinstance(base, ast.Attribute):
-        base = base.value
-    if not isinstance(base, ast.Name):
-        return f"its callee {ast.unparse(func)[:40]} is not a name"
-    found = _bindings(tree, base.id, whole=True)
-    if all(isinstance(b, (ast.Import, ast.ImportFrom)) for b in found):
-        return None  # imports only (Names refuses one name bound to two meanings), or a builtin bound nowhere
-    if len(found) == 1 and isinstance(found[0], ast.Name):
-        return None  # one plain assignment: a followed alias (Names refuses any other value bound to a watched name)
-    return f"the name {base.id} is bound otherwise than by its import"
+def _sig_import(name, globals=None, locals=None, fromlist=(), level=0): ...
+def _sig_import_module(name, package=None): ...
+def _sig_resolve_name(name): ...
+def _sig_spec_from_file_location(name, location=None, *, loader=None, submodule_search_locations=None): ...
+def _sig_source_file_loader(fullname, path): ...
+def _sig_getattr(object, name, default=None, /): ...
+def _sig_vars(object=None, /): ...
+def _sig_none(): ...
 
 
-def _call_arg(call: ast.Call, position: int, keyword: str):
-    if len(call.args) > position:
-        return call.args[position]
-    return next((k.value for k in call.keywords if k.arg == keyword), None)
+# The pinned signature of every judged call that reads a value: its arguments are bound to it before any is read, so
+# a duplicate, an extra positional, an unknown keyword or a missing argument is an error, never read as another
+# argument (GPT on b0804b5, F5). The patch and rebinding sites read no argument by name: every one is a replacement.
+SIGNATURES = {m: inspect.signature(stub) for stub, members in (
+    (_sig_import, ("__import__", "builtins.__import__", "importlib.__import__")),
+    (_sig_import_module, ("importlib.import_module", "importlib.util.find_spec")),
+    (_sig_resolve_name, ("pkgutil.resolve_name",)),
+    (_sig_spec_from_file_location, ("importlib.util.spec_from_file_location",)),
+    (_sig_source_file_loader, ("importlib.machinery.SourceFileLoader",)),
+    (_sig_getattr, tuple(GETATTR)),
+    (_sig_vars, ("vars", "builtins.vars")),
+    (_sig_none, ("globals", "locals", "builtins.globals", "builtins.locals"))) for m in members}
+
+
+def _bound(call: ast.Call, meaning: str) -> tuple[dict | None, str | None]:
+    """({parameter: argument expression}, None) for a judged call whose arguments bind to its callee's pinned
+    signature, or (None, why not): unpacked arguments, or a binding Python would refuse."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None, "its arguments are unpacked"
+    try:
+        bound = SIGNATURES[meaning].bind(*call.args, **{k.arg: k.value for k in call.keywords})
+    except TypeError as e:
+        return None, f"its arguments do not bind to {meaning}'s signature ({e})"
+    if len({k.arg for k in call.keywords}) != len(call.keywords):
+        return None, "a keyword is given twice"
+    return dict(bound.arguments), None
 
 
 def _watched_file(location: str) -> bool:
     """A file location inside a watched package: some tail of its path, without the suffix, names a watched module,
-    under the POSIX or the Windows flavor (GPT on 5fdb3ed, F6). A path with no name ("", ".", "/") has no suffix to
+    under the POSIX or the Windows flavor, case-folded under Windows (GPT on 5fdb3ed, F6; on b0804b5, F6). A path
+    with no name ("", ".", "/") has no suffix to
     drop (GPT on 5fdb3ed, F7: with_suffix raised on it)."""
     for flavor in (PurePosixPath, PureWindowsPath):
         path = flavor(location)
         parts = (path.with_suffix("") if path.name else path).parts
+        if flavor is PureWindowsPath:  # Windows names files case-insensitively: IMPORTLIB/util.py is importlib's
+            parts = tuple(x.casefold() for x in parts)  # (GPT on b0804b5, F6); POSIX stays case-sensitive
         if any(_watched_module(".".join(parts[k:])) for k in range(len(parts))):
             return True
     return False
@@ -785,12 +1057,13 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     relative name's package, given as a keyword or positionally) by resolver, a relative name against each package,
     __import__ only at level 0; or (None, "dynamic") when the name cannot be resolved; or (None, why the inventory
     cannot resolve it). GPT on 4298e71, F1; on cc3d645, F1."""
-    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-        return None, "its arguments are unpacked"
+    args, problem = _bound(call, meaning)
+    if problem:
+        return None, problem
     unexpected = sorted(k.arg for k in call.keywords if k.arg not in JUDGED_KEYWORDS[meaning])
     if unexpected:
         return None, f"it is given {unexpected}"
-    names = resolver.strings(_call_arg(call, 0, "name"))
+    names = resolver.strings(args.get("name"))
     if names is None:
         return None, "dynamic"
     if meaning == "pkgutil.resolve_name":  # "pkg.mod:obj", or a dotted path whose prefix is the module
@@ -798,7 +1071,7 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     if meaning in ("importlib.import_module", "importlib.util.find_spec"):
         if not any(n.startswith(".") for n in names):
             return names, None
-        packages = resolver.strings(_call_arg(call, 1, "package"))
+        packages = resolver.strings(args.get("package"))
         if packages is None:
             return None, f"a relative name in {sorted(names)} with no package the inventory can resolve"
         import importlib.util
@@ -810,16 +1083,36 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
                 except (ImportError, ValueError) as e:
                     return None, f"the relative name {n!r} in {package!r}: {e}"
         return frozenset(out), None
-    level = _call_arg(call, 4, "level")  # __import__(name, globals, locals, fromlist, level)
-    if level is not None and not (isinstance(level, ast.Constant) and level.value == 0):
+    level = args.get("level")  # exactly the int 0: not 0.0, not False (GPT on b0804b5, F5)
+    if level is not None and not (isinstance(level, ast.Constant) and type(level.value) is int and level.value == 0):
         return None, f"__import__ at level {ast.unparse(level)}: relative to the caller's own package"
     return names, None
 
 
-def _watched_key(key: str, names: Names) -> bool:
-    """A namespace key whose item is a watched object: a watched module (sys.modules), a watched builtin, or a name
-    this module binds to one (globals())."""
-    return _watched_module(key) or key in WATCHED_KEYS or _watched(names.resolve(ast.Name(key)))
+def _namespace_origin(namespace: ast.AST, names: Names) -> str | None:
+    """Whose names a namespace's keys are: "locals" (locals() or vars() given nothing: the scope of the read),
+    "globals" (globals(): the module), "modules" (sys.modules: module names), "builtins" (builtins.__dict__); None for
+    any other namespace (vars(x), x.__dict__, getattr(x, "__dict__")), whose keys the inventory does not resolve."""
+    if isinstance(namespace, ast.Call) and not namespace.args and not namespace.keywords:
+        meaning = names.resolve(namespace.func)
+        if meaning in ("globals", "builtins.globals"):
+            return "globals"
+        if meaning in ("locals", "builtins.locals", "vars", "builtins.vars"):
+            return "locals"
+    return {"sys.modules": "modules", "builtins.__dict__": "builtins"}.get(names.resolve(namespace))
+
+
+def _watched_key(key: str, origin: str, read: ast.AST, names: Names) -> bool:
+    """A key whose item, in a namespace of that origin, is a watched object: a watched module (sys.modules); a
+    watched builtin or the last part of any watched callable; a name bound, in the scope the namespace holds (the
+    read's own for locals(), the module for globals()), to a watched callable or module (GPT on b0804b5, F3)."""
+    if origin == "modules":
+        return _watched_module(key)
+    if key in WATCHED_KEYS or _relied(key):
+        return True
+    if origin in ("locals", "globals"):
+        return _relied(names.resolve_at(key, read if origin == "locals" else names.tree))
+    return False
 
 
 def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
@@ -855,23 +1148,6 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             p = parents.get(id(p))
         return p
 
-    def shadowed(node):
-        """A bare name that is a parameter of a function whose body holds it: not the builtin or module it would
-        name. A function's own defaults, annotations and decorators are not in its body: there its parameters shadow
-        nothing (GPT on 5fdb3ed, F1)."""
-        if not isinstance(node, ast.Name):
-            return False
-        child, p = node, parents.get(id(node))
-        while p is not None:
-            in_body = (isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(child is b for b in p.body)
-                       or isinstance(p, ast.Lambda) and child is p.body)
-            if in_body:
-                a = p.args
-                if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
-                    return True
-            child, p = p, parents.get(id(p))
-        return False
-
     def owned_self(node):
         if not (isinstance(node, ast.Name) and node.id in ("self", "cls")):
             return False
@@ -884,6 +1160,12 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             meaning = names.resolve(node.func)
             last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
             kind = watched_kind(meaning)
+            callee = node.func
+            while isinstance(callee, ast.Attribute):
+                callee = callee.value
+            problem = names.binding_problem(callee) if isinstance(callee, ast.Name) else None
+            if problem:  # never skipped for a same-named parameter: the binding is decided here (GPT on b0804b5, F1)
+                errors.append((node.lineno, f"a call of {ast.unparse(node.func)[:60]}: {problem}"))
             if kind == "patch":
                 lead = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2, "unittest.mock.patch.dict": 1,
                         "unittest.mock.patch.multiple": 1}[meaning]
@@ -895,9 +1177,10 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, f"a judged call in {_context_problem(node, parents)} "
                                             f"({ast.unparse(node)[:60]}): the inventory resolves only module-level "
                                             "and function-body code"))
-            elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
+            elif kind == "getattr":  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
-                         and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
+                         and not any(isinstance(a, ast.Starred) for a in node.args)  # name (GPT on 0383ee1, F2)
+                         and _bound(node, meaning)[1] is None)
                 attrs = resolver.strings(node.args[1]) if plain else None
                 fn = enclosing_function(node)
                 forwarding = (plain and attrs is None and len(node.args) == 2 and isinstance(fn, ast.FunctionDef)
@@ -913,6 +1196,9 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 elif attrs and attrs & WATCHED_KEYS:
                     errors.append((node.lineno, f"getattr of {sorted(attrs & WATCHED_KEYS)} returns a watched "
                                                 "object: the inventory cannot follow it"))
+            elif kind == "namespace" and _bound(node, meaning)[1]:
+                errors.append((node.lineno, f"a namespace call whose {_bound(node, meaning)[1]}: the inventory "
+                                            "cannot tell whose names it holds"))
             elif meaning and meaning.startswith("unittest.mock.patch") and meaning not in NOT_A_REBINDING:
                 errors.append((node.lineno, f"an unrecognised form of the patch API: {ast.unparse(node.func)}"))
             elif PATCH_LIKE.search(last or ""):
@@ -937,11 +1223,11 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 continue  # a followed kind bound to a plain name: Names follows it, its calls are judged
             base, _, attr = (meaning or "").rpartition(".")
             if (attr.startswith("__") and attr.endswith("__") and attr not in ("__dict__", "__import__")
-                    and _watched_module(base) and not shadowed(node)):  # its file, spec, loader, path: a copy's source
+                    and _watched_module(base)):  # its file, spec, loader, path: a copy's source
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) is a watched module's own location or "
                                             "identity: the inventory cannot follow it"))
                 continue
-            if _watched(meaning) and not shadowed(node):  # an alias, an argument, a stored value: unfollowable
+            if _watched_value(meaning):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -959,11 +1245,21 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 value = stmt.value if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
                 out.append((node, node.lineno, "namespace " + ast.unparse(node),
                             [value] if value is not None else []))
+    for node in ast.walk(tree):  # every name read: an alias, its base, a value, a name the resolver reads
+        at[0] = node
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+            continue
+        chain, up = node, parents.get(id(node))
+        while isinstance(up, ast.Attribute) and up.value is chain:
+            chain, up = up, parents.get(id(up))
+        if isinstance(up, ast.Call) and up.func is chain:
+            continue  # a callee's base: judged with its call
+        problem = names.binding_problem(node)
+        if problem:  # (GPT on b0804b5, F2)
+            errors.append((node.lineno, f"a read of {node.id}: {problem}"))
     for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
         at[0] = node
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):
-            continue
-        if isinstance(node, ast.Call) and shadowed(node.func):
             continue
         parent = parents.get(id(node))
         read = key = None  # an item read out of the namespace, and the expression that names the item
@@ -979,10 +1275,14 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                                             "resolves only module-level and function-body code"))
                 continue
             keys = resolver.strings(key)
+            origin = _namespace_origin(node, names)
             if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
                                             f"({ast.unparse(read)[:60]}): it could be a watched object"))
-            elif any(_watched_key(k, names) for k in keys):
+            elif origin is None:  # vars(x), x.__dict__: whose names they hold is not resolved (GPT on b0804b5, F3)
+                errors.append((node.lineno, f"a read by key of a namespace whose names the inventory does not resolve "
+                                            f"({ast.unparse(read)[:60]}): it could be a watched object"))
+            elif any(_watched_key(k, origin, read, names) for k in keys):
                 errors.append((node.lineno, f"a namespace read of {sorted(keys)} returns a watched object: the "
                                             "inventory cannot follow it"))
             continue
@@ -1009,11 +1309,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
                                         "resolves only module-level and function-body code"))
             continue
-        if kind in ("file-loader", "import") and not shadowed(node.func) and _callee_problem(node.func, tree):
-            errors.append((node.lineno, f"a judged call whose {_callee_problem(node.func, tree)} "
-                                        f"({ast.unparse(node)[:60]}): the inventory cannot tell what it calls"))
-            continue
-        if kind == "file-loader" and not shadowed(node.func):
+        if kind == "file-loader":
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
                 errors.append((node.lineno, "a load whose arguments are unpacked: the inventory cannot resolve it"))
                 continue
@@ -1021,7 +1317,11 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             if unexpected:
                 errors.append((node.lineno, f"a load given {unexpected}: the inventory cannot tell what it loads"))
                 continue
-            location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
+            args, problem = _bound(node, meaning)
+            if problem:
+                errors.append((node.lineno, f"a load whose {problem}: the inventory cannot tell what it loads"))
+                continue
+            location = args.get(FILE_LOADERS[meaning][0])
             if location is None:  # importlib would take it from the loader (GPT on 0383ee1, F3)
                 errors.append((node.lineno, "a load with no location: the inventory cannot tell what it loads"))
                 continue
@@ -1034,7 +1334,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, f"a load of {watched}, a watched module's file: the inventory cannot "
                                             "follow it"))
             continue
-        if kind != "import" or shadowed(node.func):
+        if kind != "import":
             continue
         targets, problem = _import_target(node, meaning, resolver)
         if targets is not None:
@@ -1071,15 +1371,20 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
+    errors += script_problems(text, tree)
     for first, _, code, stree in scripts(text, tree):
-        held = {k: outer.strings(v.value) if v.conversion == 114 and v.format_spec is None else None
+        held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
         snames, sparents = Names(stree), _parents(stree)
         inner = Resolver(stree, sparents, snames, placeholders=held)
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
         if used is not None:
             used |= inner.used
-        sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
+        if stree.fm_coarse:
+            errors += [(first, "script: a control site in a script whose lines are not the file's (escaped line "
+                               f"breaks, or pieces): its marker has no line ({what})") for _, n, what, _ in found]
+        else:
+            sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
         errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
     if used is not None:
         used |= outer.used
@@ -1166,56 +1471,73 @@ def candidates(text: str, tree: ast.AST) -> set[int]:
     return found
 
 
+def _inventory_file(rel: str) -> tuple[list[Act], list[str]]:
+    """(acts, problems) of one test file: its reading, decoding, parsing, markers, scripts, control sites and
+    candidates."""
+    problems = []
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    lines = text.split("\n")
+    found = parse_markers(text, rel)
+    ids = [a.id for a in found]
+    problems += [f"{rel}: duplicate id {i}" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    heads = statement_heads(tree)
+    script_list = scripts(text, tree)
+    in_string = {n for node in ast.walk(tree) if isinstance(node, (ast.Constant, ast.JoinedStr))
+                 and node.end_lineno > node.lineno for n in range(node.lineno + 1, node.end_lineno + 1)}
+    allowed = {n for lo, hi in heads.values() for n in range(lo, hi + 1)} - in_string
+    for first, _, code, stree in script_list:
+        if stree.fm_coarse:
+            continue  # its lines are not the file's: no marker can be on them
+        sheads = statement_heads(stree, first - 1)
+        heads.update(sheads)
+        allowed |= {n for lo, hi in sheads.values() for n in range(lo, hi + 1)}
+    for a in found:  # markers on a statement's own lines (its header, for a compound one), so the trace sees them
+        if a.first not in allowed:
+            problems.append(f"{rel}:{a.first}: marker {a.id} is not on a statement the trace can see")
+    spans = [(a.first, a.last, a) for a in found if not a.site and a.base == a.id]
+    for lo, hi, a in spans:
+        inner = [b for b in found if b is not a and not b.site and b.base == b.id and lo <= b.first <= hi]
+        if inner and a.kind != "composite":
+            problems.append(f"{rel}:{lo}: block {a.id} holds {[b.id for b in inner]}: mark it composite")
+        if a.kind == "composite" and not inner:
+            problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
+    covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
+    sites, errors = control_sites(text, tree, rel)
+    problems += [f"{rel}:{n}: {e}" for n, e in errors]
+    for n, what in sites:
+        head = heads.get(n, (n, n))
+        text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
+        if not re.search(r"site \S+ (" + "|".join(SITE_CLASSES) + ")", text_span):
+            problems.append(f"{rel}:{n}: unmarked control site: {what}")
+    for n in sorted(candidates(text, tree)):
+        head = heads.get(n, (n, n))
+        text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
+        if n not in covered and not NOACT.search(text_span) and not re.search(r"site \S+ \w+", text_span):
+            problems.append(f"{rel}:{n}: unmarked candidate: {lines[n - 1].strip()[:100]}")
+    for a in found:  # every site act has a removal: derived from its site, or given
+        if a.site:
+            try:
+                mutate(text, a)
+            except SystemExit as e:
+                problems.append(str(e))
+    return found, problems
+
+
 def inventory():
+    """Every act of every test file, and every problem. A file that cannot be read, decoded, parsed or judged, at
+    any stage, is a problem at its line (line 1 when there is none) and is not judged further; the run fails. An
+    interruption (KeyboardInterrupt, SystemExit) is never turned into a problem (GPT on b0804b5, F7)."""
     all_acts, problems = [], []
     for rel in FILES:
-        text = (ROOT / rel).read_text(encoding="utf-8")
-        tree = ast.parse(text)
-        lines = text.split("\n")
-        found = parse_markers(text, rel)
-        ids = [a.id for a in found]
-        problems += [f"{rel}: duplicate id {i}" for i in sorted({i for i in ids if ids.count(i) > 1})]
-        heads = statement_heads(tree)
-        script_list = scripts(text, tree)
-        in_string = {n for node in ast.walk(tree) if isinstance(node, (ast.Constant, ast.JoinedStr))
-                     and node.end_lineno > node.lineno for n in range(node.lineno + 1, node.end_lineno + 1)}
-        allowed = {n for lo, hi in heads.values() for n in range(lo, hi + 1)} - in_string
-        for first, _, code, stree in script_list:
-            sheads = statement_heads(stree, first - 1)
-            heads.update(sheads)
-            allowed |= {n for lo, hi in sheads.values() for n in range(lo, hi + 1)}
-        for a in found:  # markers on a statement's own lines (its header, for a compound one), so the trace sees them
-            if a.first not in allowed:
-                problems.append(f"{rel}:{a.first}: marker {a.id} is not on a statement the trace can see")
-        spans = [(a.first, a.last, a) for a in found if not a.site and a.base == a.id]
-        for lo, hi, a in spans:
-            inner = [b for b in found if b is not a and not b.site and b.base == b.id and lo <= b.first <= hi]
-            if inner and a.kind != "composite":
-                problems.append(f"{rel}:{lo}: block {a.id} holds {[b.id for b in inner]}: mark it composite")
-            if a.kind == "composite" and not inner:
-                problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
-        covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
         try:
-            sites, errors = control_sites(text, tree, rel)
-        except Exception as e:  # the inventory reports what it cannot judge, never crashes
-            sites, errors = [], [(1, f"the inventory failed reading this file ({type(e).__name__}: {e})")]
-        problems += [f"{rel}:{n}: {e}" for n, e in errors]
-        for n, what in sites:
-            head = heads.get(n, (n, n))
-            text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
-            if not re.search(r"site \S+ (" + "|".join(SITE_CLASSES) + ")", text_span):
-                problems.append(f"{rel}:{n}: unmarked control site: {what}")
-        for n in sorted(candidates(text, tree)):
-            head = heads.get(n, (n, n))
-            text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
-            if n not in covered and not NOACT.search(text_span) and not re.search(r"site \S+ \w+", text_span):
-                problems.append(f"{rel}:{n}: unmarked candidate: {lines[n - 1].strip()[:100]}")
-        for a in found:  # every site act has a removal: derived from its site, or given
-            if a.site:
-                try:
-                    mutate(text, a)
-                except SystemExit as e:
-                    problems.append(str(e))
+            found, more = _inventory_file(rel)
+        except Exception as e:
+            line = e.lineno if isinstance(e, SyntaxError) and e.lineno else 1
+            problems.append(f"{rel}:{line}: the inventory failed on this file ({type(e).__name__}: {e}); nothing in "
+                            "it is judged")
+            continue
+        problems += more
         all_acts += found
     return all_acts, problems
 
@@ -1604,7 +1926,7 @@ def _statement_span(text: str, line: int) -> tuple[int, int]:
     (line, line)."""
     tree = ast.parse(text)
     for first, _, code, stree in scripts(text, tree):
-        for node in ast.walk(stree):
+        for node in ast.walk(stree) if not stree.fm_coarse else ():
             if isinstance(node, ast.stmt) and node.lineno + first - 1 == line and not hasattr(node, "body"):
                 return line, node.end_lineno + first - 1
     for node in ast.walk(tree):
@@ -1620,6 +1942,8 @@ def _analysis(text: str):
     sites, _ = site_nodes(tree, Names(tree), _methods(tree), _parents(tree))
     out = [(1, len(text.split("\n")), Names(tree), statement_heads(tree), sites)]
     for first, last, code, stree in scripts(text, tree):
+        if stree.fm_coarse:
+            continue  # a site in it is an inventory error: no act there to remove
         ssites, _ = site_nodes(stree, Names(stree), _methods(stree), _parents(stree))
         out.insert(0, (first, last, Names(stree), statement_heads(stree, first - 1),
                        [(n, line + first - 1, what, exprs) for n, line, what, exprs in ssites]))
