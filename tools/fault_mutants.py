@@ -492,7 +492,8 @@ PRECONDITIONS = {
     "constant": "a str constant holding no placeholder text, no backslash and no NUL",
     "/": "a path on the left (a str's / raises), a str or path on the right, both accepted forms; computed by "
          "pathlib, the same path under the POSIX and the Windows flavor",
-    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path; "
+    "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path "
+             "(a path's text stays marked: a str-only judge takes it only without a separator); "
              "no keyword",
     "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
                     "Path`; exactly one positional argument, an accepted str or path; its value pathlib's own "
@@ -509,8 +510,8 @@ PRECONDITIONS = {
                        "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
                        "every call passes exactly one positional argument per parameter, none starred, no keyword, "
                        "and every argument of every call is an accepted form in the caller's scope",
-    "placeholder": "an f-string field with !r and no format spec, an accepted str in the outer file (a path's repr "
-                   "is no str literal)",
+    "placeholder": "an f-string field with !r and no format spec, an accepted str or path's text in the outer file "
+                   "(a path's repr is no str literal)",
 }
 MAX_VALUES = 64
 
@@ -600,12 +601,22 @@ class Resolver:
 
     def strings(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         """The strings expr can be when every value of it is a str, else None: an import's name and package, a getattr
-        name and a namespace key are str only (import_module(Path("json")) raises; GPT on 5fdb3ed, F5)."""
+        name and a namespace key are str only (import_module(Path("json")) raises; GPT on 5fdb3ed, F5). A path's
+        text (str() of a path) counts only when POSIX and Windows give the same text: one without a separator
+        (GPT on b0804b5, F6)."""
         typed = self.typed(expr, depth)
-        return None if typed is None or any(kind != "str" for kind, _ in typed) else frozenset(t for _, t in typed)
+        return None if typed is None or any(kind == "path" or kind == "pathstr" and "/" in t for kind, t in typed) \
+            else frozenset(t for _, t in typed)
+
+    def texts(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The typed values expr can be when none is a path: a str, or a path's text (a script's !r placeholder
+        carries either into the script; a path's repr is no str literal)."""
+        typed = self.typed(expr, depth)
+        return None if typed is None or any(kind == "path" for kind, _ in typed) else typed
 
     def typed(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
-        """The values expr can be as (kind, text): kind "str", or "path" (a pathlib path, text its str()); every text
+        """The values expr can be as (kind, text): kind "str", "path" (a pathlib path, text its str()) or
+        "pathstr" (str() of a path: a str whose Windows text differs by its separators); every text
         computed by the real pathlib and posixpath on the resolved inputs (GPT on 3da4cd2, F4). None when any part is
         no accepted form, or of a type the form does not take (a str's "/" or .parent raises; no value)."""
         if expr is None or depth > 40 or _context_problem(expr, self.parents):
@@ -630,7 +641,7 @@ class Resolver:
             whole = _PLACEHOLDER.fullmatch(expr.value)
             if whole:
                 held = self.placeholders.get(int(whole.group(1)))
-                return self._accept("placeholder", None if held is None else frozenset(("str", v) for v in held))
+                return self._accept("placeholder", held)
             if _PLACEHOLDER.search(expr.value) or "\\" in expr.value or "\x00" in expr.value:
                 return None  # a backslash is a separator on Windows only; a NUL is no path (GPT on 5fdb3ed, F6)
             return self._accept("constant", frozenset({("str", expr.value)}))
@@ -668,7 +679,8 @@ class Resolver:
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and not _bindings(self.tree, "str", whole=True)):
             inner = self.typed(call.args[0], depth)  # str() of a str or of a path: its text either way
-            return self._accept("str()", None if inner is None else frozenset(("str", t) for _, t in inner))
+            return self._accept("str()", None if inner is None else  # a path's text stays marked as one (F6)
+                                frozenset(("pathstr" if k in ("path", "pathstr") else "str", t) for k, t in inner))
         if (meaning == "pathlib.Path" and isinstance(call.func, ast.Name) and len(call.args) == 1
                 and self._import_bound(call.func)):
             inner = self.typed(call.args[0], depth)  # Path("sys/") is "sys": pathlib's own normalisation
@@ -914,11 +926,14 @@ def _bound(call: ast.Call, meaning: str) -> tuple[dict | None, str | None]:
 
 def _watched_file(location: str) -> bool:
     """A file location inside a watched package: some tail of its path, without the suffix, names a watched module,
-    under the POSIX or the Windows flavor (GPT on 5fdb3ed, F6). A path with no name ("", ".", "/") has no suffix to
+    under the POSIX or the Windows flavor, case-folded under Windows (GPT on 5fdb3ed, F6; on b0804b5, F6). A path
+    with no name ("", ".", "/") has no suffix to
     drop (GPT on 5fdb3ed, F7: with_suffix raised on it)."""
     for flavor in (PurePosixPath, PureWindowsPath):
         path = flavor(location)
         parts = (path.with_suffix("") if path.name else path).parts
+        if flavor is PureWindowsPath:  # Windows names files case-insensitively: IMPORTLIB/util.py is importlib's
+            parts = tuple(x.casefold() for x in parts)  # (GPT on b0804b5, F6); POSIX stays case-sensitive
         if any(_watched_module(".".join(parts[k:])) for k in range(len(parts))):
             return True
     return False
@@ -1244,7 +1259,7 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     for first, _, code, stree in scripts(text, tree):
-        held = {k: outer.strings(v.value) if v.conversion == 114 and v.format_spec is None else None
+        held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
         snames, sparents = Names(stree), _parents(stree)
         inner = Resolver(stree, sparents, snames, placeholders=held)

@@ -1901,6 +1901,30 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on b0804b5, F6, exactly: a loader's location under a case-insensitive Windows installation, spelled IMPORTLIB.
+# The class: every path comparison: mixed case in the package and the module, under a drive and relative (errors);
+# an unrelated module in upper case (no problem); and str() of a path read by a str-only judge: with a separator
+# (its Windows text differs: an error) and without (the same text: no problem). Never run.
+CASE_AND_TEXT = '''
+import importlib
+import importlib.util
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("copy", "C:/Python313/Lib/IMPORTLIB/util.py")  # EXPECT
+mixed = importlib.util.spec_from_file_location("copy", "lib/ImportLib/Machinery.py")  # EXPECT
+upper = importlib.util.spec_from_file_location("copy", "lib/UNITTEST/MOCK.PY")  # EXPECT
+unrelated = importlib.util.spec_from_file_location("copy", "C:/Python313/Lib/JSON/decoder.py")
+importlib.import_module(str(Path("json/decoder")))  # EXPECT
+importlib.import_module(str(Path("json")))
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2726,6 +2750,17 @@ class Inventory(unittest.TestCase):
 
     def test_a_judged_call_binds_to_its_callee_s_pinned_signature(self):
         for name, text in (("fx_signature_binding.py", SIGNATURE_BINDING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_windows_locations_compare_case_folded_and_a_path_s_text_needs_one_text(self):
+        for name, text in (("fx_case_and_text.py", CASE_AND_TEXT),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
