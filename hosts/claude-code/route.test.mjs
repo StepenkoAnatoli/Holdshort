@@ -3,16 +3,20 @@
 // Node built-ins only: node --test docs/orchestration/smartrouter/route.test.mjs
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, existsSync, appendFileSync, cpSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import {
   ADVISORY, CASH_UNCERTAINTY, RouterError, TIERS, TIERS_OFF, briefFingerprint, computeDecision, decide, dispatch,
   loadPolicy, rate, readLedger, recordOutcome, requestTier, status, validateBrief
 } from './route.mjs';
+// the exports added after the named import list above are read through the namespace, so a missing one fails only the
+// tests that use it (red first), never the whole file at load
+import * as route from './route.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROUTE = join(HERE, 'route.mjs');
@@ -52,16 +56,21 @@ const HP7_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-7.json');
 const HP7_POLICY = existsSync(HP7_POLICY_PATH) ? JSON.parse(readFileSync(HP7_POLICY_PATH, 'utf8')) : null;
 // host-policy-8 (amendment A1 included), frozen by the host-policy-9 ratification (never edited, I1): the host-policy-8
 // assertions (its diff from revision 7, A1, its grade entries, its routing, the fable hold, its README table) run on it;
-// the live policy is revision 9 (the Fable re-bind)
+// revision 9 (the Fable re-bind) followed it
 const HP8_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-8.json');
 const HP8_POLICY = existsSync(HP8_POLICY_PATH) ? JSON.parse(readFileSync(HP8_POLICY_PATH, 'utf8')) : null;
+// host-policy-9 (the Fable re-bind), frozen by host-policy-10 (never edited): the host-policy-9 assertions (its diff from
+// revision 8, the 5-2 grade entries, its routing, the README section and table) run on it; the live policy is revision 10
+// (Gate 3 verification contracts)
+const HP9_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-9.json');
+const HP9_POLICY = existsSync(HP9_POLICY_PATH) ? JSON.parse(readFileSync(HP9_POLICY_PATH, 'utf8')) : null;
 const USAGE_POLICY_PATH = HP2_POLICY_PATH;
 const USAGE_POLICY = JSON.parse(readFileSync(USAGE_POLICY_PATH, 'utf8'));
 const BASE_POLICY = JSON.parse(readFileSync(join(HERE, 'trace', 'policies', 'host-policy-1.json'), 'utf8'));
 // Every scratch directory of this run lives under one root, removed when the file's tests end.
 const TMP_ROOT = mkdtempSync(join(tmpdir(), 'sr-host-run-'));
 after(() => rmSync(TMP_ROOT, { recursive: true, force: true }));
-const POLICY_PATH = join(mkdtempSync(join(TMP_ROOT, 'sr-host-fixture-')), 'host-policy.json');
+const POLICY_PATH = archivedPath(mkdtempSync(join(TMP_ROOT, 'sr-host-fixture-')));
 writeFileSync(POLICY_PATH, `${JSON.stringify(Object.fromEntries(Object.entries(BASE_POLICY).filter(([k]) => k !== 'usage-windows')), null, 2)}\n`);
 const POLICY_TEXT = readFileSync(POLICY_PATH, 'utf8');
 const POLICY = JSON.parse(POLICY_TEXT);
@@ -71,13 +80,35 @@ const OPUS = POLICY.profiles.find((x) => x.id === 'cc-opus-high');
 const OPUS_TUPLE = `(${OPUS.id}, ${POLICY.harness.id}, anthropic, ${OPUS.model}, ${OPUS.effort}, ${OPUS.config})`;
 
 function tmp() { return mkdtempSync(join(TMP_ROOT, 'sr-host-test-')); }
+// a copy of an archived revision (host-policy-1..9) is written where its frozen copy is, under <dir>/trace/policies/:
+// Gate 3 keeps the text rule those revisions were decided under only there (loadPolicy). Its typed references still
+// resolve against <dir> (policyRoot)
+// a changed copy of an archived revision is not that revision's frozen content, so Gate 3 reads it structurally (GPT
+// review of #193, finding 2). The tests that change one change something else, so the copy carries contracts that give
+// the request helpers' checks (run '<name>', expect 'pass') Gate 3's outcome under the text rule: a command contract per
+// name, a review contract per review name. Frozen content, and its feature-off form, is written as it is
+function policyJson(p) {
+  const digest = createHash('sha256').update(route.canonicalJson(p)).digest('hex');
+  const frozen = (route.ARCHIVED_CONTENT_SHA256[p['policy-revision']] ?? []).includes(digest);
+  if (!frozen && p['verification-contracts'] === undefined) {
+    const names = [...new Set(Object.values(p.categories).flatMap((c) => c.verification))];
+    p['verification-contracts'] = Object.fromEntries(names.map((n) => [n, /review/i.test(n) ? { kind: 'review' } : { kind: 'command', 'any-of': [{ argv: ['run', n], expect: 'pass', 'extra-args': 'none' }] }]));
+  }
+  return JSON.stringify(p, null, 2);
+}
+
+function archivedPath(dir, name = 'host-policy.json') {
+  const d = join(dir, 'trace', 'policies');
+  mkdirSync(d, { recursive: true });
+  return join(d, name);
+}
 
 // the current project-stop state every dispatch must carry (N4): nothing stopped
 const CLEAR = { redSuite: false, gateOff: false, researchGateFailing: false };
 const CLEAR_JSON = JSON.stringify(CLEAR);
 
 function checksFor(category) {
-  return POLICY.categories[category].verification.map((name) => ({ command: `run ${name}`, expect: 'pass' }));
+  return POLICY.categories[category].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' }));
 }
 
 function req(over = {}) {
@@ -93,8 +124,8 @@ function req(over = {}) {
 function policyWith(mutate) {
   const p = JSON.parse(POLICY_TEXT);
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
   return path;
 }
 
@@ -174,6 +205,2269 @@ test('S09: a project stop rule (red suite) blocks new work at Gate 1 and names t
   assert.match(g.candidates['cc-opus-high'].reason, /^project stop: GATE_OFF or --no-verify in use/);
 });
 
+// Gate 1 and credentials (gates.md Gate 1; tools/check_secrets.py's patterns). Every value is assembled at run time, so
+// no credential-shaped string is tracked in this file (check_secrets scans the tree)
+const SECRET = {
+  'key-assignment': `api_${'key = '}${'Zq'.repeat(10)}`,
+  'anthropic-key': `sk-${'ant-'}${'A1'.repeat(12)}`,
+  'openai-style-key': `sk-${'proj-'}${'B2'.repeat(10)}`,
+  'generic-sk-key': `sk-${'C3'.repeat(13)}`,
+  'bearer-token': `Authorization: ${'Bearer '}${'D4'.repeat(10)}`
+};
+const SECRET_VALUES = Object.values(SECRET).map((s) => s.replace(/^.*?(sk-|= |Bearer )/, ''));
+const leaks = (text) => SECRET_VALUES.filter((v) => text.includes(v));
+
+test('Gate 1: a credential-shaped value anywhere in the request denies every candidate at Gate 1, first, and names the class and field, never the value', () => {
+  const policy = loadPolicy(POLICY_PATH);
+  const cases = [
+    [{ objective: `fetch the data with ${SECRET['key-assignment']}` }, 'key-assignment at objective'],
+    [{ sources: ['docs/src.md', `see ${SECRET['anthropic-key']}`] }, 'anthropic-key, generic-sk-key at sources[1]'],
+    [{ acceptanceChecks: [{ command: `curl -H '${SECRET['bearer-token']}' x`, expect: 'pass' }, ...checksFor('review')] }, 'bearer-token at acceptanceChecks[0].command'],
+    [{ nonGoals: [SECRET['openai-style-key']] }, 'openai-style-key, generic-sk-key at nonGoals[0]'],
+    [{ unit: `unit ${SECRET['generic-sk-key']}` }, 'generic-sk-key at unit'],
+    [{ previousResult: outcome({ evidence: { ...outcome().evidence, notes: SECRET['key-assignment'] } }) }, 'key-assignment at previousResult.evidence.notes'],
+    // a key of the request is scanned too, and is not named by its text
+    [{ [SECRET['key-assignment']]: 'x' }, 'key-assignment at <key>'],
+    // a data class and a category are scanned before Gate 1 prints either
+    [{ dataClasses: [SECRET['generic-sk-key']] }, 'generic-sk-key at dataClasses[0]'],
+    [() => ({ ...req(), category: SECRET['openai-style-key'] }), 'openai-style-key, generic-sk-key at category'],
+    // GPT review of #193: what Python's re reads as whitespace (U+001C-U+001F, U+0085) or as i under (?i) (U+0130,
+    // U+0131) and JavaScript's did not
+    ...['\u001c', '\u001d', '\u001e', '\u001f', '\u0085'].map((ws, i) => [{ unit: `token${ws}=${'Ws'.repeat(6)}`, sources: [`docs/${i}.md`] }, 'key-assignment at unit']),
+    [{ objective: `ap\u0130_key = ${'Zq'.repeat(10)}` }, 'key-assignment at objective'],
+    [{ objective: `Author\u0131zation: Bearer ${'D4'.repeat(10)}` }, 'bearer-token at objective']
+  ];
+  for (const [over, where] of cases) {
+    const d = computeDecision(typeof over === 'function' ? over() : req(over), policy, []);
+    assert.equal(d.route, 'blocked', where);
+    for (const [id, c] of Object.entries(d.candidates)) {
+      assert.equal(c['first-failing-gate'], 1, `${where}: ${id}`);
+      assert.equal(c.reason, `credential-shaped value in the request (${where}): a brief never carries credentials; denied before any transmission to anthropic (value not shown)`, `${where}: ${id}`);
+      assert.deepEqual(c.walkthrough.slice(1).map((g) => g.result), ['not-reached', 'not-reached', 'not-reached', 'not-reached'], `${where}: ${id}`);
+    }
+    assert.deepEqual(leaks(d.text), [], where);
+    assert.deepEqual(leaks(JSON.stringify({ ...d, text: '' })), [], `${where}: nothing in the decision object`);
+  }
+  // several findings are all named, in request order
+  const two = computeDecision(req({ objective: SECRET['key-assignment'], nonGoals: [SECRET['anthropic-key']] }), policy, []);
+  assert.match(two.candidates['cc-opus-high'].reason, /\(key-assignment at objective; anthropic-key, generic-sk-key at nonGoals\[0\]\)/);
+  // a policy that permits a 'secrets' data class and forbids nothing still denies it: the rule is not a data class
+  const lax = loadPolicy(policyWith((p) => { p.authorization['data-classes-permitted'].push('secrets'); p.authorization['data-classes-forbidden'] = []; }));
+  const d = computeDecision(req({ dataClasses: ['repo-code', 'secrets'], objective: SECRET['bearer-token'] }), lax, []);
+  assert.equal(d.route, 'blocked');
+  assert.match(d.candidates['cc-opus-high'].reason, /^credential-shaped value in the request \(bearer-token at objective\)/);
+  // ordinary words are not credentials
+  const plain = computeDecision(req({ objective: 'rotate the token: see docs; the password reset flow and task-0123456789abcdefghijklmnop' }), policy, []);
+  assert.equal(plain.route, 'delegate');
+});
+
+test('Gate 1: decide never writes a credential-shaped value - the stored request is redacted (its digest is of the stored copy), stdout, stderr and the ledger carry no value; the route is blocked, exit 0', () => {
+  const trace = tmp();
+  const request = req({ taskId: 'sec-1', objective: `use ${SECRET['key-assignment']} then ${SECRET['anthropic-key']}`, acceptanceChecks: [{ command: `curl -H '${SECRET['bearer-token']}'`, expect: 'pass' }, ...checksFor('review')] });
+  const r = cli(['decide', writeJson(request), '--trace', trace]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(leaks(r.stdout + r.stderr), []);
+  assert.match(r.stdout, /^Route: {13}blocked$/m);
+  const text = readFileSync(join(trace, 'decisions', 'sec-1-1.json'), 'utf8');
+  assert.deepEqual(leaks(text), []);
+  assert.deepEqual(leaks(readFileSync(join(trace, 'ledger.jsonl'), 'utf8')), []);
+  const file = JSON.parse(text);
+  assert.equal(file.request.objective, 'use [redacted: key-assignment] then [redacted: anthropic-key]');
+  assert.equal(file.request.acceptanceChecks[0].command, "curl -H '[redacted: bearer-token]'");
+  assert.deepEqual(file.request.acceptanceChecks.slice(1), request.acceptanceChecks.slice(1), 'the rest is stored as given');
+  assert.equal(file['inputs-sha256'], createHash('sha256').update(route.canonicalJson(file.request)).digest('hex'));
+  assert.equal(file.decision.route, 'blocked');
+  // GPT review of #193: a value behind U+0085 (whitespace to Python's re) is denied and redacted too
+  const nel = req({ taskId: 'sec-5', objective: `token\u0085=${'Nl'.repeat(10)}` });
+  const rn = cli(['decide', writeJson(nel), '--trace', trace]);
+  assert.equal(rn.code, 0, rn.stderr);
+  assert.match(rn.stdout, /^Route: {13}blocked$/m);
+  const nelFile = readFileSync(join(trace, 'decisions', 'sec-5-1.json'), 'utf8');
+  assert.ok(!(rn.stdout + nelFile + readFileSync(join(trace, 'ledger.jsonl'), 'utf8')).includes('Nl'.repeat(10)), 'the value is nowhere');
+  assert.equal(JSON.parse(nelFile).request.objective, '[redacted: key-assignment]');
+  // a request with no credential-shaped value is stored exactly as given (every decision before this rule)
+  const clean = req({ taskId: 'sec-2' });
+  assert.equal(cli(['decide', writeJson(clean), '--trace', trace]).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(trace, 'decisions', 'sec-2-1.json'), 'utf8')).request, clean);
+});
+
+test('Gate 1: a credential-shaped taskId, candidate id, difficultyTier or request file is refused (exit 2) without writing or echoing the value', () => {
+  const trace = tmp();
+  for (const [request, re] of [
+    // the task id names the decision file and every ledger record, and a candidate id is printed in the gate walk
+    [req({ taskId: SECRET['anthropic-key'] }), /^route\.mjs: invalid request: taskId is shaped like a credential \(anthropic-key, generic-sk-key\); ids are printed and written as given, so nothing is written$/m],
+    [req({ taskId: 'sec-4', candidates: ['cc-opus-high', SECRET['generic-sk-key']] }), /^route\.mjs: invalid request: candidates\[1\] is shaped like a credential \(generic-sk-key\); ids are printed and written as given, so nothing is written$/m],
+    [req({ taskId: 'sec-3', difficultyTier: SECRET['generic-sk-key'] }), /difficultyTier must be "T1", "T2" or "T3" when present \(got "\[redacted: generic-sk-key\]"\)/]
+  ]) {
+    const r = cli(['decide', writeJson(request), '--trace', trace]);
+    assert.equal(r.code, 2, r.stdout);
+    assert.match(r.stderr, re);
+    assert.deepEqual(leaks(r.stdout + r.stderr), []);
+  }
+  const bad = join(tmp(), 'in.json');
+  writeFileSync(bad, `{"objective": ${SECRET['key-assignment']}}`);
+  const r = cli(['decide', bad, '--trace', trace]);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /is not JSON/);
+  assert.deepEqual(leaks(r.stdout + r.stderr), []);
+  assert.ok(!existsSync(join(trace, 'decisions')) && !existsSync(join(trace, 'ledger.jsonl')), 'nothing written');
+});
+
+// The break test of #193's head 648a48d (contract probes from a fresh reader, H1-H15) found what the request's written
+// forms, the names built from it and the error messages could still carry. `shapedLines` is check_secrets.py's reading
+// (each line on its own) with this adapter's patterns, which find at least what Python's do
+const shapedLines = (text) => text.split('\n').filter((l) => route.secretClassesOf(l).length);
+const PW = `pass${'word'}`;
+const TOK = `tok${'en'}`;
+
+test('Gate 1: a key and its value are scanned as the one line the decision file writes them on, a path that names a field is redacted, and a unit whose branch hint would be credential-shaped is denied (break test of #193: H1, H2, H4)', () => {
+  const policy = loadPolicy(POLICY_PATH);
+  const cases = [
+    // H1: neither the key nor the value is credential-shaped alone; the line `"password": "..."` is
+    [{ [PW]: `correct${'horsebatterystaple'}` }, `key-assignment at ${PW}`],
+    [{ [TOK]: 1234567890123 }, `key-assignment at ${TOK}`],
+    [{ previousResult: outcome({ evidence: { ...outcome().evidence, [TOK]: `abcdef${'ghijklmn'}` } }) }, `key-assignment at previousResult.evidence.${TOK}`],
+    // H4: the Brief's branch hint is build/<the unit, lower-cased, each run of other characters a '-'>
+    [{ unit: `SK ANT ${'A'.repeat(24)}` }, 'anthropic-key, generic-sk-key at unit, as the Brief\'s branch hint'],
+    [{ unit: `Sk.Proj.${'Abcdefghijklmnopq'}` }, 'openai-style-key at unit, as the Brief\'s branch hint'],
+    // H2: two keys that are clean alone join into a bearer-token-shaped path; the path is redacted
+    [{ [`authorization: bearer ${'abcdefgh'}`]: { ijklmnop: SECRET['anthropic-key'] } }, 'anthropic-key, generic-sk-key at [redacted: bearer-token]']
+  ];
+  for (const [over, where] of cases) {
+    const d = computeDecision(req(over), policy, []);
+    assert.equal(d.route, 'blocked', where);
+    for (const [id, c] of Object.entries(d.candidates)) {
+      assert.equal(c['first-failing-gate'], 1, `${where}: ${id}`);
+      assert.equal(c.reason, `credential-shaped value in the request (${where}): a brief never carries credentials; denied before any transmission to anthropic (value not shown)`, `${where}: ${id}`);
+    }
+    assert.deepEqual(shapedLines(d.text), [], where);
+    assert.deepEqual(shapedLines(JSON.stringify({ ...d, text: '' }, null, 1)), [], `${where}: the decision object`);
+  }
+  // a key that is not a keyword, and a short value, are not credentials
+  for (const over of [{ notes: `correct${'horsebatterystaple'}` }, { [PW]: 'short' }, { unit: 'SK ANT short' }]) assert.equal(computeDecision(req(over), policy, []).route, 'delegate', JSON.stringify(over));
+});
+
+test('Gate 1: decide writes no credential-shaped line - a key and its value, a joined path, two keys that redact alike keep both entries (break test of #193: H1, H2, H14)', () => {
+  const trace = tmp();
+  const check = (request, name) => {
+    const r = cli(['decide', writeJson(request), '--trace', trace]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^Route: {13}blocked$/m, name);
+    const text = readFileSync(join(trace, 'decisions', `${request.taskId}-1.json`), 'utf8');
+    assert.deepEqual(shapedLines(r.stdout + r.stderr), [], `${name}: stdout`);
+    assert.deepEqual(shapedLines(text), [], `${name}: decision file`);
+    assert.deepEqual(shapedLines(readFileSync(join(trace, 'ledger.jsonl'), 'utf8')), [], `${name}: ledger`);
+    return JSON.parse(text);
+  };
+  const h1 = check(req({ taskId: 'bt-1', [PW]: `correct${'horsebatterystaple'}`, [TOK]: 1234567890123 }), 'H1');
+  assert.deepEqual([h1.request[PW], h1.request[TOK]], ['[redacted: key-assignment]', '[redacted: key-assignment]']);
+  assert.equal(h1['inputs-sha256'], createHash('sha256').update(route.canonicalJson(h1.request)).digest('hex'));
+  check(req({ taskId: 'bt-2', [`authorization: bearer ${'abcdefgh'}`]: { ijklmnop: SECRET['anthropic-key'] } }), 'H2');
+  // H14: the stored copy keeps every entry, so its digest binds the whole request
+  const keyA = `sk-${'ant-'}${'A'.repeat(20)}1`;
+  const keyB = `sk-${'ant-'}${'A'.repeat(20)}2`;
+  const h14 = check(req({ taskId: 'bt-3', [keyA]: 'first', [keyB]: 'second', '[redacted: anthropic-key] #2': 'literal' }), 'H14');
+  // in the request's order: a key kept as given keeps its text, so the second redacted key skips '#2'
+  assert.deepEqual(Object.entries(h14.request).filter(([k]) => k.startsWith('[redacted')), [['[redacted: anthropic-key]', 'first'], ['[redacted: anthropic-key] #3', 'second'], ['[redacted: anthropic-key] #2', 'literal']]);
+});
+
+test('Gate 1: no error message echoes a credential or part of one - a difficultyTier shaped through a tab or quote, a task id shaped once its sequence number follows, a JSON excerpt, dispatch and status ids, --project-stop, --deviation (break test of #193: H3, H5, H6, H7, H11)', () => {
+  const trace = tmp();
+  const material = ['Zq'.repeat(4), 'A1'.repeat(4), 'D4'.repeat(4), 'Ws'.repeat(4), `${'A'.repeat(8)}`];
+  const quiet = (r, name) => { assert.deepEqual(material.filter((m) => (r.stdout + r.stderr).includes(m)), [], name); assert.deepEqual(shapedLines(r.stdout + r.stderr), [], name); };
+  // H3: credential-shaped only through a character JSON escapes
+  for (const tier of [`${TOK}\t=${'Zq'.repeat(10)}`, `${TOK}"=${'Zq'.repeat(10)}`, `Authorization:\nBearer ${'D4'.repeat(10)}`]) {
+    const r = cli(['decide', writeJson(req({ taskId: 'bt-4', difficultyTier: tier })), '--trace', trace]);
+    assert.equal(r.code, 2, r.stdout);
+    assert.match(r.stderr, /difficultyTier must be "T1", "T2" or "T3" when present \(got "\[redacted: (key-assignment|bearer-token)\]"\)/);
+    quiet(r, JSON.stringify(tier));
+  }
+  // H5: the task id names <id>-<seq>.json and the outcome references; one shaped once '-<seq>' follows is refused
+  for (const id of [`sk-${'ant-'}${'A'.repeat(19)}`, `sk-${'A'.repeat(23)}`, `x.sk-${'A'.repeat(4)}`]) {
+    const r = cli(['decide', writeJson(req({ taskId: id })), '--trace', trace]);
+    assert.equal(r.code, 2, id);
+    assert.match(r.stderr, /^route\.mjs: invalid request: taskId is shaped like a credential once a sequence number follows it \([a-z-, ]+\); ids are printed and written as given, so nothing is written$/m, id);
+    quiet(r, id);
+  }
+  assert.equal(cli(['decide', writeJson(req({ taskId: 'task-safe' })), '--trace', tmp()]).code, 0, 'a word that ends in sk is not a key');
+  // H6, H7: the parser quotes about ten characters either side of a syntax error, or the whole text when it is short; a
+  // fragment of a credential matches no pattern, so the excerpt is not shown at all
+  for (const text of [`{"a": ["${SECRET['anthropic-key']}",], "b": "padding padding padding"}`, `api_${'key='}${'Zq'.repeat(6)}`, `{"x": ${'A'.repeat(8)}x}`]) {
+    const bad = join(tmp(), 'in.json');
+    writeFileSync(bad, text);
+    const r = cli(['decide', bad, '--trace', trace]);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /is not JSON: .*\(the text near it is not shown\)$/m);
+    quiet(r, text);
+  }
+  // H11: dispatch and status take a task id from the command line; --project-stop and --deviation are the lead's text. A
+  // credential-shaped word on the command line is refused before these checks (GPT review of #193, round 3: the test
+  // below), so each is checked here through the API, where it stands on its own, and through the command line with text
+  // that is no credential itself
+  const ps = '{"redSuite":false,"gateOff":false,"researchGateFailing":false}';
+  for (const [args, re] of [
+    [['outcome', writeJson(outcome({ 'task-id': `sk-${'ant-'}${'A'.repeat(19)}` }))], /^route\.mjs: invalid task id \(shaped like a credential: anthropic-key, generic-sk-key\)$/m],
+    [['dispatch', 'bt-5', 'cc-opus-high', '--project-stop', `{"redSuite": ${'Zq'.repeat(4)}x}`], /^route\.mjs: --project-stop is not JSON \(.*\(the text near it is not shown\)\); expected/m]
+  ]) {
+    const r = cli([...args, '--trace', trace]);
+    assert.equal(r.code, 2, `${args[0]}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+    quiet(r, args.join(' '));
+  }
+  const api = { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW };
+  for (const [call, message] of [
+    [() => dispatch(SECRET['anthropic-key'], 'cc-opus-high', api), 'invalid task id (shaped like a credential: anthropic-key, generic-sk-key)'],
+    [() => dispatch(`${TOK}=${'Zq'.repeat(8)}`, 'cc-opus-high', api), 'invalid task id [redacted: key-assignment]'],
+    [() => status(SECRET['anthropic-key'], api), 'invalid task id (shaped like a credential: anthropic-key, generic-sk-key)'],
+    [() => dispatch('bt-5', SECRET['anthropic-key'], api), 'unknown profile [redacted: anthropic-key]'],
+    [() => dispatch('bt-5', 'cc-opus-high', { ...api, deviation: `see ${SECRET['bearer-token']}` }), '--deviation is shaped like a credential (bearer-token); it is written to the ledger as given, so nothing is written']
+  ]) assert.throws(call, { code: 2, message });
+});
+
+// GPT review of #193, round 3: a credential-shaped command-line word reached stderr through a file that could not be read
+// (its path, and Node's message, which repeats it). A word of the command line can be printed or written as given, so a
+// credential-shaped one is refused before anything is read; every line route.mjs prints is redacted, for text that comes
+// from elsewhere (the working directory); and an Outcome or a usage reading that holds a credential-shaped value is
+// refused, since its fields are written to the trace as given
+function filesUnder(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesUnder(join(dir, e.name)) : [join(dir, e.name)]));
+}
+const ARGV_REFUSED = /^route\.mjs: command-line argument \d+ is shaped like a credential \([a-z-, ]+\); an argument can be printed or written as given \(a path in a message, a task id, a --deviation reason\), so nothing is read or written\n$/;
+
+test('Gate 1: no line route.mjs prints or writes holds a credential-shaped command-line word, path or field - a file that cannot be read, an option name, a --trace folder, the working directory, an Outcome, a usage reading (GPT review of #193, round 3)', () => {
+  const clean = (r, name, dir) => {
+    assert.deepEqual(shapedLines(r.stdout + r.stderr), [], `${name}: printed`);
+    for (const f of filesUnder(dir)) assert.deepEqual(shapedLines(readFileSync(f, 'utf8')), [], `${name}: ${f}`);
+  };
+  // a credential-shaped word anywhere on the command line: refused first, nothing read or written
+  for (const w of [SECRET['anthropic-key'], `${TOK}=${'Zq'.repeat(8)}`]) {
+    const folder = join(tmp(), w);
+    for (const args of [
+      ['decide', w], ['decide', join(tmp(), `${w}.json`)], ['decide', writeJson(req()), '--policy', join(tmp(), `${w}.json`)],
+      ['outcome', join(tmp(), w)], ['usage', join(tmp(), w), '--now', NOW], ['status', 't-1', `--${w}`, 'x'], ['status', 't-1', `--${w}`],
+      ['dispatch', w, 'cc-opus-high', '--project-stop', CLEAR_JSON], ['dispatch', 't-1', w, '--project-stop', CLEAR_JSON],
+      ['dispatch', 't-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--deviation', w], ['status', w], ['rate', '--now', NOW, '--trace', folder],
+      ['usage', '--now', NOW, '--trace', folder]
+    ]) {
+      const trace = tmp();
+      const r = cli(['--trace', trace, ...args]);
+      assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}`);
+      assert.match(r.stderr, ARGV_REFUSED, args.join(' '));
+      clean(r, args.join(' '), trace);
+      assert.deepEqual(filesUnder(trace), [], `${args.join(' ')}: nothing written`);
+      assert.ok(!existsSync(folder), `${args.join(' ')}: no --trace folder made`);
+    }
+  }
+  // text that is no command-line word: a working directory whose name is credential-shaped is in every absolute path
+  // route.mjs prints, and in an unexpected error's message; each printed line is redacted, and a file that cannot be read
+  // is named with its error code, not Node's message (which repeats the path)
+  const cwd = join(tmp(), SECRET['anthropic-key']);
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, 'afile'), '');
+  mkdirSync(join(cwd, 'filed'));
+  writeFileSync(join(cwd, 'filed', 'decisions'), '');
+  for (const [args, code, re] of [
+    [['decide', writeJson(req()), '--trace', 'trace', '--policy', 'missing.json'], 2, /^route\.mjs: cannot read policy \/.*\/\[redacted: anthropic-key\]\/missing\.json \(ENOENT\)$/m],
+    [['decide', 'missing.json', '--trace', 'trace', '--policy', POLICY_PATH], 2, /^route\.mjs: cannot read request missing\.json \(ENOENT\)$/m],
+    // a trace folder the lock cannot make is exit 4 (second break test of #193: H5); a decisions that is a file is an
+    // unexpected error, its message carrying the path
+    [['decide', writeJson(req()), '--trace', 'afile/trace', '--policy', POLICY_PATH], 4, /^route\.mjs: cannot lock the trace: its folder cannot be made \(ENOTDIR\); nothing is read or written$/m],
+    [['decide', writeJson(req()), '--trace', 'filed', '--policy', POLICY_PATH], 1, /^route\.mjs: unexpected error: .*ENOTDIR.*\[redacted: anthropic-key\]/m],
+    [['rate', '--trace', 'trace', '--now', NOW, '--policy', POLICY_PATH], 0, /\/\[redacted: anthropic-key\]\/trace\/qualification-stats\.json regenerated/],
+    [['usage', '--trace', 'trace', '--now', NOW, '--policy', USAGE_POLICY_PATH], 0, /^no usage reading recorded in \/.*\/\[redacted: anthropic-key\]\/trace\/usage\.jsonl;/m]
+  ]) {
+    const r = spawnSync(process.execPath, [ROUTE, ...args], { encoding: 'utf8', cwd });
+    assert.equal(r.status, code, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stdout + r.stderr, re, args.join(' '));
+    clean(r, args.join(' '), join(cwd, 'trace'));
+  }
+  // an Outcome's fields are written to trace/outcomes/ as given: one that holds a credential-shaped value is refused
+  const trace = tmp();
+  const d = run(req({ taskId: 'oc-1' }), { traceDir: trace });
+  dispatch('oc-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const ev = outcome().evidence;
+  for (const [over, where] of [
+    [{ evidence: { ...ev, notes: SECRET['anthropic-key'] } }, 'anthropic-key, generic-sk-key at evidence.notes'],
+    [{ evidence: { ...ev, 'files-touched': [`${TOK}=${'Zq'.repeat(8)}`] } }, 'key-assignment at evidence.files-touched[0]'],
+    [{ evidence: { ...ev, checks: [{ ...ev.checks[0], 'output-ref': SECRET['bearer-token'] }] } }, 'bearer-token at evidence.checks[0].output-ref'],
+    [{ evidence: { ...ev, [PW]: `correct${'horsebatterystaple'}` } }, `key-assignment at evidence.${PW}`],
+    [{ [SECRET['openai-style-key']]: 'x' }, 'openai-style-key, generic-sk-key at <key>']
+  ]) {
+    const r = cli(['outcome', writeJson(outcome({ 'task-id': 'oc-1', 'original-brief-fingerprint': d.briefFingerprint, ...over })), '--trace', trace, '--now', NOW]);
+    assert.equal(r.code, 2, `${where}: ${r.stdout}`);
+    assert.equal(r.stderr, `route.mjs: credential-shaped value in the Outcome (${where}): its fields are written to the trace as given, so nothing is written (value not shown)\n`);
+    clean(r, where, trace);
+  }
+  assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger, 'no outcome record');
+  assert.ok(!existsSync(join(trace, 'outcomes')), 'no Outcome stored');
+  // a usage reading's note is written to usage.jsonl as given, and its values are printed in messages
+  const ut = tmp();
+  const windows = (five) => ({ five_hour: { utilization: five, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } });
+  for (const [raw, where] of [
+    [{ windows: windows(0.2), note: SECRET['anthropic-key'] }, 'anthropic-key, generic-sk-key at note'],
+    [{ windows: windows(SECRET['generic-sk-key']) }, 'generic-sk-key at windows.five_hour.utilization']
+  ]) {
+    const r = cli(['usage', writeJson(raw), '--trace', ut, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+    assert.equal(r.code, 2, `${where}: ${r.stdout}`);
+    assert.equal(r.stderr, `route.mjs: credential-shaped value in the usage reading (${where}): its fields are written to the trace and printed as given, so nothing is written (value not shown)\n`);
+    clean(r, where, ut);
+  }
+  assert.deepEqual(filesUnder(ut), [], 'no reading stored');
+  // a clean reading, Outcome and command line still record
+  assert.equal(cli(['usage', writeJson({ windows: windows(0.2), note: 'synthetic' }), '--trace', ut, '--now', NOW, '--policy', USAGE_POLICY_PATH]).code, 0);
+  assert.equal(cli(['outcome', writeJson(outcome({ 'task-id': 'oc-1', 'original-brief-fingerprint': d.briefFingerprint })), '--trace', trace, '--now', NOW]).code, 0);
+});
+
+// GPT review of #193, round 4: a credential-shaped policy value reached the decision file through a binding the adapter
+// builds from it (`harness: <id>@<version>`). The policy is refused like the request, the Outcome and the reading; and
+// every file route.mjs writes is checked as check_secrets.py reads it, each line, before anything of the operation is
+// written, for a value no input check covers (a calibration run's observations.json) or a line joined from clean parts
+test('Gate 1: no file route.mjs writes holds a credential-shaped line - a policy value is refused, and each file is checked before anything is written, so a calibration observation cannot reach qualification-stats.json (GPT review of #193, round 4)', () => {
+  const shaped = `${TOK}=${'Ab'.repeat(6)}`;
+  const clean = (r, name, dir) => {
+    assert.deepEqual(shapedLines(r.stdout + r.stderr), [], `${name}: printed`);
+    for (const f of filesUnder(dir)) assert.deepEqual(shapedLines(readFileSync(f, 'utf8')), [], `${name}: ${f}`);
+  };
+  // the counterexample: a credential-shaped harness version, and a key with a value that is one on its line
+  for (const [mutate, where] of [
+    [(p) => { p.harness.version = shaped; }, 'key-assignment at harness.version'],
+    [(p) => { p.harness[PW] = `correct${'horsebatterystaple'}`; }, `key-assignment at harness.${PW}`],
+    [(p) => { p.profiles[0].note = `see ${SECRET['anthropic-key']}`; }, 'anthropic-key, generic-sk-key at profiles[0].note']
+  ]) {
+    const policy = policyWith(mutate);
+    for (const args of [['decide', writeJson(req({ taskId: 'pv-1' }))], ['status', 'pv-1'], ['rate', '--now', NOW]]) {
+      const trace = tmp();
+      const r = cli([...args, '--trace', trace, '--policy', policy]);
+      assert.equal(r.code, 2, `${where} ${args[0]}: ${r.stdout}`);
+      assert.equal(r.stderr, `route.mjs: invalid policy: credential-shaped value (${where}); the policy's values are printed and written as given (value not shown)\n`, `${where} ${args[0]}`);
+      clean(r, `${where} ${args[0]}`, trace);
+      assert.deepEqual(filesUnder(trace), [], `${where} ${args[0]}: nothing written`);
+    }
+    assert.throws(() => loadPolicy(policy), { code: 2, message: `invalid policy: credential-shaped value (${where}); the policy's values are printed and written as given (value not shown)` });
+  }
+  // observations.json is no input any check reads: an observation's profile name becomes a key of qualification-stats.json
+  const cal = JSON.parse(readFileSync(join(HERE, 'trace', 'calibration-1', 'observations.json'), 'utf8'));
+  const [key] = Object.keys(cal);
+  const trace = tmp();
+  mkdirSync(join(trace, 'calibration-1'));
+  writeFileSync(join(trace, 'calibration-1', 'observations.json'), JSON.stringify({ ...cal, [key]: { ...cal[key], profile: shaped } }, null, 1));
+  const r = cli(['rate', '--trace', trace, '--now', NOW, '--policy', HP2_POLICY_PATH]);
+  assert.equal(r.code, 2, r.stdout);
+  assert.equal(r.stderr, 'route.mjs: qualification-stats.json would hold a credential-shaped line (key-assignment); nothing is written (value not shown)\n');
+  assert.deepEqual(shapedLines(r.stdout + r.stderr), [], 'calibration: printed');
+  assert.deepEqual(filesUnder(trace), [join(trace, 'calibration-1', 'observations.json')], 'no stats written, only the planted input');
+  // the same observations with a clean name are rated
+  writeFileSync(join(trace, 'calibration-1', 'observations.json'), JSON.stringify(cal, null, 1));
+  assert.equal(cli(['rate', '--trace', trace, '--now', NOW, '--policy', HP2_POLICY_PATH]).code, 0);
+});
+
+// GPT review of #193, round 5: a decision or an Outcome file was written, then its ledger line appended; when the append
+// failed the file stood without its line, and the next run met it ('refusing to overwrite'). The tests below replace a
+// node:fs function for route.mjs while one call runs (its named imports follow syncBuiltinESMExports), so a failure root
+// cannot cause through permissions is caused anyway
+const FS = createRequire(import.meta.url)('node:fs');
+// Every command also creates, writes, closes and removes the trace's lock (route.lock, GPT review of #193, round 6)
+// through these functions: a replacement leaves the lock's own calls (its path, or the descriptor opened on it) to the
+// original, so a test fails the record's calls only, unless it asks for the lock too (lockToo)
+function withFs(replacements, fn, { lockToo = false } = {}) {
+  const names = [...new Set([...Object.keys(replacements), ...(lockToo ? [] : ['openSync', 'closeSync'])])];
+  const originals = Object.fromEntries(names.map((k) => [k, FS[k]]));
+  const lockFds = new Set();
+  const isLock = (target) => (typeof target === 'number' ? lockFds.has(target) : basename(String(target)) === 'route.lock');
+  for (const k of names) {
+    const replaced = replacements[k] ? replacements[k](originals[k]) : originals[k];
+    FS[k] = lockToo ? replaced : (target, ...rest) => {
+      if (k === 'openSync' && isLock(target)) { const fd = originals.openSync(target, ...rest); lockFds.add(fd); return fd; }
+      if (k === 'closeSync' && lockFds.delete(target)) return originals.closeSync(target, ...rest);
+      return isLock(target) ? originals[k](target, ...rest) : replaced(target, ...rest);
+    };
+  }
+  syncBuiltinESMExports();
+  try { return fn(); } finally { Object.assign(FS, originals); syncBuiltinESMExports(); }
+}
+const fsError = (code) => Object.assign(new Error(`${code}: simulated`), { code });
+// an append that fails before writing, or after writing part of the text
+const failing = (code) => () => () => { throw fsError(code); };
+const failingHalfway = (code) => (orig) => (path, text) => { orig(path, String(text).slice(0, Math.floor(String(text).length / 2))); throw fsError(code); };
+// an append keeps the file it opened (GPT review of #193, a second review of round 10: F1-R10): the bytes it held, the
+// append, the read-back and the cut go through that descriptor (appendFileSync, readSync, ftruncateSync and fstatSync get
+// it, not the path). onAppend(path, hooks) replaces the given functions for calls on the descriptor an append opened on
+// path, and leaves every other call (node:fs's own reads of the same file on older Node included) to the original
+function onAppend(want, hooks) {
+  // an append's open: 'ax+', or O_RDWR|O_APPEND; not the read-only open of the read before it (readRegular)
+  return onFds(want, (flags) => flags === 'ax+' || (typeof flags === 'number' && (flags & 3) === FS.constants.O_RDWR), hooks);
+}
+// the given functions replaced for calls on the descriptors opened on path with flags own accepts
+function onFds(want, own, hooks) {
+  const fds = new Set();
+  const r = {
+    openSync: (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (String(p) === want && own(flags)) fds.add(fd); return fd; },
+    closeSync: (orig) => { const replaced = hooks.closeSync ? hooks.closeSync(orig) : orig; return (fd, ...rest) => (fds.delete(fd) ? replaced(fd, ...rest) : orig(fd, ...rest)); }
+  };
+  for (const [k, make] of Object.entries(hooks)) {
+    if (k !== 'closeSync') r[k] = (orig) => { const replaced = make(orig); return (fd, ...rest) => (fds.has(fd) ? replaced(fd, ...rest) : orig(fd, ...rest)); };
+  }
+  return r;
+}
+// the lock and the stores are read through a descriptor (GPT review of #193, round 15), not readFileSync, and so are
+// the policy, the decision files and the other files read while the lock is held (round 17): a test that acts as the
+// policy is read hooks its open (openSync on its path), which comes before its bytes are read. onRead(path,
+// hooks) is onAppend for that read. Its open is read-only and numeric; node:fs's own reads (readFileSync on older Node
+// opens through FS.openSync, with a string flag) are left alone
+const READ_ONLY = FS.constants.O_RDONLY | (FS.constants.O_NONBLOCK ?? 0);
+const onRead = (want, hooks) => onFds(want, (flags) => flags === READ_ONLY, hooks);
+// afterRead(path, act) calls act once, when the first such read of path has taken the bytes the file held when it was
+// opened (the size fstat gave). A store's descriptor stays open until the command ends (round 16: R16-1), so its close
+// is not the end of the read
+function afterRead(want, act) {
+  let size = null;
+  let got = 0;
+  let done = false;
+  const fire = () => { if (!done) { done = true; act(); } };
+  return onRead(want, {
+    fstatSync: (orig) => (fd, ...rest) => { const st = orig(fd, ...rest); if (size === null && st.isFile()) { size = Number(st.size); if (size === 0) fire(); } return st; },
+    readSync: (orig) => (fd, ...rest) => { const n = orig(fd, ...rest); got += n; if (size !== null && (got >= size || n === 0)) fire(); return n; }
+  });
+}
+
+test('a decision or Outcome file never stands without its ledger line: a failed append removes the new file and cuts a part-written line, so the same command succeeds once the cause is gone (GPT review of #193, round 5)', () => {
+  const trace = tmp();
+  run(req({ taskId: 'pw-0' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const before = ledger();
+  // decide: the append fails before writing, then after writing half its line
+  for (const make of [failing('ENOSPC'), failingHalfway('ENOSPC')]) {
+    assert.throws(() => withFs({ appendFileSync: make }, () => run(req({ taskId: 'pw-1' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-1-1.json was removed again, so nothing is recorded' });
+    assert.ok(!existsSync(join(trace, 'decisions', 'pw-1-1.json')), 'no decision file without its line');
+    assert.equal(ledger(), before, 'the ledger as it was');
+  }
+  const d = run(req({ taskId: 'pw-1' }), { traceDir: trace });
+  assert.equal(d.record.seq, 1, 'the same seq is decided once the cause is gone');
+  // dispatch appends a line alone: a part-written line is cut
+  const decided = ledger();
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('EIO') }, () => dispatch('pw-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO)' });
+  assert.equal(ledger(), decided);
+  dispatch('pw-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  // outcome: the Outcome's copy is removed with its line
+  const dispatched = ledger();
+  const o = outcome({ 'task-id': 'pw-1', 'original-brief-fingerprint': d.briefFingerprint });
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC') }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); outcome pw-1-3.json was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(join(trace, 'outcomes', 'pw-1-3.json')));
+  assert.equal(ledger(), dispatched);
+  assert.equal(recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 3);
+  // the removal fails too: both are named, and the file is left for the lead to remove
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'pw-2' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file pw-2-1.json could not be removed (EPERM) and stands without its ledger line: remove it, then run the command again' });
+  assert.ok(existsSync(join(trace, 'decisions', 'pw-2-1.json')));
+  rmSync(join(trace, 'decisions', 'pw-2-1.json'));
+  // another run appends its whole line before this run's append fails halfway: its line is never cut. The part left has
+  // no newline at its end, so the next run refuses the ledger (exit 4) rather than append to it, and nothing is lost;
+  // the message says the ledger could not be restored (second break test of #193: H7, H8), and the decision file is kept
+  // for the lead, who removes it once no whole line records it (GPT review of #193, round 9: F2)
+  const other = `${JSON.stringify(JSON.parse(ledger().trim().split('\n').pop()))}\n`;
+  const kept = ledger();
+  const racing = (orig) => (path, text) => { orig(path, other); orig(path, String(text).slice(0, 10)); throw fsError('ENOSPC'); };
+  assert.throws(() => withFs({ appendFileSync: racing }, () => run(req({ taskId: 'pw-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run; decision file pw-4-1.json is kept: remove it only if no whole line of ledger.jsonl records it' });
+  assert.ok(ledger().startsWith(`${kept}${other}`), "the other run's line is kept");
+  assert.ok(existsSync(join(trace, 'decisions', 'pw-4-1.json')), 'the decision file is kept');
+  assert.throws(() => readLedger(trace), { code: 4, message: /does not end with a newline/ });
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  rmSync(join(trace, 'decisions', 'pw-4-1.json'));
+  // usage.jsonl: a part-written reading is cut
+  const ut = tmp();
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW });
+  const usage = readFileSync(join(ut, 'usage.jsonl'), 'utf8');
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC') }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: '2026-10-17T19:05:00Z' })), { code: 4, message: 'cannot append to usage.jsonl (ENOSPC)' });
+  assert.equal(readFileSync(join(ut, 'usage.jsonl'), 'utf8'), usage);
+  // through the command line: a ledger the append cannot reach (a link into a missing folder), a failure root meets as
+  // well. The link stands and cannot be read, so it is refused before anything is written, not read as no ledger (third
+  // break test: H1; before, the decision file was written and removed again); the retry decides seq 1
+  const ct = tmp();
+  symlinkSync(join(ct, 'missing', 'ledger.jsonl'), join(ct, 'ledger.jsonl'));
+  const request = writeJson(req({ taskId: 'pw-3' }));
+  const r = cli(['decide', request, '--trace', ct]);
+  assert.equal(r.code, 4, r.stdout);
+  assert.equal(r.stderr, `route.mjs: cannot read ledger.jsonl (ENOENT); refusing to read or append (${join(ct, 'ledger.jsonl')})\n`);
+  assert.ok(!existsSync(join(ct, 'decisions', 'pw-3-1.json')), 'no decision file');
+  rmSync(join(ct, 'ledger.jsonl'));
+  assert.equal(cli(['decide', request, '--trace', ct]).code, 0);
+  assert.ok(existsSync(join(ct, 'decisions', 'pw-3-1.json')));
+});
+
+test('a file the adapter writes is written whole or not at all: a write that fails partway removes the part written, and qualification-stats.json is replaced only whole (GPT review of #193, round 5, the same class on the file\'s own write)', () => {
+  const trace = tmp();
+  run(req({ taskId: 'pf-0' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const before = ledger();
+  // decide: the decision file's write fails partway or at once, or its close does (a close can report a write the system
+  // deferred). node:fs's own reads close through closeSync too, so only a file opened with 'wx' fails to close
+  const closeFailing = (code) => {
+    const created = new Set();
+    return {
+      openSync: (orig) => (path, flag, ...rest) => { const fd = orig(path, flag, ...rest); if (flag === 'wx') created.add(fd); return fd; },
+      closeSync: (orig) => (fd) => { orig(fd); if (created.delete(fd)) throw fsError(code); }
+    };
+  };
+  for (const [fs, code] of [[{ writeFileSync: failingHalfway('ENOSPC') }, 'ENOSPC'], [{ writeFileSync: failing('EFBIG') }, 'EFBIG'], [closeFailing('EIO'), 'EIO']]) {
+    assert.throws(() => withFs(fs, () => run(req({ taskId: 'pf-1' }), { traceDir: trace })), { code: 4, message: `cannot write decision file pf-1-1.json (${code}); the part written was removed again, so nothing is recorded` });
+    assert.deepEqual(readdirSync(join(trace, 'decisions')).filter((f) => f.startsWith('pf-1-')), [], code);
+    assert.equal(ledger(), before, code);
+  }
+  const d = run(req({ taskId: 'pf-1' }), { traceDir: trace });
+  assert.equal(d.record.seq, 1, 'the same seq is decided once the cause is gone');
+  // the removal fails too: both are named, and the part written is left for the lead to remove
+  assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'pf-2' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file pf-2-1.json (ENOSPC); the part written could not be removed (EPERM): remove it, then run the command again' });
+  rmSync(join(trace, 'decisions', 'pf-2-1.json'));
+  // a file that already stands is never written over or removed: EEXIST is refused as before
+  writeFileSync(join(trace, 'decisions', 'pf-3-1.json'), '{}\n');
+  const r = cli(['decide', writeJson(req({ taskId: 'pf-3' })), '--trace', trace]);
+  assert.equal(r.code, 4);
+  assert.match(r.stderr, /^route\.mjs: refusing to overwrite .*pf-3-1\.json\n$/);
+  assert.equal(readFileSync(join(trace, 'decisions', 'pf-3-1.json'), 'utf8'), '{}\n');
+  rmSync(join(trace, 'decisions', 'pf-3-1.json'));
+  // outcome: the Outcome's copy
+  dispatch('pf-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const dispatched = ledger();
+  const o = outcome({ 'task-id': 'pf-1', 'original-brief-fingerprint': d.briefFingerprint });
+  assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC') }, () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot write outcome pf-1-3.json (ENOSPC); the part written was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(join(trace, 'outcomes', 'pf-1-3.json')));
+  assert.equal(ledger(), dispatched);
+  assert.equal(recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 3);
+  // rate: qualification-stats.json is written beside itself and renamed over, so a failed write or rename leaves it as
+  // it was, with no copy left beside it
+  rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const stats = readFileSync(join(trace, 'qualification-stats.json'), 'utf8');
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const left = () => readdirSync(trace).filter((f) => f.endsWith('.tmp'));
+  assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot write ${tmpName} (ENOSPC); the part written was removed again, so qualification-stats.json is as it was` });
+  assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), stats);
+  assert.deepEqual(left(), []);
+  assert.throws(() => withFs({ renameSync: failing('EXDEV') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot replace qualification-stats.json (EXDEV); it is as it was' });
+  assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), stats);
+  assert.deepEqual(left(), []);
+  assert.throws(() => withFs({ renameSync: failing('EXDEV'), unlinkSync: failing('EPERM') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot replace qualification-stats.json (EXDEV); it is as it was, but ${tmpName} could not be removed (EPERM): remove it` });
+  assert.deepEqual(left(), [tmpName]);
+  rmSync(join(trace, tmpName));
+  rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  assert.deepEqual(left(), []);
+  // the counterexample through the command line, under a real condition: a file size limit below the decision file's
+  // size (Node ignores SIGXFSZ, so the write fails with EFBIG). Before, the part written stood (exit 1) and the retry was
+  // refused as unparseable (exit 4)
+  if (process.platform !== 'win32') {
+    const ct = tmp();
+    const request = writeJson(req({ taskId: 'pf-4' }));
+    const limited = spawnSync('sh', ['-c', 'ulimit -f 1 && exec "$@"', 'sh', process.execPath, ROUTE, 'decide', request, '--trace', ct, '--policy', POLICY_PATH], { encoding: 'utf8' });
+    assert.equal(limited.status, 4, limited.stderr);
+    assert.equal(limited.stderr, 'route.mjs: cannot write decision file pf-4-1.json (EFBIG); the part written was removed again, so nothing is recorded\n');
+    assert.deepEqual(readdirSync(join(ct, 'decisions')), []);
+    assert.equal(cli(['decide', request, '--trace', ct]).code, 0);
+    assert.ok(existsSync(join(ct, 'decisions', 'pf-4-1.json')));
+  }
+});
+
+test('any failure between a decision or Outcome file and its ledger line that leaves the ledger as it was removes the file: the trace folder\'s creation, the ledger\'s read before the append, an error with no code (GPT review of #193, round 6: R5-1 not closed)', () => {
+  const trace = tmp();
+  run(req({ taskId: 'pg-0' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const before = ledger();
+  const at = (want, fail) => (orig) => (path, ...rest) => { if (path === want) throw fail(); return orig(path, ...rest); };
+  // the append reads the ledger's bytes before it, through the descriptor it appends with, to read back after a failure
+  // that the ledger is as it was (GPT review of #193, round 9: F1; a second review of round 10: F1-R10)
+  const bytesOf = (want, fail) => onAppend(want, { readSync: () => () => { throw fail(); } });
+  for (const [fs, shown] of [
+    [{ mkdirSync: at(trace, () => fsError('EACCES')) }, 'EACCES'],
+    [bytesOf(join(trace, 'ledger.jsonl'), () => fsError('EIO')), 'EIO'],
+    [{ appendFileSync: () => () => { throw new TypeError('not an fs error'); } }, 'error']
+  ]) {
+    assert.throws(() => withFs(fs, () => run(req({ taskId: 'pg-1' }), { traceDir: trace })), { code: 4, message: `cannot append to ledger.jsonl (${shown}); decision file pg-1-1.json was removed again, so nothing is recorded` });
+    assert.ok(!existsSync(join(trace, 'decisions', 'pg-1-1.json')), shown);
+    assert.equal(ledger(), before, shown);
+  }
+  const d = run(req({ taskId: 'pg-1' }), { traceDir: trace });
+  assert.equal(d.record.seq, 1);
+  dispatch('pg-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const dispatched = ledger();
+  const o = outcome({ 'task-id': 'pg-1', 'original-brief-fingerprint': d.briefFingerprint });
+  assert.throws(() => withFs(bytesOf(join(trace, 'ledger.jsonl'), () => fsError('EIO')), () => recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); outcome pg-1-3.json was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(join(trace, 'outcomes', 'pg-1-3.json')));
+  assert.equal(ledger(), dispatched);
+  // an append with no file of its own (dispatch, usage) fails the same way: exit 4, nothing written
+  const d2 = run(req({ taskId: 'pg-2' }), { traceDir: trace });
+  const decided = ledger();
+  assert.throws(() => withFs(bytesOf(join(trace, 'ledger.jsonl'), () => fsError('EIO')), () => dispatch('pg-2', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (EIO)' });
+  assert.equal(ledger(), decided);
+  assert.equal(d2.record.seq, 1);
+  const ut = tmp();
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  assert.throws(() => withFs({ mkdirSync: at(ut, () => fsError('EACCES')) }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (EACCES)' });
+  assert.ok(!existsSync(join(ut, 'usage.jsonl')));
+});
+
+// GPT review of #193, round 6 (R5-2): two runs that read the same ledger both appended the same seq. Every command now
+// holds the trace's lock from before its first read to after its last write
+test('one run at a time per trace: a run that meets another run\'s lock waits, then refuses and writes nothing; the lock is released after every command, and a stale one fails closed (GPT review of #193, round 6: R5-2)', () => {
+  const trace = tmp();
+  const d = run(req({ taskId: 'pl-1' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const lockFile = join(trace, 'route.lock');
+  assert.ok(!existsSync(lockFile), 'released after decide');
+  // the counterexample, interleaved by hand: a second dispatch of the same decision runs while the first has read the
+  // ledger and not yet appended. Before, both appended seq 2 and the ledger could no longer be read
+  let second = null;
+  const during = afterRead(join(trace, 'ledger.jsonl'), () => {
+    second = 'running';
+    try { second = dispatch('pl-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW, lockWaitMs: 0 }); } catch (e) { second = e; }
+  });
+  const first = withFs(during, () => dispatch('pl-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }));
+  assert.ok(second instanceof RouterError, `the second dispatch is refused, not recorded: ${second?.seq ?? second}`);
+  assert.equal(second.code, 4);
+  assert.match(second.message, /^the trace is locked by another run \(route\.lock: pid \d+, dispatch, since \S+\); nothing is read or written\. Remove route\.lock only if no run is in progress \(a run was killed\): removing a lock a run still holds lets two runs write the trace\. Then run the command again$/);
+  assert.equal(first.seq, 2);
+  const seqs = readLedger(trace).filter((r) => r['task-id'] === 'pl-1').map((r) => `${r.seq} ${r.kind}`);
+  assert.deepEqual(seqs, ['1 decision', '2 dispatch'], 'one dispatch, and the ledger reads');
+  assert.ok(!existsSync(lockFile), 'released after dispatch');
+  // a stale lock (a run killed while holding it) fails closed for every command, writes nothing and is left as it is
+  const stale = `${JSON.stringify({ pid: 999999, command: 'decide', since: '2026-10-17T18:00:00Z', owner: 'x' })}\n`;
+  writeFileSync(lockFile, stale);
+  const kept = ledger();
+  const o = outcome({ 'task-id': 'pl-1', 'original-brief-fingerprint': d.briefFingerprint });
+  const opts = { traceDir: trace, policyPath: POLICY_PATH, now: NOW, lockWaitMs: 30 };
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  for (const [what, call] of [
+    ['decide', () => decide(req({ taskId: 'pl-2' }), opts)],
+    ['dispatch', () => dispatch('pl-1', 'cc-opus-high', { ...opts, projectStop: CLEAR })],
+    ['outcome', () => recordOutcome(o, opts)],
+    ['status', () => status('pl-1', opts)],
+    ['rate', () => rate(opts)],
+    ['usage', () => route.recordUsage(reading, { ...opts, policyPath: USAGE_POLICY_PATH })],
+    ['usage summary', () => route.usageSummary({ ...opts, policyPath: USAGE_POLICY_PATH })]
+  ]) {
+    assert.throws(call, { code: 4, message: 'the trace is locked by another run (route.lock: pid 999999, decide, since 2026-10-17T18:00:00Z); nothing is read or written. Remove route.lock only if no run is in progress (a run was killed): removing a lock a run still holds lets two runs write the trace. Then run the command again' }, what);
+    assert.equal(readFileSync(lockFile, 'utf8'), stale, `${what}: the lock is left`);
+  }
+  assert.equal(ledger(), kept);
+  assert.deepEqual(readdirSync(trace).sort(), ['decisions', 'ledger.jsonl', 'route.lock'], 'nothing written');
+  writeFileSync(lockFile, 'not json');
+  assert.throws(() => status('pl-1', opts), { code: 4, message: /^the trace is locked by another run \(route\.lock: unreadable\)/ });
+  rmSync(lockFile);
+  // released after a refusal and after an error too
+  assert.throws(() => dispatch('pl-1', 'cc-opus-high', { ...opts, projectStop: CLEAR }), { code: 3 });
+  assert.ok(!existsSync(lockFile), 'released after a refusal');
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC') }, () => recordOutcome(o, opts)), { code: 4 });
+  assert.ok(!existsSync(lockFile), 'released after a failed append');
+  assert.equal(recordOutcome(o, opts).seq, 3);
+  // only this run's own lock is removed: one the lead removed while it ran, and another run took, is left
+  const theirs = `${JSON.stringify({ pid: 999998, command: 'dispatch', since: NOW, owner: 'theirs' })}\n`;
+  const swap = afterRead(join(trace, 'ledger.jsonl'), () => { rmSync(lockFile); writeFileSync(lockFile, theirs); });
+  withFs(swap, () => status('pl-1', opts));
+  assert.equal(readFileSync(lockFile, 'utf8'), theirs, "another run's lock is left");
+  rmSync(lockFile);
+  // the limit of that check (GPT review of #193, round 7: F1): node:fs has no atomic compare-and-remove, so a lock
+  // removed by hand and retaken between the holder's read of its owner id and its unlink is removed with it. Removing a
+  // lock a run still holds is unsupported, and the refusal says so; this pins the documented behaviour
+  let raced = false;
+  const between = afterRead(lockFile, () => {
+    if (JSON.parse(readFileSync(lockFile, 'utf8')).owner !== 'theirs') { raced = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
+  });
+  withFs(between, () => status('pl-1', opts), { lockToo: true });
+  assert.ok(raced);
+  assert.ok(!existsSync(lockFile), 'the lock retaken in that gap is removed: the documented limit');
+  // a lock that cannot be removed is named: the command's work is done, and the lead removes it
+  const unremovable = (orig) => (path) => { if (String(path) === lockFile) throw fsError('EPERM'); return orig(path); };
+  assert.throws(() => withFs({ unlinkSync: unremovable }, () => decide(req({ taskId: 'pl-4' }), opts), { lockToo: true }), { code: 4, message: 'the command finished, but route.lock could not be removed (EPERM): remove it before the next run' });
+  assert.ok(existsSync(join(trace, 'decisions', 'pl-4-1.json')), 'the decision is recorded');
+  rmSync(lockFile);
+  assert.equal(status('pl-4', opts).text.length > 0, true);
+  // the lock itself cannot be taken (its open or its write fails): exit 4, nothing read or written, no lock left
+  const ledgerNow = ledger();
+  const lockOpen = (code) => (orig) => (path, ...rest) => { if (String(path) === lockFile) throw fsError(code); return orig(path, ...rest); };
+  const firstWrite = (code) => (orig) => { let done = false; return (...args) => { if (!done) { done = true; throw fsError(code); } return orig(...args); }; };
+  for (const [fs, code] of [[{ openSync: lockOpen('EACCES') }, 'EACCES'], [{ writeFileSync: firstWrite('ENOSPC') }, 'ENOSPC']]) {
+    assert.throws(() => withFs(fs, () => decide(req({ taskId: 'pl-5' }), opts), { lockToo: true }), { code: 4, message: `cannot lock the trace: route.lock (${code}); nothing is read or written` });
+    assert.ok(!existsSync(lockFile), code);
+    assert.ok(!existsSync(join(trace, 'decisions', 'pl-5-1.json')), code);
+    assert.equal(ledger(), ledgerNow, code);
+  }
+  // the lock's write fails and its removal fails too: the lock left behind is named (GPT review of #193, round 7: F2)
+  const lockGone = (orig) => (path, ...rest) => { if (String(path) === lockFile) throw fsError('EPERM'); return orig(path, ...rest); };
+  assert.throws(() => withFs({ writeFileSync: firstWrite('ENOSPC'), unlinkSync: lockGone }, () => decide(req({ taskId: 'pl-5' }), opts), { lockToo: true }), { code: 4, message: 'cannot lock the trace: route.lock (ENOSPC); nothing is read or written; route.lock could not be removed (EPERM): remove it, then run the command again' });
+  assert.ok(existsSync(lockFile), 'the empty lock is left, and named');
+  assert.ok(!existsSync(join(trace, 'decisions', 'pl-5-1.json')));
+  assert.equal(ledger(), ledgerNow);
+  rmSync(lockFile);
+  // the folder goes away while a run waits for its lock (a run that created it was refused and removed it again): a writer
+  // creates it again and records, a reader answers as for a trace that does not exist
+  const gone = join(tmp(), 'gone', 'trace');
+  mkdirSync(gone, { recursive: true });
+  const vanishing = (orig) => { let first = true; return (path, ...rest) => { if (first && String(path) === join(gone, 'route.lock')) { first = false; rmSync(dirname(gone), { recursive: true }); } return orig(path, ...rest); }; };
+  const noFolder = (orig) => (path, ...rest) => { if (String(path) === gone) throw fsError('EACCES'); return orig(path, ...rest); };
+  assert.throws(() => withFs({ openSync: vanishing, mkdirSync: noFolder }, () => status('pl-6', { traceDir: gone, policyPath: POLICY_PATH }), { lockToo: true }), { code: 2, message: 'unknown task pl-6: no ledger records' });
+  assert.ok(!existsSync(dirname(gone)), 'the reader created nothing (it never tried)');
+  mkdirSync(gone, { recursive: true });
+  assert.equal(withFs({ openSync: vanishing }, () => decide(req({ taskId: 'pl-6' }), { traceDir: gone, policyPath: POLICY_PATH }), { lockToo: true }).record.seq, 1);
+  assert.deepEqual(readLedger(gone).map((x) => `${x.seq} ${x.kind}`), ['1 decision']);
+  assert.ok(!existsSync(join(gone, 'route.lock')));
+  // a command that is refused before writing leaves no trace folder it created; a reader creates none
+  const fresh = join(tmp(), 'new', 'trace');
+  assert.throws(() => decide(req({ taskId: 'pl-3', objective: '' }), { traceDir: fresh, policyPath: POLICY_PATH }), { code: 2 });
+  assert.ok(!existsSync(dirname(fresh)), 'the folders the lock created are removed again');
+  assert.throws(() => status('pl-3', { traceDir: fresh, policyPath: POLICY_PATH }), { code: 2 });
+  assert.ok(!existsSync(dirname(fresh)));
+  // a reader of a trace that cannot exist (its folder would lie under a file) answers as before, with no folder to lock
+  const afile = join(tmp(), 'afile');
+  writeFileSync(afile, 'x');
+  assert.throws(() => status('pl-3', { traceDir: join(afile, 'trace'), policyPath: POLICY_PATH }), { code: 2, message: 'unknown task pl-3: no ledger records' });
+  // a writer creates the trace while a reader reads it without a lock (it did not exist): the reader reads it again under
+  // the lock, so it never answers from a trace a writer was half-way through (GPT review of #193, round 7)
+  const late = join(tmp(), 'late', 'trace');
+  let created = false;
+  // the writer creates it during the reader's pass (here, as the reader loads its policy), which reads nothing in a
+  // trace it found absent (third break test: H3)
+  const meanwhile = (orig) => (path, ...rest) => {
+    if (!created && String(path) === POLICY_PATH) { created = true; decide(req({ taskId: 'pl-7' }), { traceDir: late, policyPath: POLICY_PATH }); }
+    return orig(path, ...rest);
+  };
+  const answer = withFs({ openSync: meanwhile }, () => status('pl-7', { traceDir: late, policyPath: POLICY_PATH }));
+  assert.ok(created);
+  assert.match(answer.text, /pl-7/, 'answered from the trace the writer created');
+  assert.ok(!existsSync(join(late, 'route.lock')));
+});
+
+test('one run at a time per trace, through the command line: two dispatches of one decision started together record one dispatch, and a run that meets the lock waits for it (GPT review of #193, round 6: R5-2)', async () => {
+  const { spawn } = await import('node:child_process');
+  const go = (args) => new Promise((done) => {
+    const c = spawn(process.execPath, [ROUTE, ...args, '--policy', POLICY_PATH]);
+    let stderr = '';
+    c.stderr.on('data', (b) => { stderr += b; });
+    c.on('close', (code) => done({ code, stderr }));
+  });
+  for (let i = 0; i < 6; i += 1) {
+    const trace = tmp();
+    run(req({ taskId: 'pc-1' }), { traceDir: trace });
+    const both = await Promise.all([0, 1].map(() => go(['dispatch', 'pc-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW])));
+    assert.deepEqual(both.map((r) => r.code).sort(), [0, 3], `trial ${i}: one recorded, one refused (${both.map((r) => r.stderr).join(' | ')})`);
+    assert.deepEqual(readLedger(trace).map((r) => `${r.seq} ${r.kind}`), ['1 decision', '2 dispatch'], `trial ${i}`);
+  }
+  // a run that meets the lock waits: the lock is removed while it waits, and it records
+  const trace = tmp();
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  const waiting = go(['decide', writeJson(req({ taskId: 'pc-2' })), '--trace', trace]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(!existsSync(join(trace, 'ledger.jsonl')), 'nothing recorded while the lock is held');
+  rmSync(join(trace, 'route.lock'));
+  const r = await waiting;
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(readLedger(trace).map((x) => `${x.seq} ${x.kind}`), ['1 decision']);
+  assert.ok(!existsSync(join(trace, 'route.lock')));
+});
+
+// second break test of #193 (at 56ce0ac): each case below was reproduced against that commit. H1 is in the host-policy-10
+// contracts test, H5's trace folder under a file in the Gate 1 test; H6 and H12 are README limits; H10 and H13 are reported
+test('second break test of #193 (H2, H3): the lock holds no credential-shaped line, and git ignores it', () => {
+  // H2: the lock's own line, read while a command holds it, is checked like every line route.mjs writes. Its owner id was
+  // a field named token, and a key-assignment line is what tools/check_secrets.py refuses in any tracked file
+  const trace = tmp();
+  run(req({ taskId: 'bt-1' }), { traceDir: trace });
+  let held = null;
+  const peek = afterRead(join(trace, 'ledger.jsonl'), () => { held = readFileSync(join(trace, 'route.lock'), 'utf8'); });
+  withFs(peek, () => dispatch('bt-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }));
+  assert.match(held, /^\{"pid":\d+,"command":"dispatch","since":"[^"]+","owner":"\d+-\d+-[0-9a-z]+"\}\n$/);
+  assert.deepEqual(held.split('\n').flatMap(route.secretClassesOf), [], 'no line of the lock is credential-shaped');
+  // H3: the lock stands in the committed trace while a command runs, and a run killed leaves it there: git ignores it, so
+  // git add -A, git stash -u and git clean -fd neither commit it nor take it from under a run
+  const repo = join(HERE, '..', '..');
+  // (a checkout may end its lines with CRLF, as Git for Windows does by default: fourth break test, the CRLF clone)
+  assert.ok(readFileSync(join(repo, '.gitignore'), 'utf8').split(/\r?\n/).includes('route.lock'), '.gitignore names route.lock');
+  const ignored = spawnSync('git', ['-C', repo, 'check-ignore', '-q', join('hosts', 'claude-code', 'trace', 'route.lock')]);
+  if (!ignored.error && ignored.status !== 128) assert.equal(ignored.status, 0, 'git ignores trace/route.lock');
+});
+
+test('second break test of #193 (H5): a trace folder, a decision file or its folder that cannot be made is exit 4, nothing recorded', () => {
+  const trace = tmp();
+  run(req({ taskId: 'bt-1' }), { traceDir: trace });
+  // H5: a trace folder that cannot be made (a dangling link), and a decision file or its folder that cannot be created,
+  // are exit 4 with nothing recorded; before, an unexpected error with exit 1
+  const base = tmp();
+  symlinkSync(join(base, 'missing'), join(base, 'dangling'));
+  assert.throws(() => run(req({ taskId: 'bt-2' }), { traceDir: join(base, 'dangling') }), { code: 4, message: 'cannot lock the trace: its folder cannot be made (ENOENT); nothing is read or written' });
+  const decisionsAt = (code) => (orig) => (path, ...rest) => { if (String(path) === join(trace, 'decisions') || (String(path).startsWith(join(trace, 'decisions')) && rest[0] === 'wx')) throw fsError(code); return orig(path, ...rest); };
+  const kept = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  assert.throws(() => withFs({ openSync: decisionsAt('ENOSPC') }, () => run(req({ taskId: 'bt-3' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file bt-3-1.json (ENOSPC); it was not created, so nothing is recorded' });
+  assert.throws(() => withFs({ mkdirSync: decisionsAt('EACCES') }, () => run(req({ taskId: 'bt-3' }), { traceDir: trace })), { code: 4, message: 'cannot write decision file bt-3-1.json (EACCES): its folder cannot be made, so nothing is recorded' });
+  assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), kept);
+  assert.ok(!existsSync(join(trace, 'decisions', 'bt-3-1.json')) && !existsSync(join(trace, 'route.lock')));
+});
+
+test('second break test of #193 (H7, H8, H9): an append that could not be undone says what the file may hold; a new file whose append failed is removed even empty', () => {
+  // H7: an append that wrote part of its line and could not cut it off says so, and the ledger's refusal names both cases
+  // (a line written by hand, a line an append failed to finish) and what the lead does with each
+  const h7 = tmp();
+  run(req({ taskId: 'bt-7' }), { traceDir: h7 });
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), ftruncateSync: failing('EPERM') }, () => dispatch('bt-7', 'cc-opus-high', { projectStop: CLEAR, traceDir: h7, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run' });
+  assert.throws(() => status('bt-7', { traceDir: h7, policyPath: POLICY_PATH }), { code: 4, message: `ledger does not end with a newline (last line unterminated: written by hand, or part of a line an append failed to finish); refusing to read or append (${join(h7, 'ledger.jsonl')}); the lead adds the missing newline if the last line is a whole record, which changes no record, and removes the line if it is part of one` });
+  // H8: an append that wrote its whole line and then failed (a close that reports a deferred write error), with the cut
+  // failing too: the ledger holds the record, so the message no longer says nothing is recorded, and the decision file
+  // is kept with its line (GPT review of #193, round 9: F2; before, it was removed, leaving a line with no file)
+  const h8 = tmp();
+  run(req({ taskId: 'bt-8' }), { traceDir: h8 });
+  const whole = (code) => (orig) => (path, text) => { orig(path, text); throw fsError(code); };
+  assert.throws(() => withFs({ appendFileSync: whole('EIO'), ftruncateSync: failing('EPERM') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:30:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, so it stands; decision file bt-8-2.json is kept with it' });
+  assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2], 'the whole line stands');
+  assert.ok(existsSync(join(h8, 'decisions', 'bt-8-2.json')), 'with its decision file');
+  // the same with the cut working: the ledger is as it was, and nothing is recorded
+  assert.throws(() => withFs({ appendFileSync: whole('EIO') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:40:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); decision file bt-8-3.json was removed again, so nothing is recorded' });
+  assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2]);
+  // H9: the append that creates the ledger fails before writing a byte: the empty ledger it created is removed, so the
+  // trace holds no ledger (its digest in qualification-stats.json stays null), only the empty decisions/ folder
+  const h9 = join(tmp(), 'fresh');
+  const nothing = (code) => (orig) => (path) => { orig(path, ''); throw fsError(code); };
+  assert.throws(() => withFs({ appendFileSync: nothing('ENOSPC') }, () => run(req({ taskId: 'bt-9' }), { traceDir: h9 })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file bt-9-1.json was removed again, so nothing is recorded' });
+  assert.deepEqual(readdirSync(h9, { recursive: true }), ['decisions']);
+  const usage = join(tmp(), 'fresh');
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  assert.throws(() => withFs({ appendFileSync: nothing('EDQUOT') }, () => route.recordUsage(reading, { traceDir: usage, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (EDQUOT)' });
+  assert.ok(!existsSync(usage), 'no usage.jsonl, and no trace folder');
+});
+
+test('second break test of #193 (H11): a lock left after an error that is no refusal is named', () => {
+  // H11: a run whose command fails with an error that is no refusal (a decision file that stands, here) and whose lock
+  // cannot be removed names the lock it leaves, as a refusal does
+  const h11 = tmp();
+  mkdirSync(join(h11, 'decisions'));
+  writeFileSync(join(h11, 'decisions', 'bt-11-1.json'), '{}\n');
+  const request = writeJson(req({ taskId: 'bt-11' }));
+  const lockEperm = (orig) => (path, ...rest) => { if (basename(String(path)) === 'route.lock') throw fsError('EPERM'); return orig(path, ...rest); };
+  const err = [];
+  const write = process.stderr.write;
+  process.stderr.write = (s) => { err.push(String(s)); return true; };
+  let code;
+  try { code = withFs({ unlinkSync: lockEperm }, () => route.main(['decide', request, '--trace', h11, '--policy', POLICY_PATH]), { lockToo: true }); } finally { process.stderr.write = write; }
+  assert.equal(code, 4);
+  assert.equal(err.join(''), `route.mjs: refusing to overwrite ${join(h11, 'decisions', 'bt-11-1.json')}; route.lock could not be removed (EPERM): remove it before the next run\n`);
+  assert.ok(existsSync(join(h11, 'route.lock')));
+});
+
+test('second break test of #193 (H16): a trace path holding .. removes only the folders its run made', () => {
+  // H16: a trace path holding '..' (a library caller's; the command line resolves --trace) is resolved before its folders
+  // are made, so the run removes the folders it made and no other: before, it made E/n and removed P2, which stood
+  const h16 = tmp();
+  mkdirSync(join(h16, 'P2'));
+  assert.throws(() => run(req({ taskId: 'bt-16', objective: '' }), { traceDir: `${h16}/E/n/../../P2/t` }), { code: 2 });
+  assert.deepEqual(readdirSync(h16, { recursive: true }), ['P2']);
+});
+
+// GPT review of #193, round 9, at d330501: each case below was reproduced against that commit
+const LOCK_LATE = "this run's wait for route.lock was over before it could take it; nothing is read or written: run the command again";
+test('GPT review of #193, round 9 (F1, F2): a failed append is called restored only when the file reads back as it was, and its decision file is removed only then', () => {
+  const trace = tmp();
+  run(req({ taskId: 'r9-1' }), { traceDir: trace });
+  const ledger = () => readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  const kept = ledger();
+  const uncertain = (code) => `cannot append to ledger.jsonl (${code}); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run`;
+  // F1: the append shortens the ledger by a byte and fails. Before, the part after the old size was empty, a beginning
+  // of any line, so the ledger was called restored and the message said nothing is recorded
+  const shortening = () => (fd) => { FS.ftruncateSync(fd, FS.fstatSync(fd).size - 1); throw fsError('EIO'); };
+  assert.throws(() => withFs({ appendFileSync: shortening }, () => run(req({ taskId: 'r9-2' }), { traceDir: trace })), { code: 4, message: `${uncertain('EIO')}; decision file r9-2-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+  assert.equal(ledger(), kept.slice(0, -1), 'the ledger as the failure left it');
+  assert.ok(existsSync(join(trace, 'decisions', 'r9-2-1.json')), 'the decision file is kept for the lead');
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  rmSync(join(trace, 'decisions', 'r9-2-1.json'));
+  assert.throws(() => withFs({ appendFileSync: shortening }, () => dispatch('r9-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: uncertain('EIO') });
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  // a cut that reports success and leaves the part written: read back, the ledger is not as it was
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), ftruncateSync: () => () => {} }, () => dispatch('r9-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: uncertain('ENOSPC') });
+  assert.notEqual(ledger(), kept);
+  writeFileSync(join(trace, 'ledger.jsonl'), kept);
+  // F2: the whole line is written, then EIO; the cut and the decision file's removal both fail. Before, the message said
+  // the decision file stood without its ledger line and told the lead to remove it, while its line stood. The ledger
+  // holds the record, so its file is kept with it and is not removed
+  const whole = (orig) => (path, text) => { orig(path, text); throw fsError('EIO'); };
+  assert.throws(() => withFs({ appendFileSync: whole, ftruncateSync: failing('EPERM'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'r9-3' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, so it stands; decision file r9-3-1.json is kept with it' });
+  assert.deepEqual(readLedger(trace).filter((r) => r['task-id'] === 'r9-3').map((r) => r.seq), [1]);
+  assert.ok(existsSync(join(trace, 'decisions', 'r9-3-1.json')));
+  assert.equal(dispatch('r9-3', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 2, 'the record is whole: the next command follows it');
+});
+
+test('GPT review of #193, round 9 (F3): a run whose wait is over takes no lock, even one released during its last pause', () => {
+  const trace = tmp();
+  run(req({ taskId: 'r9-4' }), { traceDir: trace });
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  // the pause ends late (a busy machine), 30 ms on a 5 ms wait, and the lock's holder releases it meanwhile. Before, the
+  // run took the lock at its next try, after its wait was over
+  const wait = Atomics.wait;
+  Atomics.wait = () => {
+    rmSync(join(trace, 'route.lock'), { force: true });
+    for (const end = performance.now() + 30; performance.now() < end;);
+    return 'timed-out';
+  };
+  try {
+    assert.throws(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.ok(!existsSync(join(trace, 'route.lock')));
+  // a wait of 0 still takes a free lock at its one try
+  assert.doesNotThrow(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }));
+});
+
+test('GPT review of #193, round 9 (F4): a ledger or usage.jsonl that cannot be read is exit 4, and folders made for the lock before a failure are removed again or named', () => {
+  // a folder named ledger.jsonl or usage.jsonl: before, an unexpected error with exit 1
+  const trace = tmp();
+  mkdirSync(join(trace, 'ledger.jsonl'));
+  assert.throws(() => status('r9-5', { traceDir: trace, policyPath: POLICY_PATH }), { code: 4, message: `cannot read ledger.jsonl (EISDIR); refusing to read or append (${join(trace, 'ledger.jsonl')})` });
+  const r = cli(['status', 'r9-5', '--trace', trace]);
+  assert.equal(r.code, 4, r.stderr);
+  assert.match(r.stderr, /^route\.mjs: cannot read ledger\.jsonl \(EISDIR\); refusing to read or append/);
+  const ut = tmp();
+  mkdirSync(join(ut, 'usage.jsonl'));
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  assert.throws(() => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW }), { code: 4, message: `cannot read usage.jsonl (EISDIR); refusing to read or append (${join(ut, 'usage.jsonl')})` });
+  // the trace folder's making fails after an ancestor was made: before, the ancestor stayed and the message said
+  // nothing is read or written. It is removed again, or, when it cannot be, named. The folders are made one at a time
+  // since round 10; a recursive make (d330501's) is given its ancestor here as it made it
+  const base = tmp();
+  const deep = join(base, 'a', 'b', 't');
+  const partway = (orig) => (path, opts) => {
+    if (String(path) === deep) { if (opts?.recursive) orig(join(base, 'a')); throw fsError('EACCES'); }
+    return orig(path, opts);
+  };
+  assert.throws(() => withFs({ mkdirSync: partway }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(base), [], 'the folder made before the failure is removed again');
+  const stuck = (orig) => (path) => { if (String(path) === join(base, 'a')) throw fsError('EBUSY'); return orig(path); };
+  assert.throws(() => withFs({ mkdirSync: partway, rmdirSync: stuck }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: `cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written; ${join(base, 'a')} was made by this run and could not be removed (EBUSY): remove it` });
+  assert.deepEqual(readdirSync(base), ['a']);
+  // the trace folder this run made goes away while it waits, and making it again fails: the folders the run made are
+  // removed. Before, the first of them stayed, and the message named the lock's ENOENT
+  const base2 = tmp();
+  const t2 = join(base2, 'a', 't');
+  let gone = false;
+  const vanish = (orig) => (path, ...rest) => {
+    if (!gone && basename(String(path)) === 'route.lock') { gone = true; FS.rmdirSync(t2); throw fsError('ENOENT'); }
+    return orig(path, ...rest);
+  };
+  let makes = 0;
+  const second = (orig) => (path, opts) => { if (String(path) === t2 && ++makes === 2) throw fsError('EACCES'); return orig(path, opts); };
+  assert.throws(() => withFs({ openSync: vanish, mkdirSync: second }, () => run(req({ taskId: 'r9-7' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(base2), [], 'the folders this run made are removed');
+});
+
+// GPT review of #193, round 10, at 97f8369: each case below was reproduced against that commit
+test('GPT review of #193, round 10 (F3): a lock taken by a try that ended after the deadline is removed again, and the run refuses', () => {
+  const trace = tmp();
+  run(req({ taskId: 'r10-1' }), { traceDir: trace });
+  // the first try meets the lock and the pause ends at once, so the deadline check passes; the run is then descheduled
+  // for 30 ms (here, inside its next create) on a 5 ms wait. Before, it took the lock and ran
+  // a try is the lock's exclusive create ('wx'): node:fs's own reads of the lock open it too on older Node
+  let tries = 0;
+  const isTry = (path, flag) => basename(String(path)) === 'route.lock' && flag === 'wx';
+  const slow = (orig) => (path, ...rest) => {
+    if (isTry(path, rest[0])) {
+      tries += 1;
+      if (tries === 1) throw fsError('EEXIST');
+      if (tries === 2) for (const end = performance.now() + 30; performance.now() < end;);
+    }
+    return orig(path, ...rest);
+  };
+  const wait = Atomics.wait;
+  Atomics.wait = () => 'timed-out';
+  try {
+    assert.throws(() => withFs({ openSync: slow }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.equal(tries, 2);
+  assert.ok(!existsSync(join(trace, 'route.lock')), 'the lock taken late is removed again');
+  // a pause that ends after the deadline is followed by no try: no lock is created only to be removed again
+  tries = 0;
+  const counted = (orig) => (path, ...rest) => { if (isTry(path, rest[0])) tries += 1; return orig(path, ...rest); };
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  Atomics.wait = () => {
+    rmSync(join(trace, 'route.lock'), { force: true });
+    for (const end = performance.now() + 30; performance.now() < end;);
+    return 'timed-out';
+  };
+  try {
+    assert.throws(() => withFs({ openSync: counted }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.equal(tries, 1, 'one try, made before the deadline');
+  // a first try is kept whatever the time it takes: a wait of 0 takes a free lock
+  tries = 0;
+  const first = (orig) => (path, ...rest) => {
+    if (isTry(path, rest[0]) && ++tries === 1) for (const end = performance.now() + 30; performance.now() < end;);
+    return orig(path, ...rest);
+  };
+  assert.doesNotThrow(() => withFs({ openSync: first }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }), { lockToo: true }));
+});
+
+test('GPT review of #193, round 10 (F4): the lock removes only folders this run made, and names one that stands empty and cannot be removed', () => {
+  // F4-A: another run makes a/b between this run's look and its make of a/b. Before, the folders missing at the look
+  // were removed on a failure, a/b with them. A make d330501..97f8369 did recursively is given the same here
+  const base = tmp();
+  const deep = join(base, 'a', 'b', 't');
+  const other = join(base, 'a', 'b');
+  const meanwhile = (orig) => (path, opts) => {
+    const p = String(path);
+    if (p === other && !opts?.recursive) { orig(p); throw fsError('EEXIST'); }
+    if (p === deep) { if (opts?.recursive) { orig(join(base, 'a')); orig(other); } throw fsError('EACCES'); }
+    return orig(path, opts);
+  };
+  assert.throws(() => withFs({ mkdirSync: meanwhile }, () => run(req({ taskId: 'r10-2' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(join(base, 'a')), ['b'], "the other run's folder stays, and a, which holds it");
+  // F4-B: the trace folder this run made cannot be removed after the lock's create fails. Before, the message said
+  // nothing is read or written and named no folder
+  const base2 = tmp();
+  const t2 = join(base2, 'x', 't');
+  const lockFails = (orig) => (path, ...rest) => { if (basename(String(path)) === 'route.lock' && rest[0] === 'wx') throw fsError('EACCES'); return orig(path, ...rest); };
+  const busy = (orig) => (path) => { if (String(path) === t2) throw fsError('EBUSY'); return orig(path); };
+  assert.throws(() => withFs({ openSync: lockFails, rmdirSync: busy }, () => run(req({ taskId: 'r10-3' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: `cannot lock the trace: route.lock (EACCES); nothing is read or written; ${t2} was made by this run and could not be removed (EBUSY): remove it, then the folders above it up to ${join(base2, 'x')}, which this run made, if they are empty` });
+  assert.deepEqual(readdirSync(base2, { recursive: true }).sort(), ['x', join('x', 't')]);
+  // the same after a command that fails having written nothing (an invalid request, exit 2)
+  const base3 = tmp();
+  const t3 = join(base3, 't');
+  const busy3 = (orig) => (path) => { if (String(path) === t3) throw fsError('EBUSY'); return orig(path); };
+  assert.throws(() => withFs({ rmdirSync: busy3 }, () => run(req({ taskId: 'r10-4', objective: '' }), { traceDir: t3 })), { code: 2, message: new RegExp(`; ${t3.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} was made by this run and could not be removed \\(EBUSY\\): remove it$`) });
+  // a folder that holds what the command wrote is not this run's to remove, whatever its removal fails with (EACCES is
+  // met before ENOTEMPTY): the command succeeds and names nothing
+  const base4 = tmp();
+  const t4 = join(base4, 't');
+  const denied = (orig) => (path) => { if (String(path) === t4) throw fsError('EACCES'); return orig(path); };
+  assert.doesNotThrow(() => withFs({ rmdirSync: denied }, () => run(req({ taskId: 'r10-5' }), { traceDir: t4 })));
+  assert.ok(existsSync(join(t4, 'ledger.jsonl')));
+});
+
+// GPT review of #193, a second review of round 10 (F1-R10): a failed append was judged by the bytes at its path, so a file
+// another process put at the path meanwhile was taken for this run's own: a new ledger was removed, and one holding the
+// old bytes and a beginning of the line was cut. The hooks below act as that other process on the path, whatever the
+// append passes them (its path before, its descriptor now)
+test('GPT review of #193, a second review of round 10 (F1-R10, F2-R10, F3-R10): a failed append never removes or cuts a file another process put at its path; a trace folder made again slowly takes no lock late; a folder another run made first stays', () => {
+  const replaced = (code) => `cannot append to ledger.jsonl (${code}); ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`;
+  // a new ledger: the append fails having written nothing, and another process has put its own empty ledger.jsonl at
+  // the path. Before, that file was removed: empty is a beginning of any line
+  const fresh = join(tmp(), 'fresh');
+  const theirs = join(fresh, 'ledger.jsonl');
+  const putEmpty = () => () => { rmSync(theirs, { force: true }); writeFileSync(theirs, ''); throw fsError('ENOSPC'); };
+  assert.throws(() => withFs({ appendFileSync: putEmpty }, () => run(req({ taskId: 'rr-1' }), { traceDir: fresh })), { code: 4, message: `${replaced('ENOSPC')}; decision file rr-1-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+  assert.equal(readFileSync(theirs, 'utf8'), '', "the other process's ledger stands");
+  assert.ok(existsSync(join(fresh, 'decisions', 'rr-1-1.json')), 'the decision file is kept for the lead');
+  // the removal of this run's new, empty ledger is read back. A file another process puts at the path as it is removed
+  // is theirs ('replaced', left as it is); a removal that fails leaves this run's file standing, which is not called
+  // restored. In both, the decision file is kept for the lead
+  const swapped = join(tmp(), 'swapped');
+  const putTheirs = (orig) => (p) => { orig(p); if (String(p) === join(swapped, 'ledger.jsonl')) writeFileSync(p, 'theirs\n'); };
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: putTheirs }, () => run(req({ taskId: 'rr-6' }), { traceDir: swapped })), { code: 4, message: `${replaced('ENOSPC')}; decision file rr-6-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+  assert.equal(readFileSync(join(swapped, 'ledger.jsonl'), 'utf8'), 'theirs\n', "the other process's file is left as it is");
+  assert.ok(existsSync(join(swapped, 'decisions', 'rr-6-1.json')));
+  const stuck = join(tmp(), 'stuck');
+  const noRemoval = (orig) => (p) => { if (String(p) === join(stuck, 'ledger.jsonl')) throw fsError('EBUSY'); return orig(p); };
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: noRemoval }, () => run(req({ taskId: 'rr-7' }), { traceDir: stuck })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run; decision file rr-7-1.json is kept: remove it only if no whole line of ledger.jsonl records it' });
+  assert.equal(readFileSync(join(stuck, 'ledger.jsonl'), 'utf8'), '', "this run's empty ledger stands");
+  assert.ok(existsSync(join(stuck, 'decisions', 'rr-7-1.json')));
+  // a ledger that stood: the append writes part of its line, and another process puts a copy at the path, holding the old
+  // bytes and that part. Before, the copy was cut back and called restored, and the decision file removed
+  const trace = tmp();
+  run(req({ taskId: 'rr-2' }), { traceDir: trace });
+  const path = join(trace, 'ledger.jsonl');
+  const copy = (orig) => (target, text) => {
+    orig(target, String(text).slice(0, 10));
+    const now = FS.readFileSync(path);
+    rmSync(path);
+    writeFileSync(path, now);
+    throw fsError('EIO');
+  };
+  const kept = readFileSync(path, 'utf8');
+  assert.throws(() => withFs({ appendFileSync: copy }, () => run(req({ taskId: 'rr-3' }), { traceDir: trace })), { code: 4, message: `${replaced('EIO')}; decision file rr-3-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+  assert.ok(readFileSync(path, 'utf8').startsWith(kept) && readFileSync(path, 'utf8').length > kept.length, "the other process's copy is left as it is");
+  assert.ok(existsSync(join(trace, 'decisions', 'rr-3-1.json')));
+  writeFileSync(path, kept);
+  rmSync(join(trace, 'decisions', 'rr-3-1.json'));
+  // F2-R10: the trace folder vanishes while this run waits, and making it again takes 30 ms on a 5 ms wait. The run
+  // makes no try after the deadline: it refuses, removes the folder it made, and takes no lock
+  const gone = join(tmp(), 'gone');
+  run(req({ taskId: 'rr-4' }), { traceDir: gone });
+  writeFileSync(join(gone, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  let tries = 0;
+  const counted = (orig) => (p, ...rest) => { if (basename(String(p)) === 'route.lock' && rest[0] === 'wx') tries += 1; return orig(p, ...rest); };
+  const slowMake = (orig) => (p, ...rest) => { if (String(p) === gone) for (const end = performance.now() + 30; performance.now() < end;); return orig(p, ...rest); };
+  const wait = Atomics.wait;
+  Atomics.wait = () => { rmSync(gone, { recursive: true, force: true }); return 'timed-out'; };
+  try {
+    assert.throws(() => withFs({ openSync: counted, mkdirSync: slowMake }, () => run(req({ taskId: 'rr-4' }), { traceDir: gone, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.equal(tries, 2, 'the try that met the lock and the try that met no folder; none after the deadline');
+  assert.ok(!existsSync(gone), 'the folder made again is removed, and no lock is taken');
+  // F3-R10: another run makes a after this run looked and before it makes a; this run's make of a/b then fails. a is
+  // not this run's, and stays (a make done recursively, as at 97f8369, is given the same: the other run makes a)
+  const base = tmp();
+  const deep = join(base, 'a', 'b', 't');
+  const first = (orig) => (p, opts) => {
+    const s = String(p);
+    if (s === join(base, 'a') && !opts?.recursive) { orig(s); throw fsError('EEXIST'); }
+    if (s === join(base, 'a', 'b') || (s === deep && opts?.recursive)) { if (opts?.recursive) orig(join(base, 'a')); throw fsError('EACCES'); }
+    return orig(p, opts);
+  };
+  assert.throws(() => withFs({ mkdirSync: first }, () => run(req({ taskId: 'rr-5' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
+  assert.deepEqual(readdirSync(base), ['a'], "the other run's folder stays");
+});
+
+// third break test of #193: a fresh reader's hypotheses, each reproduced before the fix. H1 and H4: a file whose own
+// entry stands but cannot be read through it (a link that leads nowhere) was read as no file. H6: a read-back that failed
+// after the cut was reported as a file not restored
+test('third break test of #193 (H1, H4, H6): a ledger, usage.jsonl or route.lock that stands and cannot be read is refused and named, never read as absent; an append that cannot read back or close says what it holds is not known', () => {
+  const trace = tmp();
+  run(req({ taskId: 'h1-1' }), { traceDir: trace });
+  const ledger = join(trace, 'ledger.jsonl');
+  const kept = readFileSync(ledger);
+  rmSync(ledger);
+  symlinkSync(join(trace, 'elsewhere', 'ledger.jsonl'), ledger);
+  // H1: status answered unknown task, rate rewrote the stats from no records, and decide began a new ledger where the
+  // link points once its folder stood
+  const refused = { code: 4, message: `cannot read ledger.jsonl (ENOENT); refusing to read or append (${ledger})` };
+  assert.throws(() => status('h1-1', { traceDir: trace, policyPath: POLICY_PATH }), refused);
+  assert.throws(() => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW }), refused);
+  assert.ok(!existsSync(join(trace, 'qualification-stats.json')), 'no stats written from no records');
+  mkdirSync(join(trace, 'elsewhere'));
+  assert.throws(() => run(req({ taskId: 'h1-2' }), { traceDir: trace }), refused);
+  assert.ok(!existsSync(join(trace, 'elsewhere', 'ledger.jsonl')), 'no ledger begun where the link points');
+  assert.ok(!existsSync(join(trace, 'decisions', 'h1-2-1.json')));
+  const ut = tmp();
+  symlinkSync(join(ut, 'elsewhere', 'usage.jsonl'), join(ut, 'usage.jsonl'));
+  assert.throws(() => route.usageSummary({ traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW }), { code: 4, message: `cannot read usage.jsonl (ENOENT); refusing to read or append (${join(ut, 'usage.jsonl')})` });
+  // a ledger that is a link to a file is read and appended through, and a failed append through it is restored
+  writeFileSync(join(trace, 'elsewhere', 'ledger.jsonl'), kept);
+  assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC') }, () => dispatch('h1-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC)' });
+  assert.deepEqual(readFileSync(ledger), kept, 'restored through the link');
+  // the link's target is removed after the ledger's read and before the append (another process): the append opens the
+  // file that stood without creating one, so it fails and begins no ledger where the link points, and the decision file
+  // is removed again
+  const target = join(trace, 'elsewhere', 'ledger.jsonl');
+  let read = false;
+  const thenGone = afterRead(ledger, () => { read = true; rmSync(target); });
+  assert.throws(() => withFs(thenGone, () => run(req({ taskId: 'h1-4' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (ENOENT); decision file h1-4-1.json was removed again, so nothing is recorded' });
+  assert.ok(read);
+  assert.ok(!existsSync(target), 'no ledger begun where the link points');
+  assert.ok(!existsSync(join(trace, 'decisions', 'h1-4-1.json')));
+  writeFileSync(target, kept);
+  // H4: a route.lock that is a link leading nowhere stands (the exclusive create meets it), and was read as gone: every
+  // run waited, then was told to run again. It is named as standing, with what to do, every time
+  symlinkSync(join(trace, 'nowhere'), join(trace, 'route.lock'));
+  for (let i = 0; i < 2; i += 1) {
+    assert.throws(() => status('h1-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }), { code: 4, message: /^the trace is locked by another run \(route\.lock: unreadable\); nothing is read or written\. Remove route\.lock only if no run is in progress/ });
+  }
+  rmSync(join(trace, 'route.lock'));
+  rmSync(ledger);
+  writeFileSync(ledger, kept);
+  // H6: the append writes part of its line and fails, the cut works, and the read-back after it fails. Before, the
+  // message said the ledger could not be restored; what it holds is not known. Both seams are given: the path's read
+  // and cut (before) and the descriptor's (now)
+  let cut = false;
+  const mark = (orig) => (...a) => { cut = true; return orig(...a); };
+  const afterCut = (orig) => (...a) => { if (cut) throw fsError('EIO'); return orig(...a); };
+  const readBack = (orig) => (p, ...rest) => { if (cut && p === ledger && rest.length === 0) throw fsError('EIO'); return orig(p, ...rest); };
+  const h6 = { appendFileSync: failingHalfway('ENOSPC'), truncateSync: mark, readFileSync: readBack, ...onAppend(ledger, { ftruncateSync: mark, readSync: afterCut }) };
+  assert.throws(() => withFs(h6, () => dispatch('h1-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be read back, so what it holds is not known: check it before the next run' });
+  assert.ok(cut);
+  assert.deepEqual(readFileSync(ledger), kept, 'the cut worked; only the read-back failed');
+  // a close that fails after the line was written: the descriptor is gone, so nothing is undone, and the message says
+  // what the ledger holds is not known; the decision file is kept for the lead
+  const closing = onAppend(ledger, { closeSync: (orig) => (fd) => { orig(fd); throw fsError('EIO'); } });
+  assert.throws(() => withFs(closing, () => run(req({ taskId: 'h1-3' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the line was written, but ledger.jsonl could not be closed, so what it holds is not known: check it before the next run; decision file h1-3-1.json is kept: remove it only if no whole line of ledger.jsonl records it' });
+  assert.deepEqual(readLedger(trace).filter((x) => x['task-id'] === 'h1-3').map((x) => x.seq), [1], 'here the line was written');
+  assert.ok(existsSync(join(trace, 'decisions', 'h1-3-1.json')));
+});
+
+// third break test of #193: H2, H3, H5 (a trace folder another run removes meanwhile). H2: the folders missing were
+// looked up once, so a folder another run removed after that look made the run refuse with "cannot be made" where the
+// recursive make had made it again. H3: a reader of a trace that did not exist read it without the lock, and a writer
+// that created the trace and removed it again during that read (its append failed) left the reader answering from it.
+// H5: the trace gone at the first try with a wait of 0 was refused as route.lock (ENOENT), not read as absent or made
+test('third break test of #193 (H2, H3, H5): a trace folder another run removes meanwhile is made again, read as absent, or refused as a wait that is over; a reader never answers from a trace it found absent', () => {
+  // H2 (i): another run removes a after this run found it standing, before this run makes a/t
+  const b1 = tmp();
+  mkdirSync(join(b1, 'a'));
+  const t1 = join(b1, 'a', 't');
+  let removed = false;
+  const removeA = (orig) => (p, ...rest) => { if (!removed && String(p) === t1) { removed = true; FS.rmdirSync(join(b1, 'a')); } return orig(p, ...rest); };
+  assert.equal(withFs({ mkdirSync: removeA }, () => run(req({ taskId: 'h2-1' }), { traceDir: t1 })).record.seq, 1);
+  assert.ok(removed);
+  // H2 (ii): another run makes t (this run's make meets EEXIST), then removes it before this run's look at it
+  const t2 = join(tmp(), 't');
+  let other = false;
+  const makeT = (orig) => (p, ...rest) => { if (!other && String(p) === t2) { other = true; orig(p); } return orig(p, ...rest); };
+  let gone = false;
+  const removeT = (orig) => (p, ...rest) => { if (other && !gone && String(p) === t2) { gone = true; FS.rmdirSync(t2); } return orig(p, ...rest); };
+  assert.equal(withFs({ mkdirSync: makeT, statSync: removeT }, () => run(req({ taskId: 'h2-2' }), { traceDir: t2 })).record.seq, 1);
+  assert.ok(gone);
+  // H5: the trace is removed between the run's look and its first try, with a wait of 0. A reader reads it as absent; a
+  // writer makes it again, and with its wait over it refuses and removes what it made
+  const t5 = tmp();
+  let first = true;
+  const vanish = (orig) => (p, ...rest) => { if (first && basename(String(p)) === 'route.lock' && rest[0] === 'wx') { first = false; FS.rmdirSync(t5); } return orig(p, ...rest); };
+  assert.throws(() => withFs({ openSync: vanish }, () => status('h5-1', { traceDir: t5, policyPath: POLICY_PATH, lockWaitMs: 0 }), { lockToo: true }), { code: 2, message: 'unknown task h5-1: no ledger records' });
+  mkdirSync(t5);
+  first = true;
+  assert.throws(() => withFs({ openSync: vanish }, () => run(req({ taskId: 'h5-1' }), { traceDir: t5, lockWaitMs: 0 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  assert.ok(!existsSync(t5), 'the folder it made again is removed');
+  // H3: a usage summary of a trace that does not exist; a writer creates it and its usage.jsonl during the reader's
+  // pass (here, as the reader loads its policy), then its append fails and it removes both, before the reader looks
+  // again. The reader answered from the reading that was never recorded
+  const t3 = join(tmp(), 'fresh');
+  const usageFile = join(t3, 'usage.jsonl');
+  const line = `${JSON.stringify({ ts: NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' } } })}\n`;
+  let wrote = false;
+  let undone = false;
+  const writer = (orig) => (p, ...rest) => {
+    if (!wrote && String(p) === USAGE_POLICY_PATH) { wrote = true; FS.mkdirSync(t3); FS.writeFileSync(usageFile, line); }
+    return orig(p, ...rest);
+  };
+  const undo = (orig) => (p, ...rest) => {
+    if (wrote && !undone && String(p) === t3) { undone = true; FS.unlinkSync(usageFile); FS.rmdirSync(t3); }
+    return orig(p, ...rest);
+  };
+  // (the reader's look after its pass is stands(), lstat, since the fourth break test's H2; existsSync before)
+  const answer = withFs({ openSync: writer, existsSync: undo, lstatSync: undo }, () => route.usageSummary({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
+  assert.ok(wrote && undone);
+  assert.equal(answer.reading, null, 'no reading: none was recorded');
+  assert.ok(!existsSync(t3));
+});
+
+// GPT review of #193, round 12. N1: an append that succeeded checked nothing, so a ledger another process moved aside
+// while the line was written (a copy of its old bytes, or nothing, put at the path) kept the line out of the trace:
+// decide returned seq 1, its decision file stood, and status found no ledger record. N2: a lock under a trace path that
+// had become a file (ENOTDIR) was named as standing, for the lead to remove; so was the run's own at its release
+test('GPT review of #193, round 12 (N1, N2): a line written to a file the path no longer names is refused, and its decision file kept; a lock under a path through a file is not named as standing', () => {
+  const kept = (task) => `; decision file ${task}-1.json is kept: remove it only if no whole line of ledger.jsonl records it`;
+  const moved = 'the line was appended to ledger.jsonl, but ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run';
+  // the descriptors the append opens on a path (an exclusive create, or numeric flags), and which of them are still open
+  const counting = (path) => {
+    const open = new Set();
+    const hooks = {
+      openSync: (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (String(p) === path && (flags === 'ax+' || typeof flags === 'number')) open.add(fd); return fd; },
+      closeSync: (orig) => (fd, ...rest) => { open.delete(fd); return orig(fd, ...rest); }
+    };
+    return { open, hooks };
+  };
+  // a ledger that stood: moved aside, and a copy of its old bytes put at the path, as the line is written
+  const trace = tmp();
+  run(req({ taskId: 'n1-seed' }), { traceDir: trace });
+  const ledger = join(trace, 'ledger.jsonl');
+  const old = readFileSync(ledger);
+  const c1 = counting(ledger);
+  const swap = (orig) => (fd, text) => { FS.renameSync(ledger, join(trace, 'aside.jsonl')); FS.writeFileSync(ledger, old); return orig(fd, text); };
+  assert.throws(() => withFs({ appendFileSync: swap, ...c1.hooks }, () => run(req({ taskId: 'n1-1' }), { traceDir: trace })), { code: 4, message: `${moved}${kept('n1-1')}` });
+  assert.deepEqual(readFileSync(ledger), old, 'the file at the path is left as it is');
+  const aside = readFileSync(join(trace, 'aside.jsonl'), 'utf8');
+  assert.ok(aside.startsWith(old.toString()) && aside.slice(old.length).includes('"n1-1"'), 'the line stands in the file it was written to');
+  assert.ok(existsSync(join(trace, 'decisions', 'n1-1-1.json')), 'the decision file is kept for the lead');
+  assert.equal(c1.open.size, 0, 'the descriptor is closed');
+  // a new ledger: moved aside as the line is written, with nothing or an empty file put at the path
+  for (const [task, put] of [['n1-2', null], ['n1-3', '']]) {
+    const fresh = join(tmp(), 'fresh');
+    const path = join(fresh, 'ledger.jsonl');
+    const c2 = counting(path);
+    const away = (orig) => (fd, text) => { FS.renameSync(path, join(fresh, 'aside.jsonl')); if (put !== null) FS.writeFileSync(path, put); return orig(fd, text); };
+    assert.throws(() => withFs({ appendFileSync: away, ...c2.hooks }, () => run(req({ taskId: task }), { traceDir: fresh })), { code: 4, message: `${moved}${kept(task)}` });
+    assert.equal(existsSync(path) ? readFileSync(path, 'utf8') : null, put, 'what stands at the path is left as it is');
+    assert.match(readFileSync(join(fresh, 'aside.jsonl'), 'utf8'), new RegExp(`"${task}"`));
+    assert.ok(existsSync(join(fresh, 'decisions', `${task}-1.json`)));
+    assert.equal(c2.open.size, 0, 'the descriptor is closed');
+  }
+  // the check itself fails once the line is written: what the path names is not known, and the decision file is kept
+  let written = false;
+  const unread = onAppend(ledger, {
+    appendFileSync: (orig) => (fd, text) => { const out = orig(fd, text); written = true; return out; },
+    fstatSync: (orig) => (fd, ...rest) => { if (written) throw fsError('EIO'); return orig(fd, ...rest); }
+  });
+  assert.throws(() => withFs(unread, () => run(req({ taskId: 'n1-4' }), { traceDir: trace })), { code: 4, message: `the line was appended to ledger.jsonl, but whether ledger.jsonl is still the file this run appended to could not be read (EIO): check it before the next run${kept('n1-4')}` });
+  assert.ok(written);
+  assert.ok(readFileSync(ledger, 'utf8').includes('"n1-4"'), 'the line stands');
+  assert.ok(existsSync(join(trace, 'decisions', 'n1-4-1.json')));
+  // N2: a stale lock, and the trace replaced by a file during the wait, which ends after the deadline. No lock can stand
+  // under a file: the wait is over, not a lock held by another run
+  const t2 = tmp();
+  writeFileSync(join(t2, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  const wait = Atomics.wait;
+  Atomics.wait = () => { rmSync(t2, { recursive: true, force: true }); writeFileSync(t2, ''); for (const end = performance.now() + 10; performance.now() < end;); return 'timed-out'; };
+  try {
+    assert.throws(() => status('t-1', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  // N2, at the release: the trace is replaced by a file while a command runs; its lock cannot stand there, so the
+  // command is not told that route.lock could not be removed
+  const t3 = tmp();
+  run(req({ taskId: 'n2-1' }), { traceDir: t3 });
+  let swapped = false;
+  const thenFile = afterRead(join(t3, 'ledger.jsonl'), () => { swapped = true; FS.renameSync(t3, `${t3}-aside`); FS.writeFileSync(t3, ''); });
+  const st = withFs(thenFile, () => status('n2-1', { traceDir: t3, policyPath: POLICY_PATH }));
+  assert.ok(swapped);
+  assert.match(st.text, /^task: n2-1\n/, 'the command answers, with nothing said of route.lock');
+});
+
+// GPT review of #193, round 13 (R13-1): the check after a successful append asked whether the path's own entry was the
+// file written to when this run had created it, so a new ledger or usage.jsonl moved aside, with a link to that same
+// file put at the path, was refused, although the path still leads to the whole line. What the path leads to is what
+// the next run reads, so that is what the check compares; a link to another file is still refused
+test('GPT review of #193, round 13 (R13-1): a line written to the file the path still leads to stands, through a link put there meanwhile; a link to another file is refused', () => {
+  const moved = (name) => `the line was appended to ${name}, but ${name} is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`;
+  // after the write: the file moved aside, and a link at the path to target (the moved file, or a copy of what it held
+  // before the line)
+  const relink = (path, target) => (orig) => (fd, text) => {
+    const before = FS.readFileSync(path);
+    const out = orig(fd, text);
+    const dir = dirname(path);
+    FS.renameSync(path, join(dir, 'aside.jsonl'));
+    if (target === 'copy') FS.writeFileSync(join(dir, 'copy.jsonl'), before);
+    symlinkSync(target === 'copy' ? 'copy.jsonl' : 'aside.jsonl', path);
+    return out;
+  };
+  // a new ledger, linked to itself: decide records seq 1, and the next run reads it through the link
+  const t1 = tmp();
+  const l1 = join(t1, 'ledger.jsonl');
+  withFs({ appendFileSync: relink(l1, 'aside') }, () => run(req({ taskId: 'r13-1' }), { traceDir: t1 }));
+  assert.ok(FS.lstatSync(l1).isSymbolicLink());
+  assert.match(status('r13-1', { traceDir: t1, policyPath: POLICY_PATH }).text, /^task: r13-1\nlast seq: 1\n/);
+  assert.ok(existsSync(join(t1, 'decisions', 'r13-1-1.json')));
+  // a new usage.jsonl, the same (the counterexample), and one that stood (the control, which was not refused before)
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  for (const stood of [false, true]) {
+    const ut = tmp();
+    const u = join(ut, 'usage.jsonl');
+    if (stood) writeFileSync(u, '');
+    withFs({ appendFileSync: relink(u, 'aside') }, () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW }));
+    assert.equal(route.readUsage(ut).length, 1, 'the reading is read through the link');
+  }
+  // a link to another file (a copy of what the ledger held before the line) is not the file written to: refused
+  const t2 = tmp();
+  const l2 = join(t2, 'ledger.jsonl');
+  run(req({ taskId: 'r13-2' }), { traceDir: t2 });
+  for (const [task, fresh] of [['r13-3', false], ['r13-4', true]]) {
+    const dir = fresh ? tmp() : t2;
+    const path = fresh ? join(dir, 'ledger.jsonl') : l2;
+    const make = fresh
+      ? (orig) => (fd, text) => { const out = orig(fd, text); FS.renameSync(path, join(dir, 'aside.jsonl')); FS.writeFileSync(join(dir, 'copy.jsonl'), ''); symlinkSync('copy.jsonl', path); return out; }
+      : relink(path, 'copy');
+    assert.throws(() => withFs({ appendFileSync: make }, () => run(req({ taskId: task }), { traceDir: dir })), { code: 4, message: `${moved('ledger.jsonl')}; decision file ${task}-1.json is kept: remove it only if no whole line of ledger.jsonl records it` });
+    assert.ok(existsSync(join(dir, 'decisions', `${task}-1.json`)));
+  }
+});
+
+// fourth break test of #193 (H1, H4): a record's seq and checks come from the ledger the run read, and its line went to
+// whatever file the path named at the append: a ledger another process replaced, removed or wrote to between the read
+// and the append (a git checkout of the committed trace) was appended to, the command succeeded, and the ledger no
+// longer read (seq 2 does not follow 0, or an unparseable line). H4: two trace folders whose ledger is one file through
+// a link, each with its own lock, both recorded seq 2
+test('fourth break test of #193 (H1, H4): a ledger or usage.jsonl another process changed, replaced, removed or created between the read and the append is not appended to, and nothing is recorded', () => {
+  const stale = (name) => `cannot append to ${name}: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again`;
+  const api = (trace, more = {}) => ({ projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW, ...more });
+  // replaced by another file (here empty) after the read: dispatch refuses, and the file at the path is left as it is
+  const t1 = tmp();
+  const l1 = join(t1, 'ledger.jsonl');
+  run(req({ taskId: 'f1-1' }), { traceDir: t1 });
+  const replace = () => { FS.writeFileSync(`${l1}.other`, ''); FS.renameSync(`${l1}.other`, l1); };
+  assert.throws(() => withFs(afterRead(l1, replace), () => dispatch('f1-1', 'cc-opus-high', api(t1))), { code: 4, message: stale('ledger.jsonl') });
+  assert.equal(readFileSync(l1, 'utf8'), '');
+  // removed after the read: the ledger the run read is opened without creating one, so the open fails and no ledger is
+  // begun; the decision file is removed again
+  const t2 = tmp();
+  const l2 = join(t2, 'ledger.jsonl');
+  run(req({ taskId: 'f1-2' }), { traceDir: t2 });
+  assert.throws(() => withFs(afterRead(l2, () => FS.unlinkSync(l2)), () => run(req({ taskId: 'f1-3' }), { traceDir: t2 })), { code: 4, message: 'cannot append to ledger.jsonl (ENOENT); decision file f1-3-1.json was removed again, so nothing is recorded' });
+  assert.ok(!existsSync(l2));
+  assert.ok(!existsSync(join(t2, 'decisions', 'f1-3-1.json')));
+  // written to after the read (part of a line): the outcome is not recorded, and what the other process wrote stands
+  const t3 = tmp();
+  const l3 = join(t3, 'ledger.jsonl');
+  const d3 = run(req({ taskId: 'f1-4' }), { traceDir: t3 });
+  dispatch('f1-4', 'cc-opus-high', api(t3));
+  const o = outcome({ 'task-id': 'f1-4', 'original-brief-fingerprint': d3.briefFingerprint });
+  const before = readFileSync(l3, 'utf8');
+  assert.throws(() => withFs(afterRead(l3, () => FS.appendFileSync(l3, '{"partial')), () => recordOutcome(o, api(t3))), { code: 4, message: `${stale('ledger.jsonl')}; outcome f1-4-3.json was removed again, so nothing is recorded` });
+  assert.equal(readFileSync(l3, 'utf8'), `${before}{"partial`);
+  assert.ok(!existsSync(join(t3, 'outcomes', 'f1-4-3.json')));
+  // created after the run found none (here as its decision file is created): it is not this run's new file
+  const t4 = tmp();
+  const l4 = join(t4, 'ledger.jsonl');
+  const theirs = `${JSON.stringify({ x: 1 })}\n`;
+  const create = (orig) => (p, flags, ...rest) => { const fd = orig(p, flags, ...rest); if (basename(String(p)) === 'f1-5-1.json') FS.writeFileSync(l4, theirs); return fd; };
+  assert.throws(() => withFs({ openSync: create }, () => run(req({ taskId: 'f1-5' }), { traceDir: t4 })), { code: 4, message: `${stale('ledger.jsonl')}; decision file f1-5-1.json was removed again, so nothing is recorded` });
+  assert.equal(readFileSync(l4, 'utf8'), theirs);
+  // usage.jsonl, the same
+  const ut = tmp();
+  const u = join(ut, 'usage.jsonl');
+  const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+  writeFileSync(u, '');
+  assert.throws(() => withFs(afterRead(u, () => FS.unlinkSync(u)), () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (ENOENT)' });
+  assert.ok(!existsSync(u));
+  writeFileSync(u, '');
+  assert.throws(() => withFs(afterRead(u, () => FS.appendFileSync(u, '\n')), () => route.recordUsage(reading, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: stale('usage.jsonl') });
+  assert.equal(readFileSync(u, 'utf8'), '\n');
+  // H4: trace b's ledger and decisions are links to trace a's. A dispatch on b, made while a dispatch on a has read the
+  // ledger, records seq 2 under b's own lock; the one on a then meets a ledger that is not what it read and refuses, so
+  // the ledger reads, with one seq 2
+  const base = tmp();
+  const a = join(base, 'a');
+  const b = join(base, 'b');
+  run(req({ taskId: 'f1-6' }), { traceDir: a });
+  mkdirSync(b);
+  symlinkSync(join(a, 'ledger.jsonl'), join(b, 'ledger.jsonl'));
+  symlinkSync(join(a, 'decisions'), join(b, 'decisions'));
+  let inner = null;
+  const nested = afterRead(join(a, 'ledger.jsonl'), () => { inner = dispatch('f1-6', 'cc-opus-high', api(b, { lockWaitMs: 0 })); });
+  assert.throws(() => withFs(nested, () => dispatch('f1-6', 'cc-opus-high', api(a))), { code: 4, message: stale('ledger.jsonl') });
+  assert.equal(inner?.seq, 2);
+  assert.deepEqual(readLedger(a).map((x) => x.seq), [1, 2]);
+  // the same hook acting on nothing (the control): the dispatch is recorded
+  const t5 = tmp();
+  run(req({ taskId: 'f1-7' }), { traceDir: t5 });
+  assert.equal(withFs(afterRead(join(t5, 'ledger.jsonl'), () => {}), () => dispatch('f1-7', 'cc-opus-high', api(t5))).seq, 2);
+});
+
+// fourth break test of #193 (H2): a reader took a trace path that stands and leads to no folder (a link that leads
+// nowhere, a link loop) for a trace that does not exist: status answered unknown task (exit 2), and the usage summary
+// that no reading was recorded (exit 0), where the writers refused (exit 4). H3 (README): a lock that cannot be removed
+// after a command that failed keeps that command's exit code, and its message names the lock
+test('fourth break test of #193 (H2, H3): status and the usage summary refuse a trace path that stands and leads to no folder, as the writers do; a failed command whose lock stays keeps its exit code and names it', () => {
+  const base = tmp();
+  const real = join(base, 'real');
+  const link = join(base, 'link');
+  run(req({ taskId: 'f2-1' }), { traceDir: real });
+  symlinkSync(real, link);
+  FS.renameSync(real, join(base, 'real.off'));
+  const loop = join(base, 'loop');
+  symlinkSync('loop', loop);
+  for (const [dir, code] of [[link, 'ENOENT'], [loop, 'ELOOP']]) {
+    const refused = { code: 4, message: `cannot lock the trace: its folder cannot be read (${code}); nothing is read or written` };
+    // refused at the reader's first look, before any pass reads anything (its policy included); the look after an absent
+    // pass would refuse it too, only after two passes (GPT review of #193, round 15: R15-3)
+    let reads = 0;
+    const counting = (orig) => (p, ...rest) => { if (String(p) === POLICY_PATH) reads += 1; return orig(p, ...rest); };
+    assert.throws(() => withFs({ openSync: counting }, () => status('f2-1', { traceDir: dir, policyPath: POLICY_PATH })), refused);
+    assert.equal(reads, 0, `${code}: refused before any pass`);
+    assert.throws(() => route.usageSummary({ traceDir: dir, policyPath: USAGE_POLICY_PATH, now: NOW }), refused);
+    assert.throws(() => run(req({ taskId: 'f2-2' }), { traceDir: dir }), { code: 4, message: `cannot lock the trace: its folder cannot be made (${code}); nothing is read or written` });
+    const c = cli(['status', 'f2-1', '--trace', dir]);
+    assert.equal(c.code, 4, c.stderr);
+  }
+  assert.deepEqual(readdirSync(base).sort(), ['link', 'loop', 'real.off'], 'nothing made');
+  // the trace replaced by a link that leads nowhere between the reader's look and its first try: refused, not absent
+  const t2 = tmp();
+  run(req({ taskId: 'f2-3' }), { traceDir: t2 });
+  let swapped = false;
+  const swap = (orig) => (p, ...rest) => {
+    if (!swapped && basename(String(p)) === 'route.lock' && rest[0] === 'wx') { swapped = true; FS.renameSync(t2, `${t2}.off`); symlinkSync(join(base, 'nowhere'), t2); }
+    return orig(p, ...rest);
+  };
+  assert.throws(() => withFs({ openSync: swap }, () => status('f2-3', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 0 }), { lockToo: true }), { code: 4, message: 'cannot lock the trace: route.lock (ENOENT); nothing is read or written' });
+  assert.ok(swapped);
+  // a trace that does not exist is still read as empty, and nothing is made
+  const none = join(base, 'none');
+  assert.throws(() => status('f2-1', { traceDir: none, policyPath: POLICY_PATH }), { code: 2, message: 'unknown task f2-1: no ledger records' });
+  assert.ok(!existsSync(none));
+  // the same path made a link that leads nowhere during that reader's pass: its look after the pass refuses it, rather
+  // than answer from the pass
+  const gone = join(base, 'gone');
+  let linked = false;
+  const linking = (orig) => (p, ...rest) => {
+    if (!linked && basename(String(p)) === basename(POLICY_PATH)) { linked = true; symlinkSync(join(base, 'nowhere'), gone); }
+    return orig(p, ...rest);
+  };
+  assert.throws(() => withFs({ openSync: linking }, () => status('f2-1', { traceDir: gone, policyPath: POLICY_PATH })), { code: 4, message: 'cannot lock the trace: its folder cannot be read (ENOENT); nothing is read or written' });
+  assert.ok(linked);
+  // H3: a refused or invalid command whose lock cannot be removed keeps its exit code; the message names the lock
+  const t3 = tmp();
+  run(req({ taskId: 'f2-4' }), { traceDir: t3 });
+  const keep = (orig) => (p, ...rest) => { if (basename(String(p)) === 'route.lock') throw fsError('EPERM'); return orig(p, ...rest); };
+  assert.throws(() => withFs({ unlinkSync: keep }, () => run(req({ taskId: 'f2-5', objective: '' }), { traceDir: t3 }), { lockToo: true }), { code: 2, message: /; route\.lock could not be removed \(EPERM\): remove it before the next run$/ });
+  assert.ok(existsSync(join(t3, 'route.lock')));
+});
+
+// fourth break test of #193 (H5): a reader whose trace went away during its wait read it as absent, and when a writer
+// made it again, locked, during that pass, read it once more under the lock with a new wait: it waited about twice its
+// wait and tried after its wait was over. The clock here is the pauses' own (performance.now advances only by them), so
+// the tries are exact
+test('fourth break test of #193 (H5): a reader that reads the trace again under the lock keeps its first wait: no try after it is over', () => {
+  const trace = tmp();
+  run(req({ taskId: 'f5-1' }), { traceDir: trace });
+  const stale = `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`;
+  writeFileSync(join(trace, 'route.lock'), stale);
+  const wait = Atomics.wait;
+  const own = Object.getOwnPropertyDescriptor(performance, 'now');
+  let t = 0;
+  let pauses = 0;
+  let removed = false;
+  let remade = false;
+  const tries = [];
+  Atomics.wait = (arr, i, v, ms) => {
+    t += ms;
+    pauses += 1;
+    if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); }
+    return 'timed-out';
+  };
+  // defined, not assigned: on Node 18 performance has no writable now to assign to
+  Object.defineProperty(performance, 'now', { value: () => t, configurable: true, writable: true });
+  const policyRead = (orig) => (p, ...rest) => {
+    if (removed && !remade && String(p) === POLICY_PATH) { remade = true; FS.mkdirSync(trace); FS.writeFileSync(join(trace, 'route.lock'), stale); }
+    return orig(p, ...rest);
+  };
+  const tryLog = (orig) => (p, flags, ...rest) => { if (basename(String(p)) === 'route.lock' && flags === 'wx') tries.push(t); return orig(p, flags, ...rest); };
+  try {
+    assert.throws(() => withFs({ openSync: (orig) => policyRead(tryLog(orig)) }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
+  } finally {
+    Atomics.wait = wait;
+    if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
+  }
+  assert.ok(removed && remade);
+  assert.deepEqual(tries, [0, 25, 50, 50, 75], 'the second pass tries only before the first pass\'s deadline (100)');
+  assert.equal(t, 100);
+  // the absent pass ends after the deadline (a slow policy read): the second pass makes no try at all
+  writeFileSync(join(trace, 'route.lock'), stale);
+  t = 0;
+  pauses = 0;
+  removed = false;
+  remade = false;
+  tries.length = 0;
+  const slowRead = (orig) => (p, ...rest) => { if (removed && !remade && String(p) === POLICY_PATH) t = 120; return policyRead(orig)(p, ...rest); };
+  Atomics.wait = (arr, i, v, ms) => { t += ms; pauses += 1; if (pauses === 2) { removed = true; FS.rmSync(trace, { recursive: true, force: true }); } return 'timed-out'; };
+  Object.defineProperty(performance, 'now', { value: () => t, configurable: true, writable: true });
+  try {
+    assert.throws(() => withFs({ openSync: (orig) => slowRead(tryLog(orig)) }, () => status('f5-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 100 }), { lockToo: true }), { code: 4, message: /^the trace is locked by another run \(route\.lock: pid 999999, decide/ });
+  } finally {
+    Atomics.wait = wait;
+    if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
+  }
+  assert.ok(removed && remade);
+  assert.deepEqual(tries, [0, 25, 50]);
+});
+
+// fourth break test of #193 (H7): a FIFO at route.lock or ledger.jsonl made the run hang (its read blocked), past its
+// wait. Each case runs in a child, so one that hangs is killed and fails rather than hanging the suite
+test('fourth break test of #193 (H7): a route.lock or ledger.jsonl that is neither a file nor a folder (a FIFO) is not read: the run refuses', { skip: process.platform === 'win32' }, () => {
+  for (const [which, expected] of [
+    ['route.lock', /^refused 4 the trace is locked by another run \(route\.lock: unreadable\); nothing is read or written/],
+    ['ledger.jsonl', /^refused 4 cannot read ledger\.jsonl \(not a regular file\); refusing to read or append \(/]
+  ]) {
+    const trace = tmp();
+    run(req({ taskId: 'f7-1' }), { traceDir: trace });
+    FS.rmSync(join(trace, which), { force: true });
+    assert.equal(spawnSync('mkfifo', [join(trace, which)]).status, 0);
+    const c = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      const r = await import(${JSON.stringify(ROUTE)});
+      try { r.status('f7-1', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, lockWaitMs: 0 }); console.log('answered'); }
+      catch (e) { console.log('refused', e.code, e.message); }`], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(c.signal, null, `${which}: the run ends on its own`);
+    assert.match(c.stdout, expected, which);
+    assert.ok(!existsSync(join(trace, 'route.lock')) || which === 'route.lock', 'the run that refused at the ledger released its lock');
+  }
+  // the run's own lock replaced by a FIFO while it runs (here as it loads its policy): its release does not read it, and
+  // leaves it, as another's (the next run names it unreadable)
+  const trace = tmp();
+  run(req({ taskId: 'f7-2' }), { traceDir: trace });
+  const lock = join(trace, 'route.lock');
+  const c = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { execFileSync } from 'node:child_process';
+    const FS = createRequire(import.meta.url)('node:fs');
+    const open = FS.openSync;
+    let done = false;
+    FS.openSync = (p, ...rest) => { if (!done && String(p) === ${JSON.stringify(POLICY_PATH)}) { done = true; FS.rmSync(${JSON.stringify(lock)}); execFileSync('mkfifo', [${JSON.stringify(lock)}]); } return open(p, ...rest); };
+    syncBuiltinESMExports();
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { r.status('f7-2', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)} }); console.log('answered', done); }
+    catch (e) { console.log('refused', e.code, e.message); }`], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(c.signal, null, 'the release ends on its own');
+  assert.equal(c.stdout, 'answered true\n', c.stderr);
+  assert.ok(FS.lstatSync(lock).isFIFO());
+});
+
+// GPT review of #193, round 15. R15-1: an empty ledger or usage.jsonl replaced, between the read and the append, by a
+// FIFO or a link to /dev/null took the line (each reads as empty, like the file read), and the command succeeded with
+// nothing recorded. R15-4: one replaced by a link to another file with the same bytes was appended to. The replacement is
+// made here as the append makes its folder: after the read, before the append's open
+const STALE = (name) => `cannot append to ${name}: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again`;
+const API = (trace, more = {}) => ({ projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW, ...more });
+const READING = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
+const atAppend = (dir, act) => ({ mkdirSync: (orig) => { let done = false; return (p, ...rest) => { if (!done && String(p) === dir) { done = true; act(); } return orig(p, ...rest); }; } });
+test('GPT review of #193, round 15 (R15-1): an empty ledger or usage.jsonl replaced by a FIFO or a device after the read is not appended to, and nothing is recorded', { skip: process.platform === 'win32' }, () => {
+  const fifo = (p) => { FS.rmSync(p); assert.equal(spawnSync('mkfifo', [p]).status, 0); };
+  const devNull = (p) => { FS.rmSync(p); symlinkSync('/dev/null', p); };
+  for (const [what, put] of [['a FIFO', fifo], ['a link to /dev/null', devNull]]) {
+    // R15-1, the ledger through decide: the decision file is removed again
+    const t = tmp();
+    const ledger = join(t, 'ledger.jsonl');
+    writeFileSync(ledger, '');
+    assert.throws(() => withFs(atAppend(t, () => put(ledger)), () => run(req({ taskId: 'r15-1' }), { traceDir: t })), { code: 4, message: 'cannot append to ledger.jsonl (not a regular file); decision file r15-1-1.json was removed again, so nothing is recorded' }, what);
+    assert.ok(!FS.lstatSync(ledger).isFile(), `${what}: left as it is`);
+    assert.ok(!existsSync(join(t, 'decisions', 'r15-1-1.json')), `${what}: no decision file without its line`);
+    assert.ok(!existsSync(join(t, 'route.lock')), `${what}: the lock is released`);
+    // usage.jsonl, through recordUsage
+    const ut = tmp();
+    const usage = join(ut, 'usage.jsonl');
+    writeFileSync(usage, '');
+    assert.throws(() => withFs(atAppend(ut, () => put(usage)), () => route.recordUsage(READING, { traceDir: ut, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (not a regular file)' }, what);
+    assert.ok(!FS.lstatSync(usage).isFile(), `${what}: left as it is`);
+  }
+});
+test('GPT review of #193, round 15 (R15-4): a ledger or usage.jsonl replaced by a link to another file with the same bytes is not appended to; a link to the file the run read is', () => {
+  // R15-4: the ledger replaced by a link to another file holding the same bytes: refused, and that file is left as it is
+  const t4 = tmp();
+  const l4 = join(t4, 'ledger.jsonl');
+  run(req({ taskId: 'r15-4' }), { traceDir: t4 });
+  const same = readFileSync(l4);
+  const other = join(t4, 'other.jsonl');
+  assert.throws(() => withFs(atAppend(t4, () => { writeFileSync(other, same); FS.rmSync(l4); symlinkSync(other, l4); }), () => dispatch('r15-4', 'cc-opus-high', API(t4))), { code: 4, message: STALE('ledger.jsonl') });
+  assert.deepEqual(readFileSync(other), same, 'the other file is left as it is');
+  // usage.jsonl, the same
+  const u4 = tmp();
+  const usage = join(u4, 'usage.jsonl');
+  route.recordUsage(READING, { traceDir: u4, policyPath: USAGE_POLICY_PATH, now: NOW });
+  const read = readFileSync(usage);
+  const copy = join(u4, 'copy.jsonl');
+  const later = '2026-10-17T19:30:00Z';
+  assert.throws(() => withFs(atAppend(u4, () => { writeFileSync(copy, read); FS.rmSync(usage); symlinkSync(copy, usage); }), () => route.recordUsage(READING, { traceDir: u4, policyPath: USAGE_POLICY_PATH, now: later })), { code: 4, message: STALE('usage.jsonl') });
+  assert.deepEqual(readFileSync(copy), read);
+  // the control: a link put at the path to the file the run read is appended through
+  const t5 = tmp();
+  const l5 = join(t5, 'ledger.jsonl');
+  run(req({ taskId: 'r15-5' }), { traceDir: t5 });
+  const moved = join(t5, 'moved.jsonl');
+  assert.equal(withFs(atAppend(t5, () => { FS.renameSync(l5, moved); symlinkSync(moved, l5); }), () => dispatch('r15-5', 'cc-opus-high', API(t5))).seq, 2);
+  assert.deepEqual(readLedger(t5).map((x) => x.seq), [1, 2]);
+});
+test('GPT review of #193, round 15 (H7): another run\'s route.lock replaced by a FIFO as the run reads it is not read: the run names it unreadable; a socket is not read as a file either', { skip: process.platform === 'win32' }, () => {
+  // H7, what remained of it: another run's route.lock, read to name its holder, replaced by a FIFO as the run looks at it.
+  // Before, a look (stat) and then a read of the path: a FIFO put there between them was read, and the run hung. The
+  // FIFO is put here at the first of that look or the read's own open (in a child, so a run that hangs is killed)
+  const t7 = tmp();
+  const lock = join(t7, 'route.lock');
+  writeFileSync(lock, `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  const c = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { execFileSync } from 'node:child_process';
+    const FS = createRequire(import.meta.url)('node:fs');
+    const { statSync, openSync } = FS;
+    const lock = ${JSON.stringify(lock)};
+    let done = false;
+    const put = () => { done = true; FS.rmSync(lock); execFileSync('mkfifo', [lock]); };
+    FS.statSync = (p, ...rest) => { const st = statSync(p, ...rest); if (!done && String(p) === lock) put(); return st; };
+    FS.openSync = (p, flags, ...rest) => { if (!done && String(p) === lock && typeof flags === 'number') put(); return openSync(p, flags, ...rest); };
+    syncBuiltinESMExports();
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { r.status('r15-7', { traceDir: ${JSON.stringify(t7)}, policyPath: ${JSON.stringify(POLICY_PATH)}, lockWaitMs: 0 }); console.log('answered'); }
+    catch (e) { console.log('refused', done, e.code, e.message); }`], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(c.signal, null, 'the run ends on its own');
+  assert.match(c.stdout, /^refused true 4 the trace is locked by another run \(route\.lock: unreadable\); nothing is read or written/, c.stderr);
+  assert.ok(FS.lstatSync(lock).isFIFO(), 'left as it is');  // a socket is not a regular file either (its open fails, ENXIO): at ledger.jsonl it is refused as one, and the run's own
+  // lock replaced by one is left at the release, as another's
+  const socket = (p) => assert.equal(spawnSync(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => process.exit(0))", p]).status, 0);
+  const t8 = tmp();
+  run(req({ taskId: 'r15-8' }), { traceDir: t8 });
+  const ledger = join(t8, 'ledger.jsonl');
+  const kept = readFileSync(ledger);
+  FS.rmSync(ledger);
+  socket(ledger);
+  assert.throws(() => status('r15-8', { traceDir: t8, policyPath: POLICY_PATH }), { code: 4, message: `cannot read ledger.jsonl (not a regular file); refusing to read or append (${ledger})` });
+  FS.rmSync(ledger);
+  writeFileSync(ledger, kept);
+  const own = join(t8, 'route.lock');
+  let put = false;
+  const meanwhile = (orig) => (p, ...rest) => { if (!put && String(p) === POLICY_PATH) { put = true; FS.rmSync(own); socket(own); } return orig(p, ...rest); };
+  assert.match(withFs({ openSync: meanwhile }, () => status('r15-8', { traceDir: t8, policyPath: POLICY_PATH })).text, /^task: r15-8\n/);
+  assert.ok(put && FS.lstatSync(own).isSocket(), 'left as it is');
+});
+
+// GPT review of #193, round 15 (R15-2): the append compared what it read of the file it opened only as far as the size
+// fstat gave, so a line another run appended after that size was taken was not read, the comparison passed, and the line
+// was appended after it. Trace b's ledger and decisions are links to trace a's (the fourth break test's H4): a dispatch on
+// b runs as the dispatch on a begins to read the ledger it opened to append to, and records seq 2. Before, a then
+// appended seq 2 again. The append now reads one byte past what the run read (round 16: R16-2), and takes no size
+test('GPT review of #193, round 15 (R15-2): the append reads the file it opened past what the run read: a line appended after the run read it is seen, and nothing is appended after it', () => {
+  const base = tmp();
+  const a = join(base, 'a');
+  const b = join(base, 'b');
+  run(req({ taskId: 'r15-2' }), { traceDir: a });
+  mkdirSync(b);
+  symlinkSync(join(a, 'ledger.jsonl'), join(b, 'ledger.jsonl'));
+  symlinkSync(join(a, 'decisions'), join(b, 'decisions'));
+  let inner = null;
+  const sized = onAppend(join(a, 'ledger.jsonl'), { readSync: (orig) => (fd, ...rest) => { if (inner === null) { inner = 'running'; inner = dispatch('r15-2', 'cc-opus-high', API(b, { lockWaitMs: 0 })); } return orig(fd, ...rest); } });
+  assert.throws(() => withFs(sized, () => dispatch('r15-2', 'cc-opus-high', API(a))), { code: 4, message: STALE('ledger.jsonl') });
+  assert.equal(inner?.seq, 2);
+  assert.deepEqual(readLedger(a).map((x) => x.seq), [1, 2], 'one seq 2, and the ledger reads');
+});
+
+// GPT review of #193, round 15 (R15-3): a reader that read the trace as absent a second time did not look at the path after
+// that pass. Status of a trace that does not exist: its first pass (as it loads its policy) sees the folder made, its try
+// at the lock sees it removed again (ENOENT), so it reads it as absent once more, and during that pass something is put
+// at the path. Before, the reader answered unknown task (exit 2)
+test('GPT review of #193, round 15 (R15-3): a reader whose second absent pass ends with the trace path standing refuses, and reads it no third time', () => {
+  for (const [what, second, message] of [
+    ['a link that leads nowhere', (p) => symlinkSync(join(dirname(p), 'nowhere'), p), 'cannot lock the trace: its folder cannot be read (ENOENT); nothing is read or written'],
+    ['a folder', (p) => FS.mkdirSync(p), 'cannot lock the trace: its path stood again after this run read it as absent a second time; nothing is read or written: run the command again']
+  ]) {
+    const trace = join(tmp(), 'later');
+    let reads = 0;
+    let removed = false;
+    const policyRead = (orig) => (p, ...rest) => {
+      if (String(p) === POLICY_PATH) {
+        reads += 1;
+        if (reads === 1) FS.mkdirSync(trace);
+        if (reads === 2) second(trace);
+      }
+      return orig(p, ...rest);
+    };
+    const gone = (orig) => (p, flags, ...rest) => { if (!removed && basename(String(p)) === 'route.lock' && flags === 'wx') { removed = true; FS.rmdirSync(trace); } return orig(p, flags, ...rest); };
+    assert.throws(() => withFs({ openSync: (orig) => policyRead(gone(orig)) }, () => status('r15-3', { traceDir: trace, policyPath: POLICY_PATH }), { lockToo: true }), { code: 4, message }, what);
+    assert.ok(removed, what);
+    assert.equal(reads, 2, `${what}: read no third time`);
+  }
+});
+
+// GPT review of #193, round 16 (R16-1): the read closed its descriptor before the append opened the file, so the file
+// read could be freed between them, and a file made at the path then could take its inode number (an ext4 folder gives a
+// file made at once after an unlink the number just freed): an empty ledger removed after the read and made again, empty,
+// was taken for the file read and appended to. A store a command read now stays open until the command ends
+test('GPT review of #193, round 16 (R16-1): a store a command read stays open until it ends, so a file made at its path after the read cannot take its inode number, and is not appended to', { skip: process.platform !== 'linux' }, () => {
+  let kept = null;
+  for (const [name, record] of [
+    ['ledger.jsonl', (t) => run(req({ taskId: 'r16-1' }), { traceDir: t })],
+    ['usage.jsonl', (t) => route.recordUsage(READING, { traceDir: t, policyPath: USAGE_POLICY_PATH, now: NOW })]
+  ]) {
+    const t = tmp();
+    const path = join(t, name);
+    writeFileSync(path, '');
+    const ino = FS.statSync(path).ino;
+    let open = null;
+    // as the append makes its folder (after the read, before the open): the file read is removed; it is still open
+    // (a descriptor on a file with no links), and an empty file is made at the path
+    const remake = () => {
+      FS.unlinkSync(path);
+      open = FS.readdirSync('/proc/self/fd').some((n) => { try { const st = FS.fstatSync(Number(n)); return st.ino === ino && st.nlink === 0; } catch { return false; } });
+      writeFileSync(path, '');
+    };
+    const tail = name === 'ledger.jsonl' ? '; decision file r16-1-1.json was removed again, so nothing is recorded' : '';
+    assert.throws(() => withFs(atAppend(t, remake), () => record(t)), { code: 4, message: `${STALE(name)}${tail}` }, name);
+    assert.equal(open, true, `${name}: the file read is open as the append opens the path`);
+    assert.equal(readFileSync(path, 'utf8'), '', `${name}: the file made at the path is left as it is`);
+    assert.ok(!existsSync(join(t, 'decisions', 'r16-1-1.json')));
+    assert.ok(!existsSync(join(t, 'route.lock')));
+  }
+  // dispatch and outcome append to a ledger that holds lines: the same, with the bytes it held put in a file made again at
+  // the path (GPT review of #193, round 17: each command that appends keeps the store it read, R17-2)
+  for (const [what, record, tail] of [
+    ['dispatch', (t) => dispatch('r16-3', 'cc-opus-high', API(t)), ''],
+    ['outcome', (t) => recordOutcome(outcome({ 'task-id': 'r16-3', 'original-brief-fingerprint': kept.briefFingerprint }), { traceDir: t, policyPath: POLICY_PATH, now: NOW }), '; outcome r16-3-3.json was removed again, so nothing is recorded']
+  ]) {
+    const t = tmp();
+    kept = run(req({ taskId: 'r16-3' }), { traceDir: t });
+    if (what === 'outcome') dispatch('r16-3', 'cc-opus-high', API(t));
+    const path = join(t, 'ledger.jsonl');
+    const held = readFileSync(path);
+    const ino = FS.statSync(path).ino;
+    let open = null;
+    const remake = () => {
+      FS.unlinkSync(path);
+      open = FS.readdirSync('/proc/self/fd').some((n) => { try { const st = FS.fstatSync(Number(n)); return st.ino === ino && st.nlink === 0; } catch { return false; } });
+      writeFileSync(path, held);
+    };
+    assert.throws(() => withFs(atAppend(t, remake), () => record(t)), { code: 4, message: `${STALE('ledger.jsonl')}${tail}` }, what);
+    assert.equal(open, true, `${what}: the ledger read is open as the append opens the path`);
+    assert.ok(readFileSync(path).equals(held), `${what}: the file made at the path is left as it is`);
+    assert.ok(!existsSync(join(t, 'route.lock')));
+  }
+  // the descriptors kept are closed when the command ends, a refused one included
+  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const t = tmp();
+  run(req({ taskId: 'r16-2' }), { traceDir: t });
+  const before = fds();
+  dispatch('r16-2', 'cc-opus-high', API(t));
+  assert.throws(() => dispatch('r16-2', 'cc-opus-high', API(t)), { code: 3 });
+  status('r16-2', { traceDir: t, policyPath: POLICY_PATH });
+  assert.equal(fds(), before, 'no descriptor left open');
+});
+
+// GPT review of #193, round 16 (R16-2): the append's read went on to the file's end, so a file another process kept
+// writing to was read without end (its buffer doubling), and the command never reached its comparison. Every read now
+// has a limit: the append's, one byte past what the run read; an undo's read-back, one byte past what the file held with
+// the whole line; the read before the line is built, the size the file had when it was opened. Here the ledger is written
+// to before each read (the read's own length, so no read would meet the end), for up to 20 reads
+test('GPT review of #193, round 16 (R16-2): no read of the ledger goes on while another process keeps writing to it: the append refuses at once, an undo reads back no more than the file can hold, and a read takes the size the file had when opened', () => {
+  const grow = (path, reads) => (orig) => (fd, buf, off, len, pos) => { reads.push(pos + len); if (reads.length <= 20) FS.appendFileSync(path, Buffer.alloc(len, 0x78)); return orig(fd, buf, off, len, pos); };
+  // the append: an empty ledger, through decide
+  const t = tmp();
+  const ledger = join(t, 'ledger.jsonl');
+  writeFileSync(ledger, '');
+  const reads = [];
+  assert.throws(() => withFs(onAppend(ledger, { readSync: grow(ledger, reads) }), () => run(req({ taskId: 'r16-3' }), { traceDir: t })), { code: 4, message: `${STALE('ledger.jsonl')}; decision file r16-3-1.json was removed again, so nothing is recorded` });
+  assert.deepEqual(reads, [1], 'one read, to one byte past what the run read (nothing)');
+  assert.ok(!existsSync(join(t, 'decisions', 'r16-3-1.json')));
+  assert.ok(!existsSync(join(t, 'route.lock')));
+  // an undo's read-back: dispatch's append writes half its line and fails, and the ledger is written to before each read
+  const t2 = tmp();
+  const l2 = join(t2, 'ledger.jsonl');
+  run(req({ taskId: 'r16-4' }), { traceDir: t2 });
+  const held = readFileSync(l2).length;
+  let failed = false;
+  const back = [];
+  const halfway = (orig) => (fd, text) => { const line = String(text); orig(fd, line.slice(0, Math.floor(line.length / 2))); failed = true; throw fsError('ENOSPC'); };
+  const growAfter = (orig) => { const g = grow(l2, back)(orig); return (...a) => (failed ? g(...a) : orig(...a)); };
+  assert.throws(() => withFs(onAppend(l2, { appendFileSync: halfway, readSync: growAfter }), () => dispatch('r16-4', 'cc-opus-high', API(t2))), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run' });
+  assert.equal(back.length, 1, 'one read back');
+  assert.ok(back[0] > held && back[0] < held + 1000, `to one byte past the ledger with the whole line (${back[0]})`);
+  // the read before the line is built: status, with the ledger written to before each read
+  const t3 = tmp();
+  const l3 = join(t3, 'ledger.jsonl');
+  run(req({ taskId: 'r16-5' }), { traceDir: t3 });
+  const size = readFileSync(l3).length;
+  const first = [];
+  const st = withFs(onRead(l3, { readSync: grow(l3, first) }), () => status('r16-5', { traceDir: t3, policyPath: POLICY_PATH }));
+  assert.match(st.text, /^task: r16-5\n/, 'answered from the ledger as it was when opened');
+  assert.deepEqual(first, [size], 'one read, of the size the ledger had when opened');
+});
+
+// GPT review of #193, round 17 (R17-1): rate read the ledger and usage.jsonl, then read each again for its digest, with
+// existsSync and readFileSync: a FIFO put at the path between the two reads blocked rate, which held the lock, and a line
+// appended between them was in the digest but not in the statistics. The digests are now of the bytes the statistics were
+// made from. The same class: decide's policy-sha256 was of a second read of the policy, and the policy, the decision
+// files, a calibration run's observations and an outcome a reference names were read with readFileSync while the lock
+// was held. Each case that could wait on a FIFO runs in a child, so one that never ends is killed and fails rather than
+// hanging the suite
+const digestOf = (bytes) => createHash('sha256').update(bytes).digest('hex');
+function inChild(body) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { execFileSync } from 'node:child_process';
+    const FS = createRequire(import.meta.url)('node:fs');
+    ${body}`], { encoding: 'utf8', timeout: 15000 });
+}
+test('GPT review of #193, round 17 (R17-1): rate\'s digests are of the bytes its statistics were made from: a FIFO put at the ledger after its read is not read, and a line appended after it is not in the digest', { skip: process.platform === 'win32' }, () => {
+  // a FIFO put at the ledger as rate reads the decision files, after its read of the ledger and before the digest
+  const trace = tmp();
+  run(req({ taskId: 'r17-1' }), { traceDir: trace });
+  const ledger = join(trace, 'ledger.jsonl');
+  const held = readFileSync(ledger);
+  const c = inChild(`
+    const readdir = FS.readdirSync;
+    let done = false;
+    FS.readdirSync = (p, ...rest) => {
+      if (!done && String(p) === ${JSON.stringify(join(trace, 'decisions'))}) { done = true; FS.renameSync(${JSON.stringify(ledger)}, ${JSON.stringify(`${ledger}.off`)}); execFileSync('mkfifo', [${JSON.stringify(ledger)}]); }
+      return readdir(p, ...rest);
+    };
+    syncBuiltinESMExports();
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { r.rate({ traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, now: ${JSON.stringify(NOW)} }); console.log('rated', done); }
+    catch (e) { console.log('refused', e.code, e.message); }`);
+  assert.equal(c.signal, null, 'rate ends on its own');
+  assert.equal(c.stdout, 'rated true\n', c.stderr);
+  assert.equal(JSON.parse(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'))['ledger-sha256'], digestOf(held), 'the digest of the ledger read');
+  assert.ok(FS.lstatSync(ledger).isFIFO(), 'the FIFO is left as it is');
+  assert.ok(!existsSync(join(trace, 'route.lock')), 'the lock is released');
+  // a line another run appended after rate's read (a decision for another task, as decide writes it): the digest is of
+  // the ledger the statistics were made from, without it
+  const t2 = tmp();
+  run(req({ taskId: 'r17-2' }), { traceDir: t2 });
+  const other = tmp();
+  cpSync(t2, other, { recursive: true });
+  run(req({ taskId: 'r17-3' }), { traceDir: other });
+  const before = readFileSync(join(t2, 'ledger.jsonl'));
+  const extra = readFileSync(join(other, 'ledger.jsonl')).subarray(before.length);
+  assert.ok(extra.length > 0);
+  let appended = false;
+  const meanwhile = (orig) => (p, ...rest) => {
+    if (!appended && String(p) === join(t2, 'decisions')) { appended = true; appendFileSync(join(t2, 'ledger.jsonl'), extra); }
+    return orig(p, ...rest);
+  };
+  withFs({ readdirSync: meanwhile }, () => rate({ traceDir: t2, policyPath: POLICY_PATH, now: NOW }));
+  assert.ok(appended);
+  assert.equal(JSON.parse(readFileSync(join(t2, 'qualification-stats.json'), 'utf8'))['ledger-sha256'], digestOf(before), 'the digest of the ledger read');
+  assert.equal(readLedger(t2).length, 2, 'the other line stands, for the next rate');
+  // usage.jsonl: a reading appended after rate's read, as rate lists the trace for calibration runs
+  const t3 = tmp();
+  route.recordUsage(READING, { traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW });
+  const usage = readFileSync(join(t3, 'usage.jsonl'));
+  const later = `${JSON.stringify({ ts: '2026-10-17T19:30:00Z', windows: { five_hour: { utilization: 0.3, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.06, 'resets-at': '2026-10-23T19:00:00Z' } } })}\n`;
+  let added = false;
+  const reading = (orig) => (p, ...rest) => {
+    if (!added && String(p) === t3) { added = true; appendFileSync(join(t3, 'usage.jsonl'), later); }
+    return orig(p, ...rest);
+  };
+  withFs({ readdirSync: reading }, () => rate({ traceDir: t3, policyPath: USAGE_POLICY_PATH, now: NOW }));
+  assert.ok(added);
+  assert.equal(JSON.parse(readFileSync(join(t3, 'qualification-stats.json'), 'utf8'))['usage-sha256'], digestOf(usage), 'the digest of usage.jsonl read');
+  // decide: the policy's digest is of the bytes it was loaded from, not of the file as a second read finds it
+  const t4 = tmp();
+  const policy = policyWith(() => {});
+  const loaded = readFileSync(policy);
+  run(req({ taskId: 'r17-4' }), { traceDir: t4, policyPath: policy });
+  let changed = false;
+  const edit = (orig) => (p, ...rest) => {
+    if (!changed && String(p) === join(t4, 'ledger.jsonl')) { changed = true; appendFileSync(policy, '\n'); }
+    return orig(p, ...rest);
+  };
+  withFs({ openSync: edit }, () => run(req({ taskId: 'r17-5' }), { traceDir: t4, policyPath: policy }));
+  assert.ok(changed);
+  const bound = (id) => JSON.parse(readFileSync(join(t4, 'decisions', `${id}-1.json`), 'utf8')).bindings['policy-sha256'];
+  assert.equal(bound('r17-4'), digestOf(loaded));
+  assert.equal(bound('r17-5'), digestOf(loaded), 'the digest of the policy the decision was made under');
+});
+
+test('GPT review of #193, round 17 (the class of R17-1): no file read while the lock is held waits on a FIFO put at its path: a decision file, a dispatch\'s stored decision, a calibration run\'s observations, the policy and an outcome a reference names are refused as not regular files, and the lock is released', { skip: process.platform === 'win32' }, () => {
+  const fifo = (p) => { rmSync(p, { force: true }); assert.equal(spawnSync('mkfifo', [p]).status, 0); };
+  const call = (expr) => inChild(`
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { ${expr}; console.log('answered'); }
+    catch (e) { console.log('refused', e.code, e.message); }`);
+  const ends = (c, what) => { assert.equal(c.signal, null, `${what}: ends on its own`); return c.stdout.trim(); };
+  const opts = (trace, extra = '') => `{ traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, now: ${JSON.stringify(NOW)}${extra} }`;
+  // a decision file: rate (and decide and status, through the same read of the decision files)
+  const t1 = tmp();
+  run(req({ taskId: 'r17-6' }), { traceDir: t1 });
+  fifo(join(t1, 'decisions', 'r17-6-1.json'));
+  assert.equal(ends(call(`r.rate(${opts(t1)})`), 'rate'), 'refused 4 decision file r17-6-1.json cannot be read (not a regular file)');
+  assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  // a dispatch's stored decision, which dispatch reads alone
+  assert.equal(ends(call(`r.dispatch('r17-6', 'cc-opus-high', ${opts(t1, `, projectStop: ${CLEAR_JSON}`)})`), 'dispatch'), 'refused 4 decision file r17-6-1.json cannot be read (not a regular file)');
+  assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  // a calibration run's observations
+  const t2 = tmp();
+  mkdirSync(join(t2, 'calibration-1'));
+  fifo(join(t2, 'calibration-1', 'observations.json'));
+  const obs = join(t2, 'calibration-1', 'observations.json');
+  assert.equal(ends(call(`r.rate({ traceDir: ${JSON.stringify(t2)}, policyPath: ${JSON.stringify(HP2_OFF_PATH)}, now: ${JSON.stringify(NOW)} })`), 'rate'), `refused 4 calibration-1/observations.json is unreadable (not a regular file); refusing to rate (${obs})`);
+  assert.ok(!existsSync(join(t2, 'route.lock')), 'the lock is released (GPT review of #193, round 18: R18-2)');
+  // the policy
+  const dir = archivedPath(tmp(), 'fifo.json');
+  fifo(dir);
+  assert.match(ends(call(`r.status('r17-6', { traceDir: ${JSON.stringify(t1)}, policyPath: ${JSON.stringify(dir)} })`), 'status'), /^refused 2 cannot read policy .*fifo\.json \(not a regular file\)$/);
+  assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  // an outcome a typed reference names (E1), resolved while the policy is loaded, here by status, which holds the lock
+  // (GPT review of #193, round 18: R18-2; loadPolicy alone took no lock)
+  refStore();
+  const named = join(REF_TRACE, 'outcomes', 'ref-q-3.json');
+  fifo(named);
+  try {
+    const path = withLine('cc-opus-high', 'outcome: ref-q fix@T2 accepted 2026-10-18 (trace/outcomes/ref-q-3.json)');
+    assert.match(ends(call(`r.status('r17-6', { traceDir: ${JSON.stringify(t1)}, policyPath: ${JSON.stringify(path)} })`), 'status'), /^refused 2 .*trace\/outcomes\/ref-q-3\.json cannot be read \(not a regular file\)/);
+    assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
+  } finally {
+    rmSync(named, { force: true });
+  }
+});
+
+// GPT review of #193, round 17 (R17-2): every store a command read stayed open until it ended (R16-1), the stores a
+// policy's typed references name too, so a policy citing many stores held a descriptor for each, and under a low limit
+// of open files a valid policy was refused (EMFILE). Only a store the command appends to is kept open now
+test('GPT review of #193, round 17 (R17-2): a store read for anything but an append is closed at once: a policy citing six stores holds no more descriptors than one citing one', { skip: process.platform !== 'linux' }, () => {
+  refStore();
+  const lines = [];
+  for (let i = 1; i <= 6; i += 1) {
+    cpSync(REF_TRACE, join(REF_STORE, `r17-${i}`), { recursive: true });
+    lines.push(`outcome: ref-t2 fix@T2 accepted 2026-10-18 (r17-${i}/outcomes/ref-t2-3.json)`);
+  }
+  const open = (policyPath) => {
+    // the descriptors open as status reads the trace's own ledger, after the policy and its stores were read
+    let count = null;
+    const look = (orig) => (p, ...rest) => {
+      if (count === null && String(p) === join(REF_TRACE, 'ledger.jsonl')) count = readdirSync('/proc/self/fd').length;
+      return orig(p, ...rest);
+    };
+    assert.match(withFs({ openSync: look }, () => status('ref-t2', { traceDir: REF_TRACE, policyPath })).text, /^task: ref-t2\n/);
+    assert.notEqual(count, null);
+    return count;
+  };
+  const one = open(refPolicy((p) => { profileOf(p, 'cc-opus-high').evidence.push(lines[0]); }));
+  const six = open(refPolicy((p) => { profileOf(p, 'cc-opus-high').evidence.push(...lines); }));
+  assert.equal(six, one, 'no descriptor held for a store read for the policy');
+});
+
+// GPT review of #193, round 18 (R18-1): the append opened the file it read for writing without O_NONBLOCK. On Linux, an
+// open for writing waits while another process holds a read lease on the file (fcntl F_SETLEASE), up to
+// /proc/sys/fs/lease-break-time (45 s by default), and the trace stayed locked meanwhile. Opened without blocking, the
+// open fails at once (EAGAIN): the command refuses (exit 4), the file it wrote first is removed again, the store is left
+// as it is, and the lock is released. A write lease at the read, the same class, is refused the same way: that read
+// was already opened without blocking. Each case runs in a child, so one that waits is killed and fails rather than
+// hanging the suite; python3 holds the lease, ignoring the signal a lease break sends it
+const LEASE = `import fcntl, os, signal, sys, time
+signal.signal(signal.SIGIO, signal.SIG_IGN)
+path, kind, ready = sys.argv[1:4]
+fd = os.open(path, os.O_RDONLY if kind == 'read' else os.O_RDWR)
+fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK if kind == 'read' else fcntl.F_WRLCK)
+open(ready, 'w').close()
+time.sleep(60)`;
+async function leased(path, kind, fn) {
+  const ready = join(tmp(), 'ready');
+  const holder = spawn('python3', ['-I', '-c', LEASE, path, kind, ready], { stdio: 'ignore' });
+  // 'exit' is emitted once Node has reaped the holder, so its descriptors are closed and the lease that goes with them is
+  // gone; 'error' only names a holder that never started. Both are listened for at once, so neither is missed
+  const exited = new Promise((resolve) => {
+    holder.once('exit', () => resolve('exited'));
+    holder.once('error', (e) => resolve(`error ${e.code}`));
+  });
+  try {
+    const until = Date.now() + 10000;
+    while (!existsSync(ready)) {
+      assert.ok(Date.now() < until, `python3 holds a ${kind} lease on ${basename(path)} (CONTRIBUTING.md)`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    return fn();
+  } finally {
+    // what follows waits for the holder's own exit, so it does not meet the lease. That observes the child itself: a
+    // pid looked up in /proc may name another process, or none, where /proc belongs to another pid namespace (GPT
+    // review of #193, round 19: R19-1)
+    if (holder.pid !== undefined) {
+      holder.kill('SIGKILL');
+      let timer;
+      const end = await Promise.race([exited, new Promise((resolve) => { timer = setTimeout(resolve, 5000, 'still running after 5 s'); })]);
+      clearTimeout(timer);
+      assert.equal(end, 'exited', 'the lease holder has exited');
+    }
+  }
+}
+test('GPT review of #193, round 18 (R18-1): an append does not wait on a lease another process holds on the file: decide, dispatch, outcome and a usage reading refuse at once, remove what they wrote first and release the lock', { skip: process.platform !== 'linux' }, async () => {
+  const call = (expr) => inChild(`
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { ${expr}; console.log('answered'); }
+    catch (e) { console.log('refused', e.code, e.message); }`);
+  const refuses = async (path, kind, expr, want, what) => {
+    const held = readFileSync(path);
+    const c = await leased(path, kind, () => call(expr));
+    assert.equal(c.signal, null, `${what}: ends on its own (${c.stderr})`);
+    assert.equal(c.stdout.trim(), want, what);
+    assert.ok(readFileSync(path).equals(held), `${what}: ${basename(path)} is left as it is`);
+    assert.ok(!existsSync(join(dirname(path), 'route.lock')), `${what}: the lock is released`);
+  };
+  const opts = (t, more = '') => `{ traceDir: ${JSON.stringify(t)}, policyPath: ${JSON.stringify(POLICY_PATH)}, now: ${JSON.stringify(NOW)}${more} }`;
+  // decide, on a ledger that holds lines: the decision file it wrote is removed again
+  const t = tmp();
+  const kept = run(req({ taskId: 'r18-1' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  await refuses(ledger, 'read', `r.decide(${JSON.stringify(req({ taskId: 'r18-2' }))}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); decision file r18-2-1.json was removed again, so nothing is recorded', 'decide');
+  assert.ok(!existsSync(join(t, 'decisions', 'r18-2-1.json')));
+  // dispatch, which writes nothing else
+  await refuses(ledger, 'read', `r.dispatch('r18-1', 'cc-opus-high', ${opts(t, `, projectStop: ${CLEAR_JSON}`)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN)', 'dispatch');
+  // outcome: the Outcome file it wrote is removed again
+  dispatch('r18-1', 'cc-opus-high', API(t));
+  const o = outcome({ 'task-id': 'r18-1', 'original-brief-fingerprint': kept.briefFingerprint });
+  await refuses(ledger, 'read', `r.recordOutcome(${JSON.stringify(o)}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); outcome r18-1-3.json was removed again, so nothing is recorded', 'outcome');
+  assert.ok(!existsSync(join(t, 'outcomes', 'r18-1-3.json')));
+  // a usage reading, on usage.jsonl
+  const u = tmp();
+  route.recordUsage(READING, { traceDir: u, policyPath: USAGE_POLICY_PATH, now: NOW });
+  await refuses(join(u, 'usage.jsonl'), 'read', `r.recordUsage(${JSON.stringify(READING)}, { traceDir: ${JSON.stringify(u)}, policyPath: ${JSON.stringify(USAGE_POLICY_PATH)}, now: '2026-10-17T19:05:00Z' })`, 'refused 4 cannot append to usage.jsonl (EAGAIN)', 'usage');
+  // the class: a write lease on the ledger as it is read, which was already opened without blocking
+  await refuses(ledger, 'write', `r.decide(${JSON.stringify(req({ taskId: 'r18-3' }))}, ${opts(t)})`, `refused 4 cannot read ledger.jsonl (EAGAIN); refusing to read or append (${ledger})`, 'a write lease at the read');
+  assert.ok(!existsSync(join(t, 'decisions', 'r18-3-1.json')));
+});
+
+// fifth break test of #193 (at 73afc6c), H2, reproduced there: after a failed append, the decision or Outcome file was
+// removed by its path whatever stood there, so a file another process put at the path was removed, and one already gone
+// was named as one that stands, for the lead to remove
+test('fifth break test of #193 (H2): after a failed append the decision or Outcome file is removed only while its path names the file this run wrote: one another process put there is left, and one it removed is said to be gone', () => {
+  // the append refuses: the ledger was replaced meanwhile (the same bytes, another file), so nothing was appended
+  const replaced = (ledger) => { FS.writeFileSync(`${ledger}.new`, FS.readFileSync(ledger)); FS.renameSync(`${ledger}.new`, ledger); };
+  const refusal = 'cannot append to ledger.jsonl: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again';
+  const t = tmp();
+  const kept = run(req({ taskId: 'b5-0' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  const held = readFileSync(ledger);
+  const file = join(t, 'decisions', 'b5-1-1.json');
+  // decide: another process puts its own file at the decision file's path, which is left as it is
+  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); replaced(ledger); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
+  assert.equal(readFileSync(file, 'utf8'), 'theirs');
+  FS.rmSync(file);
+  // another process removes it: it is gone, not a file that stands
+  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(file); replaced(ledger); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  // the ledger replaced alone: the file this run wrote is removed again, as before
+  assert.throws(() => withFs(atAppend(t, () => replaced(ledger)), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json was removed again, so nothing is recorded` });
+  assert.ok(!existsSync(file));
+  // removed between that check and the removal: gone, as well
+  let armed = false;
+  const between = { ...atAppend(t, () => { replaced(ledger); armed = true; }), lstatSync: (orig) => (p, ...rest) => { const st = orig(p, ...rest); if (armed && String(p) === file) { armed = false; FS.rmSync(file); } return st; } };
+  assert.throws(() => withFs(between, () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  // replaced, or removed, as it is written (before the descriptor that holds it is opened): one put there is left as it
+  // is, one removed is gone, and nothing is appended
+  const onHold = (want, act) => ({ openSync: (orig) => { let done = false; return (p, flags, ...rest) => { if (!done && String(p) === want && flags === READ_ONLY) { done = true; act(); } return orig(p, flags, ...rest); }; } });
+  assert.throws(() => withFs(onHold(file, () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: 'cannot write decision file b5-1-1.json: another process replaced it as it was written, so it is left as it is and nothing is recorded' });
+  assert.equal(readFileSync(file, 'utf8'), 'theirs');
+  FS.rmSync(file);
+  assert.throws(() => withFs(onHold(file, () => FS.rmSync(file)), () => run(req({ taskId: 'b5-1' }), { traceDir: t })),
+    { code: 4, message: 'cannot write decision file b5-1-1.json (ENOENT); it is gone (another process removed it meanwhile), so nothing is recorded' });
+  assert.ok(readFileSync(ledger).equals(held), 'nothing was appended');
+  assert.ok(!existsSync(join(t, 'route.lock')), 'the lock is released');
+  // its folder replaced by a file: it is gone too
+  const v = tmp();
+  run(req({ taskId: 'b5-0' }), { traceDir: v });
+  const folder = join(v, 'decisions');
+  assert.throws(() => withFs(atAppend(v, () => { FS.rmSync(folder, { recursive: true }); FS.writeFileSync(folder, 'theirs'); replaced(join(v, 'ledger.jsonl')); }), () => run(req({ taskId: 'b5-1' }), { traceDir: v })),
+    { code: 4, message: `${refusal}; decision file b5-1-1.json is gone (another process removed it meanwhile), so nothing is recorded` });
+  assert.equal(readFileSync(folder, 'utf8'), 'theirs');
+  // and as it is written
+  const w = tmp();
+  run(req({ taskId: 'b5-0' }), { traceDir: w });
+  const wfolder = join(w, 'decisions');
+  assert.throws(() => withFs(onHold(join(wfolder, 'b5-1-1.json'), () => { FS.rmSync(wfolder, { recursive: true }); FS.writeFileSync(wfolder, 'theirs'); }), () => run(req({ taskId: 'b5-1' }), { traceDir: w })),
+    { code: 4, message: 'cannot write decision file b5-1-1.json (ENOTDIR); it is gone (another process removed it meanwhile), so nothing is recorded' });
+  assert.equal(readFileSync(wfolder, 'utf8'), 'theirs');
+  // outcome: the same for an Outcome file
+  dispatch('b5-0', 'cc-opus-high', API(t));
+  const o = outcome({ 'task-id': 'b5-0', 'original-brief-fingerprint': kept.briefFingerprint });
+  const ofile = join(t, 'outcomes', 'b5-0-3.json');
+  assert.throws(() => withFs(atAppend(t, () => { FS.rmSync(ofile); FS.writeFileSync(ofile, 'theirs'); replaced(ledger); }), () => recordOutcome(o, { traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+    { code: 4, message: `${refusal}; outcome b5-0-3.json is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded` });
+  assert.equal(readFileSync(ofile, 'utf8'), 'theirs');
+});
+// fifth break test of #193 (at 73afc6c), H3, reproduced there: at the release, a folder or a file that does not parse at
+// route.lock was named as this run's lock that could not be removed (exit 4), and the lead told to remove it, though it
+// is not this run's: it may be another run's lock, created and not yet written
+test('fifth break test of #193 (H3): at the release, a folder or a file that does not parse at route.lock is not this run\'s lock, and is left', () => {
+  // the run's own lock replaced, as it reads, by a folder, an empty file or a file that does not parse: the command
+  // answers, and what stands at route.lock is left, as a FIFO or a socket is (GPT review of #193, round 15)
+  for (const [what, put, left] of [
+    ['a folder', (p) => FS.mkdirSync(p), (p) => FS.lstatSync(p).isDirectory()],
+    ['an empty file', (p) => FS.writeFileSync(p, ''), (p) => readFileSync(p, 'utf8') === ''],
+    ['a file that does not parse', (p) => FS.writeFileSync(p, '{"pid":'), (p) => readFileSync(p, 'utf8') === '{"pid":']
+  ]) {
+    const u = tmp();
+    run(req({ taskId: 'b5-3' }), { traceDir: u });
+    const lock = join(u, 'route.lock');
+    const answer = withFs(afterRead(join(u, 'ledger.jsonl'), () => { FS.rmSync(lock); put(lock); }), () => status('b5-3', { traceDir: u, policyPath: POLICY_PATH }));
+    assert.ok(answer, `${what}: the command answers`);
+    assert.ok(left(lock), `${what}: left as it is`);
+  }
+});
+
+// H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
+// a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
+// stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed
+// and fails rather than hanging the suite
+test('second break test of #193 (H14, H15): the wait for a held lock is a finite number of milliseconds, 0 or more, measured on the monotonic clock', () => {
+  const trace = tmp();
+  writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
+  const waited = (wait, stepBack) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const { status } = await import(${JSON.stringify(ROUTE)});
+    if (${stepBack}) { const real = Date.now; let n = 0; Date.now = () => (++n > 2 ? real() - 3600000 : real()); }
+    const t0 = performance.now();
+    try { status('bt-14', { traceDir: ${JSON.stringify(trace)}, policyPath: ${JSON.stringify(POLICY_PATH)}, lockWaitMs: ${wait} }); console.log('returned'); }
+    catch (e) { console.log(e.code, Math.round(performance.now() - t0) < 3000 ? 'soon' : 'late', e.message.slice(0, 34)); }
+  `], { encoding: 'utf8', timeout: 8000 });
+  for (const wait of ['NaN', "'50'", '-1', 'Infinity', 'null']) {
+    const r = waited(wait, false);
+    assert.equal(r.signal, null, `lockWaitMs ${wait}: ended`);
+    assert.equal(r.stdout, '2 soon lockWaitMs must be a finite number\n', `lockWaitMs ${wait}: ${r.stderr}`);
+  }
+  for (const [wait, stepBack] of [['50', false], ['100', true], ['0', false]]) {
+    const r = waited(wait, stepBack);
+    assert.equal(r.signal, null, `lockWaitMs ${wait}${stepBack ? ', the clock stepped back' : ''}: ended`);
+    assert.equal(r.stdout, '4 soon the trace is locked by another run\n', `${wait}: ${r.stderr}`);
+  }
+  assert.ok(existsSync(join(trace, 'route.lock')), 'the stale lock is left');
+});
+
+test('Gate 3: a loaded frozen copy edited in memory is read structurally; the content decides, at every decision (break test of #193: H12)', () => {
+  const p = loadPolicy(HP9_POLICY_PATH);
+  assert.equal(route.archivedTextRule(p), true);
+  p['verification-contracts'] = {};
+  assert.equal(route.archivedTextRule(p), false, 'contracts added');
+  delete p['verification-contracts'];
+  assert.equal(route.archivedTextRule(p), true, 'the frozen content again');
+  p.economics['direct-max-tokens'] += 1;
+  assert.equal(route.archivedTextRule(p), false, 'an edited field');
+});
+
+// the adapter is Node built-ins only, so it holds the patterns of tools/check_secrets.py as their Python sources and
+// translates them; this pins the sources to the module and the translation to Python's own matching
+test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same names and Python sources in the same order; on a corpus of edge cases each matches wherever Python\'s does, and beyond it only next to a non-ASCII letter or digit (listed)', () => {
+  const py = (code, input = '') => {
+    const r = spawnSync('python3', ['-I', '-c', code, join(HERE, '..', '..', 'tools')], { encoding: 'utf8', input });
+    assert.equal(r.status, 0, `python3 is required for this check (CONTRIBUTING.md): ${r.error ?? r.stderr}`);
+    return JSON.parse(r.stdout);
+  };
+  const load = 'import sys, json; sys.path.insert(0, sys.argv[1]); import check_secrets as c; P = c.PATTERNS';
+  const want = py(`${load}; print(json.dumps([[n, p.pattern] for n, p in P]))`);
+  assert.ok(Array.isArray(route.SECRET_PATTERNS), 'route.mjs exports SECRET_PATTERNS');
+  assert.deepEqual(route.SECRET_PATTERNS.map((p) => [p.name, p.python]), want);
+  const pad = (n, s = 'Ab1_') => s.repeat(n).slice(0, n);
+  const corpus = [
+    ...Object.values(SECRET), 'plain text', 'a token: short', 'TOKEN=' + pad(12), 'Token := ' + pad(11), 'passWORD: "' + pad(14) + '"',
+    `secret'  : '${pad(12)}`, 'xapi_key=' + pad(12), 'apikey=' + pad(12), 'ApiKey: ' + pad(30), 'my_token=' + pad(20), 'tokenizer=' + pad(20),
+    'sk-' + pad(24), 'sk-' + pad(23), 'ask-' + pad(30), 'é' + 'sk-' + pad(30), 'sk-' + pad(23, 'A') + '-é', 'sk-' + pad(30) + 'é', '_sk-' + pad(30),
+    'sk-' + 'ant-' + pad(19), 'sk-' + 'ant-' + pad(20), 'sk-' + 'proj-' + pad(15), 'sk-' + 'proj-' + pad(16), 'ſecret=' + pad(12), 'toKen=' + pad(12),
+    'authorization: bearer ' + pad(16), 'Authorization="Bearer ' + pad(15), "authorization' = 'BEARER  " + pad(20, 'a.b-'), 'Authorization: Basic ' + pad(20),
+    'password\n=\n' + pad(12), 'token=\u00a0' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3),
+    // GPT review of #193: Python's whitespace beyond JavaScript's, its (?i) i, and U+FEFF (whitespace to JavaScript only)
+    ...['\u001c', '\u001d', '\u001e', '\u001f', '\u0085', '\ufeff'].flatMap((ws) => [`token${ws}=${pad(12)}`, `authorization:${ws}bearer${ws}${pad(16)}`, `api_key=${ws}"${pad(12)}`]),
+    'ap\u0130_key=' + pad(12), 'AP\u0131KEY: ' + pad(12), 'author\u0130zation: bearer ' + pad(16), 'Author\u0131zation=bearer ' + pad(16),
+    '\u0130sk-' + pad(30), 'sk-' + pad(24) + '\u0131', 'tok\u0130n=' + pad(12), '\u2c00sk-' + pad(30), 'sk-' + pad(24, 'A') + '\u{1e030}'
+  ];
+  const got = corpus.map((s) => route.SECRET_PATTERNS.map((p) => p.re.test(s)));
+  const pyGot = py(`${load}; print(json.dumps([[bool(p.search(s)) for _, p in P] for s in json.load(sys.stdin)]))`, JSON.stringify(corpus));
+  // never less than Python: a credential check_secrets.py flags is flagged here
+  corpus.forEach((s, i) => pyGot[i].forEach((hit, k) => { if (hit) assert.ok(got[i][k], `${route.SECRET_PATTERNS[k].name} misses ${JSON.stringify(s)}`); }));
+  // beyond it only where a \b next to a non-ASCII letter or digit is read as a boundary (a Python of another Unicode
+  // version may read it so), or where U+FEFF separates, or an unassigned code point
+  const beyond = corpus.flatMap((s, i) => got[i].flatMap((hit, k) => (hit && !pyGot[i][k] ? [`${route.SECRET_PATTERNS[k].name} ${JSON.stringify(s)}`] : [])));
+  assert.deepEqual(beyond, [
+    `generic-sk-key ${JSON.stringify('é' + 'sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(30) + 'é')}`,
+    `key-assignment ${JSON.stringify('١token=' + pad(12))}`, `generic-sk-key ${JSON.stringify('Ⅻsk-' + pad(30))}`,
+    `key-assignment ${JSON.stringify('token\ufeff=' + pad(12))}`, `bearer-token ${JSON.stringify(`authorization:\ufeffbearer\ufeff${pad(16)}`)}`, `key-assignment ${JSON.stringify(`api_key=\ufeff"${pad(12)}`)}`,
+    `generic-sk-key ${JSON.stringify('\u0130sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(24) + '\u0131')}`,
+    `generic-sk-key ${JSON.stringify('\u2c00sk-' + pad(30))}`,
+    // U+1E030 is a letter from Unicode 15.0 (Python 3.12): to Python 3.10 and 3.11 it is unassigned, so not a word
+    // character, and their \b reads a boundary before it as this adapter does (break test of #193: H10)
+    ...(py('import re, json; print(json.dumps(bool(re.match(r"\\w", chr(0x1e030)))))') ? [`generic-sk-key ${JSON.stringify('sk-' + pad(24, 'A') + '\u{1e030}')}`] : [])
+  ]);
+});
+
+// GPT review of #193, finding 1: the translation is checked over every code point, not a corpus. Each piece a pattern is
+// built from (a class, \s, a letter under (?i)) matches every code point Python's re matches with it, and \b's word
+// characters lie between the adapter's sure and possible sets, so no Python of any Unicode version flags what this misses
+test('Gate 1: over every code point, each piece of each credential pattern matches wherever Python\'s re does (\\s, classes, (?i) letters), and Python\'s \\w lies between the adapter\'s sure and possible word characters', () => {
+  const pieces = new Set();
+  for (const { python } of route.SECRET_PATTERNS) {
+    const flags = python.startsWith('(?i)') ? '(?i)' : '';
+    const body = python.slice(flags.length);
+    for (const c of body.match(/\[(?:\\.|[^\]\\])*\]/g) ?? []) pieces.add(flags + c);
+    if (body.includes('\\s')) pieces.add(`${flags}\\s`);
+    for (const l of body.replace(/\[(?:\\.|[^\]\\])*\]/g, '').replace(/\\./g, '').match(/[A-Za-z]/g) ?? []) pieces.add(flags + l);
+  }
+  const list = [...pieces, '\\w'];
+  const code = `import re, json, sys
+chars = ''.join(chr(c) for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF)
+print(json.dumps({p: [ord(m.group()) for m in re.finditer(p, chars)] for p in json.load(sys.stdin)}))`;
+  const r = spawnSync('python3', ['-I', '-c', code], { encoding: 'utf8', input: JSON.stringify(list), maxBuffer: 1 << 28 });
+  assert.equal(r.status, 0, `python3 is required for this check (CONTRIBUTING.md): ${r.error ?? r.stderr}`);
+  const py = JSON.parse(r.stdout);
+  let chars = '';
+  for (let c = 0; c < 0x110000; c += 1) if (c < 0xd800 || c > 0xdfff) chars += String.fromCodePoint(c);
+  const members = (re) => new Set([...chars.matchAll(new RegExp(re.source, `${re.flags}g`))].map((m) => m[0].codePointAt(0)));
+  const hex = (cs) => cs.slice(0, 8).map((c) => `U+${c.toString(16).toUpperCase().padStart(4, '0')}`).join(' ');
+  for (const piece of pieces) {
+    const js = members(route.pythonRegex(piece));
+    const missed = py[piece].filter((c) => !js.has(c));
+    assert.deepEqual(missed, [], `${piece}: Python matches ${hex(missed)}${missed.length > 8 ? ' ...' : ''}, the adapter does not`);
+  }
+  const sure = members(new RegExp(route.PY_WORD.sure, 'u'));
+  const maybe = members(new RegExp(route.PY_WORD.maybe, 'u'));
+  const w = new Set(py['\\w']);
+  assert.deepEqual([...sure].filter((c) => !w.has(c)), [], 'every sure word character is Python\'s');
+  assert.deepEqual(py['\\w'].filter((c) => !maybe.has(c)), [], 'every Python word character is a possible one');
+  assert.ok(pieces.size >= 10, [...pieces].join(' '));
+  // what is read with another meaning in JavaScript, or not checked above, is refused rather than translated
+  for (const bad of ['a.b', '^sk-', 'sk-$', '\\d{4}', '\\w+', '[^a]', '(?:a)', '[a[b]]', '[ab', 'a\\']) {
+    assert.throws(() => route.pythonRegex(bad), /^Error: credential pattern .* is not translated$/, bad);
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // Gate 2 - capabilities
 // ---------------------------------------------------------------------------------------------
@@ -224,7 +2518,10 @@ test('context headroom: estimated tokens must be strictly below headroom-tested'
 // ---------------------------------------------------------------------------------------------
 // Gate 3 - verification
 // ---------------------------------------------------------------------------------------------
-test('S10/S15c: a missing required verification check blocks at Gate 3 before start', () => {
+// the archived text rule (an archived revision's frozen copy under trace/policies/, as POLICY_PATH is): a name is matched
+// as text in a check's command or expect. Kept so those revisions reproduce their recorded decisions; the structural
+// rule below is every other policy's
+test('S10/S15c: a missing required verification check blocks at Gate 3 before start (archived text rule)', () => {
   const policy = loadPolicy(POLICY_PATH);
   const checks = checksFor('build-core').filter((c) => !/refute-first review/.test(c.command));
   const d = computeDecision(req({ category: 'build-core', acceptanceChecks: checks }), policy, []);
@@ -241,6 +2538,223 @@ test('S10/S15c: a missing required verification check blocks at Gate 3 before st
   const r = computeDecision(req({ category: 'build-core' }), noReviewer, []);
   assert.equal(r.route, 'blocked');
   assert.match(r.candidates['cc-opus-high'].reason, /verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for 'refute-first review'/);
+});
+
+// Gate 3, structural (gates.md Gate 3, spec-v2 §4: objective verification available before start). The policy gives each
+// verification name a contract: a command contract (one or more alternatives, each an argv prefix and the exact expect)
+// or a review contract (the required independent reviewer). A name with no contract blocks. These derivatives of
+// host-policy-1 are written outside trace/policies/, so the archived text rule does not apply to them
+const CONTRACTS = {
+  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'any' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'operands' }] },
+  lint: { kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': 'operands' }] },
+  'unit tests red-first': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'red before the change, exit 0 after', 'extra-args': 'operands' }] },
+  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS', 'extra-args': 'none' }] },
+  'refute-first review': { kind: 'review' },
+  'fresh re-review': { kind: 'review' },
+  'red-first pin per finding': { kind: 'command', 'any-of': [{ argv: ['node', '--test'], expect: 'each new test red before its fix, exit 0 after', 'extra-args': 'operands' }] }
+};
+// how Gate 3 names an alternative a check did not satisfy
+const ALT_AFTER = { operands: ' then operands only (no option)', 'one-or-more-operands': ' then one or more operands (no option)', any: '' };
+const notText = (a) => (a['not-operands'] ? `, none of them ${a['not-operands'].map((w) => JSON.stringify(w)).join(' or ')}` : '');
+const altText = (a) => `an argv ${a['extra-args'] === 'none' ? `${JSON.stringify(a.argv)} exactly` : `starting ${JSON.stringify(a.argv)}${ALT_AFTER[a['extra-args']]}${notText(a)}`} and expect ${JSON.stringify(a.expect)}`;
+const missingText = (name, c) => `${name} (no acceptance check has ${c['any-of'].map(altText).join(', or ')})`;
+function contractPolicyPath(mutate = () => {}) {
+  const p = JSON.parse(POLICY_TEXT);
+  p['verification-contracts'] = structuredClone(CONTRACTS);
+  mutate(p);
+  const path = join(tmp(), 'host-policy.json');
+  writeFileSync(path, JSON.stringify(p, null, 2));
+  return path;
+}
+// one check per command-contract name of the category: its first alternative, as a plain argv
+function contractChecks(policy, category) {
+  const contracts = policy['verification-contracts'];
+  return policy.categories[category].verification.filter((n) => contracts[n]?.kind === 'command')
+    .map((n) => contracts[n]['any-of'][0]).map((a) => ({ command: a.argv.join(' ') + (a['extra-args'] === 'one-or-more-operands' ? ' a.test.mjs' : ''), expect: a.expect }));
+}
+const TYPECHECK_MISSING = 'verification prerequisite missing: typecheck (no acceptance check has an argv starting ["npm","run","typecheck"] and expect "exit 0", or an argv starting ["node","--check"] then operands only (no option) and expect "exit 0") (blocked before start)';
+
+test('Gate 3 (structural): a check satisfies a name only as a plain argv starting with its contract\'s prefix and with its exact expect - text that names it does not ("echo unittest" satisfied unittest)', () => {
+  const policy = loadPolicy(contractPolicyPath());
+  const good = contractChecks(policy, 'build-core');
+  assert.equal(computeDecision(req({ category: 'build-core', acceptanceChecks: good }), policy, []).route, 'delegate');
+  const typecheck = (check) => computeDecision(req({ category: 'build-core', acceptanceChecks: [check, ...good.slice(1)] }), policy, []);
+  const blocked = (check, why) => {
+    const d = typecheck(check);
+    assert.equal(d.route, 'blocked', `${why}: ${JSON.stringify(check)}`);
+    for (const id of ['cc-opus-high', 'cc-fable-xhigh']) {
+      assert.equal(d.candidates[id]['first-failing-gate'], 3, `${why} ${id}`);
+      assert.equal(d.candidates[id].reason, TYPECHECK_MISSING, `${why} ${id}`);
+    }
+  };
+  const passes = (check, why) => assert.equal(typecheck(check).route, 'delegate', `${why}: ${JSON.stringify(check)}`);
+  // the finding: the name as text, in the command or the expect, is no check
+  blocked({ command: 'echo typecheck', expect: 'done' }, 'the name as text');
+  blocked({ command: 'echo npm run typecheck', expect: 'exit 0' }, 'the prefix not at the start');
+  blocked({ command: 'true', expect: 'typecheck exit 0' }, 'the name in the expect');
+  blocked({ command: 'npm run typecheck', expect: 'typecheck exit 0' }, 'an expect that is not the contract\'s');
+  blocked({ command: 'npm run typecheck', expect: 'exit 0 ' }, 'expect compared exactly');
+  blocked({ command: 'NPM RUN TYPECHECK', expect: 'exit 0' }, 'argv compared exactly');
+  blocked({ command: 'npm run', expect: 'exit 0' }, 'shorter than the prefix');
+  blocked({ command: 'npm run typecheck-all', expect: 'exit 0' }, 'tokens compared whole');
+  blocked({ command: 'CI=1 npm run typecheck', expect: 'exit 0' }, 'an assignment before the prefix');
+  // a command the shell would not run as that argv (operators, redirections, expansions, a comment, a second line)
+  // satisfies nothing: `|| true` or `; echo` would decide the exit status the expect reports
+  for (const cmd of ['npm run typecheck || true', 'npm run typecheck; echo ok', 'npm run typecheck && echo', 'npm run typecheck | tee log',
+    'npm run typecheck > /dev/null', 'npm run typecheck 2>&1', 'npm run typecheck < x', 'npm run typecheck &', 'npm run typecheck $(true)',
+    'npm run typecheck `true`', 'npm run typecheck "$X"', 'npm run typecheck "`x`"', 'npm run typecheck $X', '(npm run typecheck)',
+    'npm run typecheck\nrm -rf x', 'npm run typecheck\r', '# npm run typecheck', "npm run 'typecheck", 'npm run "typecheck', 'npm run typecheck \\',
+    'npm run typecheck\u0000', 'npm\u00a0run typecheck',
+    // GPT review of #193, finding 3: pathname, brace and tilde expansion change the argv the program receives
+    'npm run typecheck *.ts', 'npm run typecheck src/?.ts', 'npm run typecheck [ab].ts', 'npm run typecheck a]', 'npm run typecheck {a,b}.ts',
+    'npm run typecheck {x..y}', 'npm run typecheck a}', 'npm run typecheck ~/x', 'npm run typecheck ~', 'npm run typecheck --dir=~/x', 'npm run typecheck "a"*']) {
+    blocked({ command: cmd, expect: 'exit 0' }, 'not a plain argv');
+  }
+  // quoted or escaped, those characters are literal
+  for (const cmd of ["npm run typecheck '*.ts'", 'npm run typecheck "src/?.ts"', 'npm run typecheck \\[ab\\].ts', "npm run typecheck '{a,b}'", 'npm run typecheck "~/x"', 'npm run typecheck \\~']) {
+    passes({ command: cmd, expect: 'exit 0' }, 'quoted or escaped expansion characters');
+  }
+  // quoting, escapes, extra spaces and tabs and arguments after the prefix are the same argv
+  passes({ command: 'npm run typecheck', expect: 'exit 0' }, 'the prefix');
+  passes({ command: '  npm \t run   typecheck --noEmit -p tsconfig.json  ', expect: 'exit 0' }, 'whitespace and more arguments');
+  passes({ command: `'npm' "run" type'check' x`, expect: 'exit 0' }, 'quoted words');
+  passes({ command: 'npm run typecheck \'a;b|c>d$e`f\' "g;h" i\\;j', expect: 'exit 0' }, 'operators quoted or escaped are literal');
+  passes({ command: 'npm run typecheck x#y', expect: 'exit 0' }, 'a # inside a word');
+  passes({ command: 'node --check hosts/claude-code/route.mjs', expect: 'exit 0' }, 'the second alternative');
+  // GPT review of #193, finding 4: each alternative says what may follow its argv - nothing ('none'), operands only, no
+  // option ('operands'), or anything ('any'); an option that skips or narrows the run (--if-present, a name filter)
+  // satisfies nothing where the contract allows none
+  const strictTc = loadPolicy(contractPolicyPath((p) => { p['verification-contracts'].typecheck['any-of'] = [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'operands' }]; }));
+  const tc = (command) => computeDecision(req({ category: 'build-core', acceptanceChecks: [{ command, expect: 'exit 0' }, ...good.slice(1)] }), strictTc, []);
+  for (const c of ['npm run typecheck', ' npm  run typecheck ', "'npm' run typecheck", 'node --check a.mjs b.mjs', 'node --check']) assert.equal(tc(c).route, 'delegate', c);
+  for (const c of ['npm run typecheck --if-present', 'npm run typecheck x', 'npm run typecheck -- --x', 'node --check --eval x', 'node --check a.mjs -e x', 'node --check -- a.mjs', "node --check '-x'", 'node --check a.mjs -']) {
+    const d = tc(c);
+    assert.equal(d.route, 'blocked', c);
+    assert.equal(d.candidates['cc-opus-high'].reason, 'verification prerequisite missing: typecheck (no acceptance check has an argv ["npm","run","typecheck"] exactly and expect "exit 0", or an argv starting ["node","--check"] then operands only (no option) and expect "exit 0") (blocked before start)', c);
+  }
+  // 'one-or-more-operands': the same, and at least one operand (node --check with no file exits 0 having checked nothing)
+  const fileTc = loadPolicy(contractPolicyPath((p) => { p['verification-contracts'].typecheck['any-of'] = [{ argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }]; }));
+  const ftc = (command) => computeDecision(req({ category: 'build-core', acceptanceChecks: [{ command, expect: 'exit 0' }, ...good.slice(1)] }), fileTc, []);
+  for (const c of ['node --check a.mjs', 'node --check a.mjs b.mjs', "node --check 'a b.mjs'"]) assert.equal(ftc(c).route, 'delegate', c);
+  for (const c of ['node --check', ' node  --check ', 'node --check -e x', 'node --check a.mjs --x', "node --check ''", "node --check a.mjs ''", 'node --check -']) {
+    const d = ftc(c);
+    assert.equal(d.route, 'blocked', c);
+    assert.equal(d.candidates['cc-opus-high'].reason, 'verification prerequisite missing: typecheck (no acceptance check has an argv starting ["node","--check"] then one or more operands (no option) and expect "exit 0") (blocked before start)', c);
+  }
+  // a review contract is satisfied by the required reviewer, never by a check
+  assert.ok(good.every((c) => !/review/i.test(c.command + c.expect)));
+  const noReviewer = loadPolicy(contractPolicyPath((p) => { for (const x of p.profiles) x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'review'); }));
+  const r = computeDecision(req({ category: 'build-core', acceptanceChecks: [...good, { command: 'refute-first review', expect: 'ACCEPT' }] }), noReviewer, []);
+  assert.equal(r.route, 'blocked');
+  assert.match(r.candidates['cc-opus-high'].reason, /^verification prerequisite missing: no candidate passes Gates 1-2 as reviewer for 'refute-first review' \(/);
+  // fix names two kinds: a command and a review
+  assert.equal(computeDecision(req({ category: 'fix', acceptanceChecks: contractChecks(policy, 'fix') }), policy, []).route, 'delegate');
+});
+
+test('Gate 3 (structural): a name with no contract blocks, whatever the checks say; a policy with no contracts blocks every name; a category with no verification blocks', () => {
+  const noLint = loadPolicy(contractPolicyPath((p) => { delete p['verification-contracts'].lint; }));
+  const checks = [...contractChecks(noLint, 'build-core'), { command: 'npx eslint .', expect: 'exit 0' }, { command: 'run lint', expect: 'lint' }];
+  const d = computeDecision(req({ category: 'build-core', acceptanceChecks: checks }), noLint, []);
+  assert.equal(d.route, 'blocked');
+  assert.equal(d.candidates['cc-opus-high'].reason, 'verification prerequisite missing: lint (no verification contract in the policy) (blocked before start)');
+  // docs-mechanical's "lead reads the diff" has none here
+  const docs = computeDecision(req({ category: 'docs-mechanical', estimatedTokens: 50000, acceptanceChecks: [{ command: 'git diff', expect: 'lead reads the diff' }] }), noLint, []);
+  assert.equal(docs.route, 'blocked');
+  assert.equal(docs.candidates['cc-haiku-low'].reason, 'verification prerequisite missing: lead reads the diff (no verification contract in the policy) (blocked before start)');
+  // the same host-policy-1 bytes outside trace/policies/: no contracts, every name blocks (the text rule is not theirs)
+  const bare = loadPolicy(contractPolicyPath((p) => { delete p['verification-contracts']; }));
+  const b = computeDecision(req({ category: 'build-core' }), bare, []);
+  assert.equal(b.route, 'blocked');
+  assert.equal(b.candidates['cc-opus-high'].reason, `verification prerequisite missing: ${bare.categories['build-core'].verification.map((n) => `${n} (no verification contract in the policy)`).join(', ')} (blocked before start)`);
+  // a category that names no verification has nothing objective to check
+  const empty = loadPolicy(contractPolicyPath((p) => { p.categories['build-ui'].verification = []; }));
+  const e = computeDecision(req({ category: 'build-ui', acceptanceChecks: [{ command: 'npx eslint', expect: 'exit 0' }] }), empty, []);
+  assert.equal(e.route, 'blocked');
+  assert.equal(e.candidates['cc-opus-high'].reason, 'verification prerequisite missing: category build-ui names no verification (blocked before start)');
+});
+
+test('Gate 3: the text rule is kept only for the content of an archived revision (host-policy-1..9, as frozen, or with its usage-windows block removed) loaded under trace/policies/ - a relabelled or edited copy there, the same content elsewhere, a later revision or contracts are structural', () => {
+  // beside a copy of the committed store (LIVE_OFF_DIR), where revision 6 on resolves its typed references
+  const dir = () => join(LIVE_OFF_DIR, 'trace', 'policies');
+  let k = 0;
+  const at = (d, p, name = 'host-policy.json') => {
+    mkdirSync(d, { recursive: true });
+    const path = join(d, `tr${k += 1}-${name}`);
+    writeFileSync(path, typeof p === 'string' ? p : JSON.stringify(p, null, 2));
+    return loadPolicy(path);
+  };
+  const frozen = (n) => readFileSync(join(HERE, 'trace', 'policies', `host-policy-${n}.json`), 'utf8');
+  const off = (n) => { const { 'usage-windows': _, ...rest } = JSON.parse(frozen(n)); return rest; };
+  // every archived revision's frozen bytes, its feature-off form, and the same content reformatted keep the text rule
+  for (let n = 1; n <= 9; n += 1) {
+    assert.ok(route.archivedTextRule(at(dir(), frozen(n))), `host-policy-${n} as frozen`);
+    assert.ok(route.archivedTextRule(at(dir(), off(n), `host-policy-${n}-off.json`)), `host-policy-${n} without usage-windows`);
+    const reordered = Object.fromEntries(Object.entries(JSON.parse(frozen(n))).reverse());
+    assert.ok(route.archivedTextRule(at(dir(), JSON.stringify(reordered))), `host-policy-${n} reformatted`);
+  }
+  // and it decides by text: the request helpers' 'run <name>' checks pass Gate 3 on host-policy-1
+  const textual = req({ category: 'build-core' });
+  const routeOf = (policy) => computeDecision(textual, policy, []).route;
+  assert.equal(routeOf(at(dir(), off(1))), 'delegate');
+  // GPT review of #193, finding 2: a policy placed under trace/policies/ with an archived revision's label but other
+  // content (here revision 9 with one economics constant changed, or revision 1 relabelled) is read structurally
+  const rogue = JSON.parse(frozen(9));
+  rogue.economics['direct-max-tokens'] += 1;
+  for (const [p, why] of [[rogue, 'edited revision 9'], [{ ...off(1), 'policy-revision': 'host-policy-2' }, 'revision 1 relabelled 2'], [{ ...off(1), _comment: 'x' }, 'one comment changed']]) {
+    const policy = at(dir(), p, 'host-policy-rogue.json');
+    assert.ok(!route.archivedTextRule(policy), why);
+  }
+  assert.equal(routeOf(at(dir(), { ...off(1), _comment: 'x' })), 'blocked', 'a changed copy of revision 1 decides structurally');
+  // a symbolic link under trace/policies/ is read for the content it reaches
+  const real = join(tmp(), 'elsewhere.json');
+  writeFileSync(real, JSON.stringify(rogue));
+  const d = dir();
+  mkdirSync(d, { recursive: true });
+  const link = join(d, `tr-link-${k += 1}.json`);
+  symlinkSync(real, link);
+  assert.ok(!route.archivedTextRule(loadPolicy(link)), 'a link to edited content');
+  writeFileSync(real, frozen(9));
+  assert.ok(route.archivedTextRule(loadPolicy(link)), 'a link to the frozen content');
+  // the same content outside trace/policies/, a later revision, a revision that is not archived, or contracts: structural
+  assert.ok(!route.archivedTextRule(at(tmp(), off(1))), 'the same content outside trace/policies/');
+  assert.ok(!route.archivedTextRule(at(join(tmp(), 'policies'), off(1))), 'a policies/ folder not under trace/');
+  for (const rev of ['host-policy-10', 'host-policy-09']) assert.ok(!route.archivedTextRule(at(dir(), { ...JSON.parse(frozen(9)), 'policy-revision': rev })), rev);
+  const withContracts = at(dir(), { ...off(1), 'verification-contracts': CONTRACTS });
+  assert.ok(!route.archivedTextRule(withContracts));
+  assert.equal(routeOf(withContracts), 'blocked');
+  assert.equal(computeDecision(req({ category: 'build-core', acceptanceChecks: contractChecks(withContracts, 'build-core') }), withContracts, []).route, 'delegate');
+  // the live policy is never archived
+  assert.ok(!route.archivedTextRule(loadPolicy(COMMITTED_POLICY_PATH)));
+});
+
+test('Gate 3: verification-contracts is validated at load - an object of names the categories use, each a command contract (any-of: argv prefix, expect) or a review contract, nothing else (exit 2)', () => {
+  assert.equal(loadPolicy(contractPolicyPath())['verification-contracts'].lint.kind, 'command');
+  const bad = (mutate, re) => exit2(() => loadPolicy(contractPolicyPath(mutate)), re);
+  const set = (v) => (p) => { p['verification-contracts'] = v; };
+  const lint = (v) => (p) => { p['verification-contracts'].lint = v; };
+  bad(set([]), /^invalid policy: verification-contracts must be an object of verification names$/);
+  bad(set(null), /^invalid policy: verification-contracts must be an object of verification names$/);
+  bad((p) => { p['verification-contracts']['lint '] = { kind: 'review' }; }, /^invalid policy: verification-contracts names 'lint ', which no category's verification lists$/);
+  bad(lint({ kind: 'script' }), /^invalid policy: verification-contracts\.lint\.kind must be "command" or "review"$/);
+  bad(lint('npx eslint'), /^invalid policy: verification-contracts\.lint must be an object$/);
+  bad(lint({ kind: 'review', 'any-of': [] }), /^invalid policy: verification-contracts\.lint: a review contract has no other key \(any-of\)$/);
+  bad(lint({ kind: 'command' }), /^invalid policy: verification-contracts\.lint\.any-of must be a non-empty array$/);
+  bad(lint({ kind: 'command', 'any-of': [] }), /^invalid policy: verification-contracts\.lint\.any-of must be a non-empty array$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: 'exit 0' }], note: 'x' }), /^invalid policy: verification-contracts\.lint: unknown key note$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: [], expect: 'exit 0' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.argv must be a non-empty array of non-empty strings$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', ''], expect: 'exit 0' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.argv must be a non-empty array of non-empty strings$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: 'npx eslint', expect: 'exit 0' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.argv must be a non-empty array of non-empty strings$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: '' }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.expect must be a non-empty string$/);
+  bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx'], expect: 'exit 0', exact: true }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]: unknown key exact$/);
+  bad(lint({ kind: 'command', 'any-of': ['npx eslint'] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\] must be an object$/);
+  // GPT review of #193, finding 4: what may follow the argv is always stated
+  for (const v of [undefined, null, '', 'all', 'paths', 'one-or-more', 1]) {
+    bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', ...(v === undefined ? {} : { 'extra-args': v }) }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.extra-args must be "none", "operands", "one-or-more-operands" or "any"$/);
+  }
+  // break test of #193: words that are no operand, only where operands are admitted
+  for (const [extra, v] of [['operands', []], ['operands', 'discover'], ['operands', ['']], ['operands', [1]], ['one-or-more-operands', null], ['none', ['discover']], ['any', ['discover']]]) {
+    bad(lint({ kind: 'command', 'any-of': [{ argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': extra, 'not-operands': v }] }), /^invalid policy: verification-contracts\.lint\.any-of\[0\]\.not-operands must be a non-empty array of non-empty strings, with extra-args "operands" or "one-or-more-operands"$/);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -593,7 +3107,7 @@ const goldenDir = join(HERE, 'trace', 'decisions');
 const FIXTURE_POLICY_PATH = join(HERE, 'trace', 'policies', 'host-policy-1.json');
 const featureOff = (p) => `${JSON.stringify(Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'usage-windows')), null, 2)}\n`;
 function fixtureOffPath() {
-  const path = join(tmp(), 'host-policy-1-off.json');
+  const path = archivedPath(tmp(), 'host-policy-1-off.json');
   writeFileSync(path, featureOff(JSON.parse(readFileSync(FIXTURE_POLICY_PATH, 'utf8'))));
   return path;
 }
@@ -1404,8 +3918,11 @@ test('usage windows off (no usage-windows block): Uncertainty says not configure
 // the two compensating tests on the committed policy (lead's ruling R1(a)), on the stored build request
 const STORED_BUILD = JSON.parse(readFileSync(join(goldenDir, 'hand-sr-host-build.json'), 'utf8'));
 
-test('committed policy (i): with no reading, the stored build request is blocked; every candidate that reaches Gate 4 fails it with "usage reading missing"', () => {
-  const d = decideOn(STORED_BUILD.request, tmp(), COMMITTED_POLICY_PATH);
+// under host-policy-10 the stored request's checks name the verification in prose and satisfy no contract (Gate 3), so
+// (i) gives it checks that satisfy the committed contracts; its own checks are 'host-policy-10 routing' below
+test('committed policy (i): with no reading, the stored build request (checks satisfying the committed contracts) is blocked; every candidate that reaches Gate 4 fails it with "usage reading missing"', () => {
+  const request = { ...STORED_BUILD.request, acceptanceChecks: contractChecks(COMMITTED_POLICY, STORED_BUILD.request.category) };
+  const d = decideOn(request, tmp(), COMMITTED_POLICY_PATH);
   assert.equal(d.route, 'blocked');
   for (const [id, want] of Object.entries(STORED_BUILD.decision.candidates)) {
     const got = d.decision.candidates[id];
@@ -1569,8 +4086,8 @@ test('rate: a lower coefficient is proposed only after three consecutive observa
 function policyWithUsage(mutate) {
   const p = JSON.parse(JSON.stringify(USAGE_POLICY));
   mutate(p['usage-windows']);
-  const path = join(tmp(), 'host-policy.json');
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
   return path;
 }
 
@@ -1827,44 +4344,46 @@ cpSync(join(HERE, 'trace', 'ledger.jsonl'), join(LIVE_OFF_DIR, 'trace', 'ledger.
 const LIVE_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-live-off.json');
 writeFileSync(LIVE_OFF_PATH, featureOff(COMMITTED_POLICY));
 // the host-policy-2 fixture's feature-off derivative (R1(a)), for the host-policy-2 assertions below
-const HP2_OFF_PATH = join(tmp(), 'host-policy-2-off.json');
+const HP2_OFF_PATH = archivedPath(tmp(), 'host-policy-2-off.json');
 writeFileSync(HP2_OFF_PATH, featureOff(JSON.parse(readFileSync(HP2_POLICY_PATH, 'utf8'))));
 const hp2PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP2_OFF_PATH, 'utf8'));
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
   return path;
 };
 // the host-policy-3 fixture's feature-off derivative (R1(a)), for the host-policy-3 assertions; written only when the
 // fixture exists, so a missing fixture fails the tests that read it (ENOENT), not the whole file at load
-const HP3_OFF_PATH = join(tmp(), 'host-policy-3-off.json');
+const HP3_OFF_PATH = archivedPath(tmp(), 'host-policy-3-off.json');
 if (existsSync(HP3_POLICY_PATH)) writeFileSync(HP3_OFF_PATH, featureOff(JSON.parse(readFileSync(HP3_POLICY_PATH, 'utf8'))));
 const hp3PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP3_OFF_PATH, 'utf8'));
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
   return path;
 };
 // the host-policy-4 fixture's feature-off derivative (R1(a)), for the host-policy-4 assertions; written only when the
 // fixture exists, as HP3_OFF_PATH is
-const HP4_OFF_PATH = join(tmp(), 'host-policy-4-off.json');
+const HP4_OFF_PATH = archivedPath(tmp(), 'host-policy-4-off.json');
 if (existsSync(HP4_POLICY_PATH)) writeFileSync(HP4_OFF_PATH, featureOff(JSON.parse(readFileSync(HP4_POLICY_PATH, 'utf8'))));
 // the host-policy-5 fixture's feature-off derivative (R1(a)), for the host-policy-5 assertions; written only when the
 // fixture exists, as HP4_OFF_PATH is
-const HP5_OFF_PATH = join(tmp(), 'host-policy-5-off.json');
+const HP5_OFF_PATH = archivedPath(tmp(), 'host-policy-5-off.json');
 if (existsSync(HP5_POLICY_PATH)) writeFileSync(HP5_OFF_PATH, featureOff(JSON.parse(readFileSync(HP5_POLICY_PATH, 'utf8'))));
 // the host-policy-6 fixture's feature-off derivative (R1(a)), for the host-policy-6 assertions: typed, so written beside
 // the copy of the committed store, as the live derivative is; written only when the fixture exists, as HP5_OFF_PATH is
-const HP6_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-6-off.json');
+const HP6_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-6-off.json');
 if (existsSync(HP6_POLICY_PATH)) writeFileSync(HP6_OFF_PATH, featureOff(JSON.parse(readFileSync(HP6_POLICY_PATH, 'utf8'))));
 // the host-policy-7 fixture's feature-off derivative, beside the store copy as the host-policy-6 one is (H1)
-const HP7_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-7-off.json');
+const HP7_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-7-off.json');
 if (existsSync(HP7_POLICY_PATH)) writeFileSync(HP7_OFF_PATH, featureOff(HP7_POLICY));
 // the host-policy-8 fixture's feature-off derivative, beside the store copy as the host-policy-7 one is (I1)
-const HP8_OFF_PATH = join(LIVE_OFF_DIR, 'host-policy-8-off.json');
+const HP8_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-8-off.json');
 if (existsSync(HP8_POLICY_PATH)) writeFileSync(HP8_OFF_PATH, featureOff(HP8_POLICY));
+const HP9_OFF_PATH = archivedPath(LIVE_OFF_DIR, 'host-policy-9-off.json');
+if (existsSync(HP9_POLICY_PATH)) writeFileSync(HP9_OFF_PATH, featureOff(HP9_POLICY));
 const CAL1 = JSON.parse(readFileSync(join(HERE, 'trace', 'calibration-1', 'observations.json'), 'utf8'));
 // the calibration tasks and the categories they represent (rule 4: the pin task is pin-tests, not build-tests)
 const CAL_TASKS = [['pin-tests', 'pin', (o) => o.pin.score], ['fix', 'fix', (o) => o.fix.score], ['review', 'review', (o) => o['review-grade'].score]];
@@ -2027,7 +4546,7 @@ test('host-policy-2 routing: review and fix still route to cc-opus-high, with th
 test('host-policy-2 routing: a pin-tests request routes to cc-haiku-low at the output-rate bound $0.06 (no reviewer); equal bounds rank the lower effort first', () => {
   const live = loadPolicy(HP2_OFF_PATH);
   // req() draws its checks from the base fixture, which has no pin-tests: the live category's checks are named here
-  const pinReq = () => ({ ...req(), category: 'pin-tests', acceptanceChecks: live.categories['pin-tests'].verification.map((name) => ({ command: `run ${name}`, expect: 'pass' })) });
+  const pinReq = () => ({ ...req(), category: 'pin-tests', acceptanceChecks: live.categories['pin-tests'].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' })) });
   const d = computeDecision(pinReq(), live, []);
   assert.equal(d.route, 'delegate');
   assert.equal(d.profile, 'cc-haiku-low');
@@ -2203,7 +4722,7 @@ const HP3_TABLE = {
   'cc-fable-max': { new: [], headroom: 230000 }
 };
 const HP3_REVIEWER = 'host-declared (lead) from calibration-1 and calibration-2 grades';
-const reqFor = (policy, category, over = {}) => ({ ...req(over), category, acceptanceChecks: policy.categories[category].verification.map((name) => ({ command: `run ${name}`, expect: 'pass' })) });
+const reqFor = (policy, category, over = {}) => ({ ...req(over), category, acceptanceChecks: policy.categories[category].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' })) });
 
 test('fixture: trace/policies/host-policy-2.json is the pre-revision policy, byte-identical to the policy the sr-policy-3 decisions were bound to', () => {
   assert.ok(existsSync(HP2_POLICY_PATH), 'the host-policy-2 fixture exists');
@@ -3001,8 +5520,8 @@ test('fixture: trace/policies/host-policy-4.json is the pre-revision policy, byt
 const hp4PolicyWith = (mutate) => {
   const p = JSON.parse(readFileSync(HP4_OFF_PATH, 'utf8'));
   mutate(p);
-  const path = join(tmp(), 'host-policy.json');
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
   return path;
 };
 const enforce = (p) => { p['difficulty-tiers'] = 'enforced'; };
@@ -3674,14 +6193,15 @@ function refStore() {
   refStoreBuilt = true;
 }
 let refN = 0;
-// the host-policy-5 fixture's feature-off derivative, mutated, written into `dir` (default: beside the store)
-function refPolicy(mutate, dir = REF_STORE) {
+// the host-policy-5 fixture's feature-off derivative, mutated, written into `dir` (default: beside the store, as an
+// archived copy under its trace/policies/, so decide reads it by the text rule; the same root for its references)
+function refPolicy(mutate, dir = null) {
   refStore();
   const p = JSON.parse(readFileSync(HP5_OFF_PATH, 'utf8'));
   mutate(p);
   refN += 1;
-  const path = join(dir, `host-policy-ref-${refN}.json`);
-  writeFileSync(path, JSON.stringify(p, null, 2));
+  const path = dir ? join(dir, `host-policy-ref-${refN}.json`) : archivedPath(REF_STORE, `host-policy-ref-${refN}.json`);
+  writeFileSync(path, policyJson(p));
   return path;
 }
 const withLine = (id, line, dir) => refPolicy((p) => { profileOf(p, id).evidence.push(line); }, dir);
@@ -3822,8 +6342,7 @@ test('E1 (F1): a reference whose path leaves the policy file\'s directory is ref
 
 test('E7 (F1): rate prints no typed evidence to paste when the outcome store (--trace) is outside the policy file\'s directory, and says why; the stats file carries no references', () => {
   const root = tmp();
-  const policyPath = join(root, 'pol', 'host-policy.json');
-  mkdirSync(dirname(policyPath));
+  const policyPath = archivedPath(join(root, 'pol'));
   writeFileSync(policyPath, readFileSync(TIERED_PATH));
   const q = join(root, 'forge', 'trace');
   const pol = loadPolicy(policyPath);
@@ -3835,7 +6354,7 @@ test('E7 (F1): rate prints no typed evidence to paste when the outcome store (--
   }
   const r = cli(['rate', '--trace', q, '--now', LATE, '--policy', policyPath]);
   assert.equal(r.code, 0, r.stderr);
-  const want = `PROPOSAL qualify cc-haiku-high for fix@T2: 3 accepted while unqualified (host deviations: q-1, q-2, q-3); not applied — the lead ratifies by editing host-policy.json; no typed evidence to paste: the outcome store ${q} is outside the policy file's directory ${dirname(policyPath)}, and a reference cannot leave it (E1)`;
+  const want = `PROPOSAL qualify cc-haiku-high for fix@T2: 3 accepted while unqualified (host deviations: q-1, q-2, q-3); not applied — the lead ratifies by editing host-policy.json; no typed evidence to paste: the outcome store ${q} is outside the policy file's directory ${join(root, 'pol')}, and a reference cannot leave it (E1)`;
   assert.ok(r.stdout.split('\n').includes(want), r.stdout);
   assert.doesNotMatch(r.stdout, /\.\.\/forge/);
   const doc = JSON.parse(readFileSync(join(q, 'qualification-stats.json'), 'utf8'));
@@ -4054,8 +6573,8 @@ test('host-policy-6: every calibration-derived entry is supported by its own PAS
   const beside = (mutate) => {
     const p = JSON.parse(readFileSync(HP6_OFF_PATH, 'utf8'));
     mutate(p);
-    const path = join(LIVE_OFF_DIR, `host-policy-hp6-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp6-${refN += 1}.json`);
+    writeFileSync(path, policyJson(p));
     return path;
   };
   assert.ok(loadPolicy(HP6_OFF_PATH));
@@ -4175,7 +6694,7 @@ test('E7: decide, dispatch, outcome, status, rate and usage all validate the pol
 test('E7: a qualify proposal ends with the typed reference lines the lead would paste - the decision\'s tier when it declares one, bare when it does not - and pasted, they resolve and the proposal is gone', () => {
   // tiered: the three hand-recorded T2 fixes on cc-haiku-high of the tiers D7 test, in a layout with the policy beside trace/
   const dir = tmp();
-  const policyPath = join(dir, 'host-policy.json');
+  const policyPath = archivedPath(dir);
   writeFileSync(policyPath, readFileSync(TIERED_PATH));
   const q = join(dir, 'trace');
   const pol = loadPolicy(policyPath);
@@ -4587,8 +7106,8 @@ test('G3: the grade entry form is unchanged - a policy may cite calibration-5: b
     const pr = profileOf(p, 'cc-haiku-high');
     pr.evidence.push(...entries);
     pr['qualified-for'].push(qual);
-    const path = join(LIVE_OFF_DIR, `host-policy-g3-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-g3-${refN += 1}.json`);
+    writeFileSync(path, policyJson(p));
     return path;
   };
   assert.ok(loadPolicy(with_(['calibration-5: build-core PASS (n=1)'], 'build-core')));
@@ -4611,8 +7130,8 @@ test('README (G6): the head says the adapter is live in Holdshort hosts/claude-c
     'MoonAliza is the subject of the host packs, which read it from a clone; the adapter does not run there.'
   ]) assert.ok(head.includes(s), `the head paragraph lacks: ${s}`);
   assert.ok(!/MoonAliza build process/.test(readme.split('\n')[0]), 'the title no longer names MoonAliza as the host');
-  // the file table: the current revision (host-policy-8 since its ratification) and the revision-7 fixture row with its digest
-  assert.ok(readme.includes('Current revision: `host-policy-9`'));
+  // the file table: the current revision (host-policy-10 since its ratification) and the revision-6 fixture row with its digest
+  assert.ok(readme.includes('Current revision: `host-policy-10`'));
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-6.json` |'));
   assert.ok(row, 'the fixture row');
   assert.ok(row.includes(`(sha256 \`${HP6_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
@@ -4770,7 +7289,7 @@ test('host-policy-8 amendment A1 (the owner\'s decision of 2026-11-30): cc-opus-
   // nothing else in the profile, or the policy, changes (the digest above); the line validates and is prose
   assert.equal(loadPolicy(HP8_POLICY_PATH)['policy-revision'], 'host-policy-8');
   // rate: the proposal is gone on the amended policy, and the ratified bytes still print it
-  const ratifiedPath = join(LIVE_OFF_DIR, 'host-policy-8-ratified.json');
+  const ratifiedPath = archivedPath(LIVE_OFF_DIR, 'host-policy-8-ratified.json');
   writeFileSync(ratifiedPath, ratified);
   const before = rate({ traceDir: committedTrace(), policyPath: ratifiedPath, now: NOW });
   assert.deepEqual(before.text.split('\n').filter((l) => l.startsWith('PROPOSAL')), [SR_PACK_4A_PROPOSAL]);
@@ -4841,8 +7360,8 @@ test('host-policy-8 (H3): the qualified-for changes are exactly the normal- and 
     // and the validator needs it: without the grade entry the entry is refused (E2)
     const p = JSON.parse(readFileSync(HP8_OFF_PATH, 'utf8'));
     profileOf(p, id).evidence = profileOf(p, id).evidence.filter((e) => e !== `calibration-${n}: ${entry} PASS (n=1)`);
-    const path = join(LIVE_OFF_DIR, `host-policy-hp8-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp8-${refN += 1}.json`);
+    writeFileSync(path, policyJson(p));
     exit2(() => loadPolicy(path), unsupported(id, entry, entry, 'T1'));
   }
   // withheld: each high-risk (category, tier) run 4 graded holds one pass for the profile, and the profile does not hold
@@ -4896,8 +7415,8 @@ test('host-policy-8 routing: build-tests, research-collect and docs-mechanical d
   const live = loadPolicy(HP8_OFF_PATH);
   const hp7 = loadPolicy(HP7_OFF_PATH);
   // the ratified revision 8 (before A1), feature-off, beside the store copy as the live derivative is
-  const hp8rPath = join(LIVE_OFF_DIR, 'host-policy-8-ratified-off.json');
-  writeFileSync(hp8rPath, featureOff(JSON.parse(unamendA1(readFileSync(HP8_POLICY_PATH, 'utf8')))));
+  const hp8rPath = archivedPath(LIVE_OFF_DIR, 'host-policy-8-ratified-off.json');
+  writeFileSync(hp8rPath, policyJson(JSON.parse(featureOff(JSON.parse(unamendA1(readFileSync(HP8_POLICY_PATH, 'utf8')))))));
   const hp8r = loadPolicy(hp8rPath);
   const decideOnP = (policy, category, over) => computeDecision(reqFor(policy, category, over), policy, []);
   const pick = (d) => [d.route, d.profile, d['review-profile'], d['difficulty-tier'], d['all-in-bound-usd']];
@@ -5153,7 +7672,7 @@ test('fixture (I1): trace/policies/host-policy-8.json is the live policy as the 
 });
 
 test('host-policy-9 (I1-I6): revision 8 plus "policy-revision": "host-policy-9", one price row and the four fable profiles; every other field and profile is revision 8\'s, keys in revision 8\'s order', () => {
-  const raw = JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  const raw = JSON.parse(readFileSync(HP9_POLICY_PATH, 'utf8'));
   assert.equal(raw['policy-revision'], 'host-policy-9');
   assert.deepEqual(Object.keys(raw), Object.keys(HP8_POLICY));
   for (const k of Object.keys(raw)) {
@@ -5178,11 +7697,11 @@ test('host-policy-9 (I1-I6): revision 8 plus "policy-revision": "host-policy-9",
   assert.deepEqual(fields('cc-fable-xhigh'), ['claude-fable-5-2', profileOf(HP8_POLICY, 'cc-fable-xhigh')['qualified-for'].filter((e) => e !== 'review@T3'), '2026-10-18', 340000, '2027-01-15']);
   for (const id of ['cc-fable-medium', 'cc-fable-high', 'cc-fable-max']) assert.equal(profileOf(raw, id).reviewer, 'host-declared (lead) from calibration-4, calibration-9 and calibration-10 grades (claude-fable-5-2)', id);
   assert.equal(profileOf(raw, 'cc-fable-xhigh').reviewer, profileOf(HP8_POLICY, 'cc-fable-xhigh').reviewer);
-  assert.equal(loadPolicy(COMMITTED_POLICY_PATH)['policy-revision'], 'host-policy-9');
+  assert.equal(loadPolicy(HP9_POLICY_PATH)['policy-revision'], 'host-policy-9');
 });
 
 test('host-policy-9 (I2): no 5-1 line is left typed - every line a fable profile held under revision 8 is kept under "5-1 history: " (the hold line as written), xhigh\'s @T3 lines reworded as host-declared on 5-2; no calibration-1..3 grade and no outcome reference stays readable', () => {
-  const live = COMMITTED_POLICY;
+  const live = HP9_POLICY;
   for (const id of FABLE_IDS) {
     const before = profileOf(HP8_POLICY, id).evidence;
     const after = profileOf(live, id).evidence;
@@ -5204,7 +7723,7 @@ test('host-policy-9 (I2): no 5-1 line is left typed - every line a fable profile
 });
 
 test('host-policy-9 (I2): every 5-2 grade entry matches the trace - per fable profile the run-id and grade entries of calibration-4, -9 and -10 in run order, every cell\'s model claude-fable-5-2; review FAIL in calibration-10 for all four', () => {
-  const live = COMMITTED_POLICY;
+  const live = HP9_POLICY;
   for (const id of FABLE_IDS) {
     const pr = profileOf(live, id);
     const key = id.replace(/^cc-/, '');
@@ -5233,17 +7752,17 @@ test('host-policy-9 (I2): every 5-2 grade entry matches the trace - per fable pr
 
 test('host-policy-9 (I3): medium\'s and high\'s qualified-for fail validation without their 5-2 calibration lines (and pass with them); review is held by no fable profile; max holds nothing', () => {
   for (const id of ['cc-fable-medium', 'cc-fable-high']) {
-    const p = JSON.parse(readFileSync(LIVE_OFF_PATH, 'utf8'));
+    const p = JSON.parse(readFileSync(HP9_OFF_PATH, 'utf8'));
     profileOf(p, id).evidence = profileOf(p, id).evidence.filter((e) => !fiveTwoLine(e));
-    const path = join(LIVE_OFF_DIR, `host-policy-hp9-${refN += 1}.json`);
-    writeFileSync(path, JSON.stringify(p, null, 2));
+    const path = archivedPath(LIVE_OFF_DIR, `host-policy-hp9-${refN += 1}.json`);
+    writeFileSync(path, policyJson(p));
     exit2(() => loadPolicy(path), unsupported(id, 'fix', 'fix', 'T1'));
     // without only calibration-9's or only calibration-10's lines the entry still validates (the validator counts no
     // passes; the two-pass rule is the lead's), so the pin is on the 5-2 lines as a whole
-    for (const fix of ['fix', 'pin-tests']) assert.ok(profileOf(COMMITTED_POLICY, id).evidence.some((e) => new RegExp(`^calibration-(9|10): ${fix} PASS`).test(e)), `${id} ${fix}`);
+    for (const fix of ['fix', 'pin-tests']) assert.ok(profileOf(HP9_POLICY, id).evidence.some((e) => new RegExp(`^calibration-(9|10): ${fix} PASS`).test(e)), `${id} ${fix}`);
   }
-  assert.ok(FABLE_IDS.every((id) => !profileOf(COMMITTED_POLICY, id)['qualified-for'].some((e) => e.split('@')[0] === 'review')));
-  assert.deepEqual(profileOf(COMMITTED_POLICY, 'cc-fable-max')['qualified-for'], []);
+  assert.ok(FABLE_IDS.every((id) => !profileOf(HP9_POLICY, id)['qualified-for'].some((e) => e.split('@')[0] === 'review')));
+  assert.deepEqual(profileOf(HP9_POLICY, 'cc-fable-max')['qualified-for'], []);
   // the two passes are on two tasks: the shared pack (calibration-9) and moonaliza-t1-u1-wire (calibration-10)
   const pack = (n) => JSON.parse(readFileSync(join(HERE, '..', '..', 'docs', 'evidence', '2026-11-30', `claude-code-calibration-${n}`, 'protocol.json'), 'utf8')).subject_pack;
   assert.notDeepEqual(pack(9), pack(10));
@@ -5253,7 +7772,7 @@ test('host-policy-9 (I3): medium\'s and high\'s qualified-for fail validation wi
 test('host-policy-9 (I5): headroom-tested is the largest completed 5-2 cell graded PASS, rounded up to the next thousand - lowered for medium, high and xhigh (a lead decision), max set from its passing review, not its FAIL-graded 519281-token one', () => {
   for (const [id, [figure, tokens]] of Object.entries(HP9_HEADROOM)) {
     const key = id.replace(/^cc-/, '');
-    assert.equal(profileOf(COMMITTED_POLICY, id)['headroom-tested'], figure, id);
+    assert.equal(profileOf(HP9_POLICY, id)['headroom-tested'], figure, id);
     assert.equal(Math.ceil(tokens / 1000) * 1000, figure, id);
     const cells = [];
     for (const r of FABLE_RUNS) {
@@ -5269,11 +7788,11 @@ test('host-policy-9 (I5): headroom-tested is the largest completed 5-2 cell grad
     assert.equal(Math.max(...cells.filter((c) => c.pass).map((c) => c.tokens)), tokens, `${id}: the largest passing cell`);
   }
   assert.equal(runObs(10)['fable-max'].usage.review.tokens, 519281);
-  for (const id of ['cc-fable-medium', 'cc-fable-high', 'cc-fable-xhigh']) assert.ok(profileOf(COMMITTED_POLICY, id)['headroom-tested'] < profileOf(HP8_POLICY, id)['headroom-tested'], `${id}: lowered`);
+  for (const id of ['cc-fable-medium', 'cc-fable-high', 'cc-fable-xhigh']) assert.ok(profileOf(HP9_POLICY, id)['headroom-tested'] < profileOf(HP8_POLICY, id)['headroom-tested'], `${id}: lowered`);
 });
 
 test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable for fix and pin-tests; cc-fable-max stays held (Gate 2 and dispatch refuse it, deviation included); review naming fable candidates blocks with "not qualified for review"', () => {
-  const live = loadPolicy(LIVE_OFF_PATH);
+  const live = loadPolicy(HP9_OFF_PATH);
   for (const id of ['cc-fable-medium', 'cc-fable-high']) {
     const d = computeDecision(reqFor(live, 'pin-tests', { candidates: [id], difficultyTier: 'T1' }), live, []);
     assert.deepEqual([d.route, d.profile], ['delegate', id], id);
@@ -5290,14 +7809,14 @@ test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable 
   assert.match(m.candidates['cc-fable-max'].reason, /missing or stale capability fingerprint \(qualified-at null\)/);
   const trace = tmp();
   writeFileSync(join(trace, 'usage.jsonl'), '');
-  assert.equal(cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-max', difficultyTier: 'T1' })), '--trace', trace, '--policy', LIVE_OFF_PATH]).code, 0);
+  assert.equal(cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-max', difficultyTier: 'T1' })), '--trace', trace, '--policy', HP9_OFF_PATH]).code, 0);
   const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
-  const dv = cli(['dispatch', 'hp9-max', 'cc-fable-max', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--deviation', 'held profile', '--policy', LIVE_OFF_PATH]);
+  const dv = cli(['dispatch', 'hp9-max', 'cc-fable-max', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--deviation', 'held profile', '--policy', HP9_OFF_PATH]);
   assert.equal(dv.code, 3, dv.stdout);
   assert.match(dv.stderr, /gate 2: missing or stale capability fingerprint \(qualified-at null\)/);
   assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger);
   // the identity tuple names 5-2, and the bound is priced at 5-2's $40 output rate (120000 tokens: $4.80)
-  const r = cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-high', candidates: ['cc-fable-high'], difficultyTier: 'T1' })), '--trace', tmp(), '--policy', LIVE_OFF_PATH]);
+  const r = cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-high', candidates: ['cc-fable-high'], difficultyTier: 'T1' })), '--trace', tmp(), '--policy', HP9_OFF_PATH]);
   assert.equal(r.code, 0, r.stderr);
   assert.ok(r.stdout.includes(`Profile:           (cc-fable-high, ${live.harness.id}, anthropic, claude-fable-5-2, high, workflow-subagent/structured-output@1)`), r.stdout);
   assert.ok(r.stdout.includes('(work $4.80 + review $0.00 + brief overhead $0.80)'), r.stdout);
@@ -5305,7 +7824,7 @@ test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable 
 
 test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every category, tier and undeclared, every breakpoint; default candidates, the fable profiles alone and each alone) moves only the bounds (delegate $0.20 lower, direct $10 per Mtok of work lower: the lead\'s 5-2 price), small reviews off the direct route, and pin-tests@T1 restricted to fable candidates', () => {
   const hp8 = loadPolicy(HP8_OFF_PATH);
-  const live = loadPolicy(LIVE_OFF_PATH);
+  const live = loadPolicy(HP9_OFF_PATH);
   const outcome = (policy, category, over) => { try { return computeDecision(reqFor(policy, category, over), policy, []); } catch (e) { return { threw: e.message }; } };
   const marks = new Set([15000, ...[hp8, live].flatMap((p) => p.profiles.map((x) => x['headroom-tested'])), ...Object.values(live.categories).map((c) => c['median-tokens'])]);
   const sorted = [...marks].sort((a, b) => a - b);
@@ -5374,7 +7893,7 @@ test('host-policy-9 routing: a sweep of revision 8 against revision 9 (every cat
   assert.deepEqual([...kinds].sort(), ['blocked', 'delegate', 'direct'], 'every route kind the sweep met is checked');
   assert.ok(compared > 15000, `${compared} requests swept`);
   // the CLI records the revision
-  const decided = cliDecide(reqFor(live, 'fix', { taskId: 'hp9-fix', difficultyTier: 'T1' }), LIVE_OFF_PATH);
+  const decided = cliDecide(reqFor(live, 'fix', { taskId: 'hp9-fix', difficultyTier: 'T1' }), HP9_OFF_PATH);
   assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], ['host-policy-9', 'delegate', 'cc-haiku-high']);
 });
 
@@ -5399,13 +7918,13 @@ test('host-policy-9: rate on the committed trace prints the 5-2 cells under the 
 
 test('README: the host-policy-9 qualification table matches the live policy row for row (15 rows), qualified-for in policy order, headroom, the 5-2 grades', () => {
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
-  const start = readme.indexOf('### The table (host-policy-9, the live policy)');
+  const start = readme.indexOf('### The table (host-policy-9, the live policy\'s profiles)');
   assert.ok(start >= 0 && start < readme.indexOf('### The table (host-policy-8'), 'the table, before revision 8\'s');
   const section = readme.slice(start, readme.indexOf('\n#', start + 1));
   const rows = section.split('\n').filter((l) => /^\| `cc-/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
-  assert.deepEqual(rows.map((r) => r[0]), COMMITTED_POLICY.profiles.map((p) => `\`${p.id}\``));
+  assert.deepEqual(rows.map((r) => r[0]), HP9_POLICY.profiles.map((p) => `\`${p.id}\``));
   const grade = (p, run, cat) => (p.evidence.find((e) => e.startsWith(`calibration-${run}: ${cat} `)) ?? '').split(' ')[2] || '-';
-  for (const p of COMMITTED_POLICY.profiles) {
+  for (const p of HP9_POLICY.profiles) {
     const [, , qual, headroom, c4, t1, pin, fix, review] = rows.find((r) => r[0] === `\`${p.id}\``);
     assert.equal(qual, p['qualified-for'].join(', ') || 'none', `${p.id} qualified-for`);
     assert.equal(headroom, `${p['headroom-tested'] / 1000}k`, `${p.id} headroom-tested`);
@@ -5435,12 +7954,12 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
   for (const [id, [figure, tokens]] of Object.entries(HP9_HEADROOM)) assert.ok(flat.includes(`${figure}`) && flat.includes(`${tokens}`), id);
   const decided = (category, over, i) => {
-    const r = cli(['decide', writeJson(reqFor(COMMITTED_POLICY, category, { taskId: `readme9-${i}`, ...over })), '--trace', tmp(), '--policy', LIVE_OFF_PATH]);
+    const r = cli(['decide', writeJson(reqFor(HP9_POLICY, category, { taskId: `readme9-${i}`, ...over })), '--trace', tmp(), '--policy', HP9_OFF_PATH]);
     assert.equal(r.code, 0, r.stderr);
     const out = r.stdout.split('\n');
     const pickLine = (k) => out.find((l) => l.startsWith(`${k}:`));
     const profile = pickLine('Profile');
-    const pr = COMMITTED_POLICY.profiles.find((p) => profile.includes(`(${p.id},`));
+    const pr = HP9_POLICY.profiles.find((p) => profile.includes(`(${p.id},`));
     return [pickLine('Difficulty'), pickLine('DifficultyTier'), pickLine('Route'), pr ? profile.replace(pr.model, '<model>') : profile, pickLine('Reservations')].join('\n');
   };
   for (const [i, [category, over]] of [['review', { difficultyTier: 'T1', estimatedTokens: 10000 }], ['pin-tests', { difficultyTier: 'T1', candidates: ['cc-fable-medium', 'cc-fable-high', 'cc-fable-max'] }]].entries()) {
@@ -5456,18 +7975,229 @@ test('README: Fable re-bind on claude-fable-5-2 (host-policy-9) - the runs, 5-1 
   assert.ok(!/every (all-in )?bound (is|falls|is \$0\.20)|lowers every all-in bound/.test(`${flat} ${findings9}`), 'no claim that every bound falls by $0.20');
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-8.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP8_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited'), row);
-  assert.ok(readme.split('\n').find((l) => l.startsWith('| `host-policy.json` |')).includes('Current revision: `host-policy-9`'));
+  assert.ok(readme.split('\n').find((l) => l.startsWith('| `host-policy.json` |')).includes('since `host-policy-9` the four fable profiles'));
   // GPT review of #158: the qualification table's intro states each profile's reviewer and qualified-at as a table checked
   // against the live policy, and says what earlier revisions gave only in the past tense
   const introStart = readme.indexOf('## Qualification table');
   const introText = readme.slice(introStart, readme.indexOf('### Qualification rules'));
   const reviewerRows = introText.split('\n').filter((l) => /^\| `host-declared/.test(l)).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
   const byReviewer = new Map();
-  for (const p of COMMITTED_POLICY.profiles) (byReviewer.get(p.reviewer) ?? byReviewer.set(p.reviewer, []).get(p.reviewer)).push(`\`${p.id}\` (${p['qualified-at'] ?? 'null'})`);
+  for (const p of HP9_POLICY.profiles) (byReviewer.get(p.reviewer) ?? byReviewer.set(p.reviewer, []).get(p.reviewer)).push(`\`${p.id}\` (${p['qualified-at'] ?? 'null'})`);
   assert.deepEqual(reviewerRows, [...byReviewer].map(([r, ids]) => [`\`${r}\``, ids.join(', ')]), 'one row per reviewer, every profile once, with its qualified-at');
   const intro = introText.replace(/\s+/g, ' ');
   assert.ok(!/ (carry|keep) (the reviewer )?`host-declared/.test(intro) && !/(keep|carry) their production qualifications/.test(intro), 'no present-tense reviewer or qualification claim outside the table');
   assert.ok(intro.includes("That superseded `cc-fable-high`'s 5-1 production qualifications") && intro.includes('the earlier reviewers of `cc-fable-max`, `cc-fable-high` and `cc-fable-medium`'), 'the host-policy-9 sentence');
   const rulesFlat = readme.slice(readme.indexOf('### Qualification rules'), readme.indexOf('### How calibration run 2 was applied')).replace(/\s+/g, ' ');
   assert.ok(!rulesFlat.includes('`cc-fable-high` keep their production qualifications'), 'the run-1 narrative is past tense');
+});
+
+// ---------------------------------------------------------------------------------------------
+// host-policy-10: Gate 3 verification contracts (README 'Verification contracts (host-policy-10)'). Revision 9 frozen as
+// trace/policies/host-policy-9.json; revision 10 adds the verification-contracts block and changes nothing else
+// ---------------------------------------------------------------------------------------------
+const HP9_SHA256 = '82f58ce602bb09ea6ce05494fa660df4883607015e5540719dba390561eb6a3d';
+// the draft the owner ratifies: a command contract per name with a clear command, a review contract per review name
+const HP10_TESTS = [['npx', 'vitest', 'run'], ['node', '--test'], ['python3', '-m', 'unittest']];
+// a unit's test run names its test files (operands, no option: a name filter, --test-only or --passWithNoTests could run
+// none); the full suite is the runner alone, nothing after it (GPT review of #193, finding 4)
+// (break test of #193: `python3 -m unittest discover` is the runner alone, so discover is no operand for it)
+const hp10Tests = (expect, extra = 'one-or-more-operands') => ({ kind: 'command', 'any-of': HP10_TESTS.map((argv) => ({ argv, expect, 'extra-args': extra, ...(extra !== 'none' && argv.includes('unittest') ? { 'not-operands': ['discover'] } : {}) })) });
+const HP10_CONTRACTS = {
+  typecheck: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'typecheck'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['node', '--check'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }, { argv: ['python3', '-m', 'py_compile'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }] },
+  lint: { kind: 'command', 'any-of': [{ argv: ['npm', 'run', 'lint'], expect: 'exit 0', 'extra-args': 'none' }, { argv: ['npx', 'eslint'], expect: 'exit 0', 'extra-args': 'one-or-more-operands' }, { argv: ['python3', 'tools/check_secrets.py'], expect: 'exit 0', 'extra-args': 'none' }] },
+  'unit tests red-first': hp10Tests('red before the change, exit 0 after'),
+  'the new tests green, guard-removal proofs': hp10Tests('exit 0; each guard removal turns a new test red'),
+  'full-suite comparison vs baseline': { kind: 'command', 'any-of': [{ argv: ['python3', 'tools/run_regression.py'], expect: 'REGRESSION GATE: all checks PASS', 'extra-args': 'none' }, ...hp10Tests('no test that passed on the baseline fails', 'none')['any-of']] },
+  'refute-first review': { kind: 'review' },
+  'red-first pin per finding': hp10Tests('each new test red before its fix, exit 0 after'),
+  'fresh re-review': { kind: 'review' },
+  'the new tests green': hp10Tests('exit 0'),
+  'guard-removal proof': hp10Tests('each guard removal turns a new test red')
+};
+// the names that are not commands: no contract, so their categories block at Gate 3 until the owner defines one
+const HP10_UNCONTRACTED = ['findings carry reproductions; proofs re-run', 'preflight PASS', 'handoff 0', 'refute-first verifier', 'lead reads the diff', 'the lead reads the diff'];
+const HP10_BLOCKED = ['review', 'research-collect', 'docs-mechanical', 'pin-tests'];
+const noContract = (category) => `verification prerequisite missing: ${HP9_POLICY.categories[category].verification.filter((n) => HP10_UNCONTRACTED.includes(n)).map((n) => `${n} (no verification contract in the policy)`).join(', ')} (blocked before start)`;
+
+test('fixture (host-policy-10): trace/policies/host-policy-9.json is the live policy as host-policy-10 started from it (sha256 82f58ce6...); it has no contracts, so as a frozen copy it keeps the archived text rule', () => {
+  assert.ok(existsSync(HP9_POLICY_PATH), 'the host-policy-9 fixture exists');
+  const bytes = readFileSync(HP9_POLICY_PATH);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), HP9_SHA256);
+  const raw = JSON.parse(bytes);
+  assert.equal(raw['policy-revision'], 'host-policy-9');
+  assert.equal(raw['verification-contracts'], undefined);
+  assert.equal(loadPolicy(HP9_POLICY_PATH)['policy-revision'], 'host-policy-9');
+  // the text rule: the stored build request's prose checks pass Gate 3 on the copy (its candidates fail later or not at all)
+  const d = computeDecision(STORED_BUILD.request, loadPolicy(HP9_OFF_PATH), []);
+  assert.ok(Object.values(d.candidates).every((c) => !/^verification prerequisite missing/.test(c.reason ?? '')), JSON.stringify(d.candidates));
+});
+
+test('host-policy-10: revision 9 plus "policy-revision": "host-policy-10" and the verification-contracts block after categories; every other field is revision 9\'s, keys in revision 9\'s order', () => {
+  const raw = JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  assert.equal(raw['policy-revision'], 'host-policy-10');
+  const keys9 = Object.keys(HP9_POLICY);
+  assert.deepEqual(Object.keys(raw), [...keys9.slice(0, keys9.indexOf('categories') + 1), 'verification-contracts', ...keys9.slice(keys9.indexOf('categories') + 1)]);
+  for (const k of keys9) if (k !== 'policy-revision') assert.deepEqual(raw[k], HP9_POLICY[k], k);
+  assert.deepEqual(raw['verification-contracts'], HP10_CONTRACTS);
+  // every verification name a category lists has a contract or is one of the six that are not commands
+  const names = [...new Set(Object.values(raw.categories).flatMap((c) => c.verification))];
+  assert.deepEqual(names.filter((n) => !Object.hasOwn(HP10_CONTRACTS, n)).sort(), [...HP10_UNCONTRACTED].sort());
+  assert.deepEqual(Object.keys(raw.categories).filter((c) => raw.categories[c].verification.some((n) => !Object.hasOwn(HP10_CONTRACTS, n))), HP10_BLOCKED);
+  const live = loadPolicy(COMMITTED_POLICY_PATH);
+  assert.equal(live['policy-revision'], 'host-policy-10');
+  assert.equal(computeDecision(STORED_BUILD.request, live, []).route, 'blocked', 'the live policy is strict: not a frozen copy');
+});
+
+test('host-policy-10 routing: a sweep of revision 9 against revision 10 (every category, tier and undeclared, every breakpoint; default candidates and each profile alone) - with checks satisfying the contracts, build-core, build-ui, build-tests and fix decide exactly as under revision 9; review, research-collect, docs-mechanical and pin-tests block at Gate 3 on their uncontracted names; prose checks alone block every category', () => {
+  const hp9 = loadPolicy(HP9_OFF_PATH);
+  const live = loadPolicy(LIVE_OFF_PATH);
+  const outcome = (policy, request) => { try { return computeDecision(request, policy, []); } catch (e) { return { threw: e.message }; } };
+  const marks = new Set([15000, ...live.profiles.map((x) => x['headroom-tested']), ...Object.values(live.categories).map((c) => c['median-tokens'])]);
+  const sorted = [...marks].sort((a, b) => a - b);
+  const sizes = new Set([1000, sorted.at(-1) + 1000]);
+  sorted.forEach((m, i) => { for (const t of [m - 1, m, m + 1]) sizes.add(t); if (i) sizes.add(Math.floor((sorted[i - 1] + m) / 2)); });
+  const sets = { default: {}, ...Object.fromEntries(live.profiles.map((p) => [p.id, { candidates: [p.id] }])) };
+  const routes = new Set();
+  let compared = 0;
+  for (const [name, set] of Object.entries(sets)) {
+    for (const category of Object.keys(live.categories)) {
+      for (const tier of [undefined, 'T1', 'T2', 'T3']) {
+        for (const t of sizes) {
+          const over = { ...set, estimatedTokens: t, ...(tier ? { difficultyTier: tier } : {}) };
+          const prose = reqFor(live, category, over);
+          const both = { ...prose, acceptanceChecks: [...prose.acceptanceChecks, ...contractChecks(live, category)] };
+          const [a, b] = [outcome(hp9, both), outcome(live, both)];
+          const where = `${name} ${category} ${tier ?? 'undeclared'} ${t}`;
+          compared += 1;
+          if (!HP10_BLOCKED.includes(category)) {
+            assert.deepEqual(b, a, where);
+            routes.add(`${category} ${a.route}`);
+          } else {
+            assert.equal(b.route, 'blocked', where);
+            for (const [id, ca] of Object.entries(a.candidates ?? {})) {
+              const cb = b.candidates[id];
+              if (!ca.eligible && ca['first-failing-gate'] <= 2) assert.deepEqual(cb, ca, `${where} ${id}: Gates 1-2 unchanged`);
+              else assert.deepEqual([cb.eligible, cb['first-failing-gate'], cb.reason], [false, 3, noContract(category)], `${where} ${id}`);
+            }
+          }
+          // the revision-9 prose checks alone satisfy no command contract
+          if (!HP10_BLOCKED.includes(category)) {
+            const p = outcome(live, prose);
+            assert.equal(p.route, 'blocked', `${where}: prose checks`);
+            assert.ok(Object.values(p.candidates).every((c) => !c.eligible && c['first-failing-gate'] <= 3), `${where}: prose checks`);
+          }
+        }
+      }
+    }
+  }
+  // every route kind each contracted category reaches under revision 9 is met (build-core has no delegate: no profile holds it)
+  assert.deepEqual([...routes].sort(), ['build-core blocked', 'build-core direct', 'build-tests blocked', 'build-tests delegate', 'build-tests direct', 'build-ui blocked', 'build-ui delegate', 'build-ui direct', 'fix blocked', 'fix delegate', 'fix direct']);
+  assert.ok(compared > 10000, `${compared} requests swept`);
+  // the stored build request as written: Gate 3 names each command contract it misses, with every alternative
+  const stored = computeDecision(STORED_BUILD.request, live, []);
+  const missing = (n) => missingText(n, HP10_CONTRACTS[n]);
+  assert.equal(stored.candidates['cc-opus-high'].reason, `verification prerequisite missing: ${['typecheck', 'lint', 'unit tests red-first', 'full-suite comparison vs baseline'].map(missing).join(', ')} (blocked before start)`);
+  // the CLI records the revision
+  const decided = cliDecide({ ...reqFor(live, 'fix', { taskId: 'hp10-fix', difficultyTier: 'T1' }), acceptanceChecks: contractChecks(live, 'fix') }, LIVE_OFF_PATH);
+  assert.deepEqual([decided.bindings['policy-revision'], decided.decision.route, decided.decision.profile], ['host-policy-10', 'delegate', 'cc-haiku-high']);
+});
+
+test('host-policy-10 contracts: what satisfies them - a plain argv starting with an alternative and its exact expect; a shell operator, a wrapper, another expect or the name in prose does not', () => {
+  const live = loadPolicy(LIVE_OFF_PATH);
+  const rest = contractChecks(live, 'fix').slice(1);   // fix: red-first pin per finding, full-suite comparison vs baseline
+  const pin = (check) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [check, ...rest] }), live, []).route;
+  const expect = 'each new test red before its fix, exit 0 after';
+  for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'", 'python3 -m unittest tests.test_discover', 'npx vitest run discover', "node --test 'a(b).test.mjs'"]) {
+    assert.equal(pin({ command, expect }), 'delegate', command);
+  }
+  for (const [command, e] of [
+    ['echo node --test', expect], ['node --test || true', expect], ['node --test; true', expect], ['node --test > /dev/null', expect],
+    ['NODE_OPTIONS=x node --test', expect], ['npx node --test', expect], ['node --check', expect], ['node  --test-only', expect],
+    ['node --test $(ls)', expect], ['red-first pin per finding', expect], ['node --test', 'exit 0'], ['node --test', `${expect} `],
+    // GPT review of #193, finding 4: an option that narrows or empties the run
+    ["node --test --test-name-pattern='^NEVER_MATCH$'", expect], ['node --test --test-only a.test.mjs', expect], ['npx vitest run -t never', expect],
+    ['npx vitest run --passWithNoTests', expect], ['python3 -m unittest -k never', expect], ['node --test a.test.mjs --test-skip-pattern=x', expect],
+    // a new test is named: the runner alone runs whatever it discovers, and node --test in a folder with no test file exits 0
+    ['node --test', expect], ['npx vitest run', expect], ['python3 -m unittest', expect], ["node --test ''", expect],
+    // break test of #193 (H8): a quoted pattern is no file - node --test expands it itself, and one that matches nothing
+    // runs no test and exits 0
+    ["node --test 'nomatch-*.test.mjs'", expect], ["node --test 'a?.test.mjs'", expect], ["node --test '[ab].test.mjs'", expect],
+    ["npx vitest run 'x{a,b}.test.ts'", expect], ['node --test a.test.mjs b\\*.test.mjs', expect],
+    // second break test of #193 (H1): an extglob is a pattern too, and node --test '@(x).test.mjs' runs nothing, exit 0
+    ["node --test '@(x).test.mjs'", expect], ["node --test '+(x).test.mjs'", expect], ["node --test '!(x).test.mjs'", expect],
+    // and `python3 -m unittest discover` is the runner alone, in any letter case, with or without its folder
+    ['python3 -m unittest discover', expect], ['python3 -m unittest Discover', expect], ['python3 -m unittest discover tests', expect], ['python3 -m unittest tests.test_a DISCOVER', expect]
+  ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
+  // the full suite is the runner with nothing after it
+  const [pinCheck, suite] = contractChecks(live, 'fix');
+  const full = (command, e = suite.expect) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [pinCheck, { command, expect: e }] }), live, []).route;
+  assert.deepEqual([full('python3 tools/run_regression.py'), full('npx vitest run', 'no test that passed on the baseline fails'), full('node --test', 'no test that passed on the baseline fails')], ['delegate', 'delegate', 'delegate']);
+  for (const [command, e] of [['python3 tools/run_regression.py --only x', suite.expect], ['npx vitest run tests/a.test.ts', 'no test that passed on the baseline fails'], ['node --test a.test.mjs', 'no test that passed on the baseline fails']]) {
+    assert.equal(full(command, e), 'blocked', command);
+  }
+  // typecheck and lint by script: the script alone (npm run typecheck --if-present exits 0 when there is no script)
+  const build = contractChecks(live, 'build-ui');
+  const tcLive = (command) => computeDecision(req({ category: 'build-ui', acceptanceChecks: [{ command, expect: 'exit 0' }, ...build.slice(1)] }), live, []);
+  assert.equal(tcLive('npm run typecheck').route, 'delegate');
+  assert.equal(tcLive('npm run typecheck --if-present').route, 'blocked');
+  assert.equal(tcLive('node --check --eval 1').route, 'blocked');
+  // a file checker with no file checks nothing (node --check alone exits 0): node --check, python3 -m py_compile and npx
+  // eslint need an operand
+  for (const c of ['node --check hosts/claude-code/route.mjs', 'python3 -m py_compile tools/check_secrets.py', 'node --check a.mjs b.mjs']) assert.equal(tcLive(c).route, 'delegate', c);
+  for (const c of ['node --check', 'python3 -m py_compile', 'node --check -']) assert.equal(tcLive(c).route, 'blocked', c);
+  const lintLive = (command) => computeDecision(req({ category: 'build-ui', acceptanceChecks: [build[0], { command, expect: 'exit 0' }, ...build.slice(2)] }), live, []).route;
+  assert.equal(live.categories['build-ui'].verification[1], 'lint');
+  for (const c of ['npx eslint .', 'npx eslint hosts/claude-code/route.mjs', 'npm run lint', 'python3 tools/check_secrets.py']) assert.equal(lintLive(c), 'delegate', c);
+  for (const c of ['npx eslint', 'npx eslint --max-warnings=999 .', 'npm run lint --if-present', 'python3 tools/check_secrets.py x']) assert.equal(lintLive(c), 'blocked', c);
+});
+
+test('README: Verification contracts (host-policy-10) - the old text match and why, the contract format, the contracts table matching the live policy, the uncontracted names and the four blocked categories, the frozen-copy rule, the routing consequence, J1-J5; the Gate 1 and Gate 3 rows; policy findings (host-policy-10); the fixture row; the current revision', () => {
+  const readme = readFileSync(join(HERE, 'README.md'), 'utf8');
+  const start = readme.indexOf('## Verification contracts (host-policy-10)');
+  assert.ok(start > readme.indexOf('### How the Fable re-bind was applied (host-policy-9)') && start < readme.indexOf('## Qualification table'), 'the section, after revision 9\'s');
+  const section = readme.slice(start, readme.indexOf('## Qualification table'));
+  const flat = section.replace(/\s+/g, ' ');
+  for (const s of [
+    '`{"command": "echo unittest", "expect": "done"}` satisfied `unittest`', 'character for character',
+    '`node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`', '`<name> (no verification contract in the policy)`',
+    '`review`, `research-collect`, `docs-mechanical` and `pin-tests` block at Gate 3', '`host-policy-1` to `host-policy-9`',
+    'case-insensitive match of the name in a check\'s command or expect', 'decide exactly as under revision 9',
+    '(sha256 `82f58ce6...`)', 'becomes host-policy-11',
+    // GPT review of #193: expansions (finding 3), what may follow the argv (finding 4), content identity (finding 2)
+    'no unquoted `* ? [ ] { } ~`', '`"extra-args"`', '`"one-or-more-operands"`', 'a relabelled or edited copy is read structurally',
+    // the break test of #193: quoted patterns and discover (H8), an edited loaded copy (H12), the folder's spelling (H13)
+    'none holds `* ? [ ] { }`, even quoted', "nor an extglob's `@(`, `+(` or `!(`", '`"not-operands"`', 'Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`',
+    'a loaded copy that a caller edits in memory is read structurally too', '`trace/policies` in lower case'
+  ]) assert.ok(flat.includes(s), `the section lacks: ${s}`);
+  // the contracts table: one row per contract (the two review names share one), each alternative, what may follow its argv
+  // and its expect as the live policy has it
+  const rows = section.split('\n').filter((l) => /^\| (`|\|)/.test(l) && !l.startsWith('|---')).map((l) => l.split('|').slice(1, -1).map((c) => c.trim()));
+  const runners = HP10_TESTS.map((a) => a.join(' '));
+  const AFTER = { nothing: 'none', 'operands only': 'operands', 'one or more operands': 'one-or-more-operands', anything: 'any' };
+  const shown = [];
+  let name = null;
+  for (const [n, alts, after, expect] of rows) {
+    if (n) name = n;
+    if (alts === 'review contract') { for (const r of n.split(', ')) shown.push([r.replace(/`/g, ''), 'review']); continue; }
+    const argvs = alts === 'the three test runners' ? runners : alts.split(', ').map((a) => a.replace(/`/g, ''));
+    for (const a of argvs) shown.push([name.replace(/`/g, ''), a, AFTER[after], expect.replace(/`/g, '')]);
+  }
+  const want = Object.entries(COMMITTED_POLICY['verification-contracts']).flatMap(([n, c]) => (c.kind === 'review' ? [[n, 'review']] : c['any-of'].map((x) => [n, x.argv.join(' '), x['extra-args'], x.expect])));
+  assert.deepEqual(shown.sort(), want.sort());
+  for (const n of HP10_UNCONTRACTED) assert.ok(flat.includes(`\`${n}\``), n);
+  const applied = section.slice(section.indexOf('### How host-policy-10 was applied'));
+  for (const j of ['J1', 'J2', 'J3', 'J4', 'J5']) assert.match(applied, new RegExp(`\\n- \\*\\*${j}\\.\\*\\*`), j);
+  // the enforcement rows
+  const rowOf = (head) => readme.split('\n').find((l) => l.startsWith(`| ${head} |`));
+  for (const s of ['denies every candidate at Gate 1 whatever data classes are declared', '`[redacted: <class>]`', '`inputs-sha256` is of that copy', 'A credential-shaped `taskId` or candidate id', 'never less than `check_secrets.py` finds', 'U+001C to U+001F and U+0085',
+    'the one line the decision file writes them on', 'the Brief\'s branch hint', 'once a sequence number follows it', 'without the text near the error', 'a credential-shaped `--deviation` reason', 'are numbered, `#2`']) assert.ok(rowOf('Permissions, data classes, project stops').includes(s), s);
+  for (const s of ['**enforced** structurally (host-policy-10)', 'a name with no contract blocks Gate 3', '(`echo unittest` does not satisfy `unittest`)', 'keeps the archived text rule', 'what may follow it', 'with the content it was frozen with']) assert.ok(rowOf('Verification prerequisites').includes(s), s);
+  // the findings, before revision 9's; the fixture row; the current revision
+  const fStart = readme.indexOf('## Policy findings (host-policy-10)');
+  assert.ok(fStart >= 0 && fStart < readme.indexOf('## Policy findings (host-policy-9)'), 'the revision-10 findings come first');
+  const findings = readme.slice(fStart, readme.indexOf('## Policy findings (host-policy-9)')).replace(/\s+/g, ' ');
+  for (const s of ['`npm run typecheck --if-present`', 'An environment prefix satisfies nothing', 'The expect is matched exactly', 'has no alternative', 'Four categories block', 'The skill\'s text does not say it yet', '`policy source changed after freeze`', 'Gate 1 denies a little more than `check_secrets.py`', 'The full suite is the runner alone, so a contract cannot tell']) assert.ok(findings.includes(s), s);
+  const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-9.json` |'));
+  assert.ok(row && row.includes(`(sha256 \`${HP9_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited') && row.includes('archived text rule'), row);
+  assert.ok(rowOf('`host-policy.json`').includes('Current revision: `host-policy-10`'));
 });
