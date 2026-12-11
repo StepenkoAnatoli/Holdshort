@@ -776,6 +776,20 @@ After GPT's sixty-third review of #179 (test code only): nothing a test expects 
 After a hand-run GPT review of #179 at eac3c3f, triaged on 7d8e689 (test code only):
   - B1 requires its probe's one call to be signal 0 through its own pidfd, refused with the errno (P3): only the errno
     was checked, and a probe sending another signal, which the refusal stops too, passed
+
+After GPT's sixty-fourth review of #179 (test code only): what a test expects is asked where its outcome is made
+  - the refused-signal test takes what each case must meet from that case's own process: its prelude (STAND_IN) asks a
+    pidfd_open of itself there, in its PID namespace too, before the case program, and records every pidfd_open the case
+    makes. One pidfd_open in this runner decided it: with pidfd_open refused in the cases alone (a stand-in, or a real
+    seccomp filter), or in the runner alone, the test failed, though B2 passed
+  - the class audit: C8, R12, R12b and R16 chose their branch by pidfd_kill_reach() asked in this runner. They now ask
+    REACH_PROBE (no production code) in their case's own process, or, for C8, in a process started as its watchdog is.
+    With pidfd_open refused in the cases alone, R12, R12b and R16 failed; refused in the runner alone, R12 passed by
+    the branch that checks less, with production's kill of the command made to send nothing; R16 also requires its
+    pidfd results exactly where the case's own probe shows pidfds usable
+  - every liveness check reads this runner's pids in /proc: the file now requires that /proc to show this runner's own
+    PID namespace (setUpModule), and skips whole, or fails with HOLDSHORT_REQUIRE_PIDNS=1, where it does not; in a
+    runner without a /proc of its own, a running process read as gone, and only R13 noticed
 """
 from __future__ import annotations
 
@@ -796,7 +810,30 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "host_watchdog.py"
 sys.path.insert(0, str(ROOT / "tools"))
-from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly, pidfd_kill_reach  # noqa: E402
+from test_watchdog_containment import LINUX, TREE, WINDOWS, alive, gone_within, kill_quietly  # noqa: E402
+
+
+def setUpModule():
+    """On Linux every liveness check here (alive(), gone_within(), /proc read by pid) reads this runner's pids in /proc,
+    so that /proc must show this runner's own PID namespace: in another (a runner in a namespace of its own without a
+    /proc of its own), a pid read there names another process, or none, and a process that runs can read as gone.
+    Shown by /proc/self/status's NSpid, which must be this pid alone (or, on a kernel without NSpid, by /proc/self);
+    otherwise the whole file skips, or fails with HOLDSHORT_REQUIRE_PIDNS=1 (the class audit of GPT's sixty-fourth
+    review: only R13 noticed, and only in a run that ran it)."""
+    if not LINUX:
+        return
+    try:
+        status = Path("/proc/self/status").read_text(errors="replace")
+        nspid = [line.split()[1:] for line in status.splitlines() if line.startswith("NSpid:")]
+        seen = nspid[0] if nspid else [os.readlink("/proc/self")]
+        why = (None if seen == [str(os.getpid())]
+               else f"this runner's /proc is not its own PID view (it shows {' '.join(seen)} for pid {os.getpid()})")
+    except OSError as e:
+        why = f"this runner's /proc cannot be read ({e!r})"
+    if why:
+        if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+            raise RuntimeError(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+        raise unittest.SkipTest(f"the liveness checks here read this runner's pids in /proc: {why}")
 
 
 def wait_for(path: Path, seconds: float) -> bool:
@@ -1057,7 +1094,12 @@ class Crash(unittest.TestCase):
             self.assertIn("nothing was signalled", state["terminal_reason"])
             self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
             return
-        reach = pidfd_kill_reach()
+        # what a kill through a pidfd reaches, asked in a process started as the watchdog is (REACH_PROBE)
+        probe = subprocess.run([sys.executable, "-c", REACH_PROBE + "print('REACH', pidfd_reach())"], capture_output=True,
+                               text=True, timeout=60, check=False)
+        answer = re.fullmatch(r"REACH (group|command|none)\n", probe.stdout)
+        self.assertTrue(probe.returncode == 0 and answer, (probe.returncode, probe.stdout[-300:], probe.stderr[-300:]))
+        reach = answer.group(1)
         if reach == "none":  # Linux without pidfds: nothing holds the command's id, so nothing is sent
             self.assertIn("nothing was signalled", state["terminal_reason"])
             return
@@ -3097,6 +3139,86 @@ def c_errno_texts() -> frozenset:
     return frozenset(texts)
 
 
+# What a last-resort kill through a pidfd reaches in the process that asks (pidfd_reach(): "group", "command" or
+# "none"), with no production code: a pidfd of itself that opens and takes signal 0 (what production's _pidfds() asks),
+# then the group flag, 1 << 2 (PIDFD_SIGNAL_PROCESS_GROUP, include/uapi/linux/pidfd.h), on a group leader of its own,
+# where only EINVAL is an older kernel. C8, R12, R12b and R16 choose what they expect by it, and ask it in the context
+# their outcome comes from, never in this runner: their case's own process (case_and_reach) or, for C8, a process
+# started as its watchdog is (the class audit of GPT's sixty-fourth review: pidfd_kill_reach() asked this runner, and
+# with pidfd_open refused in the cases alone, R12, R12b and R16 failed; refused in the runner alone, they passed by the
+# branch that checks less)
+REACH_PROBE = """
+def pidfd_reach():
+    import errno, os, signal, subprocess
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return "none"
+    try:
+        fd = os.pidfd_open(os.getpid())
+    except OSError:
+        return "none"
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    except OSError:
+        return "none"
+    finally:
+        os.close(fd)
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        fd = os.pidfd_open(leader.pid)
+        try:
+            signal.pidfd_send_signal(fd, 0, None, 1 << 2)
+            return "group"
+        except OSError as e:
+            if e.errno == errno.EINVAL:
+                return "command"
+            raise
+        finally:
+            os.close(fd)
+    finally:
+        leader.kill()
+        leader.wait()
+"""
+
+
+# The prelude the refused-signal test runs in each case's own process, before the case program (case()'s PRELUDE):
+# - first, that process's own pidfd capability, asked there, in its context (its PID namespace, whatever refuses calls
+#   there): a pidfd_open of itself, and how it ended ("ok", its errno, or "missing" where this Python has none). The
+#   test's expectation comes from this, never from the runner's context, nor from what the case reports (GPT's sixty-
+#   fourth review: one pidfd_open in the runner decided what every case, B2's in their PID namespace included, had to
+#   meet). pidfd_send_signal is not probed: the stand-in answers every call of it there, so the real call's answer
+#   never decides what the case meets, and under a policy that traps it the probe would end the case
+# - then every pidfd_open the case makes, recorded with its result, and pidfd_send_signal replaced by a stand-in that
+#   records each call (its signal and errno) and refuses it with ERR, as a sandbox does
+# Each record is a JSON line in LOG, a file of the runner's that the case can write, in its namespace too.
+STAND_IN = """import errno, json, os, signal
+def note(entry):
+    with open({log!r}, 'a') as record:
+        record.write(json.dumps(entry) + '\\n')
+if not hasattr(os, 'pidfd_open'):
+    note({{'probe': 'pidfd_open', 'result': 'missing'}})
+else:
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except OSError as e:
+        note({{'probe': 'pidfd_open', 'result': e.errno}})
+    else:
+        note({{'probe': 'pidfd_open', 'result': 'ok'}})
+    def recorded_open(pid, *args, _open=os.pidfd_open, **kwargs):
+        try:
+            fd = _open(pid, *args, **kwargs)
+        except OSError as e:
+            note({{'call': 'pidfd_open', 'self': pid == os.getpid(), 'result': e.errno}})
+            raise
+        note({{'call': 'pidfd_open', 'self': pid == os.getpid(), 'result': 'ok'}})
+        return fd
+    os.pidfd_open = recorded_open
+def refused(fd, sig, *args, **kwargs):
+    note({{'call': 'pidfd_send_signal', 'signal': int(sig), 'errno': errno.{err}}})
+    raise OSError(errno.{err}, 'pidfd_send_signal refused (a stand-in for a sandbox)')
+signal.pidfd_send_signal = refused
+"""
+
+
 class DrivenRows(unittest.TestResult):
     """Every outcome a test this file drives (DRIVEN, run with test.run(this)) reports, in the order it reports them, as
     rows: (its subtest's parameters, or "whole" for the test itself; "pass", "skip", "fail" or "error"; the skip's
@@ -3259,6 +3381,15 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return json.loads(done.stdout.strip().splitlines()[-1])
 
+    def case_and_reach(self, name: str, old_kernel: bool = False) -> tuple[dict, str]:
+        """Case NAME (case()), and what a kill through a pidfd reaches in that case's own process, asked by its prelude
+        before the case program (REACH_PROBE), where its outcome is made."""
+        path = self.dir / f"reach-{os.urandom(4).hex()}"
+        r = self.case(name, old_kernel, prelude=REACH_PROBE + f"\nopen({str(path)!r}, 'w').write(pidfd_reach())\n")
+        reach = path.read_text()
+        self.assertIn(reach, ("group", "command", "none"), (name, reach))
+        return r, reach
+
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_r1_linux_cleanup_signals_no_group_id_after_the_leader_is_reaped(self):
         for name in ("exit", "timeout"):
@@ -3419,12 +3550,12 @@ class GroupIdReuse(unittest.TestCase):
     def test_r12_the_supervisor_signals_no_keeper_group_id_once_something_else_reaped_the_keeper(self):
         for old in ((False, True) if LINUX else (False,)):
             with self.subTest("SIGCHLD ignored, end to end", old_kernel=old):
-                r = self.case("keeper-autoreaped", old)
+                r, reach = self.case_and_reach("keeper-autoreaped", old)
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["keeper"]], [],
                                  f"the keeper's group id was signalled after the kernel reaped the keeper: {r}")
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
-                if LINUX and pidfd_kill_reach() != "none":  # the command is still killed through the keeper's pidfd
+                if LINUX and reach != "none":  # the command is still killed through the keeper's pidfd
                     self.assertFalse(r["command_alive"], r)
             # macOS too, whose Python has no waitid: libc's shows the reap (the fresh-context review of the
             # fifth-round fixes; 3f2101d skipped this there, as it did not look)
@@ -3439,7 +3570,7 @@ class GroupIdReuse(unittest.TestCase):
     def test_r12b_no_keeper_group_id_while_the_kernel_reaps_children_at_exit(self):
         for old in ((False, True) if LINUX else (False,)):
             with self.subTest(old_kernel=old):
-                r = self.case("sigchld-ignored", old)
+                r, reach = self.case_and_reach("sigchld-ignored", old)
                 self.assertTrue(r["python"]["getsignal_says_ignored"], r)
                 self.assertFalse(r["native"]["getsignal_says_ignored"], r)  # what signal.getsignal alone would miss
                 for how in ("python", "native", "nocldwait"):
@@ -3448,8 +3579,10 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertFalse(got["owns"], f"{how}: a keeper the kernel will reap at exit was taken as held: {r}")
                     self.assertEqual(got["killpg"], [], f"{how}: the keeper's group id was signalled: {r}")
                     self.assertEqual(got["kill_without_pidfd"], "nothing", r)
-                    if LINUX:  # through the keeper's pidfd: its group from 6.9, else the keeper alone
-                        self.assertEqual(got["kill"], "keeper" if old or pidfd_kill_reach() == "command" else "pidfd-group", r)
+                    if LINUX:  # through the keeper's pidfd: its group from 6.9, else the keeper alone; without
+                        # pidfds in the case, no keeper pidfd, and nothing
+                        self.assertEqual(got["kill"], "nothing" if reach == "none" else "keeper"
+                                         if old or reach == "command" else "pidfd-group", r)
                     self.assertFalse(got["seen_owns"], r)
                     self.assertTrue(got["seen_running"], r)
                     self.assertFalse(got["seen_owned_after_reset"], f"{how}: a child seen while the kernel reaped at exit "
@@ -3493,7 +3626,7 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(r["killpg"], [], r)
 
     def test_r16_a_group_signal_says_what_it_did_and_a_refusal_is_never_success(self):
-        r = self.case("group-outcomes")
+        r, reach = self.case_and_reach("group-outcomes")
         self.assertEqual((r["denied"], r["empty"], r["plain"]), ("denied", "empty", "not-held"), r)
         self.assertEqual(r["plain_killpg"], [], f"a child not held from its start was signalled by its group id: {r}")
         if LINUX:  # a member this process may not signal is there: a failure
@@ -3514,8 +3647,10 @@ class GroupIdReuse(unittest.TestCase):
                           "keeper could no longer show that it held the command unreaped", r[key][1])
             self.assertNotIn("nothing was signalled", r[key][1])
         self.assertEqual(r["keeper_denied"], "denied", r)
-        if LINUX and pidfd_kill_reach() != "none":
-            self.assertEqual((r["keeper_pidfd_denied"], r["command_denied"]), ("denied", "denied"), r)
+        if LINUX:  # through pidfds exactly where the case's own process can use them (its REACH_PROBE), and then refused
+            self.assertEqual(("keeper_pidfd_denied" in r, "command_denied" in r), (reach != "none",) * 2, (reach, r))
+            if reach != "none":
+                self.assertEqual((r["keeper_pidfd_denied"], r["command_denied"]), ("denied", "denied"), r)
 
     @unittest.skipUnless(LINUX, "pid namespaces and /proc are Linux")
     def test_r13_linux_nothing_a_scan_of_another_pid_namespaces_proc_finds_is_signalled(self):
@@ -4773,9 +4908,9 @@ class GroupIdReuse(unittest.TestCase):
 
     def test_the_group_flag_is_the_kernels_value(self):
         """Production's PIDFD_SIGNAL_PROCESS_GROUP is the kernel's (include/uapi/linux/pidfd.h: 1 << 2). The tests that
-        choose their branch by what the kernel does with that flag (C8, R12 and R12b through pidfd_kill_reach, which
-        sends production's constant) would otherwise read a wrong value, refused with EINVAL, as an older kernel, and
-        expect what production then does (the class audit of GPT's sixty-third review)."""
+        choose their branch by what the kernel does with that flag send the literal (group_flag(), REACH_PROBE); the
+        containment tests' pidfd_kill_reach sends production's constant, which a wrong value, refused with EINVAL,
+        would make read as an older kernel (the class audit of GPT's sixty-third review)."""
         import host_execution as he
         self.assertEqual(he.PIDFD_SIGNAL_PROCESS_GROUP, 1 << 2)
 
@@ -4838,21 +4973,10 @@ class GroupIdReuse(unittest.TestCase):
                    + [({"keeper": how}, "pass", None) for how in ("reap", "kill_all")] + [("whole", "pass", None)])
         words = {"python": "this Python has no pidfds", "pidfd_open": "pidfd_open was refused here: ",
                  "pidfd_send_signal": "pidfd_send_signal was refused here: "}
-        # what this runner sees itself: a pidfd_open this Python lacks, or one refused here, is what the cases find
-        # first (the stand-in is never reached); otherwise the stand-in's own refusal
-        first = ("python", None) if not hasattr(os, "pidfd_open") else None
-        if first is None:
-            try:
-                fd = os.pidfd_open(os.getpid())
-            except OSError as e:
-                first = ("pidfd_open", e.errno)
-            else:
-                os.close(fd)
         serial = itertools.count()
         for err in ("EPERM", "ENOSYS"):
             number = getattr(errno, err)
-            call, call_errno = first or ("pidfd_send_signal", number)
-            reached = [{"call": "pidfd_send_signal", "signal": 0, "errno": number}] if first is None else []
+            check = {"call": "pidfd_send_signal", "signal": 0, "errno": number}  # the stand-in's record of a check
             for name, strict in ((b2, False), (r6, False), (r6, True), (r9, False), (r9, True)):
                 with self.subTest(err=err, test=name[:8], strict=strict):
                     test = type(self)(name)
@@ -4860,19 +4984,15 @@ class GroupIdReuse(unittest.TestCase):
 
                     def case(case_name, old_kernel=False, prefix=(), real_case=test.case, calls=calls, err=err):
                         log = self.dir / f"standin-{next(serial)}.log"
-                        prelude = ("import errno, json, signal\n"
-                                   "def refused(fd, sig, *args, **kwargs):\n"
-                                   f"    with open({str(log)!r}, 'a') as record:\n"
-                                   "        record.write(json.dumps({'call': 'pidfd_send_signal', 'signal': int(sig), "
-                                   f"'errno': errno.{err}}}) + '\\n')\n"
-                                   f"    raise OSError(errno.{err}, 'pidfd_send_signal refused (a stand-in for a sandbox)')\n"
-                                   "signal.pidfd_send_signal = refused\n")
                         asked = {"case": case_name, "old_kernel": old_kernel}
                         calls.append(asked)
-                        r = real_case(case_name, old_kernel, prefix, prelude=prelude)
+                        r = real_case(case_name, old_kernel, prefix, prelude=STAND_IN.format(log=str(log), err=err))
+                        record = [json.loads(line) for line in (log.read_text().splitlines() if log.exists() else [])]
                         asked.update(refused=r.get("pidfds_refused"), unusable=r.get("pidfds_unusable"),
-                                     standin=[json.loads(line) for line in
-                                              (log.read_text().splitlines() if log.exists() else [])])
+                                     probe=[e["result"] for e in record if "probe" in e],
+                                     opens=[{k: e[k] for k in ("self", "result")} for e in record
+                                            if e.get("call") == "pidfd_open"],
+                                     standin=[e for e in record if e.get("call") == "pidfd_send_signal"])
                         return r
                     test.case = case
                     if name == b2:  # B2's prerequisite handler, as B2 calls it: the one skip B2 may give here
@@ -4894,22 +5014,41 @@ class GroupIdReuse(unittest.TestCase):
                             self.fail(f"B2 asked none of its cases; it reported {result.rows}, and its prerequisite "
                                       f"handler was called with {handled}")
                         self.assertEqual(result.rows, b2_rows, err)
-                        # and the stand-in's own record: no B2 case asks the group flag's check (every case did
-                        # before). In each adopted shape, where a live process (X) is left for its cleanup to end,
-                        # production met the refusal and passed by its fallback: its check (signal 0) is asked once in
-                        # each sweep that still finds a live process, so at least once, a number timing decides (once
-                        # here, twice on CI's 3.10 runner), and never a signal through a pidfd. Nowhere else is it asked
-                        check = {"call": "pidfd_send_signal", "signal": 0, "errno": number}
-                        self.assertEqual([(c["case"], c["old_kernel"], c["refused"], bool(c["standin"]),
-                                           all(entry == check for entry in c["standin"])) for c in calls],
-                                         [(c, False, None, bool(reached) and "adopted" in c, True) for c in b2_cases],
-                                         (err, [(c["case"], c["standin"]) for c in calls]))
+                        # and what each case met, from the evidence its own process gave (STAND_IN's probe, run in the
+                        # case's context: in its PID namespace, under whatever refuses calls there), never from the
+                        # runner's context (GPT's sixty-fourth review). No B2 case asks the group flag's check (every
+                        # case did before). In each adopted shape, where a live process (X) is left for its cleanup to
+                        # end, production asks its check once in each sweep that still finds a live process (at least
+                        # once, a number timing decides: once here, twice on CI's 3.10 runner): each time a pidfd_open
+                        # of itself, with the result the probe had, then, where that open worked, pidfd_send_signal
+                        # with signal 0, which the stand-in refuses, and never a signal through a pidfd. Nowhere else
+                        # in B2 is either call made
+                        for c in calls:
+                            self.assertEqual((c["case"], c["old_kernel"], c["refused"], len(c["probe"])),
+                                             (c["case"], False, None, 1), (err, c))
+                            probe = c["probe"][0]
+                            asks = "adopted" in c["case"] and probe != "missing"
+                            self.assertEqual((bool(c["opens"]), all(o == {"self": True, "result": probe}
+                                                                    for o in c["opens"])), (asks, True), (err, c))
+                            self.assertEqual(c["standin"], [check] * len(c["opens"]) if probe == "ok" else [],
+                                             (err, c))
+                        self.assertEqual([c["case"] for c in calls], b2_cases, err)
                         continue
                     asked = "alive" if name == r6 else "keeper-killed"
-                    self.assertEqual([(c["case"], c["old_kernel"], c["refused"], c["standin"]) for c in calls],
-                                     [(asked, old, {"call": call, "errno": call_errno}, reached) for old in (False, True)],
-                                     (err, name, strict))
-                    for c in calls:  # in the case program's words for that call; its errno is checked as a number
+                    self.assertEqual([(c["case"], c["old_kernel"]) for c in calls],
+                                     [(asked, old) for old in (False, True)], (err, name, strict))
+                    for c in calls:  # what this case must report, from its own process's probe (STAND_IN)
+                        self.assertEqual(len(c["probe"]), 1, (err, name, c))
+                        probe = c["probe"][0]
+                        if probe == "missing":  # this Python has no pidfd_open: nothing is asked
+                            want = ({"call": "python", "errno": None}, [], [])
+                        elif probe == "ok":  # its open works: the check reaches the stand-in's refusal
+                            want = ({"call": "pidfd_send_signal", "errno": number}, [{"self": True, "result": "ok"}],
+                                    [check])
+                        else:  # its open is refused there, with that errno: the stand-in is never reached
+                            want = ({"call": "pidfd_open", "errno": probe}, [{"self": True, "result": probe}], [])
+                        self.assertEqual((c["refused"], c["opens"], c["standin"]), want, (err, name, c))
+                        call = want[0]["call"]  # in the case program's words for that call; its errno, as a number
                         self.assertTrue(c["unusable"] == words[call] if call == "python"
                                         else (c["unusable"] or "").startswith(words[call]), (err, name, c))
                     self.assertEqual(result.rows, [({"old_kernel": old}, "fail" if strict else "skip",
