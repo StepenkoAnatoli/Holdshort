@@ -90,6 +90,9 @@ CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
 # the other modules that hold a watched callable: never a value either, so a name bound to one cannot hide a call
 # (GPT on 3da4cd2, F2)
 WATCHED_MODULES = {"importlib", "importlib.util", "importlib.machinery", "pkgutil"}
+# One set for every judge: a value, an import call's module, a namespace key, a loader's location (GPT on 5fdb3ed, F3:
+# an import of importlib itself returned an unwatched value). Any submodule of one counts.
+WATCHED = CONTAINERS | WATCHED_MODULES
 # the import functions: a call names the module it returns (GPT on ccac7d5, F1)
 IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__",
              "importlib.util.find_spec", "pkgutil.resolve_name"}
@@ -701,15 +704,15 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
 def _watched(meaning: str | None) -> bool:
     """A name that must never be a value: the patch API (any member), every watched callable in WATCHED_CALLABLES
     (one of a followed kind, bound to a plain name, is followed instead), and the modules that hold them."""
-    return bool(meaning) and (meaning in CONTAINERS or meaning in WATCHED_MODULES
+    return bool(meaning) and (meaning in WATCHED
                               or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
 def _watched_module(name: str) -> bool:
-    """A module name whose module holds the patch API, the rebinding builtins or the namespaces (the mock package is
-    unittest.mock; any submodule of one counts)."""
+    """A module name whose module holds the patch API, the rebinding builtins, the namespaces or another watched
+    callable (the mock package is unittest.mock; any submodule of one counts): WATCHED, for every judge."""
     canon = Names._module(name)
-    return any(canon == c or canon.startswith(c + ".") for c in CONTAINERS)
+    return any(canon == c or canon.startswith(c + ".") for c in WATCHED)
 
 
 def _callee_problem(func: ast.AST, tree: ast.AST) -> str | None:

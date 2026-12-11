@@ -1404,6 +1404,26 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F3, exactly: other = importlib.import_module("importlib"), then other.import_module("sys"); with
+# it, the other judges reading the same modules: a namespace key and a loader's location. Never run.
+WATCHED_ONE_SET = '''
+import importlib
+import importlib.util
+import sys
+import unittest
+
+other = importlib.import_module("importlib")  # EXPECT
+other.import_module("sys")
+held = sys.modules["pkgutil"]  # EXPECT
+spec = importlib.util.spec_from_file_location("copy", "vendor/importlib/util.py")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2094,6 +2114,17 @@ class Inventory(unittest.TestCase):
 
     def test_an_import_binds_only_in_its_own_scope_and_a_relative_import_is_refused(self):
         for name, text in (("fx_relative.py", RELATIVE), ("fx_scopes.py", SCOPES), ("fx_alias_rhs.py", ALIAS_RHS)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_one_watched_set_serves_every_judge(self):
+        for name, text in (("fx_watched_one_set.py", WATCHED_ONE_SET),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
