@@ -35,8 +35,8 @@ index, and these tests pin it:
      commit it ungated. An intent-to-add entry, which the commit does not record, does not;
   8. the gate is told where the user's checkout is (--local-state-root), so the checks that
      audit local state git does not track read it there too (tools/test_run_regression.py);
-  9. a sparse checkout is gated in full, files outside it included, and a split index is left
-     as it was.
+  9. a sparse checkout is gated in full, files outside it included; a split index and the
+     repository's config are left as they were.
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -922,7 +922,7 @@ class IndexChangedDuringTheGate(HookCase):
 
 
 class SparseAndSplitIndexes(HookCase):
-    """9. A sparse checkout is gated in full; a split index is left as it was."""
+    """9. A sparse checkout is gated in full; a split index and the config are left as they were."""
 
     def test_files_outside_a_sparse_checkout_are_gated(self):
         # A new linked worktree can inherit the user's sparse checkout. Checked out sparsely,
@@ -962,23 +962,47 @@ class SparseAndSplitIndexes(HookCase):
 
     def test_a_split_index_is_left_as_it_was(self):
         # The hook reads the tree from a copy of the index that it writes whole
-        # (core.splitIndex=false): a copy written split could add a shared index file to the
-        # user's git directory. The hook is run here as git runs it (GIT_INDEX_FILE set, from
-        # the top of the checkout), not through git commit, which refreshes the index before any
-        # hook and may rewrite it itself (it does for racily clean entries, on Apple's git).
+        # (core.splitIndex=false). Written split, the copy would add a shared index file to
+        # the user's git directory: here the index holds a change that its shared index does
+        # not (staged with maxPercentChange=100), its cache tree is not valid (as after
+        # `git add`, so write-tree writes the copy), and the repository's maxPercentChange=0
+        # makes every split write start a new shared index. The control below shows that a
+        # split write of a copy does add one. The hook is run as git runs it (GIT_INDEX_FILE
+        # set, from the top of the checkout), not through git commit, which refreshes the
+        # index before any hook and may rewrite it itself (it does for racily clean entries,
+        # on Apple's git).
         s = self.scratch()
         s.git("config", "core.splitIndex", "true")
-        s.git("config", "splitIndex.maxPercentChange", "0")  # every split write: a new shared file
+        s.git("config", "splitIndex.maxPercentChange", "0")
+        s.git("update-index", "--split-index")
         s.write("f.txt", "1\n2-split\n3\n")
-        s.git("add", "f.txt")
-        s.git("update-index", "--split-index")  # after the add, which wrote the index whole
-        head, tree, staged = s.out("rev-parse", "HEAD"), s.out("write-tree"), s.index_contents()
+        s.git("-c", "splitIndex.maxPercentChange=100", "add", "f.txt")
         gitdir = s.repo / ".git"
 
         def shared():
             return sorted(p.name for p in gitdir.glob("sharedindex.*"))
 
-        index_before, shared_before = (gitdir / "index").read_bytes(), shared()
+        def tree_of_a_copy(*config):
+            copy = s.root / "copy-index"
+            shutil.copyfile(gitdir / "index", copy)
+            try:
+                return subprocess.run(
+                    ["git", *config, "write-tree"], cwd=s.repo,
+                    env=dict(s.env, GIT_INDEX_FILE=str(copy)), capture_output=True,
+                    text=True, check=True, timeout=60).stdout.strip()
+            finally:
+                copy.unlink()
+
+        shared_before = shared()
+        tree = tree_of_a_copy("-c", "core.splitIndex=false")
+        self.assertEqual(shared(), shared_before, "precondition: a whole copy adds no file")
+        self.assertEqual(tree_of_a_copy(), tree)
+        added = sorted(set(shared()) - set(shared_before))
+        self.assertNotEqual(added, [], "precondition: a split write of a copy adds a file")
+        for name in added:  # the control's own file, which no index of the user's links to
+            (gitdir / name).unlink()
+        head, staged = s.out("rev-parse", "HEAD"), s.index_contents()
+        index_before = (gitdir / "index").read_bytes()
         self.assertIn(b"link", index_before, "precondition: the index links to a shared index")
         self.assertNotEqual(shared_before, [], "precondition: the index is split")
         env = dict(s.env, GIT_INDEX_FILE=str(gitdir / "index"))
@@ -998,6 +1022,22 @@ class SparseAndSplitIndexes(HookCase):
 
         done = s.through_hook("commit", "-m", "split")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
+
+    def test_the_repository_config_is_left_as_it_was(self):
+        # With worktree.useRelativePaths=true, `git worktree add` on Git 2.48+ would set
+        # extensions.relativeWorktrees in .git/config, which Git before 2.48 refuses to read.
+        # (Git before 2.48 does not know the setting, so there this passes either way.)
+        s = self.scratch()
+        s.git("config", "worktree.useRelativePaths", "true")
+        s.write("f.txt", "1\n2-config\n3\n")
+        s.git("add", "f.txt")
+        config = (s.repo / ".git" / "config").read_bytes()
+        done = s.through_hook("commit", "-m", "config")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual((s.repo / ".git" / "config").read_bytes(), config,
+                         "the hook leaves the repository's config as it was")
         self.assert_gate_saw_commit(s)
         self.assert_no_leftovers(s)
 

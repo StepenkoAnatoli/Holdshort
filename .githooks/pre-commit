@@ -19,7 +19,9 @@
 # CHERRY_PICK_HEAD, REVERT_HEAD, rebase-merge/). The hook adds objects to the
 # repository (the tree, and for a first commit the temporary commit), as
 # `git add` does, and an entry under .git/worktrees that it removes with its
-# worktree.
+# worktree. It writes its copy of the index whole, so a split index gains no
+# shared index file, and it adds its worktree with absolute paths, so the
+# repository's config is left as it was.
 #
 # A plain `git commit` does not hold the index lock while its hooks run, and it
 # commits the index as it is when the hook exits: anything staged meanwhile
@@ -150,7 +152,10 @@ else
 fi
 
 WT="$PARENT/${PARENT##*/}"
-git worktree add -q --detach --no-checkout "$WT" "$BASE" \
+# worktree.useRelativePaths=false: with it true (Git 2.48+), adding a worktree
+# sets extensions.relativeWorktrees in the repository's config, which Git
+# before 2.48 refuses to read. Older Git ignores the setting.
+git -c worktree.useRelativePaths=false worktree add -q --detach --no-checkout "$WT" "$BASE" \
   || refuse "cannot add the gate's temporary worktree"
 ADMIN="$(git -C "$WT" rev-parse --absolute-git-dir)" \
   || refuse "cannot find the gate's temporary worktree"
