@@ -2399,6 +2399,51 @@ class T(unittest.TestCase):
 """
 
 
+# The coordinator, for #187 (which stacks on this change): module-level key iteration over a class namespace stays
+# accepted, the shape #187 adds and the host suites use: a list of a module-level class's test_ names, each set to
+# None on a class (a marked owned site, as in the host suites), directly and through a module-level loop over a
+# tuple of such classes (no problem). Its near neighbours stay errors: the class bound twice, the name bound in a
+# function, the loop over a list, vars() of an attribute, the namespace kept as a value. Never run.
+CLASS_KEY_ITERATION = '''
+import unittest
+
+
+class IncompleteMock(unittest.TestCase):
+    def test_one(self):
+        self.assertTrue(True)
+
+
+class Skipped(IncompleteMock):
+    pass
+
+
+class Twice:
+    pass
+
+
+Twice = IncompleteMock
+for _name in [n for n in vars(IncompleteMock) if n.startswith("test_")]:
+    setattr(Skipped, _name, None)  # site reshuffle/Skipped-1 owned
+for _cls in (IncompleteMock, Skipped):
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        setattr(_cls, _name, None)  # site reshuffle/each-1 owned
+del _cls
+for _name in [n for n in vars(Twice) if n.startswith("test_")]:  # EXPECT
+    pass
+for _each in [IncompleteMock]:
+    for _name in [n for n in vars(_each) if n.startswith("test_")]:  # EXPECT
+        pass
+for _name in [n for n in vars(unittest.TestCase) if n.startswith("test_")]:  # EXPECT
+    pass
+held = vars(IncompleteMock)  # EXPECT
+
+
+def inside():
+    IncompleteMock = Skipped
+    return [n for n in vars(IncompleteMock)]  # EXPECT
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -3420,6 +3465,17 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_module_level_key_iteration_over_a_class_namespace_stays_accepted(self):
+        for name, text in (("fx_class_key_iteration.py", CLASS_KEY_ITERATION),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
