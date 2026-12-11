@@ -19,17 +19,24 @@ index, and these tests pin it:
   2. a failing gate still refuses the commit, leaves the merge or sequencer state as it was,
      and the retry after a passing gate records the real merge;
   3. a clean tree still commits, and a failing gate on clean content refuses;
-  4. the gate sees what `commit -a` and `commit -- <paths>` commit, not the stale index, and
-     never sees an unstaged change;
-  5. a first commit (no HEAD) runs the gate in place on a clean tree and refuses a dirty one;
+  4. the gate sees what `commit -a`, `commit -- <paths>` and `commit --amend` commit, not the
+     stale index, and never sees an unstaged change;
+  5. a first commit (no HEAD) is gated the same way, in a temporary worktree on the index,
+     whatever the working tree holds; content that assume-unchanged hides from `git diff` is
+     gated as staged;
   6. fail-closed setup: no temporary directory, a gate missing from the commit, a commit from
      a linked worktree, a broken gate worktree, a worktree that cannot be removed (non-root
-     only), and an interrupt during the gate, which leaves nothing behind, as does an interrupt
-     that arrives while the hook removes its worktree;
-  7. content staged while the gate runs refuses the commit: a plain `git commit` does not
-     hold the index lock while its hooks run, and would commit it ungated;
-  8. the gate is told where the user's checkout is (HOLDSHORT_LOCAL_STATE_ROOT), so the checks
-     that audit local state git does not track read it there (tools/test_run_regression.py).
+     only), and an interrupt during the gate, which leaves nothing behind. While the hook
+     removes its worktree it is paused (an rm on PATH waits for the test): Ctrl-C to the whole
+     commit then leaves nothing behind, and a signal to the hook alone (INT, TERM, HUP) still
+     refuses the commit after the removal finishes;
+  7. content staged while the gate runs, or while the hook removes its worktree, refuses the
+     commit: a plain `git commit` does not hold the index lock while its hooks run, and would
+     commit it ungated. An intent-to-add entry, which the commit does not record, does not;
+  8. the gate is told where the user's checkout is (--local-state-root), so the checks that
+     audit local state git does not track read it there too (tools/test_run_regression.py);
+  9. a sparse checkout is gated in full, files outside it included, and a split index is left
+     as it was.
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -84,7 +91,7 @@ for p in sorted(pathlib.Path(".").rglob("*")):
 RECORD.write_text(json.dumps({{
     "cwd": os.getcwd(),
     "home": os.environ.get("HOME", ""),
-    "local_state": os.environ.get("HOLDSHORT_LOCAL_STATE_ROOT"),
+    "argv": sys.argv[1:],
     "git_env": sorted(k for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") if k in os.environ),
     "head": git("rev-parse", "HEAD"),
     "tree": git("write-tree"),
@@ -96,7 +103,7 @@ RECORD.write_text(json.dumps({{
 mode = CONTROL.read_text(encoding="utf-8").strip() if CONTROL.exists() else "pass"
 if mode == "stage":
     # Stage content in the user's checkout while the gate runs; the gate never sees it.
-    user = pathlib.Path(os.environ["HOLDSHORT_LOCAL_STATE_ROOT"])
+    user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
     (user / "late.txt").write_text(MARKER + "\n", encoding="utf-8")
     subprocess.run(["git", "add", "late.txt"], cwd=user, check=True)
 if mode == "interrupt":
@@ -110,6 +117,50 @@ if mode == "lock-parent":
     locked.chmod(0o500)
 sys.exit(1 if mode == "fail" or any(MARKER in t for t in contents.values()) else 0)
 '''
+
+
+def processes() -> list:
+    """(pid, parent pid, argv) of every process visible here: from /proc on Linux (the Git 2.34
+    CI container has no ps), else from ps (macOS)."""
+    found = []
+    if os.path.isdir("/proc/self"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                stat = Path("/proc", entry, "stat").read_bytes().decode("utf-8", "replace")
+                argv = Path("/proc", entry, "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue  # exited meanwhile
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+            found.append((int(entry), ppid, [a.decode("utf-8", "replace") for a in argv if a]))
+        return found
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True,
+                         check=True, timeout=30).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2:
+            found.append((int(parts[0]), int(parts[1]), parts[2].split() if len(parts) > 2 else []))
+    return found
+
+
+def hook_pids(leader: int) -> list:
+    """The pre-commit hooks running below process `leader` (a `git commit`): bash running
+    .githooks/pre-commit, not counting the hook's subshells, which share its command line."""
+    procs = processes()
+    children: dict = {}
+    for pid, ppid, _ in procs:
+        children.setdefault(ppid, []).append(pid)
+    below, todo = set(), [leader]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in below:
+                below.add(child)
+                todo.append(child)
+    hooks = {pid for pid, _, argv in procs if pid in below and any(
+        a == ".githooks/pre-commit" or a.endswith("/.githooks/pre-commit") for a in argv)}
+    parent = {pid: ppid for pid, ppid, _ in procs}
+    return sorted(pid for pid in hooks if parent.get(pid) not in hooks)
 
 
 class Scratch:
@@ -292,14 +343,18 @@ class HookCase(unittest.TestCase):
             self.assertIn(" M g.txt", status)
         self.assertEqual(s.out("stash", "list", cwd=base), "", "the hook must not leave a stash")
 
-    def assert_gate_saw(self, s: Scratch, tree: str, head: str, contents: dict, in_place=False,
+    def assert_told_the_checkout(self, rec: dict, checkout: Path):
+        argv = rec["argv"]
+        named = argv[1] if len(argv) == 2 and argv[0] == "--local-state-root" else "/nonexistent"
+        self.assertEqual(Path(named).resolve(), checkout.resolve(),
+                         f"the gate must be told where the user's checkout is: {argv}")
+
+    def assert_gate_saw(self, s: Scratch, tree: str, head: str, contents: dict,
                         checkout: Path | None = None):
         """The gate ran on exactly `contents` (tree `tree`, on HEAD `head`) and nothing else,
         and was told that the user's checkout is `checkout` (default: the scratch repository)."""
         rec = s.gate_record()
-        self.assertEqual(Path(rec["local_state"] or "/nonexistent").resolve(),
-                         (checkout or s.repo).resolve(),
-                         "the gate must be told where the user's checkout is")
+        self.assert_told_the_checkout(rec, checkout or s.repo)
         self.assertEqual(rec["tree"], tree, "the gate's checkout must hold the tree being committed")
         self.assertEqual(rec["head"], head, "the gate's HEAD must be the commit's first parent")
         self.assertEqual(rec["contents"], contents,
@@ -311,15 +366,65 @@ class HookCase(unittest.TestCase):
         self.assertEqual(rec["git_env"], [], "git's hook variables must not reach the gate")
         cwd = Path(rec["cwd"]).resolve()
         self.assertEqual(Path(rec["home"]).resolve(), cwd, "HOME is the root of the gate's checkout")
-        if in_place:
-            self.assertEqual(cwd, s.repo.resolve())
-        else:
-            self.assertNotEqual(cwd, s.repo.resolve(), "the gate must run in a temporary worktree")
+        self.assertNotEqual(cwd, s.repo.resolve(), "the gate must run in a temporary worktree")
 
     def assert_gate_saw_commit(self, s: Scratch, rev="HEAD", cwd=None):
         self.assert_gate_saw(s, s.out("rev-parse", f"{rev}^{{tree}}", cwd=cwd),
                              s.parents(rev, cwd=cwd)[0], s.committed_contents(rev, cwd=cwd),
                              checkout=cwd)
+
+    def run_paused_in_removal(self, s: Scratch, args, during=None, stage=False):
+        """Run `git <args>` in a new session, with the hook paused while it removes its
+        temporary directory: an rm on PATH marks the start of that removal (after staging
+        content in the user's checkout, with `stage`), then waits for the test's go file. The
+        test calls during(proc) while the hook is paused, then lets the removal finish.
+        Returns (git's exit status, its output). On any failure, everything started here is
+        killed. (Not a git shim: git puts its own exec-path first on a hook's PATH.)"""
+        real_rm = shutil.which("rm", path=s.env["PATH"])
+        mark, go, bin_dir = s.root / "removing", s.root / "go", s.root / "bin"
+        bin_dir.mkdir()
+        staging = ""
+        if stage:
+            staging = (f"  printf '%s\\n' {shlex.quote(MARKER)} > {shlex.quote(str(s.repo / 'late.txt'))}\n"
+                       f"  git -C {shlex.quote(str(s.repo))} add late.txt\n")
+        (bin_dir / "rm").write_text(
+            "#!/bin/sh\n"
+            'case "$*" in *holdshort-pre-commit*)\n'
+            + staging
+            + f"  : > {shlex.quote(str(mark))}\n"
+            "  i=0\n"
+            f'  while [ ! -e {shlex.quote(str(go))} ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done ;;\n'
+            "esac\n"
+            f'exec {shlex.quote(real_rm)} "$@"\n', encoding="utf-8")
+        (bin_dir / "rm").chmod(0o755)
+        env = dict(s.env, PATH=str(bin_dir) + os.pathsep + s.env["PATH"])
+        if s.record.exists():
+            s.record.unlink()
+        # stdout and stderr stay open in the hook after git exits, so reading them to the end
+        # waits for the hook too.
+        proc = subprocess.Popen(["git", *args], cwd=s.repo, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        finished = False
+        try:
+            deadline = time.monotonic() + 120
+            while not mark.exists():
+                if time.monotonic() > deadline:
+                    self.fail("the hook never started removing its temporary directory")
+                time.sleep(0.05)
+            if during is not None:
+                during(proc)
+            go.touch()
+            output, _ = proc.communicate(timeout=120)
+            finished = True
+            return proc.returncode, output
+        finally:
+            go.touch()
+            if not finished:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate(timeout=60)
 
     def assert_no_leftovers(self, s: Scratch, worktrees=1):
         self.assertEqual(len(s.worktrees()), worktrees,
@@ -517,41 +622,85 @@ class WhatTheGateSees(HookCase):
                 self.assert_no_leftovers(s)
 
 
-class FirstCommit(HookCase):
-    """5. With no HEAD the gate runs in place, and only on a clean tree."""
-
-    def test_clean_first_commit_runs_in_place(self):
-        s = self.scratch(born=False)
-        s.git("add", "-A")
-        done = s.through_hook("commit", "-m", "root")
+    def test_amend_gates_the_amended_content(self):
+        s = self.scratch()
+        s.write("g.txt", "g2\n")
+        s.git("commit", "-qam", "second", "--no-verify")
+        first, second = s.out("rev-parse", "HEAD~1"), s.out("rev-parse", "HEAD")
+        s.write("f.txt", "1\n2-amended\n3\n")
+        s.git("add", "f.txt")
+        done = s.through_hook("commit", "--amend", "--no-edit")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(s.parents(), [])
-        rec = s.gate_record()
-        self.assertEqual(Path(rec["cwd"]).resolve(), s.repo.resolve())
-        self.assertEqual(rec["contents"], s.committed_contents())
-        self.assertEqual(Path(rec["home"]).resolve(), s.repo.resolve())
-        self.assertEqual(Path(rec["local_state"] or "/nonexistent").resolve(), s.repo.resolve(),
-                         "the gate must be told where the user's checkout is")
+        self.assertEqual(s.parents(), [first])
+        self.assertEqual(s.out("log", "-1", "--format=%s"), "second")
+        self.assertEqual(s.committed_contents()["f.txt"], "1\n2-amended\n3\n")
+        self.assertEqual(s.committed_contents()["g.txt"], "g2\n")
+        # The gate's HEAD is the commit being amended; its tree is the amended commit's.
+        self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), second, s.committed_contents())
         self.assert_no_leftovers(s)
 
-    def test_dirty_first_commit_is_refused(self):
-        for kind in ("untracked", "unstaged"):
+        amended = s.out("rev-parse", "HEAD")
+        s.write("f.txt", f"1\n{MARKER}\n3\n")
+        s.git("add", "f.txt")
+        done = s.through_hook("commit", "--amend", "--no-edit")
+        self.assertNotEqual(done.returncode, 0, "an amend with failing content must be refused")
+        self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
+        self.assertEqual(s.out("rev-parse", "HEAD"), amended)
+        self.assert_no_leftovers(s)
+
+
+class FirstCommit(HookCase):
+    """5. A first commit (no HEAD) is gated like any other: in a temporary worktree, on the index."""
+
+    def test_first_commit_gates_the_index_in_a_temporary_worktree(self):
+        for kind in ("clean", "untracked", "unstaged"):
             with self.subTest(dirt=kind):
                 s = self.scratch(born=False)
                 s.git("add", "-A")
                 s.add_dirt(kind)
                 done = s.through_hook("commit", "-m", "root")
-                self.assertNotEqual(done.returncode, 0)
-                self.assertIn("this is the first commit", done.stdout + done.stderr)
-                self.assertFalse(s.record.exists(), "the gate must not run on a dirty first commit")
-                self.assertNotEqual(s.git("rev-parse", "-q", "--verify", "HEAD", check=False)
-                                    .returncode, 0)
-                status = s.status()
-                if kind == "untracked":
-                    self.assertIn("?? notes/scratch.txt", status)
-                else:
-                    self.assertIn("AM g.txt", status)
-                    self.assertEqual((s.repo / "g.txt").read_text(encoding="utf-8"), "g-unstaged\n")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(s.parents(), [])
+                rec = s.gate_record()
+                self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), rec["head"],
+                                     s.committed_contents())
+                self.assertEqual(s.out("ls-tree", rec["head"]), "",
+                                 "the gate's HEAD is a commit of the empty tree")
+                self.assertEqual(s.git("rev-list", "--parents", "-1", rec["head"]).stdout.split()[1:],
+                                 [], "and a root commit")
+                self.assert_dirt_untouched(s, kind)
+                self.assert_no_leftovers(s)
+
+    def test_a_first_commit_failing_gate_refuses(self):
+        s = self.scratch(born=False)
+        s.write("f.txt", f"1\n{MARKER}\n3\n")
+        s.git("add", "-A")
+        done = s.through_hook("commit", "-m", "root")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
+        self.assertNotEqual(s.git("rev-parse", "-q", "--verify", "HEAD", check=False).returncode, 0)
+        self.assertIn("f.txt", s.out("ls-files").splitlines(), "the index is kept")
+        self.assert_no_leftovers(s)
+
+    def test_assume_unchanged_hides_nothing_from_the_gate(self):
+        # The index holds failing content and the file on disk does not, and assume-unchanged
+        # hides the difference from `git diff`: the gate must check what is staged. A first
+        # commit used to run the gate in the working tree whenever `git diff` showed nothing.
+        for born in (False, True):
+            with self.subTest(first_commit=not born):
+                s = self.scratch(born=born)
+                s.write("f.txt", f"1\n{MARKER}\n3\n")
+                s.git("add", "-A")
+                s.git("update-index", "--assume-unchanged", "f.txt")
+                s.write("f.txt", "1\n2\n3\n")
+                self.assertEqual(s.out("diff", "--name-only"), "", "precondition: git diff is empty")
+                head = s.git("rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
+                done = s.through_hook("commit", "-m", "x")
+                self.assertNotEqual(done.returncode, 0, "the gate must check the staged content")
+                self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
+                self.assertEqual(s.git("rev-parse", "-q", "--verify", "HEAD", check=False)
+                                 .stdout.strip(), head)
+                self.assert_no_leftovers(s)
 
 
 class FailClosed(HookCase):
@@ -653,10 +802,11 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("write-tree"), tree)
         self.assert_dirt_untouched(s, "untracked")
 
-    def test_an_interrupt_while_the_worktree_is_removed_leaves_nothing_behind(self):
-        # The hook removes its worktree on exit, after a refusal as after an interrupt. An
-        # interrupt that arrives during that removal must not stop it half-way.
-        for case in ("after a refusal", "after an interrupt during the gate"):
+    def test_a_signal_to_the_whole_commit_during_removal_leaves_nothing_behind(self):
+        # The hook removes its worktree after a refusal, after an interrupt and after a passing
+        # gate. Ctrl-C (SIGINT to the whole process group) during that removal must not stop it
+        # half-way. git itself dies of it, so nothing is committed.
+        for case in ("after a refusal", "after an interrupt during the gate", "after a passing gate"):
             with self.subTest(case=case):
                 s = self.scratch()
                 head = s.out("rev-parse", "HEAD")
@@ -665,48 +815,43 @@ class FailClosed(HookCase):
                 else:
                     s.write("f.txt", "1\n2-x\n3\n")
                     s.git("add", "f.txt")
-                    s.set_gate("interrupt")
-                # An rm on PATH that marks the start of the hook's removal of its temporary
-                # directory and waits 2 s before it, so the test can interrupt the hook while it
-                # cleans up. (Not git: git puts its own exec-path first on a hook's PATH.)
-                real_rm = shutil.which("rm", path=s.env["PATH"])
-                mark = s.root / "removing"
-                bin_dir = s.root / "bin"
-                bin_dir.mkdir()
-                (bin_dir / "rm").write_text(
-                    "#!/bin/sh\n"
-                    'case "$*" in *holdshort-pre-commit*)\n'
-                    f"  : > {shlex.quote(str(mark))}\n"
-                    "  sleep 2 ;;\n"
-                    "esac\n"
-                    f'exec {shlex.quote(real_rm)} "$@"\n', encoding="utf-8")
-                (bin_dir / "rm").chmod(0o755)
-                s.env["PATH"] = str(bin_dir) + os.pathsep + s.env["PATH"]
-                proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=s.env,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        start_new_session=True)
-                try:
-                    deadline = time.monotonic() + 30
-                    while time.monotonic() < deadline and not mark.exists():
-                        time.sleep(0.05)
-                    self.assertTrue(mark.exists(), "the hook must start removing its worktree")
+                    if case == "after an interrupt during the gate":
+                        s.set_gate("interrupt")
+
+                def interrupt(proc):
+                    # The hook is waiting on the paused rm, so the group exists: a
+                    # ProcessLookupError here fails the test.
                     for _ in range(3):
-                        try:
-                            os.killpg(proc.pid, signal.SIGINT)
-                        except ProcessLookupError:
-                            break
+                        os.killpg(proc.pid, signal.SIGINT)
                         time.sleep(0.1)
-                    self.assertNotEqual(proc.wait(timeout=60), 0)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait()
-                # git exits at the interrupt; the hook goes on removing after it.
-                deadline = time.monotonic() + 30
-                while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
-                    time.sleep(0.1)
+
+                code, output = self.run_paused_in_removal(s, ["commit", "-m", "x"], interrupt)
+                self.assertNotEqual(code, 0, output)
                 self.assert_no_leftovers(s)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
+
+    def test_a_signal_to_the_hook_during_removal_refuses_the_commit(self):
+        # A signal that reaches only the hook (git goes on waiting for it) while it removes its
+        # worktree after a passing gate: the removal finishes, and the commit is refused.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                s = self.scratch()
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head = s.out("rev-parse", "HEAD")
+
+                def signal_the_hook(proc, sig=sig):
+                    hooks = hook_pids(proc.pid)
+                    self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+                    os.kill(hooks[0], sig)
+
+                code, output = self.run_paused_in_removal(s, ["commit", "-m", "x"], signal_the_hook)
+                self.assertNotEqual(code, 0, "a signal to the hook must refuse the commit\n" + output)
+                self.assertIn("interrupted", output)
+                self.assertTrue(s.record.exists(), "the gate ran and passed before the signal")
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertEqual(s.out("diff", "--cached", "--name-only"), "f.txt", "the index is kept")
+                self.assert_no_leftovers(s)
 
 
 class IndexChangedDuringTheGate(HookCase):
@@ -735,6 +880,36 @@ class IndexChangedDuringTheGate(HookCase):
                               "the hook leaves what was staged in the index")
                 self.assert_no_leftovers(s)
 
+    def test_content_staged_while_the_hook_removes_its_worktree_refuses_the_commit(self):
+        # The hook's last check comes after its worktree is removed: content staged during that
+        # removal must not be committed ungated either.
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head, tree = s.out("rev-parse", "HEAD"), s.out("write-tree")
+        code, output = self.run_paused_in_removal(s, ["commit", "-m", "x"], stage=True)
+        self.assertNotEqual(code, 0, "content the gate never saw must not be committed\n" + output)
+        self.assertIn("the index changed while the gate ran", output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.gate_record()["tree"], tree, "the gate checked the original tree")
+        self.assertIn("late.txt", s.out("diff", "--cached", "--name-only").splitlines(),
+                      "the hook leaves what was staged in the index")
+        self.assert_no_leftovers(s)
+
+    def test_an_intent_to_add_entry_is_not_a_change(self):
+        # `git add -N` puts an entry in the index that neither write-tree nor the commit records;
+        # the hook's last check must not count it as content staged during the gate.
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        s.write("later.txt", "later\n")
+        s.git("add", "-N", "later.txt")
+        done = s.through_hook("commit", "-m", "x")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("later.txt", s.committed_contents())
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
+
     def test_content_staged_during_a_first_commit_gate_refuses_it(self):
         s = self.scratch(born=False)
         s.git("add", "-A")
@@ -745,6 +920,81 @@ class IndexChangedDuringTheGate(HookCase):
         self.assertNotEqual(s.git("rev-parse", "-q", "--verify", "HEAD", check=False).returncode, 0)
         self.assertIn("late.txt", s.out("ls-files").splitlines())
 
+
+class SparseAndSplitIndexes(HookCase):
+    """9. A sparse checkout is gated in full; a split index is left as it was."""
+
+    def test_files_outside_a_sparse_checkout_are_gated(self):
+        # A new linked worktree can inherit the user's sparse checkout. Checked out sparsely,
+        # the gate's checkout would lack the files outside it, and a check that skips missing
+        # files (tools/check_secrets.py) would pass without them.
+        for mode in ("cone", "cone with a sparse index"):
+            for content in ("passing", "failing"):
+                with self.subTest(mode=mode, content=content):
+                    s = self.scratch()
+                    docs = "guide\n" if content == "passing" else f"{MARKER}\n"
+                    s.write("docs/guide.txt", docs)
+                    s.git("add", "-A")
+                    s.git("commit", "-qm", "docs", "--no-verify")
+                    init = ["sparse-checkout", "init", "--cone"]
+                    if "sparse index" in mode:
+                        init.append("--sparse-index")
+                    s.git(*init)
+                    s.git("sparse-checkout", "set", "tools", ".githooks")
+                    self.assertFalse((s.repo / "docs" / "guide.txt").exists(),
+                                     "precondition: docs/ is outside the sparse checkout")
+                    s.write("f.txt", "1\n2-sparse\n3\n")
+                    s.git("add", "f.txt")
+                    head = s.out("rev-parse", "HEAD")
+                    done = s.through_hook("commit", "-m", "sparse")
+                    self.assertEqual(s.gate_record()["contents"].get("docs/guide.txt"), docs,
+                                     "the gate must see the files outside the sparse checkout")
+                    if content == "passing":
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                        self.assert_gate_saw_commit(s)
+                    else:
+                        self.assertNotEqual(done.returncode, 0,
+                                            "failing content outside the sparse checkout must refuse")
+                        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                    self.assertFalse((s.repo / "docs" / "guide.txt").exists(),
+                                     "the user's sparse checkout is left as it was")
+                    self.assert_no_leftovers(s)
+
+    def test_a_split_index_is_left_as_it_was(self):
+        # The hook reads the tree from a copy of the index that it writes whole
+        # (core.splitIndex=false): a copy written split could add a shared index file to the
+        # user's git directory. Pinned through git commit: a refused commit leaves the index and
+        # its shared files as they were (git commit itself updates the shared file's mtime, so
+        # names are compared, not times), and the gate sees the tree of the split index.
+        s = self.scratch()
+        s.git("config", "core.splitIndex", "true")
+        s.git("config", "splitIndex.maxPercentChange", "0")
+        s.write("f.txt", "1\n2-split\n3\n")
+        s.git("add", "f.txt")
+        s.git("update-index", "--split-index")  # after the add, which wrote the index whole
+        head, tree, staged = s.out("rev-parse", "HEAD"), s.out("write-tree"), s.index_contents()
+        gitdir = s.repo / ".git"
+
+        def shared():
+            return sorted(p.name for p in gitdir.glob("sharedindex.*"))
+
+        index_before, shared_before = (gitdir / "index").read_bytes(), shared()
+        self.assertIn(b"link", index_before, "precondition: the index links to a shared index")
+        self.assertNotEqual(shared_before, [], "precondition: the index is split")
+        s.set_gate("fail")
+        done = s.through_hook("commit", "-m", "split")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
+        self.assertEqual((gitdir / "index").read_bytes(), index_before, "the index is left as it was")
+        self.assertEqual(shared(), shared_before, "the hook writes no shared index file")
+        self.assert_gate_saw(s, tree, head, staged)
+        self.assert_no_leftovers(s)
+
+        s.set_gate("pass")
+        done = s.through_hook("commit", "-m", "split")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
