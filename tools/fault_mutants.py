@@ -45,6 +45,7 @@ import builtins
 import concurrent.futures
 import contextlib
 import functools
+import inspect
 import json
 import os
 import posixpath
@@ -873,10 +874,42 @@ def _watched_module(name: str) -> bool:
     return any(canon == c or canon.startswith(c + ".") for c in WATCHED)
 
 
-def _call_arg(call: ast.Call, position: int, keyword: str):
-    if len(call.args) > position:
-        return call.args[position]
-    return next((k.value for k in call.keywords if k.arg == keyword), None)
+def _sig_import(name, globals=None, locals=None, fromlist=(), level=0): ...
+def _sig_import_module(name, package=None): ...
+def _sig_resolve_name(name): ...
+def _sig_spec_from_file_location(name, location=None, *, loader=None, submodule_search_locations=None): ...
+def _sig_source_file_loader(fullname, path): ...
+def _sig_getattr(object, name, default=None, /): ...
+def _sig_vars(object=None, /): ...
+def _sig_none(): ...
+
+
+# The pinned signature of every judged call that reads a value: its arguments are bound to it before any is read, so
+# a duplicate, an extra positional, an unknown keyword or a missing argument is an error, never read as another
+# argument (GPT on b0804b5, F5). The patch and rebinding sites read no argument by name: every one is a replacement.
+SIGNATURES = {m: inspect.signature(stub) for stub, members in (
+    (_sig_import, ("__import__", "builtins.__import__", "importlib.__import__")),
+    (_sig_import_module, ("importlib.import_module", "importlib.util.find_spec")),
+    (_sig_resolve_name, ("pkgutil.resolve_name",)),
+    (_sig_spec_from_file_location, ("importlib.util.spec_from_file_location",)),
+    (_sig_source_file_loader, ("importlib.machinery.SourceFileLoader",)),
+    (_sig_getattr, tuple(GETATTR)),
+    (_sig_vars, ("vars", "builtins.vars")),
+    (_sig_none, ("globals", "locals", "builtins.globals", "builtins.locals"))) for m in members}
+
+
+def _bound(call: ast.Call, meaning: str) -> tuple[dict | None, str | None]:
+    """({parameter: argument expression}, None) for a judged call whose arguments bind to its callee's pinned
+    signature, or (None, why not): unpacked arguments, or a binding Python would refuse."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None, "its arguments are unpacked"
+    try:
+        bound = SIGNATURES[meaning].bind(*call.args, **{k.arg: k.value for k in call.keywords})
+    except TypeError as e:
+        return None, f"its arguments do not bind to {meaning}'s signature ({e})"
+    if len({k.arg for k in call.keywords}) != len(call.keywords):
+        return None, "a keyword is given twice"
+    return dict(bound.arguments), None
 
 
 def _watched_file(location: str) -> bool:
@@ -896,12 +929,13 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     relative name's package, given as a keyword or positionally) by resolver, a relative name against each package,
     __import__ only at level 0; or (None, "dynamic") when the name cannot be resolved; or (None, why the inventory
     cannot resolve it). GPT on 4298e71, F1; on cc3d645, F1."""
-    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-        return None, "its arguments are unpacked"
+    args, problem = _bound(call, meaning)
+    if problem:
+        return None, problem
     unexpected = sorted(k.arg for k in call.keywords if k.arg not in JUDGED_KEYWORDS[meaning])
     if unexpected:
         return None, f"it is given {unexpected}"
-    names = resolver.strings(_call_arg(call, 0, "name"))
+    names = resolver.strings(args.get("name"))
     if names is None:
         return None, "dynamic"
     if meaning == "pkgutil.resolve_name":  # "pkg.mod:obj", or a dotted path whose prefix is the module
@@ -909,7 +943,7 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     if meaning in ("importlib.import_module", "importlib.util.find_spec"):
         if not any(n.startswith(".") for n in names):
             return names, None
-        packages = resolver.strings(_call_arg(call, 1, "package"))
+        packages = resolver.strings(args.get("package"))
         if packages is None:
             return None, f"a relative name in {sorted(names)} with no package the inventory can resolve"
         import importlib.util
@@ -921,8 +955,8 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
                 except (ImportError, ValueError) as e:
                     return None, f"the relative name {n!r} in {package!r}: {e}"
         return frozenset(out), None
-    level = _call_arg(call, 4, "level")  # __import__(name, globals, locals, fromlist, level)
-    if level is not None and not (isinstance(level, ast.Constant) and level.value == 0):
+    level = args.get("level")  # exactly the int 0: not 0.0, not False (GPT on b0804b5, F5)
+    if level is not None and not (isinstance(level, ast.Constant) and type(level.value) is int and level.value == 0):
         return None, f"__import__ at level {ast.unparse(level)}: relative to the caller's own package"
     return names, None
 
@@ -1017,7 +1051,8 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                                             "and function-body code"))
             elif kind == "getattr":  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
-                         and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
+                         and not any(isinstance(a, ast.Starred) for a in node.args)  # name (GPT on 0383ee1, F2)
+                         and _bound(node, meaning)[1] is None)
                 attrs = resolver.strings(node.args[1]) if plain else None
                 fn = enclosing_function(node)
                 forwarding = (plain and attrs is None and len(node.args) == 2 and isinstance(fn, ast.FunctionDef)
@@ -1033,6 +1068,9 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 elif attrs and attrs & WATCHED_KEYS:
                     errors.append((node.lineno, f"getattr of {sorted(attrs & WATCHED_KEYS)} returns a watched "
                                                 "object: the inventory cannot follow it"))
+            elif kind == "namespace" and _bound(node, meaning)[1]:
+                errors.append((node.lineno, f"a namespace call whose {_bound(node, meaning)[1]}: the inventory "
+                                            "cannot tell whose names it holds"))
             elif meaning and meaning.startswith("unittest.mock.patch") and meaning not in NOT_A_REBINDING:
                 errors.append((node.lineno, f"an unrecognised form of the patch API: {ast.unparse(node.func)}"))
             elif PATCH_LIKE.search(last or ""):
@@ -1151,7 +1189,11 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             if unexpected:
                 errors.append((node.lineno, f"a load given {unexpected}: the inventory cannot tell what it loads"))
                 continue
-            location = _call_arg(node, FILE_LOADERS[meaning][1], FILE_LOADERS[meaning][0])
+            args, problem = _bound(node, meaning)
+            if problem:
+                errors.append((node.lineno, f"a load whose {problem}: the inventory cannot tell what it loads"))
+                continue
+            location = args.get(FILE_LOADERS[meaning][0])
             if location is None:  # importlib would take it from the loader (GPT on 0383ee1, F3)
                 errors.append((node.lineno, "a load with no location: the inventory cannot tell what it loads"))
                 continue

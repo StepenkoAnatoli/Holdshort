@@ -1858,6 +1858,49 @@ class T(base):
 '''
 
 
+# GPT on b0804b5, F5, exactly: a duplicate keyword beside a positional name, a duplicate location, and a float level.
+# The class: every judged callee that reads a value, given an argument Python would refuse (an extra positional, a
+# duplicate, a missing one, a bool level); controls: the same calls bound correctly (no problem). Never run.
+SIGNATURE_BINDING = '''
+import importlib
+import importlib.machinery
+import importlib.util
+import pkgutil
+import unittest
+
+
+class Holder:
+    now = 1
+
+
+importlib.import_module("json", name="sys")  # EXPECT
+importlib.util.spec_from_file_location("m", "a.py", location="sys.py")  # EXPECT
+__import__("json", level=0.0)  # EXPECT
+importlib.import_module("json", None, None)  # EXPECT
+importlib.util.find_spec("json", None, None)  # EXPECT
+importlib.__import__("json", None, None, (), 0, 1)  # EXPECT
+__import__("json", level=True)  # EXPECT
+pkgutil.resolve_name("json:loads", "extra")  # EXPECT
+importlib.machinery.SourceFileLoader("m", "a.py", path="b.py")  # EXPECT
+importlib.util.spec_from_file_location()  # EXPECT
+getattr(Holder)  # EXPECT
+vars(Holder, Holder)  # EXPECT
+globals(Holder)  # EXPECT
+importlib.import_module("json", package=None)
+importlib.util.spec_from_file_location("m", location="a.py")
+__import__("json", None, None, (), 0)
+__import__("json", level=0)
+importlib.machinery.SourceFileLoader("m", path="a.py")
+pkgutil.resolve_name("json:loads")
+getattr(Holder, "now", None)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2672,6 +2715,17 @@ class Inventory(unittest.TestCase):
 
     def test_a_watched_submodule_never_escapes_as_a_value(self):
         for name, text in (("fx_watched_submodules.py", WATCHED_SUBMODULES),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_judged_call_binds_to_its_callee_s_pinned_signature(self):
+        for name, text in (("fx_signature_binding.py", SIGNATURE_BINDING),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
