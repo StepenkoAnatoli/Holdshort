@@ -1525,10 +1525,36 @@ ODD_FORMS = ['importlib.import_module({v})', 'importlib.import_module(".x", {v})
              'importlib.util.spec_from_file_location("m", Path({v}) / "x.py")']
 
 
+# The classification each form gives each value (GPT on b0804b5, F7: the fuzz checks each one, not only that the scan
+# finishes): the values that are a problem, by form. From Python's own semantics, not the tool's: a value holding a
+# backslash or NUL is no accepted form; import_module and find_spec need a package for a relative name;
+# resolve_name(".x", package) needs a package it can resolve against; str() of a path read by a str-only judge must
+# hold no separator (and be no relative name); every pathlib step must give the same path under the POSIX and the
+# Windows flavor (C:/, a UNC root and a drive change it), and .parents[0] of a path with no parent raises.
+ODD_PROBLEMS = [
+    [".", "..", "\\", "\x00", "./", ".py"],
+    ["", "\\", "\x00"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    [".", "..", "\\", "\x00", "./", ".py"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    ["\\", "\x00"],
+    ["", ".", "..", "/", "\\", "\x00", "C:/", "//", "//s/share", "a/..", "./", ".py"],
+    ["\\", "\x00", "C:/", "//s/share"],
+    ["\\", "\x00", "C:", "C:/", "//s/share"],
+    ["", ".", "/", "\\", "\x00", "C:", "C:/", "//", "//s/share", "./"],
+    ["\\", "\x00", "C:", "C:/", "//s/share"],
+    ["\\", "\x00", "C:", "C:/", "//s/share"],
+]
+
+
 def odd_values_fixture():
     lines = ["import importlib", "import importlib.machinery", "import importlib.util", "import pkgutil",
              "import sys", "import unittest", "from pathlib import Path", ""]
-    lines += [form.format(v=repr(v)) for form in ODD_FORMS for v in ODD_VALUES]
+    lines += [form.format(v=repr(v)) + ("  # EXPECT" if v in ODD_PROBLEMS[f] else "")
+              for f, form in enumerate(ODD_FORMS) for v in ODD_VALUES]
     lines += ["", "", "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
     return "\n".join(lines)
 
@@ -2683,6 +2709,10 @@ class Inventory(unittest.TestCase):
         self.assertNotIn("Traceback", p.stdout + p.stderr)
         self.assertRegex(p.stdout, r"\d+ acts; \d+ inventory problems", p.stdout[-2000:] + p.stderr[-2000:])
         self.assertNotIn("the inventory failed", p.stdout, p.stdout)
+        lines = (tree.dir / "tools" / "fx_odd_values.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_an_exception_judging_a_node_is_an_inventory_error_at_its_line(self):
         tool = load_tool()  # its own module: the judge replaced below is this copy's alone
@@ -2769,6 +2799,46 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_file_that_cannot_be_read_or_parsed_is_a_problem_never_a_crash(self):
+        tree = Tree({"fx_broken.py": "import unittest\n\n\ndef broken(:\n    pass\n", "fx_bytes.py": "pass\n"})
+        self.addCleanup(tree.close)
+        (tree.dir / "tools" / "fx_bytes.py").write_bytes(b"import unittest\nNAME = '\xff\xfe'\n")
+        p = tree.run("--inventory")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual(len(problems), 2, p.stdout)
+        self.assertTrue(problems[0].startswith("PROBLEM tools/fx_broken.py:4: the inventory failed on this file "
+                                               "(SyntaxError"), problems)
+        self.assertTrue(problems[1].startswith("PROBLEM tools/fx_bytes.py:1: the inventory failed on this file "
+                                               "(UnicodeDecodeError"), problems)
+        p = tree.run("--inventory", "--files", "tools/missing.py")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("PROBLEM tools/missing.py:1: the inventory failed on this file (FileNotFoundError", p.stdout)
+
+    def test_a_stage_that_raises_is_a_problem_and_an_interruption_propagates(self):
+        tool = load_tool()  # its own module: the stage replaced below is this copy's alone
+        root = Path(tempfile.mkdtemp(prefix="fault-mutants-stage-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "tools").mkdir()
+        (root / "tools" / "fx_stage.py").write_text("import unittest\n", encoding="utf-8")
+        tool.ROOT, tool.FILES = root, ("tools/fx_stage.py",)
+
+        def failing(*args):
+            raise RuntimeError("stage failed")
+        tool.candidates = failing
+        found, problems = tool.inventory()
+        self.assertEqual(found, [])
+        self.assertEqual(problems, ["tools/fx_stage.py:1: the inventory failed on this file (RuntimeError: stage "
+                                    "failed); nothing in it is judged"])
+
+        def interrupted(*args):
+            raise KeyboardInterrupt
+        tool.candidates = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            tool.inventory()
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

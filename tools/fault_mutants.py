@@ -1353,56 +1353,71 @@ def candidates(text: str, tree: ast.AST) -> set[int]:
     return found
 
 
+def _inventory_file(rel: str) -> tuple[list[Act], list[str]]:
+    """(acts, problems) of one test file: its reading, decoding, parsing, markers, scripts, control sites and
+    candidates."""
+    problems = []
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    lines = text.split("\n")
+    found = parse_markers(text, rel)
+    ids = [a.id for a in found]
+    problems += [f"{rel}: duplicate id {i}" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    heads = statement_heads(tree)
+    script_list = scripts(text, tree)
+    in_string = {n for node in ast.walk(tree) if isinstance(node, (ast.Constant, ast.JoinedStr))
+                 and node.end_lineno > node.lineno for n in range(node.lineno + 1, node.end_lineno + 1)}
+    allowed = {n for lo, hi in heads.values() for n in range(lo, hi + 1)} - in_string
+    for first, _, code, stree in script_list:
+        sheads = statement_heads(stree, first - 1)
+        heads.update(sheads)
+        allowed |= {n for lo, hi in sheads.values() for n in range(lo, hi + 1)}
+    for a in found:  # markers on a statement's own lines (its header, for a compound one), so the trace sees them
+        if a.first not in allowed:
+            problems.append(f"{rel}:{a.first}: marker {a.id} is not on a statement the trace can see")
+    spans = [(a.first, a.last, a) for a in found if not a.site and a.base == a.id]
+    for lo, hi, a in spans:
+        inner = [b for b in found if b is not a and not b.site and b.base == b.id and lo <= b.first <= hi]
+        if inner and a.kind != "composite":
+            problems.append(f"{rel}:{lo}: block {a.id} holds {[b.id for b in inner]}: mark it composite")
+        if a.kind == "composite" and not inner:
+            problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
+    covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
+    sites, errors = control_sites(text, tree, rel)
+    problems += [f"{rel}:{n}: {e}" for n, e in errors]
+    for n, what in sites:
+        head = heads.get(n, (n, n))
+        text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
+        if not re.search(r"site \S+ (" + "|".join(SITE_CLASSES) + ")", text_span):
+            problems.append(f"{rel}:{n}: unmarked control site: {what}")
+    for n in sorted(candidates(text, tree)):
+        head = heads.get(n, (n, n))
+        text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
+        if n not in covered and not NOACT.search(text_span) and not re.search(r"site \S+ \w+", text_span):
+            problems.append(f"{rel}:{n}: unmarked candidate: {lines[n - 1].strip()[:100]}")
+    for a in found:  # every site act has a removal: derived from its site, or given
+        if a.site:
+            try:
+                mutate(text, a)
+            except SystemExit as e:
+                problems.append(str(e))
+    return found, problems
+
+
 def inventory():
+    """Every act of every test file, and every problem. A file that cannot be read, decoded, parsed or judged, at
+    any stage, is a problem at its line (line 1 when there is none) and is not judged further; the run fails. An
+    interruption (KeyboardInterrupt, SystemExit) is never turned into a problem (GPT on b0804b5, F7)."""
     all_acts, problems = [], []
     for rel in FILES:
-        text = (ROOT / rel).read_text(encoding="utf-8")
-        tree = ast.parse(text)
-        lines = text.split("\n")
-        found = parse_markers(text, rel)
-        ids = [a.id for a in found]
-        problems += [f"{rel}: duplicate id {i}" for i in sorted({i for i in ids if ids.count(i) > 1})]
-        heads = statement_heads(tree)
-        script_list = scripts(text, tree)
-        in_string = {n for node in ast.walk(tree) if isinstance(node, (ast.Constant, ast.JoinedStr))
-                     and node.end_lineno > node.lineno for n in range(node.lineno + 1, node.end_lineno + 1)}
-        allowed = {n for lo, hi in heads.values() for n in range(lo, hi + 1)} - in_string
-        for first, _, code, stree in script_list:
-            sheads = statement_heads(stree, first - 1)
-            heads.update(sheads)
-            allowed |= {n for lo, hi in sheads.values() for n in range(lo, hi + 1)}
-        for a in found:  # markers on a statement's own lines (its header, for a compound one), so the trace sees them
-            if a.first not in allowed:
-                problems.append(f"{rel}:{a.first}: marker {a.id} is not on a statement the trace can see")
-        spans = [(a.first, a.last, a) for a in found if not a.site and a.base == a.id]
-        for lo, hi, a in spans:
-            inner = [b for b in found if b is not a and not b.site and b.base == b.id and lo <= b.first <= hi]
-            if inner and a.kind != "composite":
-                problems.append(f"{rel}:{lo}: block {a.id} holds {[b.id for b in inner]}: mark it composite")
-            if a.kind == "composite" and not inner:
-                problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
-        covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
         try:
-            sites, errors = control_sites(text, tree, rel)
-        except Exception as e:  # the inventory reports what it cannot judge, never crashes
-            sites, errors = [], [(1, f"the inventory failed reading this file ({type(e).__name__}: {e})")]
-        problems += [f"{rel}:{n}: {e}" for n, e in errors]
-        for n, what in sites:
-            head = heads.get(n, (n, n))
-            text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
-            if not re.search(r"site \S+ (" + "|".join(SITE_CLASSES) + ")", text_span):
-                problems.append(f"{rel}:{n}: unmarked control site: {what}")
-        for n in sorted(candidates(text, tree)):
-            head = heads.get(n, (n, n))
-            text_span = " ".join(lines[k - 1] for k in range(head[0], head[1] + 1))
-            if n not in covered and not NOACT.search(text_span) and not re.search(r"site \S+ \w+", text_span):
-                problems.append(f"{rel}:{n}: unmarked candidate: {lines[n - 1].strip()[:100]}")
-        for a in found:  # every site act has a removal: derived from its site, or given
-            if a.site:
-                try:
-                    mutate(text, a)
-                except SystemExit as e:
-                    problems.append(str(e))
+            found, more = _inventory_file(rel)
+        except Exception as e:
+            line = e.lineno if isinstance(e, SyntaxError) and e.lineno else 1
+            problems.append(f"{rel}:{line}: the inventory failed on this file ({type(e).__name__}: {e}); nothing in "
+                            "it is judged")
+            continue
+        problems += more
         all_acts += found
     return all_acts, problems
 
