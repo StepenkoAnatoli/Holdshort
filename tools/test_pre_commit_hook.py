@@ -963,12 +963,12 @@ class SparseAndSplitIndexes(HookCase):
     def test_a_split_index_is_left_as_it_was(self):
         # The hook reads the tree from a copy of the index that it writes whole
         # (core.splitIndex=false): a copy written split could add a shared index file to the
-        # user's git directory. Pinned through git commit: a refused commit leaves the index and
-        # its shared files as they were (git commit itself updates the shared file's mtime, so
-        # names are compared, not times), and the gate sees the tree of the split index.
+        # user's git directory. The hook is run here as git runs it (GIT_INDEX_FILE set, from
+        # the top of the checkout), not through git commit, which refreshes the index before any
+        # hook and may rewrite it itself (it does for racily clean entries, on Apple's git).
         s = self.scratch()
         s.git("config", "core.splitIndex", "true")
-        s.git("config", "splitIndex.maxPercentChange", "0")
+        s.git("config", "splitIndex.maxPercentChange", "0")  # every split write: a new shared file
         s.write("f.txt", "1\n2-split\n3\n")
         s.git("add", "f.txt")
         s.git("update-index", "--split-index")  # after the add, which wrote the index whole
@@ -981,16 +981,21 @@ class SparseAndSplitIndexes(HookCase):
         index_before, shared_before = (gitdir / "index").read_bytes(), shared()
         self.assertIn(b"link", index_before, "precondition: the index links to a shared index")
         self.assertNotEqual(shared_before, [], "precondition: the index is split")
-        s.set_gate("fail")
-        done = s.through_hook("commit", "-m", "split")
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
-        self.assertEqual((gitdir / "index").read_bytes(), index_before, "the index is left as it was")
-        self.assertEqual(shared(), shared_before, "the hook writes no shared index file")
-        self.assert_gate_saw(s, tree, head, staged)
-        self.assert_no_leftovers(s)
+        env = dict(s.env, GIT_INDEX_FILE=str(gitdir / "index"))
+        for gate in ("fail", "pass"):
+            with self.subTest(gate=gate):
+                s.set_gate(gate)
+                if s.record.exists():
+                    s.record.unlink()
+                done = subprocess.run([str(s.repo / ".githooks" / "pre-commit")], cwd=s.repo,
+                                      env=env, capture_output=True, text=True, timeout=300)
+                self.assertEqual(done.returncode != 0, gate == "fail", done.stdout + done.stderr)
+                self.assertEqual((gitdir / "index").read_bytes(), index_before,
+                                 "the hook leaves the index as it was")
+                self.assertEqual(shared(), shared_before, "the hook writes no shared index file")
+                self.assert_gate_saw(s, tree, head, staged)
+                self.assert_no_leftovers(s)
 
-        s.set_gate("pass")
         done = s.through_hook("commit", "-m", "split")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assert_gate_saw_commit(s)
