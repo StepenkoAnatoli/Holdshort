@@ -772,6 +772,10 @@ After GPT's sixty-third review of #179 (test code only): nothing a test expects 
     value the kernel refuses read as an older kernel on both sides: C8, R6, R9, R12, R12b and R16 passed); R9 names
     the keeper's outcome in words written here, not any text of production's table (two texts swapped passed); the
     census tests and the control's test take their driven test's one row (DrivenRows) too
+
+After a hand-run GPT review of #179 at eac3c3f, triaged on 7d8e689 (test code only):
+  - B1 requires its probe's one call to be signal 0 through its own pidfd, refused with the errno (P3): only the errno
+    was checked, and a probe sending another signal, which the refusal stops too, passed
 """
 from __future__ import annotations
 
@@ -3576,9 +3580,11 @@ class GroupIdReuse(unittest.TestCase):
                     code = errno.ENOSYS if err == "enosys" else errno.EPERM
                     self.assertEqual(r["after"], [True, code], f"the refusal is not what the case needs: {r}")
                     self.assertFalse(r["pidfds"], f"pidfds were taken as usable while pidfd_send_signal is refused: {r}")
-                    # the answer came from the refusal, reached by _pidfds() itself, not from another failure
-                    self.assertTrue(r["probe_calls"] and all(c[1] == code for c in r["probe_calls"]),
-                                    f"_pidfds() did not reach the refused pidfd_send_signal: {r}")
+                    # the answer came from the refusal, reached by _pidfds() itself, not from another failure: its one
+                    # call, signal 0 through its own pidfd, refused with this errno (a hand-run GPT review of eac3c3f,
+                    # P3: only the errno was checked, and a probe sending another signal, which the refusal stops too,
+                    # passed)
+                    self.assertEqual(r["probe_calls"], [[0, code]], f"_pidfds() did not ask as it should: {r}")
                     self.assertEqual(r["timeout"][0], "verified", r)
                     self.assertEqual(r["child_rc"], -15, f"the timeout's command was not ended by its SIGTERM: {r}")
                     self.assertEqual(r["exit"][0], "verified", r)
