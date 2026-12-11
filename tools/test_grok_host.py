@@ -4729,95 +4729,6 @@ sys.exit(d.main(sys.argv[1:]))
     # The owner's acceptance matrix for the guard (2026-12-08): one ledger pair per row, cumulative counts from the
     # server's own log or the mock's, with the decision hash of each request.
 
-    CHILD_SCRIPT = f"""import importlib.util, os, signal, sys, time
-spec = importlib.util.spec_from_file_location("scripted_child", {str(DISPATCH)!r})
-d = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(d)
-mode, rest = sys.argv[2], sys.argv[3:]
-here = os.path.dirname(os.path.abspath(__file__))
-def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
-    with open(os.path.join(here, "fired.log"), "a") as log:
-        log.write(mode + " " + what + "\\n")  # no-act: the test's own fault log
-def observed(target, fn):  # each exception leaving a scripted fault, recorded where it leaves: its target, the call
-    calls = []             # number and the errno; the fault's own marker is logged before it acts (GPT on 680fb49, F2)
-    def run(*a, **k):
-        calls.append(1)
-        try:
-            return fn(*a, **k)  # no-act: forwards to the function observed
-        except OSError as e:
-            with open(os.path.join(here, "raised.log"), "a") as log:
-                log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")  # no-act: the test's own exception log
-            raise  # no-act: what the fault raised, after it is recorded
-    return run
-real_sync, real_write = d._sync_dir, d._write_private
-real_consume = d._consume
-def consume(*a, **k):
-    r = real_consume(*a, **k)
-    if r is None and mode.startswith("pause-after-consume:"):
-        fired("paused after the consumption")
-        release = mode.split(":", 1)[1]
-        open(release + ".paused", "w").close()  # no-act: tells the test the pause has begun (a handshake)
-        with open(release, encoding="utf-8") as fifo:  # a FIFO: the open blocks until the test opens it to write
-            token = fifo.read()  # act pause-after-consume/pause pause -> token = None
-        with open(release + ".returned", "w", encoding="utf-8") as f:
-            f.write(str(token))  # no-act: the test's own record of what the pause returned
-    return r
-if mode.startswith("pause-after-consume:"):
-    d._consume = consume  # site pause-after-consume/consume act
-if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
-    def no_flush(path):
-        fired("directory flush failed")
-        raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise -> return real_sync(path)
-    d._sync_dir = observed("_sync_dir", no_flush)  # site fail-dir-flush/sync act
-if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
-    calls = []
-    def second_fails(path):
-        calls.append(path)
-        if len(calls) == 2:
-            fired("final directory flush failed")
-            raise OSError(5, "Input/output error")  # act fail-final-dir-flush/raise raise
-        return real_sync(path)
-    d._sync_dir = observed("_sync_dir", second_fails)  # site fail-final-dir-flush/sync act
-if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
-    def write(path, data):
-        if path.name != d.EVIDENCE_FILE:
-            return real_write(path, data)
-        fired("completion signal fault")
-        if mode == "marker-write-fails":
-            raise OSError(28, "No space left on device")  # act marker-write-fails/raise raise -> return real_write(path, data)
-        if mode == "marker-flush-fails":
-            real_write(path, data)  # act marker-flush-fails/write write
-        else:
-            real_write(path, data[: len(data) // 2])  # act marker-torn/write write
-        raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise -> return None
-    d._write_private = observed("_write_private", write)  # site marker-write-fails/write-private act
-if mode == "kill-after-response":  # the child is killed after it received the response, before its artifact
-    def kill_at_response(path, data):
-        if path.name == "response.json":
-            fired("SIGKILL after the response")
-            os.kill(os.getpid(), signal.SIGKILL)  # act kill-after-response/kill kill
-        return real_write(path, data)
-    d._write_private = kill_at_response  # site kill-after-response/write-private act
-real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
-def changed_inputs(args):
-    fired("inputs changed")
-    return ("0" * 64, "0" * 64)  # act refuse/inputs-changed replace -> return real_file_shas(args)
-if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
-    d._file_shas = changed_inputs  # site refuse-then-stop/file-shas act
-    def stop_before_note(priv, why, consumed):  # _report_refusal's signature since 5a92f77 (GPT on 5a92f77, F2)
-        fired("SIGKILL before the refusal note")
-        os.kill(os.getpid(), signal.SIGKILL)  # act refuse-then-stop/kill kill
-    d._report_refusal = stop_before_note  # site refuse-then-stop/report act
-if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
-    d._file_shas = changed_inputs  # site refuse/file-shas act
-if mode == "refuse-close-fails":
-    def close(*a, **k):
-        fired("closure failed")
-        raise OSError(5, "Input/output error")  # act refuse-close-fails/raise raise -> return real_record_outcome(*a, **k)
-    d._record_outcome = observed("_record_outcome", close)  # site refuse-close-fails/record act
-sys.exit(d.main(rest))
-"""
-
     # mode: (the faults it records, in order, as each fires; the exceptions that left them, as observed where they
     # left: target, call number, errno; the child's exit, as the operating system reported it to the process that
     # waited for it). The last two are what the fault-free path cannot produce (GPT on 680fb49, F2)
@@ -4860,7 +4771,7 @@ sys.exit(rc)
         from unittest import mock
         script, recorder = self.dir / "scripted-child.py", self.dir / "exit-recorder.py"
         if not script.exists():
-            script.write_text(self.CHILD_SCRIPT)
+            script.write_text(CHILD_SCRIPT)
         recorder.write_text(self.EXIT_RECORDER)
         log, raised, exits = self.dir / "fired.log", self.dir / "raised.log", self.dir / f"{label}-exits.log"
         for f in (log, raised, exits):
@@ -4996,7 +4907,7 @@ sys.exit(rc)
         self.ledger = self.dir / "q35-ledger.txt"
         D, argv, auth, brief = self.captured_child("q35")
         script = self.dir / "scripted-child.py"
-        script.write_text(self.CHILD_SCRIPT)
+        script.write_text(CHILD_SCRIPT)
         release = self.dir / "q35-release"
         os.mkfifo(release)  # the winner's pause reads it: only the token written below ends it (GPT on 8f6150e, F4)
         winner = subprocess.Popen([sys.executable, str(script), str(DISPATCH), f"pause-after-consume:{release}",
@@ -5076,24 +4987,6 @@ sys.exit(rc)
     # record releases it; a later dispatch needs a fresh decision. One ledger pair per row; the counts are the server's
     # own; each row also checks the active task state, the used hashes and nonces, the outcome records and the
     # watchdog's classification.
-
-    PARENT_SCRIPT = f"""import importlib.util, os, signal, sys
-spec = importlib.util.spec_from_file_location("scripted_parent", {str(DISPATCH)!r})
-d = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(d)
-mode, rest = sys.argv[2], sys.argv[3:]
-real = d._record_outcome
-def record(*a, **k):
-    cls = a[5] if len(a) > 5 else k.get("cls")
-    if cls != "closed" and mode == "before-completion":
-        os.kill(os.getpid(), signal.SIGKILL)  # act before-completion/kill kill
-    r = real(*a, **k)
-    if cls != "closed" and mode == "after-completion":
-        os.kill(os.getpid(), signal.SIGKILL)  # act after-completion/kill kill
-    return r
-d._record_outcome = record  # site scripted-parent/record act
-sys.exit(d.main(rest))
-"""
 
     def outcome_server(self, *behaviours: str):
         """(url, posts, release): a loopback server answering each POST as told, in order, then as the mock does:
@@ -5213,7 +5106,7 @@ sys.exit(d.main(rest))
         import subprocess
         script = self.dir / "scripted-parent.py"
         if not script.exists():
-            script.write_text(self.PARENT_SCRIPT)
+            script.write_text(PARENT_SCRIPT)
         return subprocess.run([sys.executable, str(script), str(DISPATCH), mode, "--brief", str(brief), "--policy",
                                str(policy), "--decision", str(decision), "--base-url", url, "--ledger",
                                str(self.ledger), "--state-dir", str(self.dir / state)],
@@ -6428,6 +6321,117 @@ for _cls in (Dispatch, GPTReviewBfd78ba, GPTReview9d89e01, GPTReview7e9564d, GPT
 # the loop names go: a module-level name for a test class is a second copy of its tests to the loader (_cls named
 # OwnerDecisions46fa979 last, so its tests ran twice under one id; GPT on 62999b9, F4's duplicate check)
 del _cls, _name
+
+
+# The scripted child and the scripted parent the acceptance and resolution matrices run, at module level: the
+# inventory resolves a script's placeholders only outside a class body (GPT on 5fdb3ed, F1).
+CHILD_SCRIPT = f"""import importlib.util, os, signal, sys, time
+spec = importlib.util.spec_from_file_location("scripted_child", {str(DISPATCH)!r})
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+mode, rest = sys.argv[2], sys.argv[3:]
+here = os.path.dirname(os.path.abspath(__file__))
+def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
+    with open(os.path.join(here, "fired.log"), "a") as log:
+        log.write(mode + " " + what + "\\n")  # no-act: the test's own fault log
+def observed(target, fn):  # each exception leaving a scripted fault, recorded where it leaves: its target, the call
+    calls = []             # number and the errno; the fault's own marker is logged before it acts (GPT on 680fb49, F2)
+    def run(*a, **k):
+        calls.append(1)
+        try:
+            return fn(*a, **k)  # no-act: forwards to the function observed
+        except OSError as e:
+            with open(os.path.join(here, "raised.log"), "a") as log:
+                log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")  # no-act: the test's own exception log
+            raise  # no-act: what the fault raised, after it is recorded
+    return run
+real_sync, real_write = d._sync_dir, d._write_private
+real_consume = d._consume
+def consume(*a, **k):
+    r = real_consume(*a, **k)
+    if r is None and mode.startswith("pause-after-consume:"):
+        fired("paused after the consumption")
+        release = mode.split(":", 1)[1]
+        open(release + ".paused", "w").close()  # no-act: tells the test the pause has begun (a handshake)
+        with open(release, encoding="utf-8") as fifo:  # a FIFO: the open blocks until the test opens it to write
+            token = fifo.read()  # act pause-after-consume/pause pause -> token = None
+        with open(release + ".returned", "w", encoding="utf-8") as f:
+            f.write(str(token))  # no-act: the test's own record of what the pause returned
+    return r
+if mode.startswith("pause-after-consume:"):
+    d._consume = consume  # site pause-after-consume/consume act
+if mode == "fail-dir-flush":  # the response directory's flush fails, after both response files were written
+    def no_flush(path):
+        fired("directory flush failed")
+        raise OSError(5, "Input/output error")  # act fail-dir-flush/raise raise -> return real_sync(path)
+    d._sync_dir = observed("_sync_dir", no_flush)  # site fail-dir-flush/sync act
+if mode == "fail-final-dir-flush":  # the second directory flush, after the completion signal, fails
+    calls = []
+    def second_fails(path):
+        calls.append(path)
+        if len(calls) == 2:
+            fired("final directory flush failed")
+            raise OSError(5, "Input/output error")  # act fail-final-dir-flush/raise raise
+        return real_sync(path)
+    d._sync_dir = observed("_sync_dir", second_fails)  # site fail-final-dir-flush/sync act
+if mode in ("marker-write-fails", "marker-flush-fails", "marker-torn"):  # the completion signal's own write
+    def write(path, data):
+        if path.name != d.EVIDENCE_FILE:
+            return real_write(path, data)
+        fired("completion signal fault")
+        if mode == "marker-write-fails":
+            raise OSError(28, "No space left on device")  # act marker-write-fails/raise raise -> return real_write(path, data)
+        if mode == "marker-flush-fails":
+            real_write(path, data)  # act marker-flush-fails/write write
+        else:
+            real_write(path, data[: len(data) // 2])  # act marker-torn/write write
+        raise OSError(5, "Input/output error")  # act marker-flush-fails/raise raise -> return None
+    d._write_private = observed("_write_private", write)  # site marker-write-fails/write-private act
+if mode == "kill-after-response":  # the child is killed after it received the response, before its artifact
+    def kill_at_response(path, data):
+        if path.name == "response.json":
+            fired("SIGKILL after the response")
+            os.kill(os.getpid(), signal.SIGKILL)  # act kill-after-response/kill kill
+        return real_write(path, data)
+    d._write_private = kill_at_response  # site kill-after-response/write-private act
+real_file_shas, real_record_outcome = d._file_shas, d._record_outcome
+def changed_inputs(args):
+    fired("inputs changed")
+    return ("0" * 64, "0" * 64)  # act refuse/inputs-changed replace -> return real_file_shas(args)
+if mode == "refuse-then-stop":  # the child refuses and commits its closure, then stops before its refusal note
+    d._file_shas = changed_inputs  # site refuse-then-stop/file-shas act
+    def stop_before_note(priv, why, consumed):  # _report_refusal's signature since 5a92f77 (GPT on 5a92f77, F2)
+        fired("SIGKILL before the refusal note")
+        os.kill(os.getpid(), signal.SIGKILL)  # act refuse-then-stop/kill kill
+    d._report_refusal = stop_before_note  # site refuse-then-stop/report act
+if mode in ("refuse", "refuse-close-fails"):  # after its consumption the child finds the inputs changed: it refuses
+    d._file_shas = changed_inputs  # site refuse/file-shas act
+if mode == "refuse-close-fails":
+    def close(*a, **k):
+        fired("closure failed")
+        raise OSError(5, "Input/output error")  # act refuse-close-fails/raise raise -> return real_record_outcome(*a, **k)
+    d._record_outcome = observed("_record_outcome", close)  # site refuse-close-fails/record act
+sys.exit(d.main(rest))
+"""
+
+
+PARENT_SCRIPT = f"""import importlib.util, os, signal, sys
+spec = importlib.util.spec_from_file_location("scripted_parent", {str(DISPATCH)!r})
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+mode, rest = sys.argv[2], sys.argv[3:]
+real = d._record_outcome
+def record(*a, **k):
+    cls = a[5] if len(a) > 5 else k.get("cls")
+    if cls != "closed" and mode == "before-completion":
+        os.kill(os.getpid(), signal.SIGKILL)  # act before-completion/kill kill
+    r = real(*a, **k)
+    if cls != "closed" and mode == "after-completion":
+        os.kill(os.getpid(), signal.SIGKILL)  # act after-completion/kill kill
+    return r
+d._record_outcome = record  # site scripted-parent/record act
+sys.exit(d.main(rest))
+"""
 
 
 if __name__ == "__main__":

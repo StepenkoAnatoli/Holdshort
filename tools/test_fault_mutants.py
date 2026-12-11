@@ -1305,6 +1305,42 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F1, exactly: a default calling __import__ under a parameter of that name (the default runs in
+# the enclosing scope, where __import__ is the builtin); and a judged call in a class body. Both are refused.
+DEFAULT_SHADOW = '''
+import importlib
+import unittest
+
+
+def f(__import__=__import__("sys")):  # EXPECT
+    pass
+
+
+class Suite(unittest.TestCase):
+    found = importlib.import_module("json")  # EXPECT
+
+    def test_nothing(self):
+        self.assertTrue(importlib.import_module("json"))
+'''
+
+# Python 3.12 type aliases and type parameters: evaluated lazily, in their own scope. Refused.
+TYPE_SCOPES = '''
+import importlib
+import unittest
+
+type Alias = importlib.import_module("json")  # EXPECT
+
+
+def generic[T: importlib.import_module("json")](x):  # EXPECT
+    return x
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(generic)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1970,6 +2006,25 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         text = (tree.dir / "tools" / "fx_path_values.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_parameter_shadows_nothing_outside_its_function_s_body(self):
+        tree = Tree({"fx_default_shadow.py": DEFAULT_SHADOW})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_default_shadow.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "type aliases and type parameters are Python 3.12 syntax")
+    def test_type_aliases_and_type_parameters_are_refused(self):
+        tree = Tree({"fx_type_scopes.py": TYPE_SCOPES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_type_scopes.py").read_text(encoding="utf-8").split("\n")
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)

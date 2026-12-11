@@ -347,12 +347,17 @@ MAX_VALUES = 64
 
 
 def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
-    """Where node sits, if not in module-level or function-body code: an annotation, a default, a decorator, a
-    class's base or keyword, a lambda or a comprehension. Those are evaluated in a scope other than the one lexically
-    around them, or not at all; the inventory resolves no value there and judges no call there (GPT on 3da4cd2,
-    F1). A class body is resolved as its own scope (a name it binds is refused)."""
+    """Where node sits, if not in module-level or plain function-body code: an annotation, a default, a decorator, a
+    class's base or keyword, a class body, a type alias or type parameter, a lambda or a comprehension. Those are
+    evaluated in a scope other than the one lexically around them, at another time, or not at all; the inventory
+    resolves no value there and judges no call there, whatever a parameter of that name would shadow (GPT on 3da4cd2,
+    F1; on 5fdb3ed, F1)."""
     child, p = node, parents.get(id(node))
     while p is not None:
+        if hasattr(ast, "TypeAlias") and isinstance(p, ast.TypeAlias):
+            return "a type alias"
+        if any(child is t for t in getattr(p, "type_params", None) or []):
+            return "a type parameter"
         if isinstance(p, ast.Lambda):
             return "a lambda"
         if isinstance(p, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension)):
@@ -360,6 +365,8 @@ def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
         if isinstance(p, ast.arg) and child is p.annotation or isinstance(p, ast.AnnAssign) and child is p.annotation:
             return "an annotation"
         if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(child is x for x in p.body):
+                return None  # the innermost scope holding node in its body is a function's: a plain body
             if child is p.returns:
                 return "an annotation"
             if any(child is d for d in p.decorator_list):
@@ -368,6 +375,8 @@ def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
                 return "a signature (an annotation or a default)"
         if isinstance(p, ast.ClassDef) and any(child is x for x in p.decorator_list + p.bases + p.keywords):
             return "a class's decorator, base or keyword"
+        if isinstance(p, ast.ClassDef) and any(child is x for x in p.body):
+            return "a class body"
         child, p = p, parents.get(id(p))
     return None
 
@@ -733,15 +742,20 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         return p
 
     def shadowed(node):
-        """A bare name that is a parameter of an enclosing function: not the builtin or module it would name."""
+        """A bare name that is a parameter of a function whose body holds it: not the builtin or module it would
+        name. A function's own defaults, annotations and decorators are not in its body: there its parameters shadow
+        nothing (GPT on 5fdb3ed, F1)."""
         if not isinstance(node, ast.Name):
             return False
-        fn = enclosing_function(node)
-        while fn is not None:
-            a = fn.args
-            if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
-                return True
-            fn = enclosing_function(fn)
+        child, p = node, parents.get(id(node))
+        while p is not None:
+            in_body = (isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(child is b for b in p.body)
+                       or isinstance(p, ast.Lambda) and child is p.body)
+            if in_body:
+                a = p.args
+                if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
+                    return True
+            child, p = p, parents.get(id(p))
         return False
 
     def owned_self(node):
@@ -762,7 +776,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                             node.args[lead:] + [k.value for k in node.keywords]))
             elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
-            elif kind == "getattr" and not shadowed(node.func) and _context_problem(node, parents):
+            elif kind == "getattr" and _context_problem(node, parents):
                 errors.append((node.lineno, f"a judged call in {_context_problem(node, parents)} "
                                             f"({ast.unparse(node)[:60]}): the inventory resolves only module-level "
                                             "and function-body code"))
@@ -873,14 +887,14 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
+        where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
+        if where:  # before any shadowing: there no parameter shadows the callee (GPT on 5fdb3ed, F1)
+            errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
+                                        "resolves only module-level and function-body code"))
+            continue
         if kind in ("file-loader", "import") and not shadowed(node.func) and _callee_problem(node.func, tree):
             errors.append((node.lineno, f"a judged call whose {_callee_problem(node.func, tree)} "
                                         f"({ast.unparse(node)[:60]}): the inventory cannot tell what it calls"))
-            continue
-        where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
-        if where and not shadowed(node.func):
-            errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
-                                        "resolves only module-level and function-body code"))
             continue
         if kind == "file-loader" and not shadowed(node.func):
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
