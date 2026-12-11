@@ -1234,7 +1234,12 @@ function appendWhole(path, text, read) {
         if (e?.code !== 'EEXIST') throw e;
       }
     } else {
-      fd = openSync(path, constants.O_RDWR | constants.O_APPEND);
+      // opened without blocking, as every file is that the run reads: an open for writing waits while another process
+      // holds a lease on the file (Linux, fcntl F_SETLEASE, up to /proc/sys/fs/lease-break-time), with the trace locked,
+      // and fails at once instead (EAGAIN), exit 4 (GPT review of #193, round 18: R18-1). A regular file is written the
+      // same with or without it; Windows has no O_NONBLOCK. The exclusive creates ('ax+' above, the lock, a decision or
+      // Outcome file, a temporary file) open no file that stood, so no lease is held on what they open
+      fd = openSync(path, constants.O_RDWR | constants.O_APPEND | (constants.O_NONBLOCK ?? 0));
       // only a regular file is appended to: a FIFO or a device opened in its place reads as empty and keeps no line
       // (GPT review of #193, round 15: R15-1; an empty ledger replaced by a FIFO took the line, and the command
       // succeeded with no record)

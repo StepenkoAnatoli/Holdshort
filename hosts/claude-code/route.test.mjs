@@ -3,7 +3,7 @@
 // Node built-ins only: node --test docs/orchestration/smartrouter/route.test.mjs
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, existsSync, appendFileSync, cpSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2116,7 +2116,7 @@ test('GPT review of #193, round 17 (R17-1): rate\'s digests are of the bytes its
   assert.equal(bound('r17-5'), digestOf(loaded), 'the digest of the policy the decision was made under');
 });
 
-test('GPT review of #193, round 17 (the class of R17-1): no file read while the lock is held waits on a FIFO put at its path: a decision file, a dispatch\'s stored decision, a calibration run\'s observations, the policy and an outcome a reference names are refused as not regular files', { skip: process.platform === 'win32' }, () => {
+test('GPT review of #193, round 17 (the class of R17-1): no file read while the lock is held waits on a FIFO put at its path: a decision file, a dispatch\'s stored decision, a calibration run\'s observations, the policy and an outcome a reference names are refused as not regular files, and the lock is released', { skip: process.platform === 'win32' }, () => {
   const fifo = (p) => { rmSync(p, { force: true }); assert.equal(spawnSync('mkfifo', [p]).status, 0); };
   const call = (expr) => inChild(`
     const r = await import(${JSON.stringify(ROUTE)});
@@ -2139,18 +2139,21 @@ test('GPT review of #193, round 17 (the class of R17-1): no file read while the 
   fifo(join(t2, 'calibration-1', 'observations.json'));
   const obs = join(t2, 'calibration-1', 'observations.json');
   assert.equal(ends(call(`r.rate({ traceDir: ${JSON.stringify(t2)}, policyPath: ${JSON.stringify(HP2_OFF_PATH)}, now: ${JSON.stringify(NOW)} })`), 'rate'), `refused 4 calibration-1/observations.json is unreadable (not a regular file); refusing to rate (${obs})`);
+  assert.ok(!existsSync(join(t2, 'route.lock')), 'the lock is released (GPT review of #193, round 18: R18-2)');
   // the policy
   const dir = archivedPath(tmp(), 'fifo.json');
   fifo(dir);
   assert.match(ends(call(`r.status('r17-6', { traceDir: ${JSON.stringify(t1)}, policyPath: ${JSON.stringify(dir)} })`), 'status'), /^refused 2 cannot read policy .*fifo\.json \(not a regular file\)$/);
   assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
-  // an outcome a typed reference names (E1), resolved while the policy is loaded
+  // an outcome a typed reference names (E1), resolved while the policy is loaded, here by status, which holds the lock
+  // (GPT review of #193, round 18: R18-2; loadPolicy alone took no lock)
   refStore();
   const named = join(REF_TRACE, 'outcomes', 'ref-q-3.json');
   fifo(named);
   try {
     const path = withLine('cc-opus-high', 'outcome: ref-q fix@T2 accepted 2026-10-18 (trace/outcomes/ref-q-3.json)');
-    assert.match(ends(call(`r.loadPolicy(${JSON.stringify(path)})`), 'loadPolicy'), /trace\/outcomes\/ref-q-3\.json cannot be read \(not a regular file\)/);
+    assert.match(ends(call(`r.status('r17-6', { traceDir: ${JSON.stringify(t1)}, policyPath: ${JSON.stringify(path)} })`), 'status'), /^refused 2 .*trace\/outcomes\/ref-q-3\.json cannot be read \(not a regular file\)/);
+    assert.ok(!existsSync(join(t1, 'route.lock')), 'the lock is released');
   } finally {
     rmSync(named, { force: true });
   }
@@ -2180,6 +2183,78 @@ test('GPT review of #193, round 17 (R17-2): a store read for anything but an app
   const one = open(refPolicy((p) => { profileOf(p, 'cc-opus-high').evidence.push(lines[0]); }));
   const six = open(refPolicy((p) => { profileOf(p, 'cc-opus-high').evidence.push(...lines); }));
   assert.equal(six, one, 'no descriptor held for a store read for the policy');
+});
+
+// GPT review of #193, round 18 (R18-1): the append opened the file it read for writing without O_NONBLOCK. On Linux, an
+// open for writing waits while another process holds a read lease on the file (fcntl F_SETLEASE), up to
+// /proc/sys/fs/lease-break-time (45 s by default), and the trace stayed locked meanwhile. Opened without blocking, the
+// open fails at once (EAGAIN): the command refuses (exit 4), the file it wrote first is removed again, the store is left
+// as it is, and the lock is released. A write lease at the read, the same class, is refused the same way: that read
+// was already opened without blocking. Each case runs in a child, so one that waits is killed and fails rather than
+// hanging the suite; python3 holds the lease, ignoring the signal a lease break sends it
+const LEASE = `import fcntl, os, signal, sys, time
+signal.signal(signal.SIGIO, signal.SIG_IGN)
+path, kind, ready = sys.argv[1:4]
+fd = os.open(path, os.O_RDONLY if kind == 'read' else os.O_RDWR)
+fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK if kind == 'read' else fcntl.F_WRLCK)
+open(ready, 'w').close()
+time.sleep(60)`;
+function leased(path, kind, fn) {
+  const ready = join(tmp(), 'ready');
+  const holder = spawn('python3', ['-I', '-c', LEASE, path, kind, ready], { stdio: 'ignore' });
+  try {
+    const until = Date.now() + 10000;
+    while (!existsSync(ready)) {
+      assert.ok(Date.now() < until, `python3 holds a ${kind} lease on ${basename(path)} (CONTRIBUTING.md)`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    return fn();
+  } finally {
+    // the lease goes with the holder's descriptor, which is closed once the holder has exited (a zombie holds no file):
+    // what follows waits for that, so it does not meet the lease
+    holder.kill('SIGKILL');
+    const gone = () => { try { return readFileSync(`/proc/${holder.pid}/stat`, 'utf8').split(') ').pop().startsWith('Z'); } catch { return true; } };
+    const until = Date.now() + 5000;
+    while (!gone()) {
+      assert.ok(Date.now() < until, 'the lease holder has exited');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
+test('GPT review of #193, round 18 (R18-1): an append does not wait on a lease another process holds on the file: decide, dispatch, outcome and a usage reading refuse at once, remove what they wrote first and release the lock', { skip: process.platform !== 'linux' }, () => {
+  const call = (expr) => inChild(`
+    const r = await import(${JSON.stringify(ROUTE)});
+    try { ${expr}; console.log('answered'); }
+    catch (e) { console.log('refused', e.code, e.message); }`);
+  const refuses = (path, kind, expr, want, what) => {
+    const held = readFileSync(path);
+    const c = leased(path, kind, () => call(expr));
+    assert.equal(c.signal, null, `${what}: ends on its own (${c.stderr})`);
+    assert.equal(c.stdout.trim(), want, what);
+    assert.ok(readFileSync(path).equals(held), `${what}: ${basename(path)} is left as it is`);
+    assert.ok(!existsSync(join(dirname(path), 'route.lock')), `${what}: the lock is released`);
+  };
+  const opts = (t, more = '') => `{ traceDir: ${JSON.stringify(t)}, policyPath: ${JSON.stringify(POLICY_PATH)}, now: ${JSON.stringify(NOW)}${more} }`;
+  // decide, on a ledger that holds lines: the decision file it wrote is removed again
+  const t = tmp();
+  const kept = run(req({ taskId: 'r18-1' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  refuses(ledger, 'read', `r.decide(${JSON.stringify(req({ taskId: 'r18-2' }))}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); decision file r18-2-1.json was removed again, so nothing is recorded', 'decide');
+  assert.ok(!existsSync(join(t, 'decisions', 'r18-2-1.json')));
+  // dispatch, which writes nothing else
+  refuses(ledger, 'read', `r.dispatch('r18-1', 'cc-opus-high', ${opts(t, `, projectStop: ${CLEAR_JSON}`)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN)', 'dispatch');
+  // outcome: the Outcome file it wrote is removed again
+  dispatch('r18-1', 'cc-opus-high', API(t));
+  const o = outcome({ 'task-id': 'r18-1', 'original-brief-fingerprint': kept.briefFingerprint });
+  refuses(ledger, 'read', `r.recordOutcome(${JSON.stringify(o)}, ${opts(t)})`, 'refused 4 cannot append to ledger.jsonl (EAGAIN); outcome r18-1-3.json was removed again, so nothing is recorded', 'outcome');
+  assert.ok(!existsSync(join(t, 'outcomes', 'r18-1-3.json')));
+  // a usage reading, on usage.jsonl
+  const u = tmp();
+  route.recordUsage(READING, { traceDir: u, policyPath: USAGE_POLICY_PATH, now: NOW });
+  refuses(join(u, 'usage.jsonl'), 'read', `r.recordUsage(${JSON.stringify(READING)}, { traceDir: ${JSON.stringify(u)}, policyPath: ${JSON.stringify(USAGE_POLICY_PATH)}, now: '2026-10-17T19:05:00Z' })`, 'refused 4 cannot append to usage.jsonl (EAGAIN)', 'usage');
+  // the class: a write lease on the ledger as it is read, which was already opened without blocking
+  refuses(ledger, 'write', `r.decide(${JSON.stringify(req({ taskId: 'r18-3' }))}, ${opts(t)})`, `refused 4 cannot read ledger.jsonl (EAGAIN); refusing to read or append (${ledger})`, 'a write lease at the read');
+  assert.ok(!existsSync(join(t, 'decisions', 'r18-3-1.json')));
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

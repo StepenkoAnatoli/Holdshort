@@ -125,10 +125,14 @@ lock and every other file read while the lock is held (the policy, the decision 
 observations, an Outcome a typed reference names) are read through a descriptor opened without blocking, and only when
 it holds a regular file, so a FIFO, a socket or a device put at the path, before the read or as it is made, is never
 read and never holds the lock; each is read as far as the size it had when it was opened, and an undo's read-back as far
-as one byte past the file with the whole line, so no read goes on while another process keeps writing to the file. A
-digest of one of them (`rate`'s `ledger-sha256` and `usage-sha256`, a decision's `policy-sha256`) is of the bytes that
-read took, never of a second read. A request, an Outcome or a usage reading named on the command line is read before
-the lock is taken, as given (a pipe, as from `<(...)`, is read whole).
+as one byte past the file with the whole line, so no read goes on while another process keeps writing to the file. The
+append's own open of the file it read, for writing, is made without blocking too: on Linux, such an open waits while
+another process holds a lease on the file (`fcntl` `F_SETLEASE`), up to the lease-break time (45 s by default), and the
+lock would be held meanwhile; it fails at once instead (`EAGAIN`, exit 4, nothing recorded). Every other file the
+adapter opens for writing is created exclusively, so it is no file that stood and holds no lease. A digest of a file
+read while the lock is held (`rate`'s `ledger-sha256` and `usage-sha256`, a decision's `policy-sha256`) is of the bytes
+that read took, never of a second read. A request, an Outcome or a usage reading named on the command line is read
+before the lock is taken, as given (a pipe, as from `<(...)`, is read whole).
 The file is then read back through the descriptor, and is called restored only when it is byte for byte what
 it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
