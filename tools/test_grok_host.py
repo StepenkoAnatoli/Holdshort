@@ -1830,8 +1830,6 @@ class IncompleteMock(Dispatch):
         """A loopback server answering every POST with the scenario declared by the arguments: the valid "stop" reply
         naming the requested model, or that reply shaped by finish, model, choice and extra (a fault). What it emits is
         checked against the declaration after each dispatch (incomplete_emission_problem), as #185's servers are."""
-        import http.server
-        import threading
         spec = {"finish": finish, "model": model, "choice": choice, "extra": extra}
         faulty = (finish, model, choice, extra) != ("stop", None, None, None)
 
@@ -6519,7 +6517,6 @@ class BreakTest3d215f8(IncompleteMock):
     def raw(self, payload: bytes) -> str:
         """A loopback server answering any request with these raw bytes (a malformed HTTP reply)."""
         import socket
-        import threading
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
         srv.listen(8)
