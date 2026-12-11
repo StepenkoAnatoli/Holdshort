@@ -1424,6 +1424,24 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F4, exactly: NAME, (x, y) = ("json", "a") was accepted; with it, a nested list target. Only a
+# flat tuple of plain names is accepted. Never run: the inventory judges it.
+NESTED_TUPLE = '''
+import importlib
+import unittest
+
+NAME, (x, y) = ("json", "a")
+importlib.import_module(NAME)  # EXPECT
+OTHER, [p, q] = ("json", "ab")
+importlib.import_module(OTHER)  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2125,6 +2143,17 @@ class Inventory(unittest.TestCase):
 
     def test_one_watched_set_serves_every_judge(self):
         for name, text in (("fx_watched_one_set.py", WATCHED_ONE_SET),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_tuple_unpacking_resolves_only_into_a_flat_tuple_of_plain_names(self):
+        for name, text in (("fx_nested_tuple.py", NESTED_TUPLE),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
