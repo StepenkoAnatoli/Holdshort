@@ -20,13 +20,17 @@ index, and these tests pin it:
      and the retry after a passing gate records the real merge;
   3. a clean tree still commits, and a failing gate on clean content refuses;
   4. the gate sees what `commit -a`, `commit -- <paths>` and `commit --amend` commit, not the
-     stale index, and never sees an unstaged change;
+     stale index, and never sees an unstaged change; symbolic links and line endings are
+     checked out as CI checks them out, whatever the user's config says; a submodule is gated
+     by the commit it records, and another one staged during the gate refuses the commit;
   5. a first commit (no HEAD) is gated the same way, in a temporary worktree on the index,
      whatever the working tree holds; content that assume-unchanged hides from `git diff` is
      gated as staged;
   6. fail-closed setup: no temporary directory, a gate missing from the commit, a commit from
      a linked worktree, a broken gate worktree, a worktree that cannot be removed (non-root
-     only), and an interrupt during the gate, which leaves nothing behind. While the hook
+     only), and an interrupt during the gate, which leaves nothing behind. The hook runs no
+     tool but git, bash, python3, mktemp, cp and rm, and without any of the last three the
+     commit is refused. While the hook
      removes its worktree it is paused (an rm on PATH waits for the test): Ctrl-C to the whole
      commit then leaves nothing behind, and a signal to the hook alone (INT, TERM, HUP) still
      refuses the commit after the removal finishes;
@@ -82,9 +86,14 @@ MARKER = {marker_head!r} + {marker_tail!r}  # split, so this file does not hold 
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
-contents = {{}}
+contents, links = {{}}, {{}}
 for p in sorted(pathlib.Path(".").rglob("*")):
-    if p.parts[0] == ".git" or not p.is_file():
+    if p.parts[0] == ".git":
+        continue
+    if p.is_symlink():
+        links[p.as_posix()] = os.readlink(p)
+        continue
+    if not p.is_file():
         continue
     # bytes, decoded leniently: a stray binary file shows as an extra entry, not a crash
     contents[p.as_posix()] = p.read_bytes().decode("utf-8", "replace")
@@ -99,6 +108,7 @@ RECORD.write_text(json.dumps({{
     "status": subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],
                              capture_output=True, text=True).stdout,
     "contents": contents,
+    "links": links,
 }}), encoding="utf-8")
 mode = CONTROL.read_text(encoding="utf-8").strip() if CONTROL.exists() else "pass"
 if mode == "stage":
@@ -106,6 +116,11 @@ if mode == "stage":
     user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
     (user / "late.txt").write_text(MARKER + "\n", encoding="utf-8")
     subprocess.run(["git", "add", "late.txt"], cwd=user, check=True)
+if mode.startswith("stage-gitlink "):
+    # Stage another commit for the submodule at sub, in the user's checkout.
+    user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
+    subprocess.run(["git", "update-index", "--cacheinfo", "160000," + mode.split()[1] + ",sub"],
+                   cwd=user, check=True)
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
 if mode == "break-gitfile":
@@ -649,6 +664,72 @@ class WhatTheGateSees(HookCase):
         self.assert_no_leftovers(s)
 
 
+    def test_links_and_line_endings_are_checked_out_as_ci_does(self):
+        # Whatever the user's config says: a symbolic link as a link (core.symlinks=false
+        # would write a file holding its target), and line endings as committed (core.autocrlf
+        # or core.eol would write CRLF), except where the repository's .gitattributes ask for
+        # a conversion, which CI's checkout makes too.
+        cases = {
+            "core.symlinks=false": ({"core.symlinks": "false"}, None, "\n"),
+            "core.autocrlf=true": ({"core.autocrlf": "true"}, None, "\n"),
+            "core.eol=crlf": ({"core.eol": "crlf"}, "lines.txt text\n", "\n"),
+            "eol=crlf in .gitattributes": ({}, "lines.txt text eol=crlf\n", "\r\n"),
+        }
+        for name, (config, attributes, eol) in cases.items():
+            with self.subTest(case=name):
+                s = self.scratch()
+                for key, value in config.items():
+                    s.git("config", key, value)
+                if attributes:
+                    s.write(".gitattributes", attributes)
+                    s.git("add", ".gitattributes")
+                s.write("lines.txt", "a\nb\n")
+                s.git("add", "lines.txt")
+                target = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=s.repo,
+                                        env=s.env, input="g.txt", capture_output=True,
+                                        text=True, check=True, timeout=60).stdout.strip()
+                s.git("update-index", "--add", "--cacheinfo", f"120000,{target},link")
+                done = s.through_hook("commit", "-m", name)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                rec = s.gate_record()
+                self.assertEqual(rec["tree"], s.out("rev-parse", "HEAD^{tree}"))
+                self.assertEqual(rec["links"], {"link": "g.txt"},
+                                 "a symbolic link is checked out as a link")
+                self.assertEqual(rec["contents"]["lines.txt"], f"a{eol}b{eol}",
+                                 "line endings are as committed, or as .gitattributes ask")
+                self.assert_no_leftovers(s)
+
+    def test_a_submodule_is_gated_by_the_commit_it_records(self):
+        # The gate's checkout holds a submodule as the commit it records: an empty directory,
+        # as in CI's checkout, which fetches no submodules. The hook's last check compares
+        # that commit: another one staged while the gate runs refuses the commit.
+        s = self.scratch()
+        first = s.out("rev-parse", "HEAD")
+        s.write("g.txt", "g2\n")
+        s.git("commit", "-q", "--no-verify", "-am", "second")
+        second = s.out("rev-parse", "HEAD")
+        s.git("update-index", "--add", "--cacheinfo", f"160000,{first},sub")
+        done = s.through_hook("commit", "-m", "submodule")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        rec = s.gate_record()
+        self.assertEqual(rec["tree"], s.out("rev-parse", "HEAD^{tree}"))
+        self.assertEqual(s.out("rev-parse", "HEAD:sub"), first)
+        self.assertEqual([n for n in rec["contents"] if n.startswith("sub/")], [],
+                         "no submodule contents are checked out")
+        self.assert_no_leftovers(s)
+
+        head = s.out("rev-parse", "HEAD")
+        s.control.write_text(f"stage-gitlink {second}", encoding="utf-8")
+        s.write("f.txt", "1\n2-submodule\n3\n")
+        s.git("add", "f.txt")
+        done = s.through_hook("commit", "-m", "late submodule")
+        self.assertNotEqual(done.returncode, 0, "a submodule commit staged during the gate "
+                            "must refuse the commit")
+        self.assertIn("the index changed while the gate ran", done.stdout + done.stderr)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.out("rev-parse", ":sub"), second, "what was staged stays staged")
+        self.assert_no_leftovers(s)
+
 class FirstCommit(HookCase):
     """5. A first commit (no HEAD) is gated like any other: in a temporary worktree, on the index."""
 
@@ -720,6 +801,52 @@ class FailClosed(HookCase):
         self.assertEqual(s.state(), state)
         self.assert_dirt_untouched(s, "untracked")
         self.assertEqual(len(s.worktrees()), 1)
+
+    def test_a_tool_that_cannot_run_refuses_the_commit(self):
+        # With only git, bash, python3 (for the gate), mktemp, cp and rm on PATH, the hook
+        # commits, and no command it runs is missing: it uses nothing else. Without any one
+        # of the system tools, the commit is refused. A check whose command cannot run must
+        # never read as a pass: a grep that could not run once let the checkout's completeness
+        # check through.
+        s = self.scratch()
+        bin_dir = s.root / "bin"
+        bin_dir.mkdir()
+        system = ("mktemp", "cp", "rm")
+        for name in ("git", "bash", "python3") + system:
+            # The tool under test from PATH; the system's own copy of the others, as a wrapper
+            # first on PATH (some hosted shells put an rm guard there) can need a later entry.
+            found = ((shutil.which(name, path="/usr/bin:/bin") if name in system else None)
+                     or shutil.which(name, path=s.env["PATH"]))
+            self.assertIsNotNone(found, f"precondition: {name} is installed")
+            (bin_dir / name).symlink_to(found)
+        s.env["PATH"] = str(bin_dir)
+        s.write("f.txt", "1\n2-tools\n3\n")
+        s.git("add", "f.txt")
+        done = s.through_hook("commit", "-m", "tools")
+        output = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, output)
+        self.assertNotIn("not found", output, "the hook ran a command that is not on PATH")
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
+        for name in system:
+            with self.subTest(missing=name):
+                head = s.out("rev-parse", "HEAD")
+                s.write("f.txt", f"1\n2-without-{name}\n3\n")
+                s.git("add", "f.txt")
+                (bin_dir / name).rename(s.root / name)
+                try:
+                    done = s.through_hook("commit", "-m", f"without {name}")
+                finally:
+                    (s.root / name).rename(bin_dir / name)
+                self.assertNotEqual(done.returncode, 0,
+                                    f"without {name} the commit must be refused")
+                self.assertIn("commit refused", done.stdout + done.stderr)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                # Without rm the hook cannot remove its temporary directory; it says so.
+                for leftover in s.tmpdir.iterdir():
+                    shutil.rmtree(leftover)
+                s.git("worktree", "prune")
+                self.assert_no_leftovers(s)
 
     def test_gate_missing_from_the_commit_refuses(self):
         s = self.scratch()
@@ -970,7 +1097,8 @@ class SparseAndSplitIndexes(HookCase):
         # split write of a copy does add one. The hook is run as git runs it (GIT_INDEX_FILE
         # set, from the top of the checkout), not through git commit, which refreshes the
         # index before any hook and may rewrite it itself (it does for racily clean entries,
-        # on Apple's git).
+        # on Apple's git). Times are not compared: every git command that reads a split index
+        # sets its shared index file's modification time to now, `git commit` included.
         s = self.scratch()
         s.git("config", "core.splitIndex", "true")
         s.git("config", "splitIndex.maxPercentChange", "0")

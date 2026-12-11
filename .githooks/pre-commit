@@ -3,7 +3,8 @@
 # on the exact content being committed (HEAD + the index git is committing).
 # Fail-closed: a failure to build that content, a gate failure, a change to that
 # content before the hook exits, a signal, or a failure to clean up after the
-# gate refuses the commit.
+# gate refuses the commit. Besides git and python3 the hook runs only mktemp,
+# cp and rm, and decides nothing on whether another command could run.
 #
 # How: git names the index it is committing in GIT_INDEX_FILE (a temporary
 # index for `commit -a` and `commit -- <paths>`). `git write-tree` on a copy of
@@ -11,7 +12,17 @@
 # full in a throwaway linked worktree, and the gate runs there. The worktree
 # starts at HEAD; a first commit has no HEAD, so it starts at a temporary root
 # commit of the empty tree, which nothing refers to. Sparse checkout is off in
-# that worktree, and the hook checks that every tracked file is there.
+# that worktree, and the hook checks that every file the tree records is there.
+#
+# The files are checked out as CI's checkout makes them, whatever the user's
+# config says: symbolic links as links (core.symlinks), and line endings as
+# committed (core.autocrlf, core.eol), except where the repository's
+# .gitattributes ask for a conversion, which CI makes too. A submodule is
+# recorded by the commit it points at: its directory is empty in the gate's
+# checkout, as in CI's (no submodules are fetched), and the hook's last check
+# compares that commit. Filter drivers, and attributes from outside the
+# repository (core.attributesFile, .git/info/attributes), still apply, as in
+# the user's own checkout; the repository's .gitattributes name no filter.
 #
 # Nothing in the user's checkout is touched: not its files (staged, unstaged or
 # untracked), not its index or stash, and not the state of a merge,
@@ -21,7 +32,9 @@
 # `git add` does, and an entry under .git/worktrees that it removes with its
 # worktree. It writes its copy of the index whole, so a split index gains no
 # shared index file, and it adds its worktree with absolute paths, so the
-# repository's config is left as it was.
+# repository's config is left as it was. Reading a split index sets its shared
+# index file's modification time to now, as every git command that reads the
+# index does (`git commit` included), so that the file is not pruned.
 #
 # A plain `git commit` does not hold the index lock while its hooks run, and it
 # commits the index as it is when the hook exits: anything staged meanwhile
@@ -69,10 +82,17 @@ GATE="tools/run_regression.py"
 PY="$(command -v python3 || command -v python || true)"
 [ -n "$PY" ] || { echo "pre-commit: no python3 on PATH — commit refused" >&2; exit 1; }
 
-if ! HEAD_OID="$(git rev-parse -q --verify 'HEAD^{commit}')"; then
-  # Only an unborn branch (a first commit) may lack a HEAD commit.
-  HEAD_REF="$(git symbolic-ref -q HEAD)" && ! git rev-parse -q --verify "$HEAD_REF" >/dev/null \
-    || refuse "HEAD does not name a commit"
+# Only an unborn branch (a first commit) may lack a HEAD commit. `rev-parse -q
+# --verify` exits 1 for a name that does not resolve; any other failure is an
+# error, not an answer.
+HEAD_EXIT=0
+HEAD_OID="$(git rev-parse -q --verify 'HEAD^{commit}')" || HEAD_EXIT=$?
+if [ "$HEAD_EXIT" -ne 0 ]; then
+  [ "$HEAD_EXIT" -eq 1 ] || refuse "cannot read HEAD (git rev-parse exit $HEAD_EXIT)"
+  HEAD_REF="$(git symbolic-ref -q HEAD)" || refuse "HEAD does not name a commit"
+  REF_EXIT=0
+  git rev-parse -q --verify "$HEAD_REF" >/dev/null || REF_EXIT=$?
+  [ "$REF_EXIT" -eq 1 ] || refuse "HEAD does not name a commit"
   HEAD_OID=""
 fi
 
@@ -168,9 +188,11 @@ WT_PREFIX="$(git -C "$WT" rev-parse --show-prefix)" || WT_PREFIX="?"
 # git in the gate's worktree, reading it whole. A new linked worktree can
 # inherit sparse checkout, which would leave files out of the checkout (and the
 # gate would pass without them); the sparse index and core.ignoreStat would
-# hide them from the checks below.
+# hide them from the checks below. Links and line endings as CI checks them out
+# (see the top of this file).
 wt_git() {
-  git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false -c core.ignoreStat=false "$@"
+  git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false -c core.ignoreStat=false \
+    -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
 }
 wt_git read-tree --no-sparse-checkout --reset -u "$TREE" \
   || refuse "cannot check out the content being committed"
@@ -179,10 +201,15 @@ CHECKED="$(wt_git write-tree)" && [ "$CHECKED" = "$TREE" ] \
 # Every entry is an ordinary checked-out file ("H"): none skipped by sparse
 # checkout ("S") or assumed unchanged (lower case). And every file is there,
 # as its entry says: `update-index --refresh` fails on a missing or changed one.
+# The listing has one entry per line (ls-files quotes a name holding a newline),
+# and the shell matches it itself: no command that could fail to run decides it.
 LISTING="$(wt_git ls-files -t -v)" || refuse "cannot list the gate's checkout"
-if [ -n "$LISTING" ] && printf '%s\n' "$LISTING" | grep -qv '^H '; then
-  refuse "the gate's checkout leaves tracked files out (sparse checkout or skipped entries)"
-fi
+NL='
+'
+case "$NL$LISTING" in
+  *"$NL"[!H]* | *"$NL"H[!\ ]*)
+    refuse "the gate's checkout leaves tracked files out (sparse checkout or skipped entries)" ;;
+esac
 wt_git update-index --refresh >/dev/null \
   || refuse "the gate's checkout does not hold every file being committed"
 [ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
