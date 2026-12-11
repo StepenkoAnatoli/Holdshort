@@ -1784,6 +1784,70 @@ class BreakTestA0e2a0b(unittest.TestCase):
         self.assertEqual(api.reads_after, 0, "no pull request read after the deciding poll")
 
 
+class ReviewRound247cada(unittest.TestCase):
+    """GPT review of #237 at 247cada."""
+
+    def test_f1_malformed_state_then_outage_still_exits_three(self):
+        # A non-string mergeable_state followed by an exhausted read raised
+        # TypeError while the outage message was built, skipping the verdict.
+        for raw in (123, [1], {"x": 1}, True):
+            with self.subTest(raw=raw):
+                class Malformed(FakeApi):
+                    def __init__(self):
+                        super().__init__()
+                        self.reads = 0
+
+                    def call(self, method, path, body=None):
+                        if method == "GET" and path == f"/repos/{REPO}/pulls/99":
+                            self.reads += 1
+                            self.calls.append((method, path, body))
+                            if self.reads == 1:
+                                return 200, {"number": 99, "mergeable_state": raw, "head": {"sha": HEAD1}}
+                            return 503, {}
+                        return super().call(method, path, body)
+
+                canary, code = run_probe(Malformed())
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn(f"seen before that: {raw!r}", canary.failure)
+                self.assertIn("CANNOT PROBE", sc.render(canary))
+
+    def test_f1_malformed_state_to_the_deadline_is_a_verdict(self):
+        # An unhashable state used to raise TypeError in the `in accept`
+        # lookup (also on #202's head); it now reads as a state that never
+        # became `behind`.
+        class Unhashable(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99":
+                    self.calls.append((method, path, body))
+                    return 200, {"number": 99, "mergeable_state": [1], "head": {"sha": HEAD1}}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(Unhashable())
+        self.assertEqual(code, 1)
+        self.assertIn("never reported 'behind' (last state '[1]')", canary.failure)
+
+    def test_f2_lost_check_run_answer_still_counts_as_a_placed_check(self):
+        # The server creates the check and the answer is lost: the flag must
+        # already be set, so a failed cleanup warns about a green check.
+        for mode in ("transport", 503):
+            with self.subTest(mode=mode):
+                class CreatedThenLost(FakeApi):
+                    def call(self, method, path, body=None):
+                        if method == "POST" and path == f"/repos/{REPO}/check-runs":
+                            super().call(method, path, body)  # the run is created
+                            if mode == "transport":
+                                raise sc.TransportError("POST check-runs: timed out")
+                            return 503, {"message": "Service Unavailable"}
+                        return super().call(method, path, body)
+
+                api = CreatedThenLost(delete_status=503)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 1)
+                self.assertEqual(len(api.created_runs), 1)
+                self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
+
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
 

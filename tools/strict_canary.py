@@ -186,9 +186,22 @@ class EnvironmentBlocked(ProbeError):
 
 
 class GitHubUnavailable(EnvironmentBlocked):
-    """A read still failed with a 5xx, or with no HTTP response, after every
-    retry. GitHub did not answer, so the probe has no verdict: it exits 3
-    (cannot probe), not 1, and the remedy is to run it again later."""
+    """A probe read still failed with a 5xx, or with no HTTP response, after
+    every retry, so the probe has no verdict and exits 3 (cannot probe) — unless
+    cleanup then fails too, which makes it exit 1. No answer can mean a GitHub
+    outage (run again later) or a misconfiguration that fails every run, such
+    as a name that does not resolve or a TLS failure (check --api-root and the
+    runner's network). Cleanup lookups and the diagnostic check-runs listing
+    never raise this."""
+
+
+def _state_text(raw) -> str:
+    """A mergeable_state as text. GitHub sends a string; anything else (a
+    number, a list, an object) is shown by its repr so that it can never equal
+    an accepted state, be unhashable in a set lookup, or break a join."""
+    if isinstance(raw, str) and raw:
+        return raw
+    return "unknown" if raw in (None, "") else repr(raw)
 
 
 def _is_server_error(status: int) -> bool:
@@ -455,7 +468,7 @@ class StrictCanary:
                     f"{', '.join(seen) if seen else 'none'}"
                 ) from exc
             self._require(status == 200, f"GET pulls/{self.pr} -> HTTP {status}")
-            last = _field(pr, "mergeable_state") or "unknown"
+            last = _state_text(_field(pr, "mergeable_state"))
             seen.append(last)
             if last in accept or self._monotonic() >= deadline:
                 return last, pr

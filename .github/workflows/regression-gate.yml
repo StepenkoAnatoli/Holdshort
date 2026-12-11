@@ -69,8 +69,10 @@ name: regression-gate
 # (no token, a --timeout or --poll-interval that is not finite and positive, a
 # GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT that is not a positive integer), 3 CANNOT
 # PROBE: the environment refuses a step the probe needs — for instance a
-# repository that forbids Actions-created pull requests — or a read got no answer
-# from GitHub (5xx or no response) on every retry. A cleanup failure turns 3 into 1.
+# repository that forbids Actions-created pull requests — or a probe read got no
+# answer from GitHub (5xx or no response) on every retry. Cleanup lookups and the
+# diagnostic listing added to an existing failure never make it 3, and a cleanup
+# failure turns 3 into 1.
 
 on:
   push:
