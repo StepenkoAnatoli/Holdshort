@@ -1255,7 +1255,7 @@ def through_a_parameter(importlib):
 
 
 held = importlib  # EXPECT
-importlib.import_module("json")  # EXPECT
+importlib.import_module("json")  # the parameter above binds only in its own function's scope chain (b0804b5, F1)
 
 
 class T(unittest.TestCase):
@@ -1531,6 +1531,170 @@ def odd_values_fixture():
     lines += [form.format(v=repr(v)) for form in ODD_FORMS for v in ODD_VALUES]
     lines += ["", "", "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
     return "\n".join(lines)
+
+
+# GPT on b0804b5, F1, exactly: a parameter beside a local import of the same name, the import called; with its
+# control, the parameter alone. The class: every other binding form beside a watched import of the callee's name
+# (each call reads an unrelated module, so only the binding can be the problem), a builtin's name bound, and the
+# import alone (no problem). Never run: the inventory judges it.
+CALLEE_BINDINGS = """
+import unittest
+from importlib import import_module as fetch_g
+
+
+def f(fetch):
+    from importlib import import_module as fetch
+    return fetch("sys")  # EXPECT
+
+
+f(None)
+
+
+def control_parameter(fetch):
+    return fetch("sys")
+
+
+def control_import():
+    from importlib import import_module as fetch
+    return fetch("json")
+
+
+def positional_only(fetch, /):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def keyword_only(*, fetch):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def star(*fetch):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def star_star(**fetch):
+    from importlib import import_module as fetch
+    return fetch("json")  # EXPECT
+
+
+def assigned():
+    from importlib import import_module as fetch
+    fetch = None
+    return fetch("json")  # EXPECT
+
+
+def augmented():
+    from importlib import import_module as fetch
+    fetch += None
+    return fetch("json")  # EXPECT
+
+
+def annotated():
+    from importlib import import_module as fetch
+    fetch: object = None
+    return fetch("json")  # EXPECT
+
+
+def loop():
+    from importlib import import_module as fetch
+    for fetch in ():
+        pass
+    return fetch("json")  # EXPECT
+
+
+def within():
+    from importlib import import_module as fetch
+    with open(__file__) as fetch:
+        pass
+    return fetch("json")  # EXPECT
+
+
+def caught():
+    from importlib import import_module as fetch
+    try:
+        pass
+    except Exception as fetch:
+        pass
+    return fetch("json")  # EXPECT
+
+
+def walrus():
+    from importlib import import_module as fetch
+    (fetch := None)
+    return fetch("json")  # EXPECT
+
+
+def comprehension():
+    from importlib import import_module as fetch
+    [0 for fetch in ()]
+    return fetch("json")  # EXPECT
+
+
+def deleted():
+    from importlib import import_module as fetch
+    del fetch
+    return fetch("json")  # EXPECT
+
+
+def defined():
+    from importlib import import_module as fetch
+
+    def fetch():
+        pass
+    return fetch("json")  # EXPECT
+
+
+def classed():
+    from importlib import import_module as fetch
+
+    class fetch:
+        pass
+    return fetch("json")  # EXPECT
+
+
+def imported_otherwise():
+    from importlib import import_module as fetch
+    from json import loads as fetch  # EXPECT
+    return fetch("json")  # EXPECT
+
+
+def matched():
+    from importlib import import_module as fetch
+    match 0:
+        case fetch:
+            pass
+    return fetch("json")  # EXPECT
+
+
+def outer():
+    from importlib import import_module as fetch
+
+    def inner():
+        nonlocal fetch
+        fetch = None
+    inner()
+    return fetch("json")  # EXPECT
+
+
+def rebinds_the_global():
+    global fetch_g
+    fetch_g = None
+
+
+fetch_g("json")  # EXPECT
+lam = lambda fetch_g: fetch_g("json")  # EXPECT
+
+
+def builtin_parameter(__import__):
+    return __import__("json")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
 
 
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
@@ -2302,6 +2466,17 @@ class Inventory(unittest.TestCase):
         self.assertEqual(sites, [])
         self.assertEqual([line for line, _ in errors], [3], errors)
         self.assertIn("the inventory failed judging this code (RuntimeError: judge failed)", errors[0][1])
+
+    def test_a_name_relied_on_has_one_binding_in_its_whole_scope_chain(self):
+        for name, text in (("fx_callee_bindings.py", CALLEE_BINDINGS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

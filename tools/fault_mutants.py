@@ -272,6 +272,8 @@ class Names:
         self.lines: dict[tuple[int, str], list[int]] = {}
         self.errors: list[tuple[int, str]] = []
         self.declared: dict[int, set[str]] = {}  # names a scope declares global or nonlocal
+        self.aliases: dict[int, str] = {}  # id of a followed alias's target Name -> the meaning bound to it
+        self._maps: dict[int, dict[str, list[ast.AST]]] = {}
         for node in ast.walk(tree):
             if isinstance(node, (ast.Global, ast.Nonlocal)):
                 self.declared.setdefault(id(self.scope_of(node)), set()).update(node.names)
@@ -297,6 +299,7 @@ class Names:
                     and followed_alias(self.resolve(node.value))):
                 if self._verified(node.value):
                     self._bind(node, node.targets[0].id, self.resolve(node.value))
+                    self.aliases[id(node.targets[0])] = self.resolve(node.value)
                 else:
                     self.errors.append((node.lineno, f"{node.targets[0].id} = {ast.unparse(node.value)[:80]}: an "
                                                      "alias whose right-hand side is not an import binding: the "
@@ -341,6 +344,93 @@ class Names:
                                              "declaration: the inventory cannot tell which scope it binds"))
         self.bound.setdefault((id(scope), name), set()).add(meaning)
         self.lines.setdefault((id(scope), name), []).append(node.lineno)
+
+    def binding_map(self, scope: ast.AST) -> dict[str, list[ast.AST]]:
+        """Every binding made directly in scope, by name, in every binding form: a parameter of any kind (of the
+        function or lambda that is the scope), a type parameter, an assignment, augmented or annotated assignment,
+        for, with, walrus or comprehension target, a deletion, an import, a def or class, an except or match name, a
+        global or nonlocal declaration (a nested function's global declaration binds at module level, its nonlocal
+        one in the enclosing function). A nested def's, class's or lambda's own body is its own scope; their
+        decorators, defaults, bases and keywords are evaluated here."""
+        if id(scope) in self._maps:
+            return self._maps[id(scope)]
+        out: dict[str, list[ast.AST]] = {}
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = scope.args
+            for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]:
+                if x:
+                    out.setdefault(x.arg, []).append(x)
+        for x in getattr(scope, "type_params", None) or []:
+            out.setdefault(x.name, []).append(x)
+        todo = list(scope.body) if isinstance(scope.body, list) else [scope.body]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                for inner in ast.walk(node):  # a nested scope's declaration binds here: global names at module
+                    if (isinstance(inner, ast.Global) and scope is self.tree  # level, nonlocal ones in a function
+                            or isinstance(inner, ast.Nonlocal) and not isinstance(scope, (ast.Module, ast.ClassDef))):
+                        for n in inner.names:
+                            out.setdefault(n, []).append(inner)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                out.setdefault(node.name, []).append(node)
+                todo += node.decorator_list
+                todo += (node.bases + [k.value for k in node.keywords] if isinstance(node, ast.ClassDef) else
+                         [d for d in node.args.defaults + node.args.kw_defaults if d])
+                continue
+            if isinstance(node, ast.Lambda):
+                todo += [d for d in node.args.defaults + node.args.kw_defaults if d]
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                out.setdefault(node.id, []).append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    if a.name != "*":
+                        out.setdefault(a.asname or a.name.split(".")[0], []).append(node)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                out.setdefault(node.name, []).append(node)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                out.setdefault(node.rest, []).append(node)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for n in node.names:
+                    out.setdefault(n, []).append(node)
+            todo += list(ast.iter_child_nodes(node))
+        self._maps[id(scope)] = out
+        return out
+
+    def chain_bindings(self, node: ast.AST, name: str) -> list[ast.AST]:
+        """Every binding of name in every scope node's names are looked up in, innermost first."""
+        return [b for scope in self.scopes(node) for b in self.binding_map(scope).get(name, [])]
+
+    def import_meaning(self, node: ast.AST, name: str) -> str | None:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname == name or not a.asname and a.name.split(".")[0] == name:
+                    return self._module(a.name if a.asname else name)
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                if (a.asname or a.name) == name:
+                    return f"{self._module(node.module)}.{a.name}"
+        return None
+
+    def binding_problem(self, node: ast.Name) -> str | None:
+        """Why the inventory cannot rely on what node names: a name whose meaning is watched (by any of its imports
+        or followed aliases in the scope chain, or as a builtin) must be bound in its whole visible scope chain only
+        by imports of that one meaning, by exactly one followed alias, or (a builtin) not at all. Any other binding
+        of the name, by any form, anywhere in the chain is an error, whichever binding Python would use (GPT on
+        b0804b5, F1)."""
+        found = self.chain_bindings(node, node.id)
+        imports = [b for b in found if isinstance(b, (ast.Import, ast.ImportFrom))]
+        aliases = [b for b in found if id(b) in self.aliases]
+        meanings = {self.import_meaning(b, node.id) for b in imports} | {self.aliases[id(b)] for b in aliases}
+        if not (any(_relied(m) for m in meanings) or not meanings and _relied(node.id)):
+            return None
+        if (not found or len(imports) == len(found) and len(meanings) == 1
+                or len(aliases) == 1 and len(found) == 1):
+            return None
+        forms = ", ".join(sorted({type(b).__name__ for b in found}))
+        named = ", ".join(sorted(m for m in meanings if m)) or "a builtin"
+        return (f"the name {node.id} ({named}) has {len(found)} bindings in its scope chain ({forms}): the inventory "
+                "relies on exactly one")
 
     def _lookup(self, node: ast.Name) -> set[str] | None:
         for scope in self.scopes(node):
@@ -737,29 +827,18 @@ def _watched(meaning: str | None) -> bool:
                               or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
+def _relied(meaning: str | None) -> bool:
+    """A meaning the inventory relies on a name for: a watched callable, the patch API, or a watched module or any of
+    its members."""
+    return bool(meaning) and (watched_kind(meaning) is not None or meaning.startswith("unittest.mock")
+                              or _watched_module(meaning))
+
+
 def _watched_module(name: str) -> bool:
     """A module name whose module holds the patch API, the rebinding builtins, the namespaces or another watched
     callable (the mock package is unittest.mock; any submodule of one counts): WATCHED, for every judge."""
     canon = Names._module(name)
     return any(canon == c or canon.startswith(c + ".") for c in WATCHED)
-
-
-def _callee_problem(func: ast.AST, tree: ast.AST) -> str | None:
-    """Why a judged call's callee is not proven to mean what its spelling says: its base name must be bound in the
-    whole module only by imports of one meaning (any number of `import importlib.util` lines bind importlib alike),
-    or by exactly one followed alias; never by an assignment, a parameter, a loop or with target, a def or class
-    (GPT on 3da4cd2, F2). A builtin's name (getattr, __import__) must be bound nowhere."""
-    base = func
-    while isinstance(base, ast.Attribute):
-        base = base.value
-    if not isinstance(base, ast.Name):
-        return f"its callee {ast.unparse(func)[:40]} is not a name"
-    found = _bindings(tree, base.id, whole=True)
-    if all(isinstance(b, (ast.Import, ast.ImportFrom)) for b in found):
-        return None  # imports only (Names refuses one name bound to two meanings), or a builtin bound nowhere
-    if len(found) == 1 and isinstance(found[0], ast.Name):
-        return None  # one plain assignment: a followed alias (Names refuses any other value bound to a watched name)
-    return f"the name {base.id} is bound otherwise than by its import"
 
 
 def _call_arg(call: ast.Call, position: int, keyword: str):
@@ -884,6 +963,12 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             meaning = names.resolve(node.func)
             last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
             kind = watched_kind(meaning)
+            callee = node.func
+            while isinstance(callee, ast.Attribute):
+                callee = callee.value
+            problem = names.binding_problem(callee) if isinstance(callee, ast.Name) else None
+            if problem:  # never skipped for a same-named parameter: the binding is decided here (GPT on b0804b5, F1)
+                errors.append((node.lineno, f"a call of {ast.unparse(node.func)[:60]}: {problem}"))
             if kind == "patch":
                 lead = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2, "unittest.mock.patch.dict": 1,
                         "unittest.mock.patch.multiple": 1}[meaning]
@@ -895,7 +980,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, f"a judged call in {_context_problem(node, parents)} "
                                             f"({ast.unparse(node)[:60]}): the inventory resolves only module-level "
                                             "and function-body code"))
-            elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
+            elif kind == "getattr":  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
                          and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
                 attrs = resolver.strings(node.args[1]) if plain else None
@@ -963,8 +1048,6 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         at[0] = node
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):
             continue
-        if isinstance(node, ast.Call) and shadowed(node.func):
-            continue
         parent = parents.get(id(node))
         read = key = None  # an item read out of the namespace, and the expression that names the item
         if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load):
@@ -1009,11 +1092,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
                                         "resolves only module-level and function-body code"))
             continue
-        if kind in ("file-loader", "import") and not shadowed(node.func) and _callee_problem(node.func, tree):
-            errors.append((node.lineno, f"a judged call whose {_callee_problem(node.func, tree)} "
-                                        f"({ast.unparse(node)[:60]}): the inventory cannot tell what it calls"))
-            continue
-        if kind == "file-loader" and not shadowed(node.func):
+        if kind == "file-loader":
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
                 errors.append((node.lineno, "a load whose arguments are unpacked: the inventory cannot resolve it"))
                 continue
@@ -1034,7 +1113,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, f"a load of {watched}, a watched module's file: the inventory cannot "
                                             "follow it"))
             continue
-        if kind != "import" or shadowed(node.func):
+        if kind != "import":
             continue
         targets, problem = _import_target(node, meaning, resolver)
         if targets is not None:
