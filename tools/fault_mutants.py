@@ -143,6 +143,11 @@ ANNOTATION_SYNTAX = frozenset({"Name", "Attribute", "Subscript", "Constant", "Tu
 # the script runners: only exec, eval and compile by their own unbound builtin names, given a literal source (and,
 # for compile, a literal mode); runpy under any name, and a runner under any other binding, is an error
 RUNNERS = {"exec", "eval", "compile"}
+# what reaches a module's or a function's globals without naming them: a function's globals, a frame's (from any
+# frame source), and the modules that reach every object; never used by the host suites (GPT on 76088b5, F2)
+FRAME_ATTRS = {"__globals__", "f_globals", "f_locals", "f_builtins", "f_back", "gi_frame", "cr_frame", "ag_frame",
+               "tb_frame"}
+OBJECT_REACHERS = {"gc", "ctypes"}
 
 
 def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
@@ -1215,6 +1220,10 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
     classify (GPT on cc3d645, F1)."""
     out, errors = [], []
     resolver = resolver or Resolver(tree, parents, names)
+    own = set()  # the test file's own module, by every name an import could give it
+    if resolver.file and resolver.file.startswith(FAKE_ROOT + "/") and resolver.file.endswith(".py"):
+        rel = resolver.file[len(FAKE_ROOT) + 1:-3]
+        own = {rel.replace("/", "."), rel.rpartition("/")[2]}
 
     def enclosing_function(node):
         p = parents.get(id(node))
@@ -1380,6 +1389,10 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, "a load with no location: the inventory cannot tell what it loads"))
                 continue
             places = resolver.value(location)
+            if places and resolver.file in places:
+                errors.append((node.lineno, "a load of the test file itself: its functions could be reached without "
+                                            "their names (GPT on 76088b5, F2)"))
+                continue
             if places is None:
                 errors.append((node.lineno, f"a load from a location the inventory cannot resolve "
                                             f"({ast.unparse(location)[:60]}): it could be a watched module's file"))
@@ -1391,6 +1404,10 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if kind != "import":
             continue
         targets, problem = _import_target(node, meaning, resolver)
+        if targets is not None and targets & own:
+            errors.append((node.lineno, f"an import of the test file's own module ({sorted(targets & own)}) by call: "
+                                        "its functions could be reached without their names (GPT on 76088b5, F2)"))
+            continue
         if targets is not None:
             if any(_watched_module(t) for t in targets):
                 watched = ", ".join(repr(t) for t in sorted(targets) if _watched_module(t))
@@ -1423,6 +1440,19 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}): a script runner under another binding, or not "
                                     "called; the inventory accepts only exec, eval and compile by their own builtin "
                                     "names, called with a literal source (GPT on 76088b5, F6)"))
+    for node in ast.walk(tree):  # the file's own module or globals never reached as an object (GPT on 76088b5, F2)
+        at[0] = node
+        what = None
+        if isinstance(node, ast.Attribute) and node.attr in FRAME_ATTRS:
+            what = f"{ast.unparse(node)[:60]}: a function's or a frame's globals"
+        elif isinstance(node, ast.Import) and any(a.name in own | OBJECT_REACHERS for a in node.names):
+            what = f"an import of {[a.name for a in node.names if a.name in own | OBJECT_REACHERS]}"
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level and (
+                node.module in own | OBJECT_REACHERS or any(f"{node.module}.{a.name}" in own for a in node.names)):
+            what = f"an import from {node.module}"
+        if what:
+            errors.append((node.lineno, f"{what}: the test file's own module, its globals or any object could be "
+                                        "reached without the name the inventory follows (GPT on 76088b5, F2)"))
     for node in ast.walk(tree):  # an import of a watched callable or a runner only under its own name; never runpy
         at[0] = node
         if isinstance(node, ast.Import):

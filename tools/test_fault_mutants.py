@@ -1033,10 +1033,12 @@ class T(unittest.TestCase):
 '''
 
 # GPT on 56f2d59, F1, exactly: a function's local named __file__ given to a loader, beside the same with an ordinary
-# local name; and __file__ as a parameter. Each is refused; the module's own unbound __file__ is not a problem.
+# local name; and __file__ as a parameter. Each is refused; the module's own unbound __file__ is not a problem (as a
+# sibling's location: the test file itself is never loaded, GPT on 76088b5, F2).
 FILE_SHADOW = '''
 import importlib.util
 import unittest
+from pathlib import Path
 
 
 def ordinary():
@@ -1054,7 +1056,7 @@ def parameter(__file__):
 
 
 def own():
-    return importlib.util.spec_from_file_location("m", __file__)
+    return importlib.util.spec_from_file_location("m", str(Path(__file__).parent / "decoder.py"))
 
 
 class T(unittest.TestCase):
@@ -1093,14 +1095,15 @@ def conformance_cases():
          [("local", "str(Path(F))", "Path = pathlib.PurePath", "", "()"),
           ("refused", "str(pathlib.Path(F))", "", "", "()"), ("refused", 'str(Path(D, "decoder.py"))', "", "", "()"),
           ("parameter", "str(Path(F))", "", "Path", None), ("part", "str(Path(v))", "v = F", "", "()")]),
-        (".resolve()", ["str(Path(__file__).resolve())"],
+        (".resolve()", ["str(Path(__file__).resolve().parent / 'decoder.py')"],  # not the test file itself (F2)
          [("part", "str(Path(F).resolve())", "", "", "()"),
           ("part", 'str(Path("decoder.py").resolve())', "", "", "()")]),
         (".parent", ['str(Path(F).parent / "decoder.py")'], [("part", "str(Path(v).parent)", "v = F", "", "()"),
                                                               ("part", "str(F.parent)", "", "", "()")]),
         (".parents[k]", ['str(Path(F).parents[0] / "decoder.py")'],
          [("part", "str(Path(v).parents[0])", "v = F", "", "()"), ("part", "str(Path(F).parents[99])", "", "", "()")]),
-        ("__file__", ["__file__"], [("local", "__file__", "__file__ = F", "", "()"),
+        ("__file__", ["str(Path(__file__).parent / 'decoder.py')"],  # not the test file itself (76088b5, F2)
+         [("local", "__file__", "__file__ = F", "", "()"),
                                     ("parameter", "__file__", "", "__file__", None)]),
         ("module name", ["F"], [("local", "F", 'F = "/usr/lib/python3/json/decoder.py"', "", "()"),
                                 ("parameter", "F", "", "F", None), ("part", "G", "", "", "()")]),
@@ -2290,6 +2293,43 @@ def node_fixture() -> tuple[str, dict]:
     return "\n".join(lines), spans
 
 
+# GPT on 76088b5, F2: a function whose parameter the resolver reads, called through a namespace (closed by the
+# direction: globals() is refused). The rest of its class: every way to reach that function without its name: the
+# test file's own module imported (under its name, through its package, from its package, by call), its own file
+# loaded, a function's globals and a frame's, gc and ctypes (errors); the direct call (no problem). Never run.
+SELF_REFERENCES = '''
+import importlib
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+import fx_self_references as me  # EXPECT
+import tools.fx_self_references  # EXPECT
+from tools import fx_self_references  # EXPECT
+import gc  # EXPECT
+
+
+def helper(name):
+    return importlib.import_module(name)
+
+
+def elsewhere():
+    return 1
+
+
+helper("json")
+copy = importlib.import_module("fx_self_references")  # EXPECT
+spec = importlib.util.spec_from_file_location("copy", Path(__file__))  # EXPECT
+held = elsewhere.__globals__  # EXPECT
+frame = sys._getframe(0).f_globals  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(me)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -3251,6 +3291,17 @@ class Inventory(unittest.TestCase):
                         self.assertEqual(hit, [])
                     else:
                         self.assertTrue(hit, f"{name} at {first}-{last}: no problem\n" + p.stdout[-3000:])
+
+    def test_the_test_file_s_own_module_and_globals_are_never_reached(self):
+        for name, text in (("fx_self_references.py", SELF_REFERENCES),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
