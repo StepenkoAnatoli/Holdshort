@@ -169,14 +169,18 @@ class LocalState(unittest.TestCase):
             linked = tmp / "linked"
             _git("worktree", "add", "-q", "--detach", str(linked), cwd=main)
             # Checkouts whose paths end in spaces: git prints them whole, and only its line
-            # ending may be taken off.
-            spaced = tmp / "spaced  "
-            spaced.mkdir()
-            _git("init", "-q", cwd=spaced)
-            _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                 "commit", "-q", "--allow-empty", "-m", "base", cwd=spaced)
-            spaced_linked = tmp / "spaced linked "
-            _git("worktree", "add", "-q", "--detach", str(spaced_linked), cwd=spaced)
+            # ending may be taken off. Not on Windows, where no path ends in a space.
+            spaced_accepted, spaced_refused = [], []
+            if sys.platform != "win32":
+                spaced = tmp / "spaced  "
+                spaced.mkdir()
+                _git("init", "-q", cwd=spaced)
+                _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                     "commit", "-q", "--allow-empty", "-m", "base", cwd=spaced)
+                spaced_linked = tmp / "spaced linked "
+                _git("worktree", "add", "-q", "--detach", str(spaced_linked), cwd=spaced)
+                spaced_accepted = [(spaced, spaced), (spaced_linked, spaced), (spaced, spaced_linked)]
+                spaced_refused = [spaced]
             # A checkout whose .git is a file naming a git directory elsewhere.
             separate = tmp / "separate"
             _git("init", "-q", f"--separate-git-dir={tmp / 'separate.git'}", str(separate), cwd=tmp)
@@ -187,15 +191,13 @@ class LocalState(unittest.TestCase):
             (main / "sub").mkdir()
             (tmp / "plain").mkdir()
             (tmp / "file").write_text("x", encoding="utf-8")
-            for value, gate_checkout in ((main, main), (linked, main), (main, linked),
-                                         (spaced, spaced), (spaced_linked, spaced),
-                                         (spaced, spaced_linked), (separate, separate),
-                                         (separate, separate_linked),
-                                         (separate_linked, separate)):
+            for value, gate_checkout in [(main, main), (linked, main), (main, linked),
+                                         (separate, separate), (separate, separate_linked),
+                                         (separate_linked, separate)] + spaced_accepted:
                 with self.subTest(accepted=value.name, gate=gate_checkout.name):
                     self.assertEqual(gate.local_state_root(str(value), gate_checkout), value)
-            for value in (other, main / "sub", tmp / "plain", tmp / "file", tmp / "missing",
-                          Path("relative-dir"), spaced, separate):
+            for value in [other, main / "sub", tmp / "plain", tmp / "file", tmp / "missing",
+                          Path("relative-dir"), separate] + spaced_refused:
                 with self.subTest(refused=str(value)):
                     with self.assertRaises(ValueError) as caught:
                         gate.local_state_root(str(value), main)

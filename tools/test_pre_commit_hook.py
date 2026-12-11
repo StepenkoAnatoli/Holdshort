@@ -135,8 +135,8 @@ if mode == "lock-parent":
     (locked / "f").write_text("x", encoding="utf-8")
     locked.chmod(0o500)
 if mode == "lock-tmpdir":
-    # The hook's TMPDIR: the gate runs in <TMPDIR>/<temporary directory>/<worktree>.
-    pathlib.Path.cwd().parent.parent.chmod(0)
+    # The TMPDIR the hook made its temporary directory in; the gate inherits it.
+    pathlib.Path(os.environ["TMPDIR"]).chmod(0)
 sys.exit(1 if mode == "fail" or any(MARKER in t for t in contents.values()) else 0)
 '''
 
