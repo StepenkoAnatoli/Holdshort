@@ -6807,7 +6807,8 @@ class GPT8StateDir(Dispatch):
 
 
 def TGH_load_dispatch():
-    spec = importlib.util.spec_from_file_location(f"grok_dispatch_bt_{time.monotonic_ns()}", DISPATCH)
+    # the name only labels a fresh module object, never put in sys.modules
+    spec = importlib.util.spec_from_file_location("grok_dispatch_bt", DISPATCH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
