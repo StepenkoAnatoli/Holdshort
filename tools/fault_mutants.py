@@ -55,7 +55,7 @@ import sys
 import tempfile
 import threading
 import traceback
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ("tools/test_grok_host.py", "tools/test_host_watchdog.py")
@@ -389,17 +389,18 @@ ACCEPTED_FORMS = ("constant", "/", "str()", "pathlib path", ".resolve()", ".pare
 # enclosing scope (a local, a parameter, a global or nonlocal declaration, an import, a for, with or except target, a
 # comprehension or walrus target, a def or class) nor at module level.
 PRECONDITIONS = {
-    "constant": "a str constant holding no placeholder text",
+    "constant": "a str constant holding no placeholder text, no backslash and no NUL",
     "/": "a path on the left (a str's / raises), a str or path on the right, both accepted forms; computed by "
-         "pathlib",
+         "pathlib, the same path under the POSIX and the Windows flavor",
     "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path; "
              "no keyword",
     "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
                     "Path`; exactly one positional argument, an accepted str or path; its value pathlib's own "
-                    "(Path('sys/') is 'sys')",
+                    "(Path('sys/') is 'sys'), the same path under the POSIX and the Windows flavor",
     ".resolve()": "Path(__file__).resolve() only: the test file's own path, absolute under FAKE_ROOT",
-    ".parent": "its base an accepted path (a str has no .parent)",
-    ".parents[k]": "a non-negative int constant index within range; its base an accepted path",
+    ".parent": "its base an accepted path (a str has no .parent); the same path under both flavors",
+    ".parents[k]": "a non-negative int constant index within range; its base an accepted path; the same path "
+                   "under both flavors",
     "__file__": "the name __file__ unbound (only then is it the module's own file); in a test file only",
     "module name": "bound exactly once, at module level, by a top-level plain assignment of an accepted form, or "
                    "an equal-length tuple unpacking into a flat tuple of plain names whose every value element is "
@@ -412,6 +413,25 @@ PRECONDITIONS = {
                    "is no str literal)",
 }
 MAX_VALUES = 64
+
+
+def _flavors(op, *texts) -> str | None:
+    """op's path computed by pathlib under the POSIX flavor, as its text, or None when the Windows flavor computes a
+    different path (a drive, a UNC root, a rooted right-hand side): a test runs on either, so a value whose path
+    differs between them has no one classification (GPT on 5fdb3ed, F6). Path text holding no backslash, the Windows
+    text differs from the POSIX text only by its separator, which no judge classifies by."""
+    posix = op(PurePosixPath, *texts)
+    try:
+        windows = op(PureWindowsPath, *texts)
+    except (ValueError, IndexError):
+        return None
+    return str(posix) if windows.as_posix() == posix.as_posix() else None
+
+
+def _all_paths(texts) -> frozenset | None:
+    """The values ("path", text) of a path operation, or None when any of them has no one path (_flavors)."""
+    texts = list(texts)
+    return None if any(t is None for t in texts) else frozenset(("path", t) for t in texts)
 
 
 def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
@@ -511,14 +531,15 @@ class Resolver:
             if whole:
                 held = self.placeholders.get(int(whole.group(1)))
                 return self._accept("placeholder", None if held is None else frozenset(("str", v) for v in held))
-            if _PLACEHOLDER.search(expr.value):
-                return None
+            if _PLACEHOLDER.search(expr.value) or "\\" in expr.value or "\x00" in expr.value:
+                return None  # a backslash is a separator on Windows only; a NUL is no path (GPT on 5fdb3ed, F6)
             return self._accept("constant", frozenset({("str", expr.value)}))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
             left, right = self._paths(expr.left, depth), self.typed(expr.right, depth)
             if left is None or right is None:
                 return None
-            return self._accept("/", frozenset(("path", str(PurePosixPath(a) / b)) for a in left for _, b in right))
+            return self._accept("/", _all_paths(_flavors(lambda f, x, y: f(x) / y, a, b)
+                                                for a in left for _, b in right))
         if isinstance(expr, ast.Name):
             if expr.id == "__file__":  # the module's own file only when nothing binds the name (GPT on 56f2d59, F1)
                 unbound = self._lookup(expr) == ("module", [])
@@ -527,13 +548,13 @@ class Resolver:
         if isinstance(expr, ast.Attribute) and expr.attr == "parent":
             base = self._paths(expr.value, depth)
             return self._accept(".parent", None if base is None else
-                                frozenset(("path", str(PurePosixPath(v).parent)) for v in base))
+                                _all_paths(_flavors(lambda f, x: f(x).parent, v) for v in base))
         if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents"
                 and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int and expr.slice.value >= 0):
             base = self._paths(expr.value.value, depth)
             try:
-                return self._accept(".parents[k]", None if base is None else frozenset(
-                    ("path", str(PurePosixPath(v).parents[expr.slice.value])) for v in base))
+                return self._accept(".parents[k]", None if base is None else _all_paths(
+                    _flavors(lambda f, x: f(x).parents[expr.slice.value], v) for v in base))
             except IndexError:
                 return None
         if isinstance(expr, ast.Call):
@@ -552,14 +573,14 @@ class Resolver:
                 and self._import_bound(call.func)):
             inner = self.typed(call.args[0], depth)  # Path("sys/") is "sys": pathlib's own normalisation
             return self._accept("pathlib path", None if inner is None else
-                                frozenset(("path", str(PurePosixPath(t))) for _, t in inner))
+                                _all_paths(_flavors(lambda f, x: f(x), t) for _, t in inner))
         if (isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args
                 and isinstance(call.func.value, ast.Call) and isinstance(call.func.value.func, ast.Name)
                 and call.func.value.func.id == "Path" and len(call.func.value.args) == 1
                 and isinstance(call.func.value.args[0], ast.Name) and call.func.value.args[0].id == "__file__"):
             base = self._paths(call.func.value, depth)  # Path(__file__).resolve() only: the test file's own path,
             return self._accept(".resolve()", None if base is None else  # absolute under FAKE_ROOT
-                                frozenset(("path", str(PurePosixPath(posixpath.normpath(v)))) for v in base))
+                                _all_paths(_flavors(lambda f, x: f(posixpath.normpath(x)), v) for v in base))
         return None
 
     def _lookup(self, node: ast.Name):
@@ -748,9 +769,13 @@ def _call_arg(call: ast.Call, position: int, keyword: str):
 
 
 def _watched_file(location: str) -> bool:
-    """A file location inside a watched package: some tail of its path, without the suffix, names a watched module."""
-    parts = PurePosixPath(location).with_suffix("").parts if location else ()
-    return any(_watched_module(".".join(parts[k:])) for k in range(len(parts)))
+    """A file location inside a watched package: some tail of its path, without the suffix, names a watched module,
+    under the POSIX or the Windows flavor (GPT on 5fdb3ed, F6)."""
+    for flavor in (PurePosixPath, PureWindowsPath):
+        parts = flavor(location).with_suffix("").parts if location else ()
+        if any(_watched_module(".".join(parts[k:])) for k in range(len(parts))):
+            return True
+    return False
 
 
 def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[frozenset | None, str | None]:

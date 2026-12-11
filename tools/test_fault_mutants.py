@@ -1474,6 +1474,28 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F6, exactly: importlib.import_module(str(Path("sys\\"))) is "sys" on Windows, where a backslash is a
+# separator; with it, a NUL, and paths whose drive gives Windows another path: a parent and a "/" whose right-hand
+# side carries a drive. Never run: the inventory judges them.
+PATH_FLAVORS = '''
+import importlib
+import importlib.util
+import unittest
+from pathlib import Path
+
+importlib.import_module(str(Path("sys\\\\")))  # EXPECT
+importlib.import_module("json\\x00")  # EXPECT
+importlib.import_module(str(Path("C:/sys").parent))  # EXPECT
+spec = importlib.util.spec_from_file_location("copy", Path("lib") / "C:importlib/util.py")  # EXPECT
+importlib.import_module(str(Path("json/decoder").parent))
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2197,6 +2219,17 @@ class Inventory(unittest.TestCase):
 
     def test_an_import_name_a_getattr_name_and_a_namespace_key_must_be_a_str(self):
         for name, text in (("fx_path_kinds.py", PATH_KINDS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_path_is_accepted_only_when_posix_and_windows_compute_the_same_one(self):
+        for name, text in (("fx_path_flavors.py", PATH_FLAVORS),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
