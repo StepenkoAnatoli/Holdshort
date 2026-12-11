@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import concurrent.futures
 import contextlib
 import functools
@@ -250,39 +251,73 @@ def parse_markers(text: str, file: str) -> list[Act]:
 
 
 class Names:
-    """What the names of one module (a test file, or a script it runs) are bound to by its imports, anywhere in it:
-    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. Any wildcard import
-    (its bindings are unknown), and any name bound to two different meanings (resolve() could not say which), is an
-    error: the inventory cannot follow it (GPT on 3da4cd2, F2)."""
+    """What the names of one module (a test file, or a script it runs) are bound to by its imports: resolve() gives
+    an expression's dotted meaning, so an alias of the patch API is the patch API. Each binding belongs to the scope
+    that holds its import (the module, a function's body, a class body), and a name is resolved in the scope of its
+    use: the innermost enclosing scope that binds it, as Python looks it up (a class body is seen only by code directly
+    in it; a function's defaults, annotations and decorators are in the enclosing scope). An import local to one
+    function is never seen elsewhere (GPT on 5fdb3ed, F2). Errors: any wildcard import (its bindings are unknown);
+    any relative import (its module is a file the inventory does not read: what it binds is unknown); a name bound
+    to two different meanings in one scope (resolve() could not say which); an import bound through a global or
+    nonlocal declaration (it binds a name of another scope); a followed alias whose right-hand side is not itself a
+    verified binding: an import of the scope chain or an unbound builtin (GPT on 3da4cd2, F2; on 5fdb3ed, F2)."""
 
     def __init__(self, tree: ast.AST):
-        self.bound: dict[str, set[str]] = {}
+        self.tree = tree
+        self.parents = _parents(tree)
+        self.bound: dict[tuple[int, str], set[str]] = {}  # (id of the scope, name) -> meanings
+        self.lines: dict[tuple[int, str], list[int]] = {}
         self.errors: list[tuple[int, str]] = []
+        self.declared: dict[int, set[str]] = {}  # names a scope declares global or nonlocal
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                self.declared.setdefault(id(self.scope_of(node)), set()).update(node.names)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
                     if a.asname:
-                        self._bind(a.asname, self._module(a.name))
+                        self._bind(node, a.asname, self._module(a.name))
                     else:
                         top = a.name.split(".")[0]
-                        self._bind(top, self._module(top))
+                        self._bind(node, top, self._module(top))
             elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
                 self.errors.append((node.lineno, f"a wildcard import (from {'.' * node.level}{node.module or ''} "
                                                  "import *): the inventory cannot tell what any name means"))
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            elif isinstance(node, ast.ImportFrom) and node.level:
+                self.errors.append((node.lineno, f"a relative import (from {'.' * node.level}{node.module or ''} "
+                                                 "import ...): the inventory cannot tell what it binds"))
+            elif isinstance(node, ast.ImportFrom) and node.module:
                 for a in node.names:
-                    self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
+                    self._bind(node, a.asname or a.name, f"{self._module(node.module)}.{a.name}")
         for node in ast.walk(tree):  # a followed kind bound to a plain name: followed, so its calls are judged
             if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                     and followed_alias(self.resolve(node.value))):
-                self._bind(node.targets[0].id, self.resolve(node.value))
-        for name, meanings in self.bound.items():
+                if self._verified(node.value):
+                    self._bind(node, node.targets[0].id, self.resolve(node.value))
+                else:
+                    self.errors.append((node.lineno, f"{node.targets[0].id} = {ast.unparse(node.value)[:80]}: an "
+                                                     "alias whose right-hand side is not an import binding: the "
+                                                     "inventory cannot follow it"))
+        for (scope, name), meanings in self.bound.items():
             if len(meanings) > 1:
-                line = max((n.lineno for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
-                            and any((a.asname or a.name.split(".")[0]) == name for a in n.names)), default=0)
-                self.errors.append((line, f"the name {name} is bound to {sorted(meanings)}"))
+                self.errors.append((max(self.lines[scope, name]), f"the name {name} is bound to {sorted(meanings)}"))
         self.wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                             for n in ast.walk(tree))
+
+    def scopes(self, node: ast.AST) -> list[ast.AST]:
+        """The scopes node's names are looked up in, innermost first, ending with the module."""
+        out, child, p = [], node, self.parents.get(id(node))
+        while p is not None:
+            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(child is b for b in p.body):
+                if not isinstance(p, ast.ClassDef) or not out:  # a class body: seen only by code directly in it
+                    out.append(p)
+            elif isinstance(p, ast.Lambda) and child is p.body:
+                out.append(p)
+            child, p = p, self.parents.get(id(p))
+        return out + [self.tree]
+
+    def scope_of(self, node: ast.AST) -> ast.AST:
+        return self.scopes(node)[0]
 
     @staticmethod
     def _module(name: str) -> str:
@@ -296,12 +331,41 @@ class Names:
         return (meaning == "unittest.mock" or meaning.startswith("unittest.mock.patch")
                 or watched_kind(meaning) is not None)
 
-    def _bind(self, name: str, meaning: str):
-        self.bound.setdefault(name, set()).add(meaning)
+    def _bind(self, node: ast.AST, name: str, meaning: str):
+        scope = self.scope_of(node)
+        if name in self.declared.get(id(scope), ()):
+            self.errors.append((node.lineno, f"{name} is bound by an import through a global or nonlocal "
+                                             "declaration: the inventory cannot tell which scope it binds"))
+        self.bound.setdefault((id(scope), name), set()).add(meaning)
+        self.lines.setdefault((id(scope), name), []).append(node.lineno)
+
+    def _lookup(self, node: ast.Name) -> set[str] | None:
+        for scope in self.scopes(node):
+            meanings = self.bound.get((id(scope), node.id))
+            if meanings:
+                return meanings
+        return None
+
+    def _verified(self, expr: ast.AST) -> bool:
+        """expr is a dotted name whose base is bound by an import of its scope chain, with one meaning, or is a
+        builtin no scope of the module binds at all."""
+        while isinstance(expr, ast.Attribute):
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return False
+        meanings = self._lookup(expr)
+        if meanings is not None:
+            return len(meanings) == 1
+        return expr.id in dir(builtins) and not any(
+            isinstance(n, ast.Name) and n.id == expr.id and not isinstance(n.ctx, ast.Load)
+            or isinstance(n, ast.arg) and n.arg == expr.id
+            or isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == expr.id
+            or isinstance(n, (ast.Global, ast.Nonlocal)) and expr.id in n.names
+            for n in ast.walk(self.tree))
 
     def resolve(self, expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name):
-            meanings = self.bound.get(expr.id)
+            meanings = self._lookup(expr)
             return next(iter(meanings)) if meanings and len(meanings) == 1 else expr.id
         if isinstance(expr, ast.Attribute):
             base = self.resolve(expr.value)

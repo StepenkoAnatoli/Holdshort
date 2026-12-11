@@ -1341,6 +1341,69 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F2, exactly: from json import loads as read, then from .provider import read and read("sys"); and
+# an import local to an unrelated function hiding a genuine module-level __import__("sys"). With them: an import in
+# a class body, one bound through a global declaration, and followed aliases whose right-hand side is an import of an
+# unrelated scope or a parameter. Never run: the inventory judges them.
+RELATIVE = '''
+import unittest
+from json import loads as read
+from .provider import read  # EXPECT
+read("sys")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+SCOPES = '''
+import unittest
+
+
+def unrelated():
+    from json import loads as __import__
+    return __import__("json")
+
+
+class Holder:
+    from json import loads as __import__
+
+
+def declares():
+    global held
+    from importlib import import_module as held  # EXPECT
+
+
+def other():
+    import importlib
+    return importlib.import_module("json")
+
+
+fetch = importlib.import_module  # EXPECT
+__import__("sys")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+ALIAS_RHS = '''
+import unittest
+
+
+def through_a_parameter(importlib):
+    loader = importlib.import_module  # EXPECT
+    return loader
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2028,6 +2091,17 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_an_import_binds_only_in_its_own_scope_and_a_relative_import_is_refused(self):
+        for name, text in (("fx_relative.py", RELATIVE), ("fx_scopes.py", SCOPES), ("fx_alias_rhs.py", ALIAS_RHS)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
