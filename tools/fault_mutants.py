@@ -269,33 +269,42 @@ def _literal(expr: ast.AST | None, tree: ast.AST):
 
 
 def _carriers(tree: ast.AST):
-    """[(node naming the script, its expression or None, what carries it, must it be read)]: every argument after
-    "-c" in a list or tuple, the source given to exec, eval or compile (each must be a script the inventory reads),
-    and the content written to a .py file (a script when it is a literal; any other value is a file's own text)."""
+    """[(node naming the script, its expression or None, what carries it, must it be read, the mode it is compiled
+    in)]: every argument after "-c" in a list or tuple, the source given to exec, eval or compile (each must be a
+    script the inventory reads; eval's is an expression, compile's in its literal mode, None when that is no literal
+    mode), and the content written to a .py file (a script when it is a literal; any other value is a file's own
+    text)."""
     out = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
             for i, e in enumerate(node.elts):
                 if isinstance(e, ast.Constant) and e.value == "-c":
                     nxt = node.elts[i + 1] if i + 1 < len(node.elts) else None
-                    out.append((nxt or node, nxt, "a -c argument", True))
+                    out.append((nxt or node, nxt, "a -c argument", True, "exec"))
         elif isinstance(node, ast.Call):
             callee = ast.unparse(node.func)
             if callee in RUNNERS:
                 src = node.args[0] if node.args else next(
                     (k.value for k in node.keywords if k.arg in ("source", "expression", "object")), None)
-                out.append((src or node, src, f"the source given to {callee}", True))
+                mode = {"exec": "exec", "eval": "eval"}.get(callee)
+                if callee == "compile":  # compile(source, filename, mode, ...): its mode must be a literal one
+                    given = node.args[2] if len(node.args) > 2 else next(
+                        (k.value for k in node.keywords if k.arg == "mode"), None)
+                    mode = (given.value if isinstance(given, ast.Constant)
+                            and given.value in ("exec", "eval", "single") else None)
+                out.append((src or node, src, f"the source given to {callee}", True, mode))
             elif (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
                   and any(isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.endswith(".py")
                           for c in ast.walk(node.func.value))):
-                out.append((node.args[0], None, "bytes written to a .py file (no bytes script is accepted)", True))
+                out.append((node.args[0], None, "bytes written to a .py file (no bytes script is accepted)", True,
+                            "exec"))
             elif (isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes")
                   and node.args and any(isinstance(c, ast.Constant) and isinstance(c.value, str)
                                         and c.value.endswith(".py") for c in ast.walk(node.func.value))):
-                out.append((node.args[0], node.args[0], "a .py file's content", False))
+                out.append((node.args[0], node.args[0], "a .py file's content", False, "exec"))
             elif (len(node.args) >= 2 and isinstance(node.args[0], ast.Constant)
                   and isinstance(node.args[0].value, str) and node.args[0].value.endswith(".py")):
-                out.append((node.args[1], node.args[1], "a .py file's content", False))
+                out.append((node.args[1], node.args[1], "a .py file's content", False, "exec"))
     return out
 
 
@@ -318,12 +327,18 @@ def _scripts(text: str, tree: ast.AST):
             child.fm_parent = node
     out, problems, seen = [], [], set()
 
-    def take(node, code, held, must):
+    def take(node, code, held, must, mode="exec"):
         try:
             stree = ast.parse(code)
         except SyntaxError as e:
             if must:
                 problems.append((node.lineno, f"a script that does not parse ({e.msg}): the inventory cannot judge it"))
+            return
+        try:  # compiled, never run, in the mode it runs in (GPT on 76088b5, F8)
+            compile(code, f"<script at line {node.lineno}>", mode, dont_inherit=True)
+        except (SyntaxError, ValueError) as e:
+            problems.append((node.lineno, f"a script that does not compile as {mode} ({getattr(e, 'msg', e)}): the "
+                                          "inventory cannot judge it"))
             return
         stree.fm_coarse = not _mapped(text, node, code, stree)
         if stree.fm_coarse:  # every line is the literal's first: each problem points at it, and a control site,
@@ -333,7 +348,11 @@ def _scripts(text: str, tree: ast.AST):
         stree.fm_placeholders = held
         out.append((node.lineno, node.end_lineno, code, stree))
 
-    for node, expr, what, must in _carriers(tree):
+    for node, expr, what, must, mode in _carriers(tree):
+        if mode is None:
+            problems.append((node.lineno, f"{what}, with a mode that is no literal exec, eval or single: the inventory "
+                                          "cannot tell how it is compiled (GPT on 76088b5, F8)"))
+            continue
         lit = _literal(expr, tree)
         if lit is None:
             if must:
@@ -345,7 +364,7 @@ def _scripts(text: str, tree: ast.AST):
         if isinstance(expr, ast.Name):  # judged where it is written
             target = _bindings(tree, expr.id)[0].fm_parent.value
             seen.update(id(n) for n in ast.walk(target))
-        take(target, lit[0], lit[1], True)
+        take(target, lit[0], lit[1], True, mode)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("runpy."):
             problems.append((node.lineno, f"{ast.unparse(node.func)}: a script the inventory cannot read"))
@@ -1606,7 +1625,8 @@ def _inventory_file(rel: str) -> tuple[list[Act], list[str]]:
     problems = []
     text = (ROOT / rel).read_text(encoding="utf-8")
     tree = ast.parse(text)
-    lines = text.split("\n")
+    compile(text, rel, "exec", dont_inherit=True)  # compiled, never run: "return" outside a function and the like
+    lines = text.split("\n")  # are a problem at their line (GPT on 76088b5, F8)
     found = parse_markers(text, rel)
     ids = [a.id for a in found]
     problems += [f"{rel}: duplicate id {i}" for i in sorted({i for i in ids if ids.count(i) > 1})]

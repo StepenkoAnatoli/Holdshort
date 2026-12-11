@@ -2362,6 +2362,43 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 76088b5, F8, exactly: a test file holding "return" outside any function (ast.parse accepts it, Python does
+# not compile it); and eval given a statement. The class: each context error a parse accepts and compiling rejects
+# ("return", "break" outside a loop, "await" outside an async function, "yield" at module level), in the file (a
+# problem at its line; the file is judged no further) and in a script (exec, -c, eval of a statement, compile in
+# "eval" mode of a statement, compile in a mode that is no literal) (errors); each runner given source that compiles
+# in its mode (no problem). Never run.
+CONTEXT_RETURN = "import unittest\n\nreturn 1\n"
+CONTEXT_BREAK = "import unittest\n\nbreak\n"
+CONTEXT_AWAIT = "import unittest\n\n\ndef f():\n    await f()\n"
+CONTEXT_YIELD = "import unittest\n\nyield 1\n"
+SCRIPT_MODES = """
+import subprocess
+import sys
+import unittest
+
+MODE = "eval"
+
+
+def scripts():
+    exec("return 1")  # EXPECT
+    exec("break")  # EXPECT
+    subprocess.run([sys.executable, "-c", "yield 1"])  # EXPECT
+    eval("x = 1")  # EXPECT
+    compile("x = 1", "<s>", "eval")  # EXPECT
+    compile("x = 1", "<s>", MODE)  # EXPECT
+    exec("x = 1")
+    eval("1 + 1")
+    compile("x = 1", "<s>", "exec")
+    return compile("1", "<s>", mode="eval")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -3362,6 +3399,27 @@ class Inventory(unittest.TestCase):
                     elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                         used |= {f"{tool.Names._module(node.module)}.{a.name}" for a in node.names}
         self.assertEqual(sorted(m for m in used if tool._watched_member(m)), sorted(tool.WATCHED_MEMBERS))
+
+    def test_a_file_or_script_that_does_not_compile_in_its_context_is_a_problem(self):
+        for name, text, line in (("fx_context_return.py", CONTEXT_RETURN, 3), ("fx_context_break.py", CONTEXT_BREAK, 3),
+                                 ("fx_context_await.py", CONTEXT_AWAIT, 5), ("fx_context_yield.py", CONTEXT_YIELD, 3)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                self.assertNotIn("Traceback", p.stdout + p.stderr)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                problems = [x for x in p.stdout.splitlines() if x.startswith("PROBLEM ")]
+                self.assertEqual(len(problems), 1, p.stdout)
+                self.assertTrue(problems[0].startswith(f"PROBLEM tools/{name}:{line}: the inventory failed on this "
+                                                       "file (SyntaxError"), problems)
+        tree = Tree({"fx_script_modes.py": SCRIPT_MODES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_script_modes.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
