@@ -14,7 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 TOOLS = Path(__file__).resolve().parent
 TOOL = TOOLS / "fault_mutants.py"
@@ -1548,6 +1548,12 @@ ODD_PROBLEMS = [
     ["\\", "\x00", "C:", "C:/", "//s/share"],
     ["\\", "\x00", "C:", "C:/", "//s/share"],
 ]
+# "//" is the one value whose Windows path depends on the running pathlib: 3.10's and 3.11's PureWindowsPath make it
+# the root "/" (POSIX keeps "//": no one path, a problem), 3.13's keeps "//" (the same path). Where they differ, the
+# four forms that compute a path from it without a separator check of their own are problems too.
+if PureWindowsPath("//").as_posix() != PurePosixPath("//").as_posix():
+    for _form in (10, 11, 13, 14):
+        ODD_PROBLEMS[_form] = ODD_PROBLEMS[_form] + ["//"]
 
 
 def odd_values_fixture():
