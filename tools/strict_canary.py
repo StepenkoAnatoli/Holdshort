@@ -65,6 +65,8 @@ Exit status
 1  the probe ran and the verdict is not PASS: a refusal with an unexpected
    status, a state that never becomes `behind`, a merge that succeeds, or a
    cleanup that fails. An inconclusive canary must never read as a passing one.
+   A cleanup failure is exit 1 even when the probe itself stopped with exit 3:
+   a throwaway head with a green check may be left behind, which needs a person.
 2  misconfiguration — no token at all, a --timeout or --poll-interval that is
    not finite and positive (it could not bound a wait), or a GITHUB_RUN_ID or
    GITHUB_RUN_ATTEMPT that is not a positive integer. Nothing is called.
@@ -73,6 +75,17 @@ Exit status
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
+   Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
+   is retried on a 5xx or a transport failure (no HTTP response at all), up to
+   READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
+   try fails too, the run stops as CANNOT PROBE (GitHub unavailable), because an
+   outage says nothing about branch protection (run 48322412573 ended with exit
+   1 on one `GET commits/<sha>/check-runs -> HTTP 500`). Writes are never
+   retried, and the merge attempt keeps its own rules: a 2xx is a regression and
+   only HTTP 405 is the refusal. Two kinds of read are retried but never exit 3:
+   cleanup's lookups after a lost create (one that never answers is a cleanup
+   failure, exit 1) and the diagnostic check-runs listing added to a failed
+   positive control (one that never answers is said so; the verdict stays).
 
 Token
 -----
@@ -138,6 +151,16 @@ MERGE_REFUSED_STATUS = 405
 CHECK_RUN_PAGE_SIZE = 100
 CHECK_RUN_MAX_PAGES = 10
 
+#: Reads (GET) only: how many times one is tried when GitHub answers 5xx or no
+#: HTTP response arrives, and the seconds slept before each retry. A poll's
+#: deadline is checked between reads, not between tries, so the delays count
+#: as time waited and a read still being retried at the deadline can overrun it
+#: by at most their sum (17 s) plus the tries themselves (each under the client's
+#: 30 s socket timeout per blocking operation). Nothing that writes comes here.
+READ_ATTEMPTS = 4
+READ_RETRY_DELAYS = (2.0, 5.0, 10.0)
+assert len(READ_RETRY_DELAYS) == READ_ATTEMPTS - 1
+
 SYNTHETIC_DISCLOSURE = (
     "Synthetic check run created by tools/strict_canary.py. It is NOT gate "
     "evidence: it exists so this throwaway head carries a green required check, "
@@ -160,6 +183,29 @@ class EnvironmentBlocked(ProbeError):
     the run reports "cannot probe" instead of "protection regressed" or a plain
     failure: the remedy is configuration, and calling it anything else would
     either hide a real gap or cry wolf."""
+
+
+class GitHubUnavailable(EnvironmentBlocked):
+    """A probe read still failed with a 5xx, or with no HTTP response, after
+    every retry, so the probe has no verdict and exits 3 (cannot probe) — unless
+    cleanup then fails too, which makes it exit 1. No answer can mean a GitHub
+    outage (run again later) or a misconfiguration that fails every run, such
+    as a name that does not resolve or a TLS failure (check --api-root and the
+    runner's network). Cleanup lookups and the diagnostic check-runs listing
+    never raise this."""
+
+
+def _state_text(raw) -> str:
+    """A mergeable_state as text. GitHub sends a string; anything else (a
+    number, a list, an object) is shown by its repr so that it can never equal
+    an accepted state, be unhashable in a set lookup, or break a join."""
+    if isinstance(raw, str) and raw:
+        return raw
+    return "unknown" if raw in (None, "") else repr(raw)
+
+
+def _is_server_error(status: int) -> bool:
+    return 500 <= status <= 599
 
 
 def _decode(raw: bytes):
@@ -329,6 +375,8 @@ class StrictCanary:
         self.cleanup: list[str] = []
         self.failure: str | None = None
         self.merged = False
+        self.merge_unknown = False  # the merge attempt got a 5xx or no answer
+        self.check_attempted = False  # a synthetic green check may be on the head
         self.cleanup_failed = False
         self.pr: int | None = None
         self.pr_url: str | None = None
@@ -339,6 +387,7 @@ class StrictCanary:
         self.branch_create_unknown: str | None = None  # the base it was created from
         self.pr_create_unknown = False
         self.blocked = False
+        self.unavailable = False  # blocked because GitHub did not answer a read
 
     # ---------------------------------------------------------------- plumbing
 
@@ -357,17 +406,72 @@ class StrictCanary:
         """Sleep one poll interval, but never past the deadline."""
         self._sleep(max(0.0, min(self.poll_interval, deadline - self._monotonic())))
 
-    def _wait_state(self, accept: set[str], what: str) -> str:
+    def _retrying_get(self, path: str) -> tuple[int, object]:
+        """GET `path`, trying again after a 5xx or a transport failure, at most
+        READ_ATTEMPTS times in all. Returns the first answer that is not a 5xx;
+        once the tries run out, returns the last 5xx or re-raises the last
+        TransportError. Only reads come through here: a GET changes nothing, so
+        asking again is safe, which is not true of any write."""
+        for attempt in range(READ_ATTEMPTS):
+            if attempt:
+                self._sleep(READ_RETRY_DELAYS[attempt - 1])
+            try:
+                status, payload = self.api.call("GET", path)
+            except TransportError:
+                if attempt == READ_ATTEMPTS - 1:
+                    raise
+                continue
+            if not _is_server_error(status) or attempt == READ_ATTEMPTS - 1:
+                return status, payload
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _get(self, path: str, what: str) -> tuple[int, object]:
+        """A probe read: retried as _retrying_get does, and when GitHub still has
+        not answered, GitHubUnavailable (exit 3) instead of a failed assertion
+        (exit 1). Any other status is returned for the caller to judge."""
+        try:
+            status, payload = self._retrying_get(path)
+        except TransportError as exc:
+            raise GitHubUnavailable(self._unavailable(what, str(exc))) from exc
+        if _is_server_error(status):
+            raise GitHubUnavailable(self._unavailable(what, f"HTTP {status}"))
+        return status, payload
+
+    @staticmethod
+    def _unavailable(what: str, last: str) -> str:
+        # "No answer" is all that was observed: a 5xx or no HTTP response. A
+        # GitHub outage looks like that, and so does a name that does not
+        # resolve, a TLS failure or a wrong --api-root, which no later run fixes.
+        return (
+            f"GitHub unavailable: GET {what} failed on all {READ_ATTEMPTS} tries (last: {last}); "
+            "no answer from GitHub is not a protection verdict — if GitHub was having an outage, "
+            "run the canary again; if every run fails this way (a name that does not resolve, a "
+            "TLS or connection failure), check --api-root and the runner's network instead"
+        )
+
+    def _wait_state(self, accept: set[str], what: str) -> tuple[str, object]:
+        """Poll the pull request until its mergeable_state is in `accept` or
+        poll_timeout passes; return that state and the payload it came in, so
+        the caller judges both from the one read rather than reading again."""
         deadline = self._monotonic() + self.poll_timeout
-        last = "unknown"
+        seen: list[str] = []
         while True:
-            status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
+            try:
+                status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
+            except GitHubUnavailable as exc:
+                # The wait had no verdict yet, but what it saw is evidence (a
+                # head that kept reporting `clean` while waiting for `behind`
+                # is what strict mode switched off looks like): say so.
+                raise GitHubUnavailable(
+                    f"{exc} — while waiting for the {what} to report "
+                    f"{' or '.join(sorted(accept))}; mergeable_state seen before that: "
+                    f"{', '.join(seen) if seen else 'none'}"
+                ) from exc
             self._require(status == 200, f"GET pulls/{self.pr} -> HTTP {status}")
-            last = _field(pr, "mergeable_state") or "unknown"
-            if last in accept:
-                return last
-            if self._monotonic() >= deadline:
-                return last
+            last = _state_text(_field(pr, "mergeable_state"))
+            seen.append(last)
+            if last in accept or self._monotonic() >= deadline:
+                return last, pr
             self._pause(deadline)
 
     # ------------------------------------------------------------------ probe
@@ -377,6 +481,7 @@ class StrictCanary:
             self._probe()
         except EnvironmentBlocked as exc:
             self.blocked = True
+            self.unavailable = isinstance(exc, GitHubUnavailable)
             self._fail(str(exc))
         except (ProbeError, TransportError) as exc:
             self._fail(str(exc))
@@ -384,7 +489,12 @@ class StrictCanary:
             self._cleanup()
         if self.ok:
             return 0
-        return 3 if self.blocked else 1
+        # A failed cleanup outranks "cannot probe": something may be left behind.
+        return 3 if self.cannot_probe else 1
+
+    @property
+    def cannot_probe(self) -> bool:
+        return self.blocked and not self.cleanup_failed
 
     def _fail(self, message: str) -> None:
         if self.failure is None:
@@ -401,7 +511,7 @@ class StrictCanary:
         self._assert_behind(tip)
         self._synthetic_green_check(self.head, "pre-merge")
         self._open_pr(base)
-        state = self._wait_state({STATE_BEHIND}, "stale head")
+        state, _ = self._wait_state({STATE_BEHIND}, "stale head")
         self._require(
             state == STATE_BEHIND,
             f"head never reported {STATE_BEHIND!r} (last state {state!r}): either strict mode is "
@@ -411,15 +521,17 @@ class StrictCanary:
         self._attempt_merge()
         new_head = self._refresh()
         self._synthetic_green_check(new_head, "post-refresh")
-        state = self._wait_state(set(STATE_MERGEABLE), "refreshed head")
-        status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
-        mergeable = _field(pr, "mergeable") if status == 200 else None
-        self._require(
-            state in STATE_MERGEABLE and mergeable is not False,
-            f"after refresh the pull request reports {state!r} (mergeable={mergeable!r}), not "
-            f"{' or '.join(STATE_MERGEABLE)}: the refusal cannot be attributed to staleness rather "
-            f"than to a blanket block — {self._pending_work()}",
-        )
+        # The verdict comes from the last poll's own payload: no further
+        # required read stands between a failed positive control and its FAIL,
+        # and the diagnostic listing is read only once that failure is known.
+        state, pr = self._wait_state(set(STATE_MERGEABLE), "refreshed head")
+        mergeable = _field(pr, "mergeable")
+        if not (state in STATE_MERGEABLE and mergeable is not False):
+            raise ProbeError(
+                f"after refresh the pull request reports {state!r} (mergeable={mergeable!r}), not "
+                f"{' or '.join(STATE_MERGEABLE)}: the refusal cannot be attributed to staleness "
+                f"rather than to a blanket block — {self._pending_work()}"
+            )
         self._step("refreshed-state", f"mergeable_state={state!r}, mergeable={mergeable!r}")
 
     def _pending_work(self) -> str:
@@ -427,7 +539,12 @@ class StrictCanary:
         positive control says only which state came back, and the operator cannot
         tell a pending non-required check from a genuine block."""
         bits = []
-        status, runs = self.api.call("GET", f"/repos/{self.repo}/commits/{self.head}/check-runs")
+        # Only detail for a failure already found: a read that cannot be made
+        # is said so here and must not replace that verdict with exit 3.
+        try:
+            status, runs = self._retrying_get(f"/repos/{self.repo}/commits/{self.head}/check-runs")
+        except TransportError as exc:
+            return f"check-runs lookup failed: {exc}"
         if status == 200 and isinstance(runs, dict):
             entries = [
                 f"{run.get('name')}={run.get('status')}/{run.get('conclusion')}"
@@ -439,13 +556,13 @@ class StrictCanary:
         return "; ".join(bits)
 
     def _pick_base(self) -> tuple[str, str]:
-        status, tip_payload = self.api.call("GET", f"/repos/{self.repo}/commits/main")
+        status, tip_payload = self._get(f"/repos/{self.repo}/commits/main", "commits/main")
         self._require(status == 200, f"GET commits/main -> HTTP {status}")
         tip = _field(tip_payload, "sha")
         self._require(bool(tip), "commits/main returned no sha")
 
-        status, listing = self.api.call(
-            "GET", f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_DEPTH + 1}"
+        status, listing = self._get(
+            f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_DEPTH + 1}", "commits?sha=main"
         )
         self._require(status == 200, f"GET commits?sha=main -> HTTP {status}")
         self._require(
@@ -500,12 +617,14 @@ class StrictCanary:
     def _wait_ref(self, expected: str) -> object:
         """Read the throwaway branch ref until it names `expected`, within
         poll_timeout, and return the last sha seen (None for no ref). A 404
-        means the ref is not visible yet and is waited for; any other non-200
-        fails at once. Only reads: a write is never retried."""
+        means the ref is not visible yet and is waited for; a 5xx or no answer
+        is retried as every read is (_get) and, once the tries run out, ends the
+        run as GitHub unavailable; any other non-200 fails at once. Only reads:
+        a write is never retried."""
         path = f"/repos/{self.repo}/git/ref/heads/{self.branch}"
         deadline = self._monotonic() + self.poll_timeout
         while True:
-            status, ref = self.api.call("GET", path)
+            status, ref = self._get(path, f"git/ref/heads/{self.branch}")
             self._require(status in (200, 404), f"GET git/ref/heads/{self.branch} -> HTTP {status}")
             seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
             if seen == expected or self._monotonic() >= deadline:
@@ -541,8 +660,8 @@ class StrictCanary:
     def _assert_behind(self, tip: str) -> None:
         # Compare the marker commit itself, not the branch name: the commit is
         # what the PUT returned and what the ref was just seen to point at.
-        status, compare = self.api.call(
-            "GET", f"/repos/{self.repo}/compare/main...{self.head}"
+        status, compare = self._get(
+            f"/repos/{self.repo}/compare/main...{self.head}", f"compare/main...{self.head[:7]}"
         )
         self._require(status == 200, f"GET compare/main...{self.head[:7]} -> HTTP {status}")
         behind = _field(compare, "behind_by", 0)
@@ -558,6 +677,7 @@ class StrictCanary:
         self._step("head-is-stale", f"behind_by={behind}, ahead_by={ahead}, head={self.head[:7]}")
 
     def _synthetic_green_check(self, head: str, label: str) -> None:
+        self.check_attempted = True  # set before the POST: a lost answer may still have made one
         status, payload = self.api.call(
             "POST",
             f"/repos/{self.repo}/check-runs",
@@ -610,11 +730,14 @@ class StrictCanary:
         the run this probe created. Only that run counts: another green run of
         the same name on the head (a stale one, another workflow's) proves
         nothing about this POST. A short page ends the listing; at most
-        CHECK_RUN_MAX_PAGES are read. A non-200 page fails at once.
+        CHECK_RUN_MAX_PAGES are read. A page answering 5xx or nothing is retried
+        (_get) and, once the tries run out, ends the run as GitHub unavailable;
+        any other non-200 page fails at once.
 
         The first page is always read; no later page is asked for once the
-        deadline has passed, so a scan overruns the deadline by at most the
-        one request in flight. That request is not bounded in wall-clock time:
+        deadline has passed, so a scan overruns the deadline by at most the one
+        logical read in flight: up to READ_ATTEMPTS requests and the retry
+        delays between them (17 s). No single request is bounded in wall-clock time:
         the client's 30 s default is a socket timeout, applied to each blocking
         operation (the connect, each read) separately. A request that hits it
         is a transport failure."""
@@ -622,10 +745,10 @@ class StrictCanary:
         for page in range(1, CHECK_RUN_MAX_PAGES + 1):
             if page > 1 and self._monotonic() >= deadline:
                 return []
-            status, runs = self.api.call(
-                "GET",
+            status, runs = self._get(
                 f"/repos/{self.repo}/commits/{head}/check-runs?check_name={name}"
                 f"&filter=all&per_page={CHECK_RUN_PAGE_SIZE}&page={page}",
+                f"commits/{head[:7]}/check-runs",
             )
             self._require(status == 200, f"GET commits/{head[:7]}/check-runs -> HTTP {status}")
             green = [
@@ -677,12 +800,29 @@ class StrictCanary:
         self._step("pr-opened", f"#{self.pr} {self.pr_url or ''}".strip())
 
     def _attempt_merge(self) -> None:
-        status, payload = self.api.call(
-            "PUT",
-            f"/repos/{self.repo}/pulls/{self.pr}/merge",
-            {"merge_method": "merge", "sha": self.head},
+        # Never retried. A 5xx or no answer is not a refusal: the server may
+        # have applied the merge before the answer was lost, so the run fails
+        # (exit 1) and says to look for the marker on main.
+        may_have_merged = (
+            f"the merge may have been applied before the answer was lost — check main for "
+            f"{MARKER_PATH} and revert the canary merge if it is there"
         )
+        try:
+            status, payload = self.api.call(
+                "PUT",
+                f"/repos/{self.repo}/pulls/{self.pr}/merge",
+                {"merge_method": "merge", "sha": self.head},
+            )
+        except TransportError as exc:
+            self.merge_unknown = True
+            raise ProbeError(f"inconclusive: the merge attempt got no answer ({exc}); {may_have_merged}") from exc
         message = str(payload.get("message", "")) if isinstance(payload, dict) else ""
+        if _is_server_error(status):
+            self.merge_unknown = True
+            raise ProbeError(
+                f"inconclusive: the merge attempt answered HTTP {status} ({message!r}), not the "
+                f"strict-mode refusal ({MERGE_REFUSED_STATUS}); {may_have_merged}"
+            )
 
         if 200 <= status < 300:
             self.merged = True
@@ -729,7 +869,7 @@ class StrictCanary:
         deadline = self._monotonic() + self.poll_timeout
         new_head = self.head
         while new_head == self.head:
-            get_status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
+            get_status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
             self._require(get_status == 200, f"GET pulls/{self.pr} -> HTTP {get_status}")
             new_head = _field(_field(pr, "head", {}) or {}, "sha") or self.head
             if new_head != self.head or self._monotonic() >= deadline:
@@ -753,7 +893,7 @@ class StrictCanary:
         the pull request only when it is open with this run's head, base and
         title. Anything else at those names is left in place and reported."""
         if self.branch_create_unknown and not self.branch_created:
-            status, ref = self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
+            status, ref = self._quiet_get(f"/repos/{self.repo}/git/ref/heads/{self.branch}")
             seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
             if status == 200 and seen == self.branch_create_unknown:
                 self.branch_created = True
@@ -771,7 +911,7 @@ class StrictCanary:
         if self.pr_create_unknown and self.pr is None:
             owner = self.repo.split("/", 1)[0]
             head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
-            status, pulls = self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+            status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
             ours = [
                 pull for pull in (pulls if status == 200 and isinstance(pulls, list) else [])
                 if isinstance(pull, dict)
@@ -809,9 +949,21 @@ class StrictCanary:
             if not 200 <= status < 300:
                 self.cleanup_failed = True
                 self._fail(
-                    f"cleanup failed: deleting {self.branch} -> HTTP {status} {payload} — a stale "
-                    "head with a green check must not be left behind"
+                    f"cleanup failed: deleting {self.branch} -> HTTP {status} {payload} — "
+                    + ("a stale head with a green check must not be left behind"
+                       if self.check_attempted else
+                       "no green check was placed yet, but the throwaway branch is left behind")
                 )
+
+    def _quiet_get(self, path: str) -> tuple[int, object]:
+        """A cleanup lookup: retried as any read is, then judged by the caller
+        (an unanswered lookup is a cleanup failure, since something may be left
+        behind). A transport failure that outlasts the retries reads as status 0."""
+        try:
+            return self._retrying_get(path)
+        except TransportError as exc:
+            self.cleanup_failed = True
+            return 0, {"message": str(exc)}
 
     def _quiet(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         try:
@@ -832,11 +984,17 @@ def render(canary: StrictCanary) -> str:
     if canary.merged:
         lines.append("  !!   a stale merge was accepted — protection is not being enforced")
         lines.append(f"  !!   revert the canary merge; marker: {MARKER_PATH}")
+    elif canary.merge_unknown:
+        lines.append("  !!   the merge attempt got no clear answer — it may have been applied")
+        lines.append(f"  !!   check main for {MARKER_PATH}; revert the canary merge if it is there")
     if canary.ok:
         lines.append("strict-canary: PASS — stale head refused, refreshed head mergeable")
-    elif canary.blocked:
+    elif canary.cannot_probe:
         lines.append(f"strict-canary: CANNOT PROBE (exit 3) — {canary.failure}")
-        lines.append("  Layer 3 is unproven until this is fixed; that is a gap, not a pass.")
+        if canary.unavailable:
+            lines.append("  Layer 3 is unproven until a run gets answers from GitHub; that is a gap, not a pass.")
+        else:
+            lines.append("  Layer 3 is unproven until this is fixed; that is a gap, not a pass.")
     else:
         lines.append(f"strict-canary: FAIL — {canary.failure}")
     return "\n".join(lines)
