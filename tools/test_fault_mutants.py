@@ -697,7 +697,7 @@ class T(unittest.TestCase):
     def test_reads(self):
         self.assertTrue("unittest.mock" in sys.modules)
         self.assertIsNotNone(sys.modules["os"])
-        self.assertTrue(vars(State)["flag"] is False)
+        self.assertTrue(vars(State)["flag"] is False)  # EXPECT (vars(x) by key: not resolved; b0804b5, F3)
         name = "flag"
         self.assertTrue(vars(State)[name] is False)  # EXPECT (a local key: no accepted form; GPT on 0383ee1, F1)
         self.assertEqual(len(vars(State)), len(dict(vars(State))))
@@ -1770,6 +1770,63 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on b0804b5, F3, exactly: a local import read back out of locals() by key and called. The class: every namespace
+# read by key: locals() by subscript and by .get, vars() given nothing, globals() of a module alias, vars(x),
+# x.__dict__ and getattr(x, "__dict__") (never resolved: errors); controls: an unrelated local and module constant
+# read out of locals() and globals(), sys.modules and builtins.__dict__ by an unrelated key (no problem).
+NAMESPACE_KEYS = '''
+import builtins
+import sys
+import unittest
+from importlib import import_module as fetch_g
+
+CONST = 1
+
+
+class Holder:
+    now = 1
+
+
+def f():
+    from importlib import import_module as fetch
+    return locals()["fetch"]("sys")  # EXPECT
+
+
+f()
+
+
+def by_get():
+    from importlib import import_module as fetch
+    return locals().get("fetch")("json")  # EXPECT
+
+
+def by_vars():
+    from importlib import import_module as fetch
+    return vars()["fetch"]("json")  # EXPECT
+
+
+def by_globals():
+    return globals()["fetch_g"]("json")  # EXPECT
+
+
+def other_namespaces():
+    a = vars(Holder)["now"]  # EXPECT
+    b = Holder.__dict__["now"]  # EXPECT
+    c = getattr(Holder, "__dict__")["now"]  # EXPECT
+    return a, b, c
+
+
+def controls():
+    value = 1
+    return locals()["value"], globals()["CONST"], sys.modules["json"], builtins.__dict__["len"], value
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1827,7 +1884,8 @@ def judge_matrix(table) -> str:
                         "pathlib": f"str(Path({os.path.dirname(target)!r}) / {os.path.basename(target)!r})",
                         "param": "p", "escaped": "p"}[value]
                 line = call.replace("{f}", callee or "").replace("{v}", expr)
-                mark = "  # EXPECT" if watched or value in refused else ""
+                mark = "  # EXPECT" if watched or value in refused or member is None else ""  # vars(x) by key
+                # is never resolved (GPT on b0804b5, F3)
                 if value == "constant":
                     head.append(f"C_{n} = {target!r}")
                 if value == "fstring":
@@ -2569,6 +2627,17 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_namespace_key_is_resolved_in_the_scope_the_namespace_holds(self):
+        for name, text in (("fx_namespace_keys.py", NAMESPACE_KEYS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

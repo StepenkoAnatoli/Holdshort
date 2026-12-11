@@ -436,6 +436,14 @@ class Names:
         return (f"the name {node.id} ({named}) has {len(found)} bindings in its scope chain ({forms}): the inventory "
                 "relies on exactly one")
 
+    def resolve_at(self, name: str, node: ast.AST) -> str:
+        """What name means where node is: its import or followed alias in node's scope chain, or itself."""
+        for scope in self.scopes(node):
+            meanings = self.bound.get((id(scope), name))
+            if meanings:
+                return next(iter(meanings)) if len(meanings) == 1 else name
+        return name
+
     def _lookup(self, node: ast.Name) -> set[str] | None:
         for scope in self.scopes(node):
             meanings = self.bound.get((id(scope), node.id))
@@ -898,10 +906,30 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     return names, None
 
 
-def _watched_key(key: str, names: Names) -> bool:
-    """A namespace key whose item is a watched object: a watched module (sys.modules), a watched builtin, or a name
-    this module binds to one (globals())."""
-    return _watched_module(key) or key in WATCHED_KEYS or _watched(names.resolve(ast.Name(key)))
+def _namespace_origin(namespace: ast.AST, names: Names) -> str | None:
+    """Whose names a namespace's keys are: "locals" (locals() or vars() given nothing: the scope of the read),
+    "globals" (globals(): the module), "modules" (sys.modules: module names), "builtins" (builtins.__dict__); None for
+    any other namespace (vars(x), x.__dict__, getattr(x, "__dict__")), whose keys the inventory does not resolve."""
+    if isinstance(namespace, ast.Call) and not namespace.args and not namespace.keywords:
+        meaning = names.resolve(namespace.func)
+        if meaning in ("globals", "builtins.globals"):
+            return "globals"
+        if meaning in ("locals", "builtins.locals", "vars", "builtins.vars"):
+            return "locals"
+    return {"sys.modules": "modules", "builtins.__dict__": "builtins"}.get(names.resolve(namespace))
+
+
+def _watched_key(key: str, origin: str, read: ast.AST, names: Names) -> bool:
+    """A key whose item, in a namespace of that origin, is a watched object: a watched module (sys.modules); a
+    watched builtin or the last part of any watched callable; a name bound, in the scope the namespace holds (the
+    read's own for locals(), the module for globals()), to a watched callable or module (GPT on b0804b5, F3)."""
+    if origin == "modules":
+        return _watched_module(key)
+    if key in WATCHED_KEYS or _relied(key):
+        return True
+    if origin in ("locals", "globals"):
+        return _relied(names.resolve_at(key, read if origin == "locals" else names.tree))
+    return False
 
 
 def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
@@ -1060,10 +1088,14 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                                             "resolves only module-level and function-body code"))
                 continue
             keys = resolver.strings(key)
+            origin = _namespace_origin(node, names)
             if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
                                             f"({ast.unparse(read)[:60]}): it could be a watched object"))
-            elif any(_watched_key(k, names) for k in keys):
+            elif origin is None:  # vars(x), x.__dict__: whose names they hold is not resolved (GPT on b0804b5, F3)
+                errors.append((node.lineno, f"a read by key of a namespace whose names the inventory does not resolve "
+                                            f"({ast.unparse(read)[:60]}): it could be a watched object"))
+            elif any(_watched_key(k, origin, read, names) for k in keys):
                 errors.append((node.lineno, f"a namespace read of {sorted(keys)} returns a watched object: the "
                                             "inventory cannot follow it"))
             continue
