@@ -52,8 +52,9 @@ skipped by platform: W4f is Linux only, W4w Windows only, and W3, W4 and W9 POSI
 3. **The execution contract, version 1**, is what `host_execution.run` does, as its docstring and the README table
    ("Try the local supervisor") state:
    - **Request:** an argument list (never a shell string) and a timeout. An equal elapsed time expires.
-   - **Result:** the exit status; the decoded tail of each stream (the encoding subprocess's text mode uses, errors
-     replaced, universal newlines); elapsed time; whether it timed out; and on timeout the cleanup state and its
+   - **Result:** the exit status; the decoded tail of each stream (the encoding subprocess's text mode uses, or UTF-8
+     where that is ASCII, as under the C locale with Python's UTF-8 mode off; errors replaced, universal newlines);
+     elapsed time; whether it timed out; and on timeout the cleanup state and its
      detail.
    - **Containment and cleanup by platform:**
      - Linux: a new session for the command, and a keeper process (ADR-0005) between the supervisor and the command
