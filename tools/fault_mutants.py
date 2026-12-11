@@ -179,37 +179,150 @@ def _with_alternatives(file, first, last, ident, kind, removal):
 
 # ---- markers and the static inventory ----
 
-def scripts(text: str, tree: ast.AST):
-    """[(first line, last line, code)]: every string in the file that is Python code a test writes out and runs (a
-    scripted child or parent), its f-string placeholders replaced by a constant so it parses: the k-th by the string
-    PLACEHOLDER % k, which only Resolver reads (as the outer file's value of that placeholder, or as unresolvable). The
-    script's tree keeps the placeholders' own nodes (fm_placeholders)."""
+RUNNERS = {"exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtins.compile"}
+_TRIPLE = re.compile(r"""^[rRbBuUfF]{0,2}(\"\"\"|\'\'\')""")
+
+
+def _literal(expr: ast.AST | None, tree: ast.AST):
+    """(code, placeholder nodes) of a str literal: a constant, an f-string (each field a placeholder), a "+" of them,
+    or a module-level name bound once, by a plain assignment, to one; else None."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value, []
+    if isinstance(expr, ast.JoinedStr):
+        parts, held = [], []
+        for v in expr.values:
+            if isinstance(v, ast.Constant):
+                parts.append(v.value)
+            else:
+                parts.append(repr(PLACEHOLDER % len(held)))
+                held.append(v)
+        return "".join(parts), held
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left, right = _literal(expr.left, tree), _literal(expr.right, tree)
+        if left is None or right is None:
+            return None
+        shift = len(left[1])  # the right side's placeholders are numbered after the left side's
+        code = re.sub(r"__fault_mutants_placeholder_(\d+)__",
+                      lambda m: PLACEHOLDER % (int(m.group(1)) + shift), right[0])
+        return left[0] + code, left[1] + right[1]
+    if isinstance(expr, ast.Name):
+        bound = _bindings(tree, expr.id)
+        if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, expr.id, whole=True)[1:]
+                and isinstance(getattr(bound[0], "fm_parent", None), ast.Assign)):
+            return _literal(bound[0].fm_parent.value, tree)
+    return None
+
+
+def _carriers(tree: ast.AST):
+    """[(node naming the script, its expression or None, what carries it, must it be read)]: every argument after
+    "-c" in a list or tuple, the source given to exec, eval or compile (each must be a script the inventory reads),
+    and the content written to a .py file (a script when it is a literal; any other value is a file's own text)."""
     out = []
     for node in ast.walk(tree):
-        held = []
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            code = node.value
-        elif isinstance(node, ast.JoinedStr):
-            parts = []
-            for v in node.values:
-                if isinstance(v, ast.Constant):
-                    parts.append(v.value)
-                else:
-                    parts.append(repr(PLACEHOLDER % len(held)))
-                    held.append(v)
-            code = "".join(parts)
-        else:
-            continue
-        if node.end_lineno - node.lineno < 3 or "import " not in code:
-            continue
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for i, e in enumerate(node.elts):
+                if isinstance(e, ast.Constant) and e.value == "-c":
+                    nxt = node.elts[i + 1] if i + 1 < len(node.elts) else None
+                    out.append((nxt or node, nxt, "a -c argument", True))
+        elif isinstance(node, ast.Call):
+            callee = ast.unparse(node.func)
+            if callee in RUNNERS:
+                src = node.args[0] if node.args else next(
+                    (k.value for k in node.keywords if k.arg in ("source", "expression", "object")), None)
+                out.append((src or node, src, f"the source given to {callee}", True))
+            elif (isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes")
+                  and node.args and any(isinstance(c, ast.Constant) and isinstance(c.value, str)
+                                        and c.value.endswith(".py") for c in ast.walk(node.func.value))):
+                out.append((node.args[0], node.args[0], "a .py file's content", False))
+            elif (len(node.args) >= 2 and isinstance(node.args[0], ast.Constant)
+                  and isinstance(node.args[0].value, str) and node.args[0].value.endswith(".py")):
+                out.append((node.args[1], node.args[1], "a .py file's content", False))
+    return out
+
+
+def _mapped(text: str, node: ast.AST, code: str, stree: ast.AST) -> bool:
+    """The script's lines are the file's lines from node's first: one triple-quoted token whose line breaks are the
+    code's own, or code all on its first line (any literal)."""
+    seg = ast.get_source_segment(text, node) or ""
+    m = _TRIPLE.match(seg)
+    if (m and isinstance(node, (ast.Constant, ast.JoinedStr)) and seg.count(m.group(1)) == 2
+            and seg.endswith(m.group(1)) and seg.count("\n") == code.count("\n")):
+        return True
+    return max((getattr(n, "end_lineno", None) or 1 for n in ast.walk(stree)), default=1) <= 1
+
+
+def _scripts(text: str, tree: ast.AST):
+    """(scripts, problems): every script the file runs (see scripts()), and every carrier the inventory cannot read,
+    parse or map to the file's lines, an error (GPT on b0804b5, F8)."""
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            child.fm_parent = node
+    out, problems, seen = [], [], set()
+
+    def take(node, code, held, must):
         try:
             stree = ast.parse(code)
-        except SyntaxError:
+        except SyntaxError as e:
+            if must:
+                problems.append((node.lineno, f"a script that does not parse ({e.msg}): the inventory cannot judge it"))
+            return
+        stree.fm_coarse = not _mapped(text, node, code, stree)
+        if stree.fm_coarse:  # every line is the literal's first: each problem points at it, and a control site,
+            for n in ast.walk(stree):  # whose marker has no line, is an error (control_sites)
+                if hasattr(n, "lineno"):
+                    n.lineno = n.end_lineno = 1
+        stree.fm_placeholders = held
+        out.append((node.lineno, node.end_lineno, code, stree))
+
+    for node, expr, what, must in _carriers(tree):
+        lit = _literal(expr, tree)
+        if lit is None:
+            if must:
+                problems.append((node.lineno, f"{what} that is no literal the inventory can read: a script it cannot "
+                                              "judge"))
             continue
-        if any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in stree.body):
-            stree.fm_placeholders = held
-            out.append((node.lineno, node.end_lineno, code, stree))
-    return out
+        seen.update(id(n) for n in ast.walk(expr))
+        target = expr
+        if isinstance(expr, ast.Name):  # judged where it is written
+            target = _bindings(tree, expr.id)[0].fm_parent.value
+            seen.update(id(n) for n in ast.walk(target))
+        take(target, lit[0], lit[1], True)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("runpy."):
+            problems.append((node.lineno, f"{ast.unparse(node.func)}: a script the inventory cannot read"))
+        if id(node) in seen or isinstance(getattr(node, "fm_parent", None), ast.JoinedStr):
+            continue
+        if isinstance(node, (ast.Constant, ast.JoinedStr)) and (not isinstance(node, ast.Constant)
+                                                                or isinstance(node.value, str)):
+            code, held = _literal(node, tree)
+            if "import " not in code:
+                continue
+            try:
+                stree = ast.parse(code)
+            except SyntaxError:
+                continue
+            if any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in stree.body):
+                take(node, code, held, True)
+    unique, at = [], set()
+    for s in sorted(out, key=lambda s: (s[0], s[1], s[2])):
+        if (s[0], s[1], s[2]) not in at:
+            at.add((s[0], s[1], s[2]))
+            unique.append(s)
+    return unique, sorted(set(problems))
+
+
+def scripts(text: str, tree: ast.AST):
+    """[(first line, last line, code, tree)]: every piece of Python a test runs, whatever its line count: every -c
+    argument, the source given to exec, eval or compile, a literal written to a .py file, and any other string
+    literal holding a top-level import (a scripted child or parent). Its f-string placeholders are replaced by a
+    constant so it parses: the k-th by the string PLACEHOLDER % k, which only Resolver reads (as the outer file's
+    value of that placeholder, or as unresolvable); the script's tree keeps the placeholders' own nodes
+    (fm_placeholders). A carrier the inventory cannot read, parse or map is a problem (script_problems)."""
+    return _scripts(text, tree)[0]
+
+
+def script_problems(text: str, tree: ast.AST) -> list[tuple[int, str]]:
+    return _scripts(text, tree)[1]
 
 
 def statement_heads(tree: ast.AST, offset: int = 0) -> dict[int, tuple[int, int]]:
@@ -1258,6 +1371,7 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
+    errors += script_problems(text, tree)
     for first, _, code, stree in scripts(text, tree):
         held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
@@ -1266,7 +1380,11 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
         if used is not None:
             used |= inner.used
-        sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
+        if stree.fm_coarse:
+            errors += [(first, "script: a control site in a script whose lines are not the file's (escaped line "
+                               f"breaks, or pieces): its marker has no line ({what})") for _, n, what, _ in found]
+        else:
+            sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
         errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
     if used is not None:
         used |= outer.used
@@ -1369,6 +1487,8 @@ def _inventory_file(rel: str) -> tuple[list[Act], list[str]]:
                  and node.end_lineno > node.lineno for n in range(node.lineno + 1, node.end_lineno + 1)}
     allowed = {n for lo, hi in heads.values() for n in range(lo, hi + 1)} - in_string
     for first, _, code, stree in script_list:
+        if stree.fm_coarse:
+            continue  # its lines are not the file's: no marker can be on them
         sheads = statement_heads(stree, first - 1)
         heads.update(sheads)
         allowed |= {n for lo, hi in sheads.values() for n in range(lo, hi + 1)}
@@ -1806,7 +1926,7 @@ def _statement_span(text: str, line: int) -> tuple[int, int]:
     (line, line)."""
     tree = ast.parse(text)
     for first, _, code, stree in scripts(text, tree):
-        for node in ast.walk(stree):
+        for node in ast.walk(stree) if not stree.fm_coarse else ():
             if isinstance(node, ast.stmt) and node.lineno + first - 1 == line and not hasattr(node, "body"):
                 return line, node.end_lineno + first - 1
     for node in ast.walk(tree):
@@ -1822,6 +1942,8 @@ def _analysis(text: str):
     sites, _ = site_nodes(tree, Names(tree), _methods(tree), _parents(tree))
     out = [(1, len(text.split("\n")), Names(tree), statement_heads(tree), sites)]
     for first, last, code, stree in scripts(text, tree):
+        if stree.fm_coarse:
+            continue  # a site in it is an inventory error: no act there to remove
         ssites, _ = site_nodes(stree, Names(stree), _methods(stree), _parents(stree))
         out.insert(0, (first, last, Names(stree), statement_heads(stree, first - 1),
                        [(n, line + first - 1, what, exprs) for n, line, what, exprs in ssites]))

@@ -1951,6 +1951,73 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on b0804b5, F8, exactly: a -c argument of one physical line holding two script lines (escaped), the second a
+# watched import; and a short two-line script. The class: every script carrier, each holding a watched import: a
+# one-line -c argument, a -c argument named by a module constant, exec, eval and compile, a literal written to a
+# .py file (errors where the import is); a -c argument the inventory cannot read, one that does not parse, and any
+# runpy call (errors); controls: harmless one-line -c scripts (no problem). Never run: the inventory judges it.
+SCRIPT_CARRIERS = """
+import runpy
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+CODE = "import importlib; importlib.import_module('sys')"  # EXPECT
+
+
+def run():
+    return subprocess.run([sys.executable, "-c",
+                           "import importlib\\nimportlib.import_module('sys')"],  # EXPECT
+                          check=True)
+
+
+def short():
+    return subprocess.run([sys.executable, "-c", '''import importlib
+importlib.import_module('sys')'''], check=True)  # EXPECT
+
+
+def one_line():
+    return subprocess.run([sys.executable, "-c", "import importlib; importlib.import_module('sys')"])  # EXPECT
+
+
+def named():
+    return subprocess.run([sys.executable, "-c", CODE])
+
+
+def runners():
+    exec("import importlib; importlib.import_module('sys')")  # EXPECT
+    eval("__import__('sys')")  # EXPECT
+    return compile("import importlib; importlib.import_module('sys')", "<s>", "exec")  # EXPECT
+
+
+def written(root):
+    (Path(root) / "x.py").write_text("import importlib; importlib.import_module('sys')")  # EXPECT
+
+
+def unreadable(code):
+    return subprocess.run([sys.executable, "-c", code])  # EXPECT
+
+
+def unparsed():
+    return subprocess.run([sys.executable, "-c", "def ("])  # EXPECT
+
+
+def through_runpy():
+    return runpy.run_path("x.py")  # EXPECT
+
+
+def controls():
+    subprocess.run([sys.executable, "-c", "import time; time.sleep(0)"])
+    return subprocess.run([sys.executable, "-c", "print('ok')"])
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2839,6 +2906,17 @@ class Inventory(unittest.TestCase):
         tool.candidates = interrupted
         with self.assertRaises(KeyboardInterrupt):
             tool.inventory()
+
+    def test_every_script_a_test_runs_is_judged_whatever_its_line_count(self):
+        for name, text in (("fx_script_carriers.py", SCRIPT_CARRIERS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
