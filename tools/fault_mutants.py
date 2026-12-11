@@ -304,6 +304,10 @@ class Names:
                     self.errors.append((node.lineno, f"{node.targets[0].id} = {ast.unparse(node.value)[:80]}: an "
                                                      "alias whose right-hand side is not an import binding: the "
                                                      "inventory cannot follow it"))
+        for node in ast.walk(tree):  # a generic scope (PEP 695): its own type-parameter scope, never needed
+            if getattr(node, "type_params", None) or type(node).__name__ == "TypeAlias":
+                self.errors.append((node.lineno, "a generic def, class or type alias (PEP 695): the inventory "
+                                                 "does not model its type-parameter scope"))
         for (scope, name), meanings in self.bound.items():
             if len(meanings) > 1:
                 self.errors.append((max(self.lines[scope, name]), f"the name {name} is bound to {sorted(meanings)}"))
@@ -440,21 +444,18 @@ class Names:
         return None
 
     def _verified(self, expr: ast.AST) -> bool:
-        """expr is a dotted name whose base is bound by an import of its scope chain, with one meaning, or is a
-        builtin no scope of the module binds at all."""
+        """expr is a dotted name whose base is bound in its whole visible scope chain only by imports of one meaning,
+        or is a builtin the chain does not bind at all: a closer parameter or any other binding is never trusted
+        (GPT on b0804b5, F2)."""
         while isinstance(expr, ast.Attribute):
             expr = expr.value
         if not isinstance(expr, ast.Name):
             return False
-        meanings = self._lookup(expr)
-        if meanings is not None:
-            return len(meanings) == 1
-        return expr.id in dir(builtins) and not any(
-            isinstance(n, ast.Name) and n.id == expr.id and not isinstance(n.ctx, ast.Load)
-            or isinstance(n, ast.arg) and n.arg == expr.id
-            or isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == expr.id
-            or isinstance(n, (ast.Global, ast.Nonlocal)) and expr.id in n.names
-            for n in ast.walk(self.tree))
+        found = self.chain_bindings(expr, expr.id)
+        if not found:
+            return expr.id in dir(builtins)
+        return (all(isinstance(b, (ast.Import, ast.ImportFrom)) for b in found)
+                and len({self.import_meaning(b, expr.id) for b in found}) == 1)
 
     def resolve(self, expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name):
@@ -782,6 +783,8 @@ def _bindings(scope: ast.AST, name: str, whole: bool = False) -> list[ast.AST]:
             out.append(node)
         elif isinstance(node, ast.MatchMapping) and node.rest == name:
             out.append(node)
+        elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and node.name == name:
+            out.append(node)  # a type parameter (PEP 695): refused too, but never read as the outer name
         elif whole and isinstance(node, ast.arg) and node.arg == name:
             out.append(node)
         todo += list(ast.iter_child_nodes(node))
@@ -934,23 +937,6 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             p = parents.get(id(p))
         return p
 
-    def shadowed(node):
-        """A bare name that is a parameter of a function whose body holds it: not the builtin or module it would
-        name. A function's own defaults, annotations and decorators are not in its body: there its parameters shadow
-        nothing (GPT on 5fdb3ed, F1)."""
-        if not isinstance(node, ast.Name):
-            return False
-        child, p = node, parents.get(id(node))
-        while p is not None:
-            in_body = (isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(child is b for b in p.body)
-                       or isinstance(p, ast.Lambda) and child is p.body)
-            if in_body:
-                a = p.args
-                if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
-                    return True
-            child, p = p, parents.get(id(p))
-        return False
-
     def owned_self(node):
         if not (isinstance(node, ast.Name) and node.id in ("self", "cls")):
             return False
@@ -1022,11 +1008,11 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 continue  # a followed kind bound to a plain name: Names follows it, its calls are judged
             base, _, attr = (meaning or "").rpartition(".")
             if (attr.startswith("__") and attr.endswith("__") and attr not in ("__dict__", "__import__")
-                    and _watched_module(base) and not shadowed(node)):  # its file, spec, loader, path: a copy's source
+                    and _watched_module(base)):  # its file, spec, loader, path: a copy's source
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) is a watched module's own location or "
                                             "identity: the inventory cannot follow it"))
                 continue
-            if _watched(meaning) and not shadowed(node):  # an alias, an argument, a stored value: unfollowable
+            if _watched(meaning):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -1044,6 +1030,18 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 value = stmt.value if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)) else None
                 out.append((node, node.lineno, "namespace " + ast.unparse(node),
                             [value] if value is not None else []))
+    for node in ast.walk(tree):  # every name read: an alias, its base, a value, a name the resolver reads
+        at[0] = node
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+            continue
+        chain, up = node, parents.get(id(node))
+        while isinstance(up, ast.Attribute) and up.value is chain:
+            chain, up = up, parents.get(id(up))
+        if isinstance(up, ast.Call) and up.func is chain:
+            continue  # a callee's base: judged with its call
+        problem = names.binding_problem(node)
+        if problem:  # (GPT on b0804b5, F2)
+            errors.append((node.lineno, f"a read of {node.id}: {problem}"))
     for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
         at[0] = node
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):

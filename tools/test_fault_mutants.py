@@ -1697,6 +1697,79 @@ class T(unittest.TestCase):
 """
 
 
+# GPT on b0804b5, F2, exactly: an alias whose base, in Python, is a closer parameter, not the module's import. The
+# class: every other name the inventory relies on, beside a closer binding: an alias's base bound by assignment or by
+# another import; a watched module read as a value or by attribute beside a parameter of its name. Controls: an
+# unrelated parameter read and called (no problem). Never run: the inventory judges it.
+NAME_BINDINGS = '''
+import importlib
+import unittest
+
+
+def f(importlib):
+    loader = importlib.import_module  # EXPECT
+    return loader("json")
+
+
+f(object())
+
+
+def base_assigned():
+    importlib = object()
+    loader = importlib.import_module  # EXPECT
+    return loader("json")
+
+
+def base_imported_otherwise():
+    import json as importlib
+    loader = importlib.import_module  # EXPECT
+    return loader("json")
+
+
+def value_beside_parameter(sys):
+    import sys
+    return sys  # EXPECT
+
+
+def attribute_beside_parameter(importlib):
+    return importlib.util  # EXPECT
+
+
+def control(handle):
+    return handle.import_module("json"), handle
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+# GPT on b0804b5, F2, the second hole exactly: a type parameter named as a module constant, the constant read in the
+# generic function's body; with a generic class and a type alias. Every generic scope is refused (Python 3.12).
+GENERIC_SCOPES = '''
+import importlib
+import unittest
+
+NAME = "json"
+
+
+def f[NAME]():  # EXPECT
+    return importlib.import_module(NAME)  # EXPECT
+
+
+class Box[T]:  # EXPECT
+    pass
+
+
+type Alias = int  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2477,6 +2550,25 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_every_name_relied_on_has_one_binding_and_an_alias_base_its_import(self):
+        tree = Tree({"fx_name_bindings.py": NAME_BINDINGS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_name_bindings.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "PEP 695 syntax needs Python 3.12")
+    def test_a_generic_scope_is_refused(self):
+        tree = Tree({"fx_generic_scopes.py": GENERIC_SCOPES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_generic_scopes.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

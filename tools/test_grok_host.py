@@ -3840,10 +3840,10 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         D = _load(DISPATCH, "grok_dispatch_gpt_265_q15")
         real_import = builtins.__import__
 
-        def no_fcntl_here(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "fcntl" and (globals or {}).get("__name__") == D.__name__:
+        def no_fcntl_here(name, globals_=None, locals_=None, fromlist=(), level=0):  # the import machinery
+            if name == "fcntl" and (globals_ or {}).get("__name__") == D.__name__:  # passes these positionally
                 raise ImportError("No module named 'fcntl'")  # act q15/raise raise
-            return real_import(name, globals, locals, fromlist, level)
+            return real_import(name, globals_, locals_, fromlist, level)
         st = self.dir / "q15-st"
         t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q15")) + ["--state-dir", str(st)],
                                      patches=[mock.patch.object(builtins, "__import__", no_fcntl_here)])  # site q15/import act
