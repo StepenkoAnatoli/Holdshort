@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import concurrent.futures
 import contextlib
 import functools
@@ -54,7 +55,7 @@ import sys
 import tempfile
 import threading
 import traceback
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ("tools/test_grok_host.py", "tools/test_host_watchdog.py")
@@ -89,6 +90,9 @@ CONTAINERS = {"unittest", "unittest.mock", "builtins", "sys"}
 # the other modules that hold a watched callable: never a value either, so a name bound to one cannot hide a call
 # (GPT on 3da4cd2, F2)
 WATCHED_MODULES = {"importlib", "importlib.util", "importlib.machinery", "pkgutil"}
+# One set for every judge: a value, an import call's module, a namespace key, a loader's location (GPT on 5fdb3ed, F3:
+# an import of importlib itself returned an unwatched value). Any submodule of one counts.
+WATCHED = CONTAINERS | WATCHED_MODULES
 # the import functions: a call names the module it returns (GPT on ccac7d5, F1)
 IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__",
              "importlib.util.find_spec", "pkgutil.resolve_name"}
@@ -250,39 +254,73 @@ def parse_markers(text: str, file: str) -> list[Act]:
 
 
 class Names:
-    """What the names of one module (a test file, or a script it runs) are bound to by its imports, anywhere in it:
-    resolve() gives an expression's dotted meaning, so an alias of the patch API is the patch API. Any wildcard import
-    (its bindings are unknown), and any name bound to two different meanings (resolve() could not say which), is an
-    error: the inventory cannot follow it (GPT on 3da4cd2, F2)."""
+    """What the names of one module (a test file, or a script it runs) are bound to by its imports: resolve() gives
+    an expression's dotted meaning, so an alias of the patch API is the patch API. Each binding belongs to the scope
+    that holds its import (the module, a function's body, a class body), and a name is resolved in the scope of its
+    use: the innermost enclosing scope that binds it, as Python looks it up (a class body is seen only by code directly
+    in it; a function's defaults, annotations and decorators are in the enclosing scope). An import local to one
+    function is never seen elsewhere (GPT on 5fdb3ed, F2). Errors: any wildcard import (its bindings are unknown);
+    any relative import (its module is a file the inventory does not read: what it binds is unknown); a name bound
+    to two different meanings in one scope (resolve() could not say which); an import bound through a global or
+    nonlocal declaration (it binds a name of another scope); a followed alias whose right-hand side is not itself a
+    verified binding: an import of the scope chain or an unbound builtin (GPT on 3da4cd2, F2; on 5fdb3ed, F2)."""
 
     def __init__(self, tree: ast.AST):
-        self.bound: dict[str, set[str]] = {}
+        self.tree = tree
+        self.parents = _parents(tree)
+        self.bound: dict[tuple[int, str], set[str]] = {}  # (id of the scope, name) -> meanings
+        self.lines: dict[tuple[int, str], list[int]] = {}
         self.errors: list[tuple[int, str]] = []
+        self.declared: dict[int, set[str]] = {}  # names a scope declares global or nonlocal
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                self.declared.setdefault(id(self.scope_of(node)), set()).update(node.names)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
                     if a.asname:
-                        self._bind(a.asname, self._module(a.name))
+                        self._bind(node, a.asname, self._module(a.name))
                     else:
                         top = a.name.split(".")[0]
-                        self._bind(top, self._module(top))
+                        self._bind(node, top, self._module(top))
             elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
                 self.errors.append((node.lineno, f"a wildcard import (from {'.' * node.level}{node.module or ''} "
                                                  "import *): the inventory cannot tell what any name means"))
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            elif isinstance(node, ast.ImportFrom) and node.level:
+                self.errors.append((node.lineno, f"a relative import (from {'.' * node.level}{node.module or ''} "
+                                                 "import ...): the inventory cannot tell what it binds"))
+            elif isinstance(node, ast.ImportFrom) and node.module:
                 for a in node.names:
-                    self._bind(a.asname or a.name, f"{self._module(node.module)}.{a.name}")
+                    self._bind(node, a.asname or a.name, f"{self._module(node.module)}.{a.name}")
         for node in ast.walk(tree):  # a followed kind bound to a plain name: followed, so its calls are judged
             if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                     and followed_alias(self.resolve(node.value))):
-                self._bind(node.targets[0].id, self.resolve(node.value))
-        for name, meanings in self.bound.items():
+                if self._verified(node.value):
+                    self._bind(node, node.targets[0].id, self.resolve(node.value))
+                else:
+                    self.errors.append((node.lineno, f"{node.targets[0].id} = {ast.unparse(node.value)[:80]}: an "
+                                                     "alias whose right-hand side is not an import binding: the "
+                                                     "inventory cannot follow it"))
+        for (scope, name), meanings in self.bound.items():
             if len(meanings) > 1:
-                line = max((n.lineno for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
-                            and any((a.asname or a.name.split(".")[0]) == name for a in n.names)), default=0)
-                self.errors.append((line, f"the name {name} is bound to {sorted(meanings)}"))
+                self.errors.append((max(self.lines[scope, name]), f"the name {name} is bound to {sorted(meanings)}"))
         self.wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                             for n in ast.walk(tree))
+
+    def scopes(self, node: ast.AST) -> list[ast.AST]:
+        """The scopes node's names are looked up in, innermost first, ending with the module."""
+        out, child, p = [], node, self.parents.get(id(node))
+        while p is not None:
+            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(child is b for b in p.body):
+                if not isinstance(p, ast.ClassDef) or not out:  # a class body: seen only by code directly in it
+                    out.append(p)
+            elif isinstance(p, ast.Lambda) and child is p.body:
+                out.append(p)
+            child, p = p, self.parents.get(id(p))
+        return out + [self.tree]
+
+    def scope_of(self, node: ast.AST) -> ast.AST:
+        return self.scopes(node)[0]
 
     @staticmethod
     def _module(name: str) -> str:
@@ -296,12 +334,41 @@ class Names:
         return (meaning == "unittest.mock" or meaning.startswith("unittest.mock.patch")
                 or watched_kind(meaning) is not None)
 
-    def _bind(self, name: str, meaning: str):
-        self.bound.setdefault(name, set()).add(meaning)
+    def _bind(self, node: ast.AST, name: str, meaning: str):
+        scope = self.scope_of(node)
+        if name in self.declared.get(id(scope), ()):
+            self.errors.append((node.lineno, f"{name} is bound by an import through a global or nonlocal "
+                                             "declaration: the inventory cannot tell which scope it binds"))
+        self.bound.setdefault((id(scope), name), set()).add(meaning)
+        self.lines.setdefault((id(scope), name), []).append(node.lineno)
+
+    def _lookup(self, node: ast.Name) -> set[str] | None:
+        for scope in self.scopes(node):
+            meanings = self.bound.get((id(scope), node.id))
+            if meanings:
+                return meanings
+        return None
+
+    def _verified(self, expr: ast.AST) -> bool:
+        """expr is a dotted name whose base is bound by an import of its scope chain, with one meaning, or is a
+        builtin no scope of the module binds at all."""
+        while isinstance(expr, ast.Attribute):
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return False
+        meanings = self._lookup(expr)
+        if meanings is not None:
+            return len(meanings) == 1
+        return expr.id in dir(builtins) and not any(
+            isinstance(n, ast.Name) and n.id == expr.id and not isinstance(n.ctx, ast.Load)
+            or isinstance(n, ast.arg) and n.arg == expr.id
+            or isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == expr.id
+            or isinstance(n, (ast.Global, ast.Nonlocal)) and expr.id in n.names
+            for n in ast.walk(self.tree))
 
     def resolve(self, expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Name):
-            meanings = self.bound.get(expr.id)
+            meanings = self._lookup(expr)
             return next(iter(meanings)) if meanings and len(meanings) == 1 else expr.id
         if isinstance(expr, ast.Attribute):
             base = self.resolve(expr.value)
@@ -322,37 +389,63 @@ ACCEPTED_FORMS = ("constant", "/", "str()", "pathlib path", ".resolve()", ".pare
 # enclosing scope (a local, a parameter, a global or nonlocal declaration, an import, a for, with or except target, a
 # comprehension or walrus target, a def or class) nor at module level.
 PRECONDITIONS = {
-    "constant": "a str constant holding no placeholder text",
+    "constant": "a str constant holding no placeholder text, no backslash and no NUL",
     "/": "a path on the left (a str's / raises), a str or path on the right, both accepted forms; computed by "
-         "pathlib",
+         "pathlib, the same path under the POSIX and the Windows flavor",
     "str()": "the name str bound nowhere in the module; exactly one positional argument, an accepted str or path; "
              "no keyword",
     "pathlib path": "Path(x): the name Path bound exactly once in the module, by a top-level `from pathlib import "
                     "Path`; exactly one positional argument, an accepted str or path; its value pathlib's own "
-                    "(Path('sys/') is 'sys')",
+                    "(Path('sys/') is 'sys'), the same path under the POSIX and the Windows flavor",
     ".resolve()": "Path(__file__).resolve() only: the test file's own path, absolute under FAKE_ROOT",
-    ".parent": "its base an accepted path (a str has no .parent)",
-    ".parents[k]": "a non-negative int constant index within range; its base an accepted path",
+    ".parent": "its base an accepted path (a str has no .parent); the same path under both flavors",
+    ".parents[k]": "a non-negative int constant index within range; its base an accepted path; the same path "
+                   "under both flavors",
     "__file__": "the name __file__ unbound (only then is it the module's own file); in a test file only",
     "module name": "bound exactly once, at module level, by a top-level plain assignment of an accepted form, or "
-                   "an equal-length tuple unpacking whose every element is an accepted form; bound in no enclosing "
-                   "scope; never declared global or nonlocal",
+                   "an equal-length tuple unpacking into a flat tuple of plain names whose every value element is "
+                   "an accepted form; bound in no enclosing scope; never declared global or nonlocal",
     "plain parameter": "of a module-level, undecorated function whose parameters are all plain positional ones (no "
                        "default, /, *, keyword-only or **), not rebound in its body, whose name is only ever called; "
                        "every call passes exactly one positional argument per parameter, none starred, no keyword, "
                        "and every argument of every call is an accepted form in the caller's scope",
-    "placeholder": "an f-string field with !r and no format spec, an accepted form in the outer file",
+    "placeholder": "an f-string field with !r and no format spec, an accepted str in the outer file (a path's repr "
+                   "is no str literal)",
 }
 MAX_VALUES = 64
 
 
+def _flavors(op, *texts) -> str | None:
+    """op's path computed by pathlib under the POSIX flavor, as its text, or None when the Windows flavor computes a
+    different path (a drive, a UNC root, a rooted right-hand side): a test runs on either, so a value whose path
+    differs between them has no one classification (GPT on 5fdb3ed, F6). Path text holding no backslash, the Windows
+    text differs from the POSIX text only by its separator, which no judge classifies by."""
+    posix = op(PurePosixPath, *texts)
+    try:
+        windows = op(PureWindowsPath, *texts)
+    except (ValueError, IndexError):
+        return None
+    return str(posix) if windows.as_posix() == posix.as_posix() else None
+
+
+def _all_paths(texts) -> frozenset | None:
+    """The values ("path", text) of a path operation, or None when any of them has no one path (_flavors)."""
+    texts = list(texts)
+    return None if any(t is None for t in texts) else frozenset(("path", t) for t in texts)
+
+
 def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
-    """Where node sits, if not in module-level or function-body code: an annotation, a default, a decorator, a
-    class's base or keyword, a lambda or a comprehension. Those are evaluated in a scope other than the one lexically
-    around them, or not at all; the inventory resolves no value there and judges no call there (GPT on 3da4cd2,
-    F1). A class body is resolved as its own scope (a name it binds is refused)."""
+    """Where node sits, if not in module-level or plain function-body code: an annotation, a default, a decorator, a
+    class's base or keyword, a class body, a type alias or type parameter, a lambda or a comprehension. Those are
+    evaluated in a scope other than the one lexically around them, at another time, or not at all; the inventory
+    resolves no value there and judges no call there, whatever a parameter of that name would shadow (GPT on 3da4cd2,
+    F1; on 5fdb3ed, F1)."""
     child, p = node, parents.get(id(node))
     while p is not None:
+        if hasattr(ast, "TypeAlias") and isinstance(p, ast.TypeAlias):
+            return "a type alias"
+        if any(child is t for t in getattr(p, "type_params", None) or []):
+            return "a type parameter"
         if isinstance(p, ast.Lambda):
             return "a lambda"
         if isinstance(p, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension)):
@@ -360,6 +453,8 @@ def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
         if isinstance(p, ast.arg) and child is p.annotation or isinstance(p, ast.AnnAssign) and child is p.annotation:
             return "an annotation"
         if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(child is x for x in p.body):
+                return None  # the innermost scope holding node in its body is a function's: a plain body
             if child is p.returns:
                 return "an annotation"
             if any(child is d for d in p.decorator_list):
@@ -368,6 +463,8 @@ def _context_problem(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
                 return "a signature (an annotation or a default)"
         if isinstance(p, ast.ClassDef) and any(child is x for x in p.decorator_list + p.bases + p.keywords):
             return "a class's decorator, base or keyword"
+        if isinstance(p, ast.ClassDef) and any(child is x for x in p.body):
+            return "a class body"
         child, p = p, parents.get(id(p))
     return None
 
@@ -397,9 +494,15 @@ class Resolver:
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
-        """The strings expr can be, or None."""
+        """The texts expr can be, a str or a path (a loader's location takes either), or None."""
         typed = self.typed(expr, depth)
         return None if typed is None else frozenset(text for _, text in typed)
+
+    def strings(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The strings expr can be when every value of it is a str, else None: an import's name and package, a getattr
+        name and a namespace key are str only (import_module(Path("json")) raises; GPT on 5fdb3ed, F5)."""
+        typed = self.typed(expr, depth)
+        return None if typed is None or any(kind != "str" for kind, _ in typed) else frozenset(t for _, t in typed)
 
     def typed(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         """The values expr can be as (kind, text): kind "str", or "path" (a pathlib path, text its str()); every text
@@ -428,14 +531,15 @@ class Resolver:
             if whole:
                 held = self.placeholders.get(int(whole.group(1)))
                 return self._accept("placeholder", None if held is None else frozenset(("str", v) for v in held))
-            if _PLACEHOLDER.search(expr.value):
-                return None
+            if _PLACEHOLDER.search(expr.value) or "\\" in expr.value or "\x00" in expr.value:
+                return None  # a backslash is a separator on Windows only; a NUL is no path (GPT on 5fdb3ed, F6)
             return self._accept("constant", frozenset({("str", expr.value)}))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
             left, right = self._paths(expr.left, depth), self.typed(expr.right, depth)
             if left is None or right is None:
                 return None
-            return self._accept("/", frozenset(("path", str(PurePosixPath(a) / b)) for a in left for _, b in right))
+            return self._accept("/", _all_paths(_flavors(lambda f, x, y: f(x) / y, a, b)
+                                                for a in left for _, b in right))
         if isinstance(expr, ast.Name):
             if expr.id == "__file__":  # the module's own file only when nothing binds the name (GPT on 56f2d59, F1)
                 unbound = self._lookup(expr) == ("module", [])
@@ -444,13 +548,13 @@ class Resolver:
         if isinstance(expr, ast.Attribute) and expr.attr == "parent":
             base = self._paths(expr.value, depth)
             return self._accept(".parent", None if base is None else
-                                frozenset(("path", str(PurePosixPath(v).parent)) for v in base))
+                                _all_paths(_flavors(lambda f, x: f(x).parent, v) for v in base))
         if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents"
                 and isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is int and expr.slice.value >= 0):
             base = self._paths(expr.value.value, depth)
             try:
-                return self._accept(".parents[k]", None if base is None else frozenset(
-                    ("path", str(PurePosixPath(v).parents[expr.slice.value])) for v in base))
+                return self._accept(".parents[k]", None if base is None else _all_paths(
+                    _flavors(lambda f, x: f(x).parents[expr.slice.value], v) for v in base))
             except IndexError:
                 return None
         if isinstance(expr, ast.Call):
@@ -469,14 +573,14 @@ class Resolver:
                 and self._import_bound(call.func)):
             inner = self.typed(call.args[0], depth)  # Path("sys/") is "sys": pathlib's own normalisation
             return self._accept("pathlib path", None if inner is None else
-                                frozenset(("path", str(PurePosixPath(t))) for _, t in inner))
+                                _all_paths(_flavors(lambda f, x: f(x), t) for _, t in inner))
         if (isinstance(call.func, ast.Attribute) and call.func.attr == "resolve" and not call.args
                 and isinstance(call.func.value, ast.Call) and isinstance(call.func.value.func, ast.Name)
                 and call.func.value.func.id == "Path" and len(call.func.value.args) == 1
                 and isinstance(call.func.value.args[0], ast.Name) and call.func.value.args[0].id == "__file__"):
             base = self._paths(call.func.value, depth)  # Path(__file__).resolve() only: the test file's own path,
             return self._accept(".resolve()", None if base is None else  # absolute under FAKE_ROOT
-                                frozenset(("path", str(PurePosixPath(posixpath.normpath(v)))) for v in base))
+                                _all_paths(_flavors(lambda f, x: f(posixpath.normpath(x)), v) for v in base))
         return None
 
     def _lookup(self, node: ast.Name):
@@ -523,7 +627,8 @@ class Resolver:
         if (isinstance(stmt, ast.Tuple) and isinstance(whole, ast.Assign) and whole.targets == [stmt]
                 and self.parents.get(id(whole)) is self.tree and isinstance(whole.value, ast.Tuple)
                 and len(whole.value.elts) == len(stmt.elts)
-                and not any(isinstance(e, ast.Starred) for e in stmt.elts + whole.value.elts)):
+                and all(isinstance(e, ast.Name) for e in stmt.elts)  # a flat tuple of plain names only (GPT on
+                and not any(isinstance(e, ast.Starred) for e in whole.value.elts)):  # 5fdb3ed, F4)
             values = [self.typed(e, depth) for e in whole.value.elts]  # every element, not only this name's
             if any(v is None for v in values):  # (GPT on 3da4cd2, F3)
                 return None
@@ -618,7 +723,7 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
             return True
         if (watched_kind(meaning) == "getattr" and 2 <= len(expr.args) <= 3 and not expr.keywords
                 and not any(isinstance(a, ast.Starred) for a in expr.args)):  # else the getattr judge refuses it
-            attr = (resolver.value(expr.args[1]) if resolver else
+            attr = (resolver.strings(expr.args[1]) if resolver else
                     frozenset({expr.args[1].value}) if isinstance(expr.args[1], ast.Constant) else None)
             if attr and attr & {"__dict__", "__builtins__"}:
                 return True
@@ -628,15 +733,15 @@ def _is_namespace(expr: ast.AST, names: Names, resolver: Resolver | None = None)
 def _watched(meaning: str | None) -> bool:
     """A name that must never be a value: the patch API (any member), every watched callable in WATCHED_CALLABLES
     (one of a followed kind, bound to a plain name, is followed instead), and the modules that hold them."""
-    return bool(meaning) and (meaning in CONTAINERS or meaning in WATCHED_MODULES
+    return bool(meaning) and (meaning in WATCHED
                               or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
 def _watched_module(name: str) -> bool:
-    """A module name whose module holds the patch API, the rebinding builtins or the namespaces (the mock package is
-    unittest.mock; any submodule of one counts)."""
+    """A module name whose module holds the patch API, the rebinding builtins, the namespaces or another watched
+    callable (the mock package is unittest.mock; any submodule of one counts): WATCHED, for every judge."""
     canon = Names._module(name)
-    return any(canon == c or canon.startswith(c + ".") for c in CONTAINERS)
+    return any(canon == c or canon.startswith(c + ".") for c in WATCHED)
 
 
 def _callee_problem(func: ast.AST, tree: ast.AST) -> str | None:
@@ -664,9 +769,15 @@ def _call_arg(call: ast.Call, position: int, keyword: str):
 
 
 def _watched_file(location: str) -> bool:
-    """A file location inside a watched package: some tail of its path, without the suffix, names a watched module."""
-    parts = PurePosixPath(location).with_suffix("").parts if location else ()
-    return any(_watched_module(".".join(parts[k:])) for k in range(len(parts)))
+    """A file location inside a watched package: some tail of its path, without the suffix, names a watched module,
+    under the POSIX or the Windows flavor (GPT on 5fdb3ed, F6). A path with no name ("", ".", "/") has no suffix to
+    drop (GPT on 5fdb3ed, F7: with_suffix raised on it)."""
+    for flavor in (PurePosixPath, PureWindowsPath):
+        path = flavor(location)
+        parts = (path.with_suffix("") if path.name else path).parts
+        if any(_watched_module(".".join(parts[k:])) for k in range(len(parts))):
+            return True
+    return False
 
 
 def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[frozenset | None, str | None]:
@@ -679,7 +790,7 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     unexpected = sorted(k.arg for k in call.keywords if k.arg not in JUDGED_KEYWORDS[meaning])
     if unexpected:
         return None, f"it is given {unexpected}"
-    names = resolver.value(_call_arg(call, 0, "name"))
+    names = resolver.strings(_call_arg(call, 0, "name"))
     if names is None:
         return None, "dynamic"
     if meaning == "pkgutil.resolve_name":  # "pkg.mod:obj", or a dotted path whose prefix is the module
@@ -687,7 +798,7 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     if meaning in ("importlib.import_module", "importlib.util.find_spec"):
         if not any(n.startswith(".") for n in names):
             return names, None
-        packages = resolver.value(_call_arg(call, 1, "package"))
+        packages = resolver.strings(_call_arg(call, 1, "package"))
         if packages is None:
             return None, f"a relative name in {sorted(names)} with no package the inventory can resolve"
         import importlib.util
@@ -713,6 +824,18 @@ def _watched_key(key: str, names: Names) -> bool:
 
 def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
                resolver: Resolver | None = None):
+    """_site_nodes, never raising: an exception while judging a node is an inventory error at that node's line, and
+    the file is not judged past it (GPT on 5fdb3ed, F7: an odd path crashed the whole inventory)."""
+    at = [None]
+    try:
+        return _site_nodes(tree, names, methods, parents, resolver, at)
+    except Exception as e:  # any failure to judge is the inventory's error, never a crash
+        return [], [(getattr(at[0], "lineno", 1), f"the inventory failed judging this code ({type(e).__name__}: "
+                                                   f"{e}); nothing after it in this file is judged")]
+
+
+def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int, ast.AST],
+                resolver: Resolver | None, at: list):
     """(node, line, what, replacement expressions) for every place in tree where a test takes control: a call of the
     patch API (any alias), of a rebinding builtin or of anything named like patching; an attribute bound or deleted
     (outside a method's own self or cls: any statement, loop or with target, at any level); an item of a namespace
@@ -733,15 +856,20 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         return p
 
     def shadowed(node):
-        """A bare name that is a parameter of an enclosing function: not the builtin or module it would name."""
+        """A bare name that is a parameter of a function whose body holds it: not the builtin or module it would
+        name. A function's own defaults, annotations and decorators are not in its body: there its parameters shadow
+        nothing (GPT on 5fdb3ed, F1)."""
         if not isinstance(node, ast.Name):
             return False
-        fn = enclosing_function(node)
-        while fn is not None:
-            a = fn.args
-            if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
-                return True
-            fn = enclosing_function(fn)
+        child, p = node, parents.get(id(node))
+        while p is not None:
+            in_body = (isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(child is b for b in p.body)
+                       or isinstance(p, ast.Lambda) and child is p.body)
+            if in_body:
+                a = p.args
+                if node.id in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
+                    return True
+            child, p = p, parents.get(id(p))
         return False
 
     def owned_self(node):
@@ -751,6 +879,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         return fn is not None and id(fn) in methods
 
     for node in ast.walk(tree):
+        at[0] = node
         if isinstance(node, ast.Call):
             meaning = names.resolve(node.func)
             last = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
@@ -762,14 +891,14 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                             node.args[lead:] + [k.value for k in node.keywords]))
             elif kind == "rebind":
                 out.append((node, node.lineno, "rebind " + ast.unparse(node)[:80], node.args[2:]))
-            elif kind == "getattr" and not shadowed(node.func) and _context_problem(node, parents):
+            elif kind == "getattr" and _context_problem(node, parents):
                 errors.append((node.lineno, f"a judged call in {_context_problem(node, parents)} "
                                             f"({ast.unparse(node)[:60]}): the inventory resolves only module-level "
                                             "and function-body code"))
             elif kind == "getattr" and not shadowed(node.func):  # the attribute it reads (GPT on cc3d645, F1)
                 plain = (2 <= len(node.args) <= 3 and not node.keywords  # an unpacked or keyword argument moves the
                          and not any(isinstance(a, ast.Starred) for a in node.args))  # name (GPT on 0383ee1, F2)
-                attrs = resolver.value(node.args[1]) if plain else None
+                attrs = resolver.strings(node.args[1]) if plain else None
                 fn = enclosing_function(node)
                 forwarding = (plain and attrs is None and len(node.args) == 2 and isinstance(fn, ast.FunctionDef)
                               and fn.name == "__getattr__" and len(fn.args.args) == 2
@@ -831,6 +960,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 out.append((node, node.lineno, "namespace " + ast.unparse(node),
                             [value] if value is not None else []))
     for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
+        at[0] = node
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):
             continue
         if isinstance(node, ast.Call) and shadowed(node.func):
@@ -848,7 +978,7 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
                 errors.append((node.lineno, f"a namespace read in {_context_problem(read, parents)}: the inventory "
                                             "resolves only module-level and function-body code"))
                 continue
-            keys = resolver.value(key)
+            keys = resolver.strings(key)
             if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
                 errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
                                             f"({ast.unparse(read)[:60]}): it could be a watched object"))
@@ -871,16 +1001,17 @@ def site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[int
         and len(n.args) >= 3 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
         and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")}
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
+        at[0] = node
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
         kind = watched_kind(meaning)
+        where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
+        if where:  # before any shadowing: there no parameter shadows the callee (GPT on 5fdb3ed, F1)
+            errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
+                                        "resolves only module-level and function-body code"))
+            continue
         if kind in ("file-loader", "import") and not shadowed(node.func) and _callee_problem(node.func, tree):
             errors.append((node.lineno, f"a judged call whose {_callee_problem(node.func, tree)} "
                                         f"({ast.unparse(node)[:60]}): the inventory cannot tell what it calls"))
-            continue
-        where = _context_problem(node, parents) if kind in ("file-loader", "import") else None
-        if where and not shadowed(node.func):
-            errors.append((node.lineno, f"a judged call in {where} ({ast.unparse(node)[:60]}): the inventory "
-                                        "resolves only module-level and function-body code"))
             continue
         if kind == "file-loader" and not shadowed(node.func):
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
@@ -941,7 +1072,7 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     for first, _, code, stree in scripts(text, tree):
-        held = {k: outer.value(v.value) if v.conversion == 114 and v.format_spec is None else None
+        held = {k: outer.strings(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
         snames, sparents = Names(stree), _parents(stree)
         inner = Resolver(stree, sparents, snames, placeholders=held)
@@ -1064,7 +1195,10 @@ def inventory():
             if a.kind == "composite" and not inner:
                 problems.append(f"{rel}:{lo}: composite {a.id} holds no separately marked act")
         covered = {n for lo, hi, _ in spans for n in range(lo, hi + 1)}
-        sites, errors = control_sites(text, tree, rel)
+        try:
+            sites, errors = control_sites(text, tree, rel)
+        except Exception as e:  # the inventory reports what it cannot judge, never crashes
+            sites, errors = [], [(1, f"the inventory failed reading this file ({type(e).__name__}: {e})")]
         problems += [f"{rel}:{n}: {e}" for n, e in errors]
         for n, what in sites:
             head = heads.get(n, (n, n))

@@ -1305,6 +1305,234 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on 5fdb3ed, F1, exactly: a default calling __import__ under a parameter of that name (the default runs in
+# the enclosing scope, where __import__ is the builtin); and a judged call in a class body. Both are refused.
+DEFAULT_SHADOW = '''
+import importlib
+import unittest
+
+
+def f(__import__=__import__("sys")):  # EXPECT
+    pass
+
+
+class Suite(unittest.TestCase):
+    found = importlib.import_module("json")  # EXPECT
+
+    def test_nothing(self):
+        self.assertTrue(importlib.import_module("json"))
+'''
+
+# Python 3.12 type aliases and type parameters: evaluated lazily, in their own scope. Refused.
+TYPE_SCOPES = '''
+import importlib
+import unittest
+
+type Alias = importlib.import_module("json")  # EXPECT
+
+
+def generic[T: importlib.import_module("json")](x):  # EXPECT
+    return x
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(generic)
+'''
+
+
+# GPT on 5fdb3ed, F2, exactly: from json import loads as read, then from .provider import read and read("sys"); and
+# an import local to an unrelated function hiding a genuine module-level __import__("sys"). With them: an import in
+# a class body, one bound through a global declaration, and followed aliases whose right-hand side is an import of an
+# unrelated scope or a parameter. Never run: the inventory judges them.
+RELATIVE = '''
+import unittest
+from json import loads as read
+from .provider import read  # EXPECT
+read("sys")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+SCOPES = '''
+import unittest
+
+
+def unrelated():
+    from json import loads as __import__
+    return __import__("json")
+
+
+class Holder:
+    from json import loads as __import__
+
+
+def declares():
+    global held
+    from importlib import import_module as held  # EXPECT
+
+
+def other():
+    import importlib
+    return importlib.import_module("json")
+
+
+fetch = importlib.import_module  # EXPECT
+__import__("sys")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+ALIAS_RHS = '''
+import unittest
+
+
+def through_a_parameter(importlib):
+    loader = importlib.import_module  # EXPECT
+    return loader
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on 5fdb3ed, F3, exactly: other = importlib.import_module("importlib"), then other.import_module("sys"); with
+# it, the other judges reading the same modules: a namespace key and a loader's location. Never run.
+WATCHED_ONE_SET = '''
+import importlib
+import importlib.util
+import sys
+import unittest
+
+other = importlib.import_module("importlib")  # EXPECT
+other.import_module("sys")
+held = sys.modules["pkgutil"]  # EXPECT
+spec = importlib.util.spec_from_file_location("copy", "vendor/importlib/util.py")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on 5fdb3ed, F4, exactly: NAME, (x, y) = ("json", "a") was accepted; with it, a nested list target. Only a
+# flat tuple of plain names is accepted. Never run: the inventory judges it.
+NESTED_TUPLE = '''
+import importlib
+import unittest
+
+NAME, (x, y) = ("json", "a")
+importlib.import_module(NAME)  # EXPECT
+OTHER, [p, q] = ("json", "ab")
+importlib.import_module(OTHER)  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on 5fdb3ed, F5, exactly: importlib.import_module(Path("json")) was accepted (it raises: an import's name is a
+# str); and a script's {P!r} placeholder with P = Path("json") became the str "json" (its text is PosixPath('json')).
+# With them, a path as a package, a getattr name and a namespace key. Never run: the inventory judges them.
+PATH_KINDS = '''
+import importlib
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+P = Path("json")
+importlib.import_module(Path("json"))  # EXPECT
+importlib.import_module(".decoder", Path("json"))  # EXPECT
+getattr(P, Path("parent"))  # EXPECT
+held = sys.modules[Path("json")]  # EXPECT
+SCRIPT = f"""
+import importlib
+importlib.import_module({P!r})  # EXPECT
+importlib.import_module("json")
+"""
+
+
+def run():
+    return subprocess.run([sys.executable, "-c", SCRIPT], check=True)
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on 5fdb3ed, F6, exactly: importlib.import_module(str(Path("sys\\"))) is "sys" on Windows, where a backslash is a
+# separator; with it, a NUL, and paths whose drive gives Windows another path: a parent and a "/" whose right-hand
+# side carries a drive. Never run: the inventory judges them.
+PATH_FLAVORS = '''
+import importlib
+import importlib.util
+import unittest
+from pathlib import Path
+
+importlib.import_module(str(Path("sys\\\\")))  # EXPECT
+importlib.import_module("json\\x00")  # EXPECT
+importlib.import_module(str(Path("C:/sys").parent))  # EXPECT
+spec = importlib.util.spec_from_file_location("copy", Path("lib") / "C:importlib/util.py")  # EXPECT
+importlib.import_module(str(Path("json/decoder").parent))
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
+# GPT on 5fdb3ed, F7, exactly: spec_from_file_location("m", str(Path(""))) crashed the inventory (with_suffix on a
+# path with no name). It is no watched file: no problem. Never run: the inventory judges it.
+NAMELESS_PATH = '''
+import importlib.util
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("m", str(Path("")))
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+# Odd constants in every judge's value, and in every path form the resolver computes (F7: the inventory never
+# crashes; whatever it cannot classify is a problem, never a traceback).
+ODD_VALUES = ["", ".", "..", "/", "\\", "\x00", "C:", "C:/", "//", "//s/share", "a/..", "./", "~", ".py", "a.", ":"]
+ODD_FORMS = ['importlib.import_module({v})', 'importlib.import_module(".x", {v})', '__import__({v})',
+             'pkgutil.resolve_name({v})', 'importlib.util.find_spec({v})', 'getattr(Path, {v})',
+             'held = sys.modules[{v}]', 'importlib.util.spec_from_file_location("m", {v})',
+             'importlib.machinery.SourceFileLoader("m", {v})', 'importlib.import_module(str(Path({v})))',
+             'importlib.util.spec_from_file_location("m", str(Path({v})))',
+             'importlib.util.spec_from_file_location("m", Path({v}).parent)',
+             'importlib.util.spec_from_file_location("m", Path({v}).parents[0])',
+             'importlib.util.spec_from_file_location("m", Path("a") / {v})',
+             'importlib.util.spec_from_file_location("m", Path({v}) / "x.py")']
+
+
+def odd_values_fixture():
+    lines = ["import importlib", "import importlib.machinery", "import importlib.util", "import pkgutil",
+             "import sys", "import unittest", "from pathlib import Path", ""]
+    lines += [form.format(v=repr(v)) for form in ODD_FORMS for v in ODD_VALUES]
+    lines += ["", "", "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
+    return "\n".join(lines)
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -1973,6 +2201,107 @@ class Inventory(unittest.TestCase):
         expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
         got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
         self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_parameter_shadows_nothing_outside_its_function_s_body(self):
+        tree = Tree({"fx_default_shadow.py": DEFAULT_SHADOW})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_default_shadow.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "type aliases and type parameters are Python 3.12 syntax")
+    def test_type_aliases_and_type_parameters_are_refused(self):
+        tree = Tree({"fx_type_scopes.py": TYPE_SCOPES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        text = (tree.dir / "tools" / "fx_type_scopes.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(text, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_an_import_binds_only_in_its_own_scope_and_a_relative_import_is_refused(self):
+        for name, text in (("fx_relative.py", RELATIVE), ("fx_scopes.py", SCOPES), ("fx_alias_rhs.py", ALIAS_RHS)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_one_watched_set_serves_every_judge(self):
+        for name, text in (("fx_watched_one_set.py", WATCHED_ONE_SET),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_tuple_unpacking_resolves_only_into_a_flat_tuple_of_plain_names(self):
+        for name, text in (("fx_nested_tuple.py", NESTED_TUPLE),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_an_import_name_a_getattr_name_and_a_namespace_key_must_be_a_str(self):
+        for name, text in (("fx_path_kinds.py", PATH_KINDS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_path_is_accepted_only_when_posix_and_windows_compute_the_same_one(self):
+        for name, text in (("fx_path_flavors.py", PATH_FLAVORS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_path_with_no_name_is_judged_without_a_crash(self):
+        tree = Tree({"fx_nameless_path.py": NAMELESS_PATH})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertIn("acts; 0 inventory problems", p.stdout, p.stdout + p.stderr)
+
+    def test_the_inventory_never_crashes_on_an_odd_value_in_any_judge(self):
+        tree = Tree({"fx_odd_values.py": odd_values_fixture()})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"\d+ acts; \d+ inventory problems", p.stdout[-2000:] + p.stderr[-2000:])
+        self.assertNotIn("the inventory failed", p.stdout, p.stdout)
+
+    def test_an_exception_judging_a_node_is_an_inventory_error_at_its_line(self):
+        tool = load_tool()  # its own module: the judge replaced below is this copy's alone
+
+        def failing_judge(location):
+            raise RuntimeError("judge failed")
+        tool._watched_file = failing_judge
+        tree = tool.ast.parse('import importlib.util\n\nspec = importlib.util.spec_from_file_location("m", "a.py")\n')
+        sites, errors = tool.site_nodes(tree, tool.Names(tree), tool._methods(tree), tool._parents(tree))
+        self.assertEqual(sites, [])
+        self.assertEqual([line for line, _ in errors], [3], errors)
+        self.assertIn("the inventory failed judging this code (RuntimeError: judge failed)", errors[0][1])
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
