@@ -57,6 +57,14 @@
 # The gate runs with HOME set to the root of the checkout it runs in (the
 # temporary worktree), so no personal git config reaches its tests
 # (tools/git_env.py).
+#
+# A checkout must lead git to its repository by its .git (a directory, or a
+# file such as `git worktree add` and `git init --separate-git-dir` make). With
+# the git directory named only from outside it (GIT_DIR or --git-dir, with
+# core.worktree or --work-tree) the hook refuses the commit, as the hook before
+# it failed to commit there: the gate finds the user's repository from the
+# user's checkout (--local-state-root), and would otherwise have to trust a git
+# directory passed beside it.
 set -u
 
 refuse() {
@@ -99,6 +107,16 @@ fi
 # Neither the gate nor the gate's checkout may follow the user's repository
 # through these: GIT_INDEX_FILE would point every git command at the commit's index.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# From here git finds the repository from the checkout, as the gate does
+# (--local-state-root): the checkout must lead to it by its .git (a directory,
+# or a file as `git worktree add` and `git init --separate-git-dir` make). A
+# git directory named only from outside (GIT_DIR or --git-dir, with
+# core.worktree or --work-tree) is refused here rather than half-way through.
+FOUND_GIT_DIR="$(git rev-parse --absolute-git-dir)" || FOUND_GIT_DIR=""
+[ -n "$FOUND_GIT_DIR" ] && [ "$FOUND_GIT_DIR" = "$OWN_GIT_DIR" ] \
+  || refuse "the checkout $REPO_ROOT has no .git leading to its git directory $OWN_GIT_DIR," \
+       "which was named from outside it (GIT_DIR, --git-dir or core.worktree); commit from" \
+       "a checkout whose .git leads to its repository"
 
 PARENT=""
 WT=""
@@ -108,24 +126,36 @@ SIGNALLED=""
 # it could not remove. A signal must not stop the removal half-way, so the
 # removal ignores HUP, INT and TERM. The hook itself records a signal that
 # arrives meanwhile, and the caller refuses the commit for it.
+# The removal decides by exit status: `rm -rf` exits 0 only when its path is
+# gone, and `git worktree remove` fails when it cannot delete the worktree (it
+# still drops the worktree's entry under .git/worktrees). `[ -e ]` alone would
+# not do: it is false for a path that exists where the hook may not look.
 cleanup() {
   trap 'SIGNALLED=129' HUP
   trap 'SIGNALLED=130' INT
   trap 'SIGNALLED=143' TERM
+  REMOVE_EXIT=0
   (
     trap '' HUP INT TERM
+    failed=0
     if [ -n "$WT" ]; then
+      # Before ADMIN is known, `git worktree add` has not finished: git removes
+      # what it made when it fails, and the worktree may never have existed.
       git worktree remove --force "$WT" >/dev/null 2>&1 \
-        || { rm -rf "$WT"; git worktree remove --force "$WT" >/dev/null 2>&1; }
+        || { rm -rf "$WT"; git worktree remove --force "$WT" >/dev/null 2>&1; } \
+        || [ -z "$ADMIN" ] || failed=1
     fi
-    if [ -n "$PARENT" ]; then rm -rf "$PARENT"; fi
-  )
+    if [ -n "$PARENT" ]; then rm -rf "$PARENT" || failed=1; fi
+    exit "$failed"
+  ) || REMOVE_EXIT=$?
   CLEANUP_FAILED=""
-  if [ -n "$PARENT" ] && [ -e "$PARENT" ]; then CLEANUP_FAILED="$PARENT"; fi
+  if [ "$REMOVE_EXIT" -ne 0 ] || { [ -n "$PARENT" ] && [ -e "$PARENT" ]; }; then
+    CLEANUP_FAILED=" $PARENT"
+  fi
   if [ -n "$ADMIN" ] && [ -e "$ADMIN" ]; then CLEANUP_FAILED="$CLEANUP_FAILED $ADMIN"; fi
   if [ -n "$CLEANUP_FAILED" ]; then
     echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
-         "(remove it with: git worktree remove --force $WT)" >&2
+         "(remove it with: git worktree remove --force $WT; rm -rf $PARENT)" >&2
   fi
   PARENT=""; WT=""; ADMIN=""
   trap 'exit 129' HUP

@@ -161,7 +161,8 @@ jobs:
   # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
   # user's files alone, and still refuses on a failing gate. The second step runs it under the
   # system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the suite
-  # inside the gate (Git 2.43, and 2.34 in gate-older-toolchain). Not a required context.
+  # inside the gate (regression-gate and gate-older-toolchain, on the runner image's Git) and
+  # on Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
   pre-commit-hook-macos:
     name: pre-commit-hook-macos
     runs-on: macos-latest

@@ -19,16 +19,20 @@ index, and these tests pin it:
   2. a failing gate still refuses the commit, leaves the merge or sequencer state as it was,
      and the retry after a passing gate records the real merge;
   3. a clean tree still commits, and a failing gate on clean content refuses;
-  4. the gate sees what `commit -a`, `commit -- <paths>` and `commit --amend` commit, not the
-     stale index, and never sees an unstaged change; symbolic links and line endings are
+  4. the gate sees what `commit -a`, `--include`, `commit -- <paths>` (`--only`) and
+     `commit --amend` commit, not the stale index, and never sees an unstaged change; a refused
+     commit leaves the index as it was; symbolic links and line endings are
      checked out as CI checks them out, whatever the user's config says; a submodule is gated
      by the commit it records, and another one staged during the gate refuses the commit;
   5. a first commit (no HEAD) is gated the same way, in a temporary worktree on the index,
      whatever the working tree holds; content that assume-unchanged hides from `git diff` is
      gated as staged;
   6. fail-closed setup: no temporary directory, a gate missing from the commit, a commit from
-     a linked worktree, a broken gate worktree, a worktree that cannot be removed (non-root
-     only), and an interrupt during the gate, which leaves nothing behind. The hook runs no
+     a linked worktree or a checkout with a separate git directory (both commit), a git
+     directory named only from outside the checkout (refused before anything is made), a
+     broken gate worktree, a worktree that cannot be removed and a temporary directory the
+     hook can no longer reach (non-root only: the removal is judged by its exit status), and
+     an interrupt during the gate, which leaves nothing behind. The hook runs no
      tool but git, bash, python3, mktemp, cp and rm, and without any of the last three the
      commit is refused. While the hook
      removes its worktree it is paused (an rm on PATH waits for the test): Ctrl-C to the whole
@@ -130,6 +134,9 @@ if mode == "lock-parent":
     locked.mkdir()
     (locked / "f").write_text("x", encoding="utf-8")
     locked.chmod(0o500)
+if mode == "lock-tmpdir":
+    # The hook's TMPDIR: the gate runs in <TMPDIR>/<temporary directory>/<worktree>.
+    pathlib.Path.cwd().parent.parent.chmod(0)
 sys.exit(1 if mode == "fail" or any(MARKER in t for t in contents.values()) else 0)
 '''
 
@@ -611,31 +618,41 @@ class WhatTheGateSees(HookCase):
         self.assert_no_leftovers(s)
 
     def test_commit_all_and_commit_paths_gate_what_they_commit(self):
-        for command in (["commit", "-a", "-m", "all"], ["commit", "-m", "paths", "--", "f.txt"]):
+        # g.txt is staged first: `-a` and `--include` commit it with f.txt; `-- <paths>` and
+        # `--only` commit f.txt alone and leave g.txt staged.
+        cases = ((["commit", "-a", "-m", "all"], True),
+                 (["commit", "-m", "paths", "--", "f.txt"], False),
+                 (["commit", "--only", "-m", "only", "--", "f.txt"], False),
+                 (["commit", "--include", "-m", "include", "--", "f.txt"], True))
+        for command, commits_g in cases:
             with self.subTest(command=command):
                 s = self.scratch()
                 s.add_dirt("untracked")
+                s.write("g.txt", "g-staged\n")
+                s.git("add", "g.txt")
                 s.write("f.txt", "1\n2-new\n3\n")
                 head = s.out("rev-parse", "HEAD")
                 done = s.through_hook(*command)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertEqual(s.parents(), [head])
-                self.assertEqual(s.committed_contents()["f.txt"], "1\n2-new\n3\n")
+                committed = s.committed_contents()
+                self.assertEqual(committed["f.txt"], "1\n2-new\n3\n")
+                self.assertEqual(committed["g.txt"], "g-staged\n" if commits_g else "g\n")
+                self.assertEqual(s.out("diff", "--cached", "--name-only"), "" if commits_g else "g.txt")
                 self.assert_gate_saw_commit(s)
                 self.assert_dirt_untouched(s, "untracked")
                 self.assert_no_leftovers(s)
 
                 s.write("f.txt", f"1\n{MARKER}\n3\n")
-                head = s.out("rev-parse", "HEAD")
+                head, staged = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s")
                 done = s.through_hook(*command)
                 self.assertNotEqual(done.returncode, 0,
-                                    "the gate must see the content `commit -a` / `-- <path>` commits")
+                                    f"the gate must see the content `{' '.join(command)}` commits")
                 self.assertIn("pre-commit: regression gate FAILED", done.stdout + done.stderr)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
-                self.assertEqual(s.out("diff", "--cached", "--name-only"), "",
-                                 "a refused partial commit leaves the index as it was")
+                self.assertEqual(s.out("ls-files", "-s"), staged,
+                                 "a refused commit leaves the index as it was")
                 self.assert_no_leftovers(s)
-
 
     def test_amend_gates_the_amended_content(self):
         s = self.scratch()
@@ -872,6 +889,64 @@ class FailClosed(HookCase):
         self.assert_dirt_untouched(s, "untracked", base=linked)
         self.assert_no_leftovers(s, worktrees=2)
 
+    def test_commit_from_a_checkout_with_a_separate_git_directory(self):
+        # `git init --separate-git-dir` moves the git directory out and leaves a .git file.
+        s = self.scratch()
+        s.git("init", "-q", f"--separate-git-dir={s.root / 'separate.git'}")
+        self.assertTrue((s.repo / ".git").is_file(), "precondition: .git is a file")
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        done = s.through_hook("commit", "-m", "x")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.parents(), [head])
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
+
+    def test_a_git_directory_named_only_from_outside_refuses(self):
+        # With no .git in the checkout, git finds the repository only through GIT_DIR (or
+        # --git-dir), and the gate, which finds it from the checkout, could not: the hook
+        # refuses before it makes anything. Inside another repository, the checkout would lead
+        # git to that one.
+        for case in ("GIT_DIR and core.worktree", "--git-dir and --work-tree",
+                     "inside another repository"):
+            with self.subTest(case=case):
+                s = self.scratch()
+                gitdir = s.root / "separate.git"
+                s.git("init", "-q", f"--separate-git-dir={gitdir}")
+                (s.repo / ".git").unlink()
+                plain = dict(s.env, GIT_DIR=str(gitdir), GIT_WORK_TREE=str(s.repo))
+                if case == "--git-dir and --work-tree":
+                    env = s.env
+                    args = [f"--git-dir={gitdir}", f"--work-tree={s.repo}", "commit", "-m", "x"]
+                else:
+                    s.git("config", "core.worktree", str(s.repo), env=plain)
+                    env, args = dict(s.env, GIT_DIR=str(gitdir)), ["commit", "-m", "x"]
+                if case == "inside another repository":
+                    s.git("init", "-q", cwd=s.root)
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt", env=plain)
+
+                def read(*a):
+                    return s.git(*a, env=plain).stdout
+
+                head, staged = read("rev-parse", "HEAD"), read("ls-files", "-s")
+                config = (gitdir / "config").read_bytes()
+                if s.record.exists():
+                    s.record.unlink()
+                done = subprocess.run(["git", *args], cwd=s.repo, env=env, capture_output=True,
+                                      text=True, timeout=300)
+                output = done.stdout + done.stderr
+                self.assertNotEqual(done.returncode, 0, output)
+                self.assertIn("has no .git leading to its git directory", output)
+                self.assertFalse(s.record.exists(), "the gate must not run")
+                self.assertEqual(read("rev-parse", "HEAD"), head)
+                self.assertEqual(read("ls-files", "-s"), staged)
+                self.assertEqual((gitdir / "config").read_bytes(), config)
+                self.assertEqual(read("worktree", "list", "--porcelain").count("worktree "), 1)
+                self.assertFalse((gitdir / "worktrees").exists())
+                self.assertEqual(os.listdir(s.tmpdir), [])
+
     def test_broken_gate_worktree_is_still_removed(self):
         s = self.scratch()
         s.write("f.txt", "1\n2-x\n3\n")
@@ -884,7 +959,7 @@ class FailClosed(HookCase):
         self.assertEqual(sorted(os.listdir(admin)) if admin.exists() else [], [],
                          "the worktree's entry in .git/worktrees must be removed too")
 
-    def test_worktree_that_cannot_be_removed_refuses(self):
+    def skip_unless_permissions_bind(self):
         probe = Path(self._tmp.name) / "probe"
         probe.mkdir()
         (probe / "f").write_text("x", encoding="utf-8")
@@ -897,6 +972,10 @@ class FailClosed(HookCase):
             pass
         finally:
             probe.chmod(0o700)
+            shutil.rmtree(probe)
+
+    def test_worktree_that_cannot_be_removed_refuses(self):
+        self.skip_unless_permissions_bind()
         s = self.scratch()
         s.write("f.txt", "1\n2-x\n3\n")
         s.git("add", "f.txt")
@@ -910,6 +989,33 @@ class FailClosed(HookCase):
         finally:
             for locked in s.tmpdir.glob("*/locked"):
                 locked.chmod(0o700)
+
+    def test_a_temporary_directory_the_hook_cannot_reach_refuses(self):
+        # The gate passes, then its temporary directory cannot be reached: the TMPDIR above it
+        # lost its permissions. `[ -e ]` is false for a path in a directory the hook may not
+        # search, so only the removal's own exit status shows the directory is still there.
+        self.skip_unless_permissions_bind()
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head, staged = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s")
+        s.set_gate("lock-tmpdir")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            s.tmpdir.chmod(0o700)
+        output = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
+        self.assertIn("could not remove the gate's temporary worktree", output)
+        self.assertIn("was not removed — commit refused", output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.out("ls-files", "-s"), staged)
+        left = os.listdir(s.tmpdir)
+        self.assertEqual(len(left), 1, "the temporary directory was really left behind")
+        self.assertIn(str(s.tmpdir / left[0]), output, "the message names what is left")
+        shutil.rmtree(s.tmpdir / left[0])
+        s.git("worktree", "prune")
+        self.assert_no_leftovers(s)
 
     def test_interrupt_during_the_gate_leaves_nothing_behind(self):
         s = self.scratch()

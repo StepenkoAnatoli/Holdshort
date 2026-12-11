@@ -203,7 +203,8 @@ def _git_path(cwd: Path, *args: str) -> Path | None:
     """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there.
 
     Git finds the repository from `cwd` alone: a GIT_DIR from the caller would name the same
-    repository for any directory."""
+    repository for any directory. Only git's own line ending is taken off the output: a path
+    may end in spaces."""
     env = {k: v for k, v in check_env().items()
            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
     try:
@@ -211,7 +212,7 @@ def _git_path(cwd: Path, *args: str) -> Path | None:
                               capture_output=True, text=True, env=env, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
-    out = done.stdout.strip()
+    out = done.stdout[:-1] if done.stdout.endswith("\n") else done.stdout
     return Path(out).resolve() if done.returncode == 0 and out else None
 
 
