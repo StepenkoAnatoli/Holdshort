@@ -94,6 +94,14 @@ WATCHED_MODULES = {"importlib", "importlib.util", "importlib.machinery", "pkguti
 # One set for every judge: a value, an import call's module, a namespace key, a loader's location (GPT on 5fdb3ed, F3:
 # an import of importlib itself returned an unwatched value). Any submodule of one counts.
 WATCHED = CONTAINERS | WATCHED_MODULES
+# The only members of a watched module the inventory accepts, by import or attribute, called or as a value: exactly
+# those the host suites use (tools/test_fault_mutants.py checks both ways). A watched callable is judged on its own;
+# any other member (a submodule, a re-export such as importlib.util.sys, anything else) is an error, whatever it is
+# at run time (GPT on 76088b5, F4: no module identity is inferred from a spelling).
+WATCHED_MEMBERS = frozenset({
+    "importlib.util.module_from_spec", "sys.argv", "sys.argv.index", "sys.argv.pop", "sys.executable", "sys.exit",
+    "sys.get_int_max_str_digits", "sys.modules", "sys.platform", "sys.set_int_max_str_digits", "unittest.TestCase",
+    "unittest.main", "unittest.skipIf"})
 # the import functions: a call names the module it returns (GPT on ccac7d5, F1)
 IMPORTERS = {"__import__", "builtins.__import__", "importlib.import_module", "importlib.__import__",
              "importlib.util.find_spec", "pkgutil.resolve_name"}
@@ -1015,25 +1023,11 @@ def _watched(meaning: str | None) -> bool:
                               or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
-@functools.lru_cache(maxsize=None)
-def _is_module(dotted: str) -> bool:
-    """dotted names a module (a package's submodule included), not a member of one: importlib's own answer for the
-    running Python. Asked only of names inside a watched package, whose parents are those packages; an answer it
-    cannot give is taken as a module (fail closed)."""
-    import importlib.util
-    try:
-        return importlib.util.find_spec(dotted) is not None
-    except ModuleNotFoundError:  # a member of a module that is not a package (sys.argv): not a module
-        return False
-    except Exception:
-        return True
-
-
-def _watched_value(meaning: str | None) -> bool:
-    """A value that must never escape: a watched callable or the patch API (_watched), or a module that is watched
-    or any submodule of one (importlib.resources; GPT on b0804b5, F4). An ordinary member of a watched module
-    (unittest.TestCase, sys.argv) is not a module, and stays allowed."""
-    return _watched(meaning) or bool(meaning) and _watched_module(meaning) and _is_module(meaning)
+def _watched_member(meaning: str | None) -> bool:
+    """meaning is a member of a watched module that is neither a watched module itself nor a watched callable (each
+    judged on its own): accepted only if it is in WATCHED_MEMBERS."""
+    return (bool(meaning) and meaning not in WATCHED and _watched_module(meaning) and watched_kind(meaning) is None
+            and not meaning.startswith("unittest.mock.patch"))
 
 
 def _relied(meaning: str | None) -> bool:
@@ -1310,7 +1304,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) is a watched module's own location or "
                                             "identity: the inventory cannot follow it"))
                 continue
-            if _watched_value(meaning):  # an alias, an argument, a stored value: unfollowable
+            if _watched(meaning):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -1423,6 +1417,19 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             continue  # a replacement installed for an import function, forwarding to the real one
         errors.append((node.lineno, f"an import by a name the inventory cannot resolve ({ast.unparse(node)[:60]}): "
                                     "it could return a watched module"))
+    for node in ast.walk(tree):  # a watched module's member only if the host suites use it (GPT on 76088b5, F4)
+        at[0] = node
+        found = []
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            parent = parents.get(id(node))
+            if not (isinstance(parent, ast.Attribute) and parent.value is node):  # else judged as the longer name
+                found.append(names.resolve(node))
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            found += [f"{Names._module(node.module)}.{a.name}" for a in node.names]
+        bad = sorted(m for m in found if _watched_member(m) and m not in WATCHED_MEMBERS)
+        if bad:
+            errors.append((node.lineno, f"{bad}: a member of a watched module no host suite uses; the inventory "
+                                        "accepts only WATCHED_MEMBERS (GPT on 76088b5, F4)"))
     for node in ast.walk(tree):  # a script runner only by its own unbound builtin name, called
         at[0] = node
         if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):

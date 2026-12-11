@@ -461,7 +461,8 @@ class D(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([D("test_once"), D("test_once")])
+    tests.addTest(D("test_once"))  # the loader's suite already holds it: loaded twice (no unittest.TestSuite: F4)
+    return tests
 '''
 
 
@@ -1874,7 +1875,7 @@ import importlib.util
 import sys
 import unittest
 import unittest.case
-from importlib import resources as found
+from importlib import resources as found  # EXPECT
 
 saved = resources  # EXPECT
 held = found  # EXPECT
@@ -2327,6 +2328,37 @@ frame = sys._getframe(0).f_globals  # EXPECT
 class T(unittest.TestCase):
     def test_nothing(self):
         self.assertTrue(me)
+'''
+
+
+# GPT on 76088b5, F4, exactly: a re-export of a watched module (importlib.util.sys) imported and stored, and the same
+# through an attribute (unittest.case.sys). The class: every member of a watched module the host suites do not use,
+# by from-import or attribute, called or as a value: another sys member, a submodule (imported or read), a member of
+# a member (errors); the members the host suites use, called and as values (no problem). Never run.
+WATCHED_MEMBER_USES = '''
+import importlib
+import importlib.util
+import sys
+import unittest
+import unittest.case
+from importlib.util import sys as exported  # EXPECT
+from importlib import resources  # EXPECT
+
+saved = exported  # EXPECT
+held = unittest.case.sys  # EXPECT
+path = sys.path  # EXPECT
+version = sys.version_info.major  # EXPECT
+found = importlib.machinery  # EXPECT
+frames = sys._getframe(0)  # EXPECT
+argv = sys.argv
+first = sys.argv.pop
+loader = importlib.util.module_from_spec
+
+
+class T(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "posix only")
+    def test_nothing(self):
+        self.assertTrue(sys.executable)
 '''
 
 
@@ -3302,6 +3334,34 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_watched_module_s_member_is_accepted_only_if_the_host_suites_use_it(self):
+        tree = Tree({"fx_watched_member_uses.py": WATCHED_MEMBER_USES})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_watched_member_uses.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_use_exactly_the_accepted_watched_members(self):
+        """WATCHED_MEMBERS is exactly the members of watched modules the host suites and their scripts use."""
+        import ast
+        tool = load_tool()
+        used = set()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for t in [tree] + [s[3] for s in tool.scripts(text, tree)]:
+                names, parents = tool.Names(t), tool._parents(t)
+                for node in ast.walk(t):
+                    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+                        parent = parents.get(id(node))
+                        if not (isinstance(parent, ast.Attribute) and parent.value is node):
+                            used.add(names.resolve(node))
+                    elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                        used |= {f"{tool.Names._module(node.module)}.{a.name}" for a in node.names}
+        self.assertEqual(sorted(m for m in used if tool._watched_member(m)), sorted(tool.WATCHED_MEMBERS))
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
