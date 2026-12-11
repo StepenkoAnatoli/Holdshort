@@ -838,6 +838,27 @@ def _watched(meaning: str | None) -> bool:
                               or meaning.startswith("unittest.mock.patch") or watched_kind(meaning) is not None)
 
 
+@functools.lru_cache(maxsize=None)
+def _is_module(dotted: str) -> bool:
+    """dotted names a module (a package's submodule included), not a member of one: importlib's own answer for the
+    running Python. Asked only of names inside a watched package, whose parents are those packages; an answer it
+    cannot give is taken as a module (fail closed)."""
+    import importlib.util
+    try:
+        return importlib.util.find_spec(dotted) is not None
+    except ModuleNotFoundError:  # a member of a module that is not a package (sys.argv): not a module
+        return False
+    except Exception:
+        return True
+
+
+def _watched_value(meaning: str | None) -> bool:
+    """A value that must never escape: a watched callable or the patch API (_watched), or a module that is watched
+    or any submodule of one (importlib.resources; GPT on b0804b5, F4). An ordinary member of a watched module
+    (unittest.TestCase, sys.argv) is not a module, and stays allowed."""
+    return _watched(meaning) or bool(meaning) and _watched_module(meaning) and _is_module(meaning)
+
+
 def _relied(meaning: str | None) -> bool:
     """A meaning the inventory relies on a name for: a watched callable, the patch API, or a watched module or any of
     its members."""
@@ -1040,7 +1061,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) is a watched module's own location or "
                                             "identity: the inventory cannot follow it"))
                 continue
-            if _watched(meaning):  # an alias, an argument, a stored value: unfollowable
+            if _watched_value(meaning):  # an alias, an argument, a stored value: unfollowable
                 errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}) used as a value, not called: the "
                                             "inventory cannot follow it"))
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):

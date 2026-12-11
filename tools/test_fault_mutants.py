@@ -1827,6 +1827,37 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on b0804b5, F4, exactly: a watched package's submodule bound by import and stored as a value. The class: the
+# same module bound by a from-import, read as an attribute, and other watched submodules (errors); every other judge
+# given the same submodule (already errors: an import by call, a sys.modules key, a loader's location); controls: an
+# ordinary member of a watched module (unittest.TestCase, sys.argv) as a value (no problem). Never run.
+WATCHED_SUBMODULES = '''
+import importlib
+import importlib.metadata
+import importlib.resources as resources
+import importlib.util
+import sys
+import unittest
+import unittest.case
+from importlib import resources as found
+
+saved = resources  # EXPECT
+held = found  # EXPECT
+meta = importlib.metadata  # EXPECT
+case = unittest.case  # EXPECT
+by_call = importlib.import_module("importlib.resources")  # EXPECT
+by_key = sys.modules["importlib.resources"]  # EXPECT
+by_file = importlib.util.spec_from_file_location("copy", "lib/importlib/resources/__init__.py")  # EXPECT
+base = unittest.TestCase
+argv = sys.argv
+
+
+class T(base):
+    def test_nothing(self):
+        self.assertTrue(argv)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2630,6 +2661,17 @@ class Inventory(unittest.TestCase):
 
     def test_a_namespace_key_is_resolved_in_the_scope_the_namespace_holds(self):
         for name, text in (("fx_namespace_keys.py", NAMESPACE_KEYS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_watched_submodule_never_escapes_as_a_value(self):
+        for name, text in (("fx_watched_submodules.py", WATCHED_SUBMODULES),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
