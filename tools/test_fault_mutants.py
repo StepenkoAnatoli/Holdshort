@@ -475,7 +475,7 @@ import time
 import unittest
 import unittest.mock as um
 from unittest import mock as m2
-from unittest.mock import patch as patcher
+from unittest.mock import patch as patcher  # EXPECT
 from unittest.mock import *  # EXPECT
 
 
@@ -568,7 +568,7 @@ ESCAPES = '''
 import builtins
 import sys
 import unittest
-from builtins import vars as namespace
+from builtins import vars as namespace  # EXPECT
 from unittest import mock
 
 
@@ -613,10 +613,10 @@ class T(unittest.TestCase):
         self.assertIsNotNone(v)
 
     def test_reads(self):
-        self.assertTrue("flag" in vars(State))
+        self.assertTrue("flag" in vars(State))  # EXPECT
         self.assertEqual(sorted(k for k in vars(State) if k == "flag"), ["flag"])
         self.assertTrue(hasattr(sys, "modules"))
-        self.assertIsNotNone(sys.modules.get("os"))
+        self.assertIsNotNone(sys.modules.get("os"))  # EXPECT
 '''
 
 
@@ -695,12 +695,12 @@ class T(unittest.TestCase):
         self.assertIsNotNone(g)
 
     def test_reads(self):
-        self.assertTrue("unittest.mock" in sys.modules)
-        self.assertIsNotNone(sys.modules["os"])
+        self.assertTrue("unittest.mock" in sys.modules)  # EXPECT
+        self.assertIsNotNone(sys.modules["os"])  # EXPECT
         self.assertTrue(vars(State)["flag"] is False)  # EXPECT (vars(x) by key: not resolved; b0804b5, F3)
         name = "flag"
         self.assertTrue(vars(State)[name] is False)  # EXPECT (a local key: no accepted form; GPT on 0383ee1, F1)
-        self.assertEqual(len(vars(State)), len(dict(vars(State))))
+        self.assertEqual(len(vars(State)), len(dict(vars(State))))  # EXPECT
         self.assertIsNotNone(importlib.import_module("json"))
 '''
 
@@ -800,7 +800,7 @@ class T(unittest.TestCase):
         self.assertIsNotNone(importlib.util.find_spec("json"))
         self.assertIsNotNone(importlib.util.find_spec(".decoder", "json"))
         self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
-        self.assertTrue("unittest" + ".mock" in sys.modules)
+        self.assertTrue("unittest" + ".mock" in sys.modules)  # EXPECT
 '''
 
 
@@ -866,7 +866,7 @@ def watched_matrix(table) -> str:
             body += [f"    def test_{n}_direct(self):  # {kind}: {member}",
                      f"        {call.replace('{f}', member)}  # EXPECT", ""]
             if module in IMPORTABLE:
-                head.append(f"from {module} import {last} as imported_{n}")
+                head.append(f"from {module} import {last} as imported_{n}  # EXPECT")  # under another name
                 body += [f"    def test_{n}_imported(self):",
                          f"        {call.replace('{f}', f'imported_{n}')}  # EXPECT", ""]
             follow = spec["alias"] == "follow"
@@ -1371,7 +1371,7 @@ class Holder:
 
 
 def declares():
-    global held
+    global held  # EXPECT
     from importlib import import_module as held  # EXPECT
 
 
@@ -1457,7 +1457,7 @@ importlib.import_module(Path("json"))  # EXPECT
 importlib.import_module(".decoder", Path("json"))  # EXPECT
 getattr(P, Path("parent"))  # EXPECT
 held = sys.modules[Path("json")]  # EXPECT
-SCRIPT = f"""
+SCRIPT = f"""  # EXPECT
 import importlib
 importlib.import_module({P!r})  # EXPECT
 importlib.import_module("json")
@@ -1538,7 +1538,7 @@ ODD_PROBLEMS = [
     ["\\", "\x00"],
     [".", "..", "\\", "\x00", "./", ".py"],
     ["\\", "\x00"],
-    ["\\", "\x00"],
+    list(ODD_VALUES),  # sys.modules[v]: every namespace read is refused (the direction on 76088b5)
     ["\\", "\x00"],
     ["\\", "\x00"],
     ["", ".", "..", "/", "\\", "\x00", "C:/", "//", "//s/share", "a/..", "./", ".py"],
@@ -1571,11 +1571,11 @@ def odd_values_fixture():
 # import alone (no problem). Never run: the inventory judges it.
 CALLEE_BINDINGS = """
 import unittest
-from importlib import import_module as fetch_g
+from importlib import import_module as fetch_g  # EXPECT
 
 
 def f(fetch):
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return fetch("sys")  # EXPECT
 
 
@@ -1587,64 +1587,64 @@ def control_parameter(fetch):
 
 
 def control_import():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return fetch("json")
 
 
 def positional_only(fetch, /):
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return fetch("json")  # EXPECT
 
 
 def keyword_only(*, fetch):
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return fetch("json")  # EXPECT
 
 
 def star(*fetch):
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return fetch("json")  # EXPECT
 
 
 def star_star(**fetch):
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return fetch("json")  # EXPECT
 
 
 def assigned():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     fetch = None
     return fetch("json")  # EXPECT
 
 
 def augmented():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     fetch += None
     return fetch("json")  # EXPECT
 
 
 def annotated():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     fetch: object = None
     return fetch("json")  # EXPECT
 
 
 def loop():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     for fetch in ():
         pass
     return fetch("json")  # EXPECT
 
 
 def within():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     with open(__file__) as fetch:
         pass
     return fetch("json")  # EXPECT
 
 
 def caught():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     try:
         pass
     except Exception as fetch:
@@ -1653,25 +1653,25 @@ def caught():
 
 
 def walrus():
-    from importlib import import_module as fetch
-    (fetch := None)
+    from importlib import import_module as fetch  # EXPECT
+    (fetch := None)  # EXPECT
     return fetch("json")  # EXPECT
 
 
 def comprehension():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     [0 for fetch in ()]
     return fetch("json")  # EXPECT
 
 
 def deleted():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     del fetch
     return fetch("json")  # EXPECT
 
 
 def defined():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
 
     def fetch():
         pass
@@ -1679,7 +1679,7 @@ def defined():
 
 
 def classed():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
 
     class fetch:
         pass
@@ -1687,31 +1687,31 @@ def classed():
 
 
 def imported_otherwise():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     from json import loads as fetch  # EXPECT
     return fetch("json")  # EXPECT
 
 
 def matched():
-    from importlib import import_module as fetch
-    match 0:
-        case fetch:
+    from importlib import import_module as fetch  # EXPECT
+    match 0:  # EXPECT
+        case fetch:  # EXPECT
             pass
     return fetch("json")  # EXPECT
 
 
 def outer():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
 
     def inner():
-        nonlocal fetch
+        nonlocal fetch  # EXPECT
         fetch = None
     inner()
     return fetch("json")  # EXPECT
 
 
 def rebinds_the_global():
-    global fetch_g
+    global fetch_g  # EXPECT
     fetch_g = None
 
 
@@ -1810,7 +1810,7 @@ NAMESPACE_KEYS = '''
 import builtins
 import sys
 import unittest
-from importlib import import_module as fetch_g
+from importlib import import_module as fetch_g  # EXPECT
 
 CONST = 1
 
@@ -1820,7 +1820,7 @@ class Holder:
 
 
 def f():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return locals()["fetch"]("sys")  # EXPECT
 
 
@@ -1828,12 +1828,12 @@ f()
 
 
 def by_get():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return locals().get("fetch")("json")  # EXPECT
 
 
 def by_vars():
-    from importlib import import_module as fetch
+    from importlib import import_module as fetch  # EXPECT
     return vars()["fetch"]("json")  # EXPECT
 
 
@@ -1850,7 +1850,7 @@ def other_namespaces():
 
 def controls():
     value = 1
-    return locals()["value"], globals()["CONST"], sys.modules["json"], builtins.__dict__["len"], value
+    return locals()["value"], globals()["CONST"], sys.modules["json"], builtins.__dict__["len"], value  # EXPECT
 
 
 class T(unittest.TestCase):
@@ -1963,7 +1963,7 @@ class T(unittest.TestCase):
 # .py file (errors where the import is); a -c argument the inventory cannot read, one that does not parse, and any
 # runpy call (errors); controls: harmless one-line -c scripts (no problem). Never run: the inventory judges it.
 SCRIPT_CARRIERS = """
-import runpy
+import runpy  # EXPECT
 import subprocess
 import sys
 import unittest
@@ -2024,6 +2024,272 @@ class T(unittest.TestCase):
 """
 
 
+# GPT on 76088b5, F1, exactly: an assignment expression in a parameter's annotation, evaluated in the enclosing scope,
+# rebinding a watched import's name. Closed by the syntax allowlist (the coordinator's direction on 76088b5): no host
+# suite uses an assignment expression, and an annotation holds only names, attributes, subscripts, constants, tuples
+# and |. The class: an assignment expression in each place one is evaluated (a return annotation, a default, a
+# decorator, a lambda's default, a body), an annotation holding a call, a lambda or a list (errors); the host's own
+# annotation forms (no problem). Never run: the inventory judges it.
+ANNOTATION_FORMS = """
+import unittest
+from importlib import import_module as fetch  # EXPECT
+
+
+def f(a: (fetch := str)):  # EXPECT
+    pass
+
+
+fetch("json")
+
+
+def returns() -> (held := int):  # EXPECT
+    pass
+
+
+def default(a=(held := 1)):  # EXPECT
+    pass
+
+
+@(held := staticmethod)  # EXPECT
+def decorated():
+    pass
+
+
+lam = lambda a=(held := 1): a  # EXPECT
+
+
+def body():
+    (held := 1)  # EXPECT
+    return held
+
+
+def called(a: list()):  # EXPECT
+    pass
+
+
+def lambda_note(a: (lambda: int)):  # EXPECT
+    pass
+
+
+def list_note(a: [int]):  # EXPECT
+    pass
+
+
+def host_forms(a: int, b: "str", c: unittest.TestCase, d: list[int], e: dict[str, int], f: int | None) -> tuple[int]:
+    pass
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+# GPT on 76088b5, F3, exactly: globals() copied by dict() and the watched module read out of the copy; and F5,
+# exactly: a namespace key reader over-given. Closed by the direction: no namespace is read, copied, viewed or passed
+# on, but vars(<a module-level class>) iterated for its keys (the host's test collection), and globals() and locals()
+# are refused in any form. The class: every copy, view, membership test, length, key reader and escape of every
+# namespace (sys.modules, builtins.__dict__, x.__dict__, getattr(x, "__dict__"), vars(x), vars(), locals())
+# (errors); vars of a module-level class, and of a module-level loop over such classes, iterated for its keys (no
+# problem). Never run.
+NAMESPACE_USES = """
+import builtins
+import importlib as loader
+import sys
+import unittest
+
+
+class Holder:
+    now = 1
+
+
+snapshot = dict(globals())  # EXPECT
+saved = snapshot["loader"]
+globals().get("ordinary", None, None)  # EXPECT
+modules = dict(sys.modules)  # EXPECT
+copied = sys.modules.copy()  # EXPECT
+values = list(vars(Holder).values())  # EXPECT
+items = vars(Holder).items()  # EXPECT
+own = Holder.__dict__.values()  # EXPECT
+viewed = getattr(Holder, "__dict__").items()  # EXPECT
+present = "now" in vars(Holder)  # EXPECT
+size = len(vars(Holder))  # EXPECT
+got = sys.modules.get("json", None, None)  # EXPECT
+item = vars(Holder).__getitem__("now")  # EXPECT
+known = builtins.__dict__.get("len")  # EXPECT
+scope = vars()  # EXPECT
+
+
+def local_names():
+    value = 1
+    return locals(), value  # EXPECT
+
+
+for name in vars(Holder):
+    pass
+for _cls in (Holder, T):
+    for name in [n for n in vars(_cls)]:
+        pass
+del _cls
+
+
+def local_class():
+    class Inner:
+        pass
+    return [n for n in vars(Inner)]  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+# GPT on 76088b5, F6, exactly: runpy's run_path imported under another name, and exec imported under another name,
+# called with a parameter; and a bytes literal written to a .py file. Closed by the direction: a script runner only
+# as exec, eval or compile by its own unbound builtin name, called with a literal; runpy under any name; a watched
+# callable or runner imported only under its own name; no bytes script. The class: each runner through builtins, as
+# a value, imported under its own name, and runpy imported or called (errors); exec, eval and compile called with
+# literals (no problem). Never run.
+RUNNER_BINDINGS = """
+import builtins
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from runpy import run_path as run  # EXPECT
+from builtins import exec as execute  # EXPECT
+
+
+def through_aliases(source, root):
+    run("child.py")  # EXPECT
+    execute(source)  # EXPECT
+    (Path(root) / "x.py").write_bytes(b"import importlib; importlib.import_module('sys')")  # EXPECT
+
+
+def through_builtins():
+    builtins.exec("pass")  # EXPECT
+    held = eval  # EXPECT
+    return held
+
+
+def controls():
+    exec("pass")
+    eval("1")
+    return compile("1", "<s>", "eval")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+# GPT on 76088b5, F7, exactly: a script given to exec as an f-string whose field is a parameter. Closed by the
+# direction: a script's f-string field must be !r, with no format spec, resolved to literal strings, and stand as a
+# literal of its own. The class: the same in a -c argument; a field without !r, with !s, with a format spec, and a
+# resolved !r field inside another string literal (errors); a resolved !r field standing alone (no problem). Never
+# run.
+SCRIPT_FIELDS = """
+import subprocess
+import sys
+import unittest
+
+NAME = "json"
+
+
+def run(source):
+    exec(f"{source}")  # EXPECT
+    subprocess.run([sys.executable, "-c", f"{source}"])  # EXPECT
+
+
+def fields():
+    exec(f"import importlib; importlib.import_module({NAME})")  # EXPECT
+    exec(f"import importlib; importlib.import_module({NAME!s})")  # EXPECT
+    exec(f"import importlib; importlib.import_module({NAME!r:>10})")  # EXPECT
+    exec(f"print('a{NAME!r}')")  # EXPECT
+    exec(f"import importlib; importlib.import_module({NAME!r})")
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+
+# One snippet for every concrete node type of Python 3.10-3.13's ast module that a parse of a file can produce, each
+# a function body's statements (the coordinator's direction on 76088b5: the class audit made mechanical). NODE_NEVER
+# are the node types no parse of a file produces: the other parse modes' roots, the type-comment marker (only with
+# type_comments=True), and the deprecated stand-ins Python stopped producing in 3.8 and 3.9.
+NODE_SNIPPETS = {
+    "Module": "pass", "FunctionDef": "def f():\n    pass", "AsyncFunctionDef": "async def f():\n    pass",
+    "ClassDef": "class C:\n    pass", "Return": "return 1", "Delete": "x = 1\ndel x", "Assign": "x = 1",
+    "TypeAlias": "type X = int", "AugAssign": "x = 1\nx += 1", "AnnAssign": "x: int = 1",
+    "For": "for x in ():\n    pass", "AsyncFor": "async def f():\n    async for x in y:\n        pass",
+    "While": "while False:\n    pass", "If": "if True:\n    pass", "With": "with x:\n    pass",
+    "AsyncWith": "async def f():\n    async with x:\n        pass", "Match": "match x:\n    case 1:\n        pass",
+    "Raise": "raise ValueError", "Try": "try:\n    pass\nexcept ValueError:\n    pass",
+    "TryStar": "try:\n    pass\nexcept* ValueError:\n    pass", "Assert": "assert x",
+    "Import": "import os", "ImportFrom": "from os import path", "Global": "global x",
+    "Nonlocal": "x = 1\n\ndef g():\n    nonlocal x", "Expr": "x", "Pass": "pass",
+    "Break": "for x in ():\n    break", "Continue": "for x in ():\n    continue",
+    "BoolOp": "x and y", "NamedExpr": "(x := 1)", "BinOp": "x + y", "UnaryOp": "-x", "Lambda": "lambda: 1",
+    "IfExp": "x if y else z", "Dict": "{1: 2}", "Set": "{1}", "ListComp": "[x for x in y]",
+    "SetComp": "{x for x in y}", "DictComp": "{x: x for x in y}", "GeneratorExp": "(x for x in y)",
+    "Await": "async def f():\n    await x", "Yield": "yield 1", "YieldFrom": "yield from x", "Compare": "x < y",
+    "Call": "f()", "FormattedValue": "f'{x}'", "JoinedStr": "f'{x}'", "Constant": "1", "Attribute": "x.y",
+    "Subscript": "x[1]", "Starred": "f(*x)", "Name": "x", "List": "[1]", "Tuple": "(1, 2)", "Slice": "x[1:2]",
+    "Load": "x", "Store": "x = 1", "Del": "x = 1\ndel x", "And": "x and y", "Or": "x or y", "Add": "x + y",
+    "Sub": "x - y", "Mult": "x * y", "MatMult": "x @ y", "Div": "x / y", "Mod": "x % y", "Pow": "x ** y",
+    "LShift": "x << y", "RShift": "x >> y", "BitOr": "x | y", "BitXor": "x ^ y", "BitAnd": "x & y",
+    "FloorDiv": "x // y", "Invert": "~x", "Not": "not x", "UAdd": "+x", "USub": "-x", "Eq": "x == y",
+    "NotEq": "x != y", "Lt": "x < y", "LtE": "x <= y", "Gt": "x > y", "GtE": "x >= y", "Is": "x is y",
+    "IsNot": "x is not y", "In": "x in y", "NotIn": "x not in y", "comprehension": "[x for x in y]",
+    "ExceptHandler": "try:\n    pass\nexcept ValueError:\n    pass", "arguments": "def f(a):\n    pass",
+    "arg": "def f(a):\n    pass", "keyword": "f(a=1)", "alias": "import os", "withitem": "with x:\n    pass",
+    "match_case": "match x:\n    case 1:\n        pass", "MatchValue": "match x:\n    case 1:\n        pass",
+    "MatchSingleton": "match x:\n    case None:\n        pass",
+    "MatchSequence": "match x:\n    case [a]:\n        pass",
+    "MatchMapping": "match x:\n    case {1: a}:\n        pass", "MatchClass": "match x:\n    case C():\n        pass",
+    "MatchStar": "match x:\n    case [*r]:\n        pass", "MatchAs": "match x:\n    case a:\n        pass",
+    "MatchOr": "match x:\n    case 1 | 2:\n        pass", "TypeVar": "def f[T]():\n    pass",
+    "ParamSpec": "def f[**P]():\n    pass", "TypeVarTuple": "def f[*Ts]():\n    pass",
+}
+NODE_NEVER = {"Expression", "Interactive", "FunctionType", "TypeIgnore", "Suite", "Param", "AugLoad", "AugStore",
+              "Index", "ExtSlice", "Ellipsis", "Num", "Str", "Bytes", "NameConstant"}
+
+
+def node_types() -> set[str]:
+    """Every concrete node type of the running Python's ast module."""
+    import ast
+    return {c.__name__ for c in vars(ast).values()
+            if isinstance(c, type) and issubclass(c, ast.AST) and c is not ast.AST and not c.__subclasses__()}
+
+
+def node_fixture() -> tuple[str, dict]:
+    """(source, {node type: (first line, last line, of its function in the file and of its copy in a -c script)})
+    for every node type the running Python parses: each snippet the body of its own function, in the file and, again,
+    in a script run by -c."""
+    import ast
+    lines, spans = ["import subprocess", "import sys", "import unittest", ""], {}
+    usable = {}
+    for name, snippet in sorted(NODE_SNIPPETS.items()):
+        if name not in node_types():
+            continue
+        if not any(type(n).__name__ == name for n in ast.walk(ast.parse(snippet))):
+            raise AssertionError(f"{name}'s snippet holds no {name}")
+        usable[name] = snippet
+    for name, snippet in usable.items():
+        first = len(lines) + 1
+        lines += [f"def node_{name}():"] + ["    " + s for s in snippet.split("\n")] + [""]
+        spans[name] = [(first, len(lines) - 1)]
+    lines += ["", "", 'SCRIPT = """']
+    for name, snippet in usable.items():
+        first = len(lines) + 1
+        lines += [f"def node_{name}():"] + ["    " + s for s in snippet.split("\n")] + [""]
+        spans[name].append((first, len(lines) - 1))
+    lines += ['"""', "", "", "def run():", '    return subprocess.run([sys.executable, "-c", SCRIPT])', "", "",
+              "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
+    return "\n".join(lines), spans
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2068,7 +2334,7 @@ def judge_matrix(table) -> str:
                 n += 1
                 callee = member
                 if form == "imported":
-                    head.append(f"from {prefix or 'builtins'} import {last} as imported_{n}")
+                    head.append(f"from {prefix or 'builtins'} import {last} as imported_{n}  # EXPECT")
                     callee = f"imported_{n}"
                 elif form == "alias":
                     head.append(f"alias_{n} = {member}")
@@ -2529,7 +2795,7 @@ class Inventory(unittest.TestCase):
         problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
         self.assertEqual([int(line.split(":")[1]) for line in problems],
                          [at(MODULES_ITEM, 'alias = sys.modules["unittest.mock"]')], p.stdout)
-        self.assertIn("returns a watched object", problems[0])
+        self.assertIn("read, copied, viewed or passed on", problems[0])  # any sys.modules read (76088b5's direction)
         self.assertEqual(p.returncode, 1)
 
     def test_every_read_of_a_watched_object_from_a_mapping_or_an_import_is_refused(self):
@@ -2653,8 +2919,9 @@ class Inventory(unittest.TestCase):
                     self.assertEqual(errors, [], source)
                     self.assertIn(form, used, source)
                     self.assertIn(form, tool.ACCEPTED_FORMS)
-                else:
-                    self.assertEqual(sorted({n for n, _ in errors}), loads, source)
+                else:  # a global declaration is itself refused syntax now (the direction on 76088b5)
+                    declared = [n for n, line in enumerate(source.split("\n"), 1) if line.strip().startswith("global ")]
+                    self.assertEqual(sorted({n for n, _ in errors}), sorted(set(loads) | set(declared)), source)
 
     def test_a_judged_call_is_resolved_only_in_module_level_or_function_body_code(self):
         tree = Tree({"fx_contexts.py": CONTEXTS})
@@ -2923,6 +3190,67 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_an_annotation_holds_only_the_host_suites_forms(self):
+        tree = Tree({"fx_annotation_forms.py": ANNOTATION_FORMS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = (tree.dir / "tools" / "fx_annotation_forms.py").read_text(encoding="utf-8").split("\n")
+        expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+        got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+        self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_namespace_is_used_only_as_the_host_suites_use_one(self):
+        for name, text in (("fx_namespace_uses.py", NAMESPACE_USES), ("fx_runner_bindings.py", RUNNER_BINDINGS),
+                           ("fx_script_fields.py", SCRIPT_FIELDS)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_use_exactly_the_allowed_syntax(self):
+        """ALLOWED_SYNTAX and ANNOTATION_SYNTAX are exactly what the host suites and the scripts they run use: no form
+        is allowed for a fixture's sake alone (the coordinator's direction on 76088b5)."""
+        import ast
+        tool = load_tool()
+        used, notes = set(), set()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for t in [tree] + [s[3] for s in tool.scripts(text, tree)]:
+                for node in ast.walk(t):
+                    used.add(type(node).__name__)
+                    for note in ([node.annotation] if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation
+                                 else []) + ([node.returns] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                             and node.returns else []):
+                        notes |= {type(n).__name__ for n in ast.walk(note)}
+        self.assertEqual(sorted(used), sorted(tool.ALLOWED_SYNTAX))
+        self.assertEqual(sorted(notes), sorted(tool.ANNOTATION_SYNTAX))
+
+    def test_every_node_type_is_refused_unless_allowed_in_a_file_and_in_a_script(self):
+        """Every concrete node type of the running Python's ast module has a snippet here, or is one no parse of a
+        file produces; each snippet, in the file and in a -c script, is a syntax problem exactly when its type is
+        outside ALLOWED_SYNTAX."""
+        tool = load_tool()
+        self.assertEqual(sorted(node_types() - set(NODE_SNIPPETS) - NODE_NEVER), [])
+        source, spans = node_fixture()
+        tree = Tree({"fx_node_types.py": source})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ") and "syntax no host" in line]
+        for name, places in spans.items():
+            for first, last in places:
+                with self.subTest(node=name, at=first):
+                    hit = [line for line in problems
+                           if first <= int(line.split(":")[1]) <= last and f" a {name} (syntax" in line]
+                    if name in tool.ALLOWED_SYNTAX:
+                        self.assertEqual(hit, [])
+                    else:
+                        self.assertTrue(hit, f"{name} at {first}-{last}: no problem\n" + p.stdout[-3000:])
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

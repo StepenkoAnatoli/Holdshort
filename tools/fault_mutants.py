@@ -126,6 +126,48 @@ WATCHED_CALLABLES = {
 }
 
 
+# The only syntax an inventoried file or a script it runs may hold: exactly the node types the host suites use
+# (tools/test_fault_mutants.py checks both ways). Any other node is an inventory error at its line: the judges are
+# proved for these forms alone (the coordinator's direction on 76088b5: accept only what is recognized).
+ALLOWED_SYNTAX = frozenset({
+    "Add", "And", "AnnAssign", "Assign", "AsyncFunctionDef", "Attribute", "AugAssign", "BinOp", "BitOr", "BoolOp",
+    "Break", "Call", "ClassDef", "Compare", "Constant", "Continue", "Del", "Delete", "Dict", "DictComp", "Div", "Eq",
+    "ExceptHandler", "Expr", "FloorDiv", "For", "FormattedValue", "FunctionDef", "GeneratorExp", "Gt", "GtE", "If",
+    "IfExp", "Import", "ImportFrom", "In", "Is", "IsNot", "JoinedStr", "Lambda", "List", "ListComp", "Load", "Lt",
+    "LtE", "Mod", "Module", "Mult", "Name", "Not", "NotEq", "NotIn", "Or", "Pass", "Pow", "Raise", "Return", "Set",
+    "SetComp", "Slice", "Starred", "Store", "Sub", "Subscript", "Try", "Tuple", "USub", "UnaryOp", "While", "With",
+    "Yield", "alias", "arg", "arguments", "comprehension", "keyword", "withitem"})
+# an annotation (a parameter's, a return's, an annotated assignment's) holds only these: names, attributes,
+# subscripts, constants, tuples and "|"; the host suites use exactly these.
+ANNOTATION_SYNTAX = frozenset({"Name", "Attribute", "Subscript", "Constant", "Tuple", "BinOp", "BitOr", "Load"})
+# the script runners: only exec, eval and compile by their own unbound builtin names, given a literal source (and,
+# for compile, a literal mode); runpy under any name, and a runner under any other binding, is an error
+RUNNERS = {"exec", "eval", "compile"}
+
+
+def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
+    """Every node outside ALLOWED_SYNTAX, and every annotation outside ANNOTATION_SYNTAX, as (line, problem)."""
+    out = []
+
+    def line(node):
+        while node is not None and not hasattr(node, "lineno"):
+            node = parents.get(id(node))
+        return getattr(node, "lineno", 1)
+    for node in ast.walk(tree):
+        name = type(node).__name__
+        if name not in ALLOWED_SYNTAX:
+            out.append((line(node), f"a {name} (syntax no host suite uses): the inventory does not judge it"))
+        notes = [node.annotation] if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation else []
+        notes += [node.returns] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns else []
+        for note in notes:
+            for n in ast.walk(note):
+                if (type(n).__name__ not in ANNOTATION_SYNTAX
+                        or isinstance(n, ast.BinOp) and not isinstance(n.op, ast.BitOr)):
+                    out.append((line(n), f"an annotation holding a {type(n).__name__}: the inventory accepts only "
+                                         "names, attributes, subscripts, constants, tuples and |"))
+    return out
+
+
 # the kinds site_nodes judges when called: a site (patch, rebind), a namespace's use (namespace, getattr), the module
 # or file a call loads (import, file-loader). A kind in the table without its judge is refused at import.
 JUDGED_KINDS = ("patch", "rebind", "namespace", "getattr", "import", "file-loader")
@@ -230,6 +272,10 @@ def _carriers(tree: ast.AST):
                 src = node.args[0] if node.args else next(
                     (k.value for k in node.keywords if k.arg in ("source", "expression", "object")), None)
                 out.append((src or node, src, f"the source given to {callee}", True))
+            elif (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
+                  and any(isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.endswith(".py")
+                          for c in ast.walk(node.func.value))):
+                out.append((node.args[0], None, "bytes written to a .py file (no bytes script is accepted)", True))
             elif (isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes")
                   and node.args and any(isinstance(c, ast.Constant) and isinstance(c.value, str)
                                         and c.value.endswith(".py") for c in ast.walk(node.func.value))):
@@ -1089,6 +1135,34 @@ def _import_target(call: ast.Call, meaning: str, resolver: Resolver) -> tuple[fr
     return names, None
 
 
+def _class_keys(node: ast.AST, parent: ast.AST, names: Names) -> bool:
+    """node is vars(N), given one plain name and nothing else, iterated for its keys by a for or a comprehension, where
+    N is a class defined once at module level, or the target of module-level fors over tuples of such classes (bound
+    by nothing else but a module-level del of it): the host suites' test collection."""
+    if not (isinstance(node, ast.Call) and names.resolve(node.func) == "vars" and isinstance(node.func, ast.Name)
+            and not names.chain_bindings(node.func, "vars") and len(node.args) == 1 and not node.keywords
+            and isinstance(node.args[0], ast.Name)
+            and isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node):
+        return False
+    tree = names.tree
+    found = names.binding_map(tree).get(node.args[0].id, [])
+    if names.chain_bindings(node.args[0], node.args[0].id) != found:
+        return False  # bound in an inner scope too
+
+    def a_class(name):
+        bound = names.binding_map(tree).get(name, [])
+        return len(bound) == 1 and isinstance(bound[0], ast.ClassDef) and bound[0] in tree.body
+    if a_class(node.args[0].id):
+        return True
+    loops = [b for b in found if not (isinstance(b, ast.Name) and isinstance(b.ctx, ast.Del)
+                                      and names.parents.get(id(b)) in tree.body)]  # del of the loop name: no value
+    return bool(loops) and all(
+        isinstance(b, ast.Name) and isinstance(names.parents.get(id(b)), ast.For)
+        and names.parents[id(b)] in tree.body and names.parents[id(b)].target is b
+        and isinstance(names.parents[id(b)].iter, ast.Tuple)
+        and all(isinstance(e, ast.Name) and a_class(e.id) for e in names.parents[id(b)].iter.elts) for b in loops)
+
+
 def _namespace_origin(namespace: ast.AST, names: Names) -> str | None:
     """Whose names a namespace's keys are: "locals" (locals() or vars() given nothing: the scope of the read),
     "globals" (globals(): the module), "modules" (sys.modules: module names), "builtins" (builtins.__dict__); None for
@@ -1257,45 +1331,25 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         problem = names.binding_problem(node)
         if problem:  # (GPT on b0804b5, F2)
             errors.append((node.lineno, f"a read of {node.id}: {problem}"))
-    for node in ast.walk(tree):  # a namespace may be read or changed in place, never bound or passed on
-        at[0] = node
+    for node in ast.walk(tree):  # a namespace: only vars(<a module-level test class>) iterated for its keys, and
+        at[0] = node  # an item set or deleted, or a mutator called (sites above); anything else is an error
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) or not _is_namespace(node, names, resolver):
             continue
         parent = parents.get(id(node))
-        read = key = None  # an item read out of the namespace, and the expression that names the item
-        if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load):
-            read, key = parent, parent.slice
-        elif (isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_ITEM_READS
-              and isinstance(parents.get(id(parent)), ast.Call) and parents[id(parent)].func is parent):
-            read = parents[id(parent)]
-            key = read.args[0] if read.args else None
-        if read is not None:  # a namespace item is a value the inventory must know (GPT on ccac7d5, F1)
-            if _context_problem(read, parents):
-                errors.append((node.lineno, f"a namespace read in {_context_problem(read, parents)}: the inventory "
-                                            "resolves only module-level and function-body code"))
-                continue
-            keys = resolver.strings(key)
-            origin = _namespace_origin(node, names)
-            if keys is None:  # unresolvable: an error however the item is used (GPT on cc3d645, F1)
-                errors.append((node.lineno, f"a namespace item read by a key the inventory cannot resolve "
-                                            f"({ast.unparse(read)[:60]}): it could be a watched object"))
-            elif origin is None:  # vars(x), x.__dict__: whose names they hold is not resolved (GPT on b0804b5, F3)
-                errors.append((node.lineno, f"a read by key of a namespace whose names the inventory does not resolve "
-                                            f"({ast.unparse(read)[:60]}): it could be a watched object"))
-            elif any(_watched_key(k, origin, read, names) for k in keys):
-                errors.append((node.lineno, f"a namespace read of {sorted(keys)} returns a watched object: the "
-                                            "inventory cannot follow it"))
+        if isinstance(node, ast.Call) and names.resolve(node.func) in ("globals", "locals", "builtins.globals",
+                                                                      "builtins.locals"):
+            errors.append((node.lineno, f"{ast.unparse(node)[:40]}: the inventory accepts neither globals() nor "
+                                        "locals(), in any form (the coordinator's direction on 76088b5)"))
             continue
-        if isinstance(parent, (ast.Attribute, ast.Subscript)) and parent.value is node:
-            continue  # its method (a mutator is a site above) or its item (set or deleted: a site above)
-        if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
-            continue  # its keys
-        if isinstance(parent, ast.Compare) and any(c is node for c in parent.comparators):
-            continue  # a membership test
-        if isinstance(parent, ast.Call) and parent.func is not node and names.resolve(parent.func) in NAMESPACE_READERS:
-            continue  # read by a builtin that returns a copy or a value
-        errors.append((node.lineno, f"a namespace ({ast.unparse(node)[:60]}) escapes into a "
-                                    f"{type(parent).__name__}: the inventory cannot follow it"))
+        if (isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, (ast.Store, ast.Del))
+                or isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_MUTATORS
+                and isinstance(parents.get(id(parent)), ast.Call) and parents[id(parent)].func is parent):
+            continue  # a site, marked and judged above
+        if _class_keys(node, parent, names):
+            continue
+        errors.append((node.lineno, f"a namespace ({ast.unparse(node)[:60]}) read, copied, viewed or passed on: the "
+                                    "inventory accepts only vars(<a module-level class>) iterated for its keys (the "
+                                    "coordinator's direction on 76088b5; GPT on 76088b5, F3, F5)"))
     import_replacements = {  # the functions a patch installs in place of an import function
         n.args[2].id for n in ast.walk(tree) if isinstance(n, ast.Call) and names.resolve(n.func) in PATCH_API
         and len(n.args) >= 3 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
@@ -1352,7 +1406,39 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             continue  # a replacement installed for an import function, forwarding to the real one
         errors.append((node.lineno, f"an import by a name the inventory cannot resolve ({ast.unparse(node)[:60]}): "
                                     "it could return a watched module"))
-    return out, errors + names.errors
+    for node in ast.walk(tree):  # a script runner only by its own unbound builtin name, called
+        at[0] = node
+        if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            continue  # judged as the longer name
+        meaning = names.resolve(node) or ""
+        if not (meaning in RUNNERS or meaning in {"builtins." + r for r in RUNNERS} or meaning == "runpy"
+                or meaning.startswith("runpy.")):
+            continue
+        if (meaning in RUNNERS and isinstance(node, ast.Name) and not names.chain_bindings(node, node.id)
+                and isinstance(parent, ast.Call) and parent.func is node):
+            continue
+        errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}): a script runner under another binding, or not "
+                                    "called; the inventory accepts only exec, eval and compile by their own builtin "
+                                    "names, called with a literal source (GPT on 76088b5, F6)"))
+    for node in ast.walk(tree):  # an import of a watched callable or a runner only under its own name; never runpy
+        at[0] = node
+        if isinstance(node, ast.Import):
+            bad = [a.name for a in node.names if a.name == "runpy" or a.name.startswith("runpy.")]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            module = Names._module(node.module)
+            bad = [a.name for a in node.names if module == "runpy" or module.startswith("runpy.")
+                   or (watched_kind(f"{module}.{a.name}") or module == "builtins" and a.name in RUNNERS)
+                   and a.asname and a.asname != a.name]
+        else:
+            continue
+        if bad:
+            errors.append((node.lineno, f"an import of {bad} under another name, or of runpy: the inventory accepts "
+                                        "a watched callable or a runner only under its own name (the coordinator's "
+                                        "direction on 76088b5)"))
+    return out, errors + names.errors + syntax_problems(tree, parents)
 
 
 def control_sites(text: str, tree: ast.AST, rel: str | None = None,
@@ -1375,6 +1461,12 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
     for first, _, code, stree in scripts(text, tree):
         held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
+        whole = {n.value for n in ast.walk(stree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        for k, v in enumerate(stree.fm_placeholders):  # (GPT on 76088b5, F7)
+            if held[k] is None or PLACEHOLDER % k not in whole:
+                errors.append((first, f"script: an f-string field {{{ast.unparse(v.value)[:40]}}} the inventory cannot "
+                                      "read: it accepts only a !r field it resolves to literal strings, standing as a "
+                                      "literal of its own"))
         snames, sparents = Names(stree), _parents(stree)
         inner = Resolver(stree, sparents, snames, placeholders=held)
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)

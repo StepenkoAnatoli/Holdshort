@@ -1589,7 +1589,7 @@ def patched(name, file):
     if file == "route.py":
         sup = m.supervise
         def supervise(*a, **k):
-            p = Path({str(policy)!r}); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3
+            p = Path(sys.argv[sys.argv.index("--policy") + 1]); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3  # no-act: the policy path from the dispatch's own argv
             p.write_text(json.dumps(pol))  # act g5/policy-write write
             return sup(*a, **k)
         m.supervise = supervise  # site g5/supervise act
