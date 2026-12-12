@@ -676,11 +676,16 @@ opt-in OpenRouter real mode described below.
     - `unverified`: such a complete completion that fails local
       verification: another model or provider, or `content_filter`. A
       failed settlement is local bookkeeping: the reply keeps its own class
-      (`completed` or `length`) with cost `-`, the reservation stays at its
-      worst case, the parent reports the failure, and nothing is repaired.
+      (`completed`, `length`, `unverified` or `rejected`) with cost `-`, the
+      reservation stays at its worst case, the parent reports the failure,
+      and nothing is repaired: a class that would be repair-eligible exits 8
+      instead of 7 (released, never repaired).
     - `rejected`: an explicit provider rejection, HTTP 400, 401, 402, 403,
       404, 413, 422 or 429 with its whole error body an error object
-      (OpenRouter's documented refusals). It says the request ended, not that
+      (OpenRouter's documented refusals), read whole and consistently framed
+      (a contradictory Content-Length, one beside a Transfer-Encoding, or a
+      body shorter than its Content-Length leaves the task blocked, as for a
+      reply). It says the request ended, not that
       nothing was spent: a 400 or 403 can end a generation that had started.
       Only 429 (rate limited, transient) is repair-eligible (the child's exit
       7); every other rejection releases the task but is terminal at the

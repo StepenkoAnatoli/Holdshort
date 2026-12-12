@@ -287,6 +287,15 @@ def _positive_number(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
+def _finite_positive_margin(value) -> bool:
+    """An int, float or Decimal, finite and above zero: the margin feeds exact Fraction arithmetic, where infinity or
+    NaN is unusable (GPT round 25 on #187, F6). The finiteness test comes first, so a Decimal NaN never reaches the
+    comparison (which raises InvalidOperation)."""
+    if type(value) is decimal.Decimal:
+        return value.is_finite() and value > 0
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
 def _str(value) -> bool:
     return type(value) is str and value != ""
 
@@ -300,7 +309,7 @@ NEEDS["openrouter.py"] = {
     "CHAT_TIMEOUT_S": ("a positive number", _positive_number),
     "STOP_AT_USD": ("a positive number", _positive_number),
     "MICRO": ("a positive int", _positive_int),
-    "PRICE_MARGIN": ("a number", lambda v: not isinstance(v, bool) and isinstance(v, (int, float, decimal.Decimal)) and v > 0),
+    "PRICE_MARGIN": ("a finite positive number", _finite_positive_margin),
     "EXPECTED_PROVIDER": ("a non-empty string", _str),
     "KEY_ENV": ("a non-empty string", _str),
     "OPENROUTER_BASE": ("a non-empty string", _str),
@@ -1754,18 +1763,34 @@ SEND_UNRESOLVED = 5  # anything else after the consumption: the request may have
 # found, too large or unprocessable request (400, 401, 402, 403, 404, 413, 422) would fail the same way, and a 400 or
 # 403 can charge again for a generation that had started. Resolved (the task id is released) but terminal at the
 # supervisor: not one of route.supervise's repair exits (the coordinator on the plan; a design choice for review)
+# The same exit also ends, unrepaired, a real reply the supervisor would otherwise repair (length, unverified) when its
+# settlement failed or its record notes an error: local bookkeeping never pays for a second send (GPT round 25 on
+# #187, F2). The outcome keeps the reply's class; only the repair is withheld.
 REJECTED_FINAL = 8
 REPAIRABLE_REJECTIONS = ("429",)
 
 
-def child_exit(cls, status: str = "-") -> int:
+def child_exit(cls, status: str = "-", repairable: bool = True) -> int:
     """The child's exit for an outcome class (see Job identity): 0 completed; 7 unverified, length or a repairable
-    rejection (the supervisor's conditional repair); REJECTED_FINAL for any other rejection; 5 when unresolved."""
+    rejection (the supervisor's conditional repair); REJECTED_FINAL for any other rejection; 5 when unresolved.
+    repairable=False (a real reply whose settlement failed or whose record notes an error) turns the repair exit 7 into
+    REJECTED_FINAL: resolved, never repaired (GPT round 25 on #187, F2)."""
     if cls == "completed":
         return 0
     if cls == "rejected":
-        return RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
-    return RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
+        rc = RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
+    else:
+        rc = RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
+    return REJECTED_FINAL if rc == RESPONSE_UNVERIFIED and not repairable else rc
+
+
+def bookkeeping_ok(r) -> bool:
+    """Whether a real record's local bookkeeping completed: the call settled in the spend ledger and, for a 200 reply,
+    no error noted (a rejection's record always carries its HTTP error text, which is the rejection itself, not a
+    bookkeeping failure). Only then may a reply's class be repaired (child_exit's repairable; GPT round 25 on #187,
+    F2); a settlement that failed withholds the repair of a 429 as well."""
+    return (isinstance(r, dict) and r.get("settled") is True
+            and (r.get("status") != 200 or not r.get("error")))
 META_FILE = "response-meta.json"
 # The child's completion signal (GPT on 31ce96a, F2): written only after response.json, response-meta.json and their
 # directory were all flushed, holding both files' sha256; the parent records an outcome only when it is there and
@@ -1899,10 +1924,11 @@ def classify_real(r: dict, dec: dict | None = None):
         and OR is not None and r.get("provider-reported") == OR.EXPECTED_PROVIDER))
     if not identity:
         return "unverified", "a complete reply from another model or provider", "200", rid, "-"
-    if r.get("settled") is not True or r.get("error"):
+    if not bookkeeping_ok(r):
         # settlement is local bookkeeping after a complete, valid reply: its failure never makes the reply
-        # repairable (a repair would pay for a second send). The class stays the reply's own, its cost unknown ("-"),
-        # and the reservation stays at its worst case; report_real reports the failure (the coordinator on the plan)
+        # repairable (a repair would pay for a second send; the child's exit withholds it, child_exit's repairable).
+        # The class stays the reply's own, its cost unknown ("-"), and the reservation stays at its worst case;
+        # report_real reports the failure (the coordinator on the plan)
         cost = "-"
     if finish == "content_filter":
         return "unverified", "a complete reply stopped by a content filter", "200", rid, cost
@@ -2040,7 +2066,7 @@ def send_child(argv) -> int:
             cls, _, status, _, _ = classify_real(rec, dec)
         except (OSError, ValueError, TypeError, RecursionError):
             return SEND_UNRESOLVED
-        return child_exit(cls, status)
+        return child_exit(cls, status, repairable=bookkeeping_ok(rec))
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy

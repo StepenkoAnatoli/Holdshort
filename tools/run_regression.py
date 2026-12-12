@@ -177,6 +177,7 @@ CHECKS = [
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
     # every test the grok and watchdog suites define is collected (none nested in a function, none collected nowhere)
     ("check_test_collection", [sys.executable, "tools/check_test_collection.py"]),
+    ("test_check_test_collection", [sys.executable, "tools/test_check_test_collection.py"]),
     ("test_grok_host", [sys.executable, "tools/test_grok_host.py"]),
     ("test_grok_openrouter", [sys.executable, "tools/test_grok_openrouter.py"]),
     ("test_grok_review_fixes", [sys.executable, "tools/test_grok_review_fixes.py"]),

@@ -1369,7 +1369,11 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         # an explicit provider rejection: the whole error body, decoded as an error object (the coordinator on
         # 31ce96a); anything less is not evidence that the request ended
         try:
-            rejection = _rejection(exc.code, raw, raw_error)
+            # whole and consistently framed, as a reply must be (GPT round 25 on #187, F1): contradictory framing or a
+            # body shorter than its Content-Length is no evidence that the request ended. The usage read below counts
+            # either way
+            whole = _error_body_problem(exc, raw) is None
+            rejection = _rejection(exc.code, raw, raw_error) if whole else None
         except Exception:  # noqa: BLE001
             rejection = None
         try:
@@ -1497,6 +1501,26 @@ def _framing_problem(headers):
         return f"conflicting Content-Length values {sorted(lengths)}"
     if lengths and get_all("Transfer-Encoding"):
         return "a Content-Length beside a Transfer-Encoding"
+    return None
+
+
+def _error_body_problem(exc, raw: bytes):
+    """Why an HTTP error body is not a whole, consistently framed document, or None: the reply's own framing rule
+    (_framing_problem), declared bytes still unread on the response, or a single Content-Length other than the bytes
+    read (GPT round 25 on #187, F1)."""
+    headers = getattr(exc, "headers", None)
+    framing = _framing_problem(headers)
+    if framing:
+        return f"contradictory framing: {framing}"
+    left = getattr(getattr(exc, "fp", None), "length", None)
+    if isinstance(left, int) and not isinstance(left, bool) and left > 0:
+        return f"{left} bytes of the declared Content-Length never arrived"
+    get_all = getattr(headers, "get_all", None)
+    declared = list(get_all("Content-Length") or []) if get_all is not None else []
+    if declared:
+        text = str(declared[0]).strip()
+        if not text.isdigit() or int(text) != len(raw):
+            return f"Content-Length {text[:32]!r} for {len(raw)} bytes read"
     return None
 
 

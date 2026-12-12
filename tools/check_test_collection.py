@@ -2,17 +2,23 @@
 q62 were merged into a function of test_grok_host.py and never ran).
 
 For each unittest suite of the grok and watchdog hosts that the gate runs (SUITES; other suites in the gate run their
-checks at import and are not unittest modules):
-- a function named test* whose immediate parent is a function is never collected: refused. A method of a class defined
-  inside a function (a case the test itself runs, such as test_model_comparison's Leak) is not this: allowed;
-- every test* method written at class level in a module-level class must be collected under some class of that module
-  (its own class or a subclass): a method written but collected nowhere, removed everywhere included, is refused.
+checks at import and are not unittest modules), every function named test* is located, and only these places are
+accepted (GPT round 25 on #187, F7: any other place is refused, never ignored):
+- in a module-level class, directly in its body or inside a block of it (if, try, with, for, while): the definition
+  itself must be collected. A collected test counts for a definition only when its method resolves (through
+  decorators' __wrapped__) to that definition's code, by file and first line, so a name collected under another class,
+  a definition a later one replaced, or one set to None in its own class while another class keeps the name, is
+  refused (GPT round 25 on #187, F3: names alone were compared);
+- in a class defined inside a function (a case the test itself runs, such as test_model_comparison's Leak): allowed,
+  unittest never collects it;
+- anywhere else (directly in a function, at module level, in a class nested in a class): never collected, refused.
 
     python3 tools/check_test_collection.py [tools/test_x.py ...]
 
 Exit 0 when every suite is clean, 1 otherwise, naming each test that would never run."""
 import ast
 import importlib.util
+import inspect
 import os
 import sys
 import unittest
@@ -22,28 +28,54 @@ ROOT = os.path.dirname(TOOLS)
 
 
 SUITES = ("tools/test_grok_host.py", "tools/test_grok_review_fixes.py", "tools/test_grok_openrouter.py",
-          "tools/test_generic_host.py", "tools/test_openrouter_comparison.py", "tools/test_host_watchdog.py")
+          "tools/test_generic_host.py", "tools/test_openrouter_comparison.py", "tools/test_host_watchdog.py",
+          "tools/test_check_test_collection.py")
 
 
-def nested_in_function(tree):
+FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+BLOCKS = (ast.If, ast.Try, ast.With, ast.For, ast.While, ast.AsyncWith, ast.AsyncFor) + (
+    (ast.TryStar,) if hasattr(ast, "TryStar") else ())
+
+
+def first_line(node):
+    """The first line of a definition as its code object records it: its first decorator's, else the def's."""
+    return min([node.lineno] + [d.lineno for d in node.decorator_list])
+
+
+def written_tests(tree):
+    """(owner, name, first line, problem or None) for every function named test* in the module. owner is the
+    module-level class it belongs to, or None. problem names a place unittest never collects from."""
     out = []
 
-    def visit(node, parent):
+    def visit(node, chain):
         for child in ast.iter_child_nodes(node):
-            if (isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test")
-                    and isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef))):
-                out.append(f"{child.name} (line {child.lineno}) is nested in function {parent.name}")
-            visit(child, child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else parent)
-    visit(tree, tree)
+            if isinstance(child, FUNCS) and child.name.startswith("test"):
+                out.append(place(child, chain))
+            if isinstance(child, FUNCS + (ast.ClassDef,)) or isinstance(child, BLOCKS) or isinstance(
+                    child, ast.ExceptHandler) or hasattr(child, "body"):
+                visit(child, chain + [child])
+
+    def place(fn, chain):
+        line = first_line(fn)
+        defs = [n for n in chain if isinstance(n, FUNCS + (ast.ClassDef,))]
+        if not defs:
+            return None, fn.name, line, f"{fn.name} (line {fn.lineno}) is a module-level function"
+        parent = defs[-1]
+        if isinstance(parent, FUNCS):
+            return None, fn.name, line, f"{fn.name} (line {fn.lineno}) is nested in function {parent.name}"
+        if any(isinstance(n, FUNCS) for n in defs[:-1]):
+            return None, fn.name, line, None  # a class defined inside a function: the test that owns it runs it
+        if len(defs) > 1:
+            return None, fn.name, line, (f"{fn.name} (line {fn.lineno}) is in class {parent.name}, nested in class "
+                                         f"{defs[-2].name}")
+        return parent.name, fn.name, line, None
+    visit(tree, [])
     return out
 
 
-def written_methods(tree):
-    return {(cls.name, f.name, f.lineno) for cls in tree.body if isinstance(cls, ast.ClassDef)
-            for f in cls.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name.startswith("test")}
-
-
 def collected(path):
+    """(names, definitions): the collected test ids' method names, and the (file, first line) of the code each
+    collected test runs, through decorators' __wrapped__."""
     spec = importlib.util.spec_from_file_location(f"collect_{os.path.basename(path)[:-3]}", path)
     module = importlib.util.module_from_spec(spec)
     saved, sys.argv = sys.argv, [path]
@@ -51,25 +83,33 @@ def collected(path):
         spec.loader.exec_module(module)
     finally:
         sys.argv = saved
-    names = set()
+    names, defs = set(), set()
 
     def walk(suite):
         for t in suite:
             if isinstance(t, unittest.TestSuite):
                 walk(t)
-            else:
-                names.add(t.id().rsplit(".", 1)[-1])
+                continue
+            names.add(t.id().rsplit(".", 1)[-1])
+            fn = getattr(type(t), getattr(t, "_testMethodName", ""), None)
+            fn = inspect.unwrap(fn) if callable(fn) else None
+            code = getattr(fn, "__code__", None)
+            if code is not None:
+                defs.add((os.path.realpath(code.co_filename), code.co_firstlineno))
     walk(unittest.defaultTestLoader.loadTestsFromModule(module))
-    return names
+    return names, defs
 
 
 def problems(path):
     tree = ast.parse(open(path, encoding="utf-8").read(), path)
-    found = nested_in_function(tree)
-    got = collected(path)
-    for cls, name, line in sorted(written_methods(tree)):
-        if name not in got:
-            found.append(f"{cls}.{name} (line {line}) is collected under no class")
+    _, defs = collected(path)
+    real = os.path.realpath(path)
+    found = []
+    for owner, name, line, problem in sorted(written_tests(tree), key=lambda w: (w[2], w[1])):
+        if problem:
+            found.append(problem)
+        elif owner is not None and (real, line) not in defs:
+            found.append(f"{owner}.{name} (line {line}) is collected under no class: no collected test runs it")
     return found
 
 

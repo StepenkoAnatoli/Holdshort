@@ -6,8 +6,10 @@ tests do not witness it. Exit 0 when all are red.
 Red means an assertion failed, nothing else (#185 round 20, F5): each run loads exactly the named tests (an unmatched id
 is INVALID), must run that many with none skipped, and must end in at least one AssertionError and no other error; an
 import or syntax error, a timeout, a skip or an exception other than an assertion is INVALID, never red. A row naming
-its own case (a subtest description) must fail that case; a row naming a case its tests do not have is INVALID, and so
-is a mutant whose cases differ from the baseline run's. A case is keyed under the stack of open subtests, outermost
+its own case (a subtest message) resolves it to exactly one canonical case key in the baseline run, the case whose
+innermost subtest message equals it, and that exact key must fail in the mutated run (GPT round 25 on #187, F4: a
+display-text substring could let "case AB" failing stand for "case A"); no such case, or more than one, is INVALID, and
+so is a mutant whose cases differ from the baseline run's. A case is keyed under the stack of open subtests, outermost
 first, as #185's runner keys it (059a16e), each level the chain of test-file lines that called subTest() and its raw
 message and own params, in #185's one format (tools/fault_mutants.py's case_level: " @" and canonical JSON {at, msg,
 params}, literal-only scalars, nan and infinity refused); a parent with no record of its own is judged by the rows
@@ -135,6 +137,36 @@ def reply_rows():
             rows.append((f"R {elt.elts[0].value}", "Coord27_RealGapsOfBd4bff0", method, [method],
                          ast.get_source_segment(text, elt.elts[1]), valid, elt.elts[0].value))
     return rows
+
+
+def _load_fm():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("grok_rfm_fault_mutants", os.path.join(ROOT, "tools", "fault_mutants.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def innermost_msg(fm, key):
+    """The innermost subtest message of a case key (#185's format), or None for a test's own key, an unkeyable level or
+    a key that does not decode."""
+    try:
+        _, levels = fm.decode_case(key)
+    except (ValueError, TypeError):
+        return None
+    if not levels or levels[-1] == "unkeyable":
+        return None
+    msg = levels[-1][1]
+    return msg if isinstance(msg, str) else None
+
+
+def own_case(fm, expect, cases):
+    """(key, None) for the one case in cases whose innermost subtest message is exactly expect, else (None, why): a
+    row's own case, by canonical key, never by a substring of display text (GPT round 25 on #187, F4)."""
+    keys = sorted({k for k, _, _ in cases if innermost_msg(fm, k) == expect})
+    if len(keys) != 1:
+        return None, f"{len(keys)} cases whose own message is {expect!r}"
+    return keys[0], None
 
 
 def span(text, cls, name):
@@ -311,7 +343,8 @@ PAUSES = [
   [(G15, "test_n2_a_blocking_recheck_is_bounded_and_the_reservation_released")],
   "waited.append(release.wait(BLOCK_S))", "waited.append(True)"),
  ("P3 the slow reservation", G15, "test_n2_no_recheck_runs_once_the_deadline_has_passed",
-  [(G15, "test_n2_no_recheck_runs_once_the_deadline_has_passed")], "time.sleep(0.4)", "pass"),
+  [(G15, "test_n2_no_recheck_runs_once_the_deadline_has_passed")],
+  "clock.now = deadline + 1  # after the reservation completed: the deadline has now passed", "pass"),
  ("P4 the held spend-ledger lock", G15, "test_n2_the_spend_ledger_lock_wait_is_bounded_by_the_deadline",
   [(G15, "test_n2_the_spend_ledger_lock_wait_is_bounded_by_the_deadline")],
   "fcntl.flock(lock, fcntl.LOCK_EX)  # the hold is taken before the call starts", "pass"),
@@ -327,20 +360,24 @@ ROWS = ROWS + reply_rows() + PAUSES
 if sys.argv[1:]:  # only the rows whose id starts with one of the arguments
     ROWS = [r for r in ROWS if any(r[0].startswith(a) for a in sys.argv[1:])]
 src = open(SRC).read()
+FMOD = _load_fm()
 bad = 0
 for row in ROWS:
     rid, cls, where, tests, act, mutant = row[:6]
-    expect = row[6] if len(row) > 6 else None  # the case the mutant must fail, by its subtest description
+    expect = row[6] if len(row) > 6 else None  # the case the mutant must fail, by its own subtest message
     base, why = run(SRC, cls, tests)
     if why or base["failures"]:
         print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
         bad += 1
         continue
-    if expect is not None and not any(expect in d for _, d, _ in base["cases"]):
-        # a row naming a case its tests do not have tests nothing: a harness error, never a result
-        print(f"INVALID {rid}: no case {expect!r} in its tests")
-        bad += 1
-        continue
+    target = None
+    if expect is not None:
+        # a row naming a case its tests do not have (or naming two) tests nothing: a harness error, never a result
+        target, why = own_case(FMOD, expect, base["cases"])
+        if why:
+            print(f"INVALID {rid}: {why} in its tests")
+            bad += 1
+            continue
     a, b = span(src, cls, where)
     body = src[a:b]
     if body.count(act) != 1:
@@ -380,10 +417,10 @@ for row in ROWS:
     elif not res["failures"]:
         print(f"GREEN   {rid}: every named test passed with the act removed")
         bad += 1
-    elif expect is not None and not any(expect in d for _, d, _ in res["cases"]):
-        print(f"INVALID {rid}: the mutated run has no case {expect!r}")
+    elif target is not None and not any(k == target for k, _, _ in res["cases"]):
+        print(f"INVALID {rid}: the mutated run has no case {target}")
         bad += 1
-    elif expect is not None and not any(k == "fail" and expect in d for _, d, k in res["cases"]):
+    elif target is not None and not any(k == target and kind == "fail" for k, _, kind in res["cases"]):
         print(f"GREEN   {rid}: its own case ({expect!r}) passed; only others failed")
         bad += 1
     else:

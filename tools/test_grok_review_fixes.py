@@ -178,6 +178,28 @@ class LateByClock:
         return FakeResp(200, self.payload)
 
 
+class StillClock:
+    """A transport clock that stands still until the test jumps it (the coordinator on GPT round 25 on #187, F5: a real
+    short deadline failed, or passed without its witness, when the test process was stopped before the step under
+    test). install(OR) replaces the transport's time module; jump() moves the clock past every deadline set before."""
+
+    def __init__(self):
+        self.now, self.jumped, self.late_reads = 1000.0, False, 0
+
+    def monotonic(self):
+        self.late_reads += self.jumped
+        return self.now
+
+    def install(self, OR):
+        OR.time = SimpleNamespace(monotonic=self.monotonic, sleep=time.sleep)
+        return self
+
+    def jump_past(self, deadline):
+        """Just past deadline (by 1 s): inside the release's cleanup margin, so a refused call still releases."""
+        self.now = deadline + 1.0
+        self.jumped = True
+
+
 class Recorder:
     def __init__(self, status=200, payload=None, error=None, delay=0.0):
         self.calls, self.status, self.payload, self.error, self.delay = [], status, payload, error, delay
@@ -212,6 +234,9 @@ class ForwardToMock:
                                      headers={"Content-Type": "application/json"}, method="POST")
         return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(fwd, timeout=10)
 
+
+RATE_LIMITED = json.dumps({"error": {"code": 429, "message": "slow down"}}).encode()
+BAD_REQUEST = json.dumps({"error": {"code": 400, "message": "bad"}}).encode()
 
 def reply(model=MODEL, provider="xAI", usage="default", content="=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ==="):
     if usage == "default":
@@ -3533,17 +3558,28 @@ class GPT15_ReviewOf30c998f(Base):
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
     def test_n2_no_recheck_runs_once_the_deadline_has_passed(self):
+        # on a transport clock the test moves (GPT round 25 on #187, F5: a real 0.2 s deadline failed when the test
+        # process was stopped before the reservation): the clock stands still until the real reservation has
+        # returned, then jumps past the deadline, so the deadline passes exactly while reserving, however the test
+        # process is scheduled
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
+        clock = SimpleNamespace(now=1000.0, late_reads=0, jumped=False)
+
+        def monotonic():
+            clock.late_reads += clock.jumped
+            return clock.now
+        OR.time = SimpleNamespace(monotonic=monotonic, sleep=time.sleep)
         called, after = [], []
         real_reserve = OR.reserve
-        deadline = time.monotonic() + 0.2
+        deadline = clock.now + 600
 
         def slow_reserve(*a, **k):  # the deadline passes while reserving
             out = real_reserve(*a, **k)
-            time.sleep(0.4)
-            after.append(time.monotonic())  # the witness: the pause really outlasted the deadline
+            clock.now = deadline + 1  # after the reservation completed: the deadline has now passed
+            clock.jumped = True
+            after.append(clock.now)  # the witness: the pause really outlasted the deadline
             return out
         OR.reserve = slow_reserve
         with self.assertRaises(OR.BudgetError):
@@ -3551,6 +3587,7 @@ class GPT15_ReviewOf30c998f(Base):
                     deadline_at=deadline, recheck=lambda: called.append(1))
         self.assertEqual(len(after), 1, "the reservation's pause never ran")
         self.assertGreaterEqual(after[0], deadline, "the pause ended before the deadline")
+        self.assertGreater(clock.late_reads, 0, "the transport never read its clock after the deadline passed")
         self.assertEqual(called, [], "the recheck ran after the deadline had already passed")
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
@@ -3756,16 +3793,22 @@ class GPT16_ReviewOf7587d98(Base):
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
         real = _ur.Request
+        clock = StillClock().install(OR)  # the deadline passes exactly while the request is built (F5's class)
+        built, deadline = [], clock.now + 600
 
         def slow_request(*a, **k):
-            time.sleep(0.3)
-            return real(*a, **k)
+            out = real(*a, **k)
+            clock.jump_past(deadline)
+            built.append(1)
+            return out
         _ur.Request = slow_request
         try:
             with self.assertRaises(OR.RecheckRefused):
-                self._chat(OR, deadline_at=time.monotonic() + 0.15)
+                self._chat(OR, deadline_at=deadline)
         finally:
             _ur.Request = real
+        self.assertEqual(built, [1], "the request was never built")
+        self.assertGreater(clock.late_reads, 0, "the transport never read its clock after the deadline passed")
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
     # R16-3: readable billing evidence survives a reply that cannot be decoded as a whole
@@ -3859,16 +3902,20 @@ class GPT17_ReviewOf722752b(Base):
         OR.OPENER_FACTORY = Recorder(payload=reply()).factory
         real = OR._write_log
         n = []
+        clock = StillClock().install(OR)  # the deadline passes exactly when the log write starts (F5's class)
+        deadline = clock.now + 600
 
         def slow(fd, entry):
             n.append(1)
             if len(n) == 1:
+                clock.jump_past(deadline)  # the caller's bounded wait now has nothing left: it abandons this write
                 time.sleep(1.0)
             return real(fd, entry)
         OR._write_log = slow
         try:
             with self.assertRaises(OR.BudgetError):
-                self._chat(OR, deadline_at=time.monotonic() + 0.3)
+                self._chat(OR, deadline_at=deadline)
+            self.assertEqual(n, [1], "the pre-send log write never started")
             other = self.dir / "unrelated.txt"
             fds = [os.open(other, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) for _ in range(4)]  # reuse fd numbers
             time.sleep(1.5)
@@ -4935,6 +4982,17 @@ class GPT24_ReviewOf6060cfb(Base):
         self.assertEqual(rc, D.REFUSED, out)
         self.assertIn("cannot load openrouter.py", out)
 
+    def test_f6_a_transport_price_margin_that_is_not_finite_is_refused(self):
+        # GPT round 25 on #187, F6: the margin feeds exact Fraction arithmetic; infinity and NaN are not usable
+        for i, value in enumerate(('float("inf")', 'Decimal("Infinity")', 'Decimal("NaN")', 'float("nan")', "0",
+                                   'Decimal("-1.25")', "True")):
+            with self.subTest(value=value):
+                D = self._grok_copy(lambda t, v=value: t.replace('PRICE_MARGIN = Decimal("1.25")', f"PRICE_MARGIN = {v}"),
+                                    name=f"copy-margin-{i}")
+                with self.assertRaises(OSError) as cm:
+                    D._load("grok_openrouter", "openrouter.py")
+                self.assertIn("PRICE_MARGIN", str(cm.exception))
+
     def test_f3_the_transport_interface_is_checked_at_load(self):
         for attr in ("chat", "content_of", "provider_error", "worst_case_micro", "EXPECTED_PROVIDER", "BudgetError"):
             with self.subTest(attr):
@@ -5060,9 +5118,12 @@ class Coord26_RealOutcomes(Base):
     OK_USAGE = {"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.0123,
                 "completion_tokens_details": {"reasoning_tokens": 400}}
 
-    def _http(self, code, body: bytes, cut=False):
+    def _http(self, code, body: bytes, cut=False, headers=()):
         import email.message
         emitted = []  # what this fake provider actually emitted
+        hdrs = email.message.Message()
+        for k, v in headers:
+            hdrs[k] = v
 
         class Fp:
             def __init__(self):
@@ -5090,7 +5151,9 @@ class Coord26_RealOutcomes(Base):
             def open(self, req, timeout=None):
                 Opener.calls.append(req.full_url)
                 emitted.append(("status", code))
-                raise urllib.error.HTTPError(req.full_url, code, "err", email.message.Message(), Fp())
+                if headers:
+                    emitted.append(("headers", tuple(headers)))
+                raise urllib.error.HTTPError(req.full_url, code, "err", hdrs, Fp())
         o = Opener()
         o.calls = Opener.calls = []
         o.emitted = emitted
@@ -5244,6 +5307,18 @@ class Coord26_RealOutcomes(Base):
          lambda e: ("status", 402) in e and any(x[0] == "cut" for x in e)),
         ("402 body not JSON", lambda s: s._http(402, b"<html>payment required</html>"),
          lambda e: ("body", b"<html>payment required</html>") in e),
+        # GPT round 25 on #187, F1: a rejection is terminal only when its framing is whole and consistent, as a reply's
+        ("429 conflicting Content-Length", lambda s: s._http(429, RATE_LIMITED, headers=(
+            ("Content-Length", str(len(RATE_LIMITED))), ("Content-Length", str(len(RATE_LIMITED) + 1)))),
+         lambda e: ("status", 429) in e and any(x[0] == "headers" and len(x[1]) == 2 for x in e)),
+        ("400 Content-Length beside Transfer-Encoding", lambda s: s._http(400, BAD_REQUEST, headers=(
+            ("Content-Length", str(len(BAD_REQUEST))), ("Transfer-Encoding", "chunked"))),
+         lambda e: ("status", 400) in e and any(x[0] == "headers" and ("Transfer-Encoding", "chunked") in x[1]
+                                                for x in e)),
+        ("429 shorter than its Content-Length", lambda s: s._http(429, RATE_LIMITED, headers=(
+            ("Content-Length", str(len(RATE_LIMITED) + 7)),)),
+         lambda e: ("status", 429) in e and ("body", RATE_LIMITED) in e
+         and any(x[0] == "headers" and x[1] == (("Content-Length", str(len(RATE_LIMITED) + 7)),) for x in e)),
         ("200 body truncated", lambda s: s._raw200([json.dumps(reply()).encode()[:40]],
                                                    http.client.IncompleteRead(b"")),
          lambda e: ("raised", "IncompleteRead") in e and sum(len(x[1]) for x in e if x[0] == "bytes") == 40),
@@ -5315,14 +5390,20 @@ class Coord26_RealOutcomes(Base):
         self.assertIn("could not be published", self.out)
 
     def test_a_failed_settlement_is_resolved_never_repaired(self):
-        # the coordinator on the plan: settlement is local bookkeeping after a complete, valid reply; a ledger failure
-        # there must not pay for a second send. The outcome stays "completed" (or "length"), its cost "-" (the
-        # reservation stays at its worst case), the child exits 0 (or 7 for "length", as any cut reply), the parent
-        # reports the failure and never a success
+        # the coordinator on the plan: settlement is local bookkeeping after a complete reply; a ledger failure there
+        # must not pay for a second send. The outcome keeps the reply's class, its cost "-" (the reservation stays at
+        # its worst case), and the parent reports the failure, never a success. The child never exits with a repair
+        # exit: a class the supervisor would repair (length, unverified) exits REJECTED_FINAL instead, released but
+        # never repaired (GPT round 25 on #187, F2: "length" exited 7, a repair exit)
+        D0 = load("dispatch.py")
         for name, payload, cls, crc in (
                 ("stop", reply(), "completed", 0),
                 ("length", dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]),
-                 "length", 7)):
+                 "length", D0.REJECTED_FINAL),
+                ("content_filter", dict(reply(), choices=[{"message": {"content": "part"},
+                                                           "finish_reason": "content_filter"}]),
+                 "unverified", D0.REJECTED_FINAL),
+                ("another model", reply(model="other-model"), "unverified", D0.REJECTED_FINAL)):
             with self.subTest(name):
                 self.fresh()
                 rec = Recorder(payload=payload)
@@ -5334,6 +5415,18 @@ class Coord26_RealOutcomes(Base):
                 self.assertIn("NOT settled", self.out)
                 o = self.outcomes()
                 self.assertEqual([(x[4], x[9]) for x in o], [(cls, "-")], o)
+
+    def test_a_rate_limit_whose_settlement_failed_is_never_repaired(self):
+        # GPT round 25 on #187, F2: the one repairable rejection (429) is withheld its repair too when the spend ledger
+        # could not settle it; it stays "rejected" (released), the child exits REJECTED_FINAL, nothing is sent again
+        self.fresh()
+        opener = self._http(429, RATE_LIMITED)
+        rc, child, dec, D, OR = self.run_one(opener, prepare=lambda D, OR: setattr(OR, "settle", self._raising(
+            "settlement failure", lambda: OSError(28, "No space left on device"))))
+        self.assertFired("settlement failure")
+        self.assertEqual((child, len(opener.calls)), (D.REJECTED_FINAL, 1), self.out)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual([(x[4], x[5], x[9]) for x in self.outcomes()], [("rejected", "429", "-")])
 
     def test_the_parent_records_only_after_the_childs_completion_signal(self):
         # #185 (GPT on 31ce96a, F2), real mode too: the child writes its record, flushes it with its directory, then
