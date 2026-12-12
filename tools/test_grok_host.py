@@ -4923,9 +4923,9 @@ sys.exit(d.main(sys.argv[1:]))
             Clock.at = at  # site q32/clock owned
             args = SimpleNamespace(base_url=self.mock.url, brief=brief, policy=policy, decision=dec,
                                    ledger=self.dir / "q32-unused-ledger.txt")
-            # #187's dispatch imports the datetime module (datetime.datetime.now), not the class
-            import datetime as _dt
-            clock_module = SimpleNamespace(datetime=Clock, timezone=_dt.timezone, timedelta=_dt.timedelta)
+            # #187's dispatch imports the datetime module (datetime.datetime.now), not the class; timezone and
+            # timedelta are the module's own, imported from datetime at the top of this file
+            clock_module = SimpleNamespace(datetime=Clock, timezone=timezone, timedelta=timedelta)
             with mock.patch.object(D, "datetime", clock_module):  # site q32/datetime act
                 return D.verify(args)[2]
         brief = self.fix / "brief-general.json"
