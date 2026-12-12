@@ -2504,11 +2504,17 @@ test('GPT review of #193, round 21 (R21-1): a decision or Outcome file, or quali
   // the write's look at the path's own entry, after the write and the hold: the first lstat of the file. act runs
   // there, and an error it returns is that lstat's
   const atLook = (want, act) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === want && ++seen === 1) { const e = act(); if (e instanceof Error) throw e; } return orig(p, ...rest); }; } });
-  const cases = (file, name, unchanged) => [
-    ['removed', () => FS.rmSync(file), `cannot write ${name}; it is gone (another process removed it meanwhile), so ${unchanged}`, () => !standsAt(file)],
-    ['replaced', () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, `cannot write ${name}; another process replaced it meanwhile, so it is left as it is and ${unchanged}`, () => readFileSync(file, 'utf8') === 'theirs'],
-    ['not looked at', () => fsError('EIO'), `cannot write ${name}; whether ${name} is still the file this run created could not be checked (EIO), so it is left as it is and ${unchanged}: check it before the next run`, () => standsAt(file)]
-  ];
+  // a file not looked at is left as it is: its bytes, read at the look, are what stands after the refusal (GPT review of
+  // #193, round 22: R22-1; before, the case checked only that a file stood there, so one cut or rewritten after the look
+  // passed)
+  const cases = (file, name, unchanged) => {
+    let written = null;
+    return [
+      ['removed', () => FS.rmSync(file), `cannot write ${name}; it is gone (another process removed it meanwhile), so ${unchanged}`, () => !standsAt(file)],
+      ['replaced', () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, `cannot write ${name}; another process replaced it meanwhile, so it is left as it is and ${unchanged}`, () => readFileSync(file, 'utf8') === 'theirs'],
+      ['not looked at', () => { written = readFileSync(file); return fsError('EIO'); }, `cannot write ${name}; whether ${name} is still the file this run created could not be checked (EIO), so it is left as it is and ${unchanged}: check it before the next run`, () => standsAt(file) && written.length > 0 && readFileSync(file).equals(written)]
+    ];
+  };
   const check = (call, file, name, unchanged, record) => {
     for (const [what, act, message, left] of cases(file, name, unchanged)) {
       const bytes = readFileSync(record);
