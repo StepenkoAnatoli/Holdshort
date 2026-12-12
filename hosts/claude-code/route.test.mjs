@@ -865,12 +865,16 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
   assert.equal(readFileSync(lockFile, 'utf8'), theirs, "another run's lock is left");
   rmSync(lockFile);
   // the limit of that check (GPT review of #193, round 7: F1): node:fs has no atomic compare-and-remove, so a lock
-  // removed by hand and retaken between the holder's read of its owner id and its unlink is removed with it. Removing a
-  // lock a run still holds is unsupported, and the refusal says so; this pins the documented behaviour
+  // removed by hand and retaken between the holder's check that the path names its lock and its unlink is removed with
+  // it. Removing a lock a run still holds is unsupported, and the refusal says so; this pins the documented behaviour.
+  // The check is a look at the path's own entry (lstat), compared with the descriptor the lock was created through
+  // (GPT review of #193, round 20: R20-2; before, a read of its owner id)
   let raced = false;
-  const between = afterRead(lockFile, () => {
-    if (JSON.parse(readFileSync(lockFile, 'utf8')).owner !== 'theirs') { raced = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
-  });
+  const between = { lstatSync: (orig) => (p, ...rest) => {
+    const st = orig(p, ...rest);
+    if (!raced && String(p) === lockFile) { raced = true; rmSync(lockFile); writeFileSync(lockFile, theirs); }
+    return st;
+  } };
   withFs(between, () => status('pl-1', opts), { lockToo: true });
   assert.ok(raced);
   assert.ok(!existsSync(lockFile), 'the lock retaken in that gap is removed: the documented limit');
@@ -2436,6 +2440,63 @@ test('GPT review of #193, round 20 (R20-1): after a failure a file this run crea
     assert.ok(!existsSync(lock), `${what}: the lock is released`);
     FS.rmSync(copy, { force: true });
   }
+});
+// GPT review of #193, round 20 (R20-2), reproduced at f20ddba: the release removed the lock only when the owner id read
+// from it was this run's, so this run's own lock, truncated or rewritten in place while it ran, was left (exit 0), and
+// every later run refused. The lock's descriptor is now kept from its create to the release, and the release removes the
+// file it holds while the path names it, whatever it holds. A lock this run created and does not keep (its write failed,
+// or it was taken after the wait was over) was removed by its path too, whatever stood there (R20-1's class)
+test('GPT review of #193, round 20 (R20-2): the release removes the file this run created as its lock, whatever it holds by then; what another process put at the path is left, at the release and when the lock is not kept', () => {
+  const t = tmp();
+  run(req({ taskId: 'b20-3' }), { traceDir: t });
+  const lock = join(t, 'route.lock');
+  const other = `${JSON.stringify({ pid: 999998, command: 'dispatch', since: NOW, owner: 'theirs' })}\n`;
+  for (const [what, act] of [
+    ['truncated in place', () => FS.truncateSync(lock, 0)],
+    ['rewritten in place with a part of a lock', () => FS.writeFileSync(lock, '{"pid":')],
+    ["rewritten in place with another run's lock", () => FS.writeFileSync(lock, other)]
+  ]) {
+    // in place: the file the run created stays at the path (the same inode)
+    const inPlace = () => { const ino = FS.statSync(lock, { bigint: true }).ino; act(); assert.equal(FS.statSync(lock, { bigint: true }).ino, ino); };
+    const answer = withFs(afterRead(join(t, 'ledger.jsonl'), inPlace), () => status('b20-3', { traceDir: t, policyPath: POLICY_PATH }));
+    assert.ok(answer, `${what}: the command answers`);
+    assert.ok(!existsSync(lock), `${what}: the lock is released`);
+  }
+  // the lock's own entry cannot be looked at: it is named, and left
+  const unseen = (orig) => (p, ...rest) => { if (String(p) === lock) throw fsError('EIO'); return orig(p, ...rest); };
+  assert.throws(() => withFs({ lstatSync: unseen }, () => status('b20-3', { traceDir: t, policyPath: POLICY_PATH }), { lockToo: true }),
+    { code: 4, message: 'the command finished, but route.lock could not be checked (EIO): remove it only if no run is in progress' });
+  assert.ok(existsSync(lock), 'left');
+  FS.rmSync(lock);
+  // a lock this run created and does not keep is removed the same way (R20-1's class): one another run put at
+  // route.lock as this run's write of it failed is left
+  const firstWrite = (orig) => { let done = false; return (...args) => { if (!done) { done = true; FS.rmSync(lock); FS.writeFileSync(lock, other); throw fsError('ENOSPC'); } return orig(...args); }; };
+  assert.throws(() => withFs({ writeFileSync: firstWrite }, () => run(req({ taskId: 'b20-4' }), { traceDir: t }), { lockToo: true }), { code: 4, message: 'cannot lock the trace: route.lock (ENOSPC); nothing is read or written' });
+  assert.equal(readFileSync(lock, 'utf8'), other, "another run's lock is left");
+  FS.rmSync(lock);
+  // and one put there as this run took the lock after its wait was over
+  let tries = 0;
+  const late = (orig) => (p, ...rest) => {
+    if (basename(String(p)) === 'route.lock' && rest[0] === 'wx') {
+      tries += 1;
+      if (tries === 1) throw fsError('EEXIST');
+      const fd = orig(p, ...rest);
+      for (const end = performance.now() + 30; performance.now() < end;);
+      FS.rmSync(lock);
+      FS.writeFileSync(lock, other);
+      return fd;
+    }
+    return orig(p, ...rest);
+  };
+  const wait = Atomics.wait;
+  Atomics.wait = () => 'timed-out';
+  try {
+    assert.throws(() => withFs({ openSync: late }, () => status('b20-3', { traceDir: t, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.equal(readFileSync(lock, 'utf8'), other, "another run's lock is left");
+  FS.rmSync(lock);
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

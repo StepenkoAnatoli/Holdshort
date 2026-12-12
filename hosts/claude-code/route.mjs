@@ -831,7 +831,7 @@ const ledgerPath = (traceDir) => join(traceDir, 'ledger.jsonl');
 // read to after its last write. A run that meets it waits up to LOCK_WAIT_MS, then refuses (exit 4) and writes nothing.
 // A run killed while holding it leaves it: the next runs refuse rather than guess whether its owner is dead, and the
 // lead removes it once no run is in progress. Removing a lock a run still holds is unsupported: it lets two runs write
-// the trace (see unlock). A reader (status, the usage summary) of a trace that does not exist takes no lock and creates
+// the trace (see dropLock). A reader (status, the usage summary) of a trace that does not exist takes no lock and creates
 // nothing; a writer removes the folders the lock created when nothing was written into them. The lock holds the run's
 // pid, command, start time and an owner id (pid, time, random letters): no line of it is credential-shaped, as no line
 // of any file route.mjs writes is (second break test: H2, a field named token was). Limits: the lock is as atomic as the
@@ -856,26 +856,37 @@ function lockHolder(path) {
   }
   return 'unreadable';
 }
-// the holder removes its lock when its owner id is still in it: a lock the lead removed by hand while the run held it,
-// and another run then took, is left. That narrows the harm of removing a held lock and does not close it (GPT review
-// of #193, round 7): node:fs has no atomic compare-and-remove, so a lock removed and retaken between this read and the
-// unlink is removed too. Removing a lock a run still holds is therefore unsupported, and the refusal says so. Returns
-// null when the lock is gone, or cannot stand (as lockHolder: GPT review of #193, round 12, N2), else why it stands. A
-// lock replaced by a link that leads nowhere stands, and is named. One that is not a regular file (a FIFO, a socket, a
-// folder) is not this run's, and is left (readRegular), and so is a file that is not a lock: this run's own was written
-// whole when it was taken, so one that does not parse is another's, such as another run's lock in the instant between
-// its create and its write (fifth break test of #193: H3; before, a folder or such a file was named as this run's lock
-// that could not be removed, and the lead told to remove it)
-function unlock(path, owner) {
+// the lock this run took is removed while its path's own entry is the file the run created: the entry is compared with
+// the descriptor the lock was created through, kept open from its create to here, so the file cannot have been freed
+// and its inode number taken by another (GPT review of #193, round 20: R20-2; before, the release read the owner id in
+// the file, so this run's own lock truncated or rewritten in place while it ran was read as another's and left, and
+// every later run refused). What the lock holds does not decide: one another process put at the path (a lock the lead
+// removed by hand while the run held it, and another run then took; a folder; a link) is left, whatever it holds, and
+// so is a path that no longer leads to a folder (as lockHolder: GPT review of #193, round 12, N2). That narrows the harm
+// of removing a held lock and does not close it (GPT review of #193, round 7): node:fs has no atomic compare-and-remove,
+// so a lock removed and retaken between the check and the unlink is removed too. Removing a lock a run still holds is
+// therefore unsupported, and the refusal says so. The descriptor is closed first. Returns null when the lock is removed,
+// gone or another's, else why it may stand: { code } when its removal failed, { code, unchecked } when its entry could
+// not be looked at (then it may be another's, so it is not removed)
+function dropLock(path, fd) {
+  let at = null;
+  let unknown = null;
+  try { at = entryIs(path, fd); } catch (e) { unknown = e; }
+  shut(fd);
+  if (unknown !== null) return { code: unknown?.code ?? 'error', unchecked: true };
+  if (at !== true) return null;
   try {
-    if (JSON.parse(readRegular(path).bytes.toString('utf8'))?.owner !== owner) return null;
     unlinkSync(path);
     return null;
   } catch (e) {
-    if (e?.code === NOT_A_FILE || e?.code === 'EISDIR' || e instanceof SyntaxError) return null;
-    return ['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path) ? null : `could not be removed (${e?.code ?? 'error'})`;
+    return ['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path) ? null : { code: e?.code ?? 'error' };
   }
 }
+// a lock this run created and does not keep (its write failed, or it was taken after the wait was over): what the
+// message adds when it may stand
+const dropped = (left) => (left === null ? '' : left.unchecked
+  ? `; ${LOCK_NAME} could not be checked (${left.code}): remove it only if no run is in progress, then run the command again`
+  : `; ${LOCK_NAME} could not be removed (${left.code}): remove it, then run the command again`);
 // the folders this run made for the lock (made), removed again while empty, deepest first. Only those are removed:
 // makeTraceDir records a folder only when its own mkdirSync made it (GPT review of #193, round 10: the folders missing
 // before a recursive make included one another run made meanwhile, which was removed). One already gone is passed over,
@@ -1029,29 +1040,26 @@ function withTraceLock(dir, command, fn, { waitMs = LOCK_WAIT_MS, reader = false
     // a try that began before the deadline can end after it (the run descheduled between the check and the create: GPT
     // review of #193, round 10). A lock taken after the first try is kept only if the deadline has not passed once it is
     // taken; otherwise it is removed again, unwritten, and the run refuses as if it had not taken it
-    if (tries > 0 && clock() >= deadline) {
-      let left = '';
-      try { closeSync(fd); } catch { /* the removal is what matters */ }
-      try { unlinkSync(path); } catch (r) { left = `; ${LOCK_NAME} could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`; }
-      throw notTaken(`${late}${left}`);
-    }
+    if (tries > 0 && clock() >= deadline) throw notTaken(`${late}${dropped(dropLock(path, fd))}`);
     break;
   }
-  let failure = null;
-  try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), owner })}\n`); } catch (e) { failure = e; }
-  try { closeSync(fd); } catch (e) { failure ??= e; }
-  if (failure !== null) {
-    // the lock was created and not written: it is this run's, and one left behind is named (GPT review of #193, round 7)
-    let left = '';
-    try { unlinkSync(path); } catch (r) { left = `; ${LOCK_NAME} could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`; }
-    throw notTaken(`cannot lock the trace: ${LOCK_NAME} (${failure?.code ?? 'error'}); nothing is read or written${left}`);
+  // the lock was created and not written: it is removed again while its path names it, and one left behind is named
+  // (GPT review of #193, round 7; round 20: one another run put at the path meanwhile is left). Its descriptor is kept
+  // open until the release (dropLock)
+  try {
+    writeFileSync(fd, `${JSON.stringify({ pid: process.pid, command, since: new Date().toISOString(), owner })}\n`);
+  } catch (e) {
+    throw notTaken(`cannot lock the trace: ${LOCK_NAME} (${e?.code ?? 'error'}); nothing is read or written${dropped(dropLock(path, fd))}`);
   }
   // after the command, the lock is released and the folders made for it are removed when empty: one that holds what the
   // command wrote stays. A lock or a folder that stays for another reason is named
   const release = () => {
-    const left = unlock(path, owner);
+    const left = dropLock(path, fd);
     const stuck = removeMade(made);
-    return [left && `${LOCK_NAME} ${left}: remove it before the next run`, stuck].filter(Boolean);
+    const note = left === null ? null : left.unchecked
+      ? `${LOCK_NAME} could not be checked (${left.code}): remove it only if no run is in progress`
+      : `${LOCK_NAME} could not be removed (${left.code}): remove it before the next run`;
+    return [note, stuck].filter(Boolean);
   };
   let result;
   try {

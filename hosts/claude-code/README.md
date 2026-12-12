@@ -178,12 +178,13 @@ it). `rate` killed between writing its copy of `qualification-stats.json` and re
 and otherwise the copy stays, unread, until the lead removes it.
 Never remove `route.lock` while a run may hold it: that lets two runs write the trace. The lock holds the run's pid,
 command, start time and an owner id, no credential-shaped line, and git ignores it (`.gitignore`), so `git clean -fd`,
-`git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run removes its lock only while
-its own owner id is in it, so a lock removed by hand and taken by another run is usually left (so is anything at the path
-that is not a lock this run wrote: a folder, a FIFO, a socket, or a file that does not parse, such as another run's lock
-just created and not yet written), but `node:fs` has no atomic
-compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not be
-written or removed is named, for the lead to remove. Folders are known as this run's by path, for the same reason: one
+`git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run keeps its lock open from
+its create to its release, and removes it only while the path names the file it holds, whatever that file holds by then
+(its own lock truncated or rewritten in place is removed). A lock removed by hand and taken by another run is left, and
+so is anything else another process put at the path (a folder, a link, a FIFO, a socket, a file), but `node:fs` has no
+atomic compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not
+be written or removed is named, for the lead to remove, and one whose path could not be looked at is named, to be
+removed only if no run is in progress. Folders are known as this run's by path, for the same reason: one
 this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. A
 `ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
 it is removed only while the path names that file, and a file put at the path between that check and the removal is
