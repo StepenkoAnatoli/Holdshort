@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -543,7 +544,7 @@ class T(unittest.TestCase):
     def test_self_in_a_nested_replacement(self):
         def fake_init(self):
             self.ready = True  # EXPECT
-        with patcher.object(Clock, "__init__", fake_init):  # site fx/init act
+        with patcher.object(Clock, "__init__", fake_init):  # EXPECT  # site fx/init act
             self.assertTrue(Clock().ready)
 
     def test_a_helper_named_like_patching(self):
@@ -674,8 +675,8 @@ class T(unittest.TestCase):
         self.assertIsNotNone(m)
 
     def test_an_importer_alias(self):
-        imp = importlib.import_module
-        m = imp("unittest.mock")  # EXPECT
+        fetch = importlib.import_module
+        m = fetch("unittest.mock")  # EXPECT
         self.assertIsNotNone(m)
 
     def test_a_dynamic_key(self):
@@ -801,7 +802,7 @@ class T(unittest.TestCase):
         self.assertIsNotNone(__import__("contextlib", fromlist=["redirect_stdout"]))
         self.assertIsNotNone(importlib.util.find_spec("json"))
         self.assertIsNotNone(importlib.util.find_spec(".server", "http"))
-        self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
+        self.assertIsNotNone(pkgutil.resolve_name("json:loads"))  # EXPECT
         self.assertTrue("unittest" + ".mock" in sys.modules)  # EXPECT
 '''
 
@@ -851,6 +852,19 @@ def load_tool():
     return module
 
 
+TOKEN_REFUSED = (re.compile(r"""['"]__\w+__['"]"""), re.compile(r"^\s*\w+ = __import__\s*$"),
+                 re.compile(r"\bpkgutil\."), re.compile(r"\b(?:builtins|importlib)\.__import__\("))
+
+
+def token_marked(lines: list[str]) -> list[str]:
+    """The generated lines, each holding a form the token rule refuses marked EXPECT: a dunder string, __import__
+    bound to a name, a name of pkgutil (a module no host suite imports), an __import__ attribute called. These are
+    the forms the matrices below emit that no host suite uses (GPT on de1295d, F4, F5); the rule itself is tested on
+    TOKEN_USES and against the host suites."""
+    return [line + "  # EXPECT" if "# EXPECT" not in line and any(r.search(line.split("  #")[0])
+                                                                  for r in TOKEN_REFUSED) else line for line in lines]
+
+
 def watched_matrix(table) -> str:
     """A fixture holding, for every member of every kind: a direct call; a call through a name imported from its
     module under another name; an alias (refused where its kind refuses aliases, else followed: its call judged); the
@@ -881,7 +895,7 @@ def watched_matrix(table) -> str:
                      f"    def test_{n}_mapping(self):",
                      f"        found = vars({module})[{last!r}]  # EXPECT",
                      f"        self.assertTrue(found)", ""]
-    return "\n".join(head + body) + "\n"
+    return "\n".join(token_marked(head + body)) + "\n"
 
 
 # GPT on cc3d645, F1, exactly: the watched file's path given to the loader through a local variable, beside the
@@ -985,7 +999,7 @@ def by_keyword():
 
 
 def namespace_unpacked():
-    args = (Holder, "__dict__")
+    args = (Holder, "__dict__")  # EXPECT
     found = getattr(*args)  # EXPECT
     return found
 
@@ -1049,11 +1063,11 @@ def ordinary():
 
 
 def shadowed():
-    __file__ = "/usr/lib/python3/json/decoder.py"
+    __file__ = "/usr/lib/python3/json/decoder.py"  # EXPECT
     return importlib.util.spec_from_file_location("m", __file__)  # EXPECT
 
 
-def parameter(__file__):
+def parameter(__file__):  # EXPECT
     return importlib.util.spec_from_file_location("m", __file__)  # EXPECT
 
 
@@ -1299,7 +1313,7 @@ importlib.import_module(str(Path("sys/")))  # EXPECT
 importlib.import_module(str(Path("./sys")))  # EXPECT
 importlib.import_module(str(Path("sys//")))  # EXPECT
 importlib.import_module(str(Path("json/")))
-HERE = __file__
+HERE = __file__  # EXPECT
 importlib.util.spec_from_file_location("m", str(HERE / "x.py"))  # EXPECT
 importlib.util.spec_from_file_location("m", str(HERE.parent))  # EXPECT
 
@@ -1647,7 +1661,7 @@ def loop():
 
 def within():
     from importlib import import_module as fetch  # EXPECT
-    with open(__file__) as fetch:
+    with open(__file__) as fetch:  # EXPECT
         pass
     return fetch("json")  # EXPECT
 
@@ -1728,7 +1742,7 @@ fetch_g("json")  # EXPECT
 lam = lambda fetch_g: fetch_g("json")  # EXPECT
 
 
-def builtin_parameter(__import__):
+def builtin_parameter(__import__):  # EXPECT
     return __import__("json")  # EXPECT
 
 
@@ -1932,7 +1946,7 @@ importlib.util.spec_from_file_location("m", location="a.py")
 __import__("json", None, None, (), 0)
 __import__("json", level=0)
 importlib.machinery.SourceFileLoader("m", path="a.py")
-pkgutil.resolve_name("json:loads")
+pkgutil.resolve_name("json:loads")  # EXPECT
 getattr(Holder, "now", None)
 
 
@@ -2571,6 +2585,61 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on de1295d, F4 (first half), exactly: a function's globals read by getattr with the name as a string, and the
+# bare __builtins__ name held. The rest of the class, by the token rule (the coordinator's direction on de1295d): any
+# dunder identifier or string outside the exact positions the host suites use one (a frame's attribute by getattr,
+# __dict__, __class__, __globals__ as an attribute, __builtins__, a dunder method the host never defines, __file__
+# outside Path(), __name__ outside the main check), and any identifier or string naming a standard module the host
+# suites never import (gc, runpy, ctypes, inspect, as a string or a name) (errors); the host suites' own positions:
+# a method __init__ and __call__, Path(__file__), __name__ == "__main__", __import__ of a module they import, and
+# the names they use that happen to be module names (cmd, code) (no problem). Never run.
+TOKEN_USES = '''
+import sys
+import unittest
+from pathlib import Path
+
+
+def f():
+    pass
+
+
+held = getattr(f, "__globals__")  # EXPECT
+kept = __builtins__  # EXPECT
+frame = getattr(sys, "_getframe")  # EXPECT
+caller = getattr(frame, "f_back")  # EXPECT
+scope = getattr(frame, "f_globals")  # EXPECT
+own = f.__dict__  # EXPECT
+kind = f.__class__  # EXPECT
+named = "gc"  # EXPECT
+runner = "runpy"  # EXPECT
+inspect = 1  # EXPECT
+where = __file__  # EXPECT
+here = Path(__file__)
+cmd = ["a"]
+code = 1
+
+
+class Thing:
+    def __init__(self):
+        self.value = 1
+
+    def __call__(self):
+        return self.value
+
+    def __repr__(self):  # EXPECT
+        return "thing"
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(Thing()())
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -2654,7 +2723,7 @@ def judge_matrix(table) -> str:
                 if value == "local":
                     body.append(f"        v = {target!r}")
                 body += [f"        found = {line}{mark}", "        self.assertTrue(found)", ""]
-    return "\n".join(head + body) + "\n"
+    return "\n".join(token_marked(head + body)) + "\n"
 
 
 class Tree:
@@ -2911,7 +2980,10 @@ class CaseKeys(unittest.TestCase):
     def test_two_values_sharing_a_repr_are_an_error_never_a_key(self):
         tree = Tree({"fx_shared_repr.py": SHARED_REPR})
         self.addCleanup(tree.close)
-        p = tree.run("--jobs", "1", "--timeout", "120")
+        # a __repr__ is no host suite's dunder (GPT on de1295d, F4): proved despite it, to key its subtest
+        p = tree.run("--dev", "--jobs", "1", "--timeout", "120")
+        self.assertEqual([int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")],
+                         [at(SHARED_REPR, "def __repr__")], p.stdout)
         self.assertRegex(p.stdout, r"\terror\ta subtest whose message, params or call chain cannot be keyed: a "
                                    r"tools\.fx_shared_repr\.Same value has no canonical form", p.stdout + p.stderr)
         self.assertEqual(rows(p.stdout).get("fx/flag", ("?",))[0], "BASE-NOT-PASSING", p.stdout)
@@ -3210,9 +3282,14 @@ class Inventory(unittest.TestCase):
                     self.assertEqual(errors, [], source)
                     self.assertIn(form, used, source)
                     self.assertIn(form, tool.ACCEPTED_FORMS)
-                else:  # a global declaration is itself refused syntax now (the direction on 76088b5)
+                else:  # a global declaration is itself refused syntax now (the direction on 76088b5), and a dunder
+                    # bound (__file__ shadowed) is no host suite's position for one (GPT on de1295d, F4)
                     declared = [n for n, line in enumerate(source.split("\n"), 1) if line.strip().startswith("global ")]
-                    self.assertEqual(sorted({n for n, _ in errors}), sorted(set(loads) | set(declared)), source)
+                    bound = [n.lineno for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Name)
+                             and n.id == "__file__" and isinstance(n.ctx, ast.Store)
+                             or isinstance(n, ast.arg) and n.arg == "__file__"]
+                    self.assertEqual(sorted({n for n, _ in errors}), sorted(set(loads) | set(declared) | set(bound)),
+                                     source)
 
     def test_a_judged_call_is_resolved_only_in_module_level_or_function_body_code(self):
         tree = Tree({"fx_contexts.py": CONTEXTS})
@@ -3737,6 +3814,38 @@ class Inventory(unittest.TestCase):
         self.assertEqual(sorted(made), sorted(tool.IMPORT_ALLOWLIST))
         self.assertTrue(called)
         self.assertEqual(sorted(called - tool.IMPORTED_MODULES), [])
+
+    def test_a_dunder_or_a_module_s_name_stands_only_where_the_host_suites_put_one(self):
+        for name, text in (("fx_token_uses.py", TOKEN_USES),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_use_exactly_the_allowed_dunders_and_module_names(self):
+        """DUNDER_POSITIONS and MODULE_NAME_TOKENS are exactly the host suites' and their scripts' own (the
+        coordinator's direction on de1295d; GPT on de1295d, F4, F5)."""
+        import ast
+        tool = load_tool()
+        dunders, modules = set(), set()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for t in [tree] + [s[3] for s in tool.scripts(text, tree)]:
+                parents = tool._parents(t)
+                for node in ast.walk(t):
+                    for kind, token in tool._tokens(node):
+                        if tool._dunder(token):
+                            dunders.add((kind, token, tool.token_position(node, parents)))
+                        elif kind != "alias" and tool._module_named(token):
+                            modules.add((kind, token))
+        self.assertEqual(sorted(dunders), sorted(tool.DUNDER_POSITIONS))
+        self.assertEqual(sorted(modules), sorted(tool.MODULE_NAME_TOKENS))
+        self.assertEqual(sorted(set(sys.stdlib_module_names) - tool.STANDARD_MODULES), [])  # the running Python's
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

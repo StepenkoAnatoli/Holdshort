@@ -229,6 +229,132 @@ def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[in
     return out
 
 
+# The token rules (the coordinator's direction on de1295d; GPT on de1295d, F4, F5): a dunder identifier or string
+# only at a position the host suites use one (token_position: the parent's type and field, a call argument's callee);
+# an identifier or string naming a standard module only as the host suites name one, unless they import a module of
+# that top-level name. tools/test_fault_mutants.py checks both sets are exactly the host suites'.
+# The standard library's module names, pinned: the union of sys.stdlib_module_names on Python 3.10, 3.11 and 3.13
+# (each fixed per version, on every platform), so a token means the same on each (imp, say, left the standard library
+# in 3.12); tools/test_fault_mutants.py checks the running Python's own are all here.
+STANDARD_MODULES = frozenset({
+    '__future__', '_abc', '_aix_support', '_android_support', '_apple_support', '_ast', '_asyncio', '_bisect',
+    '_blake2', '_bootsubprocess', '_bz2', '_codecs', '_codecs_cn', '_codecs_hk', '_codecs_iso2022', '_codecs_jp',
+    '_codecs_kr', '_codecs_tw', '_collections', '_collections_abc', '_colorize', '_compat_pickle', '_compression',
+    '_contextvars', '_crypt', '_csv', '_ctypes', '_curses', '_curses_panel', '_datetime', '_dbm', '_decimal',
+    '_elementtree', '_frozen_importlib', '_frozen_importlib_external', '_functools', '_gdbm', '_hashlib', '_heapq',
+    '_imp', '_interpchannels', '_interpqueues', '_interpreters', '_io', '_ios_support', '_json', '_locale', '_lsprof',
+    '_lzma', '_markupbase', '_md5', '_msi', '_multibytecodec', '_multiprocessing', '_opcode', '_opcode_metadata',
+    '_operator', '_osx_support', '_overlapped', '_pickle', '_posixshmem', '_posixsubprocess', '_py_abc', '_pydatetime',
+    '_pydecimal', '_pyio', '_pylong', '_pyrepl', '_queue', '_random', '_scproxy', '_sha1', '_sha2', '_sha256', '_sha3',
+    '_sha512', '_signal', '_sitebuiltins', '_socket', '_sqlite3', '_sre', '_ssl', '_stat', '_statistics', '_string',
+    '_strptime', '_struct', '_suggestions', '_symtable', '_sysconfig', '_thread', '_threading_local', '_tkinter',
+    '_tokenize', '_tracemalloc', '_typing', '_uuid', '_warnings', '_weakref', '_weakrefset', '_winapi', '_wmi',
+    '_zoneinfo', 'abc', 'aifc', 'antigravity', 'argparse', 'array', 'ast', 'asynchat', 'asyncio', 'asyncore', 'atexit',
+    'audioop', 'base64', 'bdb', 'binascii', 'binhex', 'bisect', 'builtins', 'bz2', 'cProfile', 'calendar', 'cgi',
+    'cgitb', 'chunk', 'cmath', 'cmd', 'code', 'codecs', 'codeop', 'collections', 'colorsys', 'compileall',
+    'concurrent', 'configparser', 'contextlib', 'contextvars', 'copy', 'copyreg', 'crypt', 'csv', 'ctypes', 'curses',
+    'dataclasses', 'datetime', 'dbm', 'decimal', 'difflib', 'dis', 'distutils', 'doctest', 'email', 'encodings',
+    'ensurepip', 'enum', 'errno', 'faulthandler', 'fcntl', 'filecmp', 'fileinput', 'fnmatch', 'fractions', 'ftplib',
+    'functools', 'gc', 'genericpath', 'getopt', 'getpass', 'gettext', 'glob', 'graphlib', 'grp', 'gzip', 'hashlib',
+    'heapq', 'hmac', 'html', 'http', 'idlelib', 'imaplib', 'imghdr', 'imp', 'importlib', 'inspect', 'io', 'ipaddress',
+    'itertools', 'json', 'keyword', 'lib2to3', 'linecache', 'locale', 'logging', 'lzma', 'mailbox', 'mailcap',
+    'marshal', 'math', 'mimetypes', 'mmap', 'modulefinder', 'msilib', 'msvcrt', 'multiprocessing', 'netrc', 'nis',
+    'nntplib', 'nt', 'ntpath', 'nturl2path', 'numbers', 'opcode', 'operator', 'optparse', 'os', 'ossaudiodev',
+    'pathlib', 'pdb', 'pickle', 'pickletools', 'pipes', 'pkgutil', 'platform', 'plistlib', 'poplib', 'posix',
+    'posixpath', 'pprint', 'profile', 'pstats', 'pty', 'pwd', 'py_compile', 'pyclbr', 'pydoc', 'pydoc_data', 'pyexpat',
+    'queue', 'quopri', 'random', 're', 'readline', 'reprlib', 'resource', 'rlcompleter', 'runpy', 'sched', 'secrets',
+    'select', 'selectors', 'shelve', 'shlex', 'shutil', 'signal', 'site', 'smtpd', 'smtplib', 'sndhdr', 'socket',
+    'socketserver', 'spwd', 'sqlite3', 'sre_compile', 'sre_constants', 'sre_parse', 'ssl', 'stat', 'statistics',
+    'string', 'stringprep', 'struct', 'subprocess', 'sunau', 'symtable', 'sys', 'sysconfig', 'syslog', 'tabnanny',
+    'tarfile', 'telnetlib', 'tempfile', 'termios', 'textwrap', 'this', 'threading', 'time', 'timeit', 'tkinter',
+    'token', 'tokenize', 'tomllib', 'trace', 'traceback', 'tracemalloc', 'tty', 'turtle', 'turtledemo', 'types',
+    'typing', 'unicodedata', 'unittest', 'urllib', 'uu', 'uuid', 'venv', 'warnings', 'wave', 'weakref', 'webbrowser',
+    'winreg', 'winsound', 'wsgiref', 'xdrlib', 'xml', 'xmlrpc', 'zipapp', 'zipfile', 'zipimport', 'zlib', 'zoneinfo'})
+_IMPORTED_TOPS = frozenset(m.split(".")[0] for m in IMPORTED_MODULES) | frozenset(
+    form[1].split(".")[0] for form in IMPORT_ALLOWLIST if form[0] == "from")
+_PLACED = re.compile(r"__fault_mutants_placeholder_\d+__")
+DUNDER_POSITIONS = frozenset({
+    ('AsyncFunctionDef', '__call__', 'ClassDef.body'), ('Attribute', '__call__', 'Call.args of self.assertNotIn'),
+    ('Attribute', '__call__', 'Call.func'), ('Attribute', '__import__', 'Assign.value'),
+    ('Attribute', '__init__', 'Call.func'), ('Attribute', '__name__', 'Assign.value'),
+    ('Attribute', '__name__', 'BoolOp.values'), ('Attribute', '__name__', 'Compare.comparators'),
+    ('Attribute', '__name__', 'GeneratorExp.elt'), ('Attribute', '__name__', 'keyword.value'),
+    ('Attribute', '__setitem__', 'Call.func'), ('Attribute', '__wrapped__', 'Assign.targets'),
+    ('FunctionDef', '__call__', 'ClassDef.body'), ('FunctionDef', '__getattr__', 'ClassDef.body'),
+    ('FunctionDef', '__init__', 'ClassDef.body'), ('Name', '__call__', 'Assign.targets'),
+    ('Name', '__file__', 'Call.args of Path'), ('Name', '__file__', 'Call.args of os.path.abspath'),
+    ('Name', '__import__', 'Call.func'), ('Name', '__name__', 'Compare.left'),
+    ('str', '__import__', 'Call.args of mock.patch.object'), ('str', '__main__', 'Compare.comparators'),
+    ('str', '__name__', 'Call.args of (globals_ or {}).get')})
+MODULE_NAME_TOKENS = frozenset({
+    ('Attribute', 'code'), ('Attribute', 'glob'), ('Attribute', 'platform'), ('Name', 'cmd'), ('Name', 'code'),
+    ('Name', 'numbers'), ('Name', 'queue'), ('Name', 'token'), ('arg', 'cmd'), ('arg', 'code'), ('keyword', 'cmd'),
+    ('keyword', 'code'), ('keyword', 'profile'), ('str', 'abc'), ('str', 'array'), ('str', 'cmd'), ('str', 'code'),
+    ('str', 'nt'), ('str', 'profile'), ('str', 'secrets')})
+def _tokens(node: ast.AST):
+    """(kind, text) of every identifier and string a node holds itself: a name, an attribute, an import's name, a
+    keyword, a parameter, a definition's or a handler's name, a str constant."""
+    if isinstance(node, ast.Name):
+        yield "Name", node.id
+    elif isinstance(node, ast.Attribute):
+        yield "Attribute", node.attr
+    elif isinstance(node, ast.alias):
+        yield "alias", node.name
+    elif isinstance(node, ast.keyword) and node.arg:
+        yield "keyword", node.arg
+    elif isinstance(node, ast.arg):
+        yield "arg", node.arg
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield type(node).__name__, node.name
+    elif isinstance(node, ast.ExceptHandler) and node.name:
+        yield "ExceptHandler", node.name
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield "str", node.value
+
+
+def token_position(node: ast.AST, parents: dict[int, ast.AST]) -> str:
+    """Where a token's node stands: its parent's type and field, and for a call's argument the callee's text."""
+    parent = parents.get(id(node))
+    if parent is None:
+        return "Module"
+    field = next((f for f, v in ast.iter_fields(parent)
+                  if v is node or isinstance(v, list) and any(x is node for x in v)), "?")
+    where = f"{type(parent).__name__}.{field}"
+    if isinstance(parent, ast.Call) and field == "args":
+        where += f" of {ast.unparse(parent.func)}"
+    return where
+
+
+def _dunder(text: str) -> bool:
+    return len(text) > 4 and text.startswith("__") and text.endswith("__") and not _PLACED.fullmatch(text)
+
+
+def _module_named(text: str) -> str | None:
+    """The standard module a token names (itself, or the head of a dotted name), when the host suites import no
+    module of that top-level name; else None."""
+    head = text.split(".")[0]
+    if not text or not all(part.isidentifier() for part in text.split(".")) or head in _IMPORTED_TOPS:
+        return None
+    return head if head in STANDARD_MODULES else None
+
+
+def token_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
+    """Every dunder identifier or string outside DUNDER_POSITIONS, and every identifier or string naming a standard
+    module the host suites never import outside MODULE_NAME_TOKENS, as (line, problem) (the coordinator's direction
+    on de1295d; GPT on de1295d, F4, F5). An import's own names are judged by IMPORT_ALLOWLIST."""
+    out = []
+    for node in ast.walk(tree):
+        for kind, text in _tokens(node):
+            line = getattr(node, "lineno", None) or getattr(parents.get(id(node)), "lineno", 1)
+            if _dunder(text) and (kind, text, token_position(node, parents)) not in DUNDER_POSITIONS:
+                out.append((line, f"a dunder {kind} {text!r} at {token_position(node, parents)}, no position a host "
+                                  "suite uses one: the inventory does not judge it (GPT on de1295d, F4)"))
+            elif kind != "alias" and _module_named(text) and (kind, text) not in MODULE_NAME_TOKENS:
+                out.append((line, f"a {kind} {text!r} naming the module {_module_named(text)}, which no host suite "
+                                  "imports: the inventory does not judge it (GPT on de1295d, F5)"))
+    return out
+
+
 # the kinds site_nodes judges when called: a site (patch, rebind), a namespace's use (namespace, getattr), the module
 # or file a call loads (import, file-loader). A kind in the table without its judge is refused at import.
 JUDGED_KINDS = ("patch", "rebind", "namespace", "getattr", "import", "file-loader")
@@ -1340,6 +1466,9 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 elif attrs and attrs & WATCHED_KEYS:
                     errors.append((node.lineno, f"getattr of {sorted(attrs & WATCHED_KEYS)} returns a watched "
                                                 "object: the inventory cannot follow it"))
+                elif attrs and attrs & FRAME_ATTRS:  # as an attribute is (GPT on de1295d, F4)
+                    errors.append((node.lineno, f"getattr of {sorted(attrs & FRAME_ATTRS)}: a function's or a frame's "
+                                                "globals (GPT on de1295d, F4)"))
             elif kind == "namespace" and _bound(node, meaning)[1]:
                 errors.append((node.lineno, f"a namespace call whose {_bound(node, meaning)[1]}: the inventory "
                                             "cannot tell whose names it holds"))
@@ -1566,7 +1695,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"an import of {bad} under another name, or of runpy: the inventory accepts "
                                         "a watched callable or a runner only under its own name (the coordinator's "
                                         "direction on 76088b5)"))
-    return out, errors + names.errors + syntax_problems(tree, parents)
+    return out, errors + names.errors + syntax_problems(tree, parents) + token_problems(tree, parents)
 
 
 def control_sites(text: str, tree: ast.AST, rel: str | None = None,
