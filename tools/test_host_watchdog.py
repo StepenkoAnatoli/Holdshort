@@ -104,7 +104,7 @@ class Watchdog(unittest.TestCase):
             for flag in ("--calls-used=0.5", "--calls-limit=1.5"):
                 with self.subTest(flag=flag):
                     result = run_watchdog(root / "state.json", "typed", "--timeout", "10", flag,
-                        cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                        cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
                     # a usage error is invalid configuration, exit 3 (argparse's own 2 is this tool's terminal stop)
                     self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                     self.assertFalse(marker.exists())
@@ -119,7 +119,7 @@ class Watchdog(unittest.TestCase):
             for value in ("0", "-1", "nan", "inf", "-inf", "abc", ""):
                 with self.subTest(timeout=value):
                     result = run_watchdog(root / "state.json", "timeout", f"--timeout={value}",
-                                          cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                                          cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
                     self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                     self.assertIn("FAIL-CLOSED", result.stderr)
                     self.assertFalse(marker.exists(), "the command ran")
@@ -129,7 +129,7 @@ class Watchdog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             marker = root / "ran.txt"
-            ran = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+            ran = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)]
             for name, extra in (("an unknown option", ("--timeout", "10", "--no-such-option")),
                                 ("no --timeout", ()),
                                 ("a non-integer allowance", ("--timeout", "10", "--allowance", "one"))):
@@ -385,7 +385,7 @@ class Watchdog(unittest.TestCase):
             received = root / "args.json"
             result = run_watchdog(root / "state.json", "argv", "--timeout", "10",
                 cmd=[sys.executable, "-c",
-                     f"import json,sys; open({str(received)!r}, 'w').write(json.dumps(sys.argv[1:]))",
+                     "import json,sys; open(sys.argv[1], 'w').write(json.dumps(sys.argv[2:]))", str(received),
                      "--", "-literal", "--"])
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(json.loads(received.read_text()), ["--", "-literal", "--"])
@@ -445,7 +445,7 @@ class Watchdog(unittest.TestCase):
                     state = root / f"state-{child_exit}.json"
                     command = [sys.executable, "-c",
                                "import os,sys; os.write(1,b'output-\\xff-tail'); "  # no-act: the command under supervision, its output under test
-                               "os.write(2,b'error-\\xff-tail'); " + f"sys.exit({child_exit})"]  # no-act: the command under supervision, its output under test
+                               "os.write(2,b'error-\\xff-tail'); sys.exit(int(sys.argv[1]))", str(child_exit)]  # no-act: the command under supervision, its output under test
                     result = subprocess.run(
                         [sys.executable, "-X", "utf8", str(TOOL), "--task-id", "bytes",
                          "--state", str(state), "--timeout", "10", "--allowance", "0", "--", *command],
@@ -633,7 +633,7 @@ class Watchdog(unittest.TestCase):
                              "--calls-used", "4", "--calls-limit", "4",
                              "--escalation-out", str(tdp / "e1.json"),
                              cmd=[sys.executable, "-c",
-                                  f"open({str(marker)!r}, 'w').write('ran')"])
+                                  "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
             self.assertEqual(r.returncode, 2)
             self.assertFalse(marker.exists(), "ceiling must block before dispatch")
             # high-risk signal likewise
@@ -653,7 +653,7 @@ class Watchdog(unittest.TestCase):
             result = run_watchdog(root / "state.json", "manual", "--timeout", "10",
                                   "--human-requested", "--gate-raised",
                                   "--escalation-out", str(package),
-                                  cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                                  cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
             self.assertEqual(result.returncode, 2)
             self.assertFalse(marker.exists())
             doc = json.loads(package.read_text())
@@ -667,7 +667,7 @@ class Watchdog(unittest.TestCase):
             marker = root / "ran.txt"
             result = run_watchdog(root / "state.json", "invalid", "--timeout", "10",
                                   "--allowance", "2",
-                                  cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                                  cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
             self.assertEqual(result.returncode, 3)
             self.assertFalse(marker.exists())
 
@@ -680,7 +680,7 @@ class Watchdog(unittest.TestCase):
             self.assertEqual(run_watchdog(state, "bounded", "--timeout", "10", "--diff-hash", "b", cmd=fail).returncode, 2)
             marker = root / "ran.txt"
             result = run_watchdog(state, "bounded", "--timeout", "10",
-                                  cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                                  cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
             self.assertEqual(result.returncode, 2)
             self.assertFalse(marker.exists())
 
@@ -699,7 +699,7 @@ class Watchdog(unittest.TestCase):
                     self.assertTrue(before["terminal_reason"])
                     marker = root / f"{name}.txt"
                     resumed = run_watchdog(state, name, "--timeout", "10",
-                        cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+                        cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('ran')", str(marker)])
                     self.assertEqual(resumed.returncode, 2, resumed.stdout + resumed.stderr)
                     self.assertFalse(marker.exists(), "terminal stop must persist without repeating caller flags")
                     self.assertEqual(json.loads(state.read_text())["attempts"], before["attempts"])
@@ -1380,7 +1380,7 @@ class SupervisorPreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             s, marker = d / "s.json", d / "ran"
-            cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close(); import sys; sys.exit(1)"]
+            cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close(); sys.exit(1)", str(marker)]
             for limit in (32, minimum - 1):
                 with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
                     for extra in ((), ("--human-requested",)):
@@ -1422,7 +1422,7 @@ class RepairExitCode(unittest.TestCase):
     CODE = 6
 
     def exiting(self, code: int) -> list[str]:
-        return [sys.executable, "-c", f"import sys; sys.exit({code})"]
+        return [sys.executable, "-c", "import sys; sys.exit(int(sys.argv[1]))", str(code)]
 
     def state(self, path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
