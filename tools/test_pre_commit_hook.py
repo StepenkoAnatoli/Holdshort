@@ -23,13 +23,17 @@ index, and these tests pin it:
      `commit --amend` commit, not the stale index, and never sees an unstaged change; a refused
      commit leaves the index as it was; symbolic links and line endings are
      checked out as CI checks them out, whatever the user's config says; a submodule is gated
-     by the commit it records, and another one staged during the gate refuses the commit;
+     by the commit it records, and is not checked out even with submodule.recurse set, and
+     another one staged during the gate refuses the commit; replacement objects
+     (refs/replace) are not applied, so the gate sees the blobs being committed;
   5. a first commit (no HEAD) is gated the same way, in a temporary worktree on the index,
      whatever the working tree holds; content that assume-unchanged hides from `git diff` is
      gated as staged;
   6. fail-closed setup: no temporary directory, a gate missing from the commit, a commit from
-     a linked worktree or a checkout with a separate git directory (both commit), a git
-     directory named only from outside the checkout (refused before anything is made), a
+     a linked worktree or a checkout with a separate git directory (both commit), a checkout
+     whose path ends in a newline or a carriage return (commits, and the gate is told that
+     path), a git directory named only from outside the checkout (refused before anything is
+     made), a
      broken gate worktree, a worktree that cannot be removed and a temporary directory the
      hook can no longer reach (non-root only: the removal is judged by its exit status), and
      an interrupt during the gate, which leaves nothing behind. The hook runs no
@@ -44,7 +48,14 @@ index, and these tests pin it:
   8. the gate is told where the user's checkout is (--local-state-root), so the checks that
      audit local state git does not track read it there too (tools/test_run_regression.py);
   9. a sparse checkout is gated in full, files outside it included; a split index and the
-     repository's config are left as they were.
+     repository's config are left as they were;
+ 10. no variable that points git at a repository (`git rev-parse --local-env-vars`, less
+     command-line config) reaches the gate. GIT_COMMON_DIR, GIT_CONFIG, GIT_OBJECT_DIRECTORY
+     or GIT_DIR naming the user's own repository commits, or is refused by a failing gate,
+     and either way the user's config, refs and worktrees are as they were, though the gate's
+     tests set an identity in a scratch repository of their own: with GIT_COMMON_DIR or
+     GIT_CONFIG in the gate, that identity was written to the user's config. GIT_COMMON_DIR
+     naming another repository is refused before anything is made.
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -82,7 +93,7 @@ MARKER = "FAIL-" + "THE-GATE"  # content that makes the stub gate fail, wherever
 # The stub gate. It records what it saw, then fails when the control file says so or when
 # any file it can see holds MARKER. Paths are filled in per scratch repository.
 STUB_GATE = r'''
-import json, os, pathlib, signal, subprocess, sys
+import json, os, pathlib, shutil, signal, subprocess, sys
 RECORD = pathlib.Path({record!r})
 CONTROL = pathlib.Path({control!r})
 MARKER = {marker_head!r} + {marker_tail!r}  # split, so this file does not hold it
@@ -90,6 +101,10 @@ MARKER = {marker_head!r} + {marker_tail!r}  # split, so this file does not hold 
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
+# The variables that point git at a repository or a part of one, as this git lists them;
+# command-line config may pass.
+LOCATION = [v for v in git("rev-parse", "--local-env-vars").split()
+            if v not in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")]
 contents, links = {{}}, {{}}
 for p in sorted(pathlib.Path(".").rglob("*")):
     if p.parts[0] == ".git":
@@ -105,7 +120,7 @@ RECORD.write_text(json.dumps({{
     "cwd": os.getcwd(),
     "home": os.environ.get("HOME", ""),
     "argv": sys.argv[1:],
-    "git_env": sorted(k for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") if k in os.environ),
+    "git_env": sorted(k for k in LOCATION if k in os.environ),
     "head": git("rev-parse", "HEAD"),
     "tree": git("write-tree"),
     # raw: the first column of a status line can be a space
@@ -115,6 +130,19 @@ RECORD.write_text(json.dumps({{
     "links": links,
 }}), encoding="utf-8")
 mode = CONTROL.read_text(encoding="utf-8").strip() if CONTROL.exists() else "pass"
+if mode.startswith("scratch-config"):
+    # What a test of the gate does (tools/test_install_hooks.py, SetupMachineSafety): make a
+    # scratch repository of its own and set its identity there. The repository is made without
+    # the variables above, so that it is made on every Git (Git 2.43 refuses `git init` under
+    # GIT_COMMON_DIR); its identity is set with the gate's own environment, as the test sets it.
+    scratch = RECORD.parent / "gate-scratch"
+    shutil.rmtree(scratch, ignore_errors=True)
+    scratch.mkdir()
+    clean = {{k: v for k, v in os.environ.items() if k not in LOCATION}}
+    subprocess.run(["git", "init", "-q"], cwd=scratch, env=clean, check=True, capture_output=True)
+    for args in (["config", "user.name", "Scratch Test User"],
+                 ["config", "user.email", "scratch@example.invalid"]):
+        subprocess.run(["git", *args], cwd=scratch, check=True, capture_output=True)
 if mode == "stage":
     # Stage content in the user's checkout while the gate runs; the gate never sees it.
     user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
@@ -137,7 +165,8 @@ if mode == "lock-parent":
 if mode == "lock-tmpdir":
     # The TMPDIR the hook made its temporary directory in; the gate inherits it.
     pathlib.Path(os.environ["TMPDIR"]).chmod(0)
-sys.exit(1 if mode == "fail" or any(MARKER in t for t in contents.values()) else 0)
+sys.exit(1 if mode in ("fail", "scratch-config fail") or any(MARKER in t for t in contents.values())
+         else 0)
 '''
 
 
@@ -188,9 +217,9 @@ def hook_pids(leader: int) -> list:
 class Scratch:
     """A throwaway repository wired to the tracked hook, with a stub gate."""
 
-    def __init__(self, root: Path, born: bool = True):
+    def __init__(self, root: Path, born: bool = True, name: str = "repo"):
         self.root = root
-        self.repo = root / "repo"
+        self.repo = root / name
         self.tmpdir = root / "tmp"
         self.record = root / "gate-record.json"
         self.control = root / "gate-control"
@@ -225,9 +254,9 @@ class Scratch:
             self.git("commit", "-q", "--no-verify", "-m", "base")
 
     # --- plumbing -------------------------------------------------------------------
-    def git(self, *args, check=True, env=None, cwd=None):
+    def git(self, *args, check=True, env=None, cwd=None, input_text=None):
         done = subprocess.run(["git", *args], cwd=cwd or self.repo, env=env or self.env,
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, timeout=120, input=input_text)
         if check and done.returncode != 0:
             raise AssertionError(f"git {' '.join(args)} failed:\n{done.stdout}{done.stderr}")
         return done
@@ -347,11 +376,11 @@ class HookCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self._n = 0
 
-    def scratch(self, born: bool = True) -> Scratch:
+    def scratch(self, born: bool = True, name: str = "repo") -> Scratch:
         self._n += 1
         root = Path(self._tmp.name) / f"s{self._n}"
         root.mkdir()
-        return Scratch(root, born=born)
+        return Scratch(root, born=born, name=name)
 
     # --- shared assertions -----------------------------------------------------------
     def assert_dirt_untouched(self, s: Scratch, kind: str, base: Path | None = None):
@@ -747,6 +776,73 @@ class WhatTheGateSees(HookCase):
         self.assertEqual(s.out("rev-parse", ":sub"), second, "what was staged stays staged")
         self.assert_no_leftovers(s)
 
+    def test_a_registered_submodule_is_not_checked_out_with_submodule_recurse(self):
+        # A submodule added with `git submodule add`, and submodule.recurse=true in the
+        # repository's config: read-tree would try to check the submodule out in the gate's
+        # worktree, where it has no git directory, and fail. The gate's checkout holds the
+        # submodule as an empty directory, and the user's submodule is left as it was.
+        s = self.scratch()
+        lib = s.root / "lib"
+        lib.mkdir()
+        s.git("init", "-q", "-b", "main", cwd=lib)
+        s.write("lib.txt", "lib\n", base=lib)
+        s.git("add", "lib.txt", cwd=lib)
+        s.git("-c", "user.name=Lib", "-c", "user.email=lib@example.invalid",
+              "commit", "-q", "-m", "lib", cwd=lib)
+        s.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "sub")
+        s.git("commit", "-q", "--no-verify", "-m", "add the submodule")
+        s.git("config", "submodule.recurse", "true")
+        sub = s.repo / "sub"
+        sub_head, sub_status = s.out("rev-parse", "HEAD", cwd=sub), s.status(cwd=sub)
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        done = s.through_hook("commit", "-m", "x")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.parents(), [head])
+        rec = s.gate_record()
+        self.assertEqual(rec["tree"], s.out("rev-parse", "HEAD^{tree}"))
+        self.assertEqual([n for n in rec["contents"] if n.startswith("sub/")], [],
+                         "no submodule contents are checked out")
+        self.assertEqual(rec["contents"][".gitmodules"], (s.repo / ".gitmodules").read_text())
+        self.assertEqual(s.out("rev-parse", "HEAD", cwd=sub), sub_head)
+        self.assertEqual(s.status(cwd=sub), sub_status)
+        self.assertEqual((sub / "lib.txt").read_text(encoding="utf-8"), "lib\n")
+        self.assert_no_leftovers(s)
+
+    def test_replacement_objects_are_not_applied(self):
+        # refs/replace makes git read another object in a recorded one's place, and CI does
+        # not fetch it. A replacement for the blob f.txt records must not reach the gate's
+        # checkout: the gate checks the objects the commit records.
+        s = self.scratch()
+        recorded = s.out("rev-parse", "HEAD:f.txt")
+        replacement = s.git("hash-object", "-w", "--stdin", input_text=f"{MARKER}\n").stdout.strip()
+        s.git("replace", recorded, replacement)
+        self.assertIn(MARKER, s.out("cat-file", "-p", recorded), "precondition: the replacement applies")
+        s.write("g.txt", "g2\n")
+        s.git("add", "g.txt")
+        done = s.through_hook("commit", "-m", "x")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.gate_record()["contents"]["f.txt"], "1\n2\n3\n")
+        self.assert_no_leftovers(s)
+
+    def test_a_checkout_path_may_end_in_a_newline_or_a_carriage_return(self):
+        # Both are valid in a POSIX path. The hook reads every path from git whole, and the
+        # gate is told the checkout's path as it is.
+        for name in ("repo\n", "repo\r", "repo\r\n"):
+            with self.subTest(name=name):
+                s = self.scratch(name=name)
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head = s.out("rev-parse", "HEAD")
+                done = s.through_hook("commit", "-m", "x")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(s.parents(), [head])
+                self.assert_gate_saw_commit(s)
+                self.assertEqual(s.gate_record()["argv"], ["--local-state-root", str(s.repo)])
+                self.assert_no_leftovers(s)
+
+
 class FirstCommit(HookCase):
     """5. A first commit (no HEAD) is gated like any other: in a temporary worktree, on the index."""
 
@@ -938,7 +1034,7 @@ class FailClosed(HookCase):
                                       text=True, timeout=300)
                 output = done.stdout + done.stderr
                 self.assertNotEqual(done.returncode, 0, output)
-                self.assertIn("has no .git leading to its git directory", output)
+                self.assertIn("does not lead git to the repository this commit uses", output)
                 self.assertFalse(s.record.exists(), "the gate must not run")
                 self.assertEqual(read("rev-parse", "HEAD"), head)
                 self.assertEqual(read("ls-files", "-s"), staged)
@@ -1085,6 +1181,97 @@ class FailClosed(HookCase):
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
                 self.assertEqual(s.out("diff", "--cached", "--name-only"), "f.txt", "the index is kept")
                 self.assert_no_leftovers(s)
+
+
+class RepositoryEnvironment(HookCase):
+    """10. No variable that points git at a repository reaches the gate."""
+
+    def snapshot(self, s: Scratch) -> dict:
+        gitdir = s.repo / ".git"
+        return {"config": (gitdir / "config").read_bytes(),
+                "refs": s.out("for-each-ref", "--format=%(refname) %(objectname)"),
+                "worktrees": s.worktrees()}
+
+    def test_a_variable_naming_the_users_repository_does_not_reach_the_gate(self):
+        # git hands the hook the caller's environment. A variable that names the user's own
+        # repository, or a part of it, is valid for the commit; in the gate it reached a test's
+        # scratch repository, whose `git config` then wrote the user's config. The stub gate
+        # does what such a test does, and passes or fails.
+        gitdir_of = {"GIT_COMMON_DIR": "", "GIT_CONFIG": "config",
+                     "GIT_OBJECT_DIRECTORY": "objects", "GIT_DIR": ""}
+        for var, part in gitdir_of.items():
+            for gate in ("pass", "fail"):
+                with self.subTest(variable=var, gate=gate):
+                    s = self.scratch()
+                    s.write("f.txt", "1\n2-x\n3\n")
+                    s.git("add", "f.txt")
+                    head, staged, before = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s"), \
+                        self.snapshot(s)
+                    s.set_gate("scratch-config" if gate == "pass" else "scratch-config fail")
+                    s.env[var] = str(s.repo / ".git" / part) if part else str(s.repo / ".git")
+                    try:
+                        done = s.through_hook("commit", "-m", "x")
+                    finally:
+                        del s.env[var]
+                    output = done.stdout + done.stderr
+                    after = self.snapshot(s)
+                    self.assertEqual(after["config"], before["config"],
+                                     "the user's config must be left as it was")
+                    self.assertEqual(s.out("config", "user.name"), "Committer")
+                    self.assertEqual(s.gate_record()["git_env"], [],
+                                     "no repository variable may reach the gate")
+                    self.assertTrue((s.root / "gate-scratch" / ".git" / "config").is_file(),
+                                    "the gate's scratch repository has its own config:\n" + output)
+                    self.assertEqual(after["worktrees"], before["worktrees"])
+                    if gate == "pass":
+                        self.assertEqual(done.returncode, 0, output)
+                        self.assertEqual(s.parents(), [head])
+                        self.assert_gate_saw_commit(s)
+                        self.assertEqual(
+                            [r for r in after["refs"].splitlines() if not r.startswith("refs/heads/main ")],
+                            [r for r in before["refs"].splitlines() if not r.startswith("refs/heads/main ")])
+                    else:
+                        self.assertNotEqual(done.returncode, 0, output)
+                        self.assertIn("regression gate FAILED", output)
+                        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                        self.assertEqual(s.out("ls-files", "-s"), staged)
+                        self.assertEqual(after["refs"], before["refs"])
+                    self.assert_no_leftovers(s)
+
+    def test_a_common_directory_of_another_repository_refuses(self):
+        # With GIT_COMMON_DIR naming another repository, git from the checkout finds a
+        # different one than the commit uses: refused before anything is made. The other one is
+        # a clone that also runs .githooks, so that `git commit` gets as far as the hook.
+        s = self.scratch()
+        other = s.root / "other"
+        s.git("clone", "-q", "--no-local", str(s.repo), str(other), cwd=s.root)
+        # git reads config from the common directory: its identity, and the hooks to run.
+        for key, value in (("user.name", "Committer"), ("user.email", "committer@example.invalid"),
+                           ("core.hooksPath", ".githooks")):
+            s.git("config", key, value, cwd=other)
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        # git builds the commit's tree before its hooks run, from objects in the common directory
+        s.git("hash-object", "-w", "--stdin", cwd=other, input_text="1\n2-x\n3\n")
+        head, staged, before = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s"), self.snapshot(s)
+        other_config = (other / ".git" / "config").read_bytes()
+        other_refs = s.out("for-each-ref", cwd=other)
+        s.env["GIT_COMMON_DIR"] = str(other / ".git")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            del s.env["GIT_COMMON_DIR"]
+        output = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, output)
+        self.assertIn("does not lead git to the repository this commit uses", output)
+        self.assertFalse(s.record.exists(), "the gate must not run")
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertEqual(s.out("ls-files", "-s"), staged)
+        self.assertEqual(self.snapshot(s), before)
+        self.assertEqual((other / ".git" / "config").read_bytes(), other_config)
+        self.assertEqual(s.out("for-each-ref", cwd=other), other_refs)
+        self.assertFalse((other / ".git" / "worktrees").exists())
+        self.assertEqual(os.listdir(s.tmpdir), [])
 
 
 class IndexChangedDuringTheGate(HookCase):

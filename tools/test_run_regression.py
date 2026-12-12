@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for tools/run_regression.py: each check runs without the caller's `git -c` settings.
+"""Tests for tools/run_regression.py: each check runs without the caller's `git -c` settings
+or the caller's repository variables.
 
 `git -c name=value commit` puts the setting in GIT_CONFIG_PARAMETERS (newer Git can also
 use GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>). The pre-commit hook
@@ -16,6 +17,12 @@ Pins:
     GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM (the tests' own isolation);
   * a real git process given check_env() reads the repository's config, while the same
     git given the unscrubbed environment reads the injected value (so this test can fail);
+  * check_env() also drops every variable that points git at a repository or a part of one
+    (GIT_DIR, GIT_COMMON_DIR, GIT_CONFIG, GIT_OBJECT_DIRECTORY, ...), which the pre-commit
+    hook would otherwise hand the gate from the commit: the list holds every name the Git
+    running the test reads (`git rev-parse --local-env-vars`), and a scratch repository's
+    `git config`, which wrote the user's config under GIT_COMMON_DIR or GIT_CONFIG, writes its
+    own once they are dropped;
   * main() passes that environment to every check;
   * every test file that starts git drops that config itself when it loads (tools/git_env.py),
     so it is isolated when run on its own too: checked over the source of each test file, and
@@ -29,6 +36,8 @@ Pins:
     A value that is not the top of a checkout of the gate's own repository fails the gate
     before any check runs (an unrelated directory holds no state, so both copies would pass),
     and the real checkers, given the added arguments, fail on bad state in the named checkout.
+    A checkout's path is read from git whole: on POSIX, one that ends in spaces, a newline or
+    a carriage return is accepted, linked worktrees of it included.
 """
 from __future__ import annotations
 
@@ -105,6 +114,61 @@ class CheckEnv(unittest.TestCase):
             self.assertEqual(user_name(gate.check_env(leaked)), "Original Developer")
 
 
+class RepositoryVariables(unittest.TestCase):
+    """check_env() drops every variable that points git at a repository or a part of one."""
+
+    def test_they_are_dropped_and_the_rest_kept(self):
+        parent = {name: "/user/repo/.git" for name in _git_env.REPOSITORY_LOCATION}
+        parent.update(GIT_AUTHOR_NAME="kept", GIT_CONFIG_GLOBAL="/tmp/isolated-global", PATH="/usr/bin")
+        env = gate.check_env(parent)
+        for name in _git_env.REPOSITORY_LOCATION:
+            self.assertNotIn(name, env)
+        for name in ("GIT_AUTHOR_NAME", "GIT_CONFIG_GLOBAL", "PATH"):
+            self.assertEqual(env[name], parent[name])
+
+    def test_the_list_holds_every_name_this_git_reads(self):
+        listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True,
+                                text=True, check=True).stdout.split()
+        self.assertIn("GIT_COMMON_DIR", listed, "precondition: git lists its variables")
+        missing = set(listed) - {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"} - _git_env.REPOSITORY_LOCATION
+        self.assertEqual(missing, set(), "tools/git_env.py must drop every name git lists")
+
+    def test_a_scratch_repository_keeps_its_config_to_itself(self):
+        # What tools/test_install_hooks.py does in its own repository, with GIT_COMMON_DIR or
+        # GIT_CONFIG naming the user's: `git config` wrote the user's config. The scratch
+        # repository is made without the variable (Git 2.43 refuses `git init` under
+        # GIT_COMMON_DIR); its identity is set with the environment under test.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            empty = tmp / "empty-config"
+            empty.write_text("", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty))
+            user = tmp / "user"
+            user.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=user, env=base, check=True)
+            subprocess.run(["git", "config", "user.name", "Original Developer"], cwd=user, env=base,
+                           check=True)
+            config = (user / ".git" / "config").read_bytes()
+            for name, value in (("GIT_COMMON_DIR", user / ".git"),
+                                ("GIT_CONFIG", user / ".git" / "config")):
+                for scrubbed in (False, True):
+                    with self.subTest(variable=name, scrubbed=scrubbed):
+                        scratch = tmp / f"scratch-{name}-{scrubbed}"
+                        scratch.mkdir()
+                        leaked = {**base, name: str(value)}
+                        env = gate.check_env(leaked) if scrubbed else leaked
+                        subprocess.run(["git", "init", "-q"], cwd=scratch, env=base, check=True,
+                                       capture_output=True)
+                        subprocess.run(["git", "config", "user.name", "Scratch Test User"],
+                                       cwd=scratch, env=env, check=True)
+                        changed = (user / ".git" / "config").read_bytes() != config
+                        self.assertEqual(changed, not scrubbed,
+                                         "precondition: unscrubbed, git writes the user's config"
+                                         if not scrubbed else "scrubbed, it must not")
+                        (user / ".git" / "config").write_bytes(config)
+
+
 class MainUsesCheckEnv(unittest.TestCase):
     def test_every_check_gets_the_scrubbed_environment(self):
         calls = []
@@ -168,19 +232,23 @@ class LocalState(unittest.TestCase):
                      "commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
             linked = tmp / "linked"
             _git("worktree", "add", "-q", "--detach", str(linked), cwd=main)
-            # Checkouts whose paths end in spaces: git prints them whole, and only its line
-            # ending may be taken off. Not on Windows, where no path ends in a space.
+            # Checkouts whose paths end in spaces, a newline or a carriage return: git prints
+            # them whole, and only its line ending may be taken off (text mode would turn a
+            # carriage return before it into a newline). Not on Windows, where no path ends in
+            # any of them.
             spaced_accepted, spaced_refused = [], []
             if sys.platform != "win32":
-                spaced = tmp / "spaced  "
-                spaced.mkdir()
-                _git("init", "-q", cwd=spaced)
-                _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                     "commit", "-q", "--allow-empty", "-m", "base", cwd=spaced)
-                spaced_linked = tmp / "spaced linked "
-                _git("worktree", "add", "-q", "--detach", str(spaced_linked), cwd=spaced)
-                spaced_accepted = [(spaced, spaced), (spaced_linked, spaced), (spaced, spaced_linked)]
-                spaced_refused = [spaced]
+                for name in ("spaced  ", "newline\n", "return\r"):
+                    spaced = tmp / name
+                    spaced.mkdir()
+                    _git("init", "-q", cwd=spaced)
+                    _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                         "commit", "-q", "--allow-empty", "-m", "base", cwd=spaced)
+                    spaced_linked = tmp / f"{name} linked{name}"
+                    _git("worktree", "add", "-q", "--detach", str(spaced_linked), cwd=spaced)
+                    spaced_accepted += [(spaced, spaced), (spaced_linked, spaced),
+                                        (spaced, spaced_linked)]
+                    spaced_refused.append(spaced)
             # A checkout whose .git is a file naming a git directory elsewhere.
             separate = tmp / "separate"
             _git("init", "-q", f"--separate-git-dir={tmp / 'separate.git'}", str(separate), cwd=tmp)

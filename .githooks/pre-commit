@@ -19,8 +19,10 @@
 # committed (core.autocrlf, core.eol), except where the repository's
 # .gitattributes ask for a conversion, which CI makes too. A submodule is
 # recorded by the commit it points at: its directory is empty in the gate's
-# checkout, as in CI's (no submodules are fetched), and the hook's last check
-# compares that commit. Filter drivers, and attributes from outside the
+# checkout, as in CI's (no submodules are fetched), whatever submodule.recurse
+# says, and the hook's last check compares that commit. Replacement objects
+# (refs/replace, which CI does not fetch) are not applied: the gate sees the
+# objects the commit records. Filter drivers, and attributes from outside the
 # repository (core.attributesFile, .git/info/attributes), still apply, as in
 # the user's own checkout; the repository's .gitattributes name no filter.
 #
@@ -58,13 +60,24 @@
 # temporary worktree), so no personal git config reaches its tests
 # (tools/git_env.py).
 #
+# Neither the gate nor its checkout inherits any variable that points git at a
+# repository or a part of one (`git rev-parse --local-env-vars`: GIT_DIR,
+# GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG, ...): a
+# test's `git config` in its own scratch repository would otherwise write the
+# user's. Config given on git's command line is kept; the gate drops it for its
+# checks (tools/git_env.py, which drops both kinds for every check and test).
+#
 # A checkout must lead git to its repository by its .git (a directory, or a
-# file such as `git worktree add` and `git init --separate-git-dir` make). With
-# the git directory named only from outside it (GIT_DIR or --git-dir, with
-# core.worktree or --work-tree) the hook refuses the commit, as the hook before
-# it failed to commit there: the gate finds the user's repository from the
-# user's checkout (--local-state-root), and would otherwise have to trust a git
-# directory passed beside it.
+# file such as `git worktree add` and `git init --separate-git-dir` make): git
+# must find, from the checkout, the git directory and the common directory the
+# commit uses. With either named only from outside (GIT_DIR, GIT_COMMON_DIR or
+# --git-dir, with core.worktree or --work-tree) the hook refuses the commit, as
+# the hook before it failed to commit there: the gate finds the user's
+# repository from the user's checkout (--local-state-root), and would otherwise
+# have to trust a git directory passed beside it.
+#
+# Paths are read from git whole: a checkout's path may end in a newline or a
+# carriage return.
 set -u
 
 refuse() {
@@ -72,18 +85,38 @@ refuse() {
   exit 1
 }
 
+NL='
+'
+# git_path ARGS...: run `git ARGS` (which prints one path) and set GOT to that
+# path, whole. A command substitution drops every newline at the end of its
+# output, and a path may end in one: the dot keeps them, and only git's own
+# newline comes off. Fails as git fails.
+git_path() {
+  GOT="$(git "$@" && echo .)" || return 1
+  GOT="${GOT%.}"
+  GOT="${GOT%"$NL"}"
+}
+
 # Read with the environment git gave the hook, before it is cleared below.
 # The index git is committing. git may name it relative to the directory it
 # started the hook in, so it is made absolute before the hook moves.
 IDX="${GIT_INDEX_FILE:-}"
-[ -n "$IDX" ] || IDX="$(git rev-parse --git-path index)" || refuse "cannot find the index being committed"
+if [ -z "$IDX" ]; then
+  git_path rev-parse --git-path index || refuse "cannot find the index being committed"
+  IDX="$GOT"
+fi
 case "$IDX" in
   /* | [A-Za-z]:[\\/]*) ;;
   *) IDX="$PWD/$IDX" ;;
 esac
-REPO_ROOT="$(git rev-parse --show-toplevel)" || refuse "cannot find the working tree's root"
+git_path rev-parse --show-toplevel || refuse "cannot find the working tree's root"
+REPO_ROOT="$GOT"
 cd "$REPO_ROOT" || refuse "cannot enter $REPO_ROOT"
-OWN_GIT_DIR="$(git rev-parse --absolute-git-dir)" || refuse "cannot find the repository's git directory"
+git_path rev-parse --absolute-git-dir || refuse "cannot find the repository's git directory"
+OWN_GIT_DIR="$GOT"
+git_path rev-parse --path-format=absolute --git-common-dir \
+  || refuse "cannot find the repository's common git directory"
+OWN_COMMON_DIR="$GOT"
 GATE="tools/run_regression.py"
 # python3, not `python`: many distributions ship only the former, and a missing
 # interpreter must refuse the commit rather than skip the gate.
@@ -105,18 +138,35 @@ if [ "$HEAD_EXIT" -ne 0 ]; then
 fi
 
 # Neither the gate nor the gate's checkout may follow the user's repository
-# through these: GIT_INDEX_FILE would point every git command at the commit's index.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# through the variables git reads to find a repository or a part of one:
+# GIT_INDEX_FILE would point every git command at the commit's index, and
+# GIT_COMMON_DIR or GIT_CONFIG a test's `git config` at the user's config.
+# Config from git's command line stays.
+LOCAL_VARS="$(git rev-parse --local-env-vars)" || refuse "cannot list git's repository variables"
+for VAR in $LOCAL_VARS; do
+  case "$VAR" in
+    GIT_CONFIG_PARAMETERS | GIT_CONFIG_COUNT) ;;
+    *) unset "$VAR" || refuse "cannot clear $VAR" ;;
+  esac
+done
 # From here git finds the repository from the checkout, as the gate does
 # (--local-state-root): the checkout must lead to it by its .git (a directory,
 # or a file as `git worktree add` and `git init --separate-git-dir` make). A
-# git directory named only from outside (GIT_DIR or --git-dir, with
-# core.worktree or --work-tree) is refused here rather than half-way through.
-FOUND_GIT_DIR="$(git rev-parse --absolute-git-dir)" || FOUND_GIT_DIR=""
+# git or common directory named only from outside (GIT_DIR, GIT_COMMON_DIR or
+# --git-dir, with core.worktree or --work-tree) is refused here rather than
+# half-way through.
+FOUND_GIT_DIR=""
+FOUND_COMMON_DIR=""
+if git_path rev-parse --absolute-git-dir; then
+  FOUND_GIT_DIR="$GOT"
+  git_path rev-parse --path-format=absolute --git-common-dir && FOUND_COMMON_DIR="$GOT"
+fi
 [ -n "$FOUND_GIT_DIR" ] && [ "$FOUND_GIT_DIR" = "$OWN_GIT_DIR" ] \
-  || refuse "the checkout $REPO_ROOT has no .git leading to its git directory $OWN_GIT_DIR," \
-       "which was named from outside it (GIT_DIR, --git-dir or core.worktree); commit from" \
-       "a checkout whose .git leads to its repository"
+  && [ -n "$FOUND_COMMON_DIR" ] && [ "$FOUND_COMMON_DIR" = "$OWN_COMMON_DIR" ] \
+  || refuse "the checkout $REPO_ROOT does not lead git to the repository this commit uses" \
+       "(git directory $OWN_GIT_DIR, common directory $OWN_COMMON_DIR): it is named from" \
+       "outside the checkout (GIT_DIR, GIT_COMMON_DIR, --git-dir or core.worktree); commit" \
+       "with git finding it from the checkout's own .git"
 
 PARENT=""
 WT=""
@@ -207,24 +257,26 @@ WT="$PARENT/${PARENT##*/}"
 # before 2.48 refuses to read. Older Git ignores the setting.
 git -c worktree.useRelativePaths=false worktree add -q --detach --no-checkout "$WT" "$BASE" \
   || refuse "cannot add the gate's temporary worktree"
-ADMIN="$(git -C "$WT" rev-parse --absolute-git-dir)" \
-  || refuse "cannot find the gate's temporary worktree"
+git_path -C "$WT" rev-parse --absolute-git-dir || refuse "cannot find the gate's temporary worktree"
+ADMIN="$GOT"
 # read-tree below overwrites an index and its files: it must reach the new
 # worktree's, never the user's.
-WT_PREFIX="$(git -C "$WT" rev-parse --show-prefix)" || WT_PREFIX="?"
+WT_PREFIX="?"
+git_path -C "$WT" rev-parse --show-prefix && WT_PREFIX="$GOT"
 { [ -z "$WT_PREFIX" ] && [ "$ADMIN" != "$OWN_GIT_DIR" ]; } \
   || refuse "the gate's temporary worktree is not a separate worktree"
 
 # git in the gate's worktree, reading it whole. A new linked worktree can
 # inherit sparse checkout, which would leave files out of the checkout (and the
 # gate would pass without them); the sparse index and core.ignoreStat would
-# hide them from the checks below. Links and line endings as CI checks them out
-# (see the top of this file).
+# hide them from the checks below. Links and line endings as CI checks them out,
+# no submodule checked out, and no replacement object applied (see the top of
+# this file).
 wt_git() {
-  git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false -c core.ignoreStat=false \
-    -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
+  git --no-replace-objects -C "$WT" -c core.sparseCheckout=false -c index.sparse=false \
+    -c core.ignoreStat=false -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
 }
-wt_git read-tree --no-sparse-checkout --reset -u "$TREE" \
+wt_git read-tree --no-recurse-submodules --no-sparse-checkout --reset -u "$TREE" \
   || refuse "cannot check out the content being committed"
 CHECKED="$(wt_git write-tree)" && [ "$CHECKED" = "$TREE" ] \
   || refuse "the gate's checkout does not hold the content being committed"
@@ -234,8 +286,6 @@ CHECKED="$(wt_git write-tree)" && [ "$CHECKED" = "$TREE" ] \
 # The listing has one entry per line (ls-files quotes a name holding a newline),
 # and the shell matches it itself: no command that could fail to run decides it.
 LISTING="$(wt_git ls-files -t -v)" || refuse "cannot list the gate's checkout"
-NL='
-'
 case "$NL$LISTING" in
   *"$NL"[!H]* | *"$NL"H[!\ ]*)
     refuse "the gate's checkout leaves tracked files out (sparse checkout or skipped entries)" ;;
@@ -268,7 +318,7 @@ fi
 # Intent-to-add entries are left out, as `git write-tree` and `git commit` leave
 # them out; submodule commits are compared whatever the config says.
 DIFF_EXIT=0
-GIT_INDEX_FILE="$IDX" git diff-index --cached --quiet --ignore-submodules=none \
+GIT_INDEX_FILE="$IDX" git --no-replace-objects diff-index --cached --quiet --ignore-submodules=none \
   --ita-invisible-in-index "$TREE" -- || DIFF_EXIT=$?
 if [ "$DIFF_EXIT" -eq 1 ]; then
   refuse "the index changed while the gate ran: the gate checked tree ${TREE:0:12}," \

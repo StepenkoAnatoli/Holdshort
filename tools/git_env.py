@@ -1,6 +1,6 @@
-"""Keep the developer's own git config out of the gate and its tests.
+"""Keep the developer's own git config, and the caller's repository, out of the gate and its tests.
 
-Two kinds of config would otherwise reach a test's git processes:
+Three things would otherwise reach a test's git processes:
 
 * Config given on a git command line. `git -c name=value <command>` puts the setting in
   GIT_CONFIG_PARAMETERS (newer Git can also use GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n>
@@ -12,10 +12,16 @@ Two kinds of config would otherwise reach a test's git processes:
   sets HOME to the repository, so the gate never reads it there; a test run on its own
   would. System config (/etc/gitconfig, or Git for Windows' own) is read under the hook
   too, so it is kept.
+* The caller's repository: the variables that point git at a repository or a part of one
+  (`git rev-parse --local-env-vars`, less the command-line config above): GIT_DIR,
+  GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG and the rest. With
+  GIT_COMMON_DIR or GIT_CONFIG naming the user's repository, a test's `git config` in its own
+  scratch repository wrote the user's config. The pre-commit hook clears them before the
+  gate; a gate or test started by hand with one set would still follow it.
 
-tools/run_regression.py runs each check with without_command_line_config(). Each test
-that starts git calls isolate_git_config() when it loads, so it sees the config it would
-see under the hook when run on its own too. tools/test_run_regression.py checks that every
+tools/run_regression.py runs each check with isolated_env(). Each test that starts git
+calls isolate_git_config() when it loads, so it sees the config it would see under the hook
+when run on its own too. tools/test_run_regression.py checks that every
 such test does. A test that sets GIT_CONFIG_GLOBAL in a child's environment still gets the
 file it names.
 
@@ -31,17 +37,32 @@ import re
 import tempfile
 
 COMMAND_LINE_CONFIG = re.compile(r"GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)")
+# `git rev-parse --local-env-vars` less GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT;
+# tools/test_run_regression.py checks that the Git it runs with lists no other. The
+# pre-commit hook asks git itself.
+REPOSITORY_LOCATION = frozenset({
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_DIR",
+    "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+})
 
 
-def without_command_line_config(environ=None) -> dict:
-    """A copy of `environ` (default os.environ) without command-line git config."""
+def _callers(name: str) -> bool:
+    return bool(COMMAND_LINE_CONFIG.fullmatch(name)) or name in REPOSITORY_LOCATION
+
+
+def isolated_env(environ=None) -> dict:
+    """A copy of `environ` (default os.environ) without command-line git config and without
+    the variables that point git at a repository."""
     environ = os.environ if environ is None else environ
-    return {k: v for k, v in environ.items() if not COMMAND_LINE_CONFIG.fullmatch(k)}
+    return {k: v for k, v in environ.items() if not _callers(k)}
 
 
 def isolate_git_config() -> None:
-    """Make this process's git children read neither command-line nor personal config."""
-    for name in [k for k in os.environ if COMMAND_LINE_CONFIG.fullmatch(k)]:
+    """Make this process's git children read neither command-line nor personal config, and
+    find their repositories themselves."""
+    for name in [k for k in os.environ if _callers(k)]:
         del os.environ[name]
     os.environ["GIT_CONFIG_GLOBAL"] = _empty_config()
 

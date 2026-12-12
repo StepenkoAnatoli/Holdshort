@@ -97,6 +97,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -202,18 +203,19 @@ LOCAL_STATE_ARGS = {
 def _git_path(cwd: Path, *args: str) -> Path | None:
     """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there.
 
-    Git finds the repository from `cwd` alone: a GIT_DIR from the caller would name the same
-    repository for any directory. Only git's own line ending is taken off the output: a path
-    may end in spaces."""
-    env = {k: v for k, v in check_env().items()
-           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+    Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
+    rest): a GIT_DIR from the caller would name the same repository for any directory. The
+    output is read as bytes, and only git's own line ending comes off: a path may end in
+    spaces, a newline or a carriage return, which text mode would turn into a newline."""
     try:
         done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
-                              capture_output=True, text=True, env=env, timeout=60)
+                              capture_output=True, env=check_env(), timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
-    out = done.stdout[:-1] if done.stdout.endswith("\n") else done.stdout
-    return Path(out).resolve() if done.returncode == 0 and out else None
+    out = done.stdout[:-1] if done.stdout.endswith(b"\n") else done.stdout
+    if sys.platform == "win32" and out.endswith(b"\r"):
+        out = out[:-1]  # no Windows path ends in a carriage return
+    return Path(os.fsdecode(out)).resolve() if done.returncode == 0 and out else None
 
 
 def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
@@ -249,15 +251,17 @@ def commands(root: Path | None = None) -> list:
     return out
 
 
-# Each check runs without config given on a git command line; see tools/git_env.py.
+# Each check runs without config given on a git command line, and finds its repository
+# itself; see tools/git_env.py.
 _spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
 git_env = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(git_env)
 
 
 def check_env(environ=None) -> dict:
-    """The environment each check runs in: the caller's, minus command-line git config."""
-    return git_env.without_command_line_config(environ)
+    """The environment each check runs in: the caller's, minus command-line git config and
+    the variables that point git at a repository (see tools/git_env.py)."""
+    return git_env.isolated_env(environ)
 
 
 def main(argv=()) -> int:
