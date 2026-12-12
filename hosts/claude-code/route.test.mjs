@@ -2634,6 +2634,45 @@ test('sixth break test of #193 (H2): after any failed append the decision or Out
     { code: 4, message: `cannot append to ledger.jsonl (ENOSPC); ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run; outcome b6-5-3.json ${gone}` });
   assert.ok(!existsSync(oFile));
 });
+// sixth break test of #193 (at 7895a9f), H4, reproduced there: no test reached the copy's look before or after its
+// rename failing, or a lock not kept whose look failed, so a regression that renamed or removed the copy whatever stood
+// there, or left such a lock unnamed, passed every test
+test('sixth break test of #193 (H4): a copy of qualification-stats.json whose look fails, before its rename or after a failed one, is left and named, and so is a lock not kept whose look fails', () => {
+  const t = tmp();
+  run(req({ taskId: 'b6-6' }), { traceDir: t });
+  rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  const stats = join(t, 'qualification-stats.json');
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const copy = join(t, tmpName);
+  const lock = join(t, 'route.lock');
+  // the copy's lstats: the write's look, then the look before the rename, then the one after a failed rename
+  const nthLook = (n) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === copy && ++seen === n) throw fsError('EIO'); return orig(p, ...rest); }; } });
+  const unchecked = `whether ${tmpName} is still the copy this run wrote could not be checked (EIO), so it is left as it is`;
+  const before = readFileSync(stats);
+  let renamed = 0;
+  const renames = { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) renamed += 1; return orig(from, ...rest); } };
+  assert.throws(() => withFs({ ...nthLook(2), ...renames }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+    { code: 4, message: `cannot replace qualification-stats.json: ${unchecked}, and qualification-stats.json is as it was` });
+  assert.equal(renamed, 0, 'before the rename: not renamed');
+  assert.ok(readFileSync(stats).equals(before) && existsSync(copy) && !existsSync(lock), 'before the rename: the stats as they were, the copy left, the lock released');
+  FS.rmSync(copy);
+  const failedRename = { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) throw fsError('EIO'); return orig(from, ...rest); } };
+  let removals = 0;
+  const unlinks = { unlinkSync: (orig) => (p, ...rest) => { if (String(p) === copy) removals += 1; return orig(p, ...rest); } };
+  assert.throws(() => withFs({ ...nthLook(3), ...failedRename, ...unlinks }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+    { code: 4, message: `cannot replace qualification-stats.json (EIO); it is as it was, and ${unchecked}` });
+  assert.equal(removals, 0, 'after a failed rename: not removed');
+  assert.ok(readFileSync(stats).equals(before) && existsSync(copy) && !existsSync(lock), 'after a failed rename: the stats as they were, the copy left, the lock released');
+  FS.rmSync(copy);
+  // a lock this run created and does not keep (its write failed) whose look fails: named, to be removed only if no run
+  // is in progress, and left
+  const firstWrite = (orig) => { let done = false; return (...args) => { if (!done) { done = true; throw fsError('ENOSPC'); } return orig(...args); }; };
+  const unseen = (orig) => (p, ...rest) => { if (String(p) === lock) throw fsError('EIO'); return orig(p, ...rest); };
+  assert.throws(() => withFs({ writeFileSync: firstWrite, lstatSync: unseen }, () => run(req({ taskId: 'b6-7' }), { traceDir: t }), { lockToo: true }),
+    { code: 4, message: 'cannot lock the trace: route.lock (ENOSPC); nothing is read or written; route.lock could not be checked (EIO): remove it only if no run is in progress, then run the command again' });
+  assert.ok(existsSync(lock), 'the lock is left');
+  FS.rmSync(lock);
+});
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
