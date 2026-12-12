@@ -1540,9 +1540,19 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"{ast.unparse(node)[:40]}: the inventory accepts neither globals() nor "
                                         "locals(), in any form (the coordinator's direction on 76088b5)"))
             continue
-        if (isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, (ast.Store, ast.Del))
-                or isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_MUTATORS
+        if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, (ast.Store, ast.Del)):
+            if isinstance(parents.get(id(parent)), ast.AugAssign):  # read, then set (GPT on de1295d, F4)
+                both = ast.unparse(parents[id(parent)])[:60]
+                errors.append((node.lineno, f"a namespace item read and set back ({both}): the inventory accepts an "
+                                            "item only set or deleted (GPT on de1295d, F4)"))
+            continue  # a site, marked and judged above
+        if (isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_MUTATORS
                 and isinstance(parents.get(id(parent)), ast.Call) and parents[id(parent)].func is parent):
+            call = parents[id(parent)]
+            if not isinstance(parents.get(id(call)), ast.Expr):  # its result discarded, never a value (GPT on
+                errors.append((node.lineno, f"a namespace mutator's result kept or used ({ast.unparse(call)[:60]}): "
+                                            "the inventory accepts a mutator only called as a statement (GPT on "
+                                            "de1295d, F4)"))  # de1295d, F4; the coordinator's direction)
             continue  # a site, marked and judged above
         if _class_keys(node, parent, names):
             continue

@@ -2640,6 +2640,39 @@ if __name__ == "__main__":
 '''
 
 
+# GPT on de1295d, F4 (second half), exactly: a marked mutator site on an ordinary object's namespace whose result is
+# kept. The rest of the class, by the coordinator's direction on de1295d (a marked mutator site's result may only be
+# discarded): pop, setdefault and popitem results kept, passed on, tested or returned, and an item read and set back by
+# an augmented assignment (errors); each mutator called as a statement, an item set and deleted (no problem). Never
+# run.
+MUTATOR_RESULTS = '''
+import unittest
+
+
+class Holder:
+    def __init__(self):
+        self.value = 1
+
+
+def sample():
+    c = Holder()
+    vars(c).pop("value", None)  # site sample/pop owned
+    vars(c)["value"] = 1  # site sample/set owned
+    del vars(c)["value"]  # site sample/del owned
+    vars(c).update(value=1)  # site sample/update owned
+    held = vars(c).pop("value", None)  # EXPECT  # site sample/held owned
+    kept = [vars(c).setdefault("value", 1)]  # EXPECT  # site sample/kept owned
+    tested = vars(c).popitem() or None  # EXPECT  # site sample/tested owned
+    vars(c)["value"] += 1  # EXPECT  # site sample/augmented owned
+    return held, kept, tested, vars(c).pop("value", None)  # EXPECT  # site sample/returned owned
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -3846,6 +3879,17 @@ class Inventory(unittest.TestCase):
         self.assertEqual(sorted(dunders), sorted(tool.DUNDER_POSITIONS))
         self.assertEqual(sorted(modules), sorted(tool.MODULE_NAME_TOKENS))
         self.assertEqual(sorted(set(sys.stdlib_module_names) - tool.STANDARD_MODULES), [])  # the running Python's
+
+    def test_a_namespace_mutator_s_result_is_only_discarded(self):
+        for name, text in (("fx_mutator_results.py", MUTATOR_RESULTS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
