@@ -138,7 +138,8 @@ it held and the path still names it, or, for a file this run created, when nothi
 decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
 command can run again (if the removal fails too, the message names the file to remove). It is removed only while its path
 names the file this run wrote, held open until then: one another process removed meanwhile is said to be gone, and one
-it put at the path is left as it is, and the message says so. When the whole line was written
+it put at the path is left as it is, and the message says so; a file put at the path between that look and the removal
+is removed too (`node:fs` has no remove-only-if-it-is-this-one, as for the lock below). When the whole line was written
 and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the path no
 longer names the file appended to (another process removed or replaced it meanwhile), what stands there is left as it is,
 and the message says so. An append that succeeds is checked once its line is written, before the file is closed: if the
@@ -154,14 +155,18 @@ written whole or not at all: a decision or Outcome file whose own write or close
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 leaves it as it was. A file this run created is removed after such a failure only while its path names it, looked at
 while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
-and one whose path cannot be looked at is left and named. The same look decides a write that succeeded: a decision or
+and one whose path cannot be looked at is left and named; one put at the path between that look and the removal is
+removed too. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats as they were), left as it is or said to be gone. The look is made once, before
 the ledger line is appended: a file removed or replaced after it is recorded all the same, as after any later change to
 the trace (a later dispatch refuses a decision file that is missing, and a later decide one that does not parse). The copy of `qualification-stats.json` is held open from its
 write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
-put there is left as it is, and the stats are as they were. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
+put there is left as it is, and the stats are as they were. A file put at the copy's path between that look and the
+rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
+is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
+do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
 be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. One exception: a
 `decisions` in the trace that is a file, not a folder, is an unexpected error (exit 1, its path redacted) for `decide`
 and `rate`, which list it before anything is written. The lock makes a missing trace folder
