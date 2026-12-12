@@ -1504,7 +1504,9 @@ function replaceWhole(path, text) {
 // when the ledger was read back as it was (GPT review of #193, round 9: a whole line that could not be cut off left a
 // record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
 // is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
-// who removes it only if no whole line of the ledger records it
+// who removes it only if no whole line of the ledger records it. Whatever the append left, the file is looked at first:
+// one another process removed is said to be gone, one it put at the path is left as it is and not named for removal, and
+// one whose path cannot be looked at is left, to be checked (sixth break test of #193: H2)
 function writeRecorded(name, path, text, traceDir, line, read) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1516,17 +1518,22 @@ function writeRecorded(name, path, text, traceDir, line, read) {
     appendLine(traceDir, line, read);
   } catch (e) {
     const failed = e instanceof RouterError ? e.message : `cannot append to ledger.jsonl (${e?.code ?? 'error'})`;
-    if (e?.left === 'whole') throw new RouterError(4, `${failed}; ${name} is kept with it`);
-    if (e?.left !== 'restored') throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
+    const restored = e?.left === 'restored';
+    const whole = e?.left === 'whole';
+    // looked at through held whatever the append left, before anything is said of the file (sixth break test of #193: H2;
+    // before, only after a restored append: after any other, a file another process removed was said to be kept, and one
+    // it put at the path was named for the lead to remove, as was one whose look failed after a restored append)
     let at;
     try {
       at = entryIs(path, held);
     } catch (r) {
-      throw new RouterError(4, `${failed}; ${name} could not be checked (${r?.code ?? 'error'}), so it is kept: remove it only if no whole line of ledger.jsonl records it`);
+      throw new RouterError(4, `${failed}; whether ${name} is still the file this run wrote could not be checked (${r?.code ?? 'error'}), so it is left as it is${restored ? ' and nothing is recorded' : ''}: check it before the next run`);
     }
     // removed only while the path names it (GPT review of #193, round 20: R20-3; a file already gone was looked for again)
-    if (at === null) throw new RouterError(4, `${failed}; ${name} is gone (another process removed it meanwhile), so nothing is recorded`);
-    if (at === false) throw new RouterError(4, `${failed}; ${name} is not the file this run wrote (another process put it there meanwhile), so it is left as it is and nothing is recorded`);
+    if (at === null) throw new RouterError(4, `${failed}; ${name} is gone (another process removed it meanwhile)${restored ? ', so nothing is recorded' : whole ? ', so the line stands without it' : ''}`);
+    if (at === false) throw new RouterError(4, `${failed}; ${name} is not the file this run wrote (another process put it there meanwhile), so it is left as it is${restored ? ' and nothing is recorded' : whole ? ', and the line stands without the file this run wrote' : ''}`);
+    if (whole) throw new RouterError(4, `${failed}; ${name} is kept with it`);
+    if (!restored) throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
     try {
       unlinkSync(path);
     } catch (r) {

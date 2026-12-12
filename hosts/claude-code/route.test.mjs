@@ -2567,6 +2567,73 @@ test('GPT review of #193, round 21 (R21-2): onClock leaves Atomics.wait and perf
   assert.ok(!Object.prototype.hasOwnProperty.call(performance, 'now'));
   assert.equal(ran, false);
 });
+// sixth break test of #193 (at 7895a9f), H2, reproduced there: after an append that was not restored (the ledger
+// replaced, not restored, read back as uncertain, or holding the whole line), the decision or Outcome file was said to be
+// kept without being looked at: one another process removed was called kept, and one it put at the path was named for
+// the lead to remove. A restored append whose look could not be made named the file for removal too. The file is now
+// looked at through the descriptor held from its write whatever the append left
+test('sixth break test of #193 (H2): after any failed append the decision or Outcome file is looked at before the message speaks of it: one another process removed is gone, one it put at the path is left and not named for removal, one that cannot be looked at is left, to be checked', () => {
+  const notOurs = 'is not the file this run wrote (another process put it there meanwhile), so it is left as it is';
+  const gone = 'is gone (another process removed it meanwhile)';
+  const unchecked = (name) => `whether ${name} is still the file this run wrote could not be checked (EIO), so it is left as it is`;
+  // the second lstat of the file is the look after the append (the first is the write's own)
+  const secondLook = (file) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === file && ++seen === 2) throw fsError('EIO'); return orig(p, ...rest); }; } });
+  // not restored: this run's new ledger replaced by another's empty one as the append fails (as rr-1), the decision file
+  // removed, replaced or not looked at meanwhile
+  const replacedLedger = 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run';
+  for (const [what, act, extra, tail, left] of [
+    ['removed', (file) => FS.rmSync(file), () => ({}), (name) => `${name} ${gone}`, (file) => !existsSync(file)],
+    ['replaced', (file) => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, () => ({}), (name) => `${name} ${notOurs}`, (file) => readFileSync(file, 'utf8') === 'theirs'],
+    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, (file) => existsSync(file)]
+  ]) {
+    const fresh = join(tmp(), 'fresh');
+    const ledger = join(fresh, 'ledger.jsonl');
+    const file = join(fresh, 'decisions', 'b6-1-1.json');
+    const theirs = () => () => { FS.rmSync(ledger, { force: true }); FS.writeFileSync(ledger, ''); act(file); throw fsError('ENOSPC'); };
+    assert.throws(() => withFs({ appendFileSync: theirs, ...extra(file) }, () => run(req({ taskId: 'b6-1' }), { traceDir: fresh })),
+      { code: 4, message: `${replacedLedger}; ${tail('decision file b6-1-1.json')}` }, `not restored, ${what}`);
+    assert.ok(left(file), `not restored, ${what}: what stands at the path`);
+    assert.equal(readFileSync(ledger, 'utf8'), '', `not restored, ${what}: the other process's ledger is left`);
+  }
+  // the whole line written and the cut failing (as bt-8): the line stands, and the file is looked at too
+  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, so it stands';
+  for (const [what, act, extra, tail, left] of [
+    ['removed', (file) => FS.rmSync(file), () => ({}), (name) => `${name} ${gone}, so the line stands without it`, (file) => !existsSync(file)],
+    ['replaced', (file) => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, () => ({}), (name) => `${name} ${notOurs}, and the line stands without the file this run wrote`, (file) => readFileSync(file, 'utf8') === 'theirs'],
+    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, (file) => existsSync(file)]
+  ]) {
+    const t = tmp();
+    run(req({ taskId: 'b6-2' }), { traceDir: t });
+    const file = join(t, 'decisions', 'b6-2-2.json');
+    const whole = (orig) => (p, text) => { orig(p, text); act(file); throw fsError('EIO'); };
+    assert.throws(() => withFs({ appendFileSync: whole, ftruncateSync: failing('EPERM'), ...extra(file) }, () => run(req({ taskId: 'b6-2', now: '2026-10-17T19:30:00Z' }), { traceDir: t })),
+      { code: 4, message: `${wholeLine}; ${tail('decision file b6-2-2.json')}` }, `whole, ${what}`);
+    assert.ok(left(file), `whole, ${what}: what stands at the path`);
+    assert.deepEqual(readLedger(t).map((r) => r.seq), [1, 2], `whole, ${what}: the line stands`);
+  }
+  // restored (the ledger replaced with the same bytes, so nothing was appended): a file whose look cannot be made is left,
+  // to be checked, not named for removal (before, 'so it is kept: remove it only if no whole line of ledger.jsonl
+  // records it', and no line records it)
+  const refusal = 'cannot append to ledger.jsonl: it is not what this run read (another process created, changed or replaced it meanwhile), so nothing was appended, and it was left as it is: check it, then run the command again';
+  const t = tmp();
+  run(req({ taskId: 'b6-3' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  const replaced = () => { FS.writeFileSync(`${ledger}.new`, FS.readFileSync(ledger)); FS.renameSync(`${ledger}.new`, ledger); };
+  const file = join(t, 'decisions', 'b6-4-1.json');
+  assert.throws(() => withFs({ ...atAppend(t, replaced), ...secondLook(file) }, () => run(req({ taskId: 'b6-4' }), { traceDir: t })),
+    { code: 4, message: `${refusal}; ${unchecked('decision file b6-4-1.json')} and nothing is recorded: check it before the next run` });
+  assert.ok(existsSync(file), 'restored, not looked at: the file is left');
+  // an Outcome file the same way: the append not restored, the file removed meanwhile
+  const o = tmp();
+  const kept = run(req({ taskId: 'b6-5' }), { traceDir: o });
+  dispatch('b6-5', 'cc-opus-high', API(o));
+  const oLedger = join(o, 'ledger.jsonl');
+  const oFile = join(o, 'outcomes', 'b6-5-3.json');
+  const swap = () => () => { FS.rmSync(oLedger); FS.writeFileSync(oLedger, 'theirs\n'); FS.rmSync(oFile); throw fsError('ENOSPC'); };
+  assert.throws(() => withFs({ appendFileSync: swap }, () => recordOutcome(outcome({ 'task-id': 'b6-5', 'original-brief-fingerprint': kept.briefFingerprint }), { traceDir: o, policyPath: POLICY_PATH, now: NOW })),
+    { code: 4, message: `cannot append to ledger.jsonl (ENOSPC); ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run; outcome b6-5-3.json ${gone}` });
+  assert.ok(!existsSync(oFile));
+});
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock

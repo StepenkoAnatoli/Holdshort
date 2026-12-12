@@ -146,7 +146,10 @@ path no longer leads to that file (a link to it still does), or that cannot be r
 the line stands in the file it was written to, which is left as it is. The check is made once; a change after it comes after the record,
 as any later change to the trace does. When the file could not be restored, read back or closed, the message says so. In
 each of these cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
-all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. A file is
+all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. Whatever the
+append left, the decision or Outcome file is looked at through the descriptor held from its write before the message
+speaks of it: one another process removed meanwhile is said to be gone, one it put at the path is left as it is and not
+named for removal, and one whose path cannot be looked at is left, to be checked before the next run. A file is
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 leaves it as it was. A file this run created is removed after such a failure only while its path names it, looked at
