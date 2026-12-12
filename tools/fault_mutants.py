@@ -46,6 +46,7 @@ import concurrent.futures
 import contextlib
 import functools
 import inspect
+import io
 import json
 import os
 import posixpath
@@ -55,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tokenize
 import traceback
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -272,7 +274,6 @@ STANDARD_MODULES = frozenset({
     'winreg', 'winsound', 'wsgiref', 'xdrlib', 'xml', 'xmlrpc', 'zipapp', 'zipfile', 'zipimport', 'zlib', 'zoneinfo'})
 _IMPORTED_TOPS = frozenset(m.split(".")[0] for m in IMPORTED_MODULES) | frozenset(
     form[1].split(".")[0] for form in IMPORT_ALLOWLIST if form[0] == "from")
-_PLACED = re.compile(r"__fault_mutants_placeholder_\d+__")
 DUNDER_POSITIONS = frozenset({
     ('AsyncFunctionDef', '__call__', 'ClassDef.body'), ('Attribute', '__call__', 'Call.args of self.assertNotIn'),
     ('Attribute', '__call__', 'Call.func'), ('Attribute', '__import__', 'Assign.value'),
@@ -326,7 +327,7 @@ def token_position(node: ast.AST, parents: dict[int, ast.AST]) -> str:
 
 
 def _dunder(text: str) -> bool:
-    return len(text) > 4 and text.startswith("__") and text.endswith("__") and not _PLACED.fullmatch(text)
+    return len(text) > 4 and text.startswith("__") and text.endswith("__")
 
 
 def _module_named(text: str) -> str | None:
@@ -412,34 +413,53 @@ RUNNERS = {"exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtin
 _TRIPLE = re.compile(r"""^[rRbBuUfF]{0,2}(\"\"\"|\'\'\')""")
 
 
-def _literal(expr: ast.AST | None, tree: ast.AST):
-    """(code, placeholder nodes) of a str literal: a constant, an f-string (each field a placeholder), a "+" of them,
-    or a module-level name bound once, by a plain assignment, to one; else None."""
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return expr.value, []
-    if isinstance(expr, ast.JoinedStr):
-        parts, held = [], []
-        for v in expr.values:
-            if isinstance(v, ast.Constant):
-                parts.append(v.value)
-            else:
-                parts.append(repr(PLACEHOLDER % len(held)))
-                held.append(v)
-        return "".join(parts), held
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        left, right = _literal(expr.left, tree), _literal(expr.right, tree)
-        if left is None or right is None:
+def _sentinel(salt: int, k: int) -> str:
+    """The k-th f-string field's stand-in in a file's scripts: no identifier, no dunder, no module's name, and (by
+    the file's salt) no text the file holds, written or decoded (GPT on de1295d, F7)."""
+    return f"fault-mutants-field:{salt}:{k}"
+
+
+def _salt(text: str, tree: ast.AST) -> int:
+    """The least salt whose sentinels' prefix occurs neither in the file's text nor in any string it decodes."""
+    held = [text] + [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    salt = 0
+    while any(_sentinel(salt, "") in h for h in held):
+        salt += 1
+    return salt
+
+
+def _literal(expr: ast.AST | None, tree: ast.AST, salt: int = 0):
+    """(code, placeholder nodes) of a str literal: a constant, an f-string (the k-th field anywhere in it replaced
+    by the string _sentinel(salt, k)), a "+" of them, or a module-level name bound once, by a plain assignment, to
+    one; else None."""
+    held = []
+
+    def walk(e, depth):
+        if depth > 32:
             return None
-        shift = len(left[1])  # the right side's placeholders are numbered after the left side's
-        code = re.sub(r"__fault_mutants_placeholder_(\d+)__",
-                      lambda m: PLACEHOLDER % (int(m.group(1)) + shift), right[0])
-        return left[0] + code, left[1] + right[1]
-    if isinstance(expr, ast.Name):
-        bound = _bindings(tree, expr.id)
-        if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, expr.id, whole=True)[1:]
-                and isinstance(getattr(bound[0], "fm_parent", None), ast.Assign)):
-            return _literal(bound[0].fm_parent.value, tree)
-    return None
+        if isinstance(e, ast.Constant) and isinstance(e.value, str):
+            return e.value
+        if isinstance(e, ast.JoinedStr):
+            parts = []
+            for v in e.values:
+                if isinstance(v, ast.Constant):
+                    parts.append(v.value)
+                else:
+                    parts.append(repr(_sentinel(salt, len(held))))
+                    held.append(v)
+            return "".join(parts)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+            left = walk(e.left, depth + 1)
+            right = None if left is None else walk(e.right, depth + 1)
+            return None if right is None else left + right
+        if isinstance(e, ast.Name):
+            bound = _bindings(tree, e.id)
+            if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, e.id, whole=True)[1:]
+                    and isinstance(getattr(bound[0], "fm_parent", None), ast.Assign)):
+                return walk(bound[0].fm_parent.value, depth + 1)
+        return None
+    code = walk(expr, 0)
+    return None if code is None else (code, held)
 
 
 def _carriers(tree: ast.AST):
@@ -500,6 +520,7 @@ def _scripts(text: str, tree: ast.AST):
         for child in ast.iter_child_nodes(node):
             child.fm_parent = node
     out, problems, seen = [], [], set()
+    salt = _salt(text, tree)
 
     def take(node, code, held, must, mode="exec"):
         try:
@@ -519,7 +540,18 @@ def _scripts(text: str, tree: ast.AST):
             for n in ast.walk(stree):  # whose marker has no line, is an error (control_sites)
                 if hasattr(n, "lineno"):
                     n.lineno = n.end_lineno = 1
-        stree.fm_placeholders = held
+        sentinels = [_sentinel(salt, k) for k in range(len(held))]
+        try:  # each field stands as a string literal of its own: its sentinel once, a whole STRING token (GPT on
+            strings = [tok.string for tok in tokenize.generate_tokens(io.StringIO(code).readline)  # de1295d, F7)
+                       if tok.type == tokenize.STRING]
+        except (tokenize.TokenError, SyntaxError):
+            strings = None
+        for k, s in enumerate(sentinels):
+            if strings is None or code.count(s) != 1 or strings.count(repr(s)) != 1:
+                problems.append((node.lineno, f"an f-string field {{{ast.unparse(held[k].value)[:40]}}} that is no "
+                                              "string literal of its own in its script (in a comment, inside another "
+                                              "string): the inventory cannot read it (GPT on de1295d, F7)"))
+        stree.fm_placeholders, stree.fm_sentinels = held, sentinels
         out.append((node.lineno, node.end_lineno, code, stree))
 
     for node, expr, what, must, mode in _carriers(tree):
@@ -527,7 +559,7 @@ def _scripts(text: str, tree: ast.AST):
             problems.append((node.lineno, f"{what}, with a mode that is no literal exec, eval or single: the inventory "
                                           "cannot tell how it is compiled (GPT on 76088b5, F8)"))
             continue
-        lit = _literal(expr, tree)
+        lit = _literal(expr, tree, salt)
         if lit is None:
             if must:
                 problems.append((node.lineno, f"{what} that is no literal the inventory can read: a script it cannot "
@@ -546,7 +578,7 @@ def _scripts(text: str, tree: ast.AST):
             continue
         if isinstance(node, (ast.Constant, ast.JoinedStr)) and (not isinstance(node, ast.Constant)
                                                                 or isinstance(node.value, str)):
-            code, held = _literal(node, tree)
+            code, held = _literal(node, tree, salt)
             if "import " not in code:
                 continue
             try:
@@ -567,9 +599,10 @@ def scripts(text: str, tree: ast.AST):
     """[(first line, last line, code, tree)]: every piece of Python a test runs, whatever its line count: every -c
     argument, the source given to exec, eval or compile, a literal written to a .py file, and any other string
     literal holding a top-level import (a scripted child or parent). Its f-string placeholders are replaced by a
-    constant so it parses: the k-th by the string PLACEHOLDER % k, which only Resolver reads (as the outer file's
-    value of that placeholder, or as unresolvable); the script's tree keeps the placeholders' own nodes
-    (fm_placeholders). A carrier the inventory cannot read, parse or map is a problem (script_problems)."""
+    constant so it parses: the k-th by the string _sentinel(salt, k), a text the file holds nowhere, which only
+    Resolver reads (as the outer file's value of that placeholder, or as unresolvable); the script's tree keeps the
+    placeholders' own nodes (fm_placeholders) and sentinels (fm_sentinels). A carrier the inventory cannot read, parse
+    or map is a problem, and so is a field that is no string literal of its own (script_problems)."""
     return _scripts(text, tree)[0]
 
 
@@ -841,8 +874,6 @@ class Names:
         return None
 
 
-PLACEHOLDER = "__fault_mutants_placeholder_%d__"
-_PLACEHOLDER = re.compile(r"__fault_mutants_placeholder_(\d+)__")
 FAKE_ROOT = "/__repo__"  # a test file's __file__, as the resolver sees it: its path under a root no checkout shares
 PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PosixPath"}
 # The only forms the resolver accepts (GPT on 0383ee1, F1-F3: modelling Python's binding rules case by case left
@@ -954,9 +985,9 @@ class Resolver:
     accepted."""
 
     def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
-                 placeholders: dict[int, frozenset | None] | None = None):
+                 placeholders: dict[int, frozenset | None] | None = None, sentinels: dict[str, int] | None = None):
         self.tree, self.parents, self.names, self.file = tree, parents, names, file
-        self.placeholders = placeholders or {}
+        self.placeholders, self.sentinels = placeholders or {}, sentinels or {}
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
@@ -1003,11 +1034,9 @@ class Resolver:
 
     def _typed(self, expr, depth):
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            whole = _PLACEHOLDER.fullmatch(expr.value)
-            if whole:
-                held = self.placeholders.get(int(whole.group(1)))
-                return self._accept("placeholder", held)
-            if _PLACEHOLDER.search(expr.value) or "\\" in expr.value or "\x00" in expr.value:
+            if expr.value in self.sentinels:  # this script's own field, exactly (GPT on de1295d, F7)
+                return self._accept("placeholder", self.placeholders.get(self.sentinels[expr.value]))
+            if any(s in expr.value for s in self.sentinels) or "\\" in expr.value or "\x00" in expr.value:
                 return None  # a backslash is a separator on Windows only; a NUL is no path (GPT on 5fdb3ed, F6)
             return self._accept("constant", frozenset({("str", expr.value)}))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
@@ -1728,14 +1757,14 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
     for first, _, code, stree in scripts(text, tree):
         held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
-        whole = {n.value for n in ast.walk(stree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-        for k, v in enumerate(stree.fm_placeholders):  # (GPT on 76088b5, F7)
-            if held[k] is None or PLACEHOLDER % k not in whole:
+        for k, v in enumerate(stree.fm_placeholders):  # (GPT on 76088b5, F7; where it stands: _scripts)
+            if held[k] is None:
                 errors.append((first, f"script: an f-string field {{{ast.unparse(v.value)[:40]}}} the inventory cannot "
                                       "read: it accepts only a !r field it resolves to literal strings, standing as a "
                                       "literal of its own"))
         snames, sparents = Names(stree), _parents(stree)
-        inner = Resolver(stree, sparents, snames, placeholders=held)
+        inner = Resolver(stree, sparents, snames, placeholders=held,
+                         sentinels={s: k for k, s in enumerate(stree.fm_sentinels)})
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
         if used is not None:
             used |= inner.used

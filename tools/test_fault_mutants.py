@@ -2673,6 +2673,34 @@ class T(unittest.TestCase):
 '''
 
 
+# GPT on de1295d, F7, exactly: an f-string field in a comment of the script, beside a literal spelling the old
+# placeholder (exec, as GPT wrote it, and as a -c script). The rest of the class: a field inside another string of the
+# script, a literal spelling this file's own sentinel (its salt moves past it, so the field is still judged where it
+# stands), a field standing beside such a literal in a comment (errors); a field standing as a string literal of its
+# own, beside a literal spelling a sentinel (no problem). Never run.
+FIELD_STANDING = """
+import subprocess
+import sys
+import unittest
+
+NAME = "json"
+
+
+def run():
+    exec(f"# {NAME!r}\\n'__fault_mutants_placeholder_0__'")  # EXPECT
+    subprocess.run([sys.executable, "-c", f"# {NAME!r}\\n'__fault_mutants_placeholder_0__'"])  # EXPECT
+    subprocess.run([sys.executable, "-c", f"x = '''a {NAME!r} b'''"])  # EXPECT
+    subprocess.run([sys.executable, "-c", f"# {NAME!r}\\nx = 'fault-mutants-field:0:0'"])  # EXPECT
+    subprocess.run([sys.executable, "-c", f"x = {NAME!r}\\ny = 'fault-mutants-field:0:0'"])
+    subprocess.run([sys.executable, "-c", f"x = {NAME!r}"])
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -3882,6 +3910,17 @@ class Inventory(unittest.TestCase):
 
     def test_a_namespace_mutator_s_result_is_only_discarded(self):
         for name, text in (("fx_mutator_results.py", MUTATOR_RESULTS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_each_f_string_field_of_a_script_stands_as_its_own_string_literal(self):
+        for name, text in (("fx_field_standing.py", FIELD_STANDING),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
