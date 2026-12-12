@@ -604,10 +604,12 @@ function onClock(fn, act = () => 0) {
   const own = Object.getOwnPropertyDescriptor(performance, 'now');
   let pauses = 0;
   clockAt = 0;
-  Atomics.wait = (arr, i, v, ms) => { clockPass(ms); clockPass(act(++pauses) ?? 0); return 'timed-out'; };
-  // defined, not assigned: on Node 18 performance has no writable now to assign to
-  Object.defineProperty(performance, 'now', { value: () => clockAt, configurable: true, writable: true });
+  // put in place inside the try, so a clock that cannot be defined leaves neither replaced (GPT review of #193, round
+  // 21: R21-2)
   try {
+    Atomics.wait = (arr, i, v, ms) => { clockPass(ms); clockPass(act(++pauses) ?? 0); return 'timed-out'; };
+    // defined, not assigned: on Node 18 performance has no writable now to assign to
+    Object.defineProperty(performance, 'now', { value: () => clockAt, configurable: true, writable: true });
     return fn();
   } finally {
     Atomics.wait = wait;
@@ -1123,8 +1125,10 @@ test('GPT review of #193, round 9 (F3): a run whose wait is over takes no lock, 
   writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
   // the pause ends late (a busy machine), 30 ms on a 5 ms wait, and the lock's holder releases it meanwhile. Before, the
   // run took the lock at its next try, after its wait was over
-  const released = () => { rmSync(join(trace, 'route.lock'), { force: true }); return 25; };
+  let paused = 0;
+  const released = () => { paused += 1; rmSync(join(trace, 'route.lock'), { force: true }); return 25; };
   assert.throws(() => onClock(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), released), { code: 4, message: LOCK_LATE });
+  assert.equal(paused, 1, 'one pause, during which the lock was released');
   assert.ok(!existsSync(join(trace, 'route.lock')));
   // a wait of 0 still takes a free lock at its one try
   assert.doesNotThrow(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }));
@@ -1490,8 +1494,10 @@ test('GPT review of #193, round 12 (N1, N2): a line written to a file the path n
   // under a file: the wait is over, not a lock held by another run
   const t2 = tmp();
   writeFileSync(join(t2, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
-  const toFile = () => { rmSync(t2, { recursive: true, force: true }); writeFileSync(t2, ''); return 10; };
+  let paused = 0;
+  const toFile = () => { paused += 1; rmSync(t2, { recursive: true, force: true }); writeFileSync(t2, ''); return 10; };
   assert.throws(() => onClock(() => status('t-1', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 5 }), toFile), { code: 4, message: LOCK_LATE });
+  assert.equal(paused, 1, 'one pause, during which the trace became a file');
   // N2, at the release: the trace is replaced by a file while a command runs; its lock cannot stand there, so the
   // command is not told that route.lock could not be removed
   const t3 = tmp();
@@ -2482,6 +2488,78 @@ test('GPT review of #193, round 20 (R20-2): the release removes the file this ru
   assert.equal(tries, 2, 'the try after the first pause took the lock, and its wait was over by then');
   assert.equal(readFileSync(lock, 'utf8'), other, "another run's lock is left");
   FS.rmSync(lock);
+});
+// GPT review of #193, round 21 (R21-1), reproduced at 547e995: a file written whole was looked at before the descriptor
+// it was written through was closed (round 20), and on success that look was not read. A decision or Outcome file
+// another process removed or replaced after its write, or whose path could not be looked at, was recorded all the same:
+// the ledger line stood with no file, or with another's, and the next dispatch refused. The look now decides on success
+// too: the file is recorded only while its path's own entry is the file this run wrote
+test('GPT review of #193, round 21 (R21-1): a decision or Outcome file, or qualification-stats.json\'s copy, written whole is kept only while its path names it: one removed, replaced or not looked at after its write is not recorded, the lock is released and no descriptor is left open', () => {
+  const t = tmp();
+  const kept = run(req({ taskId: 'b21-0' }), { traceDir: t });
+  const ledger = join(t, 'ledger.jsonl');
+  const lock = join(t, 'route.lock');
+  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const standsAt = (p) => { try { FS.lstatSync(p); return true; } catch { return false; } };
+  // the write's look at the path's own entry, after the write and the hold: the first lstat of the file. act runs
+  // there, and an error it returns is that lstat's
+  const atLook = (want, act) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === want && ++seen === 1) { const e = act(); if (e instanceof Error) throw e; } return orig(p, ...rest); }; } });
+  const cases = (file, name, unchanged) => [
+    ['removed', () => FS.rmSync(file), `cannot write ${name}; it is gone (another process removed it meanwhile), so ${unchanged}`, () => !standsAt(file)],
+    ['replaced', () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, `cannot write ${name}; another process replaced it meanwhile, so it is left as it is and ${unchanged}`, () => readFileSync(file, 'utf8') === 'theirs'],
+    ['not looked at', () => fsError('EIO'), `cannot write ${name}; whether ${name} is still the file this run created could not be checked (EIO), so it is left as it is and ${unchanged}: check it before the next run`, () => standsAt(file)]
+  ];
+  const check = (call, file, name, unchanged, record) => {
+    for (const [what, act, message, left] of cases(file, name, unchanged)) {
+      const bytes = readFileSync(record);
+      const open = fds();
+      let acted = false;
+      assert.throws(() => withFs(atLook(file, () => { acted = true; return act(); }), call), { code: 4, message }, `${name}, ${what}`);
+      assert.ok(acted, `${name}, ${what}: the look was reached`);
+      assert.ok(left(), `${name}, ${what}: what stands at the path`);
+      assert.ok(readFileSync(record).equals(bytes), `${name}, ${what}: nothing recorded`);
+      assert.ok(!existsSync(lock), `${name}, ${what}: the lock is released`);
+      assert.equal(fds(), open, `${name}, ${what}: no descriptor left open`);
+      FS.rmSync(file, { force: true });
+    }
+  };
+  const decision = () => run(req({ taskId: 'b21-1' }), { traceDir: t });
+  check(decision, join(t, 'decisions', 'b21-1-1.json'), 'decision file b21-1-1.json', 'nothing is recorded', ledger);
+  dispatch('b21-0', 'cc-opus-high', API(t));
+  const o = outcome({ 'task-id': 'b21-0', 'original-brief-fingerprint': kept.briefFingerprint });
+  const record = () => recordOutcome(o, { traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  check(record, join(t, 'outcomes', 'b21-0-3.json'), 'outcome b21-0-3.json', 'nothing is recorded', ledger);
+  // qualification-stats.json's copy: refused by the write's look now (before, by the look before the rename), the stats
+  // as they were
+  rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  check(() => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW }), join(t, tmpName), tmpName, 'qualification-stats.json is as it was', join(t, 'qualification-stats.json'));
+  // the control: with nothing done at the look, each is recorded
+  decision();
+  assert.deepEqual(readLedger(t).filter((r) => r['task-id'] === 'b21-1').map((r) => `${r.seq} ${r.kind}`), ['1 decision']);
+  assert.equal(record().seq, 3);
+  rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  assert.ok(!existsSync(join(t, tmpName)) && !existsSync(lock));
+});
+// GPT review of #193, round 21 (R21-2): onClock replaced Atomics.wait before it defined its clock, outside its
+// try/finally, so a clock that could not be defined left Atomics.wait replaced for every later test
+test('GPT review of #193, round 21 (R21-2): onClock leaves Atomics.wait and performance.now as they were when its clock cannot be put in place', () => {
+  const wait = Atomics.wait;
+  const now = performance.now;
+  const define = Object.defineProperty;
+  let ran = false;
+  Object.defineProperty = (o, k, d) => { if (o === performance && k === 'now') throw new TypeError('Cannot redefine property: now'); return define(o, k, d); };
+  try {
+    assert.throws(() => onClock(() => { ran = true; }), { name: 'TypeError', message: 'Cannot redefine property: now' });
+  } finally {
+    Object.defineProperty = define;
+  }
+  const leaked = Atomics.wait !== wait;
+  Atomics.wait = wait;
+  assert.ok(!leaked, 'Atomics.wait is the original');
+  assert.equal(performance.now, now, 'performance.now is the original');
+  assert.ok(!Object.prototype.hasOwnProperty.call(performance, 'now'));
+  assert.equal(ran, false);
 });
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

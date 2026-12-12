@@ -1407,7 +1407,10 @@ function appendLine(traceDir, line, read) {
 // opened, such as on a link put at the path that leads nowhere, and a write or close that failed, removed the path
 // whatever stood there). One another process put at the path is left as it is, one it removed is said to be gone, and
 // one that cannot be looked at is left and named. Between that look and the removal, a file put at the path is removed
-// too (node:fs has no remove-only-if-it-is-this-one; the lock's limit)
+// too (node:fs has no remove-only-if-it-is-this-one; the lock's limit). The same look decides a write that succeeded:
+// it stands only while the path's own entry is the file written, and otherwise it fails as above, the file left as it
+// is or said to be gone (GPT review of #193, round 21: R21-1; the look was not read on success, so a decision or Outcome
+// file removed, replaced or not looked at after its write was recorded all the same)
 const REPLACED = Symbol('replaced');
 function writeNew(name, path, text, unchanged) {
   let fd;
@@ -1430,14 +1433,15 @@ function writeNew(name, path, text, unchanged) {
       failure = e;
     }
   }
-  // looked at whether it is needed or not: the close can fail too
+  // looked at on success too: the close can fail, and the file written is this run's only while its path names it
   let at = null;
   let unknown = null;
   try { at = entryIs(path, fd); } catch (e) { unknown = e; }
   try { closeSync(fd); } catch (e) { failure ??= e; }
-  if (failure === null) return held;
+  if (failure === null && at === true) return held;
   if (held !== null) shut(held);
-  const head = failure === REPLACED ? `cannot write ${name}: another process replaced it as it was written` : `cannot write ${name} (${failure?.code ?? 'error'})`;
+  const head = failure === REPLACED ? `cannot write ${name}: another process replaced it as it was written`
+    : failure === null ? `cannot write ${name}` : `cannot write ${name} (${failure?.code ?? 'error'})`;
   if (unknown !== null) throw new RouterError(4, `${head}; whether ${name} is still the file this run created could not be checked (${unknown?.code ?? 'error'}), so it is left as it is and ${unchanged}: check it before the next run`);
   if (at === false) throw new RouterError(4, `${head}${failure === REPLACED ? '' : '; another process replaced it meanwhile'}, so it is left as it is and ${unchanged}`);
   if (at === null) throw new RouterError(4, `${head}; it is gone (another process removed it meanwhile), so ${unchanged}`);
