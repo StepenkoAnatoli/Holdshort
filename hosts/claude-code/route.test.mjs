@@ -591,6 +591,29 @@ const fsError = (code) => Object.assign(new Error(`${code}: simulated`), { code 
 // an append that fails before writing, or after writing part of the text
 const failing = (code) => () => () => { throw fsError(code); };
 const failingHalfway = (code) => (orig) => (path, text) => { orig(path, String(text).slice(0, Math.floor(String(text).length / 2))); throw fsError(code); };
+// the lock's clock, for a case that counts on where its wait's deadline falls (round 20's check of #193: on a loaded
+// machine a 5 ms wait was over before a try the case counted on, so the case failed, or passed without making that try).
+// Within onClock, performance.now, the lock's clock, moves only by the case's time: each pause (Atomics.wait) passes its
+// own ms and then what act(n) returns for the nth pause (a pause that ends late), and a hook passes more with
+// clockPass(ms). The tries are then the case's, whatever the machine's load, and each pause passes 1 ms or more, so a
+// wait that never ends fails the case rather than hanging it
+let clockAt = 0;
+const clockPass = (ms) => { clockAt += ms; };
+function onClock(fn, act = () => 0) {
+  const wait = Atomics.wait;
+  const own = Object.getOwnPropertyDescriptor(performance, 'now');
+  let pauses = 0;
+  clockAt = 0;
+  Atomics.wait = (arr, i, v, ms) => { clockPass(ms); clockPass(act(++pauses) ?? 0); return 'timed-out'; };
+  // defined, not assigned: on Node 18 performance has no writable now to assign to
+  Object.defineProperty(performance, 'now', { value: () => clockAt, configurable: true, writable: true });
+  try {
+    return fn();
+  } finally {
+    Atomics.wait = wait;
+    if (own) Object.defineProperty(performance, 'now', own); else delete performance.now;
+  }
+}
 // an append keeps the file it opened (GPT review of #193, a second review of round 10: F1-R10): the bytes it held, the
 // append, the read-back and the cut go through that descriptor (appendFileSync, readSync, ftruncateSync and fstatSync get
 // it, not the path). onAppend(path, hooks) replaces the given functions for calls on the descriptor an append opened on
@@ -1100,17 +1123,8 @@ test('GPT review of #193, round 9 (F3): a run whose wait is over takes no lock, 
   writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
   // the pause ends late (a busy machine), 30 ms on a 5 ms wait, and the lock's holder releases it meanwhile. Before, the
   // run took the lock at its next try, after its wait was over
-  const wait = Atomics.wait;
-  Atomics.wait = () => {
-    rmSync(join(trace, 'route.lock'), { force: true });
-    for (const end = performance.now() + 30; performance.now() < end;);
-    return 'timed-out';
-  };
-  try {
-    assert.throws(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: LOCK_LATE });
-  } finally {
-    Atomics.wait = wait;
-  }
+  const released = () => { rmSync(join(trace, 'route.lock'), { force: true }); return 25; };
+  assert.throws(() => onClock(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), released), { code: 4, message: LOCK_LATE });
   assert.ok(!existsSync(join(trace, 'route.lock')));
   // a wait of 0 still takes a free lock at its one try
   assert.doesNotThrow(() => status('r9-4', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 0 }));
@@ -1161,8 +1175,8 @@ test('GPT review of #193, round 9 (F4): a ledger or usage.jsonl that cannot be r
 test('GPT review of #193, round 10 (F3): a lock taken by a try that ended after the deadline is removed again, and the run refuses', () => {
   const trace = tmp();
   run(req({ taskId: 'r10-1' }), { traceDir: trace });
-  // the first try meets the lock and the pause ends at once, so the deadline check passes; the run is then descheduled
-  // for 30 ms (here, inside its next create) on a 5 ms wait. Before, it took the lock and ran
+  // the first try meets the lock, and its pause (25 ms of a 30 ms wait) ends before the deadline, so the deadline check
+  // passes; the run is then descheduled for 30 ms (here, inside its next create). Before, it took the lock and ran
   // a try is the lock's exclusive create ('wx'): node:fs's own reads of the lock open it too on older Node
   let tries = 0;
   const isTry = (path, flag) => basename(String(path)) === 'route.lock' && flag === 'wx';
@@ -1170,33 +1184,19 @@ test('GPT review of #193, round 10 (F3): a lock taken by a try that ended after 
     if (isTry(path, rest[0])) {
       tries += 1;
       if (tries === 1) throw fsError('EEXIST');
-      if (tries === 2) for (const end = performance.now() + 30; performance.now() < end;);
+      if (tries === 2) clockPass(30);
     }
     return orig(path, ...rest);
   };
-  const wait = Atomics.wait;
-  Atomics.wait = () => 'timed-out';
-  try {
-    assert.throws(() => withFs({ openSync: slow }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
-  } finally {
-    Atomics.wait = wait;
-  }
+  assert.throws(() => onClock(() => withFs({ openSync: slow }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 30 }), { lockToo: true })), { code: 4, message: LOCK_LATE });
   assert.equal(tries, 2);
   assert.ok(!existsSync(join(trace, 'route.lock')), 'the lock taken late is removed again');
   // a pause that ends after the deadline is followed by no try: no lock is created only to be removed again
   tries = 0;
   const counted = (orig) => (path, ...rest) => { if (isTry(path, rest[0])) tries += 1; return orig(path, ...rest); };
   writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
-  Atomics.wait = () => {
-    rmSync(join(trace, 'route.lock'), { force: true });
-    for (const end = performance.now() + 30; performance.now() < end;);
-    return 'timed-out';
-  };
-  try {
-    assert.throws(() => withFs({ openSync: counted }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
-  } finally {
-    Atomics.wait = wait;
-  }
+  const released = () => { rmSync(join(trace, 'route.lock'), { force: true }); return 25; };
+  assert.throws(() => onClock(() => withFs({ openSync: counted }, () => status('r10-1', { traceDir: trace, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), released), { code: 4, message: LOCK_LATE });
   assert.equal(tries, 1, 'one try, made before the deadline');
   // a first try is kept whatever the time it takes: a wait of 0 takes a free lock
   tries = 0;
@@ -1288,21 +1288,16 @@ test('GPT review of #193, a second review of round 10 (F1-R10, F2-R10, F3-R10): 
   assert.ok(existsSync(join(trace, 'decisions', 'rr-3-1.json')));
   writeFileSync(path, kept);
   rmSync(join(trace, 'decisions', 'rr-3-1.json'));
-  // F2-R10: the trace folder vanishes while this run waits, and making it again takes 30 ms on a 5 ms wait. The run
-  // makes no try after the deadline: it refuses, removes the folder it made, and takes no lock
+  // F2-R10: the trace folder vanishes during this run's first pause (25 ms of a 30 ms wait), and making it again takes
+  // 30 ms. The run makes no try after the deadline: it refuses, removes the folder it made, and takes no lock
   const gone = join(tmp(), 'gone');
   run(req({ taskId: 'rr-4' }), { traceDir: gone });
   writeFileSync(join(gone, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
   let tries = 0;
   const counted = (orig) => (p, ...rest) => { if (basename(String(p)) === 'route.lock' && rest[0] === 'wx') tries += 1; return orig(p, ...rest); };
-  const slowMake = (orig) => (p, ...rest) => { if (String(p) === gone) for (const end = performance.now() + 30; performance.now() < end;); return orig(p, ...rest); };
-  const wait = Atomics.wait;
-  Atomics.wait = () => { rmSync(gone, { recursive: true, force: true }); return 'timed-out'; };
-  try {
-    assert.throws(() => withFs({ openSync: counted, mkdirSync: slowMake }, () => run(req({ taskId: 'rr-4' }), { traceDir: gone, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
-  } finally {
-    Atomics.wait = wait;
-  }
+  const slowMake = (orig) => (p, ...rest) => { if (String(p) === gone) clockPass(30); return orig(p, ...rest); };
+  const vanish = () => { rmSync(gone, { recursive: true, force: true }); };
+  assert.throws(() => onClock(() => withFs({ openSync: counted, mkdirSync: slowMake }, () => run(req({ taskId: 'rr-4' }), { traceDir: gone, lockWaitMs: 30 }), { lockToo: true }), vanish), { code: 4, message: LOCK_LATE });
   assert.equal(tries, 2, 'the try that met the lock and the try that met no folder; none after the deadline');
   assert.ok(!existsSync(gone), 'the folder made again is removed, and no lock is taken');
   // F3-R10: another run makes a after this run looked and before it makes a; this run's make of a/b then fails. a is
@@ -1495,13 +1490,8 @@ test('GPT review of #193, round 12 (N1, N2): a line written to a file the path n
   // under a file: the wait is over, not a lock held by another run
   const t2 = tmp();
   writeFileSync(join(t2, 'route.lock'), `${JSON.stringify({ pid: 999999, command: 'decide', since: NOW, owner: 'x' })}\n`);
-  const wait = Atomics.wait;
-  Atomics.wait = () => { rmSync(t2, { recursive: true, force: true }); writeFileSync(t2, ''); for (const end = performance.now() + 10; performance.now() < end;); return 'timed-out'; };
-  try {
-    assert.throws(() => status('t-1', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 5 }), { code: 4, message: LOCK_LATE });
-  } finally {
-    Atomics.wait = wait;
-  }
+  const toFile = () => { rmSync(t2, { recursive: true, force: true }); writeFileSync(t2, ''); return 10; };
+  assert.throws(() => onClock(() => status('t-1', { traceDir: t2, policyPath: POLICY_PATH, lockWaitMs: 5 }), toFile), { code: 4, message: LOCK_LATE });
   // N2, at the release: the trace is replaced by a file while a command runs; its lock cannot stand there, so the
   // command is not told that route.lock could not be removed
   const t3 = tmp();
@@ -2481,20 +2471,15 @@ test('GPT review of #193, round 20 (R20-2): the release removes the file this ru
       tries += 1;
       if (tries === 1) throw fsError('EEXIST');
       const fd = orig(p, ...rest);
-      for (const end = performance.now() + 30; performance.now() < end;);
+      clockPass(30);
       FS.rmSync(lock);
       FS.writeFileSync(lock, other);
       return fd;
     }
     return orig(p, ...rest);
   };
-  const wait = Atomics.wait;
-  Atomics.wait = () => 'timed-out';
-  try {
-    assert.throws(() => withFs({ openSync: late }, () => status('b20-3', { traceDir: t, policyPath: POLICY_PATH, lockWaitMs: 5 }), { lockToo: true }), { code: 4, message: LOCK_LATE });
-  } finally {
-    Atomics.wait = wait;
-  }
+  assert.throws(() => onClock(() => withFs({ openSync: late }, () => status('b20-3', { traceDir: t, policyPath: POLICY_PATH, lockWaitMs: 30 }), { lockToo: true })), { code: 4, message: LOCK_LATE });
+  assert.equal(tries, 2, 'the try after the first pause took the lock, and its wait was over by then');
   assert.equal(readFileSync(lock, 'utf8'), other, "another run's lock is left");
   FS.rmSync(lock);
 });
