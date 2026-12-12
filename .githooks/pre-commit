@@ -71,10 +71,13 @@
 # file such as `git worktree add` and `git init --separate-git-dir` make): git
 # must find, from the checkout, the git directory and the common directory the
 # commit uses. With either named only from outside (GIT_DIR, GIT_COMMON_DIR or
-# --git-dir, with core.worktree or --work-tree) the hook refuses the commit, as
-# the hook before it failed to commit there: the gate finds the user's
-# repository from the user's checkout (--local-state-root), and would otherwise
-# have to trust a git directory passed beside it.
+# --git-dir, with core.worktree or --work-tree) the hook refuses the commit:
+# the gate finds the user's repository from the user's checkout
+# (--local-state-root), and would otherwise have to trust a git directory
+# passed beside it. The stash-based hook before it had no such check: its
+# own git commands no longer found the repository (or found another one), so it
+# either refused at its stash or ran the gate on the working tree, not on the
+# staged content.
 #
 # Paths are read from git whole: a checkout's path may end in a newline or a
 # carriage return.
