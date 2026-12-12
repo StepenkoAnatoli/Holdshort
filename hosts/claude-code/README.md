@@ -155,9 +155,11 @@ is removed again, exit 4, and `qualification-stats.json` is written beside itsel
 leaves it as it was. A file this run created is removed after such a failure only while its path names it, looked at
 while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
 and one whose path cannot be looked at is left and named. The same look decides a write that succeeded: a decision or
-Outcome file is recorded, and the copy renamed, only while its path names the file this run wrote. One another process
-removed or replaced after its write, or whose path cannot be looked at, is a failed write (exit 4, nothing recorded, the
-stats as they were), left as it is or said to be gone. The copy of `qualification-stats.json` is held open from its
+Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
+another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
+write (exit 4, nothing recorded, the stats as they were), left as it is or said to be gone. The look is made once, before
+the ledger line is appended: a file removed or replaced after it is recorded all the same, as after any later change to
+the trace (a later dispatch refuses a decision file that is missing, and a later decide one that does not parse). The copy of `qualification-stats.json` is held open from its
 write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
 put there is left as it is, and the stats are as they were. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
 be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. One exception: a

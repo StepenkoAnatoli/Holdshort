@@ -1408,9 +1408,11 @@ function appendLine(traceDir, line, read) {
 // whatever stood there). One another process put at the path is left as it is, one it removed is said to be gone, and
 // one that cannot be looked at is left and named. Between that look and the removal, a file put at the path is removed
 // too (node:fs has no remove-only-if-it-is-this-one; the lock's limit). The same look decides a write that succeeded:
-// it stands only while the path's own entry is the file written, and otherwise it fails as above, the file left as it
-// is or said to be gone (GPT review of #193, round 21: R21-1; the look was not read on success, so a decision or Outcome
-// file removed, replaced or not looked at after its write was recorded all the same)
+// it stands only if the path's own entry is the file written when it is looked at, and otherwise it fails as above, the
+// file left as it is or said to be gone (GPT review of #193, round 21: R21-1; the look was not read on success, so a
+// decision or Outcome file removed, replaced or not looked at after its write was recorded all the same). The look is
+// made once: a file removed or replaced after it, as its ledger line is appended, is recorded all the same, as after any
+// later change to the trace (sixth break test of #193: H1; the README said it was recorded only while its path named it)
 const REPLACED = Symbol('replaced');
 function writeNew(name, path, text, unchanged) {
   let fd;
