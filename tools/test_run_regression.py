@@ -44,7 +44,16 @@ Pins:
     before any check runs (an unrelated directory holds no state, so both copies would pass),
     and the real checkers, given the added arguments, fail on bad state in the named checkout.
     A checkout's path is read from git whole: on POSIX, one that ends in spaces, a newline or
-    a carriage return is accepted, linked worktrees of it included.
+    a carriage return is accepted, linked worktrees of it included;
+  * the checks that audit the user's machine through a home directory (credential_hygiene,
+    custody_acl, app_db_secrets) run, with --local-state-root, in the named checkout with HOME
+    set to it, in place of their run in the gate's checkout, as the stash-based hook ran
+    them. The gate's own checker runs (absolute path), loading no code from that checkout and
+    writing no bytecode there. On POSIX, with the real checkers: a legacy custody folder or an
+    app store in the checkout fails the gate, which the hook's HOME (the gate's worktree) hid;
+    and credential_hygiene reads the git config that applies to the user's checkout (an
+    includeIf "onbranch:" in global or local config, a relative GIT_CONFIG_GLOBAL), where from a
+    detached worktree the same checker refused a clean checkout or passed a stale credential.
 """
 from __future__ import annotations
 
@@ -256,8 +265,9 @@ class LocalState(unittest.TestCase):
     """The checks that audit untracked local state also run on the checkout the hook names."""
 
     def test_without_a_checkout_every_check_is_as_it_is(self):
-        self.assertEqual(gate.commands(), gate.CHECKS)
-        self.assertEqual(gate.commands(None), gate.CHECKS)
+        as_listed = [(name, cmd, None) for name, cmd in gate.CHECKS]
+        self.assertEqual(gate.commands(), as_listed)
+        self.assertEqual(gate.commands(None), as_listed)
 
     def test_a_checkout_adds_a_copy_of_each_local_state_check_after_it(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -267,17 +277,23 @@ class LocalState(unittest.TestCase):
                      "message_schema": ["--store", str(root / ".local" / "messages.db")]}
             expected = []
             for name, cmd in gate.CHECKS:
+                if name in gate.HOME_CHECKS:
+                    # in the user's checkout, in place of the gate's (HomeChecks below)
+                    expected.append((f"{name} (home and git config of {root})",
+                                     [cmd[0], str(gate.REPO_ROOT / cmd[1]), *cmd[2:]], root))
+                    continue
                 # The check itself, unchanged: it audits the gate's own checkout, where a
                 # tracked copy of the state is the one being committed.
-                expected.append((name, cmd))
+                expected.append((name, cmd, None))
                 if name in added:
-                    expected.append((f"{name} (local state in {root})", cmd + added[name]))
+                    expected.append((f"{name} (local state in {root})", cmd + added[name], None))
             self.assertEqual(got, expected)
             self.assertEqual(len(got), len(gate.CHECKS) + len(added))
 
     def test_every_local_state_check_is_a_gate_check(self):
         # Renaming a check must not silently drop its copy.
         self.assertEqual(set(gate.LOCAL_STATE_ARGS) - {n for n, _ in gate.CHECKS}, set())
+        self.assertEqual(set(gate.HOME_CHECKS) - {n for n, _ in gate.CHECKS}, set())
 
     def test_only_the_top_of_a_checkout_of_the_same_repository_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,11 +387,37 @@ class LocalState(unittest.TestCase):
                                  ["sheet-check", "--sheet", str(root / "tools" / "live_fill_sheet.json")],
                                  ["other-check"]])
 
+    def test_the_gate_runs_a_home_check_in_the_checkout_with_home_set_to_it(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            if cmd[:1] == ["git"]:
+                return real_run(cmd, **kwargs)
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        real_run = subprocess.run
+        checks = [("credential_hygiene", ["python", "tools/check_credential_hygiene.py"]),
+                  ("other", ["other-check"])]
+        root = gate.REPO_ROOT.resolve()
+        with mock.patch.dict(os.environ, {"HOME": "/caller-home", **INJECTED}), \
+                mock.patch.object(gate, "CHECKS", checks), \
+                mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                mock.patch("builtins.print"):
+            self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root)]), 0)
+        (home_cmd, home_kw), (other_cmd, other_kw) = calls
+        self.assertEqual(home_cmd, ["python", str(gate.REPO_ROOT / "tools" / "check_credential_hygiene.py")])
+        self.assertEqual((home_kw["cwd"], home_kw["env"]["HOME"]), (root, str(root)))
+        self.assertEqual(other_cmd, ["other-check"])
+        self.assertEqual((other_kw["cwd"], other_kw["env"]["HOME"]), (gate.REPO_ROOT, "/caller-home"))
+        for kwargs in (home_kw, other_kw):
+            for name in INJECTED:
+                self.assertNotIn(name, kwargs["env"], "both run with check_env()")
+
     def test_the_redirected_checkers_audit_the_named_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            original = dict(gate.CHECKS)
-            redirected = {n: c for n, c in gate.commands(root) if n not in original}
+            redirected = {n: c for n, c, _ in gate.commands(root) if n.endswith(f" (local state in {root})")}
             self.assertEqual(len(redirected), len(gate.LOCAL_STATE_ARGS))
 
             def run(name):
@@ -401,6 +443,143 @@ class LocalState(unittest.TestCase):
                     self.assertNotEqual(done.returncode, 0,
                                         "bad local state in the named checkout must fail the check\n"
                                         + done.stdout + done.stderr)
+
+
+def _piece(*parts: str) -> str:
+    """A fixture value assembled at run time, so no literal in this file looks like one."""
+    return "".join(parts)
+
+
+@unittest.skipIf(sys.platform == "win32", "on Windows these checkers read USERPROFILE, which the hook "
+                 "leaves as it is, and the credential store they list is the machine's own")
+class HomeChecks(unittest.TestCase):
+    """With a local-state checkout, the checks that read the user's home run in it, with HOME
+    set to it, as the stash-based hook ran them; the real checkers, on a user's checkout and a
+    detached worktree of the same repository (the gate's checkout)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
+        empty = self.tmp / "empty-config"
+        empty.write_text("", encoding="utf-8")
+        drop = ("USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "GH_CONFIG_DIR", "FREEBUFF_APP_DB_DIR",
+                "PYTHONPATH")
+        base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in drop}
+        base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty))
+        self.user, self.worktree = self.tmp / "user", self.tmp / "gate-worktree"
+        self.user.mkdir()
+        for args in (["init", "-q", "-b", "main"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                      "--allow-empty", "-m", "base"],
+                     ["worktree", "add", "-q", "--detach", str(self.worktree)]):
+            subprocess.run(["git", *args], cwd=self.user, env=base, check=True, capture_output=True)
+        self.base = base
+
+    def run_check(self, name, env, cwd=None, home=None):
+        """`name` as the gate runs it with the user's checkout as the local-state root; with
+        cwd and home, the same command from another directory and home instead."""
+        (cmd, placed_home), = [(c, h) for n, c, h in gate.commands(self.user) if n.split(" ")[0] == name]
+        where, placed = gate.placement(placed_home, gate.check_env(env))
+        if cwd is not None:
+            where, placed = cwd, {**placed, "HOME": str(home)}
+        return subprocess.run(cmd, cwd=where, env=placed, capture_output=True, text=True, timeout=120)
+
+    def credentials_file(self):
+        (self.user / ".git-credentials").write_text(
+            _piece("https://", "someone:", "not-a-secret", "@example.invalid") + "\n", encoding="utf-8")
+
+    def assert_context(self, env, user_exit, worktree_exit):
+        done = self.run_check("credential_hygiene", env)
+        self.assertEqual(done.returncode, user_exit, done.stdout + done.stderr)
+        # the same checker, home and environment, from the detached worktree: the config differs
+        elsewhere = self.run_check("credential_hygiene", env, cwd=self.worktree, home=self.user)
+        self.assertEqual(elsewhere.returncode, worktree_exit,
+                         "precondition: the worktree's git config differs\n" + elsewhere.stdout + elsewhere.stderr)
+        stale = "stale-plaintext-credential: store-file:example.invalid"
+        for exit_code, out in ((user_exit, done.stdout), (worktree_exit, elsewhere.stdout)):
+            (self.assertIn if exit_code == 1 else self.assertNotIn)(stale, out)
+
+    def test_a_conditional_include_in_global_config_applies_as_in_the_users_checkout(self):
+        # helper=store only on branch main: the user's .git-credentials is in use there, and
+        # a detached worktree would call it stale (a false refusal).
+        (self.tmp / "store.inc").write_text("[credential]\n\thelper = store\n", encoding="utf-8")
+        glob = self.tmp / "global-config"
+        glob.write_text(f'[includeIf "onbranch:main"]\n\tpath = {self.tmp / "store.inc"}\n', encoding="utf-8")
+        self.credentials_file()
+        self.assert_context({**self.base, "GIT_CONFIG_GLOBAL": str(glob)}, user_exit=0, worktree_exit=1)
+
+    def test_a_relative_global_config_path_applies_as_in_the_users_checkout(self):
+        (self.user / ".test-global-config").write_text("[credential]\n\thelper = store\n", encoding="utf-8")
+        self.credentials_file()
+        self.assert_context({**self.base, "GIT_CONFIG_GLOBAL": ".test-global-config"}, user_exit=0,
+                            worktree_exit=1)
+
+    def test_a_conditional_reset_in_local_config_is_not_missed(self):
+        # helper=store everywhere, cleared on branch main: in the user's checkout the file is
+        # stale, and a detached worktree would pass it (a false clean).
+        glob = self.tmp / "global-config"
+        glob.write_text("[credential]\n\thelper = store\n", encoding="utf-8")
+        (self.tmp / "reset.inc").write_text("[credential]\n\thelper =\n", encoding="utf-8")
+        subprocess.run(["git", "config", "includeIf.onbranch:main.path", str(self.tmp / "reset.inc")],
+                       cwd=self.user, env=self.base, check=True)
+        self.credentials_file()
+        self.assert_context({**self.base, "GIT_CONFIG_GLOBAL": str(glob)}, user_exit=1, worktree_exit=0)
+
+    def test_a_legacy_custody_folder_in_the_checkout_fails_the_gate(self):
+        (self.user / ".secrets" / "smart-router").mkdir(parents=True)
+        done = self.run_check("credential_hygiene", self.base)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("legacy custody folder", done.stderr)
+        hidden = self.run_check("credential_hygiene", self.base, cwd=self.worktree, home=self.worktree)
+        self.assertEqual(hidden.returncode, 0,
+                         "precondition: with HOME the gate's worktree it is not seen\n" + hidden.stderr)
+
+    def test_an_app_store_in_the_checkout_fails_the_gate(self):
+        store = self.user / ".config" / "freebuff-desktop" / "desktop-v2.db"
+        store.parent.mkdir(parents=True)
+        store.write_bytes(b"prefix " + _piece("gh", "p_", "Zq7" * 12).encode() + b" suffix")
+        done = self.run_check("app_db_secrets", self.base)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        hidden = self.run_check("app_db_secrets", self.base, cwd=self.worktree, home=self.worktree)
+        self.assertEqual(hidden.returncode, 0,
+                         "precondition: with HOME the gate's worktree it is not seen\n" + hidden.stdout)
+
+    def test_nothing_is_loaded_from_or_written_to_the_checkout(self):
+        # A user site directory under HOME would run code from the user's checkout at Python's
+        # start (usercustomize), and a relative PYTHONPATH entry would import from it.
+        site = subprocess.run([sys.executable, "-c", "import site, sys; print(site.getusersitepackages())"],
+                              env={**self.base, "HOME": str(self.user)}, capture_output=True, text=True,
+                              check=True).stdout.strip()
+        marker = self.tmp / "loaded"
+        for where in (Path(site), self.user / "rel"):
+            where.mkdir(parents=True, exist_ok=True)
+            for module in ("usercustomize", "json", "re"):
+                (where / f"{module}.py").write_text(
+                    f"open({str(marker)!r}, 'a').write({str(where)!r} + '\\n')\nraise SystemExit(99)\n",
+                    encoding="utf-8")
+        # macOS's own python3 keeps bytecode under ~/Library/Caches (sys.pycache_prefix)
+        env = {**self.base, "PYTHONPATH": os.pathsep.join(["rel", ""]),
+               "PYTHONPYCACHEPREFIX": str(self.user / "Library" / "Caches" / "com.apple.python")}
+        before = sorted(p for p in self.user.rglob("*") if ".git" not in p.parts)
+        for name in gate.HOME_CHECKS:
+            with self.subTest(check=name):
+                done = self.run_check(name, env)
+                self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+                self.assertIn(done.returncode, (0, 1), done.stdout + done.stderr)
+        self.assertEqual(sorted(p for p in self.user.rglob("*") if ".git" not in p.parts), before,
+                         "nothing written in the user's checkout")
+
+    def test_placement(self):
+        env = {"PATH": "/usr/bin", "PYTHONPATH": os.pathsep.join(["", "rel", "/abs"])}
+        self.assertEqual(gate.placement(None, env), (gate.REPO_ROOT, env))
+        where, placed = gate.placement(self.user, env)
+        self.assertEqual(where, self.user)
+        self.assertEqual(placed, {"PATH": "/usr/bin", "HOME": str(self.user), "PYTHONNOUSERSITE": "1",
+                                  "PYTHONDONTWRITEBYTECODE": "1",
+                                  "PYTHONPATH": os.pathsep.join([str(gate.REPO_ROOT),
+                                                                 str(gate.REPO_ROOT / "rel"), "/abs"])})
+        self.assertEqual(env["PYTHONPATH"], os.pathsep.join(["", "rel", "/abs"]), "the caller's mapping is kept")
+        self.assertEqual(gate.placement(self.user, {"PYTHONPATH": ""})[1]["PYTHONPATH"], "")
 
 
 # Which test files must call isolate_git_config(), read from their syntax trees. This is

@@ -62,7 +62,11 @@ index, and these tests pin it:
      anything is made;
  11. ~/.gitconfig reaches nothing in the gate (HOME is the gate's checkout). An
      XDG_CONFIG_HOME the caller set reaches the gate's checks, as documented, and not its
-     tests, which read an empty file in place of personal config (tools/git_env.py).
+     tests, which read an empty file in place of personal config (tools/git_env.py). The
+     real gate runs its three home checks in the user's checkout with HOME set to it
+     (tools/test_run_regression.py HomeChecks), and they take USERPROFILE as the home where
+     it is set (tools/test_credential_hygiene.py C12, C21); the stub gate here records only
+     the environment the hook gives the gate.
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -867,7 +871,9 @@ class WhatTheGateSees(HookCase):
         # HOME is the gate's checkout, so ~/.gitconfig is read by nothing in the gate. An
         # XDG_CONFIG_HOME the caller set still reaches the gate's checks, which may read
         # personal config on purpose (tools/check_credential_hygiene.py); the gate's tests read
-        # an empty file in its place (tools/git_env.py).
+        # an empty file in its place (tools/git_env.py). This is the environment the hook gives
+        # the gate; where the real gate then runs its home checks, and USERPROFILE, are pinned
+        # in tools/test_run_regression.py (HomeChecks) and tools/test_credential_hygiene.py.
         s = self.scratch()
         home, xdg = s.root / "home", s.root / "xdg"
         home.mkdir(exist_ok=True)

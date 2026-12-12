@@ -80,13 +80,27 @@ Extra checks can be added to CHECKS; keep order cheap→expensive for fast
 feedback.
 
 Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
-content being committed, and passes the user's checkout with --local-state-root. The checks
-in LOCAL_STATE_ARGS audit local state git does not track (the live-fill sheet, the messages
-store), which that worktree does not hold. With the option, each of them runs twice: as
-always, on the checkout the gate runs in (where a tracked copy of that state is the
-committed one), and again on the named checkout. The option must name the top of a
-checkout of the same repository as the gate's own, or the gate fails before any check runs.
-Without it, each check reads the checkout the gate runs in, as before.
+content being committed, with HOME set to that worktree, and passes the user's checkout with
+--local-state-root. The option must name the top of a checkout of the same repository as the
+gate's own, or the gate fails before any check runs. With it:
+  * the checks in LOCAL_STATE_ARGS audit local state git does not track (the live-fill sheet,
+    the messages store), which that worktree does not hold. Each runs twice: as always, on
+    the checkout the gate runs in (where a tracked copy of that state is the committed one),
+    and again on the named checkout;
+  * the checks in HOME_CHECKS audit the user's machine through a home directory (USERPROFILE,
+    else HOME): credentials and their git config, the custody tree, the app stores. The
+    stash-based hook ran them in the user's checkout with HOME set to it, so on POSIX they
+    read the files there that git does not track (.git-credentials, .secrets/, .config/),
+    and credential_hygiene read the git config that applies to the user's checkout (its
+    branch for includeIf "onbranch:", its paths for "gitdir:" and a relative
+    GIT_CONFIG_GLOBAL). In the worktree, on a detached HEAD at another path, that config can
+    differ either way. So each runs there again, in place of its run in the worktree: the
+    gate's own checker (by absolute path, never the user's unstaged copy), with the named
+    checkout as its working directory and HOME, and no bytecode written there.
+Without the option, every check runs in the checkout the gate runs in, as before.
+Of the gate's other checks, none reads a home directory or the working directory's untracked
+files, and tools/check_hook_wiring.py reads only the repository's own config file
+(`git config --local`, no includes), which is the same in every checkout.
 
 Note: tools/check_clone_freshness.py itself is deliberately NOT a gate step —
 it can only answer with the remote reachable, and this gate must run offline
@@ -238,17 +252,47 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     return root
 
 
+# The checks that audit the user's machine through a home directory, and, for
+# credential_hygiene, the git config that applies to the user's checkout. With
+# LOCAL_STATE_OPTION each runs in that checkout with HOME set to it (see the top of this file).
+HOME_CHECKS = ("credential_hygiene", "custody_acl", "app_db_secrets")
+
+
 def commands(root: Path | None = None) -> list:
-    """CHECKS; with a local-state checkout, each local-state check also runs on it, right after
-    the same check on the checkout the gate runs in."""
+    """(name, command, home) for each check, in order. `home` is None for a check that runs in
+    the checkout the gate runs in; with a local-state checkout, each local-state check also
+    runs on it, right after the same check on the gate's checkout, and each home check runs
+    in it (home = the checkout) in place of its run in the gate's checkout."""
     if root is None:
-        return list(CHECKS)
+        return [(name, cmd, None) for name, cmd in CHECKS]
     out = []
     for name, cmd in CHECKS:
-        out.append((name, cmd))
+        if name in HOME_CHECKS:
+            # the gate's own checker, whatever the working directory
+            out.append((f"{name} (home and git config of {root})",
+                        [cmd[0], str(REPO_ROOT / cmd[1]), *cmd[2:]], root))
+            continue
+        out.append((name, cmd, None))
         if name in LOCAL_STATE_ARGS:
-            out.append((f"{name} (local state in {root})", cmd + LOCAL_STATE_ARGS[name](root)))
+            out.append((f"{name} (local state in {root})", cmd + LOCAL_STATE_ARGS[name](root), None))
     return out
+
+
+def placement(home: Path | None, env: dict) -> tuple[Path, dict]:
+    """(working directory, environment) for a check: the gate's checkout and `env`, or, for a
+    home check, the user's checkout as both working directory and HOME. Python then loads
+    nothing from that checkout: no user site directory (HOME/.local/lib/...), and a relative
+    PYTHONPATH entry (an empty one is the working directory) still names a directory of the
+    gate's checkout, as for every other check. Nor does it write there: no bytecode (macOS's
+    own python3 keeps it under ~/Library/Caches)."""
+    if home is None:
+        return REPO_ROOT, env
+    placed = {**env, "HOME": str(home), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    if env.get("PYTHONPATH"):  # an empty value adds nothing; an empty entry is the working directory
+        placed["PYTHONPATH"] = os.pathsep.join(
+            entry if os.path.isabs(entry) else str(REPO_ROOT / entry)
+            for entry in env["PYTHONPATH"].split(os.pathsep))
+    return home, placed
 
 
 # Each check runs without config given on a git command line, and finds its repository
@@ -280,9 +324,10 @@ def main(argv=()) -> int:
             print(f"REGRESSION GATE: {e} — no check run")
             return 1
         print(f"(local state also audited in {root})")
-    for name, cmd in commands(root):
+    for name, cmd, home in commands(root):
         print(f"== {name} ==")
-        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
+        cwd, check_environment = placement(home, env)
+        proc = subprocess.run(cmd, cwd=cwd, env=check_environment)
         if proc.returncode == 0:
             print(f"   PASS (exit 0)")
         else:

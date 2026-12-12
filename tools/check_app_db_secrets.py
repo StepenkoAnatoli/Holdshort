@@ -18,9 +18,10 @@ Exit codes (stop-the-line, matching check_secrets.py):
   2  fail-closed — the scan corpus is incomplete: a store is unreadable or
      oversized, or the baseline file is unreadable/malformed
 
-Path resolution — ordering matters: the pre-commit hook sets HOME to the root
-of the checkout the gate runs in (`.githooks/pre-commit`), so HOME alone would
-resolve to a checkout and silently SKIP on every real hook run. Order:
+Path resolution — ordering matters: under the pre-commit hook this check runs
+with HOME set to the user's checkout (`tools/run_regression.py`, as the hook
+before it did), so HOME alone would resolve to the checkout and silently SKIP
+on every real hook run. Order:
   1. FREEBUFF_APP_DB_DIR       explicit override (tests / other machines);
                                if set, it must exist or the run fails closed
   2. USERPROFILE, then HOME    -> <root>/.config/freebuff-desktop

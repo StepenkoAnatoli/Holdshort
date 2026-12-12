@@ -49,8 +49,10 @@ Surfaces and resolution (each overridable for tests, matching the app_db precede
   * git's plaintext store: <home>/.git-credentials.
   * loose secret files: <home>/.secrets/holdshort (top-level entry names only; contents never read).
   * user home for git config: USERPROFILE wins over HOME, because the pre-commit hook
-    sets HOME=<the gate's checkout> and a machine config read through that HOME would silently
-    miss the user's real credential config.
+    runs this check with HOME=<the user's checkout> (tools/run_regression.py, as the hook before it
+    did) and a machine config read through that HOME would silently miss the user's real
+    credential config. There git config is read in the user's checkout, so an includeIf
+    "onbranch:" or "gitdir:" and a relative GIT_CONFIG_GLOBAL apply as to the user's own git.
 
 Output discipline: target names, hosts, usernames and helper names only — never a
 secret. hosts.yml `oauth_token` is inspected only as "present or placeholder", the
@@ -66,7 +68,7 @@ Exit codes (stop-the-line, matching check_secrets.py / check_app_db_secrets.py):
      an unreadable hosts.yml could be hiding an orphan, so it is never "clean". Also while
      the pre-rename custody folder <home>/.secrets/smart-router exists (ADR-0003), with or
      without --secrets-dir; <home> is USERPROFILE, else HOME, so under the pre-commit hook
-     (HOME=<repo>) only Windows still sees the real home
+     (HOME=<the user's checkout>) only Windows still sees the real home
 """
 from __future__ import annotations
 
@@ -272,7 +274,7 @@ class ConfigEntry:
 
 
 def user_home(env: dict | None = None) -> Path | None:
-    """The real user home: USERPROFILE wins over HOME (the hook sets HOME=<the gate's checkout>)."""
+    """The real user home: USERPROFILE wins over HOME (under the hook HOME is the user's checkout)."""
     env = env if env is not None else os.environ
     for var in ("USERPROFILE", "HOME"):
         if env.get(var):

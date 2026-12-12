@@ -35,6 +35,9 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C17. a baselined plaintext-file entry is clean; --update-baseline records the
        subject (never any content).
   C18. a --secrets-dir override pointing at a non-directory fails CLOSED (exit 2).
+  C21. git_env() itself: HOME is pinned to USERPROFILE where it is set, and git given that
+       environment reads <USERPROFILE>/.gitconfig, not the HOME the hook set; without
+       USERPROFILE it keeps HOME (under the hook, the user's checkout).
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture).
@@ -54,6 +57,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "check_credential_hygiene.py"
+
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location("git_env", REPO / "tools" / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
 
 # Registered in sys.modules: @dataclass resolves the defining module through it
 # (exec_module without registration fails on Python 3.14+).
@@ -477,6 +486,34 @@ class CredentialHygiene(unittest.TestCase):
             r = run_cli(tmp, env, "--secrets-dir", str(new))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("legacy custody folder", r.stderr)
+
+    # C21 ------------------------------------------------------------------
+    def test_c21_git_env_takes_userprofile_as_home_where_it_is_set(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            profile, hook_home = tmp / "profile", tmp / "hook-home"
+            for home, label in ((profile, "profile"), (hook_home, "hook-home")):
+                home.mkdir()
+                (home / ".gitconfig").write_text(f"[probe]\n\twhere = {label}\n", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items()
+                    if not k.startswith("GIT_") and k not in ("USERPROFILE", "XDG_CONFIG_HOME")}
+            base["GIT_CONFIG_NOSYSTEM"] = "1"
+            for given, home, label in (({**base, "HOME": str(hook_home), "USERPROFILE": str(profile)},
+                                        profile, "profile"),
+                                       ({**base, "HOME": str(hook_home)}, hook_home, "hook-home")):
+                with self.subTest(userprofile="USERPROFILE" in given):
+                    saved = dict(os.environ)
+                    try:
+                        os.environ.clear()
+                        os.environ.update(given)
+                        env = cch.git_env()
+                    finally:
+                        os.environ.clear()
+                        os.environ.update(saved)
+                    self.assertEqual(env["HOME"], str(home))
+                    read = subprocess.run(["git", "config", "--get", "probe.where"], cwd=tmp, env=env,
+                                          capture_output=True, text=True, timeout=60)
+                    self.assertEqual(read.stdout.strip(), label, read.stderr)
 
 
 if __name__ == "__main__":
