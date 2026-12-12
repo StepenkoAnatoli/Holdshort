@@ -170,6 +170,31 @@ RUNNERS = {"exec", "eval", "compile"}
 FRAME_ATTRS = {"__globals__", "f_globals", "f_locals", "f_builtins", "f_back", "gi_frame", "cr_frame", "ag_frame",
                "tb_frame"}
 OBJECT_REACHERS = {"gc", "ctypes"}
+# Every import the host suites and their scripts make, exactly (GPT on de1295d, F5, F6): ("import", module) for
+# `import module`, ("from", module, name) for `from module import name`, none under another name (alias.asname) or
+# relative (ImportFrom.level; both flags). Any other import statement is an error, used or not; an import call
+# (__import__, import_module, find_spec, resolve_name) may name only a module the host suites import by statement,
+# and a fromlist only names they import from it (tools/test_fault_mutants.py checks the set both ways).
+IMPORT_ALLOWLIST = frozenset({
+    ("from", "__future__", "annotations"), ("from", "contextlib", "redirect_stderr"),
+    ("from", "contextlib", "redirect_stdout"), ("from", "datetime", "datetime"), ("from", "datetime", "timedelta"),
+    ("from", "datetime", "timezone"), ("from", "pathlib", "Path"), ("from", "types", "SimpleNamespace"),
+    ("from", "unittest", "mock"), ("from", "unittest.mock", "patch"),
+    *(("import", m) for m in (
+        "builtins", "contextlib", "copy", "errno", "fcntl", "functools", "hashlib", "holdshort_bt742_no_such_module",
+        "http.server", "importlib.util", "io", "itertools", "json", "math", "os", "re", "select", "shutil",
+        "signal", "socket", "stat", "subprocess", "sys", "tempfile", "threading", "time", "tracemalloc", "unittest",
+        "urllib.error", "urllib.request"))})
+IMPORTED_MODULES = frozenset(form[1] for form in IMPORT_ALLOWLIST if form[0] == "import")
+
+
+def import_forms(node: ast.AST) -> list[tuple[str, ...]]:
+    """The import forms an import statement makes, as IMPORT_ALLOWLIST spells them (a relative one with its dots)."""
+    if isinstance(node, ast.Import):
+        return [("import", a.name) for a in node.names]
+    if isinstance(node, ast.ImportFrom):
+        return [("from", "." * node.level + (node.module or ""), a.name) for a in node.names]
+    return []
 
 
 def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
@@ -1444,11 +1469,28 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"an import of the test file's own module ({sorted(targets & own)}) by call: "
                                         "its functions could be reached without their names (GPT on 76088b5, F2)"))
             continue
+        if targets is not None and any(_watched_module(t) for t in targets):
+            watched = ", ".join(repr(t) for t in sorted(targets) if _watched_module(t))
+            errors.append((node.lineno, f"an import of {watched} by call returns a watched module: the "
+                                        "inventory cannot follow it"))
+            continue
+        if targets is not None:  # only a module the host suites import, and only members they import from it
+            listed = _bound(node, meaning)[0].get("fromlist")
+            members = frozenset() if listed is None or (
+                isinstance(listed, ast.Constant) and listed.value is None) else None
+            if members is None and isinstance(listed, (ast.Tuple, ast.List)):
+                parts = [resolver.strings(e) for e in listed.elts]
+                members = None if any(p is None for p in parts) else frozenset().union(*parts)
+            outside = sorted(targets - IMPORTED_MODULES) + sorted(
+                f"{t}.{m}" for t in targets for m in (members or ()) if ("from", t, m) not in IMPORT_ALLOWLIST)
+            if members is None or outside:
+                what = f"{outside}" if members is not None else f"a fromlist the inventory cannot resolve " \
+                                                                 f"({ast.unparse(listed)[:40]})"
+                errors.append((node.lineno, f"an import by call of {what}: the inventory accepts only a module the "
+                                            "host suites import by statement, and a fromlist of names they import "
+                                            "from it (GPT on de1295d, F5)"))
+                continue
         if targets is not None:
-            if any(_watched_module(t) for t in targets):
-                watched = ", ".join(repr(t) for t in sorted(targets) if _watched_module(t))
-                errors.append((node.lineno, f"an import of {watched} by call returns a watched module: the "
-                                            "inventory cannot follow it"))
             continue
         if problem != "dynamic":
             errors.append((node.lineno, f"an import the inventory cannot resolve: {problem}"))
@@ -1502,6 +1544,13 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if what:
             errors.append((node.lineno, f"{what}: the test file's own module, its globals or any object could be "
                                         "reached without the name the inventory follows (GPT on 76088b5, F2)"))
+    for node in ast.walk(tree):  # an import statement only as the host suites make one (GPT on de1295d, F6)
+        at[0] = node
+        outside = [form for form in import_forms(node) if form not in IMPORT_ALLOWLIST]
+        if outside:
+            errors.append((node.lineno, f"an import no host suite makes ({', '.join(' '.join(f) for f in outside)}): "
+                                        "the inventory accepts only IMPORT_ALLOWLIST, used or not (GPT on de1295d, "
+                                        "F6)"))
     for node in ast.walk(tree):  # an import of a watched callable or a runner only under its own name; never runpy
         at[0] = node
         if isinstance(node, ast.Import):

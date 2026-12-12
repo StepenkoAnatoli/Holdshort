@@ -642,10 +642,10 @@ class T(unittest.TestCase):
 # problem; the reads at the end, by constant keys naming nothing watched or used only in comparisons, are not.
 ITEM_READS = '''
 import builtins
-import importlib
+import importlib.util
 import sys
 import unittest
-import unittest.mock
+import unittest.mock  # EXPECT
 
 
 class State:
@@ -709,7 +709,7 @@ class T(unittest.TestCase):
 
 # GPT on 4298e71, F1: the mock module imported by a name relative to its package.
 RELATIVE_IMPORT = '''
-import importlib
+import importlib.util
 import unittest
 
 class State:
@@ -725,12 +725,12 @@ class T(unittest.TestCase):
 # Every import form resolved as importlib resolves it, and what cannot be resolved statically (GPT on 4298e71, F1):
 # each EXPECT line is a problem; the controls, the same forms in an unrelated package, are not.
 IMPORT_FORMS = '''
-import importlib
 import importlib.util
-import pkgutil
+import importlib.util
+import pkgutil  # EXPECT
 import sys
 import unittest
-import unittest.mock
+import unittest.mock  # EXPECT
 
 
 class T(unittest.TestCase):
@@ -796,11 +796,11 @@ class T(unittest.TestCase):
         importlib.reload(unittest.mock)  # EXPECT
 
     def test_controls(self):
-        self.assertIsNotNone(importlib.import_module(".decoder", package="json"))
-        self.assertIsNotNone(importlib.import_module("..decoder", "json.scanner"))
-        self.assertIsNotNone(__import__("os", fromlist=["path"]))
+        self.assertIsNotNone(importlib.import_module(".server", package="http"))
+        self.assertIsNotNone(importlib.import_module("..server", "http.client"))
+        self.assertIsNotNone(__import__("contextlib", fromlist=["redirect_stdout"]))
         self.assertIsNotNone(importlib.util.find_spec("json"))
-        self.assertIsNotNone(importlib.util.find_spec(".decoder", "json"))
+        self.assertIsNotNone(importlib.util.find_spec(".server", "http"))
         self.assertIsNotNone(pkgutil.resolve_name("json:loads"))
         self.assertTrue("unittest" + ".mock" in sys.modules)  # EXPECT
 '''
@@ -856,8 +856,8 @@ def watched_matrix(table) -> str:
     module under another name; an alias (refused where its kind refuses aliases, else followed: its call judged); the
     member escaping as a value; and the member read out of its module's namespace. Every line marked EXPECT must be
     an inventory problem (an unmarked site or an error), and no other line."""
-    head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
-            "import pkgutil", "import unittest", "import unittest.mock"]
+    head = ["import builtins", "import importlib.machinery  # EXPECT", "import importlib.util", "import os",
+            "import pkgutil  # EXPECT", "import unittest", "import unittest.mock  # EXPECT"]  # no host suite's imports
     body = ["", "", "class T(unittest.TestCase):"]
     for k, (kind, spec) in enumerate((kind, spec) for kind in sorted(table) for spec in [table[kind]]):
         for j, member in enumerate(sorted(spec["members"])):
@@ -931,7 +931,7 @@ class T(unittest.TestCase):
 # every call passes positionally is resolved.
 BINDING = '''
 import unittest
-from importlib import import_module
+from importlib import import_module  # EXPECT
 
 target = "unittest.mock"
 
@@ -1003,7 +1003,7 @@ class T(unittest.TestCase):
 # filename; beside it a load with no location at all, a loader beside an explicit location, and an import given a
 # keyword it does not take. An explicit unrelated location with submodule_search_locations is no problem.
 LOADER_KEYWORDS = '''
-import importlib
+import importlib.util
 import importlib.util
 import unittest
 
@@ -1072,7 +1072,7 @@ def conformance_cases():
     shadowed by a local, a parameter, a module-level rebinding or a global declaration, which must be refused; (c) a
     part or sibling argument that is not an accepted form, which must be refused. Each source gives one value to a
     file loader as its location, an unrelated file whenever it resolves (GPT on 56f2d59, F1-F2)."""
-    head = ("import importlib.util\nimport os\nimport pathlib\nfrom pathlib import Path\n\n"
+    head = ("import importlib.util\nimport os\nfrom pathlib import Path\n\n"
             'D = "/usr/lib/python3/json"\nF = "/usr/lib/python3/json/decoder.py"\n')
 
     def source(expr, body="", params="", call="()", prelude=""):
@@ -1135,7 +1135,7 @@ def conformance_cases():
 # its two-constant control is not a problem.
 PARAM_SIBLING = '''
 import unittest
-from importlib import import_module
+from importlib import import_module  # EXPECT
 
 
 def load(name, other):
@@ -1164,7 +1164,7 @@ class T(unittest.TestCase):
 # beside it the other places the inventory resolves nothing: a default, a decorator, a return annotation, a class
 # base, a lambda, a comprehension. Module-level and function-body calls with an unrelated name are not problems.
 CONTEXTS = '''
-import importlib
+import importlib.util
 import unittest
 
 NAME = "sys"
@@ -1217,7 +1217,7 @@ class T(unittest.TestCase):
 # "json"; and two imports binding one name to two meanings (GPT's os, and Path, the callee the resolver accepts).
 # Never run: the inventory judges it.
 WILDCARD = '''
-import importlib
+import importlib.util
 import unittest
 
 NAME = "json"
@@ -1231,7 +1231,7 @@ class T(unittest.TestCase):
 '''
 
 BINDINGS = '''
-import importlib
+import importlib.util
 import os
 import alternate_os as os  # EXPECT
 import unittest
@@ -1251,7 +1251,7 @@ class T(unittest.TestCase):
 # A judged call's callee rebound otherwise than by its import (a parameter, an assignment), and a module holding a
 # watched callable used as a value.
 CALLEES = '''
-import importlib
+import importlib.util
 import unittest
 
 
@@ -1272,7 +1272,7 @@ class T(unittest.TestCase):
 # GPT on 3da4cd2, F3, exactly: a tuple unpacking whose other element is no accepted form; and its all-constant
 # control.
 TUPLE_UNPACKING = '''
-import importlib
+import importlib.util
 import unittest
 
 NAME, unused = ("json", object())
@@ -1291,7 +1291,7 @@ class T(unittest.TestCase):
 # the other normalisations pathlib makes, and the operations a str does not have ("/" and .parent of __file__). An
 # unrelated path normalised alike is not a problem.
 PATH_VALUES = '''
-import importlib
+import importlib.util
 import unittest
 from pathlib import Path
 
@@ -1313,7 +1313,7 @@ class T(unittest.TestCase):
 # GPT on 5fdb3ed, F1, exactly: a default calling __import__ under a parameter of that name (the default runs in
 # the enclosing scope, where __import__ is the builtin); and a judged call in a class body. Both are refused.
 DEFAULT_SHADOW = '''
-import importlib
+import importlib.util
 import unittest
 
 
@@ -1330,7 +1330,7 @@ class Suite(unittest.TestCase):
 
 # Python 3.12 type aliases and type parameters: evaluated lazily, in their own scope. Refused.
 TYPE_SCOPES = '''
-import importlib
+import importlib.util
 import unittest
 
 type Alias = importlib.import_module("json")  # EXPECT
@@ -1381,7 +1381,7 @@ def declares():
 
 
 def other():
-    import importlib
+    import importlib.util
     return importlib.import_module("json")
 
 
@@ -1412,7 +1412,7 @@ class T(unittest.TestCase):
 # GPT on 5fdb3ed, F3, exactly: other = importlib.import_module("importlib"), then other.import_module("sys"); with
 # it, the other judges reading the same modules: a namespace key and a loader's location. Never run.
 WATCHED_ONE_SET = '''
-import importlib
+import importlib.util
 import importlib.util
 import sys
 import unittest
@@ -1432,7 +1432,7 @@ class T(unittest.TestCase):
 # GPT on 5fdb3ed, F4, exactly: NAME, (x, y) = ("json", "a") was accepted; with it, a nested list target. Only a
 # flat tuple of plain names is accepted. Never run: the inventory judges it.
 NESTED_TUPLE = '''
-import importlib
+import importlib.util
 import unittest
 
 NAME, (x, y) = ("json", "a")
@@ -1451,7 +1451,7 @@ class T(unittest.TestCase):
 # str); and a script's {P!r} placeholder with P = Path("json") became the str "json" (its text is PosixPath('json')).
 # With them, a path as a package, a getattr name and a namespace key. Never run: the inventory judges them.
 PATH_KINDS = '''
-import importlib
+import importlib.util
 import subprocess
 import sys
 import unittest
@@ -1463,7 +1463,7 @@ importlib.import_module(".decoder", Path("json"))  # EXPECT
 getattr(P, Path("parent"))  # EXPECT
 held = sys.modules[Path("json")]  # EXPECT
 SCRIPT = f"""  # EXPECT
-import importlib
+import importlib.util
 importlib.import_module({P!r})  # EXPECT
 importlib.import_module("json")
 """
@@ -1483,7 +1483,7 @@ class T(unittest.TestCase):
 # separator; with it, a NUL, and paths whose drive gives Windows another path: a parent and a "/" whose right-hand
 # side carries a drive. Never run: the inventory judges them.
 PATH_FLAVORS = '''
-import importlib
+import importlib.util
 import importlib.util
 import unittest
 from pathlib import Path
@@ -1559,11 +1559,15 @@ ODD_PROBLEMS = [
 if PureWindowsPath("//").as_posix() != PurePosixPath("//").as_posix():
     for _form in (10, 11, 13, 14):
         ODD_PROBLEMS[_form] = ODD_PROBLEMS[_form] + ["//"]
+# An import call may name only a module the host suites import by statement, none of which is an odd value: every
+# value is a problem in each import form, resolved or not (GPT on de1295d, F5).
+for _form in (0, 1, 2, 3, 4, 9):
+    ODD_PROBLEMS[_form] = list(ODD_VALUES)
 
 
 def odd_values_fixture():
-    lines = ["import importlib", "import importlib.machinery", "import importlib.util", "import pkgutil",
-             "import sys", "import unittest", "from pathlib import Path", ""]
+    lines = ["import importlib.machinery  # EXPECT", "import importlib.util", "import pkgutil  # EXPECT",
+             "import sys", "import unittest", "from pathlib import Path", ""]  # no host suite's imports (de1295d, F6)
     lines += [form.format(v=repr(v)) + ("  # EXPECT" if v in ODD_PROBLEMS[f] else "")
               for f, form in enumerate(ODD_FORMS) for v in ODD_VALUES]
     lines += ["", "", "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
@@ -1739,7 +1743,7 @@ class T(unittest.TestCase):
 # another import; a watched module read as a value or by attribute beside a parameter of its name. Controls: an
 # unrelated parameter read and called (no problem). Never run: the inventory judges it.
 NAME_BINDINGS = '''
-import importlib
+import importlib.util
 import unittest
 
 
@@ -1784,7 +1788,7 @@ class T(unittest.TestCase):
 # GPT on b0804b5, F2, the second hole exactly: a type parameter named as a module constant, the constant read in the
 # generic function's body; with a generic class and a type alias. Every generic scope is refused (Python 3.12).
 GENERIC_SCOPES = '''
-import importlib
+import importlib.util
 import unittest
 
 NAME = "json"
@@ -1869,13 +1873,13 @@ class T(unittest.TestCase):
 # given the same submodule (already errors: an import by call, a sys.modules key, a loader's location); controls: an
 # ordinary member of a watched module (unittest.TestCase, sys.argv) as a value (no problem). Never run.
 WATCHED_SUBMODULES = '''
-import importlib
-import importlib.metadata
+import importlib.util
+import importlib.metadata  # EXPECT
 import importlib.resources as resources  # EXPECT
 import importlib.util
 import sys
 import unittest
-import unittest.case
+import unittest.case  # EXPECT
 from importlib import resources as found  # EXPECT
 
 saved = resources  # EXPECT
@@ -1899,10 +1903,10 @@ class T(base):
 # The class: every judged callee that reads a value, given an argument Python would refuse (an extra positional, a
 # duplicate, a missing one, a bool level); controls: the same calls bound correctly (no problem). Never run.
 SIGNATURE_BINDING = '''
-import importlib
-import importlib.machinery
 import importlib.util
-import pkgutil
+import importlib.machinery  # EXPECT
+import importlib.util
+import pkgutil  # EXPECT
 import unittest
 
 
@@ -1943,7 +1947,7 @@ class T(unittest.TestCase):
 # an unrelated module in upper case (no problem); and str() of a path read by a str-only judge: with a separator
 # (its Windows text differs: an error) and without (the same text: no problem). Never run.
 CASE_AND_TEXT = '''
-import importlib
+import importlib.util
 import importlib.util
 import unittest
 from pathlib import Path
@@ -1974,7 +1978,7 @@ import sys
 import unittest
 from pathlib import Path
 
-CODE = "import importlib; importlib.import_module('sys')"  # EXPECT
+CODE = "import importlib.util; importlib.import_module('sys')"  # EXPECT
 
 
 def run():
@@ -1984,12 +1988,12 @@ def run():
 
 
 def short():
-    return subprocess.run([sys.executable, "-c", '''import importlib
+    return subprocess.run([sys.executable, "-c", '''import importlib.util
 importlib.import_module('sys')'''], check=True)  # EXPECT
 
 
 def one_line():
-    return subprocess.run([sys.executable, "-c", "import importlib; importlib.import_module('sys')"])  # EXPECT
+    return subprocess.run([sys.executable, "-c", "import importlib.util; importlib.import_module('sys')"])  # EXPECT
 
 
 def named():
@@ -1997,13 +2001,13 @@ def named():
 
 
 def runners():
-    exec("import importlib; importlib.import_module('sys')")  # EXPECT
+    exec("import importlib.util; importlib.import_module('sys')")  # EXPECT
     eval("__import__('sys')")  # EXPECT
-    return compile("import importlib; importlib.import_module('sys')", "<s>", "exec")  # EXPECT
+    return compile("import importlib.util; importlib.import_module('sys')", "<s>", "exec")  # EXPECT
 
 
 def written(root):
-    (Path(root) / "x.py").write_text("import importlib; importlib.import_module('sys')")  # EXPECT
+    (Path(root) / "x.py").write_text("import importlib.util; importlib.import_module('sys')")  # EXPECT
 
 
 def unreadable(code):
@@ -2167,7 +2171,7 @@ from builtins import exec as execute  # EXPECT
 def through_aliases(source, root):
     run("child.py")  # EXPECT
     execute(source)  # EXPECT
-    (Path(root) / "x.py").write_bytes(b"import importlib; importlib.import_module('sys')")  # EXPECT
+    (Path(root) / "x.py").write_bytes(b"import importlib.util; importlib.import_module('sys')")  # EXPECT
 
 
 def through_builtins():
@@ -2206,11 +2210,11 @@ def run(source):
 
 
 def fields():
-    exec(f"import importlib; importlib.import_module({NAME})")  # EXPECT
-    exec(f"import importlib; importlib.import_module({NAME!s})")  # EXPECT
-    exec(f"import importlib; importlib.import_module({NAME!r:>10})")  # EXPECT
+    exec(f"import importlib.util; importlib.import_module({NAME})")  # EXPECT
+    exec(f"import importlib.util; importlib.import_module({NAME!s})")  # EXPECT
+    exec(f"import importlib.util; importlib.import_module({NAME!r:>10})")  # EXPECT
     exec(f"print('a{NAME!r}')")  # EXPECT
-    exec(f"import importlib; importlib.import_module({NAME!r})")
+    exec(f"import importlib.util; importlib.import_module({NAME!r})")
 
 
 class T(unittest.TestCase):
@@ -2307,7 +2311,7 @@ def node_fixture() -> tuple[str, dict]:
 # test file's own module imported (under its name, through its package, from its package, by call), its own file
 # loaded, a function's globals and a frame's, gc and ctypes (errors); the direct call (no problem). Never run.
 SELF_REFERENCES = '''
-import importlib
+import importlib.util
 import importlib.util
 import sys
 import unittest
@@ -2344,11 +2348,11 @@ class T(unittest.TestCase):
 # by from-import or attribute, called or as a value: another sys member, a submodule (imported or read), a member of
 # a member (errors); the members the host suites use, called and as values (no problem). Never run.
 WATCHED_MEMBER_USES = '''
-import importlib
+import importlib.util
 import importlib.util
 import sys
 import unittest
-import unittest.case
+import unittest.case  # EXPECT
 from importlib.util import sys as exported  # EXPECT
 from importlib import resources  # EXPECT
 
@@ -2530,10 +2534,47 @@ FLAG_VALUES = {
 }
 
 
+# GPT on de1295d, F5 and F6, exactly: __import__ of runpy and of gc; the test file's own module through
+# __import__'s fromlist; an unused import of unittest.loader; an unused `from builtins import exec`; sys re-exported
+# through os and held. The rest of the class: any import statement outside the host suites' own forms (another
+# submodule, another member of an allowed module, a module never imported), and any import call whose module is no
+# module the host suites import by statement, or whose fromlist names a member they never import from it, or that
+# the inventory cannot resolve (errors); the host suites' own forms, and __import__ of a module they import, with a
+# fromlist they import from it (no problem). Never run.
+IMPORT_ALLOWLIST_USES = '''
+import contextlib
+import json
+import os
+import sys
+import unittest
+import unittest.loader  # EXPECT
+from builtins import exec  # EXPECT
+from os import sys as other_sys  # EXPECT
+from os import path  # EXPECT
+import importlib  # EXPECT
+import runpy  # EXPECT
+from contextlib import redirect_stdout
+held = other_sys
+fine = __import__("json")
+also = __import__("os")
+runner = __import__("runpy")  # EXPECT
+reacher = __import__("gc")  # EXPECT
+own = __import__("tools", fromlist=("fx_import_allowlist_uses",))  # EXPECT
+listed = __import__("os", fromlist=("path",))  # EXPECT
+member = __import__("contextlib", fromlist=("redirect_stdout",))
+unknown = __import__(sys.argv[1])  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
-    "import": ('{f}({v})', ["unittest.mock", "json.decoder"], False),
+    "import": ('{f}({v})', ["unittest.mock", "http.server"], False),  # http.server: a host's (de1295d, F5)
     "pkgutil.resolve_name": ('{f}({v})', ["unittest.mock:patch", "json:loads"], False),
     "file-loader": ('{f}("m", {v})', ["/usr/lib/python3/unittest/mock.py", "/usr/lib/python3/json/decoder.py"], True),
     "getattr": ('{f}(Holder, {v})', ["__setattr__", "__dict__", "now"], False),
@@ -2550,8 +2591,8 @@ def judge_matrix(table) -> str:
     F1); each with a watched and an unrelated target; through the direct call, a name imported under another name,
     and each followed alias. Lines marked EXPECT must be problems, and no others: a watched target is one, an
     unrelated one is not, a refused form always is."""
-    head = ["import builtins", "import importlib", "import importlib.machinery", "import importlib.util", "import os",
-            "import pathlib", "import pkgutil", "import unittest", "from pathlib import Path", "", "",
+    head = ["import builtins", "import importlib.machinery  # EXPECT", "import importlib.util", "import os",
+            "import pkgutil  # EXPECT", "import unittest", "from pathlib import Path", "", "",  # no host's imports
             "class Holder:", "    now = 1", ""]
     body = ["", "class T(unittest.TestCase):"]
     rows = []
@@ -2757,7 +2798,12 @@ class CaseKeys(unittest.TestCase):
     def test_two_helper_files_with_one_name_are_told_apart_by_their_paths(self):
         tree = Tree(SAME_BASENAME)
         self.addCleanup(tree.close)
-        p = tree.run("--jobs", "1", "--timeout", "120")
+        # a helper's import is no host suite's (GPT on de1295d, F6): proved despite it, to tell the two helpers apart
+        p = tree.run("--dev", "--jobs", "1", "--timeout", "120")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
+        self.assertEqual(sorted(int(line.split(":")[1]) for line in problems),
+                         [at(SAME_BASENAME["fx_basename.py"], "import tools.hx.helper"),
+                          at(SAME_BASENAME["fx_basename.py"], "import tools.hy.helper")], p.stdout)
         m, t = "tools.fx_basename.T.test_one", SAME_BASENAME["fx_basename.py"]
         first = m + lvl([("tools/fx_basename.py", at(t, ".row(self")), ("tools/hx/helper.py", 2)], "x")
         got = rows(p.stdout)
@@ -3014,10 +3060,12 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
-        self.assertEqual([int(line.split(":")[1]) for line in problems],
+        self.assertEqual(sorted({int(line.split(":")[1]) for line in problems}),
                          [at(MODULE_ALIAS, "import unittest.mock as m"), at(MODULE_ALIAS, "alias = m")], p.stdout)
-        self.assertIn("asname 'm'", problems[0])  # an import under another name (GPT on de1295d, F1)
-        self.assertIn("used as a value", problems[1])
+        first = [line for line in problems if int(line.split(":")[1]) == at(MODULE_ALIAS, "import unittest.mock as m")]
+        self.assertTrue(any("asname 'm'" in line for line in first), first)  # under another name (GPT on de1295d, F1)
+        self.assertTrue(any("an import no host suite makes" in line for line in first), first)  # (F6)
+        self.assertIn("used as a value", problems[-1])
         self.assertEqual(p.returncode, 1)
 
     def test_every_escape_of_a_watched_name_or_namespace_is_a_site_or_an_error(self):
@@ -3036,8 +3084,9 @@ class Inventory(unittest.TestCase):
         p = tree.run("--inventory")
         problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
         self.assertEqual([int(line.split(":")[1]) for line in problems],
-                         [at(MODULES_ITEM, 'alias = sys.modules["unittest.mock"]')], p.stdout)
-        self.assertIn("read, copied, viewed or passed on", problems[0])  # any sys.modules read (76088b5's direction)
+                         [at(MODULES_ITEM, "import unittest.mock"),  # no host suite's import (GPT on de1295d, F6)
+                          at(MODULES_ITEM, 'alias = sys.modules["unittest.mock"]')], p.stdout)
+        self.assertIn("read, copied, viewed or passed on", problems[1])  # any sys.modules read (76088b5's direction)
         self.assertEqual(p.returncode, 1)
 
     def test_every_read_of_a_watched_object_from_a_mapping_or_an_import_is_refused(self):
@@ -3658,6 +3707,36 @@ class Inventory(unittest.TestCase):
         de1295d, F1)."""
         self.assertIn("Constant", node_types())
         self.assertNotIn("Num", node_types())
+
+    def test_an_import_is_accepted_only_as_the_host_suites_make_one(self):
+        for name, text in (("fx_import_allowlist_uses.py", IMPORT_ALLOWLIST_USES),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_make_exactly_the_allowed_imports(self):
+        """IMPORT_ALLOWLIST is exactly the import statements the host suites and their scripts make, and every module
+        their import calls name is one they import by statement (GPT on de1295d, F5, F6)."""
+        import ast
+        tool = load_tool()
+        made, called = set(), set()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for t in [tree] + [s[3] for s in tool.scripts(text, tree)]:
+                for node in ast.walk(t):
+                    made |= set(tool.import_forms(node))
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "__import__"
+                            and node.args and isinstance(node.args[0], ast.Constant)):
+                        called.add(node.args[0].value)
+        self.assertEqual(sorted(made), sorted(tool.IMPORT_ALLOWLIST))
+        self.assertTrue(called)
+        self.assertEqual(sorted(called - tool.IMPORTED_MODULES), [])
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
