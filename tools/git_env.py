@@ -1,6 +1,6 @@
 """Keep the developer's own git config, and the caller's repository, out of the gate and its tests.
 
-Three things would otherwise reach a test's git processes:
+Four things would otherwise reach a test's git processes:
 
 * Config given on a git command line. `git -c name=value <command>` puts the setting in
   GIT_CONFIG_PARAMETERS (newer Git can also use GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n>
@@ -8,16 +8,24 @@ Three things would otherwise reach a test's git processes:
   hook included, and it overrides even the config files a test points git at. `-c
   user.name=...` replaced the name tools/test_install_hooks.py checks, and `-c
   commit.gpgsign=true` made the test repositories' commits ask for a signing key.
-* Personal config: ~/.gitconfig and $XDG_CONFIG_HOME/git/config. The pre-commit hook
-  sets HOME to the repository, so the gate never reads it there; a test run on its own
-  would. System config (/etc/gitconfig, or Git for Windows' own) is read under the hook
-  too, so it is kept.
+* Personal config: ~/.gitconfig and $XDG_CONFIG_HOME/git/config, or the file
+  GIT_CONFIG_GLOBAL names in their place. isolate_git_config() points GIT_CONFIG_GLOBAL at
+  an empty file, so a test reads neither, under the pre-commit hook or run on its own.
+  isolated_env() keeps personal config: the gate's other checks may read it
+  (tools/check_credential_hygiene.py inspects the user's config on purpose). Under the hook
+  HOME is the gate's worktree, so they do not read ~/.gitconfig there, but they still read
+  an XDG_CONFIG_HOME or GIT_CONFIG_GLOBAL the caller set. System config (/etc/gitconfig, or
+  Git for Windows' own) is read under the hook too, so it is kept.
 * The caller's repository: the variables that point git at a repository or a part of one
   (`git rev-parse --local-env-vars`, less the command-line config above): GIT_DIR,
   GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG and the rest. With
   GIT_COMMON_DIR or GIT_CONFIG naming the user's repository, a test's `git config` in its own
   scratch repository wrote the user's config. The pre-commit hook clears them before the
   gate; a gate or test started by hand with one set would still follow it.
+* Replacement objects: refs/replace in the user's repository makes git read one object in
+  another's place, in a checkout and in history alike, and CI never fetches them. Both
+  functions set GIT_NO_REPLACE_OBJECTS=1 (what `git --no-replace-objects` sets), whatever
+  the caller had, as the pre-commit hook does.
 
 tools/run_regression.py runs each check with isolated_env(). Each test that starts git
 calls isolate_git_config() when it loads, so it sees the config it would see under the hook
@@ -48,15 +56,21 @@ REPOSITORY_LOCATION = frozenset({
 })
 
 
+NO_REPLACE_OBJECTS = "GIT_NO_REPLACE_OBJECTS"
+
+
 def _callers(name: str) -> bool:
     return bool(COMMAND_LINE_CONFIG.fullmatch(name)) or name in REPOSITORY_LOCATION
 
 
 def isolated_env(environ=None) -> dict:
     """A copy of `environ` (default os.environ) without command-line git config and without
-    the variables that point git at a repository."""
+    the variables that point git at a repository, in which git applies no replacement
+    object."""
     environ = os.environ if environ is None else environ
-    return {k: v for k, v in environ.items() if not _callers(k)}
+    env = {k: v for k, v in environ.items() if not _callers(k)}
+    env[NO_REPLACE_OBJECTS] = "1"
+    return env
 
 
 def isolate_git_config() -> None:
@@ -64,6 +78,7 @@ def isolate_git_config() -> None:
     find their repositories themselves."""
     for name in [k for k in os.environ if _callers(k)]:
         del os.environ[name]
+    os.environ[NO_REPLACE_OBJECTS] = "1"
     os.environ["GIT_CONFIG_GLOBAL"] = _empty_config()
 
 

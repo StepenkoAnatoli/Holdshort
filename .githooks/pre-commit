@@ -21,10 +21,12 @@
 # recorded by the commit it points at: its directory is empty in the gate's
 # checkout, as in CI's (no submodules are fetched), whatever submodule.recurse
 # says, and the hook's last check compares that commit. Replacement objects
-# (refs/replace, which CI does not fetch) are not applied: the gate sees the
-# objects the commit records. Filter drivers, and attributes from outside the
-# repository (core.attributesFile, .git/info/attributes), still apply, as in
-# the user's own checkout; the repository's .gitattributes name no filter.
+# (refs/replace, which CI does not fetch) are applied nowhere: not to the
+# gate's checkout, and not to what the gate reads through git, history
+# included (GIT_NO_REPLACE_OBJECTS=1). Filter drivers, and attributes from
+# outside the repository (core.attributesFile, .git/info/attributes), still
+# apply, as in the user's own checkout; the repository's .gitattributes name no
+# filter.
 #
 # Nothing in the user's checkout is touched: not its files (staged, unstaged or
 # untracked), not its index or stash, and not the state of a merge,
@@ -57,8 +59,12 @@
 # (tools/test_pre_commit_hook.py).
 #
 # The gate runs with HOME set to the root of the checkout it runs in (the
-# temporary worktree), so no personal git config reaches its tests
-# (tools/git_env.py).
+# temporary worktree), so ~/.gitconfig is not read there. Its tests read no
+# personal git config at all: tools/git_env.py points GIT_CONFIG_GLOBAL, which
+# stands for ~/.gitconfig and $XDG_CONFIG_HOME/git/config alike, at an empty
+# file. Its other checks still read an XDG_CONFIG_HOME or GIT_CONFIG_GLOBAL the
+# caller set; tools/check_credential_hygiene.py reads the user's config on
+# purpose.
 #
 # Neither the gate nor its checkout inherits any variable that points git at a
 # repository or a part of one (`git rev-parse --local-env-vars`: GIT_DIR,
@@ -66,6 +72,9 @@
 # test's `git config` in its own scratch repository would otherwise write the
 # user's. Config given on git's command line is kept; the gate drops it for its
 # checks (tools/git_env.py, which drops both kinds for every check and test).
+# The one such variable the hook sets is GIT_NO_REPLACE_OBJECTS=1, for its own
+# git commands and the gate's alike, as tools/git_env.py sets it for every check
+# and test.
 #
 # A checkout must lead git to its repository by its .git (a directory, or a
 # file such as `git worktree add` and `git init --separate-git-dir` make): git
@@ -152,6 +161,11 @@ for VAR in $LOCAL_VARS; do
     *) unset "$VAR" || refuse "cannot clear $VAR" ;;
   esac
 done
+# No replacement object (refs/replace, which CI does not fetch) is applied by
+# any git from here on: the hook's, in the gate's checkout, or the gate's own,
+# which reads history (tools/check_calibration_evidence.py). It is what git's
+# --no-replace-objects sets.
+export GIT_NO_REPLACE_OBJECTS=1
 # From here git finds the repository from the checkout, as the gate does
 # (--local-state-root): the checkout must lead to it by its .git (a directory,
 # or a file as `git worktree add` and `git init --separate-git-dir` make). A
@@ -273,11 +287,10 @@ git_path -C "$WT" rev-parse --show-prefix && WT_PREFIX="$GOT"
 # inherit sparse checkout, which would leave files out of the checkout (and the
 # gate would pass without them); the sparse index and core.ignoreStat would
 # hide them from the checks below. Links and line endings as CI checks them out,
-# no submodule checked out, and no replacement object applied (see the top of
-# this file).
+# and no submodule checked out (see the top of this file).
 wt_git() {
-  git --no-replace-objects -C "$WT" -c core.sparseCheckout=false -c index.sparse=false \
-    -c core.ignoreStat=false -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
+  git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false -c core.ignoreStat=false \
+    -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
 }
 wt_git read-tree --no-recurse-submodules --no-sparse-checkout --reset -u "$TREE" \
   || refuse "cannot check out the content being committed"
@@ -321,7 +334,7 @@ fi
 # Intent-to-add entries are left out, as `git write-tree` and `git commit` leave
 # them out; submodule commits are compared whatever the config says.
 DIFF_EXIT=0
-GIT_INDEX_FILE="$IDX" git --no-replace-objects diff-index --cached --quiet --ignore-submodules=none \
+GIT_INDEX_FILE="$IDX" git diff-index --cached --quiet --ignore-submodules=none \
   --ita-invisible-in-index "$TREE" -- || DIFF_EXIT=$?
 if [ "$DIFF_EXIT" -eq 1 ]; then
   refuse "the index changed while the gate ran: the gate checked tree ${TREE:0:12}," \

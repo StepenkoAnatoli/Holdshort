@@ -22,7 +22,14 @@ Pins:
     hook would otherwise hand the gate from the commit: the list holds every name the Git
     running the test reads (`git rev-parse --local-env-vars`), and a scratch repository's
     `git config`, which wrote the user's config under GIT_COMMON_DIR or GIT_CONFIG, writes its
-    own once they are dropped;
+    own once they are dropped, and holds the identity it set;
+  * check_env() sets GIT_NO_REPLACE_OBJECTS=1 whatever the caller had, and so does
+    isolate_git_config(): a real git given check_env() reads the blob a commit records, where
+    the unscrubbed environment reads its refs/replace replacement, in a checkout and in
+    history alike (CI fetches no replacement);
+  * check_env() keeps XDG_CONFIG_HOME and GIT_CONFIG_GLOBAL: the gate's checks may read
+    personal config (tools/check_credential_hygiene.py), while a test reads none, from
+    ~/.gitconfig, ~/.config/git/config or $XDG_CONFIG_HOME/git/config;
   * main() passes that environment to every check;
   * every test file that starts git drops that config itself when it loads (tools/git_env.py),
     so it is isolated when run on its own too: checked over the source of each test file, and
@@ -119,12 +126,59 @@ class RepositoryVariables(unittest.TestCase):
 
     def test_they_are_dropped_and_the_rest_kept(self):
         parent = {name: "/user/repo/.git" for name in _git_env.REPOSITORY_LOCATION}
-        parent.update(GIT_AUTHOR_NAME="kept", GIT_CONFIG_GLOBAL="/tmp/isolated-global", PATH="/usr/bin")
+        parent.update(GIT_AUTHOR_NAME="kept", GIT_CONFIG_GLOBAL="/tmp/isolated-global",
+                      XDG_CONFIG_HOME="/home/user/.config", PATH="/usr/bin")
         env = gate.check_env(parent)
-        for name in _git_env.REPOSITORY_LOCATION:
+        for name in _git_env.REPOSITORY_LOCATION - {"GIT_NO_REPLACE_OBJECTS"}:
             self.assertNotIn(name, env)
-        for name in ("GIT_AUTHOR_NAME", "GIT_CONFIG_GLOBAL", "PATH"):
+        # the caller's value is dropped; replacement objects are off for every check
+        self.assertEqual(env["GIT_NO_REPLACE_OBJECTS"], "1")
+        self.assertEqual(gate.check_env({"PATH": "/usr/bin"})["GIT_NO_REPLACE_OBJECTS"], "1")
+        # personal config is the checks' own to read (tools/check_credential_hygiene.py)
+        for name in ("GIT_AUTHOR_NAME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "PATH"):
             self.assertEqual(env[name], parent[name])
+        self.assertEqual(parent["GIT_NO_REPLACE_OBJECTS"], "/user/repo/.git",
+                         "the caller's mapping must not be changed")
+
+    def test_no_check_or_test_applies_a_replacement_object(self):
+        # refs/replace makes git read another object in a recorded one's place, in a checkout
+        # and in history (tools/check_calibration_evidence.py reads history); CI fetches none.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            empty = tmp / "empty-config"
+            empty.write_text("", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty),
+                        GIT_AUTHOR_NAME="A", GIT_AUTHOR_EMAIL="a@example.invalid",
+                        GIT_COMMITTER_NAME="A", GIT_COMMITTER_EMAIL="a@example.invalid")
+            repo = tmp / "repo"
+            repo.mkdir()
+
+            def git(*args, env=base, stdin=None):
+                return subprocess.run(["git", *args], cwd=repo, env=env, input=stdin,
+                                      capture_output=True, text=True, check=True).stdout
+
+            git("init", "-q")
+            (repo / "f.txt").write_text("recorded\n", encoding="utf-8")
+            git("add", "f.txt")
+            git("commit", "-q", "-m", "x")
+            recorded = git("rev-parse", "HEAD:f.txt").strip()
+            git("replace", recorded, git("hash-object", "-w", "--stdin", stdin="replaced\n").strip())
+            self.assertEqual(git("show", "HEAD:f.txt"), "replaced\n",
+                             "precondition: the unscrubbed environment applies the replacement")
+            for given in (base, {**base, "GIT_NO_REPLACE_OBJECTS": ""}):
+                with self.subTest(caller=given.get("GIT_NO_REPLACE_OBJECTS")):
+                    self.assertEqual(git("show", "HEAD:f.txt", env=gate.check_env(given)),
+                                     "recorded\n")
+            code = ("import importlib.util, subprocess, sys\n"
+                    "spec = importlib.util.spec_from_file_location('git_env', sys.argv[1])\n"
+                    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                    "m.isolate_git_config()\n"
+                    "sys.stdout.write(subprocess.run(['git', 'show', 'HEAD:f.txt'],"
+                    " capture_output=True, text=True, check=True).stdout)\n")
+            test = subprocess.run([sys.executable, "-c", code, str(TOOLS / "git_env.py")],
+                                  cwd=repo, env=base, capture_output=True, text=True, check=True)
+            self.assertEqual(test.stdout, "recorded\n")
 
     def test_the_list_holds_every_name_this_git_reads(self):
         listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True,
@@ -163,6 +217,10 @@ class RepositoryVariables(unittest.TestCase):
                         subprocess.run(["git", "config", "user.name", "Scratch Test User"],
                                        cwd=scratch, env=env, check=True)
                         changed = (user / ".git" / "config").read_bytes() != config
+                        own = subprocess.run(["git", "config", "--local", "user.name"], cwd=scratch,
+                                             env=base, capture_output=True, text=True).stdout.strip()
+                        self.assertEqual(own, "" if not scrubbed else "Scratch Test User",
+                                         "the scratch repository holds the identity it set")
                         self.assertEqual(changed, not scrubbed,
                                          "precondition: unscrubbed, git writes the user's config"
                                          if not scrubbed else "scrubbed, it must not")
@@ -440,8 +498,9 @@ class TestsIsolateGitConfig(unittest.TestCase):
         self.assertEqual(path.stat().st_size, 0)
 
     def test_a_test_ignores_personal_config_as_under_the_hook(self):
-        # The hook sets HOME to the repository, so the gate never reads ~/.gitconfig. A test
-        # run on its own skips personal config too, wherever git would find it.
+        # A test reads no personal config, wherever git would find it: under the hook (whose
+        # HOME hides ~/.gitconfig, but not an XDG_CONFIG_HOME the caller set) and run on its
+        # own alike. The gate's checks still read it (see check_env()).
         placements = {
             "~/.gitconfig": lambda home, xdg: home / ".gitconfig",
             "~/.config/git/config": lambda home, xdg: home / ".config" / "git" / "config",
