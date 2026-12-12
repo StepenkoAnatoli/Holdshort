@@ -2195,9 +2195,9 @@ def through_builtins():
 
 
 def controls():
-    exec("pass")
-    eval("1")
-    return compile("1", "<s>", "eval")
+    exec("pass")  # EXPECT
+    eval("1")  # EXPECT
+    return compile("1", "<s>", "eval")  # EXPECT
 
 
 class T(unittest.TestCase):
@@ -2228,7 +2228,7 @@ def fields():
     exec(f"import importlib.util; importlib.import_module({NAME!s})")  # EXPECT
     exec(f"import importlib.util; importlib.import_module({NAME!r:>10})")  # EXPECT
     exec(f"print('a{NAME!r}')")  # EXPECT
-    exec(f"import importlib.util; importlib.import_module({NAME!r})")
+    exec(f"import importlib.util; importlib.import_module({NAME!r})")  # EXPECT
 
 
 class T(unittest.TestCase):
@@ -2413,10 +2413,10 @@ def scripts():
     eval("x = 1")  # EXPECT
     compile("x = 1", "<s>", "eval")  # EXPECT
     compile("x = 1", "<s>", MODE)  # EXPECT
-    exec("x = 1")
-    eval("1 + 1")
-    compile("x = 1", "<s>", "exec")
-    return compile("1", "<s>", mode="eval")
+    exec("x = 1")  # EXPECT
+    eval("1 + 1")  # EXPECT
+    compile("x = 1", "<s>", "exec")  # EXPECT
+    return compile("1", "<s>", mode="eval")  # EXPECT
 
 
 class T(unittest.TestCase):
@@ -2693,6 +2693,37 @@ def run():
     subprocess.run([sys.executable, "-c", f"# {NAME!r}\\nx = 'fault-mutants-field:0:0'"])  # EXPECT
     subprocess.run([sys.executable, "-c", f"x = {NAME!r}\\ny = 'fault-mutants-field:0:0'"])
     subprocess.run([sys.executable, "-c", f"x = {NAME!r}"])
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+"""
+
+
+# GPT on de1295d, F2 and F8, exactly: an exec whose source holds another exec of a statement that does not compile
+# there; and eval of a source with leading spaces, which eval strips (falsely rejected as unexpected indent). By the
+# coordinator's direction on de1295d, the host suites run no exec, eval or compile, so each is refused in any form,
+# and no script carries another. The rest of the class: exec, eval and compile given sources that compile (errors,
+# runners); a -c script that launches another -c script, writes a .py file's content, or holds a scripted literal
+# (errors, nested); a -c script that carries none (no problem). Never run.
+NESTED_RUNNERS = """
+import subprocess
+import sys
+import unittest
+
+LAUNCHER = "import subprocess, sys; subprocess.run([sys.executable, '-c', 'pass'])"  # EXPECT
+
+
+def run():
+    exec("exec('return 1')")  # EXPECT
+    eval("  1 + 1")  # EXPECT
+    exec("x = 1")  # EXPECT
+    compile("x = 1", "<s>", "exec")  # EXPECT
+    subprocess.run([sys.executable, "-c", LAUNCHER])
+    subprocess.run([sys.executable, "-c", "from pathlib import Path; Path('x.py').write_text('pass')"])  # EXPECT
+    subprocess.run([sys.executable, "-c", "import sys; SOURCE = 'import os'; sys.exit(0)"])  # EXPECT
+    subprocess.run([sys.executable, "-c", "import sys; sys.exit(0)"])
 
 
 class T(unittest.TestCase):
@@ -3921,6 +3952,17 @@ class Inventory(unittest.TestCase):
 
     def test_each_f_string_field_of_a_script_stands_as_its_own_string_literal(self):
         for name, text in (("fx_field_standing.py", FIELD_STANDING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_no_script_runner_in_any_form_and_no_script_carries_another(self):
+        for name, text in (("fx_nested_runners.py", NESTED_RUNNERS),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)

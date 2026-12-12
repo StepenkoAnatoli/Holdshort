@@ -464,10 +464,9 @@ def _literal(expr: ast.AST | None, tree: ast.AST, salt: int = 0):
 
 def _carriers(tree: ast.AST):
     """[(node naming the script, its expression or None, what carries it, must it be read, the mode it is compiled
-    in)]: every argument after "-c" in a list or tuple, the source given to exec, eval or compile (each must be a
-    script the inventory reads; eval's is an expression, compile's in its literal mode, None when that is no literal
-    mode), and the content written to a .py file (a script when it is a literal; any other value is a file's own
-    text)."""
+    in)]: every argument after "-c" in a list or tuple (a script the inventory must read), and the content written to
+    a .py file (a script when it is a literal; any other value is a file's own text). exec, eval and compile carry
+    none: no host suite uses them, and each is refused in any form (GPT on de1295d, F2, F8)."""
     out = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -476,18 +475,7 @@ def _carriers(tree: ast.AST):
                     nxt = node.elts[i + 1] if i + 1 < len(node.elts) else None
                     out.append((nxt or node, nxt, "a -c argument", True, "exec"))
         elif isinstance(node, ast.Call):
-            callee = ast.unparse(node.func)
-            if callee in RUNNERS:
-                src = node.args[0] if node.args else next(
-                    (k.value for k in node.keywords if k.arg in ("source", "expression", "object")), None)
-                mode = {"exec": "exec", "eval": "eval"}.get(callee)
-                if callee == "compile":  # compile(source, filename, mode, ...): its mode must be a literal one
-                    given = node.args[2] if len(node.args) > 2 else next(
-                        (k.value for k in node.keywords if k.arg == "mode"), None)
-                    mode = (given.value if isinstance(given, ast.Constant)
-                            and given.value in ("exec", "eval", "single") else None)
-                out.append((src or node, src, f"the source given to {callee}", True, mode))
-            elif (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
                   and any(isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.endswith(".py")
                           for c in ast.walk(node.func.value))):
                 out.append((node.args[0], None, "bytes written to a .py file (no bytes script is accepted)", True,
@@ -555,10 +543,6 @@ def _scripts(text: str, tree: ast.AST):
         out.append((node.lineno, node.end_lineno, code, stree))
 
     for node, expr, what, must, mode in _carriers(tree):
-        if mode is None:
-            problems.append((node.lineno, f"{what}, with a mode that is no literal exec, eval or single: the inventory "
-                                          "cannot tell how it is compiled (GPT on 76088b5, F8)"))
-            continue
         lit = _literal(expr, tree, salt)
         if lit is None:
             if must:
@@ -597,8 +581,8 @@ def _scripts(text: str, tree: ast.AST):
 
 def scripts(text: str, tree: ast.AST):
     """[(first line, last line, code, tree)]: every piece of Python a test runs, whatever its line count: every -c
-    argument, the source given to exec, eval or compile, a literal written to a .py file, and any other string
-    literal holding a top-level import (a scripted child or parent). Its f-string placeholders are replaced by a
+    argument, a literal written to a .py file, and any other string literal holding a top-level import (a scripted
+    child or parent). Its f-string placeholders are replaced by a
     constant so it parses: the k-th by the string _sentinel(salt, k), a text the file holds nowhere, which only
     Resolver reads (as the outer file's value of that placeholder, or as unresolvable); the script's tree keeps the
     placeholders' own nodes (fm_placeholders) and sentinels (fm_sentinels). A carrier the inventory cannot read, parse
@@ -1682,7 +1666,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if bad:
             errors.append((node.lineno, f"{bad}: a member of a watched module no host suite uses; the inventory "
                                         "accepts only WATCHED_MEMBERS (GPT on 76088b5, F4)"))
-    for node in ast.walk(tree):  # a script runner only by its own unbound builtin name, called
+    for node in ast.walk(tree):  # no script runner in any form: no host suite runs one (GPT on de1295d, F2, F8)
         at[0] = node
         if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
             continue
@@ -1693,12 +1677,9 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if not (meaning in RUNNERS or meaning in {"builtins." + r for r in RUNNERS} or meaning == "runpy"
                 or meaning.startswith("runpy.")):
             continue
-        if (meaning in RUNNERS and isinstance(node, ast.Name) and not names.chain_bindings(node, node.id)
-                and isinstance(parent, ast.Call) and parent.func is node):
-            continue
-        errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}): a script runner under another binding, or not "
-                                    "called; the inventory accepts only exec, eval and compile by their own builtin "
-                                    "names, called with a literal source (GPT on 76088b5, F6)"))
+        errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}): a script runner, which no host suite uses; "
+                                    "the inventory accepts exec, eval, compile and runpy in no form (the "
+                                    "coordinator's direction on de1295d; GPT on de1295d, F2, F8)"))
     for node in ast.walk(tree):  # the file's own module or globals never reached as an object (GPT on 76088b5, F2)
         at[0] = node
         what = None
@@ -1755,6 +1736,11 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
             sites.append((node.lineno, "handler " + node.name))
     errors += script_problems(text, tree)
     for first, _, code, stree in scripts(text, tree):
+        inner_scripts, inner_problems = _scripts(code, stree)
+        if inner_scripts or inner_problems:  # no host suite's script carries one (GPT on de1295d, F2)
+            errors.append((first, "script: a script that carries another script (a -c argument, a .py file's content "
+                                  "or a scripted literal): the inventory accepts none (the coordinator's direction "
+                                  "on de1295d; GPT on de1295d, F2)"))
         held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
         for k, v in enumerate(stree.fm_placeholders):  # (GPT on 76088b5, F7; where it stands: _scripts)
