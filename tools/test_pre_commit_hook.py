@@ -839,7 +839,8 @@ class WhatTheGateSees(HookCase):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertEqual(s.parents(), [head])
                 self.assert_gate_saw_commit(s)
-                self.assertEqual(s.gate_record()["argv"], ["--local-state-root", str(s.repo)])
+                # exactly the path git gives, the name's last character included (macOS: /private/var)
+                self.assertEqual(s.gate_record()["argv"], ["--local-state-root", str(s.repo.resolve())])
                 self.assert_no_leftovers(s)
 
 
