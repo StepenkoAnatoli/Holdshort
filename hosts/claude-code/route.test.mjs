@@ -2673,6 +2673,23 @@ test('sixth break test of #193 (H4): a copy of qualification-stats.json whose lo
   assert.ok(existsSync(lock), 'the lock is left');
   FS.rmSync(lock);
 });
+// sixth break test of #193 (at 7895a9f), H5, reproduced there: the descriptor a written file is held through was checked
+// closed only on failures, so a regression that left it open after a successful decide, outcome or rate passed every test
+test('sixth break test of #193 (H5): a decide, an outcome and a rate that succeed leave no descriptor open', () => {
+  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const t = tmp();
+  run(req({ taskId: 'b6-8' }), { traceDir: t });
+  rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  let open = fds();
+  const kept = run(req({ taskId: 'b6-9' }), { traceDir: t });
+  assert.equal(fds(), open, 'decide');
+  dispatch('b6-9', 'cc-opus-high', API(t));
+  open = fds();
+  assert.equal(recordOutcome(outcome({ 'task-id': 'b6-9', 'original-brief-fingerprint': kept.briefFingerprint }), { traceDir: t, policyPath: POLICY_PATH, now: NOW }).seq, 3);
+  assert.equal(fds(), open, 'outcome');
+  rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  assert.equal(fds(), open, 'rate');
+});
 
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
