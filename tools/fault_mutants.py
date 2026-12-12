@@ -148,6 +148,20 @@ ALLOWED_SYNTAX = frozenset({
 # an annotation (a parameter's, a return's, an annotated assignment's) holds only these: names, attributes,
 # subscripts, constants, tuples and "|"; the host suites use exactly these.
 ANNOTATION_SYNTAX = frozenset({"Name", "Attribute", "Subscript", "Constant", "Tuple", "BinOp", "BitOr", "Load"})
+# A node's fields beyond its type (GPT on de1295d, F1): every field that holds neither a node, a list nor None is a
+# flag, with exactly the values the host suites use (an async comprehension is a comprehension with is_async 1, a
+# relative import an ImportFrom with level 1 or more, an import under another name an alias with an asname; a
+# type_comment is set only by a parse the inventory never makes), or text the name and constant rules judge; any
+# other value, of any other field, is an error (tools/test_fault_mutants.py checks both ways).
+FLAG_FIELDS = {("comprehension", "is_async"): frozenset({0}), ("ImportFrom", "level"): frozenset({0}),
+               ("AnnAssign", "simple"): frozenset({1}), ("FormattedValue", "conversion"): frozenset({-1, 114}),
+               ("Constant", "kind"): frozenset({None}), ("alias", "asname"): frozenset({None}),
+               **{(name, "type_comment"): frozenset({None})
+                  for name in ("Assign", "AsyncFunctionDef", "For", "FunctionDef", "With", "arg")}}
+TEXT_FIELDS = frozenset({("Name", "id"), ("Attribute", "attr"), ("alias", "name"), ("arg", "arg"),
+                         ("keyword", "arg"), ("FunctionDef", "name"), ("AsyncFunctionDef", "name"),
+                         ("ClassDef", "name"), ("ExceptHandler", "name"), ("ImportFrom", "module"),
+                         ("Constant", "value")})
 # the script runners: only exec, eval and compile by their own unbound builtin names, given a literal source (and,
 # for compile, a literal mode); runpy under any name, and a runner under any other binding, is an error
 RUNNERS = {"exec", "eval", "compile"}
@@ -159,7 +173,8 @@ OBJECT_REACHERS = {"gc", "ctypes"}
 
 
 def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
-    """Every node outside ALLOWED_SYNTAX, and every annotation outside ANNOTATION_SYNTAX, as (line, problem)."""
+    """Every node outside ALLOWED_SYNTAX, every flag field outside FLAG_FIELDS' values, every other field that is
+    no node, list, None or judged text, and every annotation outside ANNOTATION_SYNTAX, as (line, problem)."""
     out = []
 
     def line(node):
@@ -170,6 +185,14 @@ def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[in
         name = type(node).__name__
         if name not in ALLOWED_SYNTAX:
             out.append((line(node), f"a {name} (syntax no host suite uses): the inventory does not judge it"))
+        for field, value in ast.iter_fields(node):
+            if (name, field) in FLAG_FIELDS:
+                if value not in FLAG_FIELDS[name, field]:
+                    out.append((line(node), f"a {name} with {field} {value!r} (a form no host suite uses): the "
+                                            "inventory does not judge it (GPT on de1295d, F1)"))
+            elif (name, field) not in TEXT_FIELDS and not (value is None or isinstance(value, (ast.AST, list))):
+                out.append((line(node), f"a {name} with {field} {value!r} (a field no host suite sets): the inventory "
+                                        "does not judge it (GPT on de1295d, F1)"))
         notes = [node.annotation] if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation else []
         notes += [node.returns] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns else []
         for note in notes:

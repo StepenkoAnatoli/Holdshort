@@ -110,8 +110,8 @@ SAME_BASENAME = {
     "fx_basename.py": '''
 import unittest
 
-from tools.hx import helper as first
-from tools.hy import helper as second
+import tools.hx.helper
+import tools.hy.helper
 
 
 class State:
@@ -125,7 +125,8 @@ def arm():
 class T(unittest.TestCase):
     def test_one(self):
         arm()
-        (first if State.flag else second).row(self, arm if State.flag else (lambda: self.fail("other")))
+        helper = tools.hx.helper if State.flag else tools.hy.helper
+        helper.row(self, arm if State.flag else (lambda: self.fail("other")))
 ''',
     "hx/helper.py": '''
 def row(test, fn):
@@ -474,8 +475,8 @@ ALIASED = '''
 import os
 import time
 import unittest
-import unittest.mock as um
-from unittest import mock as m2
+import unittest.mock as um  # EXPECT
+from unittest import mock as m2  # EXPECT
 from unittest.mock import patch as patcher  # EXPECT
 from unittest.mock import *  # EXPECT
 
@@ -1351,7 +1352,7 @@ class T(unittest.TestCase):
 # unrelated scope or a parameter. Never run: the inventory judges them.
 RELATIVE = '''
 import unittest
-from json import loads as read
+from json import loads as read  # EXPECT
 from .provider import read  # EXPECT
 read("sys")
 
@@ -1366,12 +1367,12 @@ import unittest
 
 
 def unrelated():
-    from json import loads as __import__
+    from json import loads as __import__  # EXPECT
     return __import__("json")
 
 
 class Holder:
-    from json import loads as __import__
+    from json import loads as __import__  # EXPECT
 
 
 def declares():
@@ -1757,7 +1758,7 @@ def base_assigned():
 
 
 def base_imported_otherwise():
-    import json as importlib
+    import json as importlib  # EXPECT
     loader = importlib.import_module  # EXPECT
     return loader("json")
 
@@ -1870,7 +1871,7 @@ class T(unittest.TestCase):
 WATCHED_SUBMODULES = '''
 import importlib
 import importlib.metadata
-import importlib.resources as resources
+import importlib.resources as resources  # EXPECT
 import importlib.util
 import sys
 import unittest
@@ -2097,7 +2098,7 @@ class T(unittest.TestCase):
 # problem). Never run.
 NAMESPACE_USES = """
 import builtins
-import importlib as loader
+import importlib as loader  # EXPECT
 import sys
 import unittest
 
@@ -2261,10 +2262,17 @@ NODE_NEVER = {"Expression", "Interactive", "FunctionType", "TypeIgnore", "Suite"
 
 
 def node_types() -> set[str]:
-    """Every concrete node type of the running Python's ast module."""
+    """Every concrete node type of the running Python's ast module: each class whose base is AST or one of its
+    abstract categories, and is no category itself. Constant is one (parsing makes it), though older Pythons give it
+    deprecated subclasses (Num, Str, Bytes, NameConstant, Ellipsis), which no parse makes and which are not (GPT on
+    de1295d, F1)."""
     import ast
+    categories = {getattr(ast, n) for n in ("AST", "mod", "stmt", "expr", "expr_context", "boolop", "operator",
+                                            "unaryop", "cmpop", "excepthandler", "type_ignore", "pattern",
+                                            "type_param", "slice") if hasattr(ast, n)}
     return {c.__name__ for c in vars(ast).values()
-            if isinstance(c, type) and issubclass(c, ast.AST) and c is not ast.AST and not c.__subclasses__()}
+            if isinstance(c, type) and issubclass(c, ast.AST) and c not in categories
+            and any(b in categories for b in c.__bases__)}
 
 
 def node_fixture() -> tuple[str, dict]:
@@ -2442,6 +2450,84 @@ def inside():
     IncompleteMock = Skipped
     return [n for n in vars(IncompleteMock)]  # EXPECT
 '''
+
+
+# GPT on de1295d, F1, exactly: an async list comprehension (its comprehension's is_async is 1; no AsyncFor node), in
+# an async function; and the rest of its class: the set, dict and generator forms, in the file and again in a -c
+# script (errors); and every other flag field outside the values the host suites use: a relative import's level,
+# a parenthesized annotated target's simple, an f-string field's !s and !a, a u-prefixed constant's kind (errors);
+# the synchronous forms and the host's own values (no problem). Never run.
+FLAG_FIELDS_USED = '''
+import subprocess
+import sys
+import unittest
+
+
+async def comprehensions(xs):
+    listed = [x async for x in xs]  # EXPECT
+    kept = {x async for x in xs}  # EXPECT
+    keyed = {x: x async for x in xs}  # EXPECT
+    made = (x async for x in xs)  # EXPECT
+    plain = [x for x in listed]
+    return listed, kept, keyed, made, plain
+
+
+def others(x, value):
+    from . import sibling  # EXPECT
+    from .. import parent  # EXPECT
+    (value): int = 1  # EXPECT
+    value: int = 1
+    shown = f"{x!s}"  # EXPECT
+    asked = f"{x!a}"  # EXPECT
+    fine = f"{x!r} {x}"
+    old = u"text"  # EXPECT
+    return sibling, parent, shown, asked, fine, old
+
+
+SCRIPT = """
+async def comprehensions(xs):
+    listed = [x async for x in xs]  # EXPECT
+    kept = {x async for x in xs}  # EXPECT
+    keyed = {x: x async for x in xs}  # EXPECT
+    made = (x async for x in xs)  # EXPECT
+    return listed, kept, keyed, made, [x for x in xs]
+"""
+
+
+def run():
+    return subprocess.run([sys.executable, "-c", SCRIPT])
+
+
+class T(unittest.TestCase):
+    def test_nothing(self):
+        self.assertTrue(True)
+'''
+# Every flag field (FLAG_FIELDS' keys) with a snippet setting it, and every value the running Python's parser can
+# give it (a type_comment only None: the inventory parses without type comments), each snippet the body of an async
+# function (GPT on de1295d, F1).
+FLAG_SNIPPETS = {("comprehension", "is_async"): "[x for x in y]", ("ImportFrom", "level"): "from os import path",
+                 ("AnnAssign", "simple"): "x: int = 1", ("FormattedValue", "conversion"): "f'{x}'",
+                 ("Constant", "kind"): "'text'", ("alias", "asname"): "import os",
+                 ("Assign", "type_comment"): "x = 1", ("AsyncFunctionDef", "type_comment"): "async def f():\n    pass",
+                 ("For", "type_comment"): "for x in y:\n    pass",
+                 ("FunctionDef", "type_comment"): "def f():\n    pass",
+                 ("With", "type_comment"): "with x:\n    pass", ("arg", "type_comment"): "def f(a):\n    pass"}
+FLAG_VALUES = {
+    ("comprehension", "is_async", 0): "[x for x in y]",
+    ("comprehension", "is_async", 1): "[x async for x in y]\n{x async for x in y}\n{x: x async for x in y}\n"
+                                      "(x async for x in y)",
+    ("ImportFrom", "level", 0): "from os import path", ("ImportFrom", "level", 1): "from . import path",
+    ("ImportFrom", "level", 2): "from .. import path",
+    ("AnnAssign", "simple", 1): "x: int = 1", ("AnnAssign", "simple", 0): "(x): int = 1",
+    ("FormattedValue", "conversion", -1): "f'{x}'", ("FormattedValue", "conversion", 114): "f'{x!r}'",
+    ("FormattedValue", "conversion", 115): "f'{x!s}'", ("FormattedValue", "conversion", 97): "f'{x!a}'",
+    ("Constant", "kind", None): "'text'", ("Constant", "kind", "u"): "u'text'",
+    ("alias", "asname", None): "import os", ("alias", "asname", "other"): "import os as other",
+    ("Assign", "type_comment", None): "x = 1", ("AsyncFunctionDef", "type_comment", None): "async def f():\n    pass",
+    ("For", "type_comment", None): "for x in y:\n    pass",
+    ("FunctionDef", "type_comment", None): "def f():\n    pass",
+    ("With", "type_comment", None): "with x:\n    pass", ("arg", "type_comment", None): "def f(a):\n    pass",
+}
 
 
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
@@ -2928,8 +3014,10 @@ class Inventory(unittest.TestCase):
         self.addCleanup(tree.close)
         p = tree.run("--inventory")
         problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ")]
-        self.assertEqual([int(line.split(":")[1]) for line in problems], [at(MODULE_ALIAS, "alias = m")], p.stdout)
-        self.assertIn("used as a value", problems[0])
+        self.assertEqual([int(line.split(":")[1]) for line in problems],
+                         [at(MODULE_ALIAS, "import unittest.mock as m"), at(MODULE_ALIAS, "alias = m")], p.stdout)
+        self.assertIn("asname 'm'", problems[0])  # an import under another name (GPT on de1295d, F1)
+        self.assertIn("used as a value", problems[1])
         self.assertEqual(p.returncode, 1)
 
     def test_every_escape_of_a_watched_name_or_namespace_is_a_site_or_an_error(self):
@@ -3476,6 +3564,100 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_flag_field_holds_only_the_values_the_host_suites_use(self):
+        for name, text in (("fx_flag_fields_used.py", FLAG_FIELDS_USED),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_use_exactly_the_flag_values_and_text_fields_allowed(self):
+        """FLAG_FIELDS' values are exactly those the host suites and their scripts use, and every field they set that
+        is no node, list or None is a flag or judged text (GPT on de1295d, F1)."""
+        import ast
+        tool = load_tool()
+        flags, texts, other = {}, set(), set()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for t in [tree] + [s[3] for s in tool.scripts(text, tree)]:
+                for node in ast.walk(t):
+                    for field, value in ast.iter_fields(node):
+                        key = (type(node).__name__, field)
+                        if key in tool.FLAG_FIELDS:
+                            flags.setdefault(key, set()).add(value)
+                        elif not (value is None or isinstance(value, (ast.AST, list))):
+                            (texts if key in tool.TEXT_FIELDS else other).add(key)
+        self.assertEqual(flags, {k: set(v) for k, v in tool.FLAG_FIELDS.items()})
+        self.assertEqual(sorted(texts), sorted(tool.TEXT_FIELDS))
+        self.assertEqual(sorted(other), [])
+
+    def test_every_field_of_every_allowed_node_type_is_a_node_a_flag_or_judged_text(self):
+        """Every field of every allowed node type, by the running Python's own field types where it has them (3.13 and
+        later): a node, a list of them, or optional; else a flag in FLAG_FIELDS or text in TEXT_FIELDS (GPT on
+        de1295d, F1)."""
+        import ast
+        tool = load_tool()
+        if not hasattr(ast.Constant, "_field_types"):
+            self.skipTest("this Python's ast gives no field types (3.13 and later do)")
+        unclassified = []
+        for name in sorted(tool.ALLOWED_SYNTAX):
+            for field, kind in getattr(getattr(ast, name), "_field_types", {}).items():
+                text = str(kind)
+                structural = (isinstance(kind, type) and issubclass(kind, ast.AST)) or text.startswith("list[") or (
+                    "|" in text and all(part.strip() == "None" or isinstance(
+                        getattr(ast, part.strip().removeprefix("ast."), None), type) for part in text.split("|")))
+                if not structural and (name, field) not in tool.FLAG_FIELDS and (name, field) not in tool.TEXT_FIELDS:
+                    unclassified.append((name, field, text))
+        self.assertEqual(unclassified, [])
+
+    def test_every_value_of_every_flag_field_is_refused_unless_allowed_in_a_file_and_in_a_script(self):
+        """Each flag field's every value, in a function of the file and again in a -c script: a problem exactly when
+        the value is outside FLAG_FIELDS (GPT on de1295d, F1)."""
+        import ast
+        tool = load_tool()
+        self.assertEqual(sorted(set(FLAG_SNIPPETS)), sorted({(k[0], k[1]) for k in FLAG_VALUES}))
+        self.assertEqual(sorted(set(FLAG_SNIPPETS)), sorted(tool.FLAG_FIELDS))
+        lines, spans = ["import subprocess", "import sys", "import unittest", ""], {}
+        for key, snippet in sorted(FLAG_VALUES.items(), key=repr):
+            found = {getattr(n, key[1], "-") for n in ast.walk(ast.parse(snippet)) if type(n).__name__ == key[0]}
+            self.assertEqual(found, {key[2]}, (key, snippet))
+            first = len(lines) + 1
+            lines += [f"async def flag_{len(spans)}():"] + ["    " + s for s in snippet.split("\n")] + [""]
+            spans[key] = [(first, len(lines) - 1)]
+        lines += ["", "", 'SCRIPT = """']
+        for key, snippet in sorted(FLAG_VALUES.items(), key=repr):
+            first = len(lines) + 1
+            lines += [f"async def flag_{len(lines)}():"] + ["    " + s for s in snippet.split("\n")] + [""]
+            spans[key].append((first, len(lines) - 1))
+        lines += ['"""', "", "", "def run():", '    return subprocess.run([sys.executable, "-c", SCRIPT])', "", "",
+                  "class T(unittest.TestCase):", "    def test_nothing(self):", "        self.assertTrue(True)", ""]
+        tree = Tree({"fx_flag_values.py": "\n".join(lines)})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        problems = [line for line in p.stdout.splitlines() if line.startswith("PROBLEM ") and "F1)" in line
+                    and "de1295d" in line]
+        for (name, field, value), places in spans.items():
+            for first, last in places:
+                with self.subTest(node=name, field=field, value=value, at=first):
+                    hit = [line for line in problems if first <= int(line.split(":")[1]) <= last
+                           and f" a {name} with {field} {value!r} " in line]
+                    if value in tool.FLAG_FIELDS[name, field]:
+                        self.assertEqual(hit, [])
+                    else:
+                        self.assertTrue(hit, f"{name}.{field}={value!r} at {first}-{last}: no problem\n"
+                                        + p.stdout[-3000:])
+
+    def test_constant_is_a_concrete_node_type(self):
+        """Parsing makes Constant; the node generator counts it, whatever subclasses older Pythons give it (GPT on
+        de1295d, F1)."""
+        self.assertIn("Constant", node_types())
+        self.assertNotIn("Num", node_types())
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
