@@ -1932,6 +1932,15 @@ class BreakTestDa022c2(unittest.TestCase):
             (["--repo", REPO, "--api-root", "https://host/api/v3?x=1"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://host/api/v3?"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://host/api/v3#fragment"], "--api-root"),
+            # GPT review of c021136:
+            (["--repo", REPO, "--api-root", "https://example.invalid/café"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://user:pw@example.invalid/api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host:0/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://ho%73t/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://bücher.example/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://-bad-.example/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://[::g]/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/a b"], "--api-root"),
             (["--repo", "owner/my repo", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner/name/extra", "--api-root", "http://127.0.0.1:9"], "--repo"),
@@ -1957,7 +1966,10 @@ class BreakTestDa022c2(unittest.TestCase):
                            ("o/r", "https://ghe.example.com:8443/api/v3/"),
                            ("o/r", "http://[::1]:9"),
                            # GPT review of 3711471, F3: an Enterprise Managed User owner.
-                           ("alice_contoso/project", "https://api.github.com")):
+                           ("alice_contoso/project", "https://api.github.com"),
+                           ("o/r", "https://xn--bcher-kva.example/api/v3"),
+                           ("o/r", "https://10.0.0.1:65535/caf%C3%A9/"),
+                           ("o/r", "http://[2001:db8::1]/api/v3")):
             with self.subTest(repo=repo, root=root):
                 self.assertIsNone(sc.target_error(repo, root))
 
@@ -1984,6 +1996,32 @@ class BreakTestDa022c2(unittest.TestCase):
         canary, code = run_probe(SecondCheckRefused(delete_status=500))
         self.assertEqual(code, 1)
         self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
+    def test_target_error_never_raises_and_does_not_echo_credentials(self):
+        class Hostile:
+            def __repr__(self):
+                raise RuntimeError("repr")
+
+        for repo, root in ((Hostile(), "https://h"), ("o/r", Hostile()),
+                           (10 ** 5000, "https://h"), ("o/r", None)):
+            with self.subTest(repo=type(repo).__name__, root=type(root).__name__):
+                self.assertIsInstance(sc.target_error(repo, root), str)
+        message = sc.target_error("o/r", "https://user:s3cret@example.invalid")
+        self.assertNotIn("s3cret", message)
+
+    def test_every_accepted_root_builds_a_request(self):
+        # The contract the allowlist exists for: a root it accepts never makes
+        # urllib or http.client raise while the request is being built.
+        import http.client
+
+        for root in ("https://api.github.com", "https://ghe.example.com:8443/api/v3/",
+                     "http://[::1]:9", "https://xn--bcher-kva.example/api/v3",
+                     "https://10.0.0.1:65535/caf%C3%A9/"):
+            with self.subTest(root=root):
+                self.assertIsNone(sc.target_error(REPO, root))
+                request = urllib.request.Request(root.rstrip("/") + "/repos/o/r/commits/main")
+                conn = http.client.HTTPConnection(request.host)
+                conn.putrequest("GET", request.selector)
 
 
 class _Response(io.BytesIO):
