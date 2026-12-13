@@ -3412,6 +3412,162 @@ JUDGED = {
 }
 
 
+# GPT's reproducers on 660c1df (F1-F7), each run for real in the traced run: the runtime cross-check must flag each
+# from what ran, whatever the static rules made of it, and pass each control. A line marked "# RUNTIME" is where a
+# reproducer's effect stands; "# CHILD" marks a reproducer whose child runs code no judged script is.
+RUNTIME = '''
+import builtins
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+real_import = builtins.__import__
+
+
+def forward(name, *a, **k):
+    return real_import(name, *a, **k)  # RUNTIME F7
+
+
+class F1(unittest.TestCase):
+    def test_starred_open(self):
+        with tempfile.TemporaryDirectory() as td:
+            open(*[Path(td) / "probe.csv", "w"]).close()  # RUNTIME F1
+
+    def test_keyword_unpacked_open(self):
+        with tempfile.TemporaryDirectory() as td:
+            open(Path(td) / "probe.csv", **{"mode": "w"}).close()  # RUNTIME F1
+
+    def test_control_named_open(self):
+        with tempfile.TemporaryDirectory() as td:
+            open(Path(td) / "probe.json", "w").close()
+
+
+class F2(unittest.TestCase):
+    def test_another_executable(self):
+        subprocess.run(["python3", "-V"], capture_output=True)  # RUNTIME F2
+
+    def test_a_replaced_element(self):
+        cmd = [sys.executable, "-c", "pass"]
+        cmd[2] = "print(1)"
+        subprocess.run(cmd, capture_output=True)  # RUNTIME F2 CHILD print(1)
+
+    def test_control_launch(self):
+        subprocess.run([sys.executable, "-c", "pass"], capture_output=True)
+
+
+class F3(unittest.TestCase):
+    def test_a_replaced_carrier(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "child.py").write_text("pass")
+            (Path(td) / "data.txt").write_text("print(1)")
+            os.replace(Path(td) / "data.txt", Path(td) / "child.py")  # RUNTIME F3
+            subprocess.run([sys.executable, str(Path(td) / "child.py")], capture_output=True)  # CHILD print(1)
+
+    def test_control_carrier(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "child.py").write_text("pass")
+            subprocess.run([sys.executable, str(Path(td) / "child.py")], capture_output=True)
+
+
+class F4(unittest.TestCase):
+    def emit(self, path):
+        path.write_text("fixture")  # RUNTIME F4
+
+    def test_a_direct_class_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.emit(Path(td) / "known.txt")
+            F4.emit(self, Path(td) / "unexpected.csv")
+
+
+class F4Control(unittest.TestCase):
+    def emit_known(self, path):
+        path.write_text("fixture")
+
+    def test_self_calls_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.emit_known(Path(td) / "known.txt")
+
+
+class F6(unittest.TestCase):
+    def test_a_marker_truncating_a_carrier(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "child.py").write_text("pass")
+            marker = Path(td) / "child.py"
+            cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", str(marker)]  # RUNTIME F6
+            subprocess.run(cmd)
+            subprocess.run([sys.executable, str(Path(td) / "child.py")], capture_output=True)  # CHILD (empty)
+
+    def test_control_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / "ran.txt"
+            cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", str(marker)]
+            subprocess.run(cmd)
+
+
+class F7(unittest.TestCase):
+    def test_a_forwarded_dynamic_import(self):
+        forward("tools.fx_helpers.mod")
+
+    def test_control_import(self):
+        real_import("tracemalloc")
+'''
+
+# F5 alone: its reproducer rebinds the class name C, which the inventory's method-parameter form (F4) rightly refuses
+# for every method of the file.
+RUNTIME_RECEIVER = '''
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class C:
+    SCRIPT = "import sys"
+
+
+class D:
+    KEPT = "import sys"
+
+
+class F5(unittest.TestCase):
+    def test_a_shadowed_receiver(self):
+        C = SimpleNamespace(SCRIPT="print(1)")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "child.py").write_text(C.SCRIPT)  # RUNTIME F5
+            subprocess.run([sys.executable, str(Path(td) / "child.py")], capture_output=True)  # CHILD print(1)
+
+    def test_control_receiver(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "child.py").write_text(D.KEPT)
+            subprocess.run([sys.executable, str(Path(td) / "child.py")], capture_output=True)
+'''
+
+# An event the hook neither judges nor pins (a change of directory), from a test's own frame, fails closed; so does a
+# Python child given an environment without the trace's site directory: its effects would go unseen.
+UNKNOWN_EVENTS = '''
+import os
+import subprocess
+import sys
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_a_change_of_directory(self):
+        os.chdir(os.getcwd())
+
+    def test_a_child_without_the_hook(self):
+        subprocess.run([sys.executable, "-c", "pass"], env={})
+
+    def test_control_child(self):
+        subprocess.run([sys.executable, "-c", "pass"])
+'''
+
+
 def judge_matrix(table) -> str:
     """A fixture driving every judge with each form of value: a literal, a module constant, "+", an f-string,
     os.path.join and a pathlib path (paths only) and a plain parameter every call passes positionally (accepted
@@ -5097,6 +5253,90 @@ class Inventory(unittest.TestCase):
                            env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"})
         self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr)
         self.assertRegex(p.stdout, r"\n\d+ acts; 0 inventory problems\n")
+
+
+class Runtime(unittest.TestCase):
+    """Layer B (the coordinator's direction on 5a84be7): the traced run carries an audit hook, and every effect a
+    test's own frame (or a script it runs) has must be one the inventory accepted at that line: a write of a name it
+    gives, a launch of a command it judged, an import of a module it resolves, no exec or compile; every child runs a
+    repository file or a script the inventory judges at the launch that started it. GPT's reproducers on 660c1df
+    (F1-F7) run for real here, and each is flagged from what ran: with the static rules as they are, and with the
+    acceptances the static rules made before each fix added back (--dev-extra-predictions), so the runtime check
+    needs none of the static rules; each control passes both ways."""
+
+    def proof(self, extra=None):
+        tree = Tree({"fx_runtime.py": RUNTIME, "fx_receiver.py": RUNTIME_RECEIVER, "fx_helpers/mod.py": "X = 1\n"})
+        self.addCleanup(tree.close)
+        args = ["--dev", "--jobs", "1", "--timeout", "120"]
+        if extra is not None:
+            path = tree.dir / "extra.json"
+            path.write_text(json.dumps(extra), encoding="utf-8")
+            args += ["--dev-extra-predictions", str(path)]
+        p = tree.run(*args)
+        flagged: dict[str, set] = {}
+        for line in p.stdout.splitlines():
+            if line.startswith("AUDIT\t"):
+                _, case, what = line.split("\t", 2)
+                test = case.split(" ")[0].rsplit(".", 2)
+                m = re.match(r"tools/fx_\w+\.py:(\d+): ", what)
+                flagged.setdefault(f"{test[1]}.{test[2]}", set()).add(
+                    int(m.group(1)) if m else "child" if what.startswith("a child ran") else what)
+        return p, flagged
+
+    def expected(self, with_extra: bool) -> dict[str, set]:
+        r, v = RUNTIME, RUNTIME_RECEIVER
+        child = {"child"}
+        return {
+            "F1.test_starred_open": {at(r, "open(*[")},
+            "F1.test_keyword_unpacked_open": {at(r, '**{"mode": "w"}')},
+            "F2.test_another_executable": {at(r, '"python3", "-V"')},
+            "F2.test_a_replaced_element": {at(r, "subprocess.run(cmd, capture_output=True)")} | child,
+            "F3.test_a_replaced_carrier": {at(r, "os.replace(")} | child,
+            "F4.test_a_direct_class_call": {at(r, 'path.write_text("fixture")')},
+            "F5.test_a_shadowed_receiver": (set() if with_extra else {at(v, "write_text(C.SCRIPT)")}) | child,
+            "F6.test_a_marker_truncating_a_carrier": (set() if with_extra else {at(r, "# RUNTIME F6")}) | child,
+            "F7.test_a_forwarded_dynamic_import": {at(r, "return real_import(name")},
+        }
+
+    def test_each_reproducer_is_flagged_from_what_ran_and_each_control_passes(self):
+        p, flagged = self.proof()
+        self.assertEqual(flagged, self.expected(False), p.stdout[-4000:] + p.stderr[-2000:])
+        self.assertEqual(p.returncode, 1)
+
+    def test_the_runtime_check_needs_no_static_rule(self):
+        r, v = RUNTIME, RUNTIME_RECEIVER
+        rel, rel_v = "tools/fx_runtime.py", "tools/fx_receiver.py"
+        f2, f4 = at(r, "subprocess.run(cmd, capture_output=True)"), at(r, 'path.write_text("fixture")')
+        f5, f6, f7 = at(v, "write_text(C.SCRIPT)"), at(r, "# RUNTIME F6"), at(r, "return real_import(name")
+        old = [[rel, "launch", f2, f2, ["c-text", "pass"]],  # F2: the list's literal script was judged
+               [rel, "write", f4, f4, ["known.txt"]],  # F4: the self call's name was the parameter's only
+               [rel_v, "write", f5, f5, ["child.py"]],  # F5: C's own literal was judged the content
+               [rel, "write", f6, f6, "*"],  # F6: the marker's write was pinned unnamed
+               [rel, "import", f7, f7, "stdlib"]]  # F7: the same-named function was exempt, resolving nothing
+        p, flagged = self.proof(old)  # F1 and F3: the old rules saw no write at all, so added nothing
+        self.assertEqual(flagged, self.expected(True), p.stdout[-4000:] + p.stderr[-2000:])
+        self.assertEqual(p.returncode, 1)
+
+    def test_deletes_and_chmods_are_counted_per_test_never_judged(self):
+        p, _ = self.proof()
+        self.assertRegex(p.stdout, r"RECORDED\ttools\.fx_runtime\.F1\.test_control_named_open\t.*os\.remove \d+")
+        tool = load_tool()
+        for table in (tool.AUDIT_RECORDED, tool.AUDIT_IGNORED):  # each pinned with its reason
+            self.assertTrue(table and all(isinstance(why, str) and len(why) > 10 for why in table.values()), table)
+        self.assertFalse(set(tool.AUDIT_RECORDED) & set(tool.AUDIT_JUDGED))
+        self.assertFalse(set(tool.AUDIT_IGNORED) & (set(tool.AUDIT_JUDGED) | set(tool.AUDIT_RECORDED)))
+
+    def test_an_event_the_hook_does_not_know_fails_closed_and_a_child_without_the_hook_is_flagged(self):
+        tree = Tree({"fx_unknown.py": UNKNOWN_EVENTS})
+        self.addCleanup(tree.close)
+        p = tree.run("--dev", "--jobs", "1", "--timeout", "120")
+        audit = [line for line in p.stdout.splitlines() if line.startswith("AUDIT\t")]
+        self.assertTrue(any(f"fx_unknown.py:{at(UNKNOWN_EVENTS, 'os.chdir(')}: os.chdir, an event the hook does not "
+                            "judge" in line for line in audit), audit)
+        self.assertTrue(any(f"fx_unknown.py:{at(UNKNOWN_EVENTS, 'env={}')}: a Python child started with an "
+                            "environment that drops the hook" in line for line in audit), audit)
+        self.assertFalse([line for line in audit if ".test_control" in line], audit)
+        self.assertEqual(p.returncode, 1)
 
 
 if __name__ == "__main__":

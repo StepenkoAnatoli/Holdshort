@@ -36,6 +36,16 @@ Every case must pass, none skipped. Then, for each act, a mutated copy (the act 
 else kept; the file and every embedded script must still compile) runs exactly the tests of those cases, and each
 case that executed the act must fail by an assertion: a pass is GREEN, and an error, a timeout, a skip or a missing
 case is HARNESS, never red. Exit 0 only when the inventory is complete and every act is red in every case.
+
+The runtime cross-check (layer B): the traced run, and every Python it starts that keeps the trace's sitecustomize,
+carries an audit hook. An event belongs to the first frame outward from it that is not the standard library's: a host
+suite's (a test effect, at its line), a script's (a child's main code, or a file no repository holds, at the line of
+the script the inventory judges), or any other repository file's (the code under test: a production function writing
+a path a test chose is production's, and its own acts cover what tests make it do). Every test effect must be one the
+inventory accepted at that line (a write of a name it gives, a launch of a command it judged, an import of a module it
+resolves; no exec or compile), and every child must run a repository file or a script the inventory judges at the
+launch that started it; anything else, an event the hook neither judges nor pins included, is a proof failure
+(audit_problems()). Deletes, chmods and the like are counted per test, never judged (AUDIT_RECORDED).
 """
 from __future__ import annotations
 
@@ -2443,15 +2453,20 @@ class Commands:
 
 def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names: Names, resolver: Resolver,
                    judged: set[str], argv=None, seen: dict | None = None, rel: str | None = None,
-                   argv_slice=None, launched: dict | None = None) -> list[tuple[int, str]]:
+                   argv_slice=None, launched: dict | None = None, predict: list | None = None
+                   ) -> list[tuple[int, str]]:
     """Every write whose file the inventory cannot name, or names with a suffix no host suite writes; every .py write
     whose content is no script the inventory judges (but PRODUCTION_COPY_WRITES); every .open method on anything
     but an opener; every launch outside the accepted form; and, where a .py file is run or loaded, every other
     writer whose destination the inventory cannot name, or that names the file run (the coordinator's direction on
     de1295d, item 4; GPT on de1295d, F3). judged: the code of every script the file's inventory judged. seen, if
     given, collects the forms accepted ("forms"), the suffixes written ("suffixes"), and the UNNAMED_WRITES and
-    PRODUCTION_COPY_WRITES lines met ("unnamed", "production")."""
+    PRODUCTION_COPY_WRITES lines met ("unnamed", "production"). predict, if given, collects what the inventory
+    accepted, for the runtime cross-check (audit_problems): (kind, first line, last line, detail) of each write
+    ("write", its final names, or "*" for a pinned one), each launch ("launch", ("c", the script's node), ("py", its
+    final names), ("forwarded",) or ("unstartable", the command))."""
     seen = seen if seen is not None else {}
+    predict = predict if predict is not None else []
     for key in ("forms", "suffixes", "unnamed", "production", "launch"):
         seen.setdefault(key, set() if key in ("forms", "suffixes", "launch") else [])
     out, wn = [], WrittenNames(tree, parents, names, resolver, argv)
@@ -2470,10 +2485,12 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         out_ = out if into is None else into
         what = "a launch (GPT on 660c1df, F2)"
         if seq in ([("forwarded",)], [("judged",)]):
+            predict.append(("launch", call.lineno, call.end_lineno, seq[0]))
             return  # the code under test's own command, unchanged; or one judged where its script is launched
         if (len(seq) == 1 and seq[0][0] == "node" and isinstance(seq[0][1], ast.Constant)
                 and seq[0][1].value in UNSTARTABLE):
             seen["launch"].add("unstartable")
+            predict.append(("launch", call.lineno, call.end_lineno, ("unstartable", seq[0][1].value)))
             return
         if not seq or seq[0] != ("exe",) and not (seq[0][0] == "node" and names.resolve(seq[0][1]) == "sys.executable"):
             shown = ast.unparse(seq[0][1])[:40] if seq and seq[0][0] == "node" else "none"
@@ -2498,6 +2515,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
                 out_.append((call.lineno, f"{what} whose -c script is no literal the inventory reads"))
                 return
             launched["places"].append((call, seq, k + 1, None))
+            predict.append(("launch", call.lineno, call.end_lineno, ("c", script[1])))
             return  # its script: a carrier, judged
         got = wn.final(first[1]) if first and first[0] == "node" else None
         if not got or any(not n.endswith(".py") for n in got):
@@ -2508,6 +2526,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         scope = names.scopes(call)[0]
         run[id(scope)] = run.get(id(scope), frozenset()) | got
         launched["places"].append((call, seq, k, got))
+        predict.append(("launch", call.lineno, call.end_lineno, ("py", got)))
         places = wn.full(first[1])
         if not (places and all(p.startswith(FAKE_ROOT + "/") for p in places)):  # not a repo file: a carrier
             launches.append((call, _test_function(call, names), got))
@@ -2568,6 +2587,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         if (ast.get_source_segment(text, node) in PRODUCTION_COPY_WRITES and _host(rel)
                 and _copied_tree(node, path, names, parents)):
             seen["production"].append(ast.get_source_segment(text, node))
+            predict.append(("write", node.lineno, node.end_lineno, "*"))
             continue  # edited production source in a copy of the host's own tree (pinned)
         got = wn.final(path)
         if got is None:
@@ -2575,6 +2595,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
             if line in UNNAMED_WRITES and _host(rel) and _accounted(node, lines, names, parents, marked):
                 unnamed.append(node)
                 seen["unnamed"].append(line)
+                predict.append(("write", node.lineno, node.end_lineno, "*"))
                 continue
             unnamed_refused.append(node)
             why = ("is not in UNNAMED_WRITES" if line not in UNNAMED_WRITES or not _host(rel) else
@@ -2589,13 +2610,17 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         unpinned = sorted({written_suffix(n) for n in got} - WRITTEN_SUFFIXES - {".py"})
         if unpinned:
             out.append((node.lineno, f"{an(what)} of {unpinned}, which no host suite writes {note}"))
+        accepted = not unpinned
         for name in sorted(got):
             if written_suffix(name) == ".py":
                 literal = _literal(content, tree, _salt(text, tree)) if what == "write_text" else None
                 if literal is not None and literal[0] in judged:
                     continue
+                accepted = False
                 out.append((node.lineno, f"{an(what)} of a .py file ({name}) whose content is no script the "
                                          f"inventory judges {note}"))
+        if accepted:
+            predict.append(("write", node.lineno, node.end_lineno, tuple(sorted(got))))
     reach = _reach(tree, names)
     unnamed = unnamed + unnamed_refused  # pinned or refused, a write the inventory cannot name taints its callers
     launched["reach"], launched["carrier_launches"], launched["unnamed"] = reach, launches, unnamed
@@ -3040,13 +3065,17 @@ def unpacking_problems(calls: list, where: str | None) -> list[tuple[int, str]]:
 
 
 def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | None = None,
-                  written: dict | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+                  written: dict | None = None, predicted: dict | None = None
+                  ) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
     script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed.
     rel, the file's path in the tree, is its __file__ to the resolver; a script's placeholders are resolved in the
     file (an f-string field with !r is the string it gives; any other is unresolvable). used, if given, collects
-    the forms the resolvers accepted (ACCEPTED_FORMS); written, what write_problems saw (its seen)."""
+    the forms the resolvers accepted (ACCEPTED_FORMS); written, what write_problems saw (its seen); predicted, what
+    the runtime cross-check reads (see predictions())."""
     sites, errors = [], []
+    predicted = predicted if predicted is not None else {}
+    lines_p, templates = predicted.setdefault("lines", []), predicted.setdefault("templates", [])
     names, parents = Names(tree), _parents(tree)
     outer = Resolver(tree, parents, names, file=f"{FAKE_ROOT}/{rel}" if rel else None)
     found, errs = site_nodes(tree, names, _methods(tree), parents, outer)
@@ -3059,9 +3088,11 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
     unpacked, errs = unpacking_calls(tree, parents, names, rel)
     errors += errs
     judged = {code for _, _, code, _ in scripts(text, tree)}
-    launched = {}
-    errors += write_problems(text, tree, parents, names, outer, judged, seen=written, rel=rel, launched=launched)
+    launched, outer_predict = {}, []
+    errors += write_problems(text, tree, parents, names, outer, judged, seen=written, rel=rel, launched=launched,
+                             predict=outer_predict)
     outer_names = WrittenNames(tree, parents, names, outer)
+    template_of = {}
 
     def places_of(stree):
         """Where the file launches this script: [(call, sequence, the script's index)] (see write_problems)."""
@@ -3095,8 +3126,13 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
                                       "read: it accepts only a !r field it resolves to literal strings, standing as a "
                                       "literal of its own"))
         snames, sparents = Names(stree), _parents(stree)
+        template_of[id(getattr(stree, "fm_carrier", None))] = len(templates)
+        templates.append({"first": first, "code": code, "coarse": stree.fm_coarse, "sentinels": stree.fm_sentinels,
+                          "held": [sorted(v) if v is not None else None for v in held.values()]})
         inner = Resolver(stree, sparents, snames, placeholders=held,
                          sentinels={s: k for k, s in enumerate(stree.fm_sentinels)})
+        lines_p += [("import", first + lo - 1, first + hi - 1, d)
+                    for lo, hi, d in _import_lines(stree, snames, inner)]
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
         calls, unpack_errs = unpacking_calls(stree, sparents, snames, f"{rel} script" if rel else None)
         unpacked += [(key, first + line - 1) for key, line in calls]
@@ -3120,10 +3156,11 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
             for call, seq, i in places:
                 launched["judge"](seq[i + k:], call, errors)
             return [[("judged",)]]
-        inner_launched = {}
+        inner_launched, inner_predict = {}, []
         errs = errs + write_problems(code, stree, sparents, snames, inner, judged, argv=argv, seen=written,
                                      rel=f"{rel} script" if rel else None, argv_slice=argv_slice,
-                                     launched=inner_launched)
+                                     launched=inner_launched, predict=inner_predict)
+        lines_p += [(kind, first + lo - 1, first + hi - 1, detail) for kind, lo, hi, detail in inner_predict]
         if inner_launched.get("unnamed"):  # a script writing a file the inventory cannot name: no test reaching its
             for node, scope, got in launched.get("carrier_launches", []):  # launch may launch a written carrier
                 called = launched["reach"](scope)  # (GPT on 660c1df, F6)
@@ -3140,9 +3177,74 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
             sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
         errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
     errors += unpacking_problems(unpacked, rel)
+    lines_p += [("import", lo, hi, d) for lo, hi, d in _import_lines(tree, names, outer)]
+    wrong = {n for n, _ in errors}  # an import the inventory refuses is no prediction
+    lines_p[:] = [p for p in lines_p if p[0] != "import" or not any(p[1] <= n <= p[2] for n in wrong)]
+    for kind, lo, hi, detail in outer_predict:  # a -c script's launch: by the template its script is
+        if detail and detail[0] == "c":
+            detail = ("c", template_of.get(id(detail[1])))
+        lines_p.append((kind, lo, hi, detail))
     if used is not None:
         used |= outer.used
     return sorted(set(sites)), sorted(set(errors))
+
+
+def _import_lines(tree: ast.AST, names: Names, resolver: Resolver) -> list[tuple[int, int, object]]:
+    """Where a file may import, and what: (first line, last line, the module names, "file" or "stdlib"). An import
+    statement imports its modules (and, from a package, each name as a submodule); an importer call the names it
+    resolves to (none when it cannot: then only the standard library); a file loader, a module made from a spec and
+    a loader's exec_module, "file" (a repository file the inventory judged as a location, or a judged script); a
+    patch, the prefixes of its string target."""
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.append((node.lineno, node.end_lineno, frozenset(a.name for a in node.names)))
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            out.append((node.lineno, node.end_lineno,
+                        frozenset([base] + [f"{base}.{a.name}" for a in node.names if a.name != "*"])))
+        elif isinstance(node, ast.Call):
+            meaning = names.resolve(node.func) or ""
+            if meaning in IMPORTERS:
+                got, _ = _import_target(node, meaning, resolver)
+                out.append((node.lineno, node.end_lineno, got or "stdlib"))
+            elif (meaning in FILE_LOADERS or meaning == "importlib.util.module_from_spec"
+                  or isinstance(node.func, ast.Attribute) and node.func.attr == "exec_module"):
+                out.append((node.lineno, node.end_lineno, "file"))
+            elif meaning in PATCH_API:
+                target = node.args[0] if node.args else None
+                texts = resolver.strings(target) if meaning != "unittest.mock.patch.object" else None
+                out.append((node.lineno, node.end_lineno,
+                            frozenset(n.rsplit(".", 1)[0] for n in texts) if texts else "stdlib"))
+    return out
+
+
+def predictions(rel: str, root: Path | None = None) -> dict:
+    """What the inventory accepts in one host suite, for the runtime cross-check: {"lines": [(kind, first line, last
+    line, detail)] (kind "replacement": a function a control site puts in place), "templates": [every script it
+    judges: its first line, code, placeholders' sentinels and values, and whether its lines are the file's]}:
+    control_sites' own reading, the same that the inventory judges."""
+    text = ((root or ROOT) / rel).read_text(encoding="utf-8")
+    out: dict = {}
+    tree = ast.parse(text)
+    control_sites(text, tree, rel, predicted=out)
+    out["lines"] += [("replacement", lo, hi, None) for lo, hi in _replacement_spans(text, tree)]
+    return out
+
+
+def _replacement_spans(text: str, tree: ast.AST) -> list[tuple[int, int]]:
+    """The lines of every function a control site puts in place of a real target (replacements()), in the file and
+    in its scripts: where the code under test runs a test's function."""
+    names, methods, parents = Names(tree), _methods(tree), _parents(tree)
+    out = []
+    for outer in ast.walk(tree):
+        if isinstance(outer, ast.FunctionDef):
+            out += [(fn.lineno, fn.end_lineno) for fn in replacements(outer, names, methods, parents)]
+    for first, _, code, stree in scripts(text, tree):
+        if not stree.fm_coarse:
+            out += [(first + fn.lineno - 1, first + fn.end_lineno - 1)
+                    for fn in replacements(stree, Names(stree), _methods(stree), _parents(stree))]
+    return sorted(set(out))
 
 
 def _call_name(call: ast.Call) -> str:
@@ -3364,6 +3466,558 @@ def _tracer(out=None):
     return glob
 
 
+# ---- layer B: the runtime cross-check (the coordinator's direction on 5a84be7; GPT on 660c1df, F1-F7) ----
+# The traced run, and every Python it starts that keeps the trace's sitecustomize, carries an audit hook
+# (sys.addaudithook). Each event is attributed to the first frame outward from it that is neither the standard
+# library nor this tool: a host test file (a test effect, at its line), the main code of a child Python or a file
+# no repository holds (code a test wrote or passed: a judged script when its text is one the inventory judges, at the
+# script's line in the host file), or any other repository file (the code under test: a production function writing
+# a path the test chose is production's, never checked here; its own acts cover what tests make it do). A test
+# effect is checked against what the static inventory accepted at its line (audit_problems()): a write, a launch, an
+# import, an exec or compile. Deletes, removes, truncates, chmods and the like are recorded and counted only
+# (AUDIT_RECORDED): none creates code that runs or a name the inventory reads. Every other event from a test frame
+# fails closed unless AUDIT_IGNORED pins it with its reason.
+AUDIT_JUDGED = {  # event: (kind, the index of the path it creates or replaces, for a write)
+    "open": ("write", 0), "os.rename": ("write", 1), "os.link": ("write", 1), "os.symlink": ("write", 1),
+    "shutil.copyfile": ("write", 1), "shutil.copytree": ("write", 1), "shutil.move": ("write", 1),
+    "tempfile.mkstemp": ("write", 0), "subprocess.Popen": ("launch", None), "os.exec": ("launch", None),
+    "os.posix_spawn": ("launch", None),
+    "os.spawn": ("launch", None), "os.system": ("launch", None), "os.fork": ("launch", None),
+    "os.forkpty": ("launch", None), "pty.spawn": ("launch", None), "os.startfile": ("launch", None),
+    "import": ("import", None), "exec": ("exec", None), "compile": ("exec", None),
+}
+AUDIT_RECORDED = {  # event: why it is counted, never judged
+    "os.remove": "removes a name: nothing it leaves can run or be read as a written name",
+    "os.rmdir": "removes an empty directory",
+    "shutil.rmtree": "removes a tree",
+    "os.truncate": "empties a file it does not name anew; a launched or loaded file is judged by its text when it runs",
+    "os.chmod": "changes a mode, never a name or content",
+    "os.chown": "changes an owner, never a name or content",
+    "shutil.chown": "changes an owner, never a name or content",
+    "os.utime": "changes times, never a name or content",
+    "os.mkdir": "creates a directory: no code, and a file in it is judged where it is written",
+    "tempfile.mkdtemp": "creates a directory: no code, and a file in it is judged where it is written",
+    "os.mkfifo": "never raised (CPython audits no mkfifo or mknod): a fifo's name is judged statically only",
+    "shutil.copymode": "copies a mode", "shutil.copystat": "copies a mode and times",
+    "os.kill": "signals a process a test started: no name, no content, no code",
+    "os.killpg": "signals a process group a test started: no name, no content, no code",
+    "signal.pthread_kill": "signals a thread: no name, no content, no code",
+}
+AUDIT_IGNORED = {  # pinned: an event a host suite's own frame raises that neither writes, launches, imports nor runs
+    "sys._getframe": "frame introspection (the hook's own, and unittest's)",
+    "builtins.id": "an object's identity",
+    "object.__getattr__": "a read of a function's or a frame's code attribute (mock and inspect read __code__ to "
+                          "copy a signature): a read, no effect",
+    "os.scandir": "lists a directory: a read", "os.listdir": "lists a directory: a read",
+    "glob.glob": "lists names: a read", "glob.glob/2": "lists names: a read",
+    "pathlib.Path.glob": "lists names: a read", "pathlib.Path.rglob": "lists names: a read",
+    "time.sleep": "a pause: no file, no process, no code",
+    "_thread.start_new_thread": "starts a thread of this process: its frames are attributed like any other",
+    "_thread.start_joinable_thread": "starts a thread of this process: its frames are attributed like any other",
+    "fcntl.flock": "a lock on a descriptor already opened (its open judged there)",
+    "fcntl.lockf": "a lock on a descriptor already opened (its open judged there)",
+    "fcntl.fcntl": "a descriptor's flags or lock (its open judged there)",
+    "socket.__new__": "a socket to a host suite's own loopback server: no file, no process, no code",
+    "socket.bind": "a socket to a host suite's own loopback server: no file, no process, no code",
+    "socket.connect": "a socket to a host suite's own loopback server: no file, no process, no code",
+    "socket.getaddrinfo": "a name lookup: a read", "socket.gethostbyaddr": "a name lookup: a read",
+    "socket.gethostbyname": "a name lookup: a read", "socket.getnameinfo": "a name lookup: a read",
+    "http.client.connect": "a request to a host suite's own loopback server: no file, no process, no code",
+    "http.client.send": "a request to a host suite's own loopback server: no file, no process, no code",
+    "urllib.Request": "a request to a host suite's own loopback server: no file, no process, no code",
+}
+AUDIT_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+AUDIT_SHUTIL = {"copytree", "copy", "copy2", "copyfile", "move", "rmtree", "copymode", "copystat", "copyfileobj"}
+_AUDIT: dict = {}
+
+
+def _audit_text(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1 << 20)
+        return data.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _audit_class(filename: str) -> tuple[str, str | None]:
+    """('tool'|'stdlib'|'site'|'test'|'repo'|'code', the stdlib module, or the repository-relative path): 'site' is
+    an installed package's (site-packages, and its startup .pth code); 'code' any other file, or code with no file (a
+    child's -c script, a string something ran)."""
+    got = _AUDIT["classes"].get(filename)
+    if got is None:
+        if filename in _AUDIT["tools"]:
+            got = ("tool", None)
+        elif filename.startswith("<frozen "):
+            got = ("stdlib", filename[8:-1])
+        else:
+            path = os.path.realpath(filename) if not filename.startswith("<") else filename
+            lib = next((p for p in _AUDIT["stdlib"] if path.startswith(p)), None)
+            root = _AUDIT["root"] + os.sep
+            if path.startswith(_AUDIT["third"]):
+                got = ("site", None)
+            elif lib:
+                got = ("stdlib", path[len(lib):].rsplit(".", 1)[0].replace(os.sep, "."))
+            elif path.startswith(root):
+                rel = path[len(root):].replace(os.sep, "/")
+                got = ("test" if rel in _AUDIT["files"] else "repo", rel)
+            else:
+                got = ("code", None)
+        _AUDIT["classes"][filename] = got
+    return got
+
+
+def _audit_where(frame):
+    """(the attributing frame's class, its file, its line, the stdlib modules and functions inside it, innermost
+    first): the first frame outward that is not the standard library's. When it is this tool's (the harness's
+    subTest wrapper, the tracer, this hook), the event is the harness's own: no host suite can call this tool (no
+    import of it is allowed), and nothing outward of the tool's frame caused the event."""
+    inside = []
+    while frame is not None:
+        code = frame.f_code
+        c, what = _audit_class(code.co_filename)
+        if c != "stdlib":
+            return c, code.co_filename, frame.f_lineno, inside, frame
+        inside.append((what, code.co_name))
+        frame = frame.f_back
+    return None, None, None, inside, None
+
+
+def _audit_caller(frame) -> list | None:
+    """[class, file (repository-relative for a host suite), line] of the first frame outward of frame's that is not
+    the standard library's: who called a test's function ("repo": the code under test ran a replacement)."""
+    frame = frame.f_back if frame is not None else None
+    while frame is not None:
+        c, rel = _audit_class(frame.f_code.co_filename)
+        if c != "stdlib":
+            return [c, rel if c == "test" else frame.f_code.co_filename, frame.f_lineno]
+        frame = frame.f_back
+    return None
+
+
+def _audit_record(rec: dict):
+    rec["pid"], rec["proc"] = os.getpid(), _AUDIT["proc"]  # a process: its pid and its hook's own token (a pid
+    rec["case"] = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if _AUDIT["child"] else _CASE[0]  # can be reused)
+    os.write(_AUDIT["fd"], (json.dumps(rec, default=repr) + "\n").encode("utf-8"))
+
+
+def _audit_hook(event, args):
+    if event in AUDIT_IGNORED or not _AUDIT:
+        return
+    me = threading.get_ident()
+    if me in _AUDIT["busy"]:
+        return
+    _AUDIT["busy"].add(me)
+    try:
+        _audit_event(event, args)
+    except Exception as e:  # a hook that cannot judge an event is no pass: the record says so
+        try:
+            _audit_record({"event": event, "error": f"{type(e).__name__}: {e}"})
+        except Exception:
+            pass
+    finally:
+        _AUDIT["busy"].discard(me)
+
+
+def _audit_event(event, args):
+    if event in ("cpython.run_command", "cpython.run_file", "cpython.run_module"):  # this child's main code
+        what = args[0]
+        if event == "cpython.run_file":
+            what = os.path.realpath(what)
+            _AUDIT["main"] = what
+        elif event == "cpython.run_command":
+            _AUDIT["main"] = "<string>"
+        _audit_record({"event": event, "main": what, "argv": list(getattr(sys, "orig_argv", [])),
+                       "text": _audit_text(what) if event == "cpython.run_file" else what})
+        return
+    try:
+        frame = sys._getframe(2)  # outward of this function and _audit_hook: the frame the event was raised in
+    except ValueError:
+        return
+    c, filename, line, inside, at_frame = _audit_where(frame)
+    if event == "subprocess.Popen" and c not in ("test", "code"):
+        _audit_record({"event": event, "kind": "elsewhere", "class": c, "argv": _audit_argv(args[1]),
+                       "unhooked": _audit_unhooked(args[3])})
+        return  # a launch by the code under test, or the tool: recorded only to tell which children run the hook
+    if c not in ("test", "code"):
+        return  # the standard library or this tool alone, or the code under test: not the test's effect
+    if c == "test":
+        filename = _audit_class(filename)[1]  # repository-relative
+    importer = next((m for m, _ in inside if not m.startswith("importlib")), None)
+    if event in ("import", "exec") and importer is not None and (event == "import" or any(
+            m.startswith("importlib") for m, _ in inside)):
+        loaded = getattr(args[0], "co_filename", None) if event == "exec" else None
+        if event == "import" or _audit_class(loaded or "<?>")[0] in ("stdlib", "site"):
+            return  # a standard module's own (lazy) import of the standard library, within a call the test made
+    if any(m.startswith("importlib") for m, _ in inside) and not (
+            event in AUDIT_JUDGED and AUDIT_JUDGED[event][0] in ("write", "launch")):  # those: judged below, as such
+        # the import machinery, on the test's behalf: judged as the import at this line, by what it loads
+        if event == "exec" and inside[0][0].startswith("importlib") and hasattr(args[0], "co_filename"):
+            loaded = args[0].co_filename
+            if _audit_class(loaded)[0] == "code":
+                _audit_code(loaded)
+            _audit_record({"event": event, "kind": "import", "class": c, "file": filename, "line": line,
+                           "loaded": os.path.realpath(loaded) if not loaded.startswith("<") else loaded,
+                           "loaded_class": _audit_class(loaded)[0]})
+        elif event == "import":
+            _audit_record({"event": event, "kind": "import", "class": c, "file": filename, "line": line,
+                           "module": str(args[0])})
+        return  # the reads, compiles and loads of the import itself, and what a standard module's body does
+    outer = inside[-1] if inside else None
+    if outer and (outer[0] == "shutil" and outer[1] in AUDIT_SHUTIL and not (
+            event == "shutil." + outer[1] or outer[1] in ("copy", "copy2") and event == "shutil.copyfile")
+            or outer[0] == "tempfile" and event not in ("tempfile.mkstemp", "tempfile.mkdtemp")
+            or outer[0] == "subprocess" and event != "subprocess.Popen"):  # its pipes and os.devnull
+        _audit_record({"event": event, "kind": "within", "within": f"{outer[0]}.{outer[1]}", "class": c,
+                       "file": filename, "line": line})
+        return  # one step of the shutil, tempfile or subprocess call the test made: that call's event is judged
+    if c == "code":
+        _audit_code(filename)
+    rec = {"event": event, "class": c, "file": filename, "line": line,
+           "inside": [f"{s}.{n}" for s, n in inside][:4], "caller": _audit_caller(at_frame)}
+    if event in AUDIT_JUDGED:
+        kind, k = AUDIT_JUDGED[event]
+        if event == "open":
+            path, mode, flags = args
+            writes = (bool(set(mode) & set("wax+")) if isinstance(mode, str) else
+                      bool((flags or 0) & AUDIT_WRITE_FLAGS))
+            if not writes:
+                return  # a read
+            if isinstance(path, int):
+                rec.update(kind="recorded", why="a descriptor opened earlier (its own open was judged there)")
+                _audit_record(rec)
+                return
+        rec["kind"] = kind
+        if kind == "write":
+            rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
+            if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
+                rec["source"] = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else None
+        elif kind == "launch":
+            if event == "subprocess.Popen":
+                rec["argv"] = _audit_argv(args[1])
+                rec["executable"] = os.fsdecode(args[0]) if args[0] is not None else None
+                rec["unhooked"] = _audit_unhooked(args[3])
+                rec["python"] = sys.executable
+            else:
+                rec["argv"] = [repr(a)[:200] for a in args[:2]]
+        elif kind == "exec":
+            code = args[0]
+            rec["code"] = getattr(code, "co_filename", None) or (code[:200] if isinstance(code, str) else
+                                                                 repr(code)[:80])
+        elif kind == "import":
+            rec["module"] = str(args[0])
+        _audit_record(rec)
+    elif event in AUDIT_RECORDED:
+        rec["kind"] = "recorded"
+        _audit_record(rec)
+    else:
+        rec.update(kind="unknown", args=repr(args)[:200])
+        _audit_record(rec)
+
+
+def _audit_argv(argv) -> list[str]:
+    return [os.fsdecode(a) if isinstance(a, (str, bytes, os.PathLike)) else repr(a)
+            for a in (argv if isinstance(argv, (list, tuple)) else [argv])]
+
+
+def _audit_unhooked(env) -> bool:
+    """A child given this environment cannot run the hook (its PYTHONPATH lacks the trace's site directory)."""
+    return env is not None and _AUDIT["site"] not in str(env.get("PYTHONPATH", "")).split(os.pathsep)
+
+
+def _audit_code(filename: str):
+    """Record, once per process and file, the text of code that is no repository's: matched to the scripts the
+    inventory judges (audit_problems)."""
+    if filename in _AUDIT["seen"]:
+        return
+    _AUDIT["seen"].add(filename)
+    text = None if filename.startswith("<") else _audit_text(filename)
+    _audit_record({"event": "code", "file": filename, "text": text})
+
+
+def _site_dirs() -> list[str]:
+    import site
+    try:
+        return [*site.getsitepackages(), site.getusersitepackages()]
+    except AttributeError:  # a virtual environment's old site module
+        return []
+
+
+def audit_install(out_dir: str, root: str, files, child: bool):
+    """Install the hook: records to out_dir/audit-<pid>.jsonl (a forked child keeps the parent's file: each record
+    carries its pid)."""
+    import sysconfig
+    paths = sysconfig.get_paths()
+    _AUDIT.update(
+        fd=os.open(os.path.join(out_dir, f"audit-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                   0o600),
+        root=os.path.realpath(root), files=frozenset(files), child=child, busy=set(), classes={}, seen=set(),
+        proc=os.urandom(8).hex(),
+        main=None, site=os.path.join(out_dir, "site"),
+        stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
+        third=tuple({os.path.realpath(p) + os.sep for p in [paths["purelib"], paths["platlib"], *_site_dirs()]}),
+        tools=frozenset({__file__, os.path.realpath(__file__), os.path.join(out_dir, "site", "sitecustomize.py")}))
+    sys.addaudithook(_audit_hook)
+
+
+AUDIT_STDLIB_CODEGEN: dict[str, str] = {}  # pinned: a standard module whose own exec/compile a test call may cause
+
+
+def _template_pattern(t: dict, root: str):
+    """A script's text as it runs: its code, each field the repr of one of the texts the inventory resolved for it
+    ((kind, text) pairs; the fake root the resolver reads __file__ under read as the tree's own); a field it could
+    not resolve, any string literal."""
+    pattern = re.escape(t["code"])
+    for s, values in zip(t["sentinels"], t["held"]):
+        if values:
+            alt = "|".join(re.escape(repr(text.replace(FAKE_ROOT, root))) for _, text in values)
+        else:
+            alt = r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\""
+        pattern = pattern.replace(re.escape(repr(s)), f"(?:{alt})", 1)
+    return re.compile(pattern, re.S)
+
+
+def _python(argv: list[str], python: str | None) -> int | None:
+    """The index after the interpreter and LAUNCH_FLAGS of a launch of this Python, else None."""
+    if not argv or not python or os.path.realpath(argv[0]) != os.path.realpath(python):
+        return None
+    k = 1
+    for flags in LAUNCH_FLAGS:
+        if tuple(argv[k:k + len(flags)]) == flags:
+            k += len(flags)
+    return k
+
+
+def _given(command: str | None) -> str | None:
+    """A -c command as its launch gave it: CPython reports it with one line break appended."""
+    return command[:-1] if command and command.endswith("\n") else command
+
+
+def _module_of(path: str, root: str) -> str:
+    rel = os.path.relpath(path, root).replace(os.sep, "/")
+    rel = rel[:-3] if rel.endswith(".py") else rel
+    return rel[:-9].replace("/", ".") if rel.endswith("/__init__") else rel.replace("/", ".")
+
+
+def audit_problems(audit: list[dict], preds: dict[str, dict], root: str) -> tuple[list[str], dict]:
+    """(problems, counts): every test effect the traced run recorded that the inventory did not accept at its line
+    (see AUDIT_JUDGED), every child whose main code is neither a repository file nor a script the inventory judges,
+    and per test the counts of what was recorded only (AUDIT_RECORDED, and the steps of a shutil or tempfile call).
+    preds: predictions() of each host suite (extra_predictions()); root: the traced tree.
+
+    A script's effect stands at the script's line in the host file. A child a test launched is tied to that launch
+    (the same command, given to the same case): its main code is judged as the script the inventory judged at the
+    launch's line, so two scripts of one text at two lines, launched with different arguments, are never confused.
+    A child the code under test launched (a test's command it runs, after "--") has no such tie: its code is matched
+    to every script of its text, and an effect stands if it is accepted at one of their lines."""
+    problems, counts = [], {}
+    patterns = {(rel, i): _template_pattern(t, root) for rel, p in preds.items() for i, t in enumerate(p["templates"])}
+    texts: dict[tuple, str | None] = {}
+    mains: dict[tuple, dict] = {}
+    launches: dict[tuple, list] = {}
+    for r in audit:
+        ev = r.get("event")
+        if ev == "cpython.run_command":  # its code as given (CPython runs it with a line break added)
+            texts[(r.get("proc"), r["pid"], "<string>")] = _given(r["text"])
+        elif ev in ("cpython.run_file", "code") and r.get("text") is not None:
+            key = r["main"] if ev == "cpython.run_file" else r["file"]
+            texts.setdefault((r.get("proc"), r["pid"], os.path.realpath(key) if not key.startswith("<") else key),
+                             r["text"])
+        if ev in ("cpython.run_command", "cpython.run_file"):
+            mains[(r.get("proc"), r["pid"])] = r
+        if ev == "subprocess.Popen" and r.get("kind") == "launch" and r.get("class") == "test":
+            launches.setdefault(tuple(r.get("argv") or []), []).append(r)
+    matched: dict[str, list] = {}
+
+    def templates(text: str | None) -> list:
+        if text is None:
+            return []
+        if text not in matched:
+            matched[text] = [(rel, i) for (rel, i), pat in patterns.items() if pat.fullmatch(text)]
+        return matched[text]
+
+    copies: dict[str, bool] = {}
+
+    def copy_of_repo(path: str) -> bool:
+        """A .py file outside the tree whose path ends with a repository file's path of at least two parts: a copy of
+        the code under test (a .py file a test writes is judged where it is written: a copytree of the host's own
+        tree, or a pinned PRODUCTION_COPY_WRITES write; any other is an error there and here)."""
+        if path not in copies:
+            parts = PurePosixPath(path.replace("\\", "/")).parts
+            copies[path] = path.endswith(".py") and any(
+                os.path.isfile(os.path.join(root, *parts[k:])) for k in range(1, len(parts) - 1))
+        return copies[path]
+
+    def predicted(rel: str, line: int, kind: str) -> list:
+        return [d for k, lo, hi, d in preds.get(rel, {}).get("lines", []) if k == kind and lo <= line <= hi]
+
+    def launched_as(main: dict, text: str | None) -> list | None:
+        """The scripts judged at the test launches that started this child (its command, its case first), that its
+        code is; None when no test launch started it."""
+        links = launches.get(tuple(main.get("argv") or []), [])
+        same = [x for x in links if x.get("case") == main.get("case")]
+        links = same or links
+        if not links:
+            return None
+        found = templates(text)
+        out = []
+        for x in links:
+            for d in predicted(x["file"], x["line"], "launch"):
+                if d[0] == "c" and (x["file"], d[1]) in found:
+                    out.append((x["file"], d[1]))
+                elif d[0] == "py":
+                    out += found  # a carrier file: its text is some script the inventory judges
+        return sorted(set(out))
+
+    def at(r: dict) -> list[tuple[str, int]] | str:
+        """Where a record's effect stands in a host suite: its line, or each judged script's line; else why not."""
+        if r["class"] == "test":
+            return [(r["file"], r["line"])]
+        key = r["file"] if r["file"].startswith("<") else os.path.realpath(r["file"])
+        text = texts.get((r.get("proc"), r["pid"], key))
+        main = mains.get((r.get("proc"), r["pid"]))
+        is_main = main is not None and key == (main["main"] if main["event"] == "cpython.run_file" else "<string>")
+        found = launched_as(main, text) if is_main else None
+        if found is None:
+            found = templates(text)
+        if not found and copy_of_repo(key):
+            return []  # a copy of the code under test (a judged copytree; edited only by pinned writes)
+        if not found:
+            return f"code no script the inventory judges (at its launch) ran it ({r['file']}:{r['line']})"
+        out = []
+        for rel, i in found:
+            t = preds[rel]["templates"][i]
+            out.append((rel, t["first"] if t["coarse"] else t["first"] + r["line"] - 1))
+        return out
+
+    def launch_ok(r: dict, rel: str, d) -> bool:
+        argv = r.get("argv") or []
+        if d[0] == "forwarded":
+            return True
+        if d[0] == "judged":  # a script's own arguments, as its launch gave them (judged at that launch)
+            given = (mains.get((r.get("proc"), r["pid"])) or {}).get("argv") or []
+            return bool(argv) and len(argv) < len(given) and given[-len(argv):] == argv
+        if d[0] == "unstartable":
+            return argv == [d[1]]
+        k = _python(argv, r.get("python"))
+        if k is None or k >= len(argv):
+            return False
+        if d[0] == "c":
+            return (argv[k] == "-c" and k + 1 < len(argv) and d[1] is not None
+                    and patterns[(rel, d[1])].fullmatch(argv[k + 1]) is not None)
+        return d[0] == "py" and argv[k] != "-c" and PurePosixPath(argv[k].replace("\\", "/")).name in d[1]
+
+    def name_ok(path: str, names) -> bool:
+        if names == "*":
+            return True
+        base = PurePosixPath(str(path).replace("\\", "/")).name
+        return any(base == n or n.startswith("*") and base.endswith(n[1:]) for n in names)
+
+    def check(r: dict, kind: str, rel: str, line: int) -> str | None:
+        """Why the inventory does not accept this effect at this line; None when it does."""
+        place, what = f"{rel}:{line}", f"{r['event']} ({kind})"
+        if kind == "unknown":
+            return (f"{place}: {r['event']}, an event the hook does not judge and AUDIT_IGNORED does not pin "
+                    f"({r.get('args', '')[:80]})")
+        if kind == "exec":
+            return (f"{place}: {r['event']} of {str(r.get('code'))[:60]}: no host suite runs code it builds (the "
+                    "inventory refuses exec, eval and compile)")
+        if kind == "import":
+            ds = predicted(rel, line, "import")
+            if not ds:
+                return f"{place}: {what} of {r.get('module') or r.get('loaded')} at a line where the inventory " \
+                       "accepts no import"
+            if r["event"] == "exec" and r.get("loaded_class") == "code" and copy_of_repo(r["loaded"]):
+                return None if "file" in ds else f"{place}: a copy of {r['loaded']} loaded where no file loader is " \
+                                                 "judged"
+            if r["event"] == "exec" and r.get("loaded_class") == "code":
+                if "file" not in ds or not templates(texts.get((r.get("proc"), r["pid"], r["loaded"]))):
+                    return (f"{place}: a module loaded from {r['loaded']}, whose text is no script the inventory "
+                            "judges at that line")
+            elif r["event"] == "exec" and r.get("loaded_class") in ("repo", "test"):
+                module = _module_of(r["loaded"], root)
+                if not any(d == "file" or isinstance(d, frozenset) and any(
+                        n == module or n.startswith(module + ".") for n in d) for d in ds):
+                    return (f"{place}: the repository module {module} loaded at a line whose imports the inventory "
+                            f"resolves to others ({sorted(x for d in ds if isinstance(d, frozenset) for x in d)[:4]})")
+            return None
+        if kind == "write":
+            names = predicted(rel, line, "write")
+            if not names:
+                return f"{place}: {what} of {r.get('path')} at a line where the inventory accepts no write"
+            if not any(name_ok(r.get("path", ""), n) for n in names):
+                return (f"{place}: {what} of {r.get('path')}, a name the inventory does not give that line "
+                        f"({sorted({x for n in names for x in n})[:6]})")
+            return None
+        if kind == "launch":
+            ds = predicted(rel, line, "launch")
+            if not ds:
+                return f"{place}: {what} of {r.get('argv')} at a line where the inventory accepts no launch"
+            if not any(launch_ok(r, rel, d) for d in ds):
+                return f"{place}: {what} of {str(r.get('argv'))[:160]}, no command the inventory judged at that line"
+            if r.get("unhooked") and _python(r.get("argv") or [], r.get("python")) is not None:
+                return f"{place}: a Python child started with an environment that drops the hook: its effects would " \
+                       "go unchecked"
+            return None
+        return f"{place}: {what}, a kind the matcher does not know"
+
+    def replaced(r: dict, kind: str, rel: str, line: int) -> str | None:
+        """check(), but for a write or launch inside a replacement (a function a control site puts in place) that
+        the inventory does not accept at that line: judged where its caller stands. Called by the code under test,
+        it forwards that code's own write or launch (production's: its act covers it), but never of a .py file; called
+        by a test, it is that test line's own (a write through a patched Path.write_text, say)."""
+        why = check(r, kind, rel, line)
+        caller = r.get("caller")
+        if why is None or kind not in ("write", "launch") or not caller or not predicted(rel, line, "replacement"):
+            return why
+        if caller[0] == "repo":
+            return why if str(r.get("path", "")).endswith(".py") else None
+        if caller[0] == "test" and caller[1] in preds:
+            return check(r, kind, caller[1], caller[2])
+        return why
+
+    for r in mains.values():  # every child's main code, as it ran: a repository file, or a script the inventory judges
+        main = r["main"]
+        if r["event"] == "cpython.run_file" and ((main + os.sep).startswith(root.rstrip(os.sep) + os.sep)
+                                                 or copy_of_repo(main)):
+            continue  # the code under test's own file (or the harness's), or a copy of it
+        text = _given(r["text"]) if r["event"] == "cpython.run_command" else r.get("text")
+        linked = launched_as(r, text)
+        if not (linked if linked is not None else templates(text)):
+            problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran {'-c ' if main == '<string>' else main}"
+                            f"{str(text)[:80]!r}: code no script the inventory judges"
+                            + (" at the launch that started it" if linked is not None else ""))
+    for r in audit:
+        case = r.get("case", "-")
+        test = case.split(" ")[0]
+        if "error" in r:
+            problems.append(f"AUDIT\t{case}\ta record the hook could not make or read: {r['error']}")
+            continue
+        kind = r.get("kind")
+        if kind == "unknown" and r.get("event") in AUDIT_IGNORED:
+            continue
+        if kind == "unknown" and r.get("event") in AUDIT_RECORDED:
+            kind = "recorded"
+        if kind in ("recorded", "within"):
+            counts.setdefault(test, {}).setdefault(r["event"], 0)
+            counts[test][r["event"]] += 1
+            continue
+        if kind == "elsewhere" or kind is None:
+            continue
+        if kind == "exec" and r.get("inside") and r["inside"][0].split(".")[0] in AUDIT_STDLIB_CODEGEN:
+            counts.setdefault(test, {}).setdefault(r["event"], 0)
+            counts[test][r["event"]] += 1
+            continue
+        where = at(r)
+        if isinstance(where, str):
+            problems.append(f"AUDIT\t{case}\t{r['event']} ({kind}): {where}")
+            continue
+        why = [replaced(r, kind, rel, line) for rel, line in where]
+        if all(why):  # accepted at none of the lines it can stand at
+            problems += [f"AUDIT\t{case}\t{w}" for w in why]
+    return sorted(set(problems)), counts
+
+
 SITECUSTOMIZE = """import os, sys
 if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of tools/fault_mutants.py
     import importlib.util
@@ -3375,6 +4029,8 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
     sys.settrace(_t)
     import threading
     threading.settrace(_t)
+    _fm.audit_install(os.environ["HOLDSHORT_ACT_TRACE"], os.environ["HOLDSHORT_ACT_ROOT"],
+                      os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True)
 """
 
 
@@ -3569,6 +4225,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
         os.environ["HOLDSHORT_ACT_TRACE"] = str(trace_dir)
         os.environ["HOLDSHORT_ACT_ROOT"] = str(ROOT)
         os.environ["PYTHONPATH"] = os.pathsep.join([str(trace_dir / "site"), os.environ.get("PYTHONPATH", "")])
+        os.environ["HOLDSHORT_ACT_FILES"] = os.pathsep.join(FILES)
+        audit_install(str(trace_dir), str(ROOT), FILES, False)  # before any test module is imported
     original_subtest = unittest.TestCase.subTest
 
     def set_case(case):
@@ -3669,7 +4327,15 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
                 hits.setdefault(case, [])
                 if ident not in hits[case]:
                     hits[case].append(ident)
-    out.write_text(json.dumps({"results": results, "hits": hits}), encoding="utf-8")
+    audit = []
+    if trace_dir is not None:
+        for f in sorted(trace_dir.glob("audit-*.jsonl")):
+            for line in f.read_text(encoding="utf-8").splitlines():
+                try:
+                    audit.append(json.loads(line))
+                except ValueError:  # a record cut short (a killed child): an error of its own
+                    audit.append({"event": "?", "error": f"a record that does not parse in {f.name}"})
+    out.write_text(json.dumps({"results": results, "hits": hits, "audit": audit}), encoding="utf-8")
     return 0
 
 
@@ -4153,7 +4819,23 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
     return problems
 
 
-def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str] = ()):
+def extra_predictions(preds: dict[str, dict], extra: list) -> dict[str, dict]:
+    """preds with extra lines added: [rel, kind, first, last, detail], detail as JSON gives it ("c-text" and a code
+    names the script template with that code). Development only: the static rules as they stood before a fix
+    accepted these, and the runtime cross-check must flag what ran without any static rule (GPT on 660c1df, F1-F7)."""
+    out = {rel: {"lines": list(p["lines"]), "templates": p["templates"]} for rel, p in preds.items()}
+    for rel, kind, lo, hi, detail in extra:
+        if isinstance(detail, list) and detail and detail[0] == "c-text":
+            detail = ("c", next(i for i, t in enumerate(out[rel]["templates"]) if t["code"] == detail[1]))
+        elif isinstance(detail, list) and detail and detail[0] == "py":
+            detail = ("py", frozenset(detail[1]))
+        elif isinstance(detail, list):
+            detail = tuple(detail)
+        out[rel]["lines"].append((kind, lo, hi, detail))
+    return out
+
+
+def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str] = (), extra: list = ()):
     snapshot = base / "snapshot"
     copy_tree(ROOT, snapshot)
     traced = run_harness(snapshot, list(only), True, timeout * 6)
@@ -4170,6 +4852,11 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     uncovered = uncovered_cases(results, hits, pins, traced_tests)
     b_pins = {k: v for k, v in B_ROWS.items() if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
     uncovered += b_row_problems(results, hits, b_pins, pins, traced_tests)
+    preds = extra_predictions({rel: predictions(rel, snapshot) for rel in FILES}, list(extra))
+    audit, counts = audit_problems(traced.get("audit", []), preds, str(snapshot.resolve()))
+    uncovered += audit
+    for test, n in sorted(counts.items()):  # deletes, chmods and the like: counted, never judged (AUDIT_RECORDED)
+        print(f"RECORDED\t{test}\t" + ", ".join(f"{e} {k}" for e, k in sorted(n.items())), flush=True)
     for line in uncovered:
         print(line, flush=True)
     by_act: dict[str, list[str]] = {}
@@ -4229,6 +4916,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dev", action="store_true", help="development only: prove despite inventory problems")
     ap.add_argument("--dev-tests", nargs="*", default=[], help="development only: trace just these tests (full ids)")
     ap.add_argument("--files", nargs="+", help="the test files, relative to the tree (default: the two host suites)")
+    ap.add_argument("--dev-extra-predictions", help="development only: a JSON file of predictions to add (see "
+                                                    "extra_predictions())")
     ap.add_argument("ids", nargs="*")
     args = ap.parse_args(argv)
     if args.files:
@@ -4257,7 +4946,9 @@ def main(argv=None) -> int:
         found = [a for a in found if a.id in args.ids]
     base = Path(tempfile.mkdtemp(prefix="fault-mutants-"))
     try:
-        rows, bad_base, uncovered = prove(found, base, args.jobs, args.timeout, args.dev_tests)
+        extra = json.loads(Path(args.dev_extra_predictions).read_text(encoding="utf-8")) if (
+            args.dev_extra_predictions) else []
+        rows, bad_base, uncovered = prove(found, base, args.jobs, args.timeout, args.dev_tests, extra)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if bad_base:
@@ -4269,7 +4960,7 @@ def main(argv=None) -> int:
     print(f"{len(rows)} acts, {cases} act-case pairs; {red} acts red in every case; {len(rows) - red} not; "
           f"{len(uncovered)} control-rule problem(s)")
     return 0 if red == len(rows) and not bad_base and not uncovered and not problems and not (
-        args.dev or args.dev_tests) else 1
+        args.dev or args.dev_tests or args.dev_extra_predictions) else 1
 
 
 if __name__ == "__main__":
