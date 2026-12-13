@@ -4784,6 +4784,34 @@ def _b(test: str, *rows) -> dict[tuple[str, str], tuple[str, ...]]:
 
 
 B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
+    # GPT on 5a84be7, F7: tables whose rows share their acts and supply different values while the code under
+    # test runs (a bound, a stat result, a broken copy, a repeated failure): live substitutions, so B
+    **_b('test_grok_host.BreakTest742.test_h2_a_module_that_cannot_be_loaded_is_a_refusal_whatever_the_error',
+         ('AttributeError', ('h2/here',)),
+         ('ModuleNotFoundError', ('h2/here',)),
+         ('SyntaxError', ('h2/here',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q16_a_new_ledger_pair_is_published_with_its_directory_flushed',
+         ({'attempt': 0}, ('q16/dir-flush-raise', 'q16/fsync-fails')),
+         ({'attempt': 1}, ('q16/dir-flush-raise', 'q16/fsync-fails')),
+         ({'attempt': 2}, ('q16/dir-flush-raise', 'q16/fsync-fails'))),
+    **_b('test_grok_host.GPTReview7da420c.test_q16b_a_new_ledger_directory_is_published_in_its_parent',
+         ({'attempt': 0}, ('q16b/fsync-fails', 'q16b/raise')),
+         ({'attempt': 1}, ('q16b/fsync-fails', 'q16b/raise'))),
+    **_b('test_grok_host.GPTReviewBfd78ba.test_g4_the_decision_bytes_checked_are_the_bytes_written',
+         ({'row': 'its size'}, ('g4/limit', 'g4/module')),
+         ({'row': 'one byte under it'}, ('g4/limit', 'g4/module'))),
+    **_b('test_grok_host.GPTReviewEb817e9.test_k1_admissions_count_what_earlier_reservations_still_owe',
+         ({'label': 'issued and consumed', 'fits': 'fits'}, ('k1/bound',)),
+         ({'label': 'issued and consumed', 'fits': 'one byte short'}, ('k1/bound',)),
+         ({'label': 'issued, consumed and resolved', 'fits': 'fits'}, ('k1/bound',)),
+         ({'label': 'issued, consumed and resolved', 'fits': 'one byte short'}, ('k1/bound',)),
+         ({'label': 'issued, not yet consumed', 'fits': 'fits'}, ('k1/bound',)),
+         ({'label': 'issued, not yet consumed', 'fits': 'one byte short'}, ('k1/bound',)),
+         ({'label': 'two admissions before any auth write', 'fits': 'fits'}, ('k1/bound',)),
+         ({'label': 'two admissions before any auth write', 'fits': 'one byte short'}, ('k1/bound',))),
+    **_b('test_host_watchdog.SupervisorPreflight.test_state_write_problem_refuses_a_rename_the_sticky_bit_forbids',
+         ({'owner': 4242}, ('wd-sticky/geteuid', 'wd-sticky/lstat', 'wd-sticky/stat')),
+         ({'owner': 4244}, ('wd-sticky/geteuid', 'wd-sticky/lstat', 'wd-sticky/stat'))),
     **_b('test_grok_host.BreakTest742.test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte',
          ({'what': 'brief', 'multibyte': False, 'size': 262144, 'stale': True}, ('k5b/stat',)),
          ({'what': 'brief', 'multibyte': False, 'size': 262145, 'stale': True}, ('k5b/stat',)),
@@ -4943,8 +4971,10 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
 def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced: set[str] | None = None) -> list[str]:
     """The fault-table rule (GPT on 660c1df, F8; the coordinator's direction): every row of B_ROWS (a test and its
     case's levels, as case_label() gives them) executes each of its declared acts, the acts that apply its own fault;
-    in a test with a B row, every leaf row is a B row or a CONTROL_CASES control; and a test whose leaf rows execute
-    different acts (beyond those all its rows share) is a fault table, so has B rows. A pin naming no case of a test
+    in a test with a B row, every leaf row is a B row or a CONTROL_CASES control; and a test with two or more leaf
+    rows any of which executes an act is a fault table, so has B rows, whether or not its rows' acts differ (rows
+    sharing their acts can supply different values while the code under test runs: GPT on 5a84be7, F7).
+    A pin naming no case of a test
     traced (traced: the full ids of the tests run; None: all) is an error."""
     by_test: dict[str, list[str]] = {}
     for case, r in results.items():
@@ -4974,11 +5004,9 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
                 if labels[c] not in rows and labels[c] not in controls:
                     problems.append(f"B_ROW\t{c}\ta row of a fault table neither in B_ROWS nor in CONTROL_CASES")
             continue
-        if len(leaves) > 1:
-            sets = [frozenset(hits.get(c, [])) for c in leaves]
-            common = frozenset.intersection(*sets)
-            if any(s - common for s in sets):
-                problems.append(f"B_ROW\t{test}\tits rows execute different acts: a fault table with no B_ROWS")
+        if len(leaves) > 1 and any(hits.get(c) for c in leaves):  # rows that run acts: a fault table, declared row
+            problems.append(f"B_ROW\t{test}\tits rows execute acts: a fault table with no B_ROWS (its rows must be "
+                            "declared, whether or not they differ in acts: GPT on 5a84be7, F7)")
     return problems
 
 

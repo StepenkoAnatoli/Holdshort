@@ -2179,8 +2179,8 @@ class GPTReviewBfd78ba(Dispatch):
             self.assertEqual(R.run_brief(policy, brief, first), 0)
         n = first.stat().st_size
         self.assertTrue(first.read_bytes().endswith(b"}\n") and b"\r" not in first.read_bytes())
-        for bound, ok in ((n, True), (n - 1, False)):
-            with self.subTest(bound=bound):
+        for row, bound, ok in (("its size", n, True), ("one byte under it", n - 1, False)):  # stable labels (GPT on
+            with self.subTest(row=row):  # 5a84be7, F7); the bound used is asserted below
                 def at(m_bound=bound):
                     m = real()
                     m.DECISION_MAX_BYTES = m_bound  # site g4/limit act
@@ -2859,8 +2859,8 @@ class GPTReviewEb817e9(GPTReview8734a32):
                                               g + 170 + 42 + len(outcome) + each),
         }
         for label, (ledger_text, auth_text, need) in cases.items():
-            for bound, ok in ((need, True), (need - 1, False)):
-                with self.subTest(label=label, bound=bound):
+            for fits, bound, ok in (("fits", need, True), ("one byte short", need - 1, False)):  # stable labels (GPT
+                with self.subTest(label=label, fits=fits):  # on 5a84be7, F7); the bound in force is asserted below
                     ledger = self.dir / f"k1-{abs(hash((label, bound)))}.txt"
                     write_pair(ledger, ledger_text, auth_text)
                     with mock.patch.object(D, "LEDGER_MAX_BYTES", bound):  # site k1/bound act

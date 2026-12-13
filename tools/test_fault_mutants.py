@@ -5249,10 +5249,16 @@ class Inventory(unittest.TestCase):
         self.assertEqual(FM.b_row_problems(results, own, rows, controls), [])
         self.assertEqual(len(FM.b_row_problems(results, own, rows, {})), 1)  # the control row unaccounted
         self.assertEqual(len(FM.b_row_problems(results, own, {}, {})), 1)  # rows differ: an undeclared table
+        same = {r1: ["fx/setup"], r2: ["fx/setup"], r3: ["fx/setup"]}  # GPT on 5a84be7, F7: rows sharing their acts
+        self.assertEqual(FM.b_row_problems(results, same, {}, {}), [  # (a bound per row): still a table to declare
+            "B_ROW\tm.T.t\tits rows execute acts: a fault table with no B_ROWS (its rows must be declared, whether or "
+            "not they differ in acts: GPT on 5a84be7, F7)"])
+        self.assertEqual(FM.b_row_problems(results, {}, {}, {}), [])  # rows running no act: no table
         stale = {**rows, ("m.T.t", "gone"): ("fx/x",)}
         self.assertEqual(len(FM.b_row_problems(results, own, stale, controls)), 1)
         self.assertEqual(FM.b_row_problems(results, own, {("n.T.u", "x"): ("fx/x",)}, controls, {"m.T.t"}),
-                         [f"B_ROW\tm.T.t\tits rows execute different acts: a fault table with no B_ROWS"])
+                         ["B_ROW\tm.T.t\tits rows execute acts: a fault table with no B_ROWS (its rows must be "
+                          "declared, whether or not they differ in acts: GPT on 5a84be7, F7)"])
         whole = {"w.T.t": {"outcome": "pass"}}  # a fault table iterated without subtests: the test is its row
         self.assertEqual(FM.b_row_problems(whole, {"w.T.t": ["fx/a"]}, {("w.T.t", ""): ("fx/a",)}, {}), [])
         self.assertEqual(len(FM.b_row_problems(whole, {"w.T.t": []}, {("w.T.t", ""): ("fx/a",)}, {})), 1)
