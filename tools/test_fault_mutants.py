@@ -2384,7 +2384,7 @@ loader = importlib.util.module_from_spec
 class T(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "posix only")
     def test_nothing(self):
-        self.assertTrue(sys.executable)
+        self.assertTrue(sys.executable)  # EXPECT
 '''
 
 
@@ -2730,6 +2730,217 @@ class T(unittest.TestCase):
     def test_nothing(self):
         self.assertTrue(True)
 """
+
+
+# GPT on de1295d, F3, exactly: a -c flag held by a name, and a Path bound to a .py name and written. The rest of the
+# class, by the coordinator's direction on de1295d (item 4, (b) and (C1)): a helper's parameter written with one call
+# passing what the inventory cannot name; a local rebound to such a value; self.<attr> rebound outside setUp; a -c
+# script's sys.argv[1] whose launch list is not the literal it stands in; an unpinned suffix; an unnamed write not in
+# UNNAMED_WRITES; one in it but no accounted act; one in the function that launches a carrier; a carrier launched in
+# another function than the one that writes it; self.<attr> bound once in setUp, a form the host suites do not use
+# (errors). Controls: each accepted shape (no problem). Never run.
+WRITE_RULES = '''
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+FLAG = "-c"
+CHILD = "import sys\\nsys.exit(0)\\n"
+
+
+def named_flag():
+    subprocess.run([sys.executable, FLAG, "return 1"])  # EXPECT
+
+
+def named_path():
+    p = Path("child.py")
+    p.write_text("return 1")  # EXPECT
+
+
+def helper(target):
+    target.write_text("{}")  # EXPECT
+
+
+def calls(other):
+    helper(Path("a.json"))
+    helper(other)
+
+
+def rebound(x):
+    p = Path("a.json")
+    p = x
+    p.write_text("{}")  # EXPECT
+
+
+def argv_appended():
+    cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]  # EXPECT
+    cmd.append(str(Path("m.txt")))
+    return subprocess.run(cmd)
+
+
+def argv_literal():
+    return subprocess.run([sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                           str(Path("m.txt"))])
+
+
+def unpinned():
+    Path("a.yaml").write_text("x")  # EXPECT
+
+
+def pinned():
+    Path("a.json").write_text("{}")
+
+
+def unnamed_not_listed(p):
+    p.write_text("x")  # EXPECT
+
+
+def listed_not_accounted(policy, saved):
+    policy.write_bytes(saved)  # EXPECT
+
+
+def listed_accounted(policy, saved):
+    policy.write_bytes(saved)  # no-act: a fixture's own
+
+
+def launches_beside_unnamed(policy, saved):
+    script = Path("run.py")
+    script.write_text(CHILD)
+    policy.write_bytes(saved)  # no-act: beside a launch
+    subprocess.run([sys.executable, str(script)])  # EXPECT
+
+
+def writes_carrier():
+    Path("other.py").write_text(CHILD)
+
+
+def launches_elsewhere():
+    subprocess.run([sys.executable, str(Path("other.py"))])  # EXPECT
+
+
+def writes_and_launches():
+    script = Path("own.py")
+    script.write_text(CHILD)
+    subprocess.run([sys.executable, str(script)])
+
+
+class Holder(unittest.TestCase):
+    def setUp(self):
+        self.out = Path("b.json")
+        self.kept = Path("k.json")
+
+    def test_rebinds(self):
+        self.out = Path("c.json")
+        self.out.write_text("{}")  # EXPECT
+
+    def test_kept(self):
+        self.kept.write_text("{}")  # EXPECT
+'''
+
+# Every WRITE_NAME_FORMS form with its precondition held (no problem), and broken (an error: a field after the
+# suffix, an unpinned suffix, an unpacking of a name, a loop target rebound in its body or a loop over a name, a nested
+# function, called or escaping, and an if-else (forms the host suites do not use), a separator in with_name's
+# literal or an unresolved base, a method held as a value); and form (g), a class attribute bound once to a str
+# literal, as a written .py file's judged content: rebound in a subclass, set on self, set by setattr (errors) (the
+# coordinator on de1295d).
+WRITE_FORMS = '''
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+SCRIPT = "import sys\\nsys.exit(0)\\n"
+PAIR = (Path("p.json"), Path("q.json"))
+
+
+def suffix(x):
+    Path(f"{x}.json").write_text("{}")
+    (Path("d") / (x + ".txt")).write_text("x")
+    Path(f"a.json{x}").write_text("{}")  # EXPECT
+    Path(f"{x}.yaml").write_text("x")  # EXPECT
+
+
+def unpacking(z):
+    a, b = Path("a.json"), Path("b.txt")
+    a.write_text("{}")
+    c, d = z
+    c.write_text("{}")  # EXPECT
+
+
+def loops(other):
+    for f in (Path("a.json"), Path("b.txt")):
+        f.write_text("x")
+    for g, text in ((Path("a.json"), "{}"), (Path("b.txt"), "x")):
+        g.write_text(text)
+    for h in (Path("a.json"),):
+        h = other
+        h.write_text("x")  # EXPECT
+
+
+def nested():
+    def inner(path):
+        path.write_text("{}")  # EXPECT
+    inner(Path("a.json"))
+
+    def escaped(path):
+        path.write_text("{}")  # EXPECT
+    escaped(Path("a.json"))
+    return [escaped]
+
+
+def choices(flag, other):
+    (Path("a.json") if flag else Path("b.txt")).write_text("x")  # EXPECT
+    (Path("a.json") if flag else other).write_text("x")  # EXPECT
+
+
+def renamed(other):
+    Path("a.json").with_name("b.json").write_text("{}")
+    Path("a.json").with_name(Path("a.json").name + ".lock").write_text("")
+    Path("a.json").with_name("d/b.json").write_text("{}")  # EXPECT
+    other.with_name("b.json").write_text("{}")  # EXPECT
+
+
+class Writer(unittest.TestCase):
+    RUNNER = "import sys\\nsys.exit(0)\\n"
+    SHADOWED = "import sys\\nsys.exit(0)\\n"
+    ASSIGNED = "import sys\\nsys.exit(0)\\n"
+    SET = "import sys\\nsys.exit(0)\\n"
+
+    def setUp(self):
+        self.dir = Path("work")
+        self.ASSIGNED = "x"
+
+    def write(self, name):
+        (self.dir / name).write_text("{}")
+
+    def put(self, name):
+        (self.dir / name).write_text("{}")  # EXPECT
+
+    def test_writes(self):
+        self.write("a.json")
+        self.put("a.json")
+        handle = self.put
+        handle("b.json")
+
+    def test_class_scripts(self):
+        script = self.dir / "run.py"
+        script.write_text(self.RUNNER)
+        subprocess.run([sys.executable, str(script)])
+        (self.dir / "s.py").write_text(self.SHADOWED)  # EXPECT
+        (self.dir / "a.py").write_text(self.ASSIGNED)  # EXPECT
+        (self.dir / "t.py").write_text(Writer.SET)  # EXPECT
+        setattr(Writer, "SET", SCRIPT)  # EXPECT
+
+
+class Sub(Writer):
+    SHADOWED = "x"
+
+
+def module_names():
+    for p in PAIR:
+        p.write_text("{}")  # EXPECT
+'''
 
 
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
@@ -3971,6 +4182,39 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_written_file_is_named_and_a_launched_script_judged(self):
+        for name, text in (("fx_write_rules.py", WRITE_RULES), ("fx_write_forms.py", WRITE_FORMS)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_write_exactly_the_pinned_forms_suffixes_and_unnamed_lines(self):
+        """WRITE_NAME_FORMS, WRITTEN_SUFFIXES, UNNAMED_WRITES (with their counts) and PRODUCTION_COPY_WRITES are
+        exactly what the host suites and their scripts write; the fixtures exercise every form (the coordinator's
+        direction on de1295d, item 4; GPT on de1295d, F3)."""
+        import ast
+        import collections
+        tool = load_tool()
+        seen = {}
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tool.control_sites(text, ast.parse(text), rel, written=seen)
+        self.assertEqual(sorted(seen["forms"]), sorted(tool.WRITE_NAME_FORMS))
+        self.assertEqual(sorted(seen["suffixes"]), sorted(tool.WRITTEN_SUFFIXES))
+        self.assertEqual(collections.Counter(seen["unnamed"]),
+                         collections.Counter({code: entry[0] for code, entry in tool.UNNAMED_WRITES.items()}))
+        self.assertEqual(sorted(seen["production"]), sorted(tool.PRODUCTION_COPY_WRITES))
+        exercised = {}
+        for text in (WRITE_RULES, WRITE_FORMS):
+            text = textwrap.dedent(text).lstrip()
+            tool.control_sites(text, ast.parse(text), "tools/fx_forms.py", written=exercised)
+        self.assertEqual(sorted(set(tool.WRITE_NAME_FORMS) - exercised["forms"]), [])
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

@@ -42,7 +42,7 @@ def write_pair(ledger: Path, ledger_text: str, auth_text: str, gen: str = GEN) -
     Returns the auth ledger."""
     auth = ledger.with_name(ledger.name + ".auth")
     for path, text in ((ledger, ledger_text), (auth, auth_text)):
-        path.write_text(f"generation {gen}\n" + text)
+        path.write_text(f"generation {gen}\n" + text)  # no-act: the ledger pair a test prepares
         os.chmod(path, 0o600)
     return auth
 
@@ -118,7 +118,7 @@ class EmittingServer(http.server.ThreadingHTTPServer):
 
     def record_request(self, number: int, metadata) -> None:
         with self.changed:
-            with open(self.log, "a", encoding="utf-8") as f:
+            with open(self.log, "a", encoding="utf-8") as f:  # no-act: the mock server's request log
                 f.write(json.dumps({"exchange": number, "metadata": metadata}) + "\n")
 
     def publish(self, number: int, declared, raw: bytes, held) -> None:
@@ -529,7 +529,7 @@ def live_fixtures(dst: Path) -> None:
             for pr in obj["profiles"]:
                 pr.update({"qualified-at": (now - timedelta(days=1)).date().isoformat(),
                            "expires": (now + timedelta(days=20)).date().isoformat()})
-        (dst / src.name).write_text(raw if obj is None else json.dumps(obj, indent=2), encoding="utf-8")
+        (dst / src.name).write_text(raw if obj is None else json.dumps(obj, indent=2), encoding="utf-8")  # no-act: a live copy of a repo fixture
 
 
 class Base(unittest.TestCase):
@@ -729,7 +729,7 @@ class Routing(Base):
                 "unknown.json": "unknown fields", "bad-utf8.json": "not valid UTF-8"}
         for name, text in cases.items():
             with self.subTest(brief=name):
-                path = self.dir / name
+                path = self.dir / f"{name.removesuffix('.json')}.json"
                 if text is None:
                     path.write_bytes(b'{"taskId": "\xff"}')
                 else:
@@ -1578,7 +1578,7 @@ class GptRound1(Dispatch):
         brief = self.fix / "brief-general.json"
         policy = self.write("moving-policy.json", self.live("policy-FAKE-full.json"))
         dec = self.decision_for(brief, policy)
-        script = self.write("wrap.py", f"""
+        script = self.dir / "wrap.py"; script.write_text(f"""
 import importlib.util, json, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("d", {str(DISPATCH)!r})
@@ -1590,13 +1590,13 @@ def patched(name, file):
         sup = m.supervise
         def supervise(*a, **k):
             p = Path(sys.argv[sys.argv.index("--policy") + 1]); pol = json.loads(p.read_text()); pol["allowances"]["calls-used"] = 3  # no-act: the policy path from the dispatch's own argv
-            p.write_text(json.dumps(pol))  # act g5/policy-write write
+            (p.parent / "moving-policy.json").write_text(json.dumps(pol))  # act g5/policy-write write
             return sup(*a, **k)
         m.supervise = supervise  # site g5/supervise act
     return m
 d._load = patched  # site g5/load act
 sys.exit(d.main(sys.argv[1:]))
-""")
+""", encoding="utf-8")
         cmd = [sys.executable, str(script), "--brief", str(brief), "--policy", str(policy), "--decision", str(dec),
                "--base-url", self.mock.url, "--ledger", str(self.ledger), "--state-dir", str(self.dir / "st")]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -2357,7 +2357,7 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
         t.join(20)
         if t.is_alive():  # release a blocked FIFO open before failing
             import os
-            os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))
+            os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))  # no-act: releases the FIFO
             self.fail("dispatch blocked reading the brief")
         return box.get("rc"), out.getvalue()
 
@@ -2406,10 +2406,10 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
                     swap(brief, policy)
                     t, rc, err = self.run_child(D, argv)
                     if t.is_alive():
-                        os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))
+                        os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))  # no-act: releases the FIFO
                         self.fail("the child blocked reading the brief")
                 finally:
-                    policy.write_bytes(saved)
+                    policy.write_bytes(saved)  # no-act: restores the child's policy
                 self.assertEqual(rc, D.CLOSED_BEFORE_SEND, err)  # consumed, refused, closed
                 self.assertIn(expect, err)
                 self.assertIn(expect, json.loads((auth.parent / "child-refusal.json").read_text())["refused-in-child"])
@@ -2824,7 +2824,7 @@ class GPTReviewEb817e9(GPTReview8734a32):
                 ledger = self.dir / f"t1-{which.replace(' ', '-')}.txt"
                 auth = write_pair(ledger, R(h) + "\n", "")
                 target = ledger if which == "ledger" else auth
-                target.write_bytes(target.read_bytes() + b"cd" * 10)  # an interrupted write: no newline
+                target.write_bytes(target.read_bytes() + b"cd" * 10)  # an interrupted write: no newline  # no-act: the interrupted ledger a test prepares
                 before = (ledger.read_bytes(), auth.read_bytes())
                 t, rc, out = self.run_parent(D, self.with_ledger(self.dispatch_args(self.own_brief(
                     f"t1-{which.replace(' ', '-')}")), ledger))
@@ -3466,7 +3466,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         # end to end, with the run's own ledger
         brief = self.own_brief("q6")
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
-        fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)
+        fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)  # no-act: the run's own ledger, created empty
         os.close(fd)
         os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))
         t, rc, out = self.run_parent(D, self.dispatch_args(brief))
@@ -4410,7 +4410,7 @@ sys.exit(d.main(sys.argv[1:]))
         aside = self.dir / "q28-aside"
         aside.mkdir()
         for f in (self.ledger, self.ledger.with_name(self.ledger.name + ".auth")):
-            os.rename(f, aside / f.name)
+            os.rename(f, aside / f.name)  # no-act: moves the pair aside
         b3 = self.fix / "brief-read-only.json"  # dispatch resumes: a new pair, a new generation
         p, _ = self.dispatch(b3, self.decision_for(b3), state="q28-new")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -4474,7 +4474,7 @@ sys.exit(d.main(sys.argv[1:]))
                     (self.dir / f"q29b-{n}").mkdir()
                     self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
                     for f in (self.ledger, self.ledger.with_name("ledger.txt.auth")):
-                        f.write_text(GEN_LINE)
+                        f.write_text(GEN_LINE)  # no-act: the missing partner a test prepares
                         os.chmod(f, 0o600)
                 missing = self.ledger.with_name("ledger.txt" + gone)
                 missing.unlink()
@@ -4656,7 +4656,7 @@ sys.exit(d.main(sys.argv[1:]))
                 self.ledger = self.dir / f"q30-{n}.txt"
                 auth = self.ledger.with_name(self.ledger.name + ".auth")
                 for f, text in ((self.ledger, led), (auth, auth_text)):
-                    f.write_text(text)
+                    f.write_text(text)  # no-act: the damaged pair a test prepares
                     os.chmod(f, 0o600)
                 before = (self.ledger.read_bytes(), auth.read_bytes())
                 p, st = self.dispatch(brief, dec, state=f"q30-{n}")
@@ -4748,7 +4748,7 @@ sys.exit(d.main(sys.argv[1:]))
     # reports it: -9 for a SIGKILL) and ends the same way, so the supervisor above it sees the same exit
     EXIT_RECORDER = """import os, signal, subprocess, sys
 rc = subprocess.call(sys.argv[2:])
-with open(sys.argv[1], "a") as log:
+with open(sys.argv[1], "a") as log:  # no-act: the recorder's exit log
     log.write(str(rc) + "\\n")
 if rc < 0:
     try:
@@ -5960,7 +5960,7 @@ sys.exit(rc)
         bd = json.loads(b_bytes)
         self.assertIsNone(D._consume(self.ledger, bd["ledger-generation"], bd["nonce"], bd["decision-sha256"],
                                      D._sha(b_bytes), []))
-        briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")
+        briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")  # no-act: a's brief changed after the parent's check
         real, after = D.child_verify, []
 
         def verify_then_replace(path):
@@ -6076,7 +6076,7 @@ sys.exit(rc)
                     return r
 
                 def child_refuses(cmd, *a, **k):  # the child runs, consumes, finds the brief changed and refuses
-                    own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q60/brief-change write
+                    (self.dir / f"q60-{n}-a.json").write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q60/brief-change write
                     with mock.patch.object(sys, "stderr", io.StringIO()):  # site q60/stderr instrument
                         child_rc = D.send_child(cmd[2:])  # no-act: runs the real child in this process, the site's substitute
                     if label == "removed, the pair moved aside":  # both ledger files moved aside together
@@ -6165,7 +6165,7 @@ sys.exit(rc)
                     D0.issue(args, dec, D0.payload_for(json.loads(b_brief.read_text(encoding="utf-8")), dec), None,
                              generation=gen)
                     (b_auth,) = (self.dir / f"q61-{n}-bs").glob("dispatch-*/auth.json")
-                    b_brief.write_text(b_brief.read_text(encoding="utf-8") + " ", encoding="utf-8")
+                    (self.dir / f"q61-{n}-b.json").write_text(b_brief.read_text(encoding="utf-8") + " ", encoding="utf-8")
                     p = subprocess.run([sys.executable, str(DISPATCH), "--send-child", str(b_auth)],
                                        capture_output=True, text=True, timeout=60)
                     self.assertEqual(p.returncode, 6, p.stderr)  # closed before sending
@@ -6252,7 +6252,7 @@ sys.exit(rc)
             return r
 
         def child_refuses(cmd, *a, **k):
-            own.write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q62/brief-change write
+            (self.dir / "q62-a.json").write_text(own.read_text(encoding="utf-8") + " ", encoding="utf-8")  # act q62/brief-change write
             with mock.patch.object(sys, "stderr", io.StringIO()):  # site q62/stderr instrument
                 return D.send_child(cmd[2:])  # no-act: runs the real child in this process, the site's substitute
 
@@ -6332,7 +6332,7 @@ spec.loader.exec_module(d)
 mode, rest = sys.argv[2], sys.argv[3:]
 here = os.path.dirname(os.path.abspath(__file__))
 def fired(what):  # each scripted fault is recorded as it fires, before it acts (GPT on 5a92f77, F2)
-    with open(os.path.join(here, "fired.log"), "a") as log:
+    with open(here + "/fired.log", "a") as log:
         log.write(mode + " " + what + "\\n")  # no-act: the test's own fault log
 def observed(target, fn):  # each exception leaving a scripted fault, recorded where it leaves: its target, the call
     calls = []             # number and the errno; the fault's own marker is logged before it acts (GPT on 680fb49, F2)
@@ -6341,7 +6341,7 @@ def observed(target, fn):  # each exception leaving a scripted fault, recorded w
         try:
             return fn(*a, **k)  # no-act: forwards to the function observed
         except OSError as e:
-            with open(os.path.join(here, "raised.log"), "a") as log:
+            with open(here + "/raised.log", "a") as log:
                 log.write(mode + " " + target + " #" + str(len(calls)) + " errno " + str(e.errno) + "\\n")  # no-act: the test's own exception log
             raise  # no-act: what the fault raised, after it is recorded
     return run

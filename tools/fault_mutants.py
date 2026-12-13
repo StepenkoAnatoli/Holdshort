@@ -452,6 +452,8 @@ def _literal(expr: ast.AST | None, tree: ast.AST, salt: int = 0):
             left = walk(e.left, depth + 1)
             right = None if left is None else walk(e.right, depth + 1)
             return None if right is None else left + right
+        if isinstance(e, ast.Attribute):  # a class attribute bound once to a str literal (form (g))
+            return _class_attribute(tree, e)
         if isinstance(e, ast.Name):
             bound = _bindings(tree, e.id)
             if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, e.id, whole=True)[1:]
@@ -473,6 +475,8 @@ def _carriers(tree: ast.AST):
             for i, e in enumerate(node.elts):
                 if isinstance(e, ast.Constant) and e.value == "-c":
                     nxt = node.elts[i + 1] if i + 1 < len(node.elts) else None
+                    if nxt is not None:  # its launch: the list, and the script's place in it
+                        nxt.fm_launch = (node, i + 1)
                     out.append((nxt or node, nxt, "a -c argument", True, "exec"))
         elif isinstance(node, ast.Call):
             if (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
@@ -554,7 +558,10 @@ def _scripts(text: str, tree: ast.AST):
         if isinstance(expr, ast.Name):  # judged where it is written
             target = _bindings(tree, expr.id)[0].fm_parent.value
             seen.update(id(n) for n in ast.walk(target))
+        before = len(out)
         take(target, lit[0], lit[1], True, mode)
+        if len(out) > before:
+            out[-1][3].fm_launch = getattr(expr, "fm_launch", None)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("runpy."):
             problems.append((node.lineno, f"{ast.unparse(node.func)}: a script the inventory cannot read"))
@@ -1718,13 +1725,558 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
     return out, errors + names.errors + syntax_problems(tree, parents) + token_problems(tree, parents)
 
 
-def control_sites(text: str, tree: ast.AST, rel: str | None = None,
-                  used: set | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+# Every file a test writes is named through a form the inventory reads, and a .py file it writes holds a script the
+# inventory judges (the coordinator's direction on de1295d, item 4; GPT on de1295d, F3). A write: write_text and
+# write_bytes, open() with a literal mode that writes, os.open with flags other than os.O_RDONLY. Each form, with its
+# precondition (tools/test_fault_mutants.py checks the host suites use exactly these, and each precondition both
+# ways). The coordinator also allowed an if-else of named files, a nested function's parameter and a setUp attribute;
+# the host suites use none of them, so the inventory refuses each:
+WRITE_NAME_FORMS = {
+    "resolved": "a value the resolver reads (ACCEPTED_FORMS): each value's final name",
+    "/": "a / whose right part's final name resolves: that name",
+    "str() or Path()": "str() or Path() of one argument, no keyword, whose final name resolves",
+    "suffix": "an f-string, or x + a literal, whose last part is a literal holding the whole final suffix (a dot, no "
+              "separator after it, no field after it): the suffix only, never the name",
+    "local": "a local name each binding of which, in its own scope, is a plain assignment or one of the forms below, "
+             "every value resolving",
+    "tuple unpacking": "a flat tuple of names unpacking a tuple of equal length: the element at the name's place",
+    "for over a literal tuple": "a for-target (a name, or a flat tuple of names over tuples of equal length) over a "
+                                "literal tuple: every element; the target bound nowhere else in its scope",
+    "method parameter": "a plain parameter of a method, called only as self.<method>(...) in its class and the "
+                        "subclasses that keep it, each passing a resolving value positionally",
+    "with_name()": "x.with_name(a literal holding no separator), x resolving: the literal",
+    "launch argument": "sys.argv[k] in a -c script: the k-th element after the script in its launch's literal list, "
+                       "resolved where the launch stands",
+}
+# The suffixes, and the names without one, of every non-.py file the host suites write (tools/test_fault_mutants.py
+# checks they write exactly these); a .py name is a script's carrier.
+WRITTEN_SUFFIXES = frozenset({".auth", ".bin", ".json", ".lock", ".log", ".paused", ".returned", ".tmp", ".txt",
+                              "elsewhere", "ledger-fifo", "made-through-the-link", "q1-elsewhere", "q35-release",
+                              "ran"})
+# A launch: a literal list whose first element is sys.executable, then these flags only, then "-c" and a literal
+# script, or a script path whose final names all end in .py.
+LAUNCH_FLAGS = (("-X", "utf8"),)
+# The two writes of edited production source into a copy of the host's own hosts/grok made by shutil.copytree in the
+# same function (the coordinator on de1295d, item 4 (i)): pinned by their exact text; any other .py write whose
+# content is no literal script is an error.
+PRODUCTION_COPY_WRITES = {
+    '(root / "hosts" / "grok" / "brief_route.py").write_text(text, encoding="utf-8")':
+        "bt742 h2: brief_route.py with an import, a syntax or an attribute error injected",
+    'target.write_text(edit(target.read_text(encoding="utf-8")), encoding="utf-8")':
+        "GPTReviewBfd78ba.tree: one file of the copy rewritten by its caller's edit",
+}
+# The writes whose file the code under test chooses at run time, or that come through state the test does not hold,
+# pinned by their exact line (the coordinator on de1295d, item 4 (C1)): the kind of file each writes, and why it
+# cannot be named. Each is also an accounted act: on a marked act line, in an act block, in a function a marked line
+# installs, or on a line marked no-act with its reason. No such write stands in a test function that runs or loads a
+# .py file the test writes. Any other unnamed write is an error (tools/test_fault_mutants.py checks the host suites
+# have exactly these).
+UNNAMED_WRITES = {
+    'path.write_text(f"generation {gen}\\n" + text)':
+        (1, 'ledger pair', 'write_pair writes the ledger and the auth ledger its caller passes'),
+    'with open(self.log, "a", encoding="utf-8") as f:':
+        (1, 'mock server request log', "the mock server's log path, bound in its own __init__"),
+    '(dst / src.name).write_text(raw if obj is None else json.dumps(obj, indent=2), encoding="utf-8")':
+        (1, 'fixture copy', "live_fixtures copies each file of the repo's fixture directory, named by its listing"),
+    'os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))':
+        (2, 'FIFO release', "opens the brief FIFO for writing, writing nothing, to release a blocked reader"),
+    'path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))':
+        (1, 'brief', "a swap helper called as a value from its loop's literal tuple, on the brief dispatch reads"),
+    'policy.write_bytes(b" " * (1024 * 1024 + 1))':
+        (1, 'policy JSON', "a swap helper called as a value from its loop's tuple, on the policy the child reads"),
+    'policy.write_bytes(saved)':
+        (1, 'policy JSON', "restores the policy at the path the child's own authorization names"),
+    'target.write_bytes(target.read_bytes() + b"cd" * 10)':
+        (1, 'ledger', 'the ledger or the auth ledger write_pair returned'),
+    'fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)':
+        (1, 'ledger', 'self.ledger, which tests rebind (legacy_copy among others)'),
+    'policy.write_text(json.dumps(doc, indent=2))':
+        (1, 'policy JSON', 'a supervise replacement edits the policy edited_policy made'),
+    'os.rename(f, aside / f.name)':
+        (1, 'ledger pair', 'the ledger pair (self.ledger, rebound by tests) moved aside, where dispatch.py runs'),
+    'f.write_text(GEN_LINE)':
+        (1, 'ledger', 'self.ledger and its auth ledger, rebound by tests'),
+    'f.write_text(text)':
+        (1, 'ledger pair', 'self.ledger and its auth ledger, rebound by tests'),
+    'with open(sys.argv[1], "a") as log:':
+        (1, 'exit log', "the exit recorder's log: the first argument of the command the supervisor runs"),
+    'fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)':
+        (1, 'hand-off file', 'a replacement writes the hand-off file at the path dispatch passes it'),
+    'briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")':
+        (1, 'brief', "a's brief, from the caller's two_handoffs"),
+    'fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)':
+        (3, 'hand-off file', 'a replacement writes the authorization at the path dispatch passes it'),
+    'fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),':
+        (1, 'watchdog state', "a fixture's state file, the parameter of a lambda in a fixture table"),
+    "import sys; open(sys.argv[1], 'w').close()":
+        (1, 'marker file', "the -c marker's path, appended to its launch list after the list is built"),
+}
+OTHER_WRITERS = {"rename": 0, "replace": 0, "link": 1, "symlink": 1, "symlink_to": None, "hardlink_to": None,
+                 "copy": 1, "copy2": 1, "copyfile": 1, "copytree": 1, "move": 1, "touch": None, "mkfifo": 0}
+
+
+class WrittenNames:
+    """The final names a written path can have, through WRITE_NAME_FORMS; a suffix-only form gives "*" + suffix.
+    None when the inventory cannot tell. self.used records each form accepted."""
+
+    def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, resolver: Resolver, argv=None):
+        self.tree, self.parents, self.names, self.resolver, self.argv = tree, parents, names, resolver, argv
+        self.used: set[str] = set()
+        self.classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+
+    def final(self, e: ast.AST | None, depth: int = 0) -> frozenset | None:
+        if e is None or depth > 16:
+            return None
+        values = self.resolver.value(e)
+        if values is not None:
+            out = {PurePosixPath(v.replace("\\", "/")).name for v in values}
+            return None if "" in out else self._use("resolved", frozenset(out))
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
+            return self._use("/", self.final(e.right, depth + 1))
+        if (isinstance(e, ast.Call) and self.names.resolve(e.func) in ("str", "pathlib.Path") and len(e.args) == 1
+                and not e.keywords):
+            return self._use("str() or Path()", self.final(e.args[0], depth + 1))
+        last = e.values[-1] if isinstance(e, ast.JoinedStr) and e.values else (
+            e.right if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add) else None)
+        if last is not None:
+            if isinstance(last, ast.Constant) and isinstance(last.value, str) and "." in last.value:
+                suffix = "." + last.value.rpartition(".")[2]
+                if "/" not in suffix and "\\" not in suffix and len(suffix) > 1:
+                    return self._use("suffix", frozenset({"*" + suffix}))
+            return None
+        if (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "with_name"
+                and len(e.args) == 1 and not e.keywords and self.final(e.func.value, depth + 1) is not None):
+            name = e.args[0]  # a literal holding no separator, or a name these rules classify (x.name + ".lock")
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                ok = name.value and "/" not in name.value and "\\" not in name.value
+                return self._use("with_name()", frozenset({name.value})) if ok else None
+            got = self.final(name, depth + 1)
+            return self._use("with_name()", got) if got and all(n.startswith("*") for n in got) else None
+        if (isinstance(e, ast.Subscript) and self.argv is not None and self.names.resolve(e.value) == "sys.argv"
+                and isinstance(e.slice, ast.Constant) and type(e.slice.value) is int and e.slice.value >= 1):
+            return self._use("launch argument", self.argv(e.slice.value))
+        if isinstance(e, ast.Name):
+            return self._name(e, depth)
+        return None
+
+    def full(self, e: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The whole paths e can be, as the resolver reads them, also from a comprehension or a nested scope: str() or
+        Path() of one argument, and a module-level name bound once by a top-level assignment or tuple unpacking."""
+        values = self.resolver.value(e)
+        if values is not None or e is None or depth > 8:
+            return values
+        if (isinstance(e, ast.Call) and self.names.resolve(e.func) in ("str", "pathlib.Path") and len(e.args) == 1
+                and not e.keywords):
+            return self.full(e.args[0], depth + 1)
+        if isinstance(e, ast.Name):
+            bound = self.names.chain_bindings(e, e.id)
+            if len(bound) == 1 and self.names.scopes(bound[0])[0] is self.tree:
+                target, value = self.parents.get(id(bound[0])), bound[0]
+                if isinstance(target, ast.Tuple):
+                    value, target = target, self.parents.get(id(target))
+                if isinstance(target, ast.Assign) and target in self.tree.body and len(target.targets) == 1:
+                    if value is bound[0]:
+                        return self.resolver.value(target.value)
+                    if isinstance(target.value, ast.Tuple) and len(target.value.elts) == len(value.elts):
+                        return self.resolver.value(target.value.elts[value.elts.index(bound[0])])
+        return None
+
+    def _use(self, form, out):
+        if out is not None:
+            self.used.add(form)
+        return out
+
+    def _name(self, e: ast.Name, depth: int):
+        for scope in self.names.scopes(e):
+            bound = self.names.binding_map(scope).get(e.id, [])
+            if not bound:
+                continue
+            if isinstance(scope, ast.ClassDef):
+                return None
+            if isinstance(scope, ast.Module):  # bound once, by a top-level plain assignment or tuple unpacking:
+                if len(bound) != 1:  # its value, from any scope (a comprehension's too), as the resolver reads it
+                    return None
+                target = self.parents.get(id(bound[0]))
+                value = bound[0]
+                if isinstance(target, ast.Tuple):
+                    value, target = target, self.parents.get(id(target))
+                if not (isinstance(target, ast.Assign) and target in scope.body and len(target.targets) == 1
+                        and target.targets[0] is value):
+                    return None
+                if value is bound[0]:
+                    return self.final(target.value, depth + 1)
+                if (isinstance(target.value, ast.Tuple) and len(target.value.elts) == len(value.elts)
+                        and all(isinstance(x, ast.Name) for x in value.elts)):
+                    return self.final(target.value.elts[value.elts.index(bound[0])], depth + 1)
+                return None
+            out = set()
+            for b in bound:
+                parent = self.parents.get(id(b))
+                if isinstance(parent, ast.comprehension):  # a comprehension's target binds in the comprehension only
+                    if any(x is e for x in ast.walk(self.parents.get(id(parent)))):
+                        return None
+                    continue
+                got = self._binding(b, scope, bound, depth)
+                if got is None:
+                    return None
+                out |= got
+            return self._use("local", frozenset(out))
+        return None
+
+    def _binding(self, b: ast.AST, scope: ast.AST, bound: list, depth: int):
+        if isinstance(b, ast.arg):
+            return self._parameter(b, scope, depth) if len(bound) == 1 else None
+        if not isinstance(b, ast.Name):
+            return None
+        parent = self.parents.get(id(b))
+        if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and parent.targets[0] is b:
+            return self.final(parent.value, depth + 1)
+        if (isinstance(parent, ast.Tuple) and all(isinstance(x, ast.Name) for x in parent.elts)
+                and isinstance(self.parents.get(id(parent)), ast.Assign)):
+            assign = self.parents[id(parent)]
+            if (len(assign.targets) == 1 and assign.targets[0] is parent and isinstance(assign.value, ast.Tuple)
+                    and len(assign.value.elts) == len(parent.elts)):
+                return self._use("tuple unpacking", self.final(assign.value.elts[parent.elts.index(b)], depth + 1))
+            return None
+        loop, at = (parent, None) if isinstance(parent, ast.For) else (self.parents.get(id(parent)), parent)
+        if not (isinstance(loop, ast.For) and (loop.target is b or at is not None and loop.target is at)
+                and isinstance(loop.iter, (ast.Tuple, ast.List))):
+            return None
+        if any(x is not b and any(x is y for s in loop.body for y in ast.walk(s)) for x in bound):
+            return None  # rebound in the loop's body
+        if at is not None and not all(isinstance(x, ast.Name) for x in at.elts):
+            return None
+        out = set()
+        for element in loop.iter.elts:
+            if at is not None:
+                if not (isinstance(element, ast.Tuple) and len(element.elts) == len(at.elts)):
+                    return None
+                element = element.elts[at.elts.index(b)]
+            got = self.final(element, depth + 1)
+            if got is None:
+                return None
+            out |= got
+        return self._use("for over a literal tuple", frozenset(out))
+
+    def _plain(self, fn) -> list[str] | None:
+        a = fn.args
+        if fn.decorator_list or a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or a.defaults:
+            return None
+        return [x.arg for x in a.args]
+
+    def _parameter(self, b: ast.arg, fn: ast.AST, depth: int):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or self._plain(fn) is None:
+            return None
+        params = self._plain(fn)
+        outer = self.names.scopes(fn)[0] if self.parents.get(id(fn)) is not None else None
+        if isinstance(outer, ast.ClassDef) and params and params[0] == "self" and b.arg != "self":
+            calls = self._method_calls(outer, fn.name)
+            form, at = "method parameter", params.index(b.arg) - 1
+            params = params[1:]
+        else:
+            return None
+        if not calls:
+            return None
+        out = set()
+        for call in calls:
+            if (call.keywords or len(call.args) != len(params)
+                    or any(isinstance(x, ast.Starred) for x in call.args)):
+                return None
+            got = self.final(call.args[at], depth + 1)
+            if got is None:
+                return None
+            out |= got
+        return self._use(form, frozenset(out))
+
+    def _method_calls(self, cls: ast.ClassDef, method: str) -> list[ast.Call] | None:
+        """Every self.<method>(...) in cls and the module's classes deriving from it that do not define method;
+        None if self.<method> stands there as anything but a call's callee."""
+        family, grew = {cls.name}, True
+        while grew:
+            grew = False
+            for name, c in self.classes.items():
+                if name not in family and any(isinstance(x, ast.Name) and x.id in family for x in c.bases) and not any(
+                        isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == method for s in c.body):
+                    family.add(name)
+                    grew = True
+        calls = []
+        for name in family:
+            for n in ast.walk(self.classes[name]):
+                if (isinstance(n, ast.Attribute) and n.attr == method and isinstance(n.value, ast.Name)
+                        and n.value.id == "self"):
+                    call = self.parents.get(id(n))
+                    if not (isinstance(call, ast.Call) and call.func is n):
+                        return []
+                    calls.append(call)
+        return calls
+
+
+def an(what: str) -> str:
+    return ("an " if what[0] in "aeiou" else "a ") + what
+
+
+def written_suffix(name: str) -> str:
+    """A written name's class: ".py" for a script; else its suffix, or the whole name when it has none."""
+    if name.startswith("*"):
+        return name[1:]
+    suffix = PurePosixPath(name).suffix
+    return suffix or name
+
+
+def _write_target(call: ast.Call, names: Names):
+    """(what, the written path's expression, the content's expression or None) of a write, else None; (what,
+    None, None) for an open() whose mode is no literal."""
+    f = call.func
+    if isinstance(f, ast.Attribute) and f.attr in ("write_text", "write_bytes"):
+        return f.attr, f.value, call.args[0] if call.args else None
+    meaning = names.resolve(f)
+    if meaning in ("open", "builtins.open", "io.open"):
+        mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
+        if mode is None:
+            return None
+        if not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)):
+            return "open", None, None
+        return ("open", call.args[0] if call.args else None, None) if set(mode.value) & set("wax+") else None
+    if meaning == "os.open":
+        flags = call.args[1] if len(call.args) > 1 else None
+        if flags is not None and names.resolve(flags) == "os.O_RDONLY":
+            return None
+        return "os.open", call.args[0] if call.args else None, None
+    return None
+
+
+def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names: Names, resolver: Resolver,
+                   judged: set[str], argv=None, seen: dict | None = None) -> list[tuple[int, str]]:
+    """Every write whose file the inventory cannot name, or names with a suffix no host suite writes; every .py write
+    whose content is no script the inventory judges (but PRODUCTION_COPY_WRITES); every .open method on anything
+    but an opener; every launch outside the accepted form; and, where a .py file is run or loaded, every other
+    writer whose destination the inventory cannot name, or that names the file run (the coordinator's direction on
+    de1295d, item 4; GPT on de1295d, F3). judged: the code of every script the file's inventory judged. seen, if
+    given, collects the forms accepted ("forms"), the suffixes written ("suffixes"), and the UNNAMED_WRITES and
+    PRODUCTION_COPY_WRITES lines met ("unnamed", "production")."""
+    seen = seen if seen is not None else {}
+    for key in ("forms", "suffixes", "unnamed", "production"):
+        seen.setdefault(key, set() if key in ("forms", "suffixes") else [])
+    out, wn = [], WrittenNames(tree, parents, names, resolver, argv)
+    note = "(the coordinator's direction on de1295d; GPT on de1295d, F3)"
+    lines, unnamed, carriers, launches = text.split("\n"), [], [], []
+    marked = _marked_names(text, tree)
+    run: dict[int, frozenset] = {}  # scope -> the .py names run or loaded there
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and names.resolve(node.elts[0]) == "sys.executable":
+            rest = node.elts[1:]
+            for flags in LAUNCH_FLAGS:
+                if tuple(x.value if isinstance(x, ast.Constant) else None for x in rest[:len(flags)]) == flags:
+                    rest = rest[len(flags):]
+            first = rest[0] if rest else None
+            if isinstance(first, ast.Constant) and first.value == "-c":
+                continue  # its script: a carrier, judged
+            got = wn.final(first)
+            if not got or any(not n.endswith(".py") for n in got):
+                out.append((node.lineno, f"a launch whose script is neither a literal -c script nor a .py path the "
+                                         f"inventory names ({ast.unparse(first)[:40] if first else 'none'}) {note}"))
+                continue
+            scope = names.scopes(node)[0]
+            run[id(scope)] = run.get(id(scope), frozenset()) | got
+            places = wn.full(first)
+            if not (places and all(p.startswith(FAKE_ROOT + "/") for p in places)):  # not a repo file: a carrier
+                launches.append((node, _test_function(node, names), got))
+        elif isinstance(node, (ast.Name, ast.Attribute)) and names.resolve(node) == "sys.executable":
+            parent = parents.get(id(node))
+            if not (isinstance(parent, (ast.List, ast.Tuple)) and parent.elts and parent.elts[0] is node):
+                out.append((node.lineno, f"sys.executable outside a launch's literal list {note}"))
+        elif isinstance(node, ast.Call) and names.resolve(node.func) == "importlib.util.spec_from_file_location":
+            places = resolver.value(node.args[1]) if len(node.args) > 1 else None
+            if places:
+                scope = names.scopes(node)[0]
+                run[id(scope)] = run.get(id(scope), frozenset()) | {PurePosixPath(p).name for p in places}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr == "open" and names.resolve(f) != "os.open":
+            opener = f.value
+            bound = names.chain_bindings(opener, opener.id) if isinstance(opener, ast.Name) else []
+            if not (len(bound) == 1 and isinstance(parents.get(id(bound[0])), ast.Assign)
+                    and isinstance(parents[id(bound[0])].value, ast.Call)
+                    and names.resolve(parents[id(bound[0])].value.func) == "urllib.request.build_opener"):
+                out.append((node.lineno, f"a .open method on {ast.unparse(f.value)[:40]}, which the inventory cannot "
+                                         f"tell from a file's: it accepts .open only on a build_opener's opener "
+                                         f"{note}"))
+            continue
+        target = _write_target(node, names)
+        if target is None:
+            continue
+        what, path, content = target
+        if path is None:
+            out.append((node.lineno, f"{an(what)} whose mode or file the inventory cannot read {note}"))
+            continue
+        if ast.get_source_segment(text, node) in PRODUCTION_COPY_WRITES and _copied_tree(node, path, names, parents):
+            seen["production"].append(ast.get_source_segment(text, node))
+            continue  # edited production source in a copy of the host's own tree (pinned)
+        got = wn.final(path)
+        if got is None:
+            line = unnamed_code(lines[node.lineno - 1]) if node.lineno <= len(lines) else ""
+            if line in UNNAMED_WRITES and _accounted(node, lines, names, parents, marked):
+                unnamed.append(node)
+                seen["unnamed"].append(line)
+                continue
+            why = "is not in UNNAMED_WRITES" if line not in UNNAMED_WRITES else "is no accounted act (an act or " \
+                  "no-act line, an act block, a function a marked line installs)"
+            out.append((node.lineno, f"{an(what)} of a file the inventory cannot name ({ast.unparse(path)[:50]}) that "
+                                     f"{why} {note}"))
+            continue
+        for name in got:
+            if written_suffix(name) == ".py":
+                carriers.append((_test_function(node, names), name))
+        seen["suffixes"] |= {written_suffix(n) for n in got} - {".py"}
+        unpinned = sorted({written_suffix(n) for n in got} - WRITTEN_SUFFIXES - {".py"})
+        if unpinned:
+            out.append((node.lineno, f"{an(what)} of {unpinned}, which no host suite writes {note}"))
+        for name in sorted(got):
+            if written_suffix(name) == ".py":
+                literal = _literal(content, tree, _salt(text, tree)) if what == "write_text" else None
+                if literal is not None and literal[0] in judged:
+                    continue
+                out.append((node.lineno, f"{an(what)} of a .py file ({name}) whose content is no script the "
+                                         f"inventory judges {note}"))
+    for node in ast.walk(tree):  # where a .py file is run or loaded, every other writer names its file
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in OTHER_WRITERS):
+            continue
+        ran = run.get(id(names.scopes(node)[0]))
+        if not ran or node.func.attr == "replace" and len(node.args) != 1:  # str.replace takes two
+            continue
+        at = OTHER_WRITERS[node.func.attr]
+        if names.resolve(node.func) in ("os.rename", "os.replace", "os.link", "os.symlink"):
+            at = 1
+        dest = node.func.value if at is None else (node.args[at] if len(node.args) > at else None)
+        got = wn.final(dest)
+        if got is None and unnamed_code(lines[node.lineno - 1]) in UNNAMED_WRITES and _accounted(
+                node, lines, names, parents, marked):
+            unnamed.append(node)
+            seen["unnamed"].append(unnamed_code(lines[node.lineno - 1]))
+            continue
+        if got is None or got & ran:
+            out.append((node.lineno, f"a {node.func.attr} where a .py file is run or loaded, to a file the inventory "
+                                     f"cannot name or the one run {note}"))
+    for node, scope, got in launches:  # a carrier run: written by name in the same function, no unnamed write there
+        if not all(any(s is scope and n == name for s, n in carriers) for name in got):
+            out.append((node.lineno, f"a launch of {sorted(got)}, a .py file not written by name in the same function "
+                                     f"{note}"))
+        if any(any(w is x for x in ast.walk(scope)) for w in unnamed):
+            out.append((node.lineno, f"a launch of a written .py file in a function holding a write the inventory "
+                                     f"cannot name {note}"))
+    seen["forms"] |= wn.used
+    return out
+
+
+def unnamed_code(line: str) -> str:
+    """A line's code, as UNNAMED_WRITES spells it: before its first two-space comment, stripped."""
+    return line.split("  #")[0].strip()
+
+
+def _test_function(node: ast.AST, names: Names) -> ast.AST:
+    """The outermost function holding node (a test method, a helper; nested functions and lambdas are part of it), or
+    the module."""
+    found = [s for s in names.scopes(node) if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+    return found[-1] if found else names.tree
+
+
+def _marked_names(text: str, tree: ast.AST) -> set[str]:
+    """The names of the functions a marked line (an act, act block or site marker) refers to: those a marked site
+    installs."""
+    lines, out = text.split("\n"), set()
+    defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in defined and isinstance(n.ctx, ast.Load) and n.lineno <= len(lines):
+            line = lines[n.lineno - 1]
+            if ACT.search(line) or BLOCK.search(line) or SITE.search(line):
+                out.add(n.id)
+    return out
+
+
+def _accounted(node: ast.AST, lines: list[str], names: Names, parents: dict[int, ast.AST], marked: set[str]) -> bool:
+    """node is on a marked act line or a no-act line, in an act block, or in a function a marked line installs."""
+    line = lines[node.lineno - 1]
+    if ACT.search(line) or NOACT.search(line) or BLOCK.search(line):
+        return True
+    depth = 0
+    for text in reversed(lines[:node.lineno - 1]):  # an act block open at node's line
+        if END.search(text):
+            depth += 1
+        elif BLOCK.search(text):
+            if depth == 0:
+                return True
+            depth -= 1
+    return any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name in marked for s in names.scopes(node))
+
+
+def _copied_tree(node: ast.Call, path: ast.AST, names: Names, parents: dict[int, ast.AST]) -> bool:
+    """path is <dst> / <file> (directly, or through a name bound once to it) where <dst> is the destination of a
+    shutil.copytree in the same function: a copy of the host's own tree, its file rewritten."""
+    if isinstance(path, ast.Name):
+        bound = names.chain_bindings(path, path.id)
+        if len(bound) != 1 or not isinstance(parents.get(id(bound[0])), ast.Assign):
+            return False
+        path = parents[id(bound[0])].value
+    if not (isinstance(path, ast.BinOp) and isinstance(path.op, ast.Div)):
+        return False
+    scope = names.scopes(node)[0]
+    return any(isinstance(n, ast.Call) and names.resolve(n.func) == "shutil.copytree" and len(n.args) == 2
+               and ast.unparse(n.args[1]) == ast.unparse(path.left) for n in ast.walk(scope))
+
+
+def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
+    """The str literal self.NAME or Class.NAME holds (the coordinator on de1295d, form (g)): NAME bound exactly once
+    in the file, by a plain assignment of a str literal directly in a class body, and nowhere else (no other class,
+    no self.NAME or other instance assignment, no setattr or delattr of it, no def or class of that name); read as
+    Class.NAME, or as self.NAME in that class or a subclass of it in the file. Else None."""
+    if not isinstance(e.value, ast.Name):
+        return None
+    name, binds = e.attr, []
+    classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ClassDef):
+            for s in n.body:
+                targets = s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(
+                    s, (ast.AnnAssign, ast.AugAssign)) else []
+                if any(isinstance(x, ast.Name) and x.id == name for tgt in targets for x in ast.walk(tgt)):
+                    binds.append((n, s))
+                elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and s.name == name:
+                    binds.append((n, s))
+        elif isinstance(n, ast.Attribute) and n.attr == name and isinstance(n.ctx, (ast.Store, ast.Del)):
+            binds.append((None, n))
+        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("setattr", "delattr")
+              and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and n.args[1].value == name):
+            binds.append((None, n))
+    if len(binds) != 1 or binds[0][0] is None:
+        return None
+    cls, s = binds[0]
+    if not (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+            and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)):
+        return None
+    if e.value.id != "self":
+        return s.value.value if e.value.id == cls.name else None
+    node = getattr(e, "fm_parent", None)
+    while node is not None and not isinstance(node, ast.ClassDef):
+        node = getattr(node, "fm_parent", None)
+    seen = set()
+    while node is not None and node.name not in seen:  # the reading class, or one of its bases in the file
+        if node.name == cls.name:
+            return s.value.value
+        seen.add(node.name)
+        node = next((classes[b.id] for b in node.bases if isinstance(b, ast.Name) and b.id in classes), None)
+    return None
+
+
+def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | None = None,
+                  written: dict | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
     script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed.
     rel, the file's path in the tree, is its __file__ to the resolver; a script's placeholders are resolved in the
     file (an f-string field with !r is the string it gives; any other is unresolvable). used, if given, collects
-    the forms the resolvers accepted (ACCEPTED_FORMS)."""
+    the forms the resolvers accepted (ACCEPTED_FORMS); written, what write_problems saw (its seen)."""
     sites, errors = [], []
     names, parents = Names(tree), _parents(tree)
     outer = Resolver(tree, parents, names, file=f"{FAKE_ROOT}/{rel}" if rel else None)
@@ -1735,6 +2287,9 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     errors += script_problems(text, tree)
+    judged = {code for _, _, code, _ in scripts(text, tree)}
+    errors += write_problems(text, tree, parents, names, outer, judged, seen=written)
+    launched = WrittenNames(tree, parents, names, outer)
     for first, _, code, stree in scripts(text, tree):
         inner_scripts, inner_problems = _scripts(code, stree)
         if inner_scripts or inner_problems:  # no host suite's script carries one (GPT on de1295d, F2)
@@ -1752,6 +2307,14 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         inner = Resolver(stree, sparents, snames, placeholders=held,
                          sentinels={s: k for k, s in enumerate(stree.fm_sentinels)})
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
+        launch = getattr(stree, "fm_launch", None)
+
+        def argv(k, launch=launch):  # sys.argv[k] in this script: its launch list's element k after the script
+            if launch is None or launch[1] + k >= len(launch[0].elts):
+                return None
+            element = launch[0].elts[launch[1] + k]
+            return None if isinstance(element, ast.Starred) else launched.final(element)
+        errs = errs + write_problems(code, stree, sparents, snames, inner, judged, argv=argv, seen=written)
         if used is not None:
             used |= inner.used
         if stree.fm_coarse:

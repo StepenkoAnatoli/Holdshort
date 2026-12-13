@@ -1466,7 +1466,7 @@ class RepairExitCode(unittest.TestCase):
             self.assertIn("not 6, 7", self.state(s)["terminal_reason"])
 
     def test_opted_in_any_other_failure_is_terminal(self):
-        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]
+        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()  # no-act: the marker's path, appended"]
         for code in (1, 3, 5, 7, 255):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
                 s = Path(td) / "state.json"
