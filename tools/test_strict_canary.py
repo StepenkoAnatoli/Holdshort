@@ -1956,6 +1956,15 @@ class BreakTestDa022c2(unittest.TestCase):
             (["--repo", REPO, "--api-root", "https://host/./api/v3"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://host//api/v3"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://host/api/v3//"], "--api-root"),
+            # GPT review of ef14203: an escaped separator makes a new segment
+            # once a server decodes the path.
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/prefix%2f.."], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/prefix%2F..%2Fv3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/prefix%5c.."], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/%252e%252e/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/api%00/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/api%0a/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/caf%C3/v3"], "--api-root"),
             (["--repo", "owner/my repo", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner/name/extra", "--api-root", "http://127.0.0.1:9"], "--repo"),
@@ -1991,6 +2000,7 @@ class BreakTestDa022c2(unittest.TestCase):
                            ("o/r", "https://192.168.0.10/api/v3"),
                            ("o/r", "https://1password.example/api/v3"),
                            ("o/r", "https://host.example/a.b/..c/v3"),
+                           ("o/r", "https://host.example/caf%C3%A9/%7Eteam/v3"),
                            ("o/r", "https://" + ".".join(["a" * 63] * 3 + ["a" * 61]))):
             with self.subTest(repo=repo, root=root):
                 self.assertIsNone(sc.target_error(repo, root))

@@ -291,8 +291,9 @@ _REPO_RE = re.compile(r"[A-Za-z0-9_-]+/(?!\.\.?$)[A-Za-z0-9._-]+")
 #: an ASCII DNS name (IDNA names in their xn-- form, at most 253 characters, no
 #: trailing dot), a canonical dotted IPv4 address or a bracketed IPv6 literal;
 #: an optional port from 1 to 65535; an optional path of RFC 3986 path
-#: characters or %XX escapes (GHES's /api/v3), with no empty, "." or ".."
-#: segment (escaped or not) and at most one trailing '/'. Nothing else: no
+#: characters or %XX escapes (GHES's /api/v3), with no segment that is empty
+#: or, once decoded, "." or "..", or that decodes to a separator, a '%' or a
+#: control character, and at most one trailing '/'. Nothing else: no
 #: userinfo, query, fragment, whitespace or non-ASCII. Each piece that urllib,
 #: http.client, the resolver or a proxy would reject, re-encode or read
 #: differently was a way for a bad root to end as a traceback, as "GitHub
@@ -328,14 +329,24 @@ def _host_ok(match) -> bool:
     return len(host) <= 253
 
 
+def _segment_ok(segment: str) -> bool:
+    """A path segment is judged by what a server sees after percent-decoding:
+    it must be non-empty, valid UTF-8, not "." or "..", and hold no separator
+    ('/' or '\\'), no '%' (a second round of decoding) and no control
+    character. So caf%C3%A9 passes, while prefix%2f.. or %252e%252e does not."""
+    try:
+        decoded = urllib.parse.unquote_to_bytes(segment).decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return bool(decoded) and decoded not in _DOT_SEGMENTS and not any(
+        ch in "/\\%" or ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0 for ch in decoded
+    )
+
+
 def _path_ok(path: str) -> bool:
     if path in ("", "/"):
         return True
-    segments = path[1:].removesuffix("/").split("/")
-    return all(
-        segment and re.sub(r"%2[eE]", ".", segment) not in _DOT_SEGMENTS
-        for segment in segments
-    )
+    return all(_segment_ok(segment) for segment in path[1:].removesuffix("/").split("/"))
 
 
 def target_error(repo, api_root) -> str | None:
@@ -359,7 +370,8 @@ def target_error(repo, api_root) -> str | None:
         "--api-root must be http(s)://host[:port][/path]: an ASCII host name (xn-- for "
         "IDNA, no trailing dot), a dotted IPv4 address or a [IPv6] literal; a port from 1 "
         "to 65535; an ASCII path (%XX escapes allowed) with no empty, '.' or '..' "
-        "segment; no user, query or fragment. The value given is not shown"
+        "segment and no %-escaped separator, '%' or control character; no user, query or "
+        "fragment. The value given is not shown"
     )
 
 
