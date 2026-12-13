@@ -3666,6 +3666,12 @@ class F7(unittest.TestCase):
         real_import("tracemalloc")
 
 
+class R36F5(unittest.TestCase):  # GPT on eeed58f, F5: a standard function importing a repository module
+    def test_a_standard_call_importing_a_repository_module(self):
+        import pickle  # no host suite's import (refused, and flagged at run time either way): here for its _loads
+        pickle._loads(b"ctools.fx_helpers.lazy\\nX\\n.")  # RUNTIME R36F5
+
+
 class R36F1(unittest.TestCase):  # GPT on eeed58f, F1: the program that ran is not the command's
     def test_a_positional_executable(self):
         subprocess.Popen([sys.executable, "-c", "pass"], -1, "/bin/true").wait()  # RUNTIME R36F1
@@ -5454,7 +5460,8 @@ class Runtime(unittest.TestCase):
     needs none of the static rules; each control passes both ways."""
 
     def proof(self, extra=None):
-        tree = Tree({"fx_runtime.py": RUNTIME, "fx_receiver.py": RUNTIME_RECEIVER, "fx_helpers/mod.py": "X = 1\n"})
+        tree = Tree({"fx_runtime.py": RUNTIME, "fx_receiver.py": RUNTIME_RECEIVER, "fx_helpers/mod.py": "X = 1\n",
+                     "fx_helpers/lazy.py": "X = 1\n"})
         self.addCleanup(tree.close)
         args = ["--dev", "--jobs", "1", "--timeout", "120"]
         if extra is not None:
@@ -5470,6 +5477,8 @@ class Runtime(unittest.TestCase):
                 m = re.match(r"tools/fx_\w+\.py:(\d+): ", what)
                 flagged.setdefault(f"{test[1]}.{test[2]}", set()).add(
                     int(m.group(1)) if m else "child" if what.startswith("a child ran") else what)
+        for lines in flagged.values():  # R36F5's own import of pickle: an event only if no earlier import cached it
+            lines.discard(at(RUNTIME, "import pickle  #"))  # (the limit F5 states), so it is no fixed expectation
         return p, flagged
 
     def expected(self, with_extra: bool) -> dict[str, set]:
@@ -5486,6 +5495,7 @@ class Runtime(unittest.TestCase):
             "F6.test_a_marker_truncating_a_carrier": (set() if with_extra else {at(r, "# RUNTIME F6")}) | child,
             "F7.test_a_forwarded_dynamic_import": {at(r, "return real_import(name")},
             "R36F1.test_a_positional_executable": {at(r, "# RUNTIME R36F1")},
+            "R36F5.test_a_standard_call_importing_a_repository_module": {at(r, "# RUNTIME R36F5")},
         }
 
     def test_each_reproducer_is_flagged_from_what_ran_and_each_control_passes(self):
@@ -5704,6 +5714,20 @@ class Matcher(unittest.TestCase):
         self.assertFalse(tool._audit_forwarded(frame, {"kind": "write", "path": "/t/b.csv"}))
         self.assertTrue(tool._audit_forwarded(frame, {"kind": "launch", "argv": ["r", "s"]}))
         self.assertFalse(tool._audit_forwarded(frame, {"kind": "launch", "argv": ["p"]}))
+
+    def test_gpt_r36_f5_an_import_event_is_the_module_its_line_names(self):
+        preds = {"tools/fx.py": {"lines": [("import", 5, 5, frozenset({"json"})),
+                                           ("import", 6, 6, frozenset({"hosts.grok", "hosts.grok.route"}))],
+                                 "templates": []}}
+        base = {"class": "test", "file": "tools/fx.py", "pid": 100, "proc": "p", "case": "tools.fx.T.test_a"}
+        for line, module, flagged in ((5, "math", True), (5, "json", False), (6, "hosts", False),
+                                      (6, "hosts.evil", True)):
+            got = self.problems(preds, [dict(base, event="import", kind="import", line=line, module=module)])
+            self.assertEqual(bool(got), flagged, (module, got))
+        for module, flagged in (("math", True), ("json.__init__", False)):  # a standard module's own code
+            r = dict(base, event="exec", kind="import", line=5, loaded=f"/usr/lib/python3/{module}.py",
+                     loaded_class="stdlib", loaded_module=module)
+            self.assertEqual(bool(self.problems(preds, [r])), flagged, module)
 
     def test_gpt_r36_f2_a_module_entry_is_refused(self):
         preds, w = world()

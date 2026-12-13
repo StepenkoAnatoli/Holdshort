@@ -3729,6 +3729,7 @@ AUDIT_IGNORED = {  # pinned: an event a host suite's own frame raises that neith
     "http.client.send": "a request to a host suite's own loopback server: no file, no process, no code",
     "urllib.Request": "a request to a host suite's own loopback server: no file, no process, no code",
 }
+IMPORT_MACHINERY = frozenset({"importlib", "importlib._bootstrap", "importlib._bootstrap_external"})
 AUDIT_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 AUDIT_SHUTIL = {"copytree", "copy", "copy2", "copyfile", "move", "rmtree", "copymode", "copystat", "copyfileobj"}
 _AUDIT: dict = {}
@@ -3855,12 +3856,15 @@ def _audit_event(event, args):
         return  # the standard library or this tool alone, or the code under test: not the test's effect
     if c == "test":
         filename = _audit_class(filename)[1]  # repository-relative
-    importer = next((m for m, _ in inside if not m.startswith("importlib")), None)
+    importer = next((m for m, _ in inside if m not in IMPORT_MACHINERY), None)  # a standard module's own body or
+    # function (importlib.util's body importing importlib._abc), not the machinery doing the import itself
     if event in ("import", "exec") and importer is not None and (event == "import" or any(
             m.startswith("importlib") for m, _ in inside)):
         loaded = getattr(args[0], "co_filename", None) if event == "exec" else None
-        if event == "import" or _audit_class(loaded or "<?>")[0] in ("stdlib", "site"):
-            return  # a standard module's own (lazy) import of the standard library, within a call the test made
+        if (_stdlib_module(str(args[0])) if event == "import" else
+                _audit_class(loaded or "<?>")[0] in ("stdlib", "site")):
+            return  # a standard module's own (lazy) import of the standard library, within a call the test made; any
+            # other module a standard function imports on the test's behalf is judged at its line (GPT on eeed58f, F5)
     if any(m.startswith("importlib") for m, _ in inside) and not (
             event in AUDIT_JUDGED and AUDIT_JUDGED[event][0] in ("write", "launch")):  # those: judged below, as such
         # the import machinery, on the test's behalf: judged as the import at this line, by what it loads
@@ -3870,7 +3874,7 @@ def _audit_event(event, args):
                 _audit_code(loaded)
             _audit_record({"event": event, "kind": "import", "class": c, "file": filename, "line": line,
                            "loaded": os.path.realpath(loaded) if not loaded.startswith("<") else loaded,
-                           "loaded_class": _audit_class(loaded)[0]})
+                           "loaded_class": _audit_class(loaded)[0], "loaded_module": _audit_class(loaded)[1]})
         elif event == "import":
             _audit_record({"event": event, "kind": "import", "class": c, "file": filename, "line": line,
                            "module": str(args[0])})
@@ -4074,6 +4078,27 @@ def _repo_program(r: dict, root: str, head: dict) -> bool:
         return False
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
     return not rel.startswith("..") and r.get("script_sha") is not None and head.get(rel) == r["script_sha"]
+
+
+def _stdlib_module(name: str) -> bool:
+    return name.split(".")[0] in sys.stdlib_module_names
+
+
+def _import_allowed(module: str, ds) -> bool:
+    """An import event's module is one the line's import predictions give it (GPT on eeed58f, F5): a name they give,
+    or a package of one (imported first); any standard module where the line imports by a name the inventory cannot
+    resolve ("stdlib"); any where it loads a file ("file", its code judged as it loads). A module imported before,
+    and so cached, raises no event: layer B cannot see that import, which the static judge alone covers."""
+    for d in ds:
+        if d == "file" or d == "stdlib" and _stdlib_module(module):
+            return True
+        if isinstance(d, frozenset) and any(module == n or n.startswith(module + ".") for n in d):
+            return True
+    return False
+
+
+def _import_shown(ds) -> list:
+    return sorted({x for d in ds for x in (d if isinstance(d, frozenset) else [d])})[:4]
 
 
 def _python_program(r: dict) -> bool:
@@ -4330,6 +4355,15 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if not ds:
                 return f"{place}: {what} of {r.get('module') or r.get('loaded')} at a line where the inventory " \
                        "accepts no import"
+            if r["event"] == "import" and not _import_allowed(str(r.get("module")), ds):
+                return (f"{place}: an import of {r.get('module')} at a line whose imports the inventory resolves to "
+                        f"others ({_import_shown(ds)}: GPT on eeed58f, F5)")
+            if r["event"] == "exec" and r.get("loaded_class") == "stdlib":
+                module = str(r.get("loaded_module"))
+                module = module[:-9] if module.endswith(".__init__") else module
+                if not _import_allowed(module, ds):
+                    return (f"{place}: the standard module {module} loaded at a line whose imports the inventory "
+                            f"resolves to others ({_import_shown(ds)}: GPT on eeed58f, F5)")
             loaded_text = texts.get((r.get("proc"), r["pid"], r.get("loaded")))
             if r["event"] == "exec" and r.get("loaded_class") == "code" and copy_of_repo(r["loaded"], loaded_text, r):
                 return None if "file" in ds else f"{place}: a copy of {r['loaded']} loaded where no file loader is " \
