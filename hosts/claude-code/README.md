@@ -155,7 +155,10 @@ named for removal, and one whose path cannot be looked at is left, to be checked
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 does not replace it (the message says the stats were not replaced by this run, not that they are as they were: another
-process may have changed them). A file this run created is removed after such a failure only while its path names it, looked at
+process may have changed them). Where the copy was not then found at its path as this run's (another file there, the
+copy gone, or still with a directory entry elsewhere, or its path not looked at), it may stand at the stats' path, so
+the message asks for the stats to be checked too; a decision or Outcome file asks only for itself, where it may stand
+elsewhere. A file this run created is removed after such a failure only while its path names it, looked at
 while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
 and one whose path cannot be looked at is left and named; one put at the path between that look and the removal is
 removed too. A removal that fails because nothing stood at the path (`ENOENT`, `ENOTDIR`) leaves a file put there since
@@ -176,9 +179,9 @@ the same, even when the copy stands at its own path again (another process may h
 path), so after every failed rename the stats are looked at through the copy's descriptor, and the message says what
 that look shows: the copy this run wrote, another file, nothing, or a look that failed. It does not say which process put
 it there, and the stats are never said to be as they were (exit 4 in each case). A copy that is not this run's at its own
-path, or cannot be looked at, is left as it is, the message says what both looks found, and both are left to be checked;
-when the stats are not the copy this run wrote, whether the rename took effect is not known. A copy that still stands at its own path is removed, as before, and the stats are left to be
-checked. A file put at the copy's path between that look and the
+path, or cannot be looked at, is left as it is, the message says what both looks found, and both are left to be checked.
+A copy that still stands at its own path is removed, as before, and the stats are left to be checked. On either branch,
+when the stats are not the copy this run wrote, the message says that whether the rename took effect is not known. A file put at the copy's path between that look and the
 rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
 is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
 do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot

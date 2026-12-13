@@ -773,10 +773,10 @@ test('a file the adapter writes is written whole or not at all: a write that fai
   assert.throws(() => withFs({ writeFileSync: failingHalfway('ENOSPC') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot write ${tmpName} (ENOSPC); the part written was removed again, so qualification-stats.json was not replaced by this run` });
   assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), stats);
   assert.deepEqual(left(), []);
-  assert.throws(() => withFs({ renameSync: failing('EXDEV') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot replace qualification-stats.json (EXDEV); qualification-stats.json is not the copy this run wrote, and ${tmpName} was removed again: check qualification-stats.json before the next run` });
+  assert.throws(() => withFs({ renameSync: failing('EXDEV') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${tmpName} was removed again: check qualification-stats.json before the next run` });
   assert.equal(readFileSync(join(trace, 'qualification-stats.json'), 'utf8'), stats);
   assert.deepEqual(left(), []);
-  assert.throws(() => withFs({ renameSync: failing('EXDEV'), unlinkSync: failing('EPERM') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot replace qualification-stats.json (EXDEV); qualification-stats.json is not the copy this run wrote, and ${tmpName} could not be removed (EPERM): remove it, and check qualification-stats.json before the next run` });
+  assert.throws(() => withFs({ renameSync: failing('EXDEV'), unlinkSync: failing('EPERM') }, () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${tmpName} could not be removed (EPERM): remove it, and check qualification-stats.json before the next run` });
   assert.deepEqual(left(), [tmpName]);
   rmSync(join(trace, tmpName));
   rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
@@ -2421,9 +2421,9 @@ test('GPT review of #193, round 20 (R20-1): after a failure a file this run crea
   const atLook = (n, act) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === copy && ++seen === n) act(); return orig(p, ...rest); }; } });
   for (const [what, fs, message, left] of [
     ['the write that fails', onCopy({ writeFileSync: (orig) => (fd, ...rest) => { thenTheirs(orig)(fd, ...rest); throw fsError('ENOSPC'); } }),
-      `cannot write ${tmpName} (ENOSPC); another process replaced it meanwhile, so it is left as it is and qualification-stats.json was not replaced by this run`, true],
+      `cannot write ${tmpName} (ENOSPC); another process replaced it meanwhile, so it is left as it is and qualification-stats.json was not replaced by this run: check them before the next run`, true],
     ['the write', onCopy({ writeFileSync: thenTheirs }),
-      `cannot write ${tmpName}: another process replaced it as it was written, so it is left as it is and qualification-stats.json was not replaced by this run`, true],
+      `cannot write ${tmpName}: another process replaced it as it was written, so it is left as it is and qualification-stats.json was not replaced by this run: check them before the next run`, true],
     ['before the rename', atLook(2, () => theirs(copy)),
       `cannot replace qualification-stats.json: ${tmpName} is not the copy this run wrote (another process replaced it meanwhile), so it is left as it is, and qualification-stats.json was not replaced by this run: check them before the next run`, true],
     ['the rename that fails', { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) { theirs(copy); throw fsError('EXDEV'); } return orig(from, ...rest); } },
@@ -2511,16 +2511,20 @@ test('GPT review of #193, round 21 (R21-1): a decision or Outcome file, or quali
   // a file not looked at is left as it is: its bytes, read at the look, are what stands after the refusal (GPT review of
   // #193, round 22: R22-1; before, the case checked only that a file stood there, so one cut or rewritten after the look
   // passed)
-  const cases = (file, name, unchanged) => {
+  // ask: the check each message asks for. A decision or Outcome file asks for itself where it may stand elsewhere;
+  // qualification-stats.json's copy asks for the copy and the stats, as it may stand at their path (GPT review of #193,
+  // round 27: R27-1)
+  const KEPT = { unsure: ': check it before the next run', replaced: '', gone: '' };
+  const cases = (file, name, unchanged, ask) => {
     let written = null;
     return [
-      ['removed', () => FS.rmSync(file), `cannot write ${name}; it is gone (another process removed it meanwhile), so ${unchanged}`, () => !standsAt(file)],
-      ['replaced', () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, `cannot write ${name}; another process replaced it meanwhile, so it is left as it is and ${unchanged}`, () => readFileSync(file, 'utf8') === 'theirs'],
-      ['not looked at', () => { written = readFileSync(file); return fsError('EIO'); }, `cannot write ${name}; whether ${name} is still the file this run created could not be checked (EIO), so it is left as it is and ${unchanged}: check it before the next run`, () => standsAt(file) && written.length > 0 && readFileSync(file).equals(written)]
+      ['removed', () => FS.rmSync(file), `cannot write ${name}; it is gone (another process removed it meanwhile), so ${unchanged}${ask.gone}`, () => !standsAt(file)],
+      ['replaced', () => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, `cannot write ${name}; another process replaced it meanwhile, so it is left as it is and ${unchanged}${ask.replaced}`, () => readFileSync(file, 'utf8') === 'theirs'],
+      ['not looked at', () => { written = readFileSync(file); return fsError('EIO'); }, `cannot write ${name}; whether ${name} is still the file this run created could not be checked (EIO), so it is left as it is and ${unchanged}${ask.unsure}`, () => standsAt(file) && written.length > 0 && readFileSync(file).equals(written)]
     ];
   };
-  const check = (call, file, name, unchanged, record) => {
-    for (const [what, act, message, left] of cases(file, name, unchanged)) {
+  const check = (call, file, name, unchanged, record, ask = KEPT) => {
+    for (const [what, act, message, left] of cases(file, name, unchanged, ask)) {
       const bytes = readFileSync(record);
       const open = fds();
       let acted = false;
@@ -2543,7 +2547,8 @@ test('GPT review of #193, round 21 (R21-1): a decision or Outcome file, or quali
   // as they were
   rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
   const tmpName = `qualification-stats.json.${process.pid}.tmp`;
-  check(() => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW }), join(t, tmpName), tmpName, 'qualification-stats.json was not replaced by this run', join(t, 'qualification-stats.json'));
+  check(() => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW }), join(t, tmpName), tmpName, 'qualification-stats.json was not replaced by this run', join(t, 'qualification-stats.json'),
+    { unsure: ': check them before the next run', replaced: ': check them before the next run', gone: ': check qualification-stats.json before the next run' });
   // the control: with nothing done at the look, each is recorded
   decision();
   assert.deepEqual(readLedger(t).filter((r) => r['task-id'] === 'b21-1').map((r) => `${r.seq} ${r.kind}`), ['1 decision']);
@@ -2803,7 +2808,7 @@ test('seventh break test of #193 (R23-2): after a failed rename, qualification-s
     const { t, stats, copy } = setUp('b7-3');
     const before = readFileSync(stats);
     assert.throws(() => withFs({ renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) throw fsError('EIO'); return orig(from, ...rest); } }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
-      { code: 4, message: `cannot replace qualification-stats.json (EIO); qualification-stats.json is not the copy this run wrote, and ${tmpName} was removed again: check qualification-stats.json before the next run` });
+      { code: 4, message: `cannot replace qualification-stats.json (EIO), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${tmpName} was removed again: check qualification-stats.json before the next run` });
     assert.ok(readFileSync(stats).equals(before) && !existsSync(copy) && !existsSync(join(t, 'route.lock')), 'not done: the stats as they were');
   }
 });
@@ -2857,7 +2862,7 @@ test('seventh break test of #193 (H2, H5): a removal that finds nothing at the p
       const renameFails = { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) throw fsError('EXDEV'); return orig(from, ...rest); } };
       hits = 0;
       assert.throws(() => withFs({ ...renameFails, ...goneThen(copy) }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
-        { code: 4, message: `cannot replace qualification-stats.json (EXDEV); qualification-stats.json is not the copy this run wrote, and qualification-stats.json.${process.pid}.tmp is gone (another process removed it meanwhile): check qualification-stats.json before the next run` }, `copy, ${tag}`);
+        { code: 4, message: `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and qualification-stats.json.${process.pid}.tmp is gone (another process removed it meanwhile): check qualification-stats.json before the next run` }, `copy, ${tag}`);
       assert.ok(hits === 1 && left(copy) && readFileSync(stats).equals(before) && !existsSync(join(t, 'route.lock')), `copy, ${tag}: the removal was made, what stands is left, the stats as they were, the lock released`);
     }
     {
@@ -2969,8 +2974,8 @@ test('GPT review of #193, round 24 (R24-1, R24-3): a path found empty shows only
         wrote = null;
         const open = fds();
         assert.throws(() => withFs({ ...renameFails, unlinkSync: away(copy, code, gone) }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
-          { code: 4, message: gone ? `cannot replace qualification-stats.json (EXDEV); qualification-stats.json is not the copy this run wrote, and ${tmpName} is gone (another process removed it meanwhile): check qualification-stats.json before the next run`
-            : `cannot replace qualification-stats.json (EXDEV); qualification-stats.json is not the copy this run wrote, and ${still(tmpName, `when it was to be removed (${code})`)}, so it was not removed: check them before the next run` }, `copy, ${tag}`);
+          { code: 4, message: gone ? `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${tmpName} is gone (another process removed it meanwhile): check qualification-stats.json before the next run`
+            : `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${still(tmpName, `when it was to be removed (${code})`)}, so it was not removed: check them before the next run` }, `copy, ${tag}`);
         assert.ok(hits === 1 && left(copy, gone) && readFileSync(stats).equals(before) && !existsSync(join(t, 'route.lock')), `copy, ${tag}: the removal was made, the copy as it was left, the stats as they were, the lock released`);
         assert.equal(fds(), open, `copy, ${tag}: no descriptor is left open`);
       }
@@ -3054,7 +3059,9 @@ test('GPT review of #193, round 25 (R25-1): after every failed rename qualificat
     run(req({ taskId: `${id}-1` }), { traceDir: t });
     return { t, stats: join(t, 'qualification-stats.json'), copy: join(t, tmpName) };
   };
-  const removed = (seen) => `cannot replace qualification-stats.json (EIO); ${seen}, and ${tmpName} was removed again: check qualification-stats.json before the next run`;
+  const removed = (said) => `cannot replace qualification-stats.json (EIO)${said}, and ${tmpName} was removed again: check qualification-stats.json before the next run`;
+  // R27-2: "but" only where the stats are the copy this run wrote; otherwise the rename's outcome is not known
+  const notKnown = (seen) => `, and whether the rename took effect is not known: ${seen}`;
   let hits = 0;
   let armed = false;
   let wrote = null;
@@ -3063,20 +3070,20 @@ test('GPT review of #193, round 25 (R25-1): after every failed rename qualificat
   for (const [what, id, first, act, extra, message, statsNow] of [
     ['the rename took effect, then another process moved the copy back to its own path', 'r25-1', false,
       () => (orig, from, to) => { orig(from, to); orig(to, from); throw fsError('EIO'); }, {},
-      removed('qualification-stats.json was absent when it was looked at'), () => null],
+      removed(notKnown('qualification-stats.json was absent when it was looked at')), () => null],
     ['the same, and the stats cannot be looked at', 'r25-2', false,
       () => (orig, from, to) => { orig(from, to); orig(to, from); armed = true; throw fsError('EIO'); },
       { lstatSync: (orig) => (q, ...rest) => { if (armed && String(q).endsWith('qualification-stats.json')) { armed = false; throw fsError('EIO'); } return orig(q, ...rest); } },
-      removed('whether qualification-stats.json is the copy this run wrote could not be checked (EIO)'), () => null],
+      removed(notKnown('whether qualification-stats.json is the copy this run wrote could not be checked (EIO)')), () => null],
     ['the rename did not take effect, and another process linked the copy at the stats', 'r25-3', false,
       (stats) => (orig, from) => { FS.rmSync(stats); FS.linkSync(from, stats); throw fsError('EIO'); }, {},
-      removed('qualification-stats.json is the copy this run wrote'), () => wrote],
+      removed(', but qualification-stats.json is the copy this run wrote'), () => wrote],
     ['the rename did not take effect (the control)', 'r25-4', false,
       () => () => { throw fsError('EIO'); }, {},
-      removed('qualification-stats.json is not the copy this run wrote'), (before) => before],
+      removed(notKnown('qualification-stats.json is not the copy this run wrote')), (before) => before],
     ['the first rate: the rename did not take effect', 'r25-5', true,
       () => () => { throw fsError('EIO'); }, {},
-      removed('qualification-stats.json was absent when it was looked at'), () => null]
+      removed(notKnown('qualification-stats.json was absent when it was looked at')), () => null]
   ]) {
     const { t, stats, copy } = setUp(id, first);
     const before = existsSync(stats) ? readFileSync(stats) : null;
@@ -3140,7 +3147,7 @@ test('GPT review of #193, round 25 (R25-2): a file not at its path whose descrip
     wrote = null;
     const open = fds();
     assert.throws(() => withFs({ ...renameFails, unlinkSync: aside(copy, 1), ...fstatFails }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
-      { code: 4, message: `cannot replace qualification-stats.json (EXDEV); qualification-stats.json is not the copy this run wrote, and ${tmpName} was not at its path when it was to be removed (ENOENT), and whether it still exists could not be checked (EIO), so it was not removed: check them before the next run` });
+      { code: 4, message: `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${tmpName} was not at its path when it was to be removed (ENOENT), and whether it still exists could not be checked (EIO), so it was not removed: check them before the next run` });
     assert.ok(hits === 1 && !armed && readFileSync(copy).equals(wrote) && readFileSync(stats).equals(before), 'copy: the removal and the fstat were reached, the copy and the stats as they were');
     assert.ok(!existsSync(join(t, 'route.lock')), 'copy: the lock released');
     assert.equal(fds(), open, 'copy: no descriptor is left open');
@@ -3222,9 +3229,88 @@ test('GPT review of #193, round 26 (R26-1, R26-2): after a failed rename the mes
     const writeThenMoved = onFds(copy, (flags) => flags === 'wx', { writeFileSync: (orig) => (fd, ...rest) => { orig(fd, ...rest); hits += 1; wrote = readFileSync(copy); FS.renameSync(copy, stats); throw fsError('ENOSPC'); } });
     const open = fds();
     assert.throws(() => withFs(writeThenMoved, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
-      { code: 4, message: `cannot write ${tmpName} (ENOSPC); it was not at its path when it was looked at, but still has a directory entry, so it is left as it is and qualification-stats.json was not replaced by this run: check it before the next run` });
+      { code: 4, message: `cannot write ${tmpName} (ENOSPC); it was not at its path when it was looked at, but still has a directory entry, so it is left as it is and qualification-stats.json was not replaced by this run: check them before the next run` });
     assert.ok(hits === 1 && readFileSync(stats).equals(wrote) && !existsSync(copy) && !existsSync(join(t, 'route.lock')), 'write moved over: the stats are what the other process put there, the lock released');
     assert.equal(fds(), open, 'write moved over: no descriptor is left open');
+  }
+});
+// GPT review of #193, round 27, R27-1, reproduced at 06da6f0: a failed write of rate's copy, where the copy was not then
+// found at its path as this run's, asked for no check (another file at its path, or the copy gone) or for the copy alone
+// (its path not looked at, or the copy still with a directory entry), though the copy may stand at the stats' path. A
+// decision or Outcome file's own messages are unchanged (the fifth break test's H2 and the R20-1, R24-1 tests)
+test('GPT review of #193, round 27 (R27-1): a failed write of qualification-stats.json\'s copy that was not then found at its path as this run\'s asks for the copy and the stats to be checked', () => {
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const fds = openFds;
+  const setUp = (id) => {
+    const t = tmp();
+    run(req({ taskId: `${id}-0` }), { traceDir: t });
+    rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+    run(req({ taskId: `${id}-1` }), { traceDir: t });
+    return { t, stats: join(t, 'qualification-stats.json'), copy: join(t, tmpName) };
+  };
+  const other = Buffer.from('another process\'s file\n');
+  const head = `cannot write ${tmpName} (ENOSPC)`;
+  const notThisRun = 'qualification-stats.json was not replaced by this run';
+  let hits = 0;
+  let unlinks = 0;
+  let armed = false;
+  let wrote = null;
+  // each case: through the copy's 'wx' descriptor the write writes, then act runs (as another process would) and the
+  // write reports ENOSPC; atUnlink, where given, runs at this run's removal of the part written, before it
+  for (const [what, id, act, atUnlink, message, copyNow, statsNow] of [
+    ['GPT\'s counterexample: the copy moved over the stats, and another file put at its path', 'r27-1',
+      ({ copy, stats }) => { FS.renameSync(copy, stats); FS.writeFileSync(copy, other); }, null,
+      `${head}; another process replaced it meanwhile, so it is left as it is and ${notThisRun}: check them before the next run`,
+      () => other, () => wrote],
+    ['the copy\'s path cannot be looked at', 'r27-2',
+      () => { armed = true; }, null,
+      `${head}; whether ${tmpName} is still the file this run created could not be checked (EIO), so it is left as it is and ${notThisRun}: check them before the next run`,
+      () => wrote, (before) => before],
+    ['the copy removed', 'r27-3',
+      ({ copy }) => { FS.rmSync(copy); }, null,
+      `${head}; it is gone (another process removed it meanwhile), so ${notThisRun}: check qualification-stats.json before the next run`,
+      () => null, (before) => before],
+    ['the copy moved over the stats as the part written is to be removed', 'r27-4',
+      () => {}, ({ copy, stats }) => { FS.renameSync(copy, stats); },
+      `${head}; it was not at its path when it was to be removed (ENOENT), but still has a directory entry, so the part written was not removed and ${notThisRun}: check them before the next run`,
+      () => null, () => wrote],
+    ['the copy removed as the part written is to be removed', 'r27-5',
+      () => {}, ({ copy }, orig) => { orig(copy); },
+      `${head}; it is gone (another process removed it meanwhile), so ${notThisRun}: check qualification-stats.json before the next run`,
+      () => null, (before) => before]
+  ]) {
+    const files = setUp(id);
+    const { t, stats, copy } = files;
+    const before = readFileSync(stats);
+    hits = 0;
+    unlinks = 0;
+    armed = false;
+    wrote = null;
+    const hooks = {
+      ...onFds(copy, (flags) => flags === 'wx', { writeFileSync: (orig) => (fd, ...rest) => {
+        orig(fd, ...rest);
+        hits += 1;
+        wrote = readFileSync(copy);
+        act(files);
+        throw fsError('ENOSPC');
+      } }),
+      lstatSync: (orig) => (q, ...rest) => { if (armed && String(q) === copy) { armed = false; throw fsError('EIO'); } return orig(q, ...rest); },
+      unlinkSync: (orig) => (q, ...rest) => {
+        if (atUnlink === null || String(q) !== copy) return orig(q, ...rest);
+        unlinks += 1;
+        atUnlink(files, orig);
+        return orig(q, ...rest);
+      }
+    };
+    const open = fds();
+    assert.throws(() => withFs(hooks, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })), { code: 4, message }, what);
+    assert.ok(hits === 1 && !armed && unlinks === (atUnlink === null ? 0 : 1), `${what}: the write, the look and the removal were reached as the case says`);
+    assert.ok(!wrote.equals(before), `${what}: the copy is not the stats as they were, so the two can be told apart`);
+    const copyWant = copyNow();
+    assert.ok(copyWant === null ? !existsSync(copy) : readFileSync(copy).equals(copyWant), `${what}: the copy's path holds what the case put there`);
+    assert.ok(readFileSync(stats).equals(statsNow(before)), `${what}: the stats hold what the case put there`);
+    assert.ok(!existsSync(join(t, 'route.lock')), `${what}: the lock released`);
+    assert.equal(fds(), open, `${what}: no descriptor is left open`);
   }
 });
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,

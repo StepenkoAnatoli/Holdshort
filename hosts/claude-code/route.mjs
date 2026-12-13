@@ -1438,9 +1438,17 @@ function appendLine(traceDir, line, read) {
 // file left as it is or said to be gone (GPT review of #193, round 21: R21-1; the look was not read on success, so a
 // decision or Outcome file removed, replaced or not looked at after its write was recorded all the same). The look is
 // made once: a file removed or replaced after it, as its ledger line is appended, is recorded all the same, as after any
-// later change to the trace (sixth break test of #193: H1; the README said it was recorded only while its path named it)
+// later change to the trace (sixth break test of #193: H1; the README said it was recorded only while its path named it).
+// unchanged says what this run did not change. check says what the lead is to check where the file written was not
+// found at its path as this run's: unsure where its path could not be looked at, or it still has a directory entry;
+// replaced where another file stands at its path; gone where it has no name left. A decision or Outcome file asks for
+// itself to be checked where it may stand elsewhere, and for nothing more (KEEP_FILE). rate's copy asks for the stats
+// too, as it may stand at their path (GPT review of #193, round 27: R27-1; before, a copy replaced or gone asked for no
+// check, and one that could not be looked at or still had a directory entry only for itself)
 const REPLACED = Symbol('replaced');
-function writeNew(name, path, text, unchanged) {
+const KEEP_FILE = { unsure: 'check it before the next run', replaced: null, gone: null };
+const asked = (what) => (what === null ? '' : `: ${what}`);
+function writeNew(name, path, text, unchanged, check = KEEP_FILE) {
   let fd;
   try {
     fd = openSync(path, 'wx');
@@ -1477,11 +1485,11 @@ function writeNew(name, path, text, unchanged) {
   try {
     const head = failure === REPLACED ? `cannot write ${name}: another process replaced it as it was written`
       : failure === null ? `cannot write ${name}` : `cannot write ${name} (${failure?.code ?? 'error'})`;
-    if (unknown !== null) throw new RouterError(4, `${head}; whether ${name} is still the file this run created could not be checked (${unknown?.code ?? 'error'}), so it is left as it is and ${unchanged}: check it before the next run`);
-    if (at === false) throw new RouterError(4, `${head}${failure === REPLACED ? '' : '; another process replaced it meanwhile'}, so it is left as it is and ${unchanged}`);
+    if (unknown !== null) throw new RouterError(4, `${head}; whether ${name} is still the file this run created could not be checked (${unknown?.code ?? 'error'}), so it is left as it is and ${unchanged}${asked(check.unsure)}`);
+    if (at === false) throw new RouterError(4, `${head}${failure === REPLACED ? '' : '; another process replaced it meanwhile'}, so it is left as it is and ${unchanged}${asked(check.replaced)}`);
     if (at === null) {
       const m = missing('it', on, 'when it was looked at');
-      throw new RouterError(4, m.gone ? `${head}; ${m.text}, so ${unchanged}` : `${head}; ${m.text}, so it is left as it is and ${unchanged}: check it before the next run`);
+      throw new RouterError(4, m.gone ? `${head}; ${m.text}, so ${unchanged}${asked(check.gone)}` : `${head}; ${m.text}, so it is left as it is and ${unchanged}${asked(check.unsure)}`);
     }
     try {
       unlinkSync(path);
@@ -1490,7 +1498,7 @@ function writeNew(name, path, text, unchanged) {
       // another's, left as it is (seventh break test of #193: H2, as writeRecorded; GPT review of #193, round 24: R24-1)
       if (['ENOENT', 'ENOTDIR'].includes(r?.code)) {
         const m = missing('it', on, `when it was to be removed (${r.code})`);
-        throw new RouterError(4, m.gone ? `${head}; ${m.text}, so ${unchanged}` : `${head}; ${m.text}, so the part written was not removed and ${unchanged}: check it before the next run`);
+        throw new RouterError(4, m.gone ? `${head}; ${m.text}, so ${unchanged}${asked(check.gone)}` : `${head}; ${m.text}, so the part written was not removed and ${unchanged}${asked(check.unsure)}`);
       }
       throw new RouterError(4, `${head}; the part written could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`);
     }
@@ -1517,8 +1525,10 @@ function replaceWhole(path, text) {
   const tmp = `${path}.${process.pid}.tmp`;
   const copy = basename(tmp);
   // a failed write of the copy says only that this run did not replace the stats: another process may have (GPT review
-  // of #193, round 26: R26-2; before, "is as it was")
-  const held = writeNew(copy, tmp, text, `${name} was not replaced by this run`);
+  // of #193, round 26: R26-2; before, "is as it was"). Where the copy was not found at its path as this run's, it may
+  // stand at the stats' path, so both are to be checked (R27-1)
+  const held = writeNew(copy, tmp, text, `${name} was not replaced by this run`,
+    { unsure: 'check them before the next run', replaced: 'check them before the next run', gone: `check ${name} before the next run` });
   // null when the copy is this run's, else why it is not renamed or removed
   const notOurs = () => {
     let at;
@@ -1553,12 +1563,16 @@ function replaceWhole(path, text) {
       const seen = unseen !== null ? `whether ${name} is the copy this run wrote could not be checked (${unseen?.code ?? 'error'})`
         : into === true ? `${name} is the copy this run wrote`
           : into === false ? `${name} is not the copy this run wrote` : `${name} was absent when it was looked at`;
+      // what the looks show of the rename, said the same way on every branch: "but" only where the stats were found to be
+      // the copy this run wrote; otherwise whether the rename took effect is not known (GPT review of #193, round 27:
+      // R27-2; before, the branch that removes the copy did not say so)
+      const outcome = into === true ? `${failed}, but ${seen}` : `${failed}, and whether the rename took effect is not known: ${seen}`;
       if (after !== null) {
         // the copy is not this run's at its own path, or cannot be looked at: it is left as it is, and the message says
         // what both looks found (seventh break test of #193: R23-2, the sixth's H6; GPT review of #193, round 24: R24-2,
         // and round 26: R26-1; before, when the stats were the copy, or could not be looked at, what the copy's own look found
         // was left out)
-        throw new RouterError(4, `${failed}${into === true ? ', but' : ', and whether the rename took effect is not known:'} ${seen}, and ${after}: check them before the next run`);
+        throw new RouterError(4, `${outcome}, and ${after}: check them before the next run`);
       }
       // the copy is this run's at its own path: it is removed, as before, and the message says what the look at the
       // stats found (R25-1)
@@ -1567,12 +1581,12 @@ function replaceWhole(path, text) {
       } catch (r) {
         // nothing stood at the copy's path: it is gone only if it has no name left; one put there since is another's
         // (seventh break test of #193: H2, as writeRecorded; GPT review of #193, round 24: R24-1)
-        if (!['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `${failed}; ${seen}, and ${copy} could not be removed (${r?.code ?? 'error'}): remove it, and check ${name} before the next run`);
+        if (!['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `${outcome}, and ${copy} could not be removed (${r?.code ?? 'error'}): remove it, and check ${name} before the next run`);
         const m = missing(copy, held, `when it was to be removed (${r.code})`);
-        throw new RouterError(4, m.gone ? `${failed}; ${seen}, and ${m.text}: check ${name} before the next run`
-          : `${failed}; ${seen}, and ${m.text}, so it was not removed: check them before the next run`);
+        throw new RouterError(4, m.gone ? `${outcome}, and ${m.text}: check ${name} before the next run`
+          : `${outcome}, and ${m.text}, so it was not removed: check them before the next run`);
       }
-      throw new RouterError(4, `${failed}; ${seen}, and ${copy} was removed again: check ${name} before the next run`);
+      throw new RouterError(4, `${outcome}, and ${copy} was removed again: check ${name} before the next run`);
     }
   } finally {
     shut(held);
