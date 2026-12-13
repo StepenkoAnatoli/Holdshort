@@ -19,6 +19,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 TOOLS = Path(__file__).resolve().parent
 TOOL = TOOLS / "fault_mutants.py"
+# Fixed bounds on the tool's subprocesses (the coordinator, after #187's 3.10 runner timed out on the host-suite
+# inventory). The host suites' full inventory took 298 s on 3.10 and 163 s on 3.13 here before each scope's bindings
+# were indexed once (Resolver._bound, _statement_ends); it now takes 41 s and 19 s: the bound is over ten times that.
+# A fixture suite's inventory or proof takes under a second here; its bound stays 300 s.
+HOST_INVENTORY_TIMEOUT = 600
+FIXTURE_RUN_TIMEOUT = 300
 
 # Two classes with the same method name and the same subtest description, and one method repeating a subtest
 # description at two call sites. In each pair the act runs in the first case only, which passes without it; the
@@ -3045,7 +3051,7 @@ class Tree:
             if "/" not in name:  # a test module; one in a package is a helper
                 self.files.append(f"tools/{name}")
 
-    def run(self, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    def run(self, *args: str, timeout: int = FIXTURE_RUN_TIMEOUT) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if k not in ("OPENROUTER_API_KEY", "PYTHONPATH")}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return subprocess.run([sys.executable, str(self.dir / "tools" / "fault_mutants.py"), "--files", *self.files,
@@ -4366,9 +4372,98 @@ class Inventory(unittest.TestCase):
         self.assertLessEqual(matrix, set(tool.ACCEPTED_FORMS))
         self.assertEqual(host, set(tool.ACCEPTED_FORMS), "every accepted form is one a host suite uses, and only")
 
+    def test_the_binding_index_gives_each_name_what_a_walk_for_that_name_gives(self):
+        """_bindings and Resolver._bound read one index per scope (the coordinator, on #187's 3.10 timeout): for every
+        scope of the host suites and their scripts, every name the scope binds and names it does not, the index gives
+        exactly the nodes, in the same order, that the per-name walk it replaced gives."""
+        import ast
+        tool = load_tool()
+
+        def walk_for(scope, name, whole):  # the per-name walk of 660c1df's _bindings
+            out, todo = [], list(ast.iter_child_nodes(scope))
+            while todo:
+                node = todo.pop()
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if node.name == name:
+                        out.append(node)
+                    if not whole:
+                        todo += node.decorator_list + (node.bases + [k.value for k in node.keywords]
+                                                       if isinstance(node, ast.ClassDef) else
+                                                       [d for d in node.args.defaults + node.args.kw_defaults if d])
+                        continue
+                if isinstance(node, ast.Lambda) and not whole:
+                    continue
+                if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    out.append(node)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    out += [node for x in node.names if (x.asname or x.name.split(".")[0]) == name]
+                elif isinstance(node, ast.ExceptHandler) and node.name == name:
+                    out.append(node)
+                elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
+                    out.append(node)
+                elif isinstance(node, ast.MatchMapping) and node.rest == name:
+                    out.append(node)
+                elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and node.name == name:
+                    out.append(node)
+                elif whole and isinstance(node, ast.arg) and node.arg == name:
+                    out.append(node)
+                todo += list(ast.iter_child_nodes(node))
+            return out
+        trees = []
+        for rel in ("tools/test_grok_host.py", "tools/test_host_watchdog.py"):
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            trees += [tree] + [s for _, _, _, s in tool.scripts(text, tree)]
+        checked = 0
+        for tree in trees:
+            scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                                            ast.ClassDef, ast.Lambda))]
+            resolver = tool.Resolver(tree, tool._parents(tree), tool.Names(tree))
+            for scope in scopes:
+                for whole in (False, True):
+                    index = tool._binding_index(scope, whole)
+                    # names the index holds for the scope (all, or for the largest scopes every seventh in sorted
+                    # order: time), and names it binds nowhere (the walk finds none)
+                    held = sorted(index)
+                    for name in (held if len(held) <= 40 else held[::7]) + ["Path", "str", "holdshort_unbound_name"]:
+                        want = walk_for(scope, name, whole)
+                        got = tool._bindings(scope, name, whole)
+                        self.assertTrue(len(got) == len(want) and all(a is b for a, b in zip(got, want)), name)
+                        cached = resolver._bound(scope, name, whole)
+                        self.assertTrue(len(cached) == len(want) and all(a is b for a, b in zip(cached, want)))
+                        checked += 1
+        self.assertGreater(checked, 5000)
+
+    def test_statement_spans_from_the_index_are_those_of_a_walk_per_line(self):
+        """_statement_span reads one index per text: for every line of the host suites it gives what a walk of the
+        file and its scripts for that line gives."""
+        import ast
+        tool = load_tool()
+
+        def walk_for(text, line):  # 660c1df's _statement_span (its parses made once per file: time)
+            tree, found = parsed[text]
+            for first, _, code, stree in found:
+                for node in ast.walk(stree) if not stree.fm_coarse else ():
+                    if isinstance(node, ast.stmt) and node.lineno + first - 1 == line and not hasattr(node, "body"):
+                        return line, node.end_lineno + first - 1
+            for node in ast.walk(tree):
+                if isinstance(node, ast.stmt) and node.lineno == line and not hasattr(node, "body"):
+                    return line, node.end_lineno
+            return line, line
+        parsed = {}
+        for rel in ("tools/test_grok_host.py", "tools/test_host_watchdog.py"):
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            parsed[text] = (tree, tool.scripts(text, tree))
+            in_scripts, in_file = tool._statement_ends(text)
+            lines = sorted(set(in_scripts) | set(in_file) | {1, text.count("\n") + 1})
+            # every line a statement starts on, in the file or a script, and every eleventh other line (time)
+            for line in sorted(set(lines) | set(range(1, text.count("\n") + 2, 11))):
+                self.assertEqual(tool._statement_span(text, line), walk_for(text, line), (rel, line))
+
     def test_the_host_suites_inventory_is_complete(self):
         p = subprocess.run([sys.executable, str(TOOL), "--inventory"], cwd=TOOLS.parent, capture_output=True,
-                           text=True, timeout=300,
+                           text=True, timeout=HOST_INVENTORY_TIMEOUT,
                            env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"})
         self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr)
         self.assertRegex(p.stdout, r"\n\d+ acts; 0 inventory problems\n")

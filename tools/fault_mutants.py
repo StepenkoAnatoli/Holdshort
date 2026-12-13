@@ -980,6 +980,19 @@ class Resolver:
         self.tree, self.parents, self.names, self.file = tree, parents, names, file
         self.placeholders, self.sentinels = placeholders or {}, sentinels or {}
         self.used: set[str] = set()
+        # what one walk of the (never modified) tree gives, kept for the many lookups of a file (the coordinator, on
+        # #187's 3.10 timeout): each scope's binding index, the names any scope declares global or nonlocal, and
+        # each name's loads
+        self._indexes: dict[tuple[int, bool], tuple[ast.AST, dict[str, list[ast.AST]]]] = {}
+        self._declared_names: frozenset[str] | None = None
+        self._loads: dict[str, list[ast.Name]] | None = None
+
+    def _bound(self, scope: ast.AST, name: str, whole: bool = False) -> list[ast.AST]:
+        """_bindings(scope, name, whole), from scope's index, built once (it holds scope, so its id stays its own)."""
+        key = (id(scope), whole)
+        if key not in self._indexes:
+            self._indexes[key] = (scope, _binding_index(scope, whole))
+        return list(self._indexes[key][1].get(name, ()))
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
         """The texts expr can be, a str or a path (a loader's location takes either), or None."""
@@ -1062,7 +1075,7 @@ class Resolver:
             return None
         meaning = self.names.resolve(call.func)
         if (meaning == "str" and isinstance(call.func, ast.Name) and len(call.args) == 1
-                and not _bindings(self.tree, "str", whole=True)):
+                and not self._bound(self.tree, "str", whole=True)):
             inner = self.typed(call.args[0], depth)  # str() of a str or of a path: its text either way
             return self._accept("str()", None if inner is None else  # a path's text stays marked as one (F6)
                                 frozenset(("pathstr" if k in ("path", "pathstr") else "str", t) for k, t in inner))
@@ -1085,7 +1098,10 @@ class Resolver:
         ("parameter", fn) or ("local",) for the innermost enclosing function or class body that binds it; else
         ("module", the module-level bindings, possibly none)."""
         name = node.id
-        if any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names for n in ast.walk(self.tree)):
+        if self._declared_names is None:
+            self._declared_names = frozenset(x for n in ast.walk(self.tree) if isinstance(n, (ast.Global, ast.Nonlocal))
+                                             for x in n.names)
+        if name in self._declared_names:
             return ("declared",)
         p = self.parents.get(id(node))
         while p is not None:
@@ -1093,19 +1109,19 @@ class Resolver:
                 a = p.args
                 if name in {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}:
                     return ("parameter", p)
-                if _bindings(p, name):
+                if self._bound(p, name):
                     return ("local",)
-            elif isinstance(p, ast.ClassDef) and _bindings(p, name):
+            elif isinstance(p, ast.ClassDef) and self._bound(p, name):
                 return ("local",)
             p = self.parents.get(id(p))
-        return ("module", _bindings(self.tree, name))
+        return ("module", self._bound(self.tree, name))
 
     def _import_bound(self, func) -> bool:
         """Path is bound exactly once in the whole module, by a top-level `from pathlib import Path`, and nowhere
         else: no second import, alias, assignment or parameter of that name (GPT on 3da4cd2, F2)."""
         if not (isinstance(func, ast.Name) and func.id == "Path"):
             return False
-        found = _bindings(self.tree, "Path", whole=True)
+        found = self._bound(self.tree, "Path", whole=True)
         return (len(found) == 1 and isinstance(found[0], ast.ImportFrom) and found[0].module == "pathlib"
                 and not found[0].level and self.parents.get(id(found[0])) is self.tree
                 and [(a.name, a.asname) for a in found[0].names if (a.asname or a.name) == "Path"] == [("Path", None)])
@@ -1136,18 +1152,22 @@ class Resolver:
         a = fn.args
         if (not isinstance(fn, ast.FunctionDef) or fn.decorator_list or self.parents.get(id(fn)) is not self.tree
                 or a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or a.defaults or a.kw_defaults
-                or _bindings(fn, name)):
+                or self._bound(fn, name)):
             return None
         index = [x.arg for x in a.args].index(name)
-        if _bindings(self.tree, fn.name) != [fn]:
+        if self._bound(self.tree, fn.name) != [fn]:
             return None
         calls = []
-        for n in ast.walk(self.tree):
-            if isinstance(n, ast.Name) and n.id == fn.name and isinstance(n.ctx, ast.Load):
-                call = self.parents.get(id(n))
-                if not (isinstance(call, ast.Call) and call.func is n):
-                    return None  # the function used as a value: its callers are unknown
-                calls.append(call)
+        if self._loads is None:
+            self._loads = {}
+            for n in ast.walk(self.tree):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    self._loads.setdefault(n.id, []).append(n)
+        for n in self._loads.get(fn.name, ()):
+            call = self.parents.get(id(n))
+            if not (isinstance(call, ast.Call) and call.func is n):
+                return None  # the function used as a value: its callers are unknown
+            calls.append(call)
         if not calls:
             return None
         out = set()
@@ -1166,12 +1186,19 @@ def _bindings(scope: ast.AST, name: str, whole: bool = False) -> list[ast.AST]:
     """Every node binding name directly in scope (not inside a nested function, lambda or class, whose own name is a
     binding; anywhere, with whole): an assignment, deletion, loop, with or walrus target, an import, a def or class,
     an except or match name. A comprehension's target counts too."""
-    out, todo = [], list(ast.iter_child_nodes(scope))
+    return list(_binding_index(scope, whole).get(name, ()))
+
+
+def _binding_index(scope: ast.AST, whole: bool = False) -> dict[str, list[ast.AST]]:
+    """_bindings for every name at once: name -> its binding nodes, each list in the order _bindings gives. One walk
+    of scope, the same for every name (what it enters never depends on the name), so a caller asking for many names
+    of one scope walks it once (Resolver._bound)."""
+    out: dict[str, list[ast.AST]] = {}
+    todo = list(ast.iter_child_nodes(scope))
     while todo:
         node = todo.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.name == name:
-                out.append(node)
+            out.setdefault(node.name, []).append(node)
             if not whole:  # what the enclosing scope evaluates: decorators, defaults, bases
                 todo += node.decorator_list + (node.bases + [k.value for k in node.keywords]
                                                if isinstance(node, ast.ClassDef) else
@@ -1179,20 +1206,21 @@ def _bindings(scope: ast.AST, name: str, whole: bool = False) -> list[ast.AST]:
                 continue
         if isinstance(node, ast.Lambda) and not whole:
             continue
-        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
-            out.append(node)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            out.setdefault(node.id, []).append(node)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            out += [node for x in node.names if (x.asname or x.name.split(".")[0]) == name]
-        elif isinstance(node, ast.ExceptHandler) and node.name == name:
-            out.append(node)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
-            out.append(node)
-        elif isinstance(node, ast.MatchMapping) and node.rest == name:
-            out.append(node)
-        elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and node.name == name:
-            out.append(node)  # a type parameter (PEP 695): refused too, but never read as the outer name
-        elif whole and isinstance(node, ast.arg) and node.arg == name:
-            out.append(node)
+            for x in node.names:
+                out.setdefault(x.asname or x.name.split(".")[0], []).append(node)
+        elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+            out.setdefault(node.name, []).append(node)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and isinstance(node.name, str):
+            out.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.MatchMapping) and isinstance(node.rest, str):
+            out.setdefault(node.rest, []).append(node)
+        elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and isinstance(node.name, str):
+            out.setdefault(node.name, []).append(node)  # a type parameter (PEP 695): refused too, but never read
+        elif whole and isinstance(node, ast.arg):  # as the outer name
+            out.setdefault(node.arg, []).append(node)
         todo += list(ast.iter_child_nodes(node))
     return out
 
@@ -2864,15 +2892,25 @@ def _abs(text_lines_b: list[bytes], line: int, col: int) -> int:
 def _statement_span(text: str, line: int) -> tuple[int, int]:
     """The lines of the simple statement that starts on line (a script's statement for a line inside a script), or
     (line, line)."""
+    in_scripts, in_file = _statement_ends(text)
+    return line, in_scripts.get(line, in_file.get(line, line))
+
+
+@functools.lru_cache(maxsize=4)
+def _statement_ends(text: str) -> tuple[dict[int, int], dict[int, int]]:
+    """For _statement_span, from one parse of text and its scripts: each line a simple statement starts on -> its last
+    line, in the scripts (the first script, and the first statement in walk order, that has one) and in the file."""
     tree = ast.parse(text)
+    in_scripts: dict[int, int] = {}
     for first, _, code, stree in scripts(text, tree):
         for node in ast.walk(stree) if not stree.fm_coarse else ():
-            if isinstance(node, ast.stmt) and node.lineno + first - 1 == line and not hasattr(node, "body"):
-                return line, node.end_lineno + first - 1
+            if isinstance(node, ast.stmt) and not hasattr(node, "body"):
+                in_scripts.setdefault(node.lineno + first - 1, node.end_lineno + first - 1)
+    in_file: dict[int, int] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.stmt) and node.lineno == line and not hasattr(node, "body"):
-            return line, node.end_lineno
-    return line, line
+        if isinstance(node, ast.stmt) and not hasattr(node, "body"):
+            in_file.setdefault(node.lineno, node.end_lineno)
+    return in_scripts, in_file
 
 
 @functools.lru_cache(maxsize=4)
