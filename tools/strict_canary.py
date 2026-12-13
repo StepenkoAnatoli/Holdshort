@@ -70,7 +70,8 @@ Exit status
 2  misconfiguration — no token at all, a --timeout or --poll-interval that is
    not finite and positive (it could not bound a wait), a GITHUB_RUN_ID or
    GITHUB_RUN_ATTEMPT that is not a positive integer, an --api-root that is not
-   an http(s) URL with a host, or a --repo that is not owner/name. Nothing is
+   an http(s) URL with a host, a --repo that is not owner/name, or a --run-id
+   that is not a plain ASCII label. Nothing is
    called.
 3  the environment refuses a step the probe needs (token scopes, or a repository
    policy such as `can_approve_pull_request_reviews=false`, which blocks
@@ -199,11 +200,17 @@ class GitHubUnavailable(EnvironmentBlocked):
     never raise this."""
 
 
+#: A commit id as GitHub sends it: 40 hex digits (SHA-1) or 64 (SHA-256).
+_SHA_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+
+
 def _sha(raw) -> str | None:
-    """A commit SHA from a payload, or None. GitHub sends a non-empty string;
+    """A commit SHA from a payload, or None. GitHub sends 40 or 64 hex digits;
     anything else counts as missing, so a malformed value fails the probe's own
-    check instead of raising on `[:7]` with no verdict."""
-    return raw if isinstance(raw, str) and raw else None
+    check (exit 1) instead of raising on `[:7]` with no verdict, or going into
+    a request path where a space or non-ASCII character fails as a transport
+    error that is retried and reported as GitHub unavailable (exit 3)."""
+    return raw if type(raw) is str and _SHA_RE.fullmatch(raw) else None
 
 
 def _state_text(raw) -> str:
@@ -349,6 +356,27 @@ def _path_ok(path: str) -> bool:
     return all(_segment_ok(segment) for segment in path[1:].removesuffix("/").split("/"))
 
 
+#: --run-id names the throwaway branch canary/strict-probe-<id> and goes into
+#: request paths unquoted, so it is held to characters that need no quoting in
+#: a URL and are valid in a git ref: ASCII letters, digits, '.', '_' and '-',
+#: not starting with '.' or '-', with no '..' and no trailing '.lock'.
+_RUN_ID_RE = re.compile(r"(?!.*\.\.)(?!.*\.lock$)[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+
+
+def run_id_error(run_id) -> str | None:
+    """Why --run-id cannot label this run's branch, or None. Never raises and
+    never echoes the value. Without this, a non-ASCII id made http.client raise
+    UnicodeEncodeError after the branch was created (a traceback, no verdict,
+    the branch left behind), a '#' or '%2F' made the reads and the cleanup
+    DELETE name another branch than the one created, and an empty id skipped
+    the GITHUB_RUN_ATTEMPT check and raised ValueError."""
+    if type(run_id) is str and run_id.isascii() and _RUN_ID_RE.fullmatch(run_id):
+        return None
+    return ("--run-id must be 1 to 64 ASCII letters, digits, '.', '_' or '-', not "
+            "starting with '.' or '-', with no '..' and not ending in '.lock'; "
+            "the value given is not shown")
+
+
 def target_error(repo, api_root) -> str | None:
     """Why --repo or --api-root cannot name a GitHub API target, or None. Never
     raises, and never echoes the rejected value: a mistyped argument can hold a
@@ -361,7 +389,10 @@ def target_error(repo, api_root) -> str | None:
     if type(repo) is not str or not _REPO_RE.fullmatch(repo):
         return ("--repo must be owner/name (an owner of letters, digits, '-' and '_'; "
                 "a name of letters, digits, '.', '-' and '_'); the value given is not shown")
-    match = _API_ROOT_RE.fullmatch(api_root) if type(api_root) is str else None
+    # isascii() first: the scheme is matched case-insensitively, and Unicode
+    # case folding would let 'httpſ' (U+017F, long s) match 'https'.
+    match = (_API_ROOT_RE.fullmatch(api_root)
+             if type(api_root) is str and api_root.isascii() else None)
     ok = (match is not None and _host_ok(match) and _path_ok(match.group("path"))
           and (match.group("port") is None or 1 <= int(match.group("port")) <= 65535))
     if ok:
@@ -1140,6 +1171,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
         return 2
     run_id = args.run_id
+    if run_id is not None and run_id_error(run_id):
+        print(f"strict-canary: {run_id_error(run_id)} — refusing to start", file=sys.stderr)
+        return 2
     if run_id is None:
         try:
             run_id = default_run_id()

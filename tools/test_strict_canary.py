@@ -2085,6 +2085,76 @@ class BreakTestDa022c2(unittest.TestCase):
                 conn.putrequest("GET", request.selector)
 
 
+class BreakTest0c0dccb(unittest.TestCase):
+    """Break test of 0c0dccb: contract probes from a fresh reader. Each is red
+    on 0c0dccb."""
+
+    def _main(self, argv, env=None):
+        import contextlib
+        import os
+        from unittest import mock
+
+        opened, err = [], io.StringIO()
+        values = {"GH_TOKEN": "dummy", "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", **(env or {})}
+        with mock.patch.dict(os.environ, values), \
+                mock.patch.object(sc.urllib.request, "urlopen", side_effect=lambda req, *a, **k: opened.append(req)), \
+                mock.patch.object(sc.time, "sleep", side_effect=AssertionError("no wait before exit 2")), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = sc.main(argv)
+        return code, opened, err.getvalue()
+
+    def test_h1_a_unicode_case_fold_of_the_scheme_is_exit_two(self):
+        # 'ſ' (U+017F) folds to 's' under re.IGNORECASE: httpſ:// matched the
+        # scheme, urllib then refused it as an unknown url type, and that was
+        # retried for 17 s and reported as GitHub unavailable (exit 3).
+        for root in ("httpſ://api.github.com", "HTTPſ://api.github.com"):
+            with self.subTest(root=root):
+                self.assertIsNotNone(sc.target_error(REPO, root))
+                code, opened, _err = self._main(["--run-id", "1", "--api-root", root])
+                self.assertEqual((code, opened), (2, []))
+
+    def test_h2_h3_h4_a_bad_run_id_is_exit_two_before_any_call(self):
+        # A non-ASCII id raised UnicodeEncodeError after the branch was made;
+        # '#' and '%2F' made reads and the cleanup DELETE name another branch;
+        # an empty id skipped the GITHUB_RUN_ATTEMPT check and raised.
+        for run_id in ("é", "1#x", "1%2Fx", "", "-x", ".x", "a..b", "x.lock", "a b",
+                       "a/b", "a" * 65, "SECRET\n"):
+            with self.subTest(run_id=run_id):
+                code, opened, err = self._main([f"--run-id={run_id}"], {"GITHUB_RUN_ATTEMPT": "x"})
+                self.assertEqual((code, opened), (2, []))
+                self.assertIn("--run-id", err)
+                if run_id:
+                    self.assertNotIn(run_id.strip(), err.replace("--run-id", ""))
+
+    def test_good_run_ids_pass_including_both_default_forms(self):
+        for run_id in ("1", "test-run", "5-1", "abc_1.2", "a" * 64,
+                       sc.default_run_id({}), sc.default_run_id({"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"})):
+            with self.subTest(run_id=run_id):
+                self.assertIsNone(sc.run_id_error(run_id))
+
+    def test_h7_a_malformed_head_sha_fails_the_probe_without_entering_a_path(self):
+        # A non-hex head sha after the refresh went into request paths, where
+        # a space is a transport error: retried, then exit 3.
+        for bad in ("ab cd", "é" * 40, "g" * 40, "3" * 39):
+            with self.subTest(sha=bad):
+                self.assertIsNone(sc._sha(bad))
+
+                class BadHead(FakeApi):
+                    def call(self, method, path, body=None):
+                        if " " in path or not path.isascii():
+                            raise sc.TransportError("InvalidURL: bad path")
+                        status, payload = super().call(method, path, body)
+                        if self.refreshed and path.endswith("/pulls/99"):
+                            payload = {**payload, "head": {"sha": bad}}
+                        return status, payload
+
+                api = BadHead()
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertFalse(any(bad in call[1] for call in api.calls))
+        self.assertEqual(sc._sha("A" * 64), "A" * 64)
+
+
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
 
