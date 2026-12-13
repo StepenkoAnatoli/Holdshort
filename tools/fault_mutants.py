@@ -1610,10 +1610,15 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         errors.append((node.lineno, f"a namespace ({ast.unparse(node)[:60]}) read, copied, viewed or passed on: the "
                                     "inventory accepts only vars(<a module-level class>) iterated for its keys (the "
                                     "coordinator's direction on 76088b5; GPT on 76088b5, F3, F5)"))
-    import_replacements = {  # the functions a patch installs in place of an import function
-        n.args[2].id for n in ast.walk(tree) if isinstance(n, ast.Call) and names.resolve(n.func) in PATCH_API
-        and len(n.args) >= 3 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
-        and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")}
+    import_replacements = {}  # id of the def a patch installs in place of an import function -> what it replaces
+    for n in ast.walk(tree):  # by binding, never by its name (GPT on 660c1df, F7)
+        if (isinstance(n, ast.Call) and names.resolve(n.func) in PATCH_API and len(n.args) >= 3
+                and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
+                and n.args[1].value in ("__import__", "import_module", "find_spec", "resolve_name")):
+            bound = names.chain_bindings(n.args[2], n.args[2].id)
+            target = names.resolve(n.args[0])
+            if len(bound) == 1 and isinstance(bound[0], ast.FunctionDef) and target:
+                import_replacements[id(bound[0])] = f"{target}.{n.args[1].value}"
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         at[0] = node
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
@@ -1687,8 +1692,8 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             continue
         fn = enclosing_function(node)
         if (isinstance(parents.get(id(node)), ast.Return) and isinstance(fn, ast.FunctionDef)
-                and fn.name in import_replacements):
-            continue  # a replacement installed for an import function, forwarding to the real one
+                and id(fn) in import_replacements and _forwards(node, fn, import_replacements[id(fn)], names, parents)):
+            continue  # the replacement a patch installs for an import function, forwarding to the real one unchanged
         errors.append((node.lineno, f"an import by a name the inventory cannot resolve ({ast.unparse(node)[:60]}): "
                                     "it could return a watched module"))
     for node in ast.walk(tree):  # a watched module's member only if the host suites use it (GPT on 76088b5, F4)
@@ -2452,7 +2457,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
     out, wn = [], WrittenNames(tree, parents, names, resolver, argv)
     note = "(the coordinator's direction on de1295d; GPT on de1295d, F3)"
     lines, unnamed, carriers, launches, unnamed_refused = text.split("\n"), [], [], [], []
-    marked = _marked_names(text, tree)
+    marked = _installed(text, tree, names, parents)  # the functions a marked line installs, by binding
     run: dict[int, frozenset] = {}  # scope -> the .py names run or loaded there
     commands = Commands(tree, parents, names, rel, _installed(text, tree, names, parents), argv_slice)
     out += commands.errors
@@ -2657,6 +2662,26 @@ def _reach(tree: ast.AST, names: Names):
     return reach
 
 
+def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, parents: dict[int, ast.AST]) -> bool:
+    """call is fn's forwarding to the function it replaces: <real>(<fn's positional parameters, in order>), no
+    keyword, <real> a name bound once, by a plain assignment, to target (builtins.__import__ ...), and no parameter
+    of fn rebound in it (GPT on 660c1df, F7)."""
+    a = fn.args
+    params = [x.arg for x in a.posonlyargs + a.args]
+    if a.vararg or a.kwonlyargs or a.kwarg or call.keywords:
+        return False
+    if [x.id if isinstance(x, ast.Name) else None for x in call.args] != params:
+        return False
+    if any(isinstance(n, ast.Name) and n.id in params and isinstance(n.ctx, (ast.Store, ast.Del))
+           for n in ast.walk(fn)):
+        return False
+    if not isinstance(call.func, ast.Name):
+        return False
+    bound = names.chain_bindings(call.func, call.func.id)
+    stmt = parents.get(id(bound[0])) if len(bound) == 1 else None
+    return isinstance(stmt, ast.Assign) and stmt.targets == [bound[0]] and names.resolve(stmt.value) == target
+
+
 def _substituted(call: ast.Call, parents: dict[int, ast.AST], lines: list[str], rel: str | None) -> bool:
     """call stands in a with statement one of whose items is patch.object(<object>, "<attribute>", ...) of a
     SUBSTITUTED_RUNNERS entry of this file, on lines carrying a site marker."""
@@ -2708,20 +2733,7 @@ def _test_function(node: ast.AST, names: Names) -> ast.AST:
     return found[-1] if found else names.tree
 
 
-def _marked_names(text: str, tree: ast.AST) -> set[str]:
-    """The names of the functions a marked line (an act, act block or site marker) refers to: those a marked site
-    installs."""
-    lines, out = text.split("\n"), set()
-    defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Name) and n.id in defined and isinstance(n.ctx, ast.Load) and n.lineno <= len(lines):
-            line = lines[n.lineno - 1]
-            if ACT.search(line) or BLOCK.search(line) or SITE.search(line):
-                out.add(n.id)
-    return out
-
-
-def _accounted(node: ast.AST, lines: list[str], names: Names, parents: dict[int, ast.AST], marked: set[str]) -> bool:
+def _accounted(node: ast.AST, lines: list[str], names: Names, parents: dict[int, ast.AST], marked: set[int]) -> bool:
     """node is on a marked act line or a no-act line, in an act block, or in a function a marked line installs."""
     line = lines[node.lineno - 1]
     if ACT.search(line) or NOACT.search(line) or BLOCK.search(line):
@@ -2734,7 +2746,8 @@ def _accounted(node: ast.AST, lines: list[str], names: Names, parents: dict[int,
             if depth == 0:
                 return True
             depth -= 1
-    return any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name in marked for s in names.scopes(node))
+    return bool(_enclosing(node, parents) & marked)  # in a function a marked line installs, by binding (GPT on
+    # 660c1df, F7: a same-named function elsewhere is not it)
 
 
 def _copied_tree(node: ast.Call, path: ast.AST, names: Names, parents: dict[int, ast.AST]) -> bool:

@@ -3359,6 +3359,47 @@ class T(unittest.TestCase):
 '''
 
 
+FORWARDING = '''
+import builtins
+import unittest
+from unittest import mock
+
+
+class T(unittest.TestCase):
+    def test_installed(self):
+        real = builtins.__import__
+
+        def importer(name, globals_=None, locals_=None, fromlist=(), level=0):
+            return real(name, globals_, locals_, fromlist, level)
+        with mock.patch.object(builtins, "__import__", importer):  # site fx/import act
+            pass
+
+    def test_gpt_the_same_name_elsewhere(self):
+        real = builtins.__import__
+
+        def importer(name, globals_=None, locals_=None, fromlist=(), level=0):
+            return real(name, globals_, locals_, fromlist, level)  # EXPECT
+        importer(self.module)
+
+    def test_rebound(self):
+        real = builtins.__import__
+
+        def rebinding(name, globals_=None, locals_=None, fromlist=(), level=0):
+            name = "subprocess"
+            return real(name, globals_, locals_, fromlist, level)  # EXPECT
+        with mock.patch.object(builtins, "__import__", rebinding):  # site fx/rebound act
+            pass
+
+    def test_a_changed_argument(self):
+        real = builtins.__import__
+
+        def changed(name, globals_=None, locals_=None, fromlist=(), level=0):
+            return real(name + "x", globals_, locals_, fromlist, level)  # EXPECT
+        with mock.patch.object(builtins, "__import__", changed):  # site fx/changed act
+            pass
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -4874,6 +4915,17 @@ class Inventory(unittest.TestCase):
                 if name == "test_grok_host.py":  # named as the host suite, so its pins apply; their calls are absent
                     expected.add(1)
                 self.assertEqual(sorted(set(problem_lines(p))), sorted(expected), p.stdout)
+
+    def test_an_import_replacement_is_exempt_only_where_installed_and_forwarding_unchanged(self):
+        for name, text in (("fx_forwarding.py", FORWARDING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
