@@ -5504,8 +5504,10 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
          ({'reply': 'nan'}, ('outcome-server/raw',))),
     **_b('test_grok_host.GPTReview7da420c.test_q54_the_child_and_the_parent_share_one_completion_point',
          ({'mode': 'fail-final-dir-flush'}, ('fail-final-dir-flush/raise', 'fail-final-dir-flush/sync')),
-         ({'mode': 'marker-flush-fails'}, ('marker-flush-fails/raise', 'marker-flush-fails/write')),
-         ({'mode': 'marker-torn'}, ('marker-torn/write',)),
+         ({'mode': 'marker-flush-fails'},  # the shared write wrapper (its site) and the raise after the write
+          ('marker-flush-fails/raise', 'marker-flush-fails/write', 'marker-write-fails/write-private')),
+         ({'mode': 'marker-torn'},
+          ('marker-flush-fails/raise', 'marker-torn/write', 'marker-write-fails/write-private')),
          ({'mode': 'marker-write-fails'}, ('marker-write-fails/raise', 'marker-write-fails/write-private'))),
     **_b('test_grok_host.GPTReview7da420c.test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_witho'
          'ut_a_traceback',
@@ -5593,9 +5595,9 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
          ('fsync', ('wd-sibling-interrupt/fsync-raise',))),
     **_b('test_host_watchdog.Watchdog.test_cleanup_on_exit_is_off_by_default_and_its_result_is_printed_beside_the_o'
          'utcome',
-         ({'cleanup': None, 'code': 0}, ('wd-cleanup/run',)),  # subTest rows (GPT on eeed58f, F9)
-         ({'cleanup': 'none-left', 'code': 0}, ('wd-cleanup/run',)),
-         ({'cleanup': 'failed', 'code': 1}, ('wd-cleanup/run',))),
+         ({'code': 0, 'cleanup': ''}, ('wd-cleanup/run',)),  # subTest rows, by their labels (GPT on eeed58f, F9)
+         ({'code': 0, 'cleanup': 'none-left'}, ('wd-cleanup/run',)),
+         ({'code': 1, 'cleanup': 'failed'}, ('wd-cleanup/run',))),
 }
 
 

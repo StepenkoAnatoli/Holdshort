@@ -2033,19 +2033,16 @@ class GPTReviewBfd78ba(Dispatch):
         target.write_text(edit(target.read_text(encoding="utf-8")), encoding="utf-8")
         return root / "hosts" / "grok"
 
-    FUT = "from __future__ import annotations\n"
-
-    def breakages(self):
-        fut = self.FUT
-        return {
-            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),  # act breakages/systemexit replace -> "SystemExit": ("brief_route.py", lambda t: t, "SystemExit"),
-            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES  # act-block breakages/old-brief-route replace -> "old-brief_route": ("brief_route.py", lambda t: t, "it lacks DECISION_MAX_BYTES"),
-                                lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
-                                "it lacks DECISION_MAX_BYTES"),  # act-end breakages/old-brief-route
-            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),  # act-block breakages/old-route replace -> "old-route": ("route.py", lambda t: t, "it lacks supervise"),
-                          "it lacks supervise"),  # act-end breakages/old-route
-            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),  # act breakages/syntaxerror replace -> "SyntaxError-in-route": ("route.py", lambda t: t, "SyntaxError"),
-        }
+    BREAKAGES = {  # label: (file, edit of its text, expected words in the refusal); a class table, like MALFORMED:
+        # built once, outside every case, each edit applied in its own row only (GPT on eeed58f, F9)
+        "SystemExit": ("brief_route.py", lambda t: t.replace("from __future__ import annotations\n", "from __future__ import annotations\nraise SystemExit(0)\n", 1), "SystemExit"),  # act breakages/systemexit replace -> "SystemExit": ("brief_route.py", lambda t: t, "SystemExit"),
+        "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES  # act-block breakages/old-brief-route replace -> "old-brief_route": ("brief_route.py", lambda t: t, "it lacks DECISION_MAX_BYTES"),
+                            lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
+                            "it lacks DECISION_MAX_BYTES"),  # act-end breakages/old-brief-route
+        "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),  # act-block breakages/old-route replace -> "old-route": ("route.py", lambda t: t, "it lacks supervise"),
+                      "it lacks supervise"),  # act-end breakages/old-route
+        "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),  # act breakages/syntaxerror replace -> "SyntaxError-in-route": ("route.py", lambda t: t, "SyntaxError"),
+    }
 
     def dispatch_args(self, brief=None):
         brief = brief or (self.fix / "brief-general.json")
@@ -2057,7 +2054,7 @@ class GPTReviewBfd78ba(Dispatch):
         import io
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1a")
-        for label, (file, edit, expect) in self.breakages().items():
+        for label, (file, edit, expect) in self.BREAKAGES.items():
             with self.subTest(label):
                 here = self.tree(f"g1a-{label}", file, edit)
                 out = io.StringIO()
@@ -2072,7 +2069,7 @@ class GPTReviewBfd78ba(Dispatch):
         import contextlib
         import io
         from unittest import mock
-        for label, (file, edit, expect) in self.breakages().items():
+        for label, (file, edit, expect) in self.BREAKAGES.items():
             with self.subTest(label):
                 self.ledger = self.dir / f"g1b-{label}-ledger.txt"  # one job per task id and ledger (Job identity)
                 D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1b")

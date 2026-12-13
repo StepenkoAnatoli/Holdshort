@@ -1383,26 +1383,27 @@ class SupervisorPreflight(unittest.TestCase):
             s, marker = d / "s.json", d / "ran"
             cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close(); sys.exit(1)", str(marker)]
             for limit in (32, minimum - 1):
-                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
-                    for extra in ((), ("--human-requested",)):
+                with self.subTest(limit=limit):  # the row first, then its site (GPT on eeed58f, F9)
+                    with patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
+                        for extra in ((), ("--human-requested",)):
+                            rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                          *extra, "--", *cmd])
+                            self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
+                            self.assertEqual(rc, 3)
+                        self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
+                        out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
+                        out.mkdir()
                         rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
-                                      *extra, "--", *cmd])
-                        self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
-                        self.assertEqual(rc, 3)
-                    self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
-                    out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
-                    out.mkdir()
-                    rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
-                                  "--escalation-out", str(out / "r.json"), "--", *cmd])
-                    self.assertEqual(rc, 2)
-                    self.assertTrue(marker.exists())
-                    for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
-                        f.unlink()
-                    out.rmdir()
-            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):  # site wd-short-dir/pathconf-minimum act
-                self.assertIsNone(wd.state_name_problem(s))
-                for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
-                    with self.subTest(status=status):
+                                      "--escalation-out", str(out / "r.json"), "--", *cmd])
+                        self.assertEqual(rc, 2)
+                        self.assertTrue(marker.exists())
+                        for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
+                            f.unlink()
+                        out.rmdir()
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(status=status):  # the row first, then its site (GPT on eeed58f, F9)
+                    with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):  # site wd-short-dir/pathconf-minimum act
+                        self.assertIsNone(wd.state_name_problem(s))
                         self.assertEqual(wd.os.pathconf(d, "PC_NAME_MAX"), minimum)  # the limit in force (F2)
                         if s.exists():
                             s.unlink()

@@ -5253,7 +5253,7 @@ class Inventory(unittest.TestCase):
 
     def test_every_edit_written_into_a_production_copy_is_an_act(self):
         """Each PRODUCTION_COPY_WRITES entry's content comes only from edits that are marked acts with its ids: every
-        edit tree() is given comes from self.breakages() or self.MALFORMED, and every entry of those, and of the bt742
+        edit tree() is given comes from self.BREAKAGES or self.MALFORMED, and every entry of those, and of the bt742
         test's breakages, lies inside such an act (the coordinator on de1295d, item 4 (i), point 2)."""
         import ast
         tool = load_tool()
@@ -5265,18 +5265,16 @@ class Inventory(unittest.TestCase):
 
         def covered(node, wanted):
             return any(a.first <= node.lineno and node.end_lineno <= a.last and a.id.startswith(wanted) for a in acts)
-        sources = {"breakages": None, "MALFORMED": None, "bt742": None}
+        sources = {"BREAKAGES": None, "MALFORMED": None, "bt742": None}
         for n in ast.walk(tree):
-            if isinstance(n, ast.FunctionDef) and n.name == "breakages":
-                sources["breakages"] = next(r.value for r in ast.walk(n) if isinstance(r, ast.Return))
             if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict):
                 names = {t.id for t in n.targets if isinstance(t, ast.Name)}
-                if "MALFORMED" in names:
-                    sources["MALFORMED"] = n.value
+                for name in names & {"BREAKAGES", "MALFORMED"}:
+                    sources[name] = n.value
             if isinstance(n, ast.FunctionDef) and n.name.startswith("test_h2_"):  # each row's own broken text
                 sources["bt742"] = [a.value for a in ast.walk(n) if isinstance(a, ast.Assign)  # (GPT on eeed58f, F9)
                                     and [ast.unparse(x) for x in a.targets] == ["text"]]
-        for label, wanted in (("breakages", ("breakages/",)), ("MALFORMED", ("malformed/",)), ("bt742", ("bt742/",))):
+        for label, wanted in (("BREAKAGES", ("breakages/",)), ("MALFORMED", ("malformed/",)), ("bt742", ("bt742/",))):
             with self.subTest(label):
                 values = sources[label].values if isinstance(sources[label], ast.Dict) else sources[label]
                 self.assertTrue(values, label)
@@ -5298,7 +5296,7 @@ class Inventory(unittest.TestCase):
                               and any(x is bindings[0] for x in ast.walk(n.target if isinstance(n, ast.For)
                                                                          else n.targets[0])))
                 source = ast.unparse(holder.iter if isinstance(holder, ast.For) else holder.value)
-                self.assertRegex(source, r"^self\.(breakages\(\)\.items\(\)|MALFORMED\.items\(\)|MALFORMED\[\w+\])$")
+                self.assertRegex(source, r"^self\.(BREAKAGES\.items\(\)|MALFORMED\.items\(\)|MALFORMED\[\w+\])$")
 
     def test_an_unpacked_argument_is_refused_but_in_the_host_suites_exact_calls(self):
         for name, text in (("fx_unpacking.py", UNPACKING),):
