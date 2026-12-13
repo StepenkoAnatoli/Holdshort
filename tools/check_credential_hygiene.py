@@ -433,16 +433,19 @@ def git_system_file(env: dict) -> str | None:
 
 def git_normalized(path: str) -> str:
     """`path` as git_system_config() (config.c) leaves GIT_CONFIG_SYSTEM before git opens it: normalized in place by
-    normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, the POSIX build's
-    (`/` the only separator; the hook runs only there), on the bytes git is given (os.fsencode(), as the
-    environment and every open() take the string), not on characters. Repeated separators and `.` components
-    dropped, `x/..` taken out, lexically; a trailing separator kept, and one left where the last component was `.`
-    or `..` (`x/.` is `x/`, a directory). "" where nothing is left (`.`, `x/..`): git opens no such file. Where the
-    path climbs above its start (`../x`, `a/../../b`, `/..`), git's normalization fails and git ignores that,
-    opening what the copy left in its buffer: the path itself, or a part of it already rewritten in place, byte by
-    byte (`./x/../../b` is left as `x/x/../../b`, and `./é/../../b` as `é/` and then the last byte of `é`'s
-    two, `/../../b`). That is returned too, for the filesystem to resolve as git's open does; os.fsdecode() keeps
-    a byte that is no character (surrogateescape), so the name opened is the bytes git opens."""
+    normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, the POSIX build's (`/` the
+    only separator), on the bytes git is given (os.fsencode(), as the environment and every open() take the string), not
+    on characters. Git for Windows also takes `\\` as a separator and keeps a drive or UNC prefix (is_dir_sep(),
+    offset_1st_component()); this port does not. The hook runs on Windows too, under Git for Windows' bash, so a
+    GIT_CONFIG_SYSTEM spelled with either may be normalized there otherwise than git normalizes it; that has not been
+    run, as no CI job commits through the hook on Windows. Repeated separators and `.` components dropped, `x/..` taken
+    out, lexically; a trailing separator kept, and one left where the last component was `.` or `..` (`x/.` is `x/`, a
+    directory). "" where nothing is left (`.`, `x/..`): git opens no such file. Where the path climbs above its start
+    (`../x`, `a/../../b`, `/..`), git's normalization fails and git ignores that, opening what the copy left in its
+    buffer: the path itself, or a part of it already rewritten in place, byte by byte (`./x/../../b` is left as
+    `x/x/../../b`, and `./é/../../b` as `é/` and then the last byte of `é`'s two, `/../../b`). That is returned too, for
+    the filesystem to resolve as git's open does; os.fsdecode() keeps a byte that is no character (surrogateescape), so
+    the name opened is the bytes git opens."""
     raw = os.fsencode(path)
     buf = bytearray(raw) + b"\0"
     slash, dot, end = ord("/"), ord("."), 0
