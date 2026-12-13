@@ -123,7 +123,9 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        review of 51ce402, F1) a record git does not write (a key with no section, an empty
        key, a file or blob with no name) fails closed, in both listings, and no refusal shows
        what git printed, as a key or value can hold a credential. (GPT review of d8f143e, F1)
-       so does a command line or standard input with a name, where git writes none.
+       so does a command line or standard input with a name, where git writes none. (GPT review
+       of d8f143e, F2) a key git cuts at a NUL in a quoted subsection fails closed where the cut
+       key is not in git's key form, and is read as git lists it where it is.
   C38. (break test of 51ce402) a config file this user may not read is judged as git judges it:
        a global, XDG or GIT_CONFIG_GLOBAL file the commit links to one is skipped, as git skips
        it (it was refused); a system file behind a directory this user may not search, and an
@@ -1598,6 +1600,27 @@ class CredentialHygiene(unittest.TestCase):
                              [(f"file:{odd}", ".Sub Ject.name", "v1"), (f"file:{odd}", "..n", "v2"),
                               (f"file:{odd}", "a.b.c", "v3"), ("command line:", ".Sub.k", "c0"),
                               ("command line:", "sec.Mi d.name", "c1")])
+            # GPT review of d8f143e, F2: a NUL in a quoted subsection (a corrupt file) makes git print the key cut there.
+            # Where the cut key is not in git's key form it fails closed, stricter than git on purpose, and the refusal
+            # shows no value; where it is, it is read as git lists it.
+            for sub, listed, read in ((b"Ab\0c", b"s.Ab", None), (b"\0", b"s.", None), (b"1\0x", b"s.1", None),
+                                      (b"a\0b", b"s.a", "s.a")):
+                with self.subTest("a NUL in a quoted subsection", subsection=sub):
+                    cut = tmp / "cut-gitconfig"
+                    cut.write_bytes(b'[s "' + sub + b'"]\n\tk = ' + FAKE_PAT.encode() + b"\n")
+                    cut_env = {**env, "GIT_CONFIG_GLOBAL": str(cut)}
+                    git = subprocess.run(["git", "config", "--list", "--show-origin", "-z"], env=cut_env, cwd=tmp,
+                                         capture_output=True)
+                    self.assertEqual((git.returncode, git.stdout),
+                                     (0, b"file:" + os.fsencode(cut) + b"\0" + listed + b"\n" + FAKE_PAT.encode() + b"\0"),
+                                     git.stderr)
+                    if read is None:
+                        with self.assertRaises(cch.FailClosed) as said:
+                            cch.config_entries(cut_env, tmp)
+                        self.assertNotIn("A1b2C3d4E5", str(said.exception))
+                    else:
+                        self.assertEqual([(e.key, e.value) for e in cch.config_entries(cut_env, tmp)],
+                                         [(read, FAKE_PAT)])
             # GPT review of 51ce402, F1: each record is one git writes, or the answer fails closed; and a refusal
             # never shows what git printed, as a config key (`url.<url>.insteadOf`) or value can hold a credential
             tok = FAKE_PAT.encode()

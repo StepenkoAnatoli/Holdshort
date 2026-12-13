@@ -633,7 +633,10 @@ def _not_there(path: str) -> bool:
 # letter then letters, digits and `-`. What comes before is a section, lowercased (letters, digits, `-`), alone, or
 # a section, perhaps empty, then `.` and anything but LF and NUL: a subsection as written, or the rest of an old
 # `[section.sub]` form, lowercased. git prints an empty section before a subsection (`[ "Sub"]` is `.Sub.<name>`,
-# `-c .Sub.k=v` is `.Sub.k`), and never a key with nothing before its last `.`.
+# `-c .Sub.k=v` is `.Sub.k`), and never a key with nothing before its last `.`. A corrupt file can make git print
+# one that is none of these: a NUL in a quoted subsection cuts the key there (`[s "Ab<NUL>c"]` lists `s.Ab`, and
+# `[s "<NUL>"]` lists `s.`). Such a key fails closed, stricter than git on purpose; a cut key that is still in this
+# form (`[s "a<NUL>b"]` lists `s.a`) is read as git lists it.
 LISTED_KEY = re.compile(rb"(?:[a-z0-9-]+|[a-z0-9-]*\.[^\n\0]*)\.[a-z][a-z0-9-]*")
 _BUILTIN_SYSTEM: list[str] = []     # the path is fixed when git is built: a path is kept
 # git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno(),
