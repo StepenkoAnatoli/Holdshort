@@ -67,6 +67,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tokenize
 import traceback
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -2691,6 +2692,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
                 and _copied_tree(node, path, names, parents)):
             seen["production"].append(ast.get_source_segment(text, node))
             predict.append(("write", node.lineno, node.end_lineno, "*"))
+            predict.append(("copy-edit", node.lineno, node.end_lineno, None))  # the copy it edits (GPT on eeed58f, F3)
             continue  # edited production source in a copy of the host's own tree (pinned)
         got = wn.final(path)
         if got is not None and what in COPIES_INTO:  # into a directory, it lands under the source's own name: the
@@ -2722,7 +2724,8 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
             if written_suffix(name) == ".py":
                 literal = _literal(content, tree, _salt(text, tree)) if what == "write_text" else None
                 if literal is not None and literal[0] in judged:
-                    continue
+                    predict.append(("carrier", node.lineno, node.end_lineno, literal[0]))  # what it writes (GPT on
+                    continue  # eeed58f, F3: a carrier is bound to the write of its own path, and to that script)
                 accepted = False
                 out.append((node.lineno, f"{an(what)} of a .py file ({name}) whose content is no script the "
                                          f"inventory judges {note}"))
@@ -3771,6 +3774,7 @@ def _audit_caller(frame) -> list | None:
 
 
 def _audit_record(rec: dict):
+    rec["t"] = time.monotonic_ns()  # one clock for every process: writes ordered before a child's start (F3)
     rec["pid"], rec["proc"] = os.getpid(), _AUDIT["proc"]  # a process: its pid and its hook's own token (a pid
     rec["case"] = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if _AUDIT["child"] else _CASE[0]  # can be reused)
     os.write(_AUDIT["fd"], (json.dumps(rec, default=repr) + "\n").encode("utf-8"))
@@ -3867,6 +3871,8 @@ def _audit_event(event, args):
         rec["kind"] = kind
         if kind == "write":
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
+            if isinstance(args[k], (str, bytes, os.PathLike)):
+                rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
             if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
                 rec["source"] = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else None
         elif kind == "launch":
@@ -4060,7 +4066,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     patterns = {(rel, i): _template_pattern(t, root) for rel, p in preds.items() for i, t in enumerate(p["templates"])}
     texts: dict[tuple, str | None] = {}
     mains: dict[tuple, dict] = {}
-    launches: dict[tuple, list] = {}
+    popens: dict[tuple, dict] = {}  # (proc, pid, token): a subprocess.Popen record, the test's or another's
+    writes: dict[str, list] = {}  # a resolved destination: the write records landing there
     spawns: dict[tuple, dict] = {}  # (proc, pid, token): a child's start, or its failure
     shas: dict[str, str] = dict(head or {})
     kids: dict[int, list] = {}  # a parent's pid: its children's handshakes
@@ -4096,8 +4103,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                              r["text"])
         if ev in ("cpython.run_command", "cpython.run_file"):
             mains[(r.get("proc"), r["pid"])] = r
-        if ev == "subprocess.Popen" and r.get("kind") == "launch" and r.get("class") == "test":
-            launches.setdefault(tuple(r.get("argv") or []), []).append(r)
+        if ev == "subprocess.Popen" and r.get("kind") in ("launch", "elsewhere"):
+            popens[(r.get("proc"), r["pid"], r.get("spawn"))] = r
+        if r.get("kind") == "write" and r.get("resolved"):
+            writes.setdefault(r["resolved"], []).append(r)
+    by_child = {(s["pid"], s.get("child")): s for s in spawns.values() if s.get("ok")}
+    by_proc_child = {(s.get("proc"), s.get("child")): s for s in spawns.values() if s.get("ok")}
     matched: dict[str, list] = {}
 
     def templates(text: str | None) -> list:
@@ -4107,37 +4118,110 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             matched[text] = [(rel, i) for (rel, i), pat in patterns.items() if pat.fullmatch(text)]
         return matched[text]
 
-    copies: dict[str, bool] = {}
+    repo_texts: dict[str, str | None] = {}
 
-    def copy_of_repo(path: str) -> bool:
-        """A .py file outside the tree whose path ends with a repository file's path of at least two parts: a copy of
-        the code under test (a .py file a test writes is judged where it is written: a copytree of the host's own
-        tree, or a pinned PRODUCTION_COPY_WRITES write; any other is an error there and here)."""
-        if path not in copies:
-            parts = PurePosixPath(path.replace("\\", "/")).parts
-            copies[path] = path.endswith(".py") and any(
-                os.path.isfile(os.path.join(root, *parts[k:])) for k in range(1, len(parts) - 1))
-        return copies[path]
+    def same_test(a: dict, b: dict) -> bool:
+        return a.get("case", "-").split(" ")[0] == b.get("case", "-").split(" ")[0]
+
+    def copy_of_repo(path: str, text: str | None, r: dict) -> bool:
+        """A .py file outside the tree that is a copy of the code under test: its path ends with a repository file's
+        path of at least two parts, and its text is that file's, byte for byte, or the test that ran it wrote that very
+        path at a pinned PRODUCTION_COPY_WRITES line (an edited copy). A name alone is no copy (GPT on eeed58f, F3)."""
+        if not path.endswith(".py"):
+            return False
+        parts = PurePosixPath(path.replace("\\", "/")).parts
+        for k in range(1, len(parts) - 1):
+            original = os.path.join(root, *parts[k:])
+            if not os.path.isfile(original):
+                continue
+            if original not in repo_texts:
+                repo_texts[original] = _audit_text(original)
+            if text is not None and text == repo_texts[original]:
+                return True
+            for w in writes.get(os.path.realpath(path), []):
+                where = at(w) if same_test(w, r) else "another test"
+                if not isinstance(where, str) and any(predicted(rel, line, "copy-edit") for rel, line in where):
+                    return True
+        return False
+
+    def carriers(path: str, text: str | None, r: dict) -> list:
+        """The scripts a written .py file may be: the one the inventory judges at the last write of that resolved
+        path before the code ran (its "carrier" prediction), if its text is that script (GPT on eeed58f, F3: no
+        basename, no other path's script; the coordinator: a path rewritten after its judged write, or a child running
+        other content than the last judged write, is no carrier). The write may be another test's (a file a class's
+        tests share, written by the first that needs it)."""
+        out, found = [], writes.get(os.path.realpath(path), [])
+        if r.get("t") is not None:
+            before = [w for w in found if w.get("t") is not None and w["t"] < r["t"]]
+            found = [max(before, key=lambda w: w["t"])] if before else []
+        for w in found:
+            where = at(w)
+            for rel, line in ([] if isinstance(where, str) else where):
+                for code in predicted(rel, line, "carrier"):
+                    out += [(rel2, i) for rel2, i in templates(text)
+                            if rel2 == rel and preds[rel]["templates"][i]["code"] == code]
+        return sorted(set(out))
+
+    def launcher(main: dict) -> dict | None:
+        """The subprocess.Popen record that started this child, by process identity: the child's handshake names its
+        parent, whose spawn record names the child's pid and the launch's token. None when no launch did."""
+        for (ppid, pid), found in shakes.items():
+            if pid != main["pid"]:
+                continue
+            for x in found:
+                if x.get("proc") != main.get("proc"):
+                    continue
+                s = by_child.get((ppid, pid))
+                if s is not None and x.get("parent") in (None, s.get("proc")):
+                    return popens.get((s.get("proc"), s["pid"], s.get("spawn")))
+                # started by a repository program the code under test started without the hook (the keeper): the
+                # launch that started that program, whose token the child inherited
+                s = by_proc_child.get((x.get("parent"), ppid))
+                p = popens.get((s.get("proc"), s["pid"], s.get("spawn"))) if s else None
+                if p is not None and p.get("kind") == "elsewhere" and _repo_program(p, root, head_shas()):
+                    return p
+        return None
 
     def predicted(rel: str, line: int, kind: str) -> list:
         return [d for k, lo, hi, d in preds.get(rel, {}).get("lines", []) if k == kind and lo <= line <= hi]
 
-    def launched_as(main: dict, text: str | None) -> list | None:
-        """The scripts judged at the test launches that started this child (its command, its case first), that its
-        code is; None when no test launch started it."""
-        links = launches.get(tuple(main.get("argv") or []), [])
-        same = [x for x in links if x.get("case") == main.get("case")]
-        links = same or links
-        if not links:
-            return None
+    def launched_as(main: dict, text: str | None) -> list:
+        """The scripts judged at the one launch that started this child (by process identity, in the child's own case:
+        GPT on eeed58f, F3), that its code is: a -c script judged at that line; a carrier file the same test wrote at
+        that path (carriers()); for a launch by the code under test, a -c script judged at a launch of the case's own
+        host suite. No launch, or one of another case: none."""
+        x = launcher(main)
+        if x is None or x.get("case") != main.get("case"):
+            return []
         found = templates(text)
+        if x.get("kind") == "elsewhere" or x.get("class") != "test":
+            if x.get("kind") == "elsewhere":
+                own = next((rel for rel in preds if main.get("case", "").startswith(rel[:-3].replace("/", ".") + ".")),
+                           None)
+                tail = (main.get("argv") or [])[1:]  # the child's own command, after its interpreter
+                given = bool(tail) and any(  # handed on as it stands by a launch its own test case made (a
+                    y.get("class") == "test" and y.get("case") == main.get("case")  # program run with "-- <command>")
+                    and any(y["argv"][j:j + len(tail)] == tail for j in range(1, len(y.get("argv") or [])))
+                    for y in popens.values())
+                out = {(rel, i) for rel, i in found if rel == own and (given or any(
+                    k == "launch" and d and d[0] == "c" and d[1] == i for k, _, _, d in preds[rel]["lines"]))}
+                if main.get("event") == "cpython.run_file":  # a carrier its own test wrote, run by the code under test
+                    out |= set(carriers(main["main"], text, main))
+                return sorted(out)
+            where = at(x)
+            places = [] if isinstance(where, str) else where
+        else:
+            places = [(x["file"], x["line"])]
         out = []
-        for x in links:
-            for d in predicted(x["file"], x["line"], "launch"):
-                if d[0] == "c" and (x["file"], d[1]) in found:
-                    out.append((x["file"], d[1]))
-                elif d[0] == "py":
-                    out += found  # a carrier file: its text is some script the inventory judges
+        for rel, line in places:
+            for d in predicted(rel, line, "launch"):
+                if d[0] == "c" and (rel, d[1]) in found:
+                    out.append((rel, d[1]))
+                elif d[0] == "py" and main.get("event") == "cpython.run_file":
+                    out += carriers(main["main"], text, main)
+                elif d[0] == "judged":  # a script running the command it was given (sys.argv[k:], its launch checked
+                    out += (carriers(main["main"], text, main) if main.get("event") == "cpython.run_file" else
+                            [(rel2, i) for rel2, i in found if rel2 == rel])  # by launch_ok): bound the same way
         return sorted(set(out))
 
     def at(r: dict) -> list[tuple[str, int]] | str:
@@ -4148,10 +4232,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         text = texts.get((r.get("proc"), r["pid"], key))
         main = mains.get((r.get("proc"), r["pid"]))
         is_main = main is not None and key == (main["main"] if main["event"] == "cpython.run_file" else "<string>")
-        found = launched_as(main, text) if is_main else None
-        if found is None:
-            found = templates(text)
-        if not found and copy_of_repo(key):
+        found = launched_as(main, text) if is_main else carriers(key, text, r) if not key.startswith("<") else []
+        if not found and copy_of_repo(key, text, r):
             return []  # a copy of the code under test (a judged copytree; edited only by pinned writes)
         if not found:
             return f"code no script the inventory judges (at its launch) ran it ({r['file']}:{r['line']})"
@@ -4201,11 +4283,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if not ds:
                 return f"{place}: {what} of {r.get('module') or r.get('loaded')} at a line where the inventory " \
                        "accepts no import"
-            if r["event"] == "exec" and r.get("loaded_class") == "code" and copy_of_repo(r["loaded"]):
+            loaded_text = texts.get((r.get("proc"), r["pid"], r.get("loaded")))
+            if r["event"] == "exec" and r.get("loaded_class") == "code" and copy_of_repo(r["loaded"], loaded_text, r):
                 return None if "file" in ds else f"{place}: a copy of {r['loaded']} loaded where no file loader is " \
                                                  "judged"
             if r["event"] == "exec" and r.get("loaded_class") == "code":
-                if "file" not in ds or not templates(texts.get((r.get("proc"), r["pid"], r["loaded"]))):
+                if "file" not in ds or not carriers(r["loaded"], loaded_text, r):
                     return (f"{place}: a module loaded from {r['loaded']}, whose text is no script the inventory "
                             "judges at that line")
             elif r["event"] == "exec" and r.get("loaded_class") in ("repo", "test"):
@@ -4291,14 +4374,15 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     for r in mains.values():  # every child's main code, as it ran: a repository file, or a script the inventory judges
         main = r["main"]
         if r["event"] == "cpython.run_file" and ((main + os.sep).startswith(root.rstrip(os.sep) + os.sep)
-                                                 or copy_of_repo(main)):
+                                                 or copy_of_repo(main, r.get("text"), r)):
             continue  # the code under test's own file (or the harness's), or a copy of it
         text = _given(r["text"]) if r["event"] == "cpython.run_command" else r.get("text")
-        linked = launched_as(r, text)
-        if not (linked if linked is not None else templates(text)):
+        if not launched_as(r, text):
+            x = launcher(r)
             problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran {'-c ' if main == '<string>' else main}"
-                            f"{str(text)[:80]!r}: code no script the inventory judges"
-                            + (" at the launch that started it" if linked is not None else ""))
+                            f"{str(text)[:80]!r}: code no script the inventory judges at the launch that started it"
+                            + ("" if x is not None and x.get("case") == r.get("case") else
+                               " (no launch of its own case started it: GPT on eeed58f, F3)"))
     for r in audit:
         case = r.get("case", "-")
         test = case.split(" ")[0]

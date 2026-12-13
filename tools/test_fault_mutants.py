@@ -5616,6 +5616,68 @@ class Matcher(unittest.TestCase):
             self.assertTrue(any("whose child shows 0 hooked starts" in p for p in got), got)
             self.assertEqual(tool.audit_problems([launch, w["spawn"], child], preds, td)[0], [])  # control
 
+    def test_gpt_r36_f3_a_copy_is_its_original_bytes_not_its_name(self):
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("ORIGINAL = 1\n", encoding="utf-8")
+            copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+            for text, flagged in (("print('harmless')\n", True), ("ORIGINAL = 1\n", False)):  # the copy, control
+                main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=text)
+                got = load_tool().audit_problems([main], preds, td)[0]
+                self.assertEqual(any(copy in p for p in got), flagged, got)
+
+    def test_gpt_r36_f3_a_carrier_is_the_file_its_test_wrote(self):
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("write", 12, 12, ("child.py",)), ("carrier", 12, 12, "pass"),
+                                          ("launch", 14, 14, ("py", frozenset({"child.py"})))]
+        preds["tools/fy.py"] = {"lines": [], "templates": [
+            {"first": 30, "code": "print(2)", "coarse": True, "sentinels": [], "held": []}]}
+        preds["tools/fx.py"]["lines"] += [("write", 13, 13, ("child.py",)), ("write", 15, 15, ("child.py",)),
+                                          ("carrier", 15, 15, "print(2)")]
+        preds["tools/fx.py"]["templates"].append(
+            {"first": 40, "code": "print(2)", "coarse": True, "sentinels": [], "held": []})
+        a, b = "/t/a/child.py", "/t/b/child.py"
+        write = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": a,
+                 "resolved": a, "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None,
+                 "t": 1}
+        for path, text, flagged in ((b, "print(2)", True), (a, "pass", False)):  # another same-named file; control
+            launch = dict(w["launch"], line=14, argv=[PY, path])
+            main = dict(w["main"], event="cpython.run_file", main=path, argv=[PY, path], text=text, t=3)
+            got = self.problems(preds, [write, launch, w["spawn"], w["shake"], main])
+            self.assertEqual(any("a child ran" in p for p in got), flagged, got)
+        launch = dict(w["launch"], line=14, argv=[PY, a])
+        main = dict(w["main"], event="cpython.run_file", main=a, argv=[PY, a], text="pass", t=3)
+        rewritten = dict(write, line=13, t=2)  # the same path written again, at a line judging no script
+        later = dict(write, line=15, t=2)  # a later judged write of other content: the child ran the first's
+        after = dict(write, line=13, t=4)  # a write after the child started: not before it
+        for extra, flagged in ((rewritten, True), (later, True), (after, False)):
+            got = self.problems(preds, [write, extra, launch, w["spawn"], w["shake"], main])
+            self.assertEqual(any("a child ran" in p for p in got), flagged, (extra, got))
+
+    def test_gpt_r36_f3_a_child_is_tied_to_its_own_cases_launch(self):
+        preds, w = world()
+        other = dict(w["main"], pid=103, case="tools.fx.T.test_b")  # no launch of test_b started it
+        got = self.problems(preds, [*w.values(), other])
+        self.assertTrue(any("tools.fx.T.test_b" in p and "no launch of its own case" in p for p in got), got)
+        self.assertFalse([p for p in got if "test_a" in p], got)
+
+    def test_r36_f3_a_child_of_an_unhooked_repository_program_is_tied_to_that_programs_launch(self):
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tools").mkdir()
+            keeper = str(Path(td) / "tools" / "keeper.py")
+            Path(keeper).write_text("pass\n", encoding="utf-8")
+            launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper],
+                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), **{"class": "repo"})
+            shake = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) kept the parent's token, not its own
+            main = dict(w["main"], pid=102)
+            got = load_tool().audit_problems([launch, w["spawn"], shake, main], preds, td)[0]
+            self.assertEqual(got, [])
+            other = dict(main, text="print(3)\n", main="print(3)\n")  # a script no launch judges
+            got = load_tool().audit_problems([launch, w["spawn"], shake, other], preds, td)[0]
+            self.assertTrue(any("a child ran" in p for p in got), got)
+
     def test_gpt_r36_f2_a_module_entry_is_refused(self):
         preds, w = world()
         module = dict(w["main"], event="cpython.run_module", main="json.tool", text=None)
