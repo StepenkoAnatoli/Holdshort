@@ -1380,6 +1380,22 @@ function missing(name, fd, when) {
     ? { gone: true, text: `${name} is gone (another process removed it meanwhile)` }
     : { gone: false, text: `${name} was not at its path ${when}, but still has a directory entry` };
 }
+// a file this run wrote, held open, and has just removed from its path: that removes one name. Another process may have
+// given it a second name meanwhile (at the stats' path, say), which the removal leaves, so the file is said to be removed
+// again only when its descriptor shows it has no name left; with one, it still has a directory entry, and is to be
+// checked (GPT review of #193, round 28: R28-1; before, it was said to be removed again whatever names it still had). A
+// snapshot, as missing's
+function removed(name, fd) {
+  let links;
+  try {
+    links = fstatSync(fd).nlink;
+  } catch (e) {
+    return { gone: false, text: `${name} was removed from its path again, and whether it still exists could not be checked (${e?.code ?? 'error'})` };
+  }
+  return links === 0
+    ? { gone: true, text: `${name} was removed again` }
+    : { gone: false, text: `${name} was removed from its path again, but still has a directory entry` };
+}
 function undoAppend(fd, path, created, original, line) {
   const base = original ?? Buffer.alloc(0);
   // the most the file can hold is what it held with the whole line after it: one byte past that is another's
@@ -1432,15 +1448,19 @@ function appendLine(traceDir, line, read) {
 // opened, such as on a link put at the path that leads nowhere, and a write or close that failed, removed the path
 // whatever stood there). One another process put at the path is left as it is, one it removed is said to be gone, and
 // one that cannot be looked at is left and named. A path found empty, by the look or the removal, is said to be gone only
-// when the file written has no name left (missing; GPT review of #193, round 24: R24-1). Between that look and the
-// removal, a file put at the path is removed too (node:fs has no remove-only-if-it-is-this-one; the lock's limit). The same look decides a write that succeeded:
+// when the file written has no name left (missing; GPT review of #193, round 24: R24-1), and the part written, once this
+// run has removed it from its path, is said to be removed again only then too: another process may have given it a
+// second name, and then it still has a directory entry (removed; GPT review of #193, round 28: R28-1). Between that look
+// and the removal, a file put at the path is removed too (node:fs has no remove-only-if-it-is-this-one; the lock's
+// limit). The same look decides a write that succeeded:
 // it stands only if the path's own entry is the file written when it is looked at, and otherwise it fails as above, the
 // file left as it is or said to be gone (GPT review of #193, round 21: R21-1; the look was not read on success, so a
 // decision or Outcome file removed, replaced or not looked at after its write was recorded all the same). The look is
 // made once: a file removed or replaced after it, as its ledger line is appended, is recorded all the same, as after any
 // later change to the trace (sixth break test of #193: H1; the README said it was recorded only while its path named it).
 // unchanged says what this run did not change. check says what the lead is to check where the file written was not
-// found at its path as this run's: unsure where its path could not be looked at, or it still has a directory entry;
+// found at its path as this run's: unsure where its path could not be looked at, or it still has a directory entry (at
+// its path or, once removed from it, elsewhere: R28-1);
 // replaced where another file stands at its path; gone where it has no name left. A decision or Outcome file asks for
 // itself to be checked where it may stand elsewhere, and for nothing more (KEEP_FILE). rate's copy asks for the stats
 // too, as it may stand at their path (GPT review of #193, round 27: R27-1; before, a copy replaced or gone asked for no
@@ -1502,7 +1522,9 @@ function writeNew(name, path, text, unchanged, check = KEEP_FILE) {
       }
       throw new RouterError(4, `${head}; the part written could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`);
     }
-    throw new RouterError(4, `${head}; the part written was removed again, so ${unchanged}`);
+    // removed from its path: the part written is removed again only if it has no name left (R28-1)
+    const r = removed('the part written', on);
+    throw new RouterError(4, r.gone ? `${head}; ${r.text}, so ${unchanged}` : `${head}; ${r.text}, and ${unchanged}${asked(check.unsure)}`);
   } finally {
     if (failedBefore) shut(fd);
     if (held !== null) shut(held);
@@ -1519,7 +1541,8 @@ function writeNew(name, path, text, unchanged, check = KEEP_FILE) {
 // #193: R23-2; GPT review of #193, round 24: R24-2, and round 25: R25-1; before, a copy found at its own path again was
 // taken to show the rename had not taken effect, though another process could have moved it back from the stats' path).
 // A copy that no longer stands at its own path is left as it is; one that does is removed, as before. A path found empty
-// is said to be gone only when the copy has no name left (missing: R24-1)
+// is said to be gone only when the copy has no name left (missing: R24-1), and a copy removed from its own path to be
+// removed again only then too (removed: R28-1)
 function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
@@ -1586,7 +1609,9 @@ function replaceWhole(path, text) {
         throw new RouterError(4, m.gone ? `${outcome}, and ${m.text}: check ${name} before the next run`
           : `${outcome}, and ${m.text}, so it was not removed: check them before the next run`);
       }
-      throw new RouterError(4, `${outcome}, and ${copy} was removed again: check ${name} before the next run`);
+      // removed from its own path: the copy is removed again only if it has no name left (R28-1)
+      const r = removed(copy, held);
+      throw new RouterError(4, `${outcome}, and ${r.text}: check ${r.gone ? name : 'them'} before the next run`);
     }
   } finally {
     shut(held);
@@ -1605,7 +1630,9 @@ function replaceWhole(path, text) {
 // is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
 // who removes it only if no whole line of the ledger records it. Whatever the append left, the file is looked at first:
 // one another process removed is said to be gone, one it put at the path is left as it is and not named for removal, and
-// one whose path cannot be looked at is left, to be checked (sixth break test of #193: H2)
+// one whose path cannot be looked at is left, to be checked (sixth break test of #193: H2). A file this run removed is
+// said to be removed again only when it then has no name left; one another process gave a second name meanwhile still
+// has a directory entry, to be checked (removed; GPT review of #193, round 28: R28-1)
 function writeRecorded(name, path, text, traceDir, line, read) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1650,7 +1677,9 @@ function writeRecorded(name, path, text, traceDir, line, read) {
       }
       throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
     }
-    throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);
+    // removed from its path: the file is removed again only if it has no name left (R28-1)
+    const r = removed(name, held);
+    throw new RouterError(4, r.gone ? `${failed}; ${r.text}, so nothing is recorded` : `${failed}; ${r.text}, and nothing is recorded: check it before the next run`);
   } finally {
     shut(held);
   }

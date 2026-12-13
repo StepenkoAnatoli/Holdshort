@@ -166,7 +166,11 @@ as another's, left as it is and not named for removal. A path found empty, by th
 nothing stood there then: the file is said to be gone only when the descriptor held on it shows it has no name left in
 any folder. One that still has a name is said to still have a directory entry, without saying how it came to have it
 (its folder moved and put back, or a second link made and the first removed), is not removed, and is left to be checked
-before the next run. The same look decides a write that succeeded: a decision or
+before the next run. A file this run did remove from its path (after a failed write, a failed append, or a failed rename
+of the copy) is said to be removed again only when that descriptor then shows it has no name left: another process may
+have given it a second name meanwhile (the copy at the stats' path, say), which the removal leaves. Then it is said to
+still have a directory entry, or, if its link count cannot be read, that whether it still exists could not be checked,
+and it is left to be checked before the next run (for the copy, with the stats). The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before

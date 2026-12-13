@@ -3075,9 +3075,11 @@ test('GPT review of #193, round 25 (R25-1): after every failed rename qualificat
       () => (orig, from, to) => { orig(from, to); orig(to, from); armed = true; throw fsError('EIO'); },
       { lstatSync: (orig) => (q, ...rest) => { if (armed && String(q).endsWith('qualification-stats.json')) { armed = false; throw fsError('EIO'); } return orig(q, ...rest); } },
       removed(notKnown('whether qualification-stats.json is the copy this run wrote could not be checked (EIO)')), () => null],
+    // the copy, linked at the stats, still has that name once this run removes its own path: it is said to, and both are
+    // to be checked (GPT review of #193, round 28: R28-1; before, it was said to be removed again)
     ['the rename did not take effect, and another process linked the copy at the stats', 'r25-3', false,
       (stats) => (orig, from) => { FS.rmSync(stats); FS.linkSync(from, stats); throw fsError('EIO'); }, {},
-      removed(', but qualification-stats.json is the copy this run wrote'), () => wrote],
+      `cannot replace qualification-stats.json (EIO), but qualification-stats.json is the copy this run wrote, and ${tmpName} was removed from its path again, but still has a directory entry: check them before the next run`, () => wrote],
     ['the rename did not take effect (the control)', 'r25-4', false,
       () => () => { throw fsError('EIO'); }, {},
       removed(notKnown('qualification-stats.json is not the copy this run wrote')), (before) => before],
@@ -3255,6 +3257,8 @@ test('GPT review of #193, round 27 (R27-1): a failed write of qualification-stat
   let unlinks = 0;
   let armed = false;
   let wrote = null;
+  // another process's removal in a case's act, which the count of this run's removals below leaves out
+  const removeAsAnother = FS.unlinkSync;
   // each case: through the copy's 'wx' descriptor the write writes, then act runs (as another process would) and the
   // write reports ENOSPC; atUnlink, where given, runs at this run's removal of the part written, before it
   for (const [what, id, act, atUnlink, message, copyNow, statsNow] of [
@@ -3267,7 +3271,7 @@ test('GPT review of #193, round 27 (R27-1): a failed write of qualification-stat
       `${head}; whether ${tmpName} is still the file this run created could not be checked (EIO), so it is left as it is and ${notThisRun}: check them before the next run`,
       () => wrote, (before) => before],
     ['the copy removed', 'r27-3',
-      ({ copy }) => { FS.rmSync(copy); }, null,
+      ({ copy }) => { removeAsAnother(copy); }, null,
       `${head}; it is gone (another process removed it meanwhile), so ${notThisRun}: check qualification-stats.json before the next run`,
       () => null, (before) => before],
     ['the copy moved over the stats as the part written is to be removed', 'r27-4',
@@ -3295,21 +3299,147 @@ test('GPT review of #193, round 27 (R27-1): a failed write of qualification-stat
         throw fsError('ENOSPC');
       } }),
       lstatSync: (orig) => (q, ...rest) => { if (armed && String(q) === copy) { armed = false; throw fsError('EIO'); } return orig(q, ...rest); },
+      // every removal of the copy's path is counted, whether or not the case acts at it, so a removal the case does not
+      // name fails it (GPT review of #193, round 28: R28-2; before, only those of the cases that act at it were counted)
       unlinkSync: (orig) => (q, ...rest) => {
-        if (atUnlink === null || String(q) !== copy) return orig(q, ...rest);
+        if (String(q) !== copy) return orig(q, ...rest);
         unlinks += 1;
-        atUnlink(files, orig);
+        if (atUnlink !== null) atUnlink(files, orig);
         return orig(q, ...rest);
       }
     };
     const open = fds();
     assert.throws(() => withFs(hooks, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })), { code: 4, message }, what);
-    assert.ok(hits === 1 && !armed && unlinks === (atUnlink === null ? 0 : 1), `${what}: the write, the look and the removal were reached as the case says`);
+    assert.ok(hits === 1 && !armed && unlinks === (atUnlink === null ? 0 : 1), `${what}: the write, the look and the removal were reached as the case says, and the copy's path was removed only where the case names it`);
     assert.ok(!wrote.equals(before), `${what}: the copy is not the stats as they were, so the two can be told apart`);
     const copyWant = copyNow();
     assert.ok(copyWant === null ? !existsSync(copy) : readFileSync(copy).equals(copyWant), `${what}: the copy's path holds what the case put there`);
     assert.ok(readFileSync(stats).equals(statsNow(before)), `${what}: the stats hold what the case put there`);
     assert.ok(!existsSync(join(t, 'route.lock')), `${what}: the lock released`);
+    assert.equal(fds(), open, `${what}: no descriptor is left open`);
+  }
+});
+// GPT review of #193, round 28, R28-1, reproduced at 769e00a: a file this run wrote and then removed from its path, after
+// a failed write, a failed rename or a failed append, was said to be removed again, though another process could have
+// given it a second name meanwhile, which the removal leaves: rate's copy at the stats' path (GPT's counterexample), or a
+// decision file elsewhere. The stats were said not to be replaced by this run with no check asked, and the decision file
+// was said to leave nothing recorded, while it stood under its second name. Now its link count, read through the
+// descriptor held on it after the removal, decides: with no name left it is removed again, as before (the write-whole
+// test and the round-5 test); with one, it still has a directory entry; a count that cannot be read is said so; and in
+// both the lead is asked to check
+test('GPT review of #193, round 28 (R28-1): a file this run removed from its path after a failure is said to be removed again only when it has no name left', () => {
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const fds = openFds;
+  const statsTrace = (id) => {
+    const t = tmp();
+    run(req({ taskId: `${id}-0` }), { traceDir: t });
+    rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+    run(req({ taskId: `${id}-1` }), { traceDir: t });
+    return { t, at: join(t, tmpName), stats: join(t, 'qualification-stats.json'), second: join(t, 'second-name') };
+  };
+  const decisionTrace = (id) => {
+    const t = tmp();
+    run(req({ taskId: `${id}-0` }), { traceDir: t });
+    return { t, at: join(t, 'decisions', `${id}-1.json`), stats: null, second: join(t, 'second-name') };
+  };
+  const rated = (t) => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+  const decided = (id) => (t) => run(req({ taskId: id }), { traceDir: t });
+  const notThisRun = 'qualification-stats.json was not replaced by this run';
+  const linked = 'was removed from its path again, but still has a directory entry';
+  const unread = 'was removed from its path again, and whether it still exists could not be checked (EIO)';
+  let hits = 0;
+  let unlinks = 0;
+  let armed = false;
+  let wrote = null;
+  // the file written, given a second name as another process would: at the stats' path (put there by a rename, as
+  // another process replaces a file whole), or beside it
+  const secondName = (f, orig = FS.renameSync) => {
+    wrote = readFileSync(f.at);
+    if (f.stats === null) { FS.linkSync(f.at, f.second); return; }
+    FS.linkSync(f.at, f.second);
+    orig(f.second, f.stats);
+  };
+  // the link count's read through a descriptor on the file fails (EIO) once this run has removed its path: armed below
+  const unreadCount = (orig) => (fd, ...rest) => {
+    if (armed) { armed = false; throw fsError('EIO'); }
+    return orig(fd, ...rest);
+  };
+  // the write through the file's 'wx' descriptor writes, then act runs, then it reports ENOSPC; more hooks on that
+  // descriptor go in the same onFds, which keeps the descriptors it hooks
+  const failedWrite = (f, act, more = {}) => onFds(f.at, (flags) => flags === 'wx', { writeFileSync: (orig) => (fd, ...rest) => {
+    orig(fd, ...rest);
+    hits += 1;
+    act(f);
+    throw fsError('ENOSPC');
+  }, ...more });
+  // the rename of the copy reports EXDEV after act runs
+  const failedRename = (f, act) => ({ renameSync: (orig) => (from, ...rest) => {
+    if (String(from) !== f.at) return orig(from, ...rest);
+    hits += 1;
+    act(f, orig);
+    throw fsError('EXDEV');
+  } });
+  // the append reports ENOSPC before it writes (the ledger is then restored), after act runs
+  const failedAppend = (f, act) => ({ appendFileSync: () => () => { hits += 1; act(f); throw fsError('ENOSPC'); } });
+  // the read-only descriptor held on the file written (writeNew's), for the count's read after a rename or an append
+  const countUnread = (f) => onFds(f.at, (flags) => flags === READ_ONLY, { fstatSync: unreadCount });
+  const none = () => {};
+  for (const [what, id, make, operation, hooks, arm, message, secondHolds] of [
+    ['GPT\'s counterexample: the copy given a second name at the stats\' path as its write fails', 'r28-1', statsTrace, rated,
+      (f) => failedWrite(f, (g) => secondName(g)), false,
+      `cannot write ${tmpName} (ENOSPC); the part written ${linked}, and ${notThisRun}: check them before the next run`, true],
+    ['the copy\'s link count cannot be read once its write failed and its path was removed', 'r28-2', statsTrace, rated,
+      (f) => failedWrite(f, none, { fstatSync: unreadCount }), true,
+      `cannot write ${tmpName} (ENOSPC); the part written ${unread}, and ${notThisRun}: check them before the next run`, false],
+    ['the copy given a second name at the stats\' path as its rename fails', 'r28-3', statsTrace, rated,
+      (f) => failedRename(f, (g, orig) => secondName(g, orig)), false,
+      `cannot replace qualification-stats.json (EXDEV), but qualification-stats.json is the copy this run wrote, and ${tmpName} ${linked}: check them before the next run`, true],
+    ['the copy\'s link count cannot be read once its rename failed and its path was removed', 'r28-4', statsTrace, rated,
+      (f) => ({ ...failedRename(f, none), ...countUnread(f) }), true,
+      `cannot replace qualification-stats.json (EXDEV), and whether the rename took effect is not known: qualification-stats.json is not the copy this run wrote, and ${tmpName} ${unread}: check them before the next run`, false],
+    ['a decision file given a second name as its write fails', 'r28-5', decisionTrace, decided('r28-5'),
+      (f) => failedWrite(f, (g) => secondName(g)), false,
+      `cannot write decision file r28-5-1.json (ENOSPC); the part written ${linked}, and nothing is recorded: check it before the next run`, true],
+    ['a decision file given a second name as its ledger line\'s append fails', 'r28-6', decisionTrace, decided('r28-6'),
+      (f) => failedAppend(f, (g) => secondName(g)), false,
+      `cannot append to ledger.jsonl (ENOSPC); decision file r28-6-1.json ${linked}, and nothing is recorded: check it before the next run`, true],
+    ['a decision file\'s link count cannot be read once its append failed and its path was removed', 'r28-7', decisionTrace, decided('r28-7'),
+      (f) => ({ ...failedAppend(f, none), ...countUnread(f) }), true,
+      `cannot append to ledger.jsonl (ENOSPC); decision file r28-7-1.json ${unread}, and nothing is recorded: check it before the next run`, false]
+  ]) {
+    const f = make(id);
+    const statsBefore = f.stats === null ? null : readFileSync(f.stats);
+    const ledgerBefore = readFileSync(join(f.t, 'ledger.jsonl'));
+    hits = 0;
+    unlinks = 0;
+    armed = false;
+    wrote = null;
+    const own = hooks(f);
+    const all = {
+      ...own,
+      // this run's removal of the file's path, counted; the link count's read is armed after it, where the case says
+      unlinkSync: (orig) => (q, ...rest) => {
+        if (String(q) !== f.at) return orig(q, ...rest);
+        unlinks += 1;
+        const r = orig(q, ...rest);
+        armed = arm;
+        return r;
+      }
+    };
+    const open = fds();
+    assert.throws(() => withFs(all, () => operation(f.t)), { code: 4, message }, what);
+    assert.ok(hits === 1 && unlinks === 1 && !armed, `${what}: the failure, this run's removal of the path and the armed read were each reached once`);
+    assert.ok(!existsSync(f.at), `${what}: the path this run removed holds nothing`);
+    if (secondHolds) {
+      const second = f.stats ?? f.second;
+      assert.ok(wrote !== null && readFileSync(second).equals(wrote), `${what}: the second name holds the file this run wrote`);
+      if (f.stats !== null) assert.ok(!wrote.equals(statsBefore), `${what}: the copy is not the stats as they were, so the two can be told apart`);
+    } else {
+      assert.ok(!existsSync(f.second), `${what}: no second name was made`);
+      if (f.stats !== null) assert.ok(readFileSync(f.stats).equals(statsBefore), `${what}: the stats are as they were`);
+    }
+    assert.ok(readFileSync(join(f.t, 'ledger.jsonl')).equals(ledgerBefore), `${what}: the ledger is as it was`);
+    assert.ok(!existsSync(join(f.t, 'route.lock')), `${what}: the lock released`);
     assert.equal(fds(), open, `${what}: no descriptor is left open`);
   }
 });
