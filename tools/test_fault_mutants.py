@@ -3584,7 +3584,9 @@ class T(unittest.TestCase):
 
 FORWARDING = '''
 import builtins
+import os
 import unittest
+from pathlib import Path
 from unittest import mock
 
 
@@ -3613,6 +3615,48 @@ class T(unittest.TestCase):
             fromlist.append("x")
             return real(name, globals_, locals_, fromlist, level)  # EXPECT
         with mock.patch.object(builtins, "__import__", appending):  # site fx/appending act
+            pass
+
+    def test_gpt_r36_an_alias_of_a_forwarded_list_changed(self):
+        real = builtins.__import__
+
+        def aliasing(name, globals_=None, locals_=None, fromlist=(), level=0):
+            items = fromlist
+            items.append("extra")
+            return real(name, globals_, locals_, fromlist, level)  # EXPECT
+        with mock.patch.object(builtins, "__import__", aliasing):  # site fx/aliasing act
+            pass
+
+    def test_r36_an_unchanged_alias_is_still_no_recognized_wrapper(self):
+        real = builtins.__import__
+
+        def kept(name, globals_=None, locals_=None, fromlist=(), level=0):
+            items = fromlist
+            return real(name, globals_, locals_, fromlist, level)  # EXPECT
+        with mock.patch.object(builtins, "__import__", kept):  # site fx/kept act
+            pass
+
+    def test_r36_a_guard_then_the_forwarding_control(self):  # q15's shape
+        real = builtins.__import__
+
+        def guarded(name, globals_=None, locals_=None, fromlist=(), level=0):
+            """A guard, then the forwarding."""
+            if name == "fx_never" and (globals_ or {}).get("__name__") == "fx":
+                raise ImportError("No module named 'fx_never'")  # no-act: never raised here
+            return real(name, globals_, locals_, fromlist, level)
+        with mock.patch.object(builtins, "__import__", guarded):  # site fx/guarded act
+            pass
+
+    def test_r36_a_supervisor_substitution_control(self):  # #187's h7 shape: not an import replacement, out of F8
+        orig = os.path.realpath
+
+        def supervise(path):
+            try:
+                Path("policy.json").write_text("{}")  # no-act: the substitution's own setup
+                return orig(path)
+            finally:
+                Path("policy.json").unlink(missing_ok=True)  # no-act: its restore
+        with mock.patch.object(os.path, "realpath", supervise):  # site fx/supervise act
             pass
 
     def test_gpt_the_same_name_elsewhere(self):

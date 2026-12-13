@@ -2843,8 +2843,8 @@ def _reach(tree: ast.AST, names: Names):
 def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, parents: dict[int, ast.AST]) -> bool:
     """call is fn's forwarding to the function it replaces: <real>(<fn's positional parameters, in order>), no
     keyword, <real> a name bound once, by a plain assignment, to target (builtins.__import__ ...), no parameter of fn
-    rebound in it (GPT on 660c1df, F7), and no parameter's contents changed in place (_changed_in_place: GPT on
-    5a84be7, F6)."""
+    rebound in it (GPT on 660c1df, F7), no parameter's contents changed in place (_changed_in_place: GPT on
+    5a84be7, F6), and fn's body exactly a recognized wrapper (_exact_wrapper: GPT on eeed58f, F8)."""
     a = fn.args
     params = [x.arg for x in a.posonlyargs + a.args]
     if a.vararg or a.kwonlyargs or a.kwarg or call.keywords:
@@ -2854,13 +2854,58 @@ def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, pa
     if any(isinstance(n, ast.Name) and n.id in params and isinstance(n.ctx, (ast.Store, ast.Del))
            for n in ast.walk(fn)):
         return False
-    if _changed_in_place(fn, params, call, names):
+    if _changed_in_place(fn, params, call, names) or not _exact_wrapper(fn, call, names):
         return False
     if not isinstance(call.func, ast.Name):
         return False
     bound = names.chain_bindings(call.func, call.func.id)
     stmt = parents.get(id(bound[0])) if len(bound) == 1 else None
     return isinstance(stmt, ast.Assign) and stmt.targets == [bound[0]] and names.resolve(stmt.value) == target
+
+
+GUARD_READERS = frozenset({"get"})  # the only methods a guard's test may call: reads
+
+
+def _exact_wrapper(fn: ast.FunctionDef, forward: ast.Call, names: Names) -> bool:
+    """fn's body is exactly: an optional docstring; then guards, each `if <test>: raise <exception>` with no else,
+    whose test only reads (names, constants, comparisons, and/or/not, subscripts and attributes read, and calls of
+    GUARD_READERS methods or of the readers that cannot change anything: len, isinstance ...); then the one statement
+    `return <forward>`. Anything else (an alias of a parameter, a call that may change one, a loop, a second
+    statement) is no recognized wrapper, whatever it does (GPT on eeed58f, F8: items = fromlist; items.append(...)).
+    q15's no_fcntl_here is the host suites' one: a guard raising ImportError, then the forwarding return."""
+    body = list(fn.body)
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(
+            body[0].value.value, str):
+        body = body[1:]
+    if not body or not (isinstance(body[-1], ast.Return) and body[-1].value is forward):
+        return False
+
+    def reads_only(e: ast.AST) -> bool:
+        for n in ast.walk(e):
+            if isinstance(n, ast.Call):
+                f = n.func
+                if not ((isinstance(f, ast.Attribute) and f.attr in GUARD_READERS)
+                        or (names.resolve(f) or "") in NAMESPACE_READERS | {"isinstance"}):
+                    return False
+            elif isinstance(n, (ast.NamedExpr, ast.Lambda, ast.Await, ast.Yield, ast.YieldFrom)) or isinstance(
+                    getattr(n, "ctx", None), (ast.Store, ast.Del)):
+                return False
+        return True
+    def raised(e: ast.AST | None) -> bool:  # a builtin exception, or one built from read-only arguments
+        if isinstance(e, ast.Call):
+            if e.keywords or not all(reads_only(a) for a in e.args):
+                return False
+            e = e.func
+        if e is None:
+            return True
+        meaning = names.resolve(e) or ""
+        kind = getattr(builtins, meaning, None)
+        return isinstance(kind, type) and issubclass(kind, BaseException)
+    for s in body[:-1]:
+        if not (isinstance(s, ast.If) and not s.orelse and len(s.body) == 1 and isinstance(s.body[0], ast.Raise)
+                and s.body[0].cause is None and reads_only(s.test) and raised(s.body[0].exc)):
+            return False
+    return True
 
 
 MUTATING = frozenset({"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "popitem",
