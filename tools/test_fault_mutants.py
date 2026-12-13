@@ -5263,6 +5263,29 @@ class Inventory(unittest.TestCase):
         self.assertEqual(FM.b_row_problems(whole, {"w.T.t": ["fx/a"]}, {("w.T.t", ""): ("fx/a",)}, {}), [])
         self.assertEqual(len(FM.b_row_problems(whole, {"w.T.t": []}, {("w.T.t", ""): ("fx/a",)}, {})), 1)
 
+    def test_a_pin_names_exactly_one_full_case(self):
+        """A B_ROWS or CONTROL_CASES pin names exactly one case: a label two cases share (one message at two call
+        sites) is an error, a full pin (the levels with their call chains) names its own case, every row is checked
+        by its own case, and a case pinned both as a fault row and a control is an error (GPT on 5a84be7, F8)."""
+        FM = load_tool()
+        # GPT's two rows of one message at two call sites; the second never ran its fault
+        a = "m.T.t" + FM.case_level([("tools/x.py", 3)], "one", {})
+        b = "m.T.t" + FM.case_level([("tools/x.py", 4)], "one", {})
+        two = {"m.T.t": {"outcome": "pass"}, a: {"outcome": "pass"}, b: {"outcome": "pass"}}
+        both = {a: ["fx/setup", "fx/fault-one"], b: ["fx/setup"]}
+        label = {("m.T.t", FM.case_label(a)): ("fx/fault-one",)}
+        self.assertTrue(any("pin naming 2 cases" in p for p in FM.b_row_problems(two, both, label, {})))
+        full = {("m.T.t", a[len("m.T.t"):]): ("fx/fault-one",), ("m.T.t", b[len("m.T.t"):]): ("fx/fault-one",)}
+        self.assertEqual(FM.b_row_problems(two, both, full, {}),
+                         [f"B_ROW\t{b}\tthis row did not execute its own declared acts ['fx/fault-one']"])
+        fixed = {a: ["fx/setup", "fx/fault-one"], b: ["fx/setup", "fx/fault-one"]}
+        self.assertEqual(FM.b_row_problems(two, fixed, full, {}), [])
+        control = {("m.T.t", b[len("m.T.t"):]): "an input"}
+        self.assertTrue(any("both as a fault row" in p for p in FM.b_row_problems(two, fixed, full, control)))
+        self.assertTrue(any("pin naming 2 cases" in p for p in FM.uncovered_cases(
+            two, {a: ["fx/fault-one"], b: []}, {("m.T.t", FM.case_label(a)): "an input"})))
+        self.assertEqual(FM.uncovered_cases(two, {a: ["fx/fault-one"], b: []}, {("m.T.t", b[len("m.T.t"):]): "x"}), [])
+
     def test_every_line_of_an_act_block_records_its_act(self):
         """A row's own act on an act block's inner or last line is recorded for the case that runs it (GPT on
         660c1df, F8: the old-brief_route rows never showed theirs)."""

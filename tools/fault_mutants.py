@@ -4743,6 +4743,39 @@ def case_label(case: str) -> str:
     return " / ".join(out)
 
 
+def _pin_keys(cases: list[str]) -> set[tuple[str, str]]:
+    """Every key a pin can name a case by: its test and its case_label(), or its full levels."""
+    out = set()
+    for c in cases:
+        test = c.split(" ")[0]
+        out |= {(test, case_label(c) if " @" in c else ""), (test, c[len(test):])}
+    return out
+
+
+def pinned_cases(cases: list[str], pins, what: str) -> tuple[dict[str, tuple], list[str]]:
+    """({case: the pin naming it}, problems): a pin (test, levels) names the cases of its test whose case_label() is
+    levels, or whose own levels, call chains included, are levels exactly (case[len(test):]: a full pin). It must
+    name exactly one: a label that two cases share (one message at two call sites) names neither, and is an error
+    (pin each by its full levels); a case two pins name is an error too (GPT on 5a84be7, F8)."""
+    by_label: dict[tuple, list[str]] = {}
+    for c in cases:
+        test = c.split(" ")[0]
+        by_label.setdefault((test, case_label(c) if " @" in c else ""), []).append(c)
+        if " @" in c:
+            by_label.setdefault((test, c[len(test):]), []).append(c)
+    out, problems = {}, []
+    for key in sorted(pins):
+        named = sorted(set(by_label.get(key, [])))
+        if len(named) > 1:
+            problems.append(f"{what}\t{key[0]}\ta pin naming {len(named)} cases ({key[1][:80]}): pin each by its full "
+                            "levels (GPT on 5a84be7, F8)")
+        elif named:
+            if named[0] in out:
+                problems.append(f"{what}\t{named[0]}\tnamed by two pins")
+            out[named[0]] = key
+    return out, problems
+
+
 def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | None = None) -> list[str]:
     """The problems of the control rule: in a test where at least one subTest case executed an act, a subTest case
     that executed none (a leaf: one that opened no subTest of its own; skipped cases aside) and is not pinned in pins;
@@ -4751,22 +4784,16 @@ def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | No
     for case, r in results.items():
         if " @" in case and r.get("outcome") != "skip":
             by_test.setdefault(case.split(" ")[0], []).append(case)
-    problems, used = [], set()
+    named, problems = pinned_cases([c for cs in by_test.values() for c in cs], pins, "UNCOVERED")
     for test, cases in sorted(by_test.items()):
         leaves = [c for c in cases if not any(o != c and o.startswith(c + " @") for o in cases)]
         if not any(hits.get(c) for c in leaves):
             continue
         for c in sorted(leaves):
-            if hits.get(c):
-                continue
-            key = (test, case_label(c))
-            if key in pins:
-                used.add(key)
-            else:
+            if not hits.get(c) and c not in named:
                 problems.append(f"UNCOVERED\t{c}\tno act ran in this case; another case of the test ran one")
-    exist = {(c.split(" ")[0], case_label(c)) for cs in by_test.values() for c in cs}
-    for key in sorted(set(pins) - used - exist):  # a control is also a fault table's row with no applying act
-        if traced is None or key[0] in traced:  # (b_row_problems): stale only when it names no case at all
+    for key in sorted(set(pins) - _pin_keys([c for cs in by_test.values() for c in cs])):  # a control is also a
+        if traced is None or key[0] in traced:  # fault table's row with no applying act: stale only naming no case
             problems.append(f"UNCOVERED\tstale control pin {key!r}: no such case")
     return problems
 
@@ -4980,20 +5007,16 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
     for case, r in results.items():
         if r.get("outcome") != "skip":
             by_test.setdefault(case.split(" ")[0], []).append(case)
-    labels = {case: (case.split(" ")[0], case_label(case) if " @" in case else "") for cases in by_test.values()
-              for case in cases}
-    found = {}
-    for case, key in labels.items():
-        found.setdefault(key, case)
-    problems = []
-    for key, acts in sorted(rows.items()):
-        if traced is not None and key[0] not in traced:
-            continue
-        case = found.get(key)
-        if case is None:
+    every = [c for cases in by_test.values() for c in cases]
+    b_named, problems = pinned_cases(every, rows, "B_ROW")
+    c_named, _ = pinned_cases(every, controls, "B_ROW")  # (its own problems: uncovered_cases())
+    for case in sorted(set(b_named) & set(c_named)):
+        problems.append(f"B_ROW\t{case}\tpinned both as a fault row (B_ROWS) and as a control (CONTROL_CASES)")
+    for key in sorted(set(rows) - _pin_keys(every)):
+        if traced is None or key[0] in traced:
             problems.append(f"B_ROW\tstale B_ROWS pin {key!r}: no such case")
-            continue
-        missing = sorted(set(acts) - set(hits.get(case, [])))
+    for case, key in sorted(b_named.items()):  # every row, by its own case
+        missing = sorted(set(rows[key]) - set(hits.get(case, [])))
         if missing:
             problems.append(f"B_ROW\t{case}\tthis row did not execute its own declared acts {missing}")
     declared = {t for t, _ in rows}
@@ -5001,7 +5024,7 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
         leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
         if test in declared:
             for c in leaves or [test]:
-                if labels[c] not in rows and labels[c] not in controls:
+                if c not in b_named and c not in c_named:
                     problems.append(f"B_ROW\t{c}\ta row of a fault table neither in B_ROWS nor in CONTROL_CASES")
             continue
         if len(leaves) > 1 and any(hits.get(c) for c in leaves):  # rows that run acts: a fault table, declared row
