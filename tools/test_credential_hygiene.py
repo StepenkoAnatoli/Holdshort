@@ -87,14 +87,19 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        listing not recognized, a key git would not print, git's unread-file words with an exit
        other than 128, an older git that cannot name an empty file), and only a path is kept for
        the next call. git's own words, and the keys it prints, are matched against the git that
-       runs the tests.
+       runs the tests. (GPT review of bfd0080, F1) git's message shows a control byte as `?` and
+       is cut at GIT_MESSAGE_MAX bytes: a name with a `?`, or a message that long, is asked of git
+       var and taken only as git shows it there and normal; an older git fails CLOSED. How git
+       shows a name, and where it cuts, are matched against the git that runs the tests.
   C32. (the class of GPT's F3 on 25a0222) the legacy custody folder that cannot be looked up
        (a link loop on the way) fails CLOSED, with an explicit --secrets-dir elsewhere too;
        os.path.lexists() took it for no folder.
   C33. (GPT review of fe30970, F1) the system config file is looked up in the commit wherever
        git reads it, whatever the machine's copy holds: through a link into the checkout, where
        the working tree's file is empty or not there and the commit's is malformed, the commit
-       is refused; a well-formed one is read in the commit.
+       is refused; a well-formed one is read in the commit. (GPT review of bfd0080, F1) the same
+       with a carriage return, a control byte or a `?` in the file's path; an older git fails
+       CLOSED there.
   C34. (GPT review of fe30970, F2) a home .gitconfig the commit links to `plain.txt/` or
        `plain.txt/.`, with plain.txt a file, is not there to git (ENOTDIR): the commit is not
        refused for what plain.txt holds. A link to plain.txt itself is read, and refused. The
@@ -107,9 +112,14 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C35. (GPT review of a0790ed, F2) git_normalized() is git's normalize_path_copy(): for each
        value, relative and absolute, the path git names where it cannot read the system file,
        climbing paths (which git leaves as its buffer holds them) included. (GPT review of
-       8d198f8, F1) compared as bytes, with UTF-8 characters and bytes that are none.
+       8d198f8, F1) compared as bytes, with UTF-8 characters and bytes that are none. (GPT review
+       of bfd0080, F2) git's message is compared as git shows a name; and where the port names a
+       file, a file made there is read by git, which names it as it is (-z), control bytes too.
   C36. (GPT review of 8d198f8, F1, same class) a config file whose name is no UTF-8 is shown
        escaped where the output is strict UTF-8, not a traceback; a malformed one is refused.
+  C37. (GPT review of bfd0080, same class as F1) config_entries() reads git's -z listing: a
+       value holding a newline is one entry (it read as more, here a helper no file sets), and
+       a key whose subsection holds `=` is whole; a valueless key is left out, as before.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -1041,7 +1051,25 @@ class CredentialHygiene(unittest.TestCase):
                      ("not there", [unread(gone, b"No such file or directory")], str(gone)),
                      ("below a file", [unread(there / "gitconfig", b"Not a directory")], str(there / "gitconfig")),
                      ("no entries, named by git var", [nothing, answer(0, os.fsencode(other) + b"\n")], str(other))]
+            # GPT review of bfd0080, F1: git's message shows each control byte as `?` and is cut at 4095 bytes,
+            # so a name with a `?` in it, or a message at that length, is asked of git var; an older git fails closed
+            older = answer(129, err=b"usage: git var (-l | <variable>)\n")
+            cr = os.fsencode(tmp / "et\rc" / "gitconfig")
+            shown = cch.git_shown(cr)
+            long = os.fsencode(tmp)     # a name git's message cuts, in components a filesystem takes
+            while len(long) < cch.GIT_MESSAGE_MAX - 40:
+                long += b"/" + b"x" * min(200, cch.GIT_MESSAGE_MAX - 41 - len(long))
+            cut = (b"fatal: unable to read config file '" + long + b"': No such file or directory")[:cch.GIT_MESSAGE_MAX - 1]
+            self.assertEqual(shown.count(b"?"), 1)
+            self.assertNotEqual(cut[-1:], b"y", "the message is cut in git's words")
+            found.append(("a message cut at git's length, named by git var", [answer(128, err=cut + b"\n"),
+                                                                               answer(0, long + b"\n")],
+                          os.fsdecode(long)))
             if sys.platform != "win32":
+                found += [("a control byte, named by git var", [unread(os.fsdecode(shown), b"No such file or directory"),
+                                                                 answer(0, cr + b"\n")], os.fsdecode(cr)),
+                          ("a `?`, named by git var", [unread(os.fsdecode(shown), b"No such file or directory"),
+                                                        answer(0, shown + b"\n")], os.fsdecode(shown))]
                 os.symlink(tmp / "nowhere", tmp / "dangling")
                 found.append(("a link that leads nowhere", [unread(tmp / "dangling", b"No such file or directory")],
                               str(tmp / "dangling")))
@@ -1076,7 +1104,26 @@ class CredentialHygiene(unittest.TestCase):
                        ("no entries, git var ends no line", [nothing, answer(0, os.fsencode(other) + b"x")]),
                        ("no entries, git var names a relative path",
                         [nothing, answer(0, os.fsencode(os.path.relpath(other)) + b"\n")]),
-                       ("no entries, git var names nothing", [nothing, answer(0, b"\n")])]
+                       ("no entries, git var names nothing", [nothing, answer(0, b"\n")]),
+                       # GPT review of bfd0080, F1: a name git's message may not show as it is
+                       ("a control byte, an older git", [unread(os.fsdecode(shown), b"No such file"), older]),
+                       ("a `?`, an older git", [unread(os.fsdecode(shown), b"No such file"), older]),
+                       ("a message cut at git's length, an older git", [answer(128, err=cut + b"\n"), older]),
+                       ("a control byte, git var names another file",
+                        [unread(os.fsdecode(shown), b"No such file"), answer(0, os.fsencode(gone) + b"\n")]),
+                       ("a control byte, git var names a path that is not normal",
+                        [unread(os.fsdecode(cch.git_shown(cr.replace(b"/gitconfig", b"/../gitconfig"))), b"No such file"),
+                         answer(0, cr.replace(b"/gitconfig", b"/../gitconfig") + b"\n")]),
+                       ("a control byte, git var names a path with a repeated /",
+                        [unread(os.fsdecode(cch.git_shown(cr.replace(b"/gitconfig", b"//gitconfig"))), b"No such file"),
+                         answer(0, cr.replace(b"/gitconfig", b"//gitconfig") + b"\n")]),
+                       ("a control byte, git var fails", [unread(os.fsdecode(shown), b"No such file"),
+                                                          answer(128, err=b"fatal: bad config line 1 in file x\n")]),
+                       ("a control byte, git var names a relative path",
+                        [unread(os.fsdecode(shown), b"No such file"), answer(0, b"et\rc/gitconfig\n")]),
+                       ("a message cut in the name", [answer(128, err=(
+                           b"fatal: unable to read config file '" + long + b"x" * 100 + b"': No such file or directory"
+                       )[:cch.GIT_MESSAGE_MAX - 1] + b"\n")])]
             for label, answers, expected in found:
                 with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
                         mock.patch.object(cch.subprocess, "run", side_effect=answers) as run:
@@ -1089,6 +1136,14 @@ class CredentialHygiene(unittest.TestCase):
                     if len(answers) == 2:
                         self.assertEqual(run.call_args.args[0], ["git", "var", "GIT_CONFIG_SYSTEM"])
                         self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
+            if sys.platform != "win32":
+                there_cr = os.fsencode(there).replace(b"present", b"pre\rsent")
+                Path(os.fsdecode(there_cr)).write_text("[a]\n\tb = c\n", encoding="utf-8")
+                refused.append(("a control byte, named by git var, there",
+                                [unread(os.fsdecode(cch.git_shown(there_cr)), b"Permission denied"),
+                                 answer(0, there_cr + b"\n")]))
+            else:
+                refused = [r for r in refused if "a control byte" not in r[0] and "`?`" not in r[0]]
             for label, answers in refused:
                 with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []) as kept, \
                         mock.patch.object(cch.subprocess, "run", side_effect=answers * 2) as run:
@@ -1114,6 +1169,24 @@ class CredentialHygiene(unittest.TestCase):
             said = cch.UNREAD_CONFIG.match(real.stderr)
             self.assertIsNotNone(said, real.stderr)
             self.assertEqual(Path(os.fsdecode(said.group(1))), gone)
+            # GPT review of bfd0080, F1: and the name in it as git shows it (each control byte but TAB and LF as `?`),
+            # in a message git cuts at GIT_MESSAGE_MAX bytes, its LF included
+            if sys.platform != "win32":
+                odd = os.fsencode(tmp) + bytes(range(1, 32)) + b"\x7f?\x80\xc3\xa9\xff/gitconfig"
+                for name, whole in ((odd, True), (os.fsencode(tmp) + (b"/" + b"y" * 200) * 21, False)):
+                    with self.subTest("git's message", whole=whole):
+                        real = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes",
+                                               "-z"], env={**os.environ, "GIT_CONFIG_SYSTEM": os.fsdecode(name),
+                                                           "LC_ALL": "C"}, capture_output=True, timeout=60)
+                        self.assertEqual(real.returncode, 128, real.stdout)
+                        if whole:
+                            said = cch.UNREAD_CONFIG.match(real.stderr)
+                            self.assertIsNotNone(said, real.stderr)
+                            self.assertEqual(said.group(1), cch.git_shown(name))
+                            self.assertLess(len(real.stderr), cch.GIT_MESSAGE_MAX)
+                        else:
+                            self.assertEqual(len(real.stderr), cch.GIT_MESSAGE_MAX, real.stderr[-80:])
+                            self.assertTrue(real.stderr.endswith(b"\n"))
             # and the keys as git prints them: sections and names lowercased, a subsection as written, no value
             keys = tmp / "keys"
             keys.write_text('[Core]\n\tBare\n[Remote "Up.Stream x"]\n\tURL-2 = a\n[old.Style]\n\tk = multi\\nline\n',
@@ -1157,17 +1230,19 @@ class CredentialHygiene(unittest.TestCase):
         where the machine's copy held entries. Through a link into the checkout, where the working tree's file is
         empty or not there and the commit's is malformed, the commit's file was never read. Real git answers, as a
         git built with that file answers: only git config --system and git var are given it, as GIT_CONFIG_SYSTEM,
-        which builtin_system_config() otherwise clears."""
+        which builtin_system_config() otherwise clears. GPT review of bfd0080, F1: where the file is not there, git
+        names it only in its message, which shows a control byte as `?`, so a path holding a carriage return was
+        kept as another path and the commit's file was never read. git var names it as it is (git 2.42 and later);
+        an older git fails closed."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
-            checkout, tree, etc, home = tmp / "checkout", tmp / "tree", tmp / "etc", tmp / "home"
-            for d in (tree, etc, home):
+            checkout, tree, home = tmp / "checkout", tmp / "tree", tmp / "home"
+            for d in (tree, home):
                 d.mkdir()
             environ = {"PATH": os.environ.get("PATH", ""), "HOME": str(home)}
             subprocess.run(["git", "init", "-q", str(checkout)], env=environ, check=True)
-            builtin = etc / "gitconfig"
-            os.symlink(checkout / "sys.cfg", builtin)
             real_run = subprocess.run
+            builtin = Path()
 
             def built_with(args, *more, **kwargs):
                 if args[1:3] == ["var", "GIT_CONFIG_SYSTEM"] or "--system" in args:
@@ -1175,29 +1250,38 @@ class CredentialHygiene(unittest.TestCase):
                 return real_run(args, *more, **kwargs)
 
             older = real_run(["git", "var", "GIT_CONFIG_SYSTEM"], capture_output=True, timeout=60,
-                             env={**environ, "GIT_CONFIG_SYSTEM": str(builtin), "LC_ALL": "C"}).returncode == 129
+                             env={**environ, "GIT_CONFIG_SYSTEM": str(tmp / "none"), "LC_ALL": "C"}).returncode == 129
 
             def committed():
                 with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
                         mock.patch.object(cch.subprocess, "run", side_effect=built_with):
                     return cch.committed_git_config(tree, checkout)
 
-            for working in ("empty", "not there"):
-                with self.subTest(working=working):
-                    if working == "empty":
-                        (checkout / "sys.cfg").write_text("", encoding="utf-8")
-                    elif (checkout / "sys.cfg").exists():
-                        (checkout / "sys.cfg").unlink()
-                    (tree / "sys.cfg").write_text("[unclosed\n", encoding="utf-8")
-                    with self.assertRaises(cch.FailClosed) as refused:
-                        committed()
-                    if working == "empty" and older:
-                        self.assertIn("git 2.42", str(refused.exception))
-                        continue
-                    self.assertIn("cannot be read as git config", str(refused.exception))
-                    self.assertIn(str(builtin), str(refused.exception))
-                    (tree / "sys.cfg").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
-                    self.assertEqual([r for r in committed() if "in the commit" in r], [f"{builtin} in the commit"])
+            for etc in ("etc", "et\rc", "et\x01c", "et?c"):
+                (tmp / etc).mkdir()
+                builtin = tmp / etc / "gitconfig"
+                os.symlink(checkout / "sys.cfg", builtin)
+                for working in ("empty", "not there"):
+                    with self.subTest(etc=etc, working=working):
+                        if working == "empty":
+                            (checkout / "sys.cfg").write_text("", encoding="utf-8")
+                        elif (checkout / "sys.cfg").exists():
+                            (checkout / "sys.cfg").unlink()
+                        (tree / "sys.cfg").write_text("[unclosed\n", encoding="utf-8")
+                        with self.assertRaises(cch.FailClosed) as refused:
+                            committed()
+                        if older and (working == "empty" or etc != "etc"):
+                            # an empty file, or a name git's message may not show as it is: this git cannot name it
+                            self.assertIn("git 2.42", str(refused.exception))
+                            (tree / "sys.cfg").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                            with self.assertRaises(cch.FailClosed):
+                                committed()
+                            continue
+                        self.assertIn("cannot be read as git config", str(refused.exception))
+                        self.assertIn(str(builtin), str(refused.exception))
+                        (tree / "sys.cfg").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                        self.assertEqual([r for r in committed() if "in the commit" in r],
+                                         [f"{builtin} in the commit"])
 
     # C34 ------------------------------------------------------------------
     @unittest.skipIf(sys.platform == "win32", "the links are POSIX links")
@@ -1327,7 +1411,10 @@ class CredentialHygiene(unittest.TestCase):
         opens what is left in its buffer; that is checked too. GPT review of 8d198f8, F1: the buffer holds bytes, so
         a multibyte character copied there leaves its tail where it stood; values with UTF-8 characters, and bytes
         that are none (os.fsdecode()'s surrogates), are compared as the bytes git names, where the normalization
-        fails and where such a byte is kept by one that succeeds."""
+        fails and where such a byte is kept by one that succeeds. GPT review of bfd0080, F2: git's message shows each
+        control byte as `?`, so it names a path only as git shows it; it is compared so (cch.git_shown()). Where the
+        port names a file, a config file is made there and git must read it: `--show-origin -z` names what git
+        opened as it is, so that is compared byte for byte, control bytes included."""
         corpus = ["x/.", "x/..", ".", "..", "../x", "a/../../b", "./x/../../b", "//x//y", "x//y", "/x/../..", "/..",
                   "/../x", "/", "//", "///x", "a//b/./", "x/./y/../z/", ".x", "..x", "x/...", "./.", "a/./../b",
                   "a/b/c/../../..", "a/b/c/../../../..", "./x/./y/../../..", "x/../../y/./z", "././a/b/../../../c",
@@ -1337,22 +1424,58 @@ class CredentialHygiene(unittest.TestCase):
                   "./😀/../../b", "././é/日/../../../b", "é/..", "é/./日本/", "é/../x", "./.é/../../b", "./é./../../b",
                   "./x/é/../../../b", "/é/../..", "/./é/../../b", "a/./é/../../../ü", "./\udcff/../../b",
                   "./\udcc3/../../b", "\udcff/..", "./a\udca9b/../../c", "./é\udcff/../../z",
-                  "\udcff/x/../b", "./\udcff/./b/", "a\udca9b/c/..", "./é\udcff/.", "\udcc3/", "é/\udca9/x/.."]
+                  "\udcff/x/../b", "./\udcff/./b/", "a\udca9b/c/..", "./é\udcff/.", "\udcc3/", "é/\udca9/x/..",
+                  "./\r/../../b", "a\rb/../c", "\x01/x/..", "./\x7f/./b", "./x\x1b/../../y", "\t/..", "./\n/../../b",
+                  "?/x/../b", "./a?b/../../c", "\x1f\r/x/../../../b", "a\x01/./b\r/", "./\r", "\x01/./c", "a/\x7f",
+                  "x/../\n\r", "./\x1f?/../../y", "\x02\x03/\x04/../\x05", "./\t\x1b/..//\x7f\x10"]
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
+
+            def git_reads(cwd, raw):
+                return subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
+                                      cwd=cwd, capture_output=True, timeout=60,
+                                      env={"PATH": os.environ["PATH"], "HOME": str(tmp), "LC_ALL": "C",
+                                           "GIT_CONFIG_SYSTEM": raw})
+
+            n = 0
             for value in corpus:
-                for raw in (value, value if value.startswith("/") else f"{tmp}/{value}"):
+                n += 1
+                # each case in its own directory, deep enough that a path climbing from it stays in it
+                root = tmp / f"case-{n}"
+                cwd = root / "a" / "b" / "c" / "d"
+                cwd.mkdir(parents=True)
+                for raw in (value, value if value.startswith("/") else f"{cwd}/{value}"):
                     with self.subTest(raw=raw):
-                        git = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "-z"], cwd=tmp,
-                                             capture_output=True, timeout=60,
-                                             env={"PATH": os.environ["PATH"], "HOME": str(tmp), "LC_ALL": "C",
-                                                  "GIT_CONFIG_SYSTEM": raw})
-                        # git names the path it opened: in its last words, or, for a directory, in its warning
+                        port = os.fsencode(cch.git_normalized(raw))
+                        git = git_reads(cwd, raw)
+                        # nothing there: git names the path it opened, as it shows a name, in its last words, or,
+                        # for a directory, in its warning
                         named = (re.search(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", git.stderr, re.S)
                                  or re.match(rb"warning: unable to access '(.*?)': [^\n]*\n", git.stderr))
                         self.assertEqual(git.returncode, 128, git.stdout)
                         self.assertIsNotNone(named, git.stderr)
-                        self.assertEqual(os.fsencode(cch.git_normalized(raw)), named.group(1))
+                        self.assertEqual(cch.git_shown(port), named.group(1))
+                        # a file where the port names one: git reads it, and names it as it is
+                        parts = port.split(b"/")
+                        where = os.path.normpath(os.path.join(os.fsencode(cwd), port)) if port else b""
+                        if (not port or parts[-1] in (b"", b".", b"..")
+                                or not where.startswith(os.fsencode(root) + b"/")):
+                            continue
+                        made = os.fsencode(cwd) + b"/" if not port.startswith(b"/") else b""
+                        try:
+                            for part in parts[:-1]:
+                                made += part + b"/"
+                                if part not in (b"", b".", b"..") and not os.path.isdir(made):
+                                    os.mkdir(made)
+                            with open(made + parts[-1], "wb") as f:
+                                f.write(b"[c35]\n\tk = v\n")
+                        except OSError as e:     # APFS takes no name that is not UTF-8
+                            self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                            continue
+                        git = git_reads(cwd, raw)
+                        self.assertEqual((git.returncode, git.stdout), (0, b"file:" + port + b"\0c35.k\nv\0"),
+                                         git.stderr)
+                        os.unlink(made + parts[-1])
 
 
     # C36 ------------------------------------------------------------------
@@ -1389,6 +1512,36 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
                     self.assertIn("\\udcff.cfg in the commit", done.stdout if expected == 0 else done.stderr)
                     self.assertNotIn("Traceback", done.stderr)
+
+    # C37 ------------------------------------------------------------------
+    def test_c37_config_entries_are_read_as_git_writes_them(self):
+        """GPT review of bfd0080, the class of F1 (git's output for people taken as data): config_entries() read
+        `git config --list --show-origin` line by line. A value holding a newline read as more entries, here a
+        `credential.helper=manager` that no file sets, and a key whose subsection holds `=` was cut there. It
+        reads git's -z listing, each entry as it is; a key with no value is left out, as before."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            cfg = tmp / "gitconfig"
+            cfg.write_text('[credential]\n\thelper = store\\nfile:/x\\tcredential.helper=manager\n'
+                           '[credential "https://h/a=b"]\n\thelper = osxkeychain\n'
+                           '[credential]\n\tuseHttpPath\n', encoding="utf-8")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": str(cfg), "GIT_CEILING_DIRECTORIES": str(tmp.parent)}
+            entries = cch.config_entries(env, tmp)
+            self.assertEqual([(e.origin, e.key, e.value) for e in entries],
+                             [(f"file:{cfg}", "credential.helper", "store\nfile:/x\tcredential.helper=manager"),
+                              (f"file:{cfg}", "credential.https://h/a=b.helper", "osxkeychain")])
+            self.assertEqual(cch.helper_chain("https://example.com", entries),
+                             ["store\nfile:/x\tcredential.helper=manager"])
+            for label, out in (("no NUL at the end", b"file:x\0a.b\nc"), ("an origin with no entry", b"file:x\0"),
+                               ("an entry with no origin", b"file:x\0a.b\nc\0d.e\nf\0\0"),
+                               ("an empty entry", b"file:x\0\0"), ("an origin git does not name", b"files:x\0a.b\nc\0"),
+                               ("an origin with no type", b"x\0a.b\nc\0")):
+                with self.subTest(label), mock.patch.object(cch.subprocess, "run",
+                                                            return_value=subprocess.CompletedProcess(["git"], 0, out, b"")):
+                    with self.assertRaises(cch.FailClosed):
+                        cch.config_entries(env, tmp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

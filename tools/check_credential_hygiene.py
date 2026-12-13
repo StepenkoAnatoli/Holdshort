@@ -25,7 +25,7 @@ Classes (each a real observed state on this machine, 2026-10-12):
   * stale-git-credential — a stored `git:<url>` target whose effective credential-helper
     chain for <url> contains no OS-store helper (`manager`, i.e. Git Credential
     Manager, which owns `git:` targets): git will never read that entry again. The
-    helper chain is computed from `git config --list --show-origin` in file order with
+    helper chain is computed from `git config --list --show-origin -z` in file order with
     gitcredentials(7) reset semantics (an empty `helper` value clears the accumulated
     list) — the same rule `gh auth setup-git` relies on.
   * stale-hosts-entry — a hosts.yml host with no stored `gh:` token and no inline
@@ -89,7 +89,9 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     or a link that leads nowhere) is not read, as git and gh do not read it. Every git config
     file git reads in CHECKOUT (the global, XDG and system files as git chooses them,
     GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built with, at the
-    path git names for it whatever the machine's copy holds, empty or not there included; the
+    path git names for it whatever the machine's copy holds, empty or not there included (where
+    git's message may not show that name as it is, `git var` names it, or the check fails
+    closed); the
     repository's own config, from its git and common directories as git names them, read
     whatever the names hold; a CHECKOUT git finds no repository in fails closed) and every file
     their include.path and includeIf.*.path entries name, followed as git follows them, is
@@ -495,9 +497,10 @@ def builtin_system_config(env: dict) -> str | None:
     as well (a link from it into the checkout leads to what the commit holds there). None only where git reads no
     such file from `env`: GIT_CONFIG_SYSTEM names the file instead (git_config_files() has it), or
     GIT_CONFIG_NOSYSTEM is true. The path is asked of git, never guessed, and apart from what is there:
-    `git config --system --list` names the file as the origin of its entries, or names it where it cannot read
-    it (_system_config_listed()); a file there with no entries is named by `git var GIT_CONFIG_SYSTEM`
-    (_system_config_var(): git 2.42 and later). Any other answer fails closed: a file there that git cannot read
+    `git config --system --list` names the file as the origin of its entries (_system_config_listed(), the name
+    as it is), or, where it cannot read it, in its message, where a name may not be shown as it is
+    (_system_config_unread(): then `git var GIT_CONFIG_SYSTEM` names it, git 2.42 and later); a file there with
+    no entries is named by git var (_system_config_var(): git 2.42 and later). Any other answer fails closed: a file there that git cannot read
     (unreadable, malformed, a directory), an answer this check does not recognize, a file an older git cannot
     name. Only a path is kept for the next call, as git names it (a string: nothing dropped from it); a failure
     is asked again."""
@@ -515,12 +518,43 @@ def builtin_system_config(env: dict) -> str | None:
             path = _system_config_var(quiet)
         else:
             unread = UNREAD_CONFIG.match(proc.stderr) if proc.returncode == 128 else None
-            if unread is None or not _not_there(os.fsdecode(unread.group(1))):
+            path = _system_config_unread(unread.group(1), proc.stderr, quiet) if unread is not None else None
+            if path is None or not _not_there(path):
                 raise FailClosed(f"git cannot list its system config file (exit {proc.returncode}): "
                                  f"{decode(proc.stderr)[:200]}")
-            path = os.fsdecode(unread.group(1))
         _BUILTIN_SYSTEM.append(path)
     return _BUILTIN_SYSTEM[0]
+
+
+def git_shown(text: bytes) -> bytes:
+    """`text` as git shows it in a message (usage.c vreportf(), the same from git 2.34 to now): each control byte
+    (0x00-0x1F and 0x7F) but TAB and LF shown as `?`. Bytes 0x80 and above are shown as they are."""
+    return bytes(b if b >= 0x20 and b != 0x7F or b in (0x09, 0x0A) else 0x3F for b in text)
+
+
+def _system_config_unread(named: bytes, message: bytes, quiet: dict) -> str:
+    """The system config file git could not read, which git's message names as git shows a name (git_shown()), in
+    a message cut at GIT_MESSAGE_MAX bytes. Where the name holds no `?` and the message is shorter, the name is the
+    one git opened, byte for byte. Otherwise it may not be (a `?` may stand for a control byte, or the name may be
+    cut): the name is asked of `git var GIT_CONFIG_SYSTEM` (git 2.42 and later), which prints it as it is. That
+    name is taken only where git shows it as its message did and it is already normal, an absolute path with no
+    `.` or `..` component and no repeated `/`. git var normalizes the name a second time, which leaves a normal
+    one as it is, so that is the name git opened. An older git cannot name the file: that fails closed, with what
+    to do."""
+    if b"?" not in named and len(message) < GIT_MESSAGE_MAX:
+        return os.fsdecode(named)
+    path = _git_var_system(quiet)
+    if path is None:
+        raise FailClosed(f"git names its system config file only as {decode(named)!r} where it cannot read it: a "
+                         "`?` there may stand for another byte (git shows each control byte as `?`), or the name "
+                         "may be cut, and this git cannot name it otherwise (`git var GIT_CONFIG_SYSTEM` needs git "
+                         "2.42 or later). Set GIT_CONFIG_SYSTEM to that file's path, or use git 2.42 or later")
+    parts = path.split(b"/")
+    if git_shown(path) != named or not path.startswith(b"/") or b"" in parts[1:-1] \
+            or any(p in (b".", b"..") for p in parts):
+        raise FailClosed(f"git var names {decode(path)!r} as its system config file, which is not the name git "
+                         f"could not read ({decode(named)!r} as git shows it), or not a normal path")
+    return os.fsdecode(path)
 
 
 def _ask_git(args: list[str], env: dict) -> subprocess.CompletedProcess:
@@ -550,20 +584,31 @@ def _system_config_var(quiet: dict) -> str:
     (GIT_CONFIG_GLOBAL is the null device): what is asked is the system file's path. An older git cannot name
     the file, so whether the commit changes what is read there cannot be told: that fails closed, with what to
     do. A path that is not there is not the file git just read: that fails closed too."""
-    proc = _ask_git(["var", "GIT_CONFIG_SYSTEM"], {**quiet, "GIT_CONFIG_GLOBAL": os.devnull})
-    if proc.returncode == 129 and proc.stderr.startswith(b"usage: git var"):
+    path = _git_var_system(quiet)
+    if path is None:
         raise FailClosed("git's system config file holds no entries, and this git cannot name it (`git var "
                          "GIT_CONFIG_SYSTEM` needs git 2.42 or later): whether the commit changes what git reads "
                          "there cannot be told. Set GIT_CONFIG_SYSTEM to that file's path, remove the empty file, "
                          "or use git 2.42 or later")
-    path = proc.stdout[:-1]
-    if proc.returncode != 0 or not proc.stdout.endswith(b"\n") or not os.path.isabs(os.fsdecode(path)):
-        raise FailClosed(f"git cannot name its system config file (git var exit {proc.returncode}): "
-                         f"{decode(proc.stdout + proc.stderr)[:200]!r}")
     if _not_there(os.fsdecode(path)):
         raise FailClosed(f"git var names {decode(path)!r} as its system config file, but nothing is there, "
                          "where git has just read that file")
     return os.fsdecode(path)
+
+
+def _git_var_system(quiet: dict) -> bytes | None:
+    """The system config file's path as `git var GIT_CONFIG_SYSTEM` prints it (git 2.42 and later): the bytes git
+    printed, its own line ending off, nothing else. None where git is older and has no such variable. No global
+    config is read for it (GIT_CONFIG_GLOBAL is the null device): what is asked is the system file's path. Any
+    other answer, or a path that is not absolute, fails closed."""
+    proc = _ask_git(["var", "GIT_CONFIG_SYSTEM"], {**quiet, "GIT_CONFIG_GLOBAL": os.devnull})
+    if proc.returncode == 129 and proc.stderr.startswith(b"usage: git var"):
+        return None
+    path = proc.stdout[:-1]
+    if proc.returncode != 0 or not proc.stdout.endswith(b"\n") or not os.path.isabs(os.fsdecode(path)):
+        raise FailClosed(f"git cannot name its system config file (git var exit {proc.returncode}): "
+                         f"{decode(proc.stdout + proc.stderr)[:200]!r}")
+    return path
 
 
 def _not_there(path: str) -> bool:
@@ -582,8 +627,12 @@ def _not_there(path: str) -> bool:
 LISTED_KEY = re.compile(rb"[a-z0-9.-]+(?:\.[^\n\0]*)?\.[a-z][a-z0-9-]*")
 _BUILTIN_SYSTEM: list[str] = []     # the path is fixed when git is built: a path is kept
 # git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno(),
-# exit 128)
+# exit 128); the name in it as git shows it (git_shown())
 UNREAD_CONFIG = re.compile(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", re.S)
+# the most git writes of one message, its LF included (usage.c vreportf(): msg[4096], cut at 4095 bytes)
+GIT_MESSAGE_MAX = 4096
+# the origins `git config --show-origin` names (config.c, the same from git 2.34 to now), each then `:`
+CONFIG_ORIGINS = (b"blob", b"file", b"standard input", b"submodule-blob", b"command line")
 
 
 def repository_path(checkout: Path, env: dict, option: str) -> str:
@@ -620,23 +669,31 @@ def repository_config_files(checkout: Path, env: dict) -> list[str]:
 
 def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]:
     """All git config entries in file order (`--show-origin`), for chain computation, as git
-    reads them in `checkout` (default: the working directory)."""
+    reads them in `checkout` (default: the working directory). Read as git writes them with -z
+    (`<origin>` NUL `<key>` [LF `<value>`] NUL), each as it is: without -z a value holding a
+    newline reads as more entries, and a key whose subsection holds `=` is cut there. A key
+    with no value (`[credential] helper`, no `=`) is no value and is left out, as before.
+    An answer that is not in that form, or names an origin git does not name, fails closed."""
     where = ["-C", str(checkout)] if checkout is not None else []
     try:
-        proc = subprocess.run(["git", *where, "config", "--list", "--show-origin"], env=env,
+        proc = subprocess.run(["git", *where, "config", "--list", "--show-origin", "-z"], env=env,
                               capture_output=True, timeout=60)
     except OSError as e:
         raise FailClosed(f"git config could not run ({e})") from e
     if proc.returncode != 0:
         raise FailClosed(f"git config --list failed (exit {proc.returncode}): "
                          f"{decode(proc.stderr)[:200]}")
+    fields = proc.stdout.split(b"\0")
+    origins, entries = fields[0:-1:2], fields[1:-1:2]
+    if fields[-1] or len(origins) != len(entries) or not all(entries) or not all(
+            o.partition(b":")[1] and o.partition(b":")[0] in CONFIG_ORIGINS for o in origins):
+        raise FailClosed(f"git config --list -z printed what this check does not recognize: "
+                         f"{proc.stdout[:200]!r}")
     out: list[ConfigEntry] = []
-    for line in decode(proc.stdout).splitlines():
-        if "\t" not in line or "=" not in line:
-            continue
-        origin, rest = line.split("\t", 1)
-        key, value = rest.split("=", 1)
-        out.append(ConfigEntry(origin.strip(), key.strip(), value))
+    for origin, entry in zip(origins, entries):
+        key, newline, value = entry.partition(b"\n")
+        if newline:
+            out.append(ConfigEntry(decode(origin), decode(key), decode(value)))
     return out
 
 
