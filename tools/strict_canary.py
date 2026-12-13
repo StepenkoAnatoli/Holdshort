@@ -1072,8 +1072,9 @@ class StrictCanary:
             owner = self.repo.split("/", 1)[0]
             head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
             status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+            listed = status == 200 and isinstance(pulls, list)
             ours = [
-                pull for pull in (pulls if status == 200 and isinstance(pulls, list) else [])
+                pull for pull in (pulls if listed else [])
                 if isinstance(pull, dict)
                 and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
                 and _field(_field(pull, "base", {}) or {}, "ref") == "main"
@@ -1083,16 +1084,19 @@ class StrictCanary:
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
-            elif status == 200:
+            elif listed:
                 self.cleanup.append(
                     f"no pull request of this run found after its create response was lost "
                     f"({len(ours)} matching)"
                 )
             else:
+                # A non-200, or a 200 that is not a list: the lookup did not
+                # establish whether the pull request exists.
                 self.cleanup_failed = True
+                answer = f"HTTP {status}" if status != 200 else f"HTTP 200 with a {type(pulls).__name__}, not a list"
                 self._fail(
                     f"cleanup failed: looking up the pull request after its create response was "
-                    f"lost -> HTTP {status}; deleting the branch closes any pull request it heads"
+                    f"lost -> {answer}; deleting the branch closes any pull request it heads"
                 )
 
     def _cleanup(self) -> None:

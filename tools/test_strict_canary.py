@@ -2193,6 +2193,49 @@ class ReviewRoundF1cf6b2(unittest.TestCase):
                 self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
                 self.assertFalse(canary.cleanup_failed)
 
+    def test_f2_the_cleanup_lookup_never_takes_a_bad_number(self):
+        # GPT review of fbe794d, F1: the lookup's own number check, through
+        # reconciliation. The create answer is lost, and the one matching pull
+        # request in the listing has a number that is not a positive int: it is
+        # not taken, no PATCH is sent, and the branch is still deleted.
+        for bad in (True, "99", 0, -1, 1.5, None, "é"):
+            with self.subTest(number=bad):
+                class BadListing(FakeApi):
+                    def call(self, method, path, body=None):
+                        if not path.isascii():
+                            raise UnicodeEncodeError("ascii", path, 0, 1, "not ASCII")
+                        status, payload = super().call(method, path, body)
+                        if method == "GET" and "/pulls?" in path and isinstance(payload, list):
+                            payload = [{**pull, "number": bad} for pull in payload]
+                        return status, payload
+
+                api = BadListing(lose_response={"pulls": "transport"})
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertIsNone(canary.pr)
+                self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+                self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+                self.assertIn("(0 matching)", " ".join(canary.cleanup))
+
+    def test_f2_an_unusable_cleanup_listing_is_a_cleanup_failure(self):
+        # GPT review of fbe794d, F2: a 200 that is not a list did not show
+        # whether the pull request exists, so it is not reported as absent.
+        for listing in ({}, None, "x"):
+            with self.subTest(listing=listing):
+                class OddListing(FakeApi):
+                    def call(self, method, path, body=None):
+                        status, payload = super().call(method, path, body)
+                        if method == "GET" and "/pulls?" in path:
+                            return 200, listing
+                        return status, payload
+
+                api = OddListing(lose_response={"pulls": "transport"})
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertIn("not a list", canary.failure)
+                self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+
     def test_f2_a_lookup_number_that_is_a_bool_is_not_taken(self):
         self.assertFalse(sc._pr_number_ok(True))
         self.assertFalse(sc._pr_number_ok("1"))
