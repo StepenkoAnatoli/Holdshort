@@ -71,6 +71,10 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        is not the commit's to judge, and the run on the checkout reads another place. Where the
        working tree holds the same link, the run on the checkout reads it, and the commit's
        does not.
+  C29. (GPT review of 21880ae, F1) the repository's own config is found whatever its directory's name
+       holds (a --separate-git-dir whose name holds a newline or ends in a space: each directory
+       asked for on its own, read as bytes), and what it includes is checked in the commit; a
+       checkout git finds no repository in fails CLOSED.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -577,9 +581,10 @@ class CredentialHygiene(unittest.TestCase):
             # the real home holds a legacy folder: machine state, not the commit's
             (tmp / "userhome" / ".secrets" / "smart-router").mkdir(parents=True)
             tree = tmp / "tree"
-            tree.mkdir()
-            # git finds the files git reads (the repository's config, and what it includes): without git the
+            # the checkout (here the tree itself) is a git repository, as every checkout the hook names is: git
+            # finds the files git reads there (the repository's config, and what it includes); without git the
             # run cannot tell what the commit changes there, and fails closed
+            subprocess.run(["git", "init", "-q", str(tree)], env=env, check=True)
             blind = committed(tmp, tree, {**env, "PATH": str(tmp / "no-programs")})
             self.assertEqual(blind.returncode, 2, blind.stdout + blind.stderr)
             self.assertIn("could not run", blind.stderr)
@@ -665,8 +670,9 @@ class CredentialHygiene(unittest.TestCase):
             env["HOME"] = str(tmp / "caller-home")
             (tmp / "caller-home").mkdir()
             checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
-            for d in (checkout, tree, machine):
+            for d in (tree, machine):
                 d.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
             baseline = tmp / "baseline.json"
             baseline.write_text(json.dumps({"entries": {"hosts-token:github.com": "triaged on the machine"}}),
                                 encoding="utf-8")
@@ -794,7 +800,7 @@ class CredentialHygiene(unittest.TestCase):
             env["HOME"] = str(tmp / "caller-home")
             (tmp / "caller-home").mkdir()
             checkout, machine = tmp / "checkout", tmp / "machine"
-            checkout.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
             machine.mkdir()
 
             def committed(tree: Path):
@@ -840,8 +846,9 @@ class CredentialHygiene(unittest.TestCase):
             env["HOME"] = str(tmp / "caller-home")
             (tmp / "caller-home").mkdir()
             checkout, machine, outside = tmp / "checkout", tmp / "machine", tmp / "outside"
-            for d in (checkout, machine, outside / "gh", outside / "keys"):
+            for d in (machine, outside / "gh", outside / "keys"):
                 d.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
             (outside / "creds").write_text("https://someone:not-a-real-token@example.com\n", encoding="utf-8")
             (outside / "gh" / "hosts.yml").write_text("github.com:\n    user: someone\n", encoding="utf-8")
             (outside / "keys" / "a.key").write_text("x\n", encoding="utf-8")
@@ -871,6 +878,57 @@ class CredentialHygiene(unittest.TestCase):
                         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                     finally:
                         os.unlink(checkout / rel)
+
+    # C29 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "a path holding a newline is POSIX only")
+    def test_c29_the_repository_s_config_is_found_whatever_its_name_holds(self):
+        """GPT review of 21880ae, F1: the repository's git and common directories are asked for one at a time and
+        read as bytes, only git's line ending taken off, so a --separate-git-dir whose name holds a newline, or
+        ends in a space, still names its config, and what that config includes is checked in the commit. A checkout git
+        finds no repository in fails closed: its config files cannot be listed, which is not "none"."""
+        # (git cannot use a --separate-git-dir whose name ends in a newline: it trims the .git file it leaves in
+        # the checkout; a name ending in a space it keeps)
+        for n, admin_name in enumerate(("admin\nwith a newline", "admin ending in a space ")):
+            with self.subTest(git_dir=admin_name), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env = env_for(tmp)
+                env.pop("USERPROFILE")
+                env["HOME"] = str(tmp / "caller-home")
+                (tmp / "caller-home").mkdir()
+                checkout, machine = tmp / "checkout", tmp / "machine"
+                machine.mkdir()
+                subprocess.run(["git", "init", "-q", "--separate-git-dir", str(tmp / admin_name), str(checkout)],
+                               env=env, check=True)
+                # relative to the including file as git names it: <git dir>/../checkout/conf/frag
+                subprocess.run(["git", "-C", str(checkout), "config", "include.path", "../checkout/conf/frag"],
+                               env=env, check=True)
+                (checkout / "conf").mkdir()
+                (checkout / "conf" / "frag").write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
+                read = subprocess.run(["git", "-C", str(checkout), "config", "core.abbrev"], env=env,
+                                      capture_output=True, text=True)
+                self.assertEqual(read.stdout.strip(), "12", "precondition: git reads the fragment " + read.stderr)
+
+                def committed(tree: Path, where: Path = checkout):
+                    return subprocess.run(
+                        [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                         str(where), "--committed-tree", str(tree)],
+                        cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+                tree = tmp / "tree"
+                (tree / "conf").mkdir(parents=True)
+                (tree / "conf" / "frag").write_text("[unclosed\n", encoding="utf-8")
+                broken = committed(tree)
+                self.assertEqual(broken.returncode, 2, broken.stdout + broken.stderr)
+                self.assertIn("cannot be read as git config", broken.stderr)
+                (tree / "conf" / "frag").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                fine = committed(tree)
+                self.assertEqual(fine.returncode, 0, fine.stdout + fine.stderr)
+                self.assertIn("conf/frag in the commit", fine.stdout)
+                nowhere = tmp / "no-repository"
+                nowhere.mkdir()
+                lost = committed(tree, nowhere)
+                self.assertEqual(lost.returncode, 2, lost.stdout + lost.stderr)
+                self.assertIn("git finds no repository in", lost.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

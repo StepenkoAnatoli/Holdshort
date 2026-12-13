@@ -23,10 +23,13 @@ user's checkout (--user-checkout below, as the stash-based hook set HOME), so
 HOME alone would resolve to the checkout and silently SKIP on every real hook
 run. Order:
   1. FREEBUFF_APP_DB_DIR       explicit override (tests / other machines);
-                               if set, it must exist or the run fails closed
+                               if set, it must be a directory or the run fails closed
   2. USERPROFILE, then HOME    -> <root>/.config/freebuff-desktop
   3. Path.home()               -> same suffix
-A machine with no app directory (CI runners, fresh clones) exits 0 with SKIP.
+The first directory is scanned. A machine with no app directory (CI runners,
+fresh clones) exits 0 with SKIP. A default candidate before it that is there but
+is not a directory (a file, a link that leads nowhere) or cannot be looked up
+fails closed: it is not absent, and whether it holds a store cannot be told.
 
 Where it looks (tools/run_regression.py chooses; the pre-commit hook names the
 user's checkout):
@@ -42,14 +45,17 @@ user's checkout):
     USERPROFILE names another, and without FREEBUFF_APP_DB_DIR, so the default
     <home>/.config/freebuff-desktop is always read) is looked up as the filesystem
     would in CHECKOUT with the commit in it (tools/user_checkout.py locate(): the
-    commit's entries and links, `..` after them, CHECKOUT by any name). Every one the
-    commit changes and leaves a directory is listed as that checkout held it (the
-    commit's entries and the checkout's own), and every store the commit changes
-    below it is scanned, wherever the commit's links lead. An explicit
-    FREEBUFF_APP_DB_DIR the commit changes into anything but a directory (not there,
-    a link that leads nowhere, a file, unreadable) fails closed, as the machine's run
-    does. A candidate or store the commit does not change is the machine's, read by
-    the --user-checkout run. SKIP when the commit holds none.
+    commit's entries and links, `..` after them, CHECKOUT by any name). Every one that
+    is a directory there, whether the commit changes it or not, is listed as that
+    checkout held it (the commit's entries and the checkout's own), and each store
+    below it is decided on its own: one the commit changes (an entry of the commit on
+    its way, and the working tree's lookup does not end at the same entry) is
+    scanned, wherever the commit's links lead; one it does not change is the
+    machine's, read by the --user-checkout run. A candidate the commit changes into
+    anything but a directory fails closed, as the machine's run does: an explicit
+    FREEBUFF_APP_DB_DIR in any such state (not there, a link that leads nowhere, a
+    file, unreadable), a default one where something is there (a file, a link that
+    leads nowhere) or the lookup fails. SKIP when the commit changes no store.
 
 Matching: stores are binary; each file is decoded latin-1 (1 char == 1 byte,
 lossless) so the audited str patterns from tools/check_secrets.py can be
@@ -129,17 +135,31 @@ def candidate_app_dirs(env: dict | None = None) -> list[Path]:
     return out
 
 
+def _named(what: str) -> str:
+    """user_checkout.what_is_at()'s answer, for a message."""
+    return {"missing": "not there", "file": "a file", "dir": "a directory"}.get(what, what)
+
+
 def resolve_app_dir() -> Path | None:
-    """First existing candidate; None when the machine has no app store."""
+    """The first candidate that is a directory; None when no candidate is there (the machine has no app store).
+    FREEBUFF_APP_DB_DIR, when set, is the only candidate and must be a directory. A default candidate before the
+    first directory that is there but is not one (a file, a link that leads nowhere) or cannot be looked up fails
+    closed: whether it holds a store cannot be told, and it is not absent."""
     cands = candidate_app_dirs()
     if os.environ.get(APP_DIR_ENV):
         override = cands[0]
-        if not override.is_dir():
-            raise FailClosed(f"{APP_DIR_ENV}={override} is set but is not a directory")
+        what = user_checkout.what_is_at(override)
+        if what != "dir":
+            raise FailClosed(f"{APP_DIR_ENV}={override} is set but is not a directory "
+                             f"({_named(what)})")
         return override
     for c in cands:
-        if c.is_dir():
+        what = user_checkout.what_is_at(c)
+        if what == "dir":
             return c
+        if what != "missing":
+            raise FailClosed(f"the app root {c} is {_named(what)}, not a directory: whether it holds a store cannot be "
+                             "told; remove it or make it the app's directory")
     return None
 
 
@@ -210,9 +230,10 @@ def parse_args(argv: list[str] | None = None):
                          "ran this check there (HOME, and relative paths in the environment); "
                          "the check itself runs where it was started")
     ap.add_argument("--committed-tree", type=Path, default=None,
-                    help="scan the commit checked out in this directory: each app root the "
-                         "--user-checkout run considers inside that checkout (default: this "
-                         "directory), read at the same path here; nothing outside it is read")
+                    help="scan the commit checked out in this directory: every store below each app "
+                         "root the --user-checkout run considers, looked up as that checkout (default: "
+                         "this directory) held it with this commit in it (links followed, wherever "
+                         "they lead); a store the commit does not change is left to that run")
     args = ap.parse_args(argv)
     if args.committed_tree is not None and args.db_dir is not None:
         ap.error("--committed-tree reads the app roots a --user-checkout run considers")
@@ -220,34 +241,46 @@ def parse_args(argv: list[str] | None = None):
 
 
 def committed_app_dirs(tree: Path, checkout: Path) -> list[tuple[Path, "user_checkout.Location"]]:
-    """Each app root the commit changes that the stash-based hook's checkout held as a directory, with where it is:
-    every candidate_app_dirs() entry, for each of user_checkout.readings() (the environment as adopt() left it,
-    without USERPROFILE, and without FREEBUFF_APP_DB_DIR: the default <home>/.config/freebuff-desktop is always
-    read in the commit), looked up as that checkout held it (user_checkout.committed()). Where FREEBUFF_APP_DB_DIR
-    is set only it is a candidate of that reading, as for the machine, and the commit leaving it anything but a
-    directory (not there, a link that leads nowhere, a file, unreadable) fails closed, as the machine's run does.
-    A candidate the commit does not change is the --user-checkout run's."""
+    """Each app root the --user-checkout run may read that the stash-based hook's checkout held as a directory,
+    with where it is: every candidate_app_dirs() entry, for each of user_checkout.readings() (the environment as
+    adopt() left it, without USERPROFILE, and without FREEBUFF_APP_DB_DIR: the default
+    <home>/.config/freebuff-desktop is always looked at in the commit), looked up as that checkout held it
+    (user_checkout.locate()). A root is listed whether or not the commit changes it: an unchanged directory can
+    still lead to a store the commit changes, so committed_stores() decides store by store. Where
+    FREEBUFF_APP_DB_DIR is set only it is a candidate of that reading, as for the machine. A root the commit
+    changes that is not a directory fails closed: FREEBUFF_APP_DB_DIR in any such state, as the machine's run
+    does; a default root that is there but is not a directory (a file, a link that leads nowhere) or cannot be
+    looked up, as resolve_app_dir() does on the machine. A default root that is not there is skipped. A root the
+    commit does not change is the --user-checkout run's to judge."""
     found: list[tuple[Path, user_checkout.Location]] = []
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
         cands = candidate_app_dirs(env)
         explicit = bool(env.get(APP_DIR_ENV))
         for cand in cands[:1] if explicit else cands:
-            loc = user_checkout.committed(cand, checkout, tree)
-            if loc is None:
-                continue
+            loc = user_checkout.locate(cand, checkout, tree)
             if loc.state == "present" and loc.kind == "dir":
                 if all(str(cand) != str(c) for c, _ in found):
                     found.append((cand, loc))
-            elif explicit:
+                continue
+            if not user_checkout.changes(cand, loc, checkout):
+                continue
+            if explicit:
                 raise FailClosed(f"{APP_DIR_ENV} names {user_checkout.shown(cand, checkout)}, which in the commit "
                                  f"is {user_checkout.describe(loc)}, not a directory")
+            if loc.state != "missing":
+                raise FailClosed(f"the app root {user_checkout.shown(cand, checkout)} in the commit is "
+                                 f"{user_checkout.describe(loc)}, not a directory: whether it holds a store "
+                                 "cannot be told")
     return found
 
 
 def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "user_checkout.Location"]]) -> list[Path]:
     """Every desktop-v2.* store below each of `app_dirs` as the stash-based hook's checkout held it
-    (user_checkout.files_below()), where its lookup ends (user_checkout.locate()). A store the commit does not
-    change is the --user-checkout run's; one it changes that cannot be read fails closed, as scan_store() does."""
+    (user_checkout.files_below()), where its lookup ends (user_checkout.locate()), decided store by store: one
+    the commit changes (user_checkout.changes(): an entry of the commit on its way, and the working tree's lookup
+    does not end at the same entry) is scanned here, below a root the commit changes or not; one it does not
+    change is the --user-checkout run's. One the commit changes that cannot be read fails closed, as scan_store()
+    does."""
     stores: list[Path] = []
     for cand, _loc in app_dirs:
         try:

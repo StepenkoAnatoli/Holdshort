@@ -28,6 +28,12 @@ Invariants under test (each one is a real failure mode, not decoration):
   A13. (GPT review of c96bda5, F4 and F1) an app root FREEBUFF_APP_DB_DIR names that the commit
        holds as a link that leads nowhere, or reaches through one, fails CLOSED: it is not
        "absent"; and `link/../app` is looked up through the commit's link, `..` after it
+  A14. (GPT review of 21880ae, F5) the default app root that is there but is not a directory
+       (a file, a link that leads nowhere, a loop) fails CLOSED, in the commit and on the
+       machine; nothing there is SKIP
+  A15. (GPT review of 21880ae, F3) each store is decided on its own: a store the commit changes
+       below an app root it does not change (a link to a file the commit holds) is scanned in
+       the commit
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -331,6 +337,83 @@ class AppDbSecrets(unittest.TestCase):
             hit = committed(tree, str(Path("link") / ".." / "app"))
             self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
             self.assertIn("anthropic-key", hit.stdout)
+
+    def test_a14_a_default_app_root_that_is_there_but_no_directory_is_refused(self):
+        """GPT review of 21880ae, F5: the default <home>/.config/freebuff-desktop that is a file, a link that leads
+        nowhere, or a loop is not "absent", in the commit or on the machine: whether it holds a store cannot be
+        told. Nothing there at all is still SKIP."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            (checkout / ".config").mkdir(parents=True)
+            machine.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def run(*extra):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            empty = tmp / "tree-none"
+            empty.mkdir()
+            makes = (("a file", lambda f: f.write_text("not a directory\n", encoding="utf-8"), "a file"),
+                     ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), "a link that leads nowhere"),
+                     ("a loop", lambda f: os.symlink("freebuff-desktop", f), "not readable"))
+            for n, (label, make, says) in enumerate(makes):
+                with self.subTest(commit=label):
+                    tree = tmp / f"tree-{n}"
+                    (tree / ".config").mkdir(parents=True)
+                    make(tree / ".config" / "freebuff-desktop")
+                    done = run("--committed-tree", str(tree))
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(f"the app root .config/freebuff-desktop in the commit is {says}", done.stderr)
+                    self.assertEqual(run().returncode, 0, "the working tree has none: nothing on the machine")
+                with self.subTest(machine=label):
+                    make(checkout / ".config" / "freebuff-desktop")
+                    try:
+                        done = run()
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn(f"is {says}", done.stderr)
+                        self.assertIn("not a directory", done.stderr)
+                        left = run("--committed-tree", str(empty))
+                        self.assertEqual(left.returncode, 0, "the checkout's own, not the commit's: the run on "
+                                         "the user's checkout judges it\n" + left.stdout + left.stderr)
+                    finally:
+                        os.unlink(checkout / ".config" / "freebuff-desktop")
+            nothing = run("--committed-tree", str(empty))
+            self.assertEqual(nothing.returncode, 0, nothing.stdout + nothing.stderr)
+            self.assertIn("SKIP", nothing.stdout)
+            self.assertIn("SKIP", run().stdout)
+
+    def test_a15_each_store_is_decided_on_its_own(self):
+        """GPT review of 21880ae, F3: an app root the commit does not change (the checkout's own directory) can
+        hold a store the commit changes (a link to a file the commit holds, staged otherwise than the working
+        tree has it): that store is scanned in the commit, whatever its root."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (tree / "data", checkout / "data", machine):
+                d.mkdir(parents=True)
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+            app = make_app(checkout, {})
+            os.symlink(Path("..", "..", "..", "..", "data", "app.db"), app / "projects" / "p1" / "desktop-v2.db")
+            (checkout / "data" / "app.db").write_bytes(b"nothing here")
+            (tree / "data" / "app.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+
+            def run(*extra):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            hit = run("--committed-tree", str(tree))
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn(str(tree / "data" / "app.db"), hit.stdout)
+            self.assertEqual(run().returncode, 0, "the working tree's copy is clean")
+            (tree / "data" / "app.db").write_bytes(b"nothing here")
+            same = run("--committed-tree", str(tree))
+            self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

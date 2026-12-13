@@ -1042,7 +1042,7 @@ class PackRoots(unittest.TestCase):
     def candidates(self, *entries: str, checkout=None) -> list[Path]:
         self.check.USER_CHECKOUT = checkout
         with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": os.pathsep.join(entries)}):
-            return self.check.manifest_candidates("host", "p")[1:]
+            return [path for path, _ in self.check.manifest_candidates("host", "p")[1:]]
 
     def test_relative_and_inside_entries_are_read_in_both_checkouts_and_outside_ones_as_given(self):
         kit = self.check.pack_roots()[0]
@@ -1101,6 +1101,40 @@ class PackRoots(unittest.TestCase):
         shutil.rmtree(self.user / "packs")
         self.manifest_at(self.user, good)    # the working tree's copy matches, the commit has none
         self.assertEqual(self.links(sha), (["a", "b"], None))
+
+    def test_a_copy_that_is_there_but_cannot_be_read_is_not_absence(self):
+        """GPT review of 21880ae, F4: "no links declared" needs the pack to be in no root. A copy of the manifest
+        that is there but cannot be read (a loop, a link that leads nowhere, a directory), in the commit or in the
+        working tree, is not absence: with no copy matching, the check fails, naming it. A matching copy elsewhere
+        is still used."""
+        good = b'{"checkout": {"links": ["a"]}}\n'
+        sha = self.check.text_hash(good)
+        where = Path("packs") / "host" / "p" / "manifest.json"
+        absent = mock.patch.object(self.check, "manifest_at_revision", return_value=("absent", None, None))
+        with absent:
+            self.assertEqual(self.links(sha), (None, None), "precondition: nothing anywhere is absence")
+        for label, make, says in (
+                ("a loop", lambda f: os.symlink("manifest.json", f), "not readable"),
+                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), "a link that leads nowhere"),
+                ("a directory", lambda f: f.mkdir(), "a directory")):
+            for side in (self.tree, self.user):
+                with self.subTest(copy=label, side=side.name):
+                    (side / where).parent.mkdir(parents=True)
+                    make(side / where)
+                    try:
+                        with absent:
+                            links, why = self.links(sha)
+                        self.assertIsNone(links)
+                        self.assertIn("cannot be read", why)
+                        self.assertIn(says, why)
+                        other = self.user if side == self.tree else self.tree
+                        (other / where).parent.mkdir(parents=True)
+                        (other / where).write_bytes(good)
+                        with absent:
+                            self.assertEqual(self.links(sha), (["a"], None), "a matching copy is used")
+                    finally:
+                        shutil.rmtree(self.tree / "packs", ignore_errors=True)
+                        shutil.rmtree(self.user / "packs", ignore_errors=True)
 
     def test_the_option_needs_an_absolute_directory_and_does_not_outlive_its_call(self):
         for bad in ([], ["relative"], [str(self.user / "missing")]):

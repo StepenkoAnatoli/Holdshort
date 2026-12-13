@@ -76,21 +76,25 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     but never take the commit's default ones out: user_checkout.readings()) is looked up as the
     filesystem would in CHECKOUT with the commit in it (user_checkout.locate(): the commit's
     entries and links, `..` after them, CHECKOUT by any name), and read where the commit changes
-    what is there. The rest is the machine's, which the --user-checkout run reads; the OS store
-    is not read. Read in the commit: the legacy custody folder, in any form, fails closed;
-    .git-credentials lines, inline hosts.yml tokens and .secrets/holdshort entry names are
-    committed-credential findings, whatever helper is configured; a .git-credentials, hosts.yml
-    or .secrets/holdshort the commit holds as the wrong kind of entry fails closed, while one
-    that is not there (missing, or a link that leads nowhere) is not read, as git and gh do not
-    read it. Every git config file git reads in CHECKOUT (the global, XDG and system files as git
-    chooses them, GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built
-    with; the repository's own config) and every file their include.path and includeIf.*.path
-    entries name, followed as git follows them, is looked up the same way: one the commit changes,
-    or that one the commit changes includes, fails closed where git would refuse it (not a file,
-    not parseable, includes nested too deep). Stricter than the stash-based hook: every includeIf
-    condition is taken as met, and a location the commit's links lead outside what it holds, where
-    the working tree does not lead, fails closed (user_checkout.elsewhere()): what is there cannot
-    be judged as the commit's.
+    what is there: an entry of the commit is on the way, and the working tree's own lookup does
+    not succeed and end at the same file or directory (user_checkout.changes()). The rest is the
+    machine's, which the --user-checkout run reads; the OS store is not read. Read in the
+    commit: the legacy custody folder, in any form, fails closed; .git-credentials lines, inline
+    hosts.yml tokens and .secrets/holdshort entry names are committed-credential findings,
+    whatever helper is configured; a .git-credentials, hosts.yml or .secrets/holdshort the
+    commit holds as the wrong kind of entry fails closed, while one that is not there (missing,
+    or a link that leads nowhere) is not read, as git and gh do not read it. Every git config
+    file git reads in CHECKOUT (the global, XDG and system files as git chooses them,
+    GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built with; the
+    repository's own config, from its git and common directories as git names them, read
+    whatever the names hold; a CHECKOUT git finds no repository in fails closed) and every file
+    their include.path and includeIf.*.path entries name, followed as git follows them, is
+    looked up the same way: one the commit changes, or that one the commit changes includes,
+    fails closed where git would refuse it (not a file, not parseable, includes nested too
+    deep). Stricter than the stash-based hook: every includeIf condition is taken as met, and a
+    location the commit leads outside what it holds (through a link, or a directory the working
+    tree has as something else), where the working tree does not lead, fails closed
+    (user_checkout.elsewhere()): what is there cannot be judged as the commit's.
 
 Output discipline: target names, hosts, usernames and helper names only — never a
 secret. hosts.yml `oauth_token` is inspected only as "present or placeholder", the
@@ -430,19 +434,35 @@ def builtin_system_config(env: dict) -> Path | None:
 _BUILTIN_SYSTEM: list[Path | None] = []    # the path is fixed when git is built: asked once
 
 
+def repository_path(checkout: Path, env: dict, option: str) -> str:
+    """The path `git rev-parse <option>` prints in `checkout`, as git names it (a relative one is relative to
+    `checkout`). The output is read as bytes and only git's own line ending comes off, as
+    tools/run_regression.py's _git_path() reads it: a path may hold or end in a newline, a carriage return or
+    spaces. Fails closed where git finds no repository there or prints no path: then the files git reads there
+    cannot be listed."""
+    try:
+        proc = subprocess.run(["git", "-C", str(checkout), "rev-parse", option], env=env, capture_output=True,
+                              timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise FailClosed(f"git rev-parse could not run ({e})") from e
+    if proc.returncode != 0:
+        raise FailClosed(f"git finds no repository in {checkout} (rev-parse {option}: exit {proc.returncode}), so "
+                         f"the repository's config files cannot be listed: {decode(proc.stderr)[:200]}")
+    out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else b""
+    if sys.platform == "win32" and out.endswith(b"\r"):
+        out = out[:-1]  # no Windows path ends in a carriage return
+    if not out:
+        raise FailClosed(f"git rev-parse {option} in {checkout} printed no path ({proc.stdout[:200]!r})")
+    return os.fsdecode(out)
+
+
 def repository_config_files(checkout: Path, env: dict) -> list[str]:
     """The repository's own config files where git reads them in `checkout`, as git names them: <common dir>/config
     and <git dir>/config.worktree (read only with extensions.worktreeConfig; listed either way). A relative name is
-    relative to `checkout`, as git's own. [] where `checkout` is no repository."""
-    try:
-        proc = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--git-dir", "--git-common-dir"],
-                              env=env, capture_output=True, timeout=60)
-    except OSError as e:
-        raise FailClosed(f"git rev-parse could not run ({e})") from e
-    lines = os.fsdecode(proc.stdout).splitlines()
-    if proc.returncode != 0 or len(lines) != 2:
-        return []
-    git_dir, common_dir = lines
+    relative to `checkout`, as git's own. Each directory is asked for on its own (repository_path()); where git
+    finds no repository in `checkout` this fails closed, as the --user-checkout run is a run in a checkout."""
+    git_dir = repository_path(checkout, env, "--git-dir")
+    common_dir = repository_path(checkout, env, "--git-common-dir")
     return [common_dir + "/config", git_dir + "/config.worktree"]
 
 
@@ -1017,8 +1037,9 @@ def parse_args(argv: list[str] | None = None):
                          "the check itself runs where it was started")
     ap.add_argument("--committed-tree", type=Path, default=None,
                     help="audit the commit checked out in this directory: every location the "
-                         "--user-checkout run reads inside that checkout (default: this "
-                         "directory), read at the same path here; nothing outside it is read")
+                         "--user-checkout run reads, looked up as that checkout (default: this "
+                         "directory) held it with this commit in it (links followed, wherever they "
+                         "lead); a location the commit does not change is left to that run")
     args = ap.parse_args(argv)
     if args.committed_tree is not None and any(
             v is not None for v in (args.store_listing, args.gh_config_dir, args.credentials_file,

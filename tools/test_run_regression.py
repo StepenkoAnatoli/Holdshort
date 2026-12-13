@@ -940,6 +940,55 @@ class HomeChecks(unittest.TestCase):
                 self.assertEqual((committed, user), (2, 0), out)
                 self.assertIn("not a directory", out)
 
+    def test_a_place_the_working_tree_cannot_reach_is_not_the_same_place(self):
+        """GPT review of 21880ae, F2: GH_CONFIG_DIR=a/../gh, with `a` a directory in the commit and a file in the
+        working tree. The stash-based hook's checkout reached the checkout's own gh/hosts.yml; the working tree's
+        lookup fails (ENOTDIR), so the run on the user's checkout reads nothing there. The names compare equal,
+        the places do not: the commit's run does not leave it to the other, and refuses."""
+        env = {**self.base, "GH_CONFIG_DIR": f"{_REL}a/../{_REL}gh"}
+        (self.user / f"{_REL}gh").mkdir()
+        (self.user / f"{_REL}gh" / "hosts.yml").write_text("- not gh's layout\n", encoding="utf-8")
+        (self.user / f"{_REL}a").write_text("a file in the working tree\n", encoding="utf-8")
+        tree = self.tree("enotdir")
+        (tree / f"{_REL}a").mkdir()
+        committed, user, out = self.runs("credential_hygiene", env, tree)
+        self.assertEqual((committed, user), (2, 0), out)
+        self.assertIn("the commit leads", out)
+        # `a` a directory in the working tree too: the same place, judged by the run on the user's checkout
+        (self.user / f"{_REL}a").unlink()
+        (self.user / f"{_REL}a").mkdir()
+        committed, user, out = self.runs("credential_hygiene", env, tree)
+        self.assertEqual((committed, user), (0, 2), out)
+        self.assertIn("unrecognized hosts.yml structure", out)
+
+    def test_a_store_below_an_unchanged_app_root_is_decided_on_its_own(self):
+        """GPT review of 21880ae, F3: the default app root is the checkout's own directory, which the commit does
+        not change, and a store in it is a link to a file the commit holds, staged with a token and clean in the
+        working tree. The commit changes that store, so the commit's run scans it, whatever the root."""
+        data = Path(f"{_REL}data") / "app.db"
+        for n, tracked_config in enumerate((False, True)):
+            with self.subTest(config_dir_in_the_commit=tracked_config):
+                root = self.user / ".config" / "freebuff-desktop"
+                (root / "projects" / "p1").mkdir(parents=True)
+                os.symlink(Path("..", "..", "..", "..") / data, root / "projects" / "p1" / "desktop-v2.db")
+                (self.user / data).parent.mkdir(exist_ok=True)
+                (self.user / data).write_bytes(b"nothing here")        # the working tree's copy: clean
+                tree = self.tree(f"linked-store-{n}")
+                (tree / data).parent.mkdir()
+                (tree / data).write_bytes(b"prefix " + _piece("gh", "p_", "Zq7" * 12).encode() + b" suffix")
+                if tracked_config:                                     # .config is the commit's, the root not
+                    (tree / ".config").mkdir()
+                    (tree / ".config" / "other").write_text("x\n", encoding="utf-8")
+                    (self.user / ".config" / "other").write_text("x\n", encoding="utf-8")
+                try:
+                    committed, user, out = self.runs("app_db_secrets", self.base, tree)
+                    self.assertEqual((committed, user), (1, 0), out)
+                    self.assertIn(str(tree / data), out)
+                    (tree / data).write_bytes(b"nothing here")         # staged as the working tree has it
+                    self.assertEqual(self.runs("app_db_secrets", self.base, tree)[:2], (0, 0))
+                finally:
+                    shutil.rmtree(self.user / ".config")
+
     # The gate's toolchain, and nothing changed in the user's checkout --------------------
 
     def test_programs_are_found_as_for_every_other_check(self):
@@ -1213,6 +1262,52 @@ class Locate(unittest.TestCase):
                 self.assertEqual(self.at(rel).state, state)
         self.assertEqual(self.at("dangling").path, self.commit / "dangling")
         self.assertEqual(self.uc.locate(self.user / "dangling", self.user, self.commit, follow=False).kind, "link")
+
+    @unittest.skipIf(sys.platform == "win32", "Windows takes `..` by name before the lookup: `a/../x` is `x` there")
+    def test_the_same_entry_needs_both_lookups_to_succeed(self):
+        """GPT review of 21880ae, F2: `a/../x` with `a` a directory in the commit and a file in the working tree
+        reaches the checkout's own `x` in the commit, while the working tree's lookup fails (ENOTDIR). A name
+        comparison (os.path.realpath(), not strict) takes the two for the same entry; they are not: the run on
+        the user's checkout reads nothing there, so the commit changes what is read."""
+        (self.commit / "a").mkdir()
+        (self.user / "a").write_text("a file in the working tree\n", encoding="utf-8")
+        (self.user / "x").write_text("the checkout's own\n", encoding="utf-8")
+        (self.user / "d").mkdir()
+        (self.user / "d" / "k").write_text("k\n", encoding="utf-8")
+        name = self.user / "a" / ".." / "x"
+        found = self.at(Path("a") / ".." / "x")
+        self.assertEqual((found.state, found.path, found.holder, found.used_commit),
+                         ("present", self.user / "x", "checkout", True))
+        self.assertEqual(os.path.realpath(name), os.path.realpath(self.user / "x"),
+                         "precondition: the names compare equal")
+        with self.assertRaises(NotADirectoryError):
+            os.stat(name)
+        self.assertTrue(self.uc.changes(name, found, self.user))
+        self.assertIsNotNone(self.uc.committed(name, self.user, self.commit))
+        folder = self.uc.locate(self.user / "a" / ".." / "d", self.user, self.commit)
+        self.assertEqual(folder.below, ("d",))
+        self.assertFalse(self.uc.same_place(self.user / "a" / ".." / "d", folder, self.user, self.commit))
+        # the working tree has `a` as a directory too: both lookups end at the same entry
+        (self.user / "a").unlink()
+        (self.user / "a").mkdir()
+        self.assertFalse(self.uc.changes(name, found, self.user))
+        self.assertIsNone(self.uc.committed(name, self.user, self.commit))
+        self.assertTrue(self.uc.same_place(self.user / "a" / ".." / "d", folder, self.user, self.commit))
+        # a lookup that fails on both sides is not the same entry either
+        os.symlink("loop", self.user / "loop")
+        looped = self.uc.Location("present", self.user / "loop", "checkout", "file", True)
+        self.assertTrue(self.uc.changes(self.user / "loop", looped, self.user))
+
+    def test_what_is_at_tells_nothing_from_something_unreadable(self):
+        (self.user / "f").write_text("f\n", encoding="utf-8")
+        os.symlink("nowhere", self.user / "dangling")
+        os.symlink("loop", self.user / "loop")
+        for rel, what in (("absent", "missing"), (Path("f") / "x", "missing"), ("f", "file"), (".", "dir"),
+                          ("dangling", "a link that leads nowhere"), (Path("dangling") / "x", "missing")):
+            with self.subTest(rel=str(rel)):
+                self.assertEqual(self.uc.what_is_at(self.user / rel), what)
+        if sys.platform != "win32":     # ELOOP: POSIX; Windows reports a loop otherwise
+            self.assertTrue(self.uc.what_is_at(self.user / "loop").startswith("not readable ("))
 
     def test_a_directory_lists_the_commit_s_entries_and_the_checkout_s_own(self):
         for root, names in ((self.commit, ("tracked", "both")), (self.user, ("both", "untracked"))):

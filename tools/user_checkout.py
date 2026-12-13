@@ -22,11 +22,12 @@ What the old HOME showed is split in two, and each check reads both:
     .git); a link followed with the target the commit gives it; `..` after the links before it;
     the checkout entered by any name that reaches its directory and left by `..` above it.
     What the commit changes there (committed(), changes()) is read; a location where it changes
-    nothing (outside the checkout, untracked, or where the working tree leads to the same entry)
-    is the machine's. A directory lists the commit's entries and the checkout's own (listing(),
-    files_below()). Where the commit's links lead a location to a place it does not hold, which
-    the working tree does not lead to, a check reads what is there too, or, where it cannot judge
-    it as the commit's, refuses (elsewhere()).
+    nothing (outside the checkout, untracked, or where the working tree's own lookup succeeds and
+    ends at the same entry: device and inode, never the names alone) is the machine's. A
+    directory lists the commit's entries and the checkout's own (listing(), files_below()), and
+    what is below it is decided entry by entry. Where the commit leads a location to a place it
+    does not hold, which the working tree does not lead to, a check reads what is there too, or,
+    where it cannot judge it as the commit's, refuses (elsewhere()).
 
 adopt() makes the checkout the home inside the running check, after Python has started:
 the interpreter's own setup (sys.path, the user site directory, the bytecode cache, which
@@ -207,15 +208,26 @@ def _failed(e: OSError, where: Path, final_link: tuple[Path, str] | None, used: 
     return Location("error", where, "machine", used_commit=used, error=e.strerror or str(e))
 
 
+def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
+    """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode).
+    A lookup that fails (not there, ENOTDIR on the way, a loop, no permission) is the same as nothing: a
+    lexical or non-strict comparison of the names (os.path.realpath()) would take `file/../x` for `x`, where
+    the lookup fails at `file`."""
+    try:
+        return _key(os.stat(one)) == _key(os.stat(other))
+    except OSError:
+        return False
+
+
 def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:
     """Whether the commit changes what is read at `location`, where locate() found `loc`: an entry of the commit is
-    on the way, and the way does not end at the entry the working tree leads to as well (which the run on the
-    user's checkout reads)."""
+    on the way, and the way does not end at an entry that the working tree's own lookup of `location` reaches as
+    well (which the run on the user's checkout reads): both lookups succeed and end at the same entry
+    (_same_entry()). Where the working tree's lookup fails, or ends elsewhere, the commit changes it."""
     if not loc.used_commit:
         return False
     location = Path(location) if Path(location).is_absolute() else Path(checkout) / location
-    return not (loc.state == "present" and loc.holder != "commit"
-                and os.path.realpath(loc.path) == os.path.realpath(location))
+    return not (loc.state == "present" and loc.holder != "commit" and _same_entry(loc.path, location))
 
 
 def committed(location: str | os.PathLike, checkout: Path, tree: Path) -> Location | None:
@@ -227,11 +239,12 @@ def committed(location: str | os.PathLike, checkout: Path, tree: Path) -> Locati
 
 
 def same_place(location: str | os.PathLike, loc: Location, checkout: Path, tree: Path) -> bool:
-    """Whether the working tree's lookup of `location` ends at the place locate()'s `loc` names: a directory there
-    is the one the run on the user's checkout lists."""
+    """Whether the working tree's lookup of `location` succeeds and ends at the entry locate()'s `loc` names (the
+    checkout's own directory, for one inside it), as _same_entry() decides: a directory there is the one the run
+    on the user's checkout lists."""
     location = Path(location) if Path(location).is_absolute() else Path(checkout) / location
     place = Path(checkout).joinpath(*loc.below) if loc.below is not None else loc.path
-    return os.path.realpath(place) == os.path.realpath(location)
+    return _same_entry(place, location)
 
 
 def _own_dir(checkout: Path, below: tuple[str, ...]) -> bool:
@@ -287,8 +300,28 @@ def elsewhere(where: Path, loc: Location, checkout: Path) -> str:
     other than "commit"): what the commit holds on the way makes the hook's checkout read another place than
     the working tree does, and what is there is not the commit's to judge."""
     return (f"the commit leads {shown(where, checkout)} to {loc.path}, which it does not hold, where the working "
-            "tree leads elsewhere: a link on the way is staged differently from the working tree; stage it as "
-            "the working tree has it, or the working tree as the commit has it")
+            "tree does not lead there: an entry on the way (a link, or a directory the working tree has as "
+            "something else) is staged differently from the working tree; stage it as the working tree has it, "
+            "or the working tree as the commit has it")
+
+
+def what_is_at(path: str | os.PathLike) -> str:
+    """What a lookup of `path` on the machine finds, links followed: "dir" or "file"; "missing" where nothing is
+    there (ENOENT, or ENOTDIR: something on the way is not a directory, as git, gh and the OS take it); else what
+    is there that is neither, for a message ("a link that leads nowhere", "not readable (...)", "neither a file
+    nor a directory"). What is there and cannot be read is never "missing"."""
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        if e.errno not in _MISSING:
+            return f"not readable ({e.strerror or e})"
+        try:
+            return "a link that leads nowhere" if stat.S_ISLNK(os.lstat(path).st_mode) else "missing"
+        except OSError as e2:
+            return "missing" if e2.errno in _MISSING else f"not readable ({e2.strerror or e2})"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    return "file" if stat.S_ISREG(st.st_mode) else "neither a file nor a directory"
 
 
 def shown(where: str | os.PathLike, checkout: Path) -> str:

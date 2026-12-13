@@ -607,20 +607,23 @@ def pack_roots() -> list[Path]:
     return roots
 
 
-def manifest_candidates(kind: str, pack: str) -> list[Path]:
-    """Every copy of a pack's manifest the check considers: <root>/<kind>/<pack>/manifest.json under each of
-    pack_roots(); with USER_CHECKOUT, each one named in the environment also as the stash-based hook's checkout held
-    it, the commit in it (tools/user_checkout.py locate(): the commit's own copy, or wherever its links lead), first.
-    Only a copy that hashes to the protocol's manifest_sha256 is used."""
-    out: list[Path] = []
+def manifest_candidates(kind: str, pack: str) -> list[tuple[Path, str]]:
+    """Every copy of a pack's manifest the check considers, with what its lookup found (tools/user_checkout.py
+    what_is_at(): "file", "missing", "dir", or what else is there):
+    <root>/<kind>/<pack>/manifest.json under each of pack_roots(); with USER_CHECKOUT, each one named in the
+    environment also as the stash-based hook's checkout held it, the commit in it (tools/user_checkout.py locate():
+    the commit's own copy, or wherever its links lead), first, unless nothing is there. Only a copy that hashes to
+    the protocol's manifest_sha256 is used; one that is there and cannot be read is not absence (manifest_links())."""
+    out: list[tuple[Path, str]] = []
     for i, root in enumerate(pack_roots()):
         where = root / kind / pack / "manifest.json"
         if USER_CHECKOUT is not None and i > 0:
             loc = user_checkout.locate(where, USER_CHECKOUT, ROOT)
-            if loc.state == "present" and loc.path not in out:
-                out.append(loc.path)
-        if where not in out:
-            out.append(where)
+            if loc.state != "missing" and all(loc.path != p for p, _ in out):
+                found = "file" if loc.state == "present" and loc.kind == "file" else user_checkout.describe(loc)
+                out.append((loc.path, found))
+        if all(where != p for p, _ in out):
+            out.append((where, user_checkout.what_is_at(where)))
     return out
 
 
@@ -678,9 +681,11 @@ def manifest_links(r: Report):
 
     The manifest is a copy that hashes to the protocol's manifest_sha256 (the source hash convention): one in a pack root
     (this tree's subject-pack, or a root the environment names), else the one at the protocol's frozen revision (a pack
-    updated after the run). (None, None), no links declared, only when the pack is in no root and the revision is a
-    commit here that holds no such file. A copy that exists and does not match, or a revision this checkout cannot read
-    where no copy here matches, is a FAIL: a link check is never waived for want of the manifest."""
+    updated after the run). (None, None), no links declared, only when the pack is in no root (nothing at any copy's
+    name: manifest_candidates()) and the revision is a commit here that holds no such file. A copy that exists and does
+    not match, a copy that is there but cannot be read (a directory, a link that leads nowhere or loops, no permission),
+    or a revision this checkout cannot read, where no copy matches, is a FAIL: a link check is never waived for want of
+    the manifest."""
     sp = r.protocol.get("subject_pack")
     if not isinstance(sp, dict) or not all(isinstance(sp.get(k), str) for k in ("kind", "pack", "manifest_sha256")):
         return None, "protocol.json subject_pack does not name a pack (kind, pack, manifest_sha256)"
@@ -690,8 +695,18 @@ def manifest_links(r: Report):
         links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
         return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
 
-    here = manifest_candidates(sp["kind"], sp["pack"])
-    here = [p.read_bytes() for p in here if p.is_file()]
+    here: list[bytes] = []
+    unreadable: list[str] = []
+    for path, found in manifest_candidates(sp["kind"], sp["pack"]):
+        if found == "missing":
+            continue
+        if found != "file":
+            unreadable.append(f"{path} is {'a directory' if found == 'dir' else found}")
+            continue
+        try:
+            here.append(path.read_bytes())
+        except OSError as e:
+            unreadable.append(f"{path} cannot be read ({e.strerror or e})")
     for raw in here:
         if text_hash(raw) == sp["manifest_sha256"]:
             return links_of(raw)
@@ -700,6 +715,10 @@ def manifest_links(r: Report):
         return links_of(raw)
     if state == "unknown":
         return None, f"no copy of the pack's manifest here hashes to the protocol's manifest_sha256, and {why}"
+    if unreadable:
+        return None, (f"no copy of the pack's manifest here or at the protocol's revision hashes to the protocol's "
+                      f"manifest_sha256, and a copy here is there but cannot be read, so the pack is not known to "
+                      f"be absent: {'; '.join(unreadable)}")
     if here or state == "found":
         return None, (f"{rel} exists, and neither the copy here nor the one at the protocol's revision "
                       f"{r.protocol.get('revision')!r} hashes to the protocol's manifest_sha256, so its checkout links cannot be read")
