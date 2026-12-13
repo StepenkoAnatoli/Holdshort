@@ -2723,13 +2723,32 @@ def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
     if not (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
             and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)):
         return None
-    if e.value.id != "self":
-        return s.value.value if e.value.id == cls.name else None
-    node = getattr(e, "fm_parent", None)
-    while node is not None and not isinstance(node, ast.ClassDef):
+    def bound_once(c: ast.ClassDef) -> bool:  # the class's name has no other binding in the file, in any scope
+        return _bindings(tree, c.name, whole=True) == [c]
+    if e.value.id != "self":  # Class.NAME: the name the class statement binds, bound nowhere else (GPT on 660c1df,
+        return s.value.value if e.value.id == cls.name and bound_once(cls) else None  # F5: a local C shadowed it)
+    node = getattr(e, "fm_parent", None)  # self: the first parameter of the method it is read in, never rebound
+    while isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) or not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, type(None))):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            if isinstance(getattr(node, "fm_parent", None), ast.ClassDef):
+                break  # the method
+            a = node.args
+            if any(x.arg == "self" for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x):
+                return None  # a nested function's own self
         node = getattr(node, "fm_parent", None)
+    if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and isinstance(getattr(node, "fm_parent", None), ast.ClassDef)
+            and node.args.args and node.args.args[0].arg == "self" and not node.args.posonlyargs):
+        return None
+    if any(isinstance(n, ast.Name) and n.id == "self" and isinstance(n.ctx, (ast.Store, ast.Del))
+           for n in ast.walk(node)):
+        return None  # self rebound in the method
+    node = node.fm_parent
     seen = set()
-    while node is not None and node.name not in seen:  # the reading class, or one of its bases in the file
+    while node is not None and node.name not in seen:  # the method's class, or one of its bases in the file, each
+        if not bound_once(node):  # bound by its class statement only (self's MRO, as the file defines it)
+            return None
         if node.name == cls.name:
             return s.value.value
         seen.add(node.name)

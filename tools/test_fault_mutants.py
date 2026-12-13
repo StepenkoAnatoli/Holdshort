@@ -3220,6 +3220,55 @@ class Control(unittest.TestCase):
 '''
 
 
+RECEIVERS = '''
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class C:
+    SCRIPT = "pass"
+
+
+class D:
+    KEPT = "pass"
+
+
+def through_a_parameter(C):
+    Path("p.py").write_text(C.SCRIPT)  # EXPECT
+
+
+class T(unittest.TestCase):
+    CHILD = "pass"
+
+    def test_gpt_a_local_shadows_the_class(self):
+        C = SimpleNamespace(SCRIPT="print(1)")
+        Path("child.py").write_text(C.SCRIPT)  # EXPECT
+        subprocess.run([sys.executable, "child.py"])
+
+    def test_self_rebound(self):
+        self = SimpleNamespace(CHILD="print(1)")
+        Path("child.py").write_text(self.CHILD)  # EXPECT
+
+    def test_a_nested_function_with_its_own_self(self):
+        def write(self):
+            Path("child.py").write_text(self.CHILD)  # EXPECT
+        write(SimpleNamespace(CHILD="print(1)"))
+
+    def test_controls(self):
+        Path("child.py").write_text(self.CHILD)
+        Path("d.py").write_text(D.KEPT)
+        subprocess.run([sys.executable, "child.py"])
+
+
+class U(T):
+    def test_a_subclass_control(self):
+        Path("child.py").write_text(self.CHILD)
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -4701,6 +4750,17 @@ class Inventory(unittest.TestCase):
 
     def test_a_method_parameter_resolves_only_when_every_reference_is_a_self_call(self):
         for name, text in (("fx_method_calls.py", METHOD_CALLS),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_class_attribute_script_is_read_only_through_its_own_class(self):
+        for name, text in (("fx_receivers.py", RECEIVERS),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
