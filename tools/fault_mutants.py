@@ -2193,8 +2193,15 @@ def _write_target(call: ast.Call, names: Names):
 # then "-c" and a literal script or a .py path the inventory names; the code under test's own command, passed on
 # unchanged, is its own.
 PROCESS_RUNNERS = {"subprocess.run", "subprocess.Popen", "subprocess.call"}
+# The keywords a runner call may be given: those the host suites give, and check= (it only raises on a failed exit),
+# none of which selects what runs (GPT on 5a84be7, F1: executable= starts another program than the command names,
+# shell= runs it through a shell). Any other keyword, executable= and shell= included, is an error.
+RUNNER_KEYWORDS = frozenset({"args", "capture_output", "check", "cwd", "encoding", "env", "errors", "stderr", "stdout",
+                             "text", "timeout"})
 RUNNERS_REFUSED = {"os.system", "os.popen", "os.startfile", "pty.spawn"}
 RUNNERS_REFUSED_PREFIXES = ("subprocess.", "os.exec", "os.spawn", "os.posix_spawn", "asyncio.create_subprocess")
+RUNNER_VALUES = ("subprocess.check_", "subprocess.getoutput", "subprocess.getstatusoutput", "os.exec", "os.spawn",
+                 "os.posix_spawn", "asyncio.create_subprocess")  # with PROCESS_RUNNERS, RUNNERS_REFUSED: no value
 SUPERVISOR_ATTRS = {"supervise"}
 UNSTARTABLE = {  # a whole command the host suites run to see one that cannot start: no system has the program
     "holdshort-no-such-command-xyz": "test_host_watchdog's missing-executable tests: the watchdog fails closed",
@@ -2260,6 +2267,11 @@ class Commands:
             if meaning in PROCESS_RUNNERS:
                 cmd = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
                 self.launches.append((node, cmd, meaning))
+                odd = sorted(str(k.arg) for k in node.keywords if k.arg not in RUNNER_KEYWORDS)
+                if odd:
+                    self.errors.append((node.lineno, f"{meaning} given {odd}: the inventory accepts only "
+                                                     f"{sorted(RUNNER_KEYWORDS)}, none of which selects what runs "
+                                                     "(GPT on 5a84be7, F1)"))
             elif meaning in RUNNERS_REFUSED or meaning.startswith(RUNNERS_REFUSED_PREFIXES):
                 self.errors.append((node.lineno, f"{meaning}: a way of starting a process no host suite uses"))
             elif self._supervisor(node.func):
@@ -2278,6 +2290,25 @@ class Commands:
                 if not (isinstance(cmd, ast.Constant) and cmd.value is None):
                     self.launches.append((node, cmd, f"{fn.name}'s {p}"))
 
+    def runner_values(self) -> list[tuple[int, str]]:
+        """Every reference to a process runner that is not the callee of a call: an alias (runner = subprocess.run),
+        an argument, a stored or returned runner. The inventory follows none (GPT on 5a84be7, F1)."""
+        out = []
+        for node in ast.walk(self.tree):
+            if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+                continue
+            meaning = self.names.resolve(node) or ""
+            if not (meaning in PROCESS_RUNNERS or meaning in RUNNERS_REFUSED or meaning.startswith(RUNNER_VALUES)):
+                continue
+            parent = self.parents.get(id(node))
+            if isinstance(parent, ast.Call) and parent.func is node:
+                continue
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                continue  # a member read through it (subprocess.run.__name__ is no launch), judged as itself
+            out.append((node.lineno, f"{meaning} referred to other than by calling it ({ast.unparse(node)[:40]}): "
+                                     "the inventory follows no alias of a process runner (GPT on 5a84be7, F1)"))
+        return out
+
     def _supervisor(self, func) -> bool:
         if isinstance(func, ast.Attribute):
             return func.attr in SUPERVISOR_ATTRS
@@ -2285,6 +2316,11 @@ class Commands:
             return False
         bound = self.names.chain_bindings(func, func.id)
         stmt = self.parents.get(id(bound[0])) if len(bound) == 1 else None
+        if (isinstance(stmt, ast.Tuple) and isinstance(self.parents.get(id(stmt)), ast.Assign)
+                and self.parents[id(stmt)].targets == [stmt]):  # orig, pol = route.supervise, ... (#187's h7)
+            value, k = self.parents[id(stmt)].value, stmt.elts.index(bound[0])
+            return (isinstance(value, ast.Tuple) and len(value.elts) == len(stmt.elts)
+                    and isinstance(value.elts[k], ast.Attribute) and value.elts[k].attr in SUPERVISOR_ATTRS)
         return (isinstance(stmt, ast.Assign) and stmt.targets == [bound[0]] and isinstance(stmt.value, ast.Attribute)
                 and stmt.value.attr in SUPERVISOR_ATTRS)
 
@@ -2475,7 +2511,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
     marked = _installed(text, tree, names, parents)  # the functions a marked line installs, by binding
     run: dict[int, frozenset] = {}  # scope -> the .py names run or loaded there
     commands = Commands(tree, parents, names, rel, _installed(text, tree, names, parents), argv_slice)
-    out += commands.errors
+    out += commands.errors + commands.runner_values()
     launched = launched if launched is not None else {}
     launched.setdefault("places", [])
 

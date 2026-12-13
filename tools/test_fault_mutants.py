@@ -3001,6 +3001,31 @@ class T(unittest.TestCase):
     def test_gpt_another_executable(self):
         subprocess.run(["python3", "-V"])  # EXPECT
 
+    def test_gpt_r35_an_alias_of_a_runner(self):
+        runner = subprocess.run  # EXPECT
+        runner(["no-such-fixture-program"])
+
+    def test_gpt_r35_an_alias_of_popen_or_call(self):
+        start, wait = subprocess.Popen, subprocess.call  # EXPECT
+        start(["no-such-fixture-program"])
+        wait(["no-such-fixture-program"])
+
+    def test_gpt_r35_a_runner_passed_on(self):
+        helper(subprocess.run)  # EXPECT
+
+    def test_gpt_r35_the_executable_keyword(self):
+        subprocess.run([sys.executable, "-c", "pass"], executable="no-such-fixture-program")  # EXPECT
+        subprocess.Popen([sys.executable, "-c", "pass"], executable="no-such-fixture-program")  # EXPECT
+        subprocess.call([sys.executable, "-c", "pass"], executable="no-such-fixture-program")  # EXPECT
+
+    def test_r35_shell_and_an_unknown_keyword(self):
+        subprocess.run([sys.executable, "-c", "pass"], shell=True)  # EXPECT
+        subprocess.run([sys.executable, "-c", "pass"], preexec_fn=None)  # EXPECT
+
+    def test_r35_the_accepted_keywords_control(self):
+        subprocess.run([sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=5, cwd=".", env={})
+        subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def test_gpt_an_element_replaced(self):
         cmd = [sys.executable, "-c", "pass"]
         cmd[2] = "print(1)"  # EXPECT
@@ -3080,6 +3105,22 @@ class T(unittest.TestCase):
             cmd = [sys.executable, "-c", "print(1)"]  # EXPECT
             return subprocess.run(cmd)  # EXPECT
         with mock.patch.object(Box, "supervise", supervise):  # site fx/rebound act
+            Box().supervise([sys.executable, "-c", "pass"])
+
+    def test_r35_a_saved_supervisor_in_a_wrapper(self):  # #187's h7 shape: the original kept beside another name
+        orig, pol = Box.supervise, None
+
+        def wrapped(cmd, task_id):
+            return orig(cmd, task_id)  # no-act: forwards the code under test's own command
+        with mock.patch.object(Box, "supervise", wrapped):  # site fx/wrapped act
+            Box().supervise([sys.executable, "-c", "pass"])
+
+    def test_r35_a_saved_supervisor_given_another_command(self):
+        orig, pol = Box.supervise, None
+
+        def swapped(cmd, task_id):
+            return orig(["python3", "-V"], task_id)  # EXPECT
+        with mock.patch.object(Box, "supervise", swapped):  # site fx/swapped act
             Box().supervise([sys.executable, "-c", "pass"])
 
     def test_a_script_runs_its_arguments(self):
