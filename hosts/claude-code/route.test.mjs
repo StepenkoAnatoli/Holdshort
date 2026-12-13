@@ -1050,7 +1050,7 @@ test('second break test of #193 (H7, H8, H9): an append that could not be undone
   const h8 = tmp();
   run(req({ taskId: 'bt-8' }), { traceDir: h8 });
   const whole = (code) => (orig) => (path, text) => { orig(path, text); throw fsError(code); };
-  assert.throws(() => withFs({ appendFileSync: whole('EIO'), ftruncateSync: failing('EPERM') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:30:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, and ledger.jsonl held it when it was read back: check it before the next run; decision file bt-8-2.json is kept for that line, and its path named the file this run wrote when it was looked at: check it before the next run' });
+  assert.throws(() => withFs({ appendFileSync: whole('EIO'), ftruncateSync: failing('EPERM') }, () => run(req({ taskId: 'bt-8', now: '2026-10-17T19:30:00Z' }), { traceDir: h8 })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written, and ledger.jsonl held it when it was read back after this run tried to cut it off: check it before the next run; decision file bt-8-2.json is kept for that line, and its path named the file this run wrote when it was looked at: check it before the next run' });
   assert.deepEqual(readLedger(h8).map((r) => r.seq), [1, 2], 'the whole line stands');
   assert.ok(existsSync(join(h8, 'decisions', 'bt-8-2.json')), 'with its decision file');
   // the same with the cut working: the ledger is as it was, and nothing is recorded
@@ -1121,7 +1121,7 @@ test('GPT review of #193, round 9 (F1, F2): a failed append is called restored o
   // the decision file stood without its ledger line and told the lead to remove it, while its line stood. The ledger
   // holds the record, so its file is kept with it and is not removed
   const whole = (orig) => (path, text) => { orig(path, text); throw fsError('EIO'); };
-  assert.throws(() => withFs({ appendFileSync: whole, ftruncateSync: failing('EPERM'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'r9-3' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, and ledger.jsonl held it when it was read back: check it before the next run; decision file r9-3-1.json is kept for that line, and its path named the file this run wrote when it was looked at: check it before the next run' });
+  assert.throws(() => withFs({ appendFileSync: whole, ftruncateSync: failing('EPERM'), unlinkSync: failing('EPERM') }, () => run(req({ taskId: 'r9-3' }), { traceDir: trace })), { code: 4, message: 'cannot append to ledger.jsonl (EIO); the whole line was written, and ledger.jsonl held it when it was read back after this run tried to cut it off: check it before the next run; decision file r9-3-1.json is kept for that line, and its path named the file this run wrote when it was looked at: check it before the next run' });
   assert.deepEqual(readLedger(trace).filter((r) => r['task-id'] === 'r9-3').map((r) => r.seq), [1]);
   assert.ok(existsSync(join(trace, 'decisions', 'r9-3-1.json')));
   assert.equal(dispatch('r9-3', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 2, 'the record is whole: the next command follows it');
@@ -2624,7 +2624,7 @@ test('sixth break test of #193 (H2): after any failed append the decision or Out
     released(fresh, open, `not restored, ${what}`);
   }
   // the whole line written and the cut failing (as bt-8): the line stands, and the file is looked at too
-  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, and ledger.jsonl held it when it was read back: check it before the next run';
+  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written, and ledger.jsonl held it when it was read back after this run tried to cut it off: check it before the next run';
   for (const [what, act, extra, tail, left] of [
     ['removed', (file) => FS.rmSync(file), () => ({}), (name) => `${name} ${gone}, so the line this run wrote is without it`, (file) => !existsSync(file)],
     ['replaced', (file) => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, () => ({}), (name) => `${notOurs(name)}, and the file this run wrote had no name left when its link count was then read, so the line this run wrote is without it`, (file) => readFileSync(file, 'utf8') === 'theirs'],
@@ -3832,7 +3832,7 @@ test('GPT review of #193, round 31 (R31-1, R31-2): the lead is told to remove a 
   const many = 'and its path named the file this run wrote when it was looked at, and the file had more than one directory entry when its link count was then read';
   const ifOurs = 'if its path still names the file this run wrote, with no other name,';
   const uncertain = 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run';
-  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, and ledger.jsonl held it when it was read back: check it before the next run';
+  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written, and ledger.jsonl held it when it was read back after this run tried to cut it off: check it before the next run';
   // another process's acts, captured before the hooks: not this run's
   const { renameSync: rename, linkSync: link, writeFileSync: write, symlinkSync: symlink } = FS;
   let hits = 0;
@@ -3999,7 +3999,7 @@ test('GPT review of #193, round 32 (R32-1, R32-2): a whole line read back is sai
     return { store: join(t, 'ledger.jsonl'), file: join(t, 'decisions', `${id}-2.json`), side: join(t, 'second-name') };
   };
   const decide = (id) => (t) => run(req({ taskId: id, now: '2026-10-17T19:30:00Z' }), { traceDir: t });
-  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, and ledger.jsonl held it when it was read back: check it before the next run';
+  const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written, and ledger.jsonl held it when it was read back after this run tried to cut it off: check it before the next run';
   for (const [what, id, setup, operation, message, moved] of [
     ['GPT\'s counterexample: a decision file\'s whole line written, the cut failing, and the line cut off by another process after the read-back',
       'r32-1', decision('r32-1'), decide('r32-1'),
@@ -4012,7 +4012,7 @@ test('GPT review of #193, round 32 (R32-1, R32-2): a whole line read back is sai
     ['a usage reading\'s whole line written, the cut failing, and the line cut off by another process after the read-back',
       null, (t) => { route.recordUsage(reading, { traceDir: t, policyPath: USAGE_POLICY_PATH, now: NOW }); return { store: join(t, 'usage.jsonl'), file: null }; },
       (t) => route.recordUsage(reading, { traceDir: t, policyPath: USAGE_POLICY_PATH, now: '2026-10-17T19:05:00Z' }),
-      'cannot append to usage.jsonl (EIO); the whole line was written and could not be cut off, and usage.jsonl held it when it was read back: check it before the next run',
+      'cannot append to usage.jsonl (EIO); the whole line was written, and usage.jsonl held it when it was read back after this run tried to cut it off: check it before the next run',
       false]
   ]) {
     const t = tmp();
@@ -10168,4 +10168,53 @@ test('README: Verification contracts (host-policy-10) - the old text match and w
   const row = readme.split('\n').find((l) => l.startsWith('| `trace/policies/host-policy-9.json` |'));
   assert.ok(row && row.includes(`(sha256 \`${HP9_SHA256.slice(0, 8)}...\`)`) && row.includes('never edited') && row.includes('archived text rule'), row);
   assert.ok(rowOf('`host-policy.json`').includes('Current revision: `host-policy-10`'));
+});
+
+// eighth break test of #193 (GPT review, round 34: R34-1), reproduced at 16cdfab: an append that wrote its whole line and
+// failed, whose cut worked, and whose line another process wrote back to the same ledger before the read-back, was said
+// to hold a line that "could not be cut off", though the cut had worked. The read-back shows only that the ledger held
+// the line after the cut was tried, which is now what is said; a cut that failed reads the same, and is said the same
+test('eighth break test of #193 (R34-1): a whole line read back after the cut is said as read back after the cut was tried, whether the cut failed or another process wrote the line back', () => {
+  // another process's act, captured before the hooks: not this run's
+  const { openSync: openFile, writeSync: writeFile, closeSync: closeFile } = FS;
+  const appendAsAnother = (path, text) => {
+    const fd = openFile(path, 'a');
+    try { writeFile(fd, text); } finally { closeFile(fd); }
+  };
+  const wholeLine = (id) => `cannot append to ledger.jsonl (EIO); the whole line was written, and ledger.jsonl held it when it was read back after this run tried to cut it off: check it before the next run; decision file ${id}-2.json is kept for that line, and its path named the file this run wrote when it was looked at: check it before the next run`;
+  for (const [what, id, cutWorks] of [
+    ['GPT\'s counterexample: the cut worked, and the line was written back to the same ledger before the read-back', 'r34-1', true],
+    ['the cut failing (EPERM), and nothing written back', 'r34-2', false]
+  ]) {
+    const t = tmp();
+    run(req({ taskId: id }), { traceDir: t });
+    const store = join(t, 'ledger.jsonl');
+    const before = readFileSync(store, 'utf8');
+    let line = null;
+    let appended = null;
+    let cut = 0;
+    let acts = 0;
+    const hooks = {
+      appendFileSync: (orig) => (fd, text) => { orig(fd, text); line = String(text); appended = fd; throw fsError('EIO'); },
+      ftruncateSync: (orig) => (fd, ...rest) => {
+        if (fd !== appended) return orig(fd, ...rest);
+        cut += 1;
+        if (!cutWorks) throw fsError('EPERM');
+        orig(fd, ...rest);
+        // the cut worked: the ledger holds what it held before, and nothing more
+        assert.equal(readFileSync(store, 'utf8'), before, `${what}: the cut left the ledger as it was`);
+        appendAsAnother(store, line);
+        acts += 1;
+      }
+    };
+    const open = openFds();
+    assert.throws(() => withFs(hooks, () => run(req({ taskId: id, now: '2026-10-17T19:30:00Z' }), { traceDir: t })), { code: 4, message: wholeLine(id) }, what);
+    assert.equal(cut, 1, `${what}: the cut was tried once`);
+    assert.equal(acts, cutWorks ? 1 : 0, `${what}: the line was written back ${cutWorks ? 'once' : 'never'}`);
+    assert.ok(line !== null && line.endsWith('\n') && line.includes(`"${id}"`), `${what}: this run's whole line was written`);
+    assert.equal(readFileSync(store, 'utf8'), `${before}${line}`, `${what}: the ledger holds what it held before and the line`);
+    assert.ok(existsSync(join(t, 'decisions', `${id}-2.json`)), `${what}: the decision file is kept for that line`);
+    assert.ok(!existsSync(join(t, 'route.lock')), `${what}: the lock released`);
+    assert.equal(openFds(), open, `${what}: no descriptor is left open`);
+  }
 });

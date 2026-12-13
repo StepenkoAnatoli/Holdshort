@@ -145,7 +145,8 @@ the message say nothing is recorded. It is removed only while its path
 names the file this run wrote, held open until then: one another process removed meanwhile is said to be gone, and one
 it put at the path is left as it is, and the message says so; a file put at the path between that look and the removal
 is removed too (`node:fs` has no remove-only-if-it-is-this-one, as for the lock below). When the whole line was written
-and could not be cut off, the message says the file held it when it was read back, and that the decision or Outcome
+and the file held it when it was read back after this run tried to cut it off (the cut may have failed, or worked
+and another process then wrote the line back before the read-back), the message says so, and that the decision or Outcome
 file, kept for that line, was at its path when it was looked at, and asks for both to be checked: another process may
 cut the line off after the read-back, and the run cannot tell. When the path did not name the file appended to when it
 was looked at (another process removed or replaced it meanwhile), what stood there is left as it is, and the message

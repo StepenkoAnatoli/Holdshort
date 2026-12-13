@@ -1300,7 +1300,10 @@ function appendWhole(path, text, read) {
       undone: created
         ? `; nothing stood at the path of ${name}, which this run created, when it was looked at: check it before the next run`
         : `; ${name} was read back as it was before the append, and its path named the file this run appended to when it was looked at: check it before the next run`,
-      whole: `; the whole line was written and could not be cut off, and ${name} held it when it was read back: check it before the next run`,
+      // what the read-back after the cut showed: a cut that worked, followed by another process writing the line back
+      // before the read-back, reads the same as a cut that failed, so the cut is said as tried (eighth break test of #193:
+      // GPT review, round 34: R34-1; before, the line was said to be one that could not be cut off)
+      whole: `; the whole line was written, and ${name} held it when it was read back after this run tried to cut it off: check it before the next run`,
       // what the look at the path showed, when it was made: its entry for a file this run created, which a link put
       // there may lead to; otherwise the file it leads to (GPT review of #193, round 32: R32-1 and R32-2's class; before,
       // the path was said no longer to be the file this run appended to)
