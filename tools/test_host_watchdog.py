@@ -217,19 +217,20 @@ class Watchdog(unittest.TestCase):
                 (["--cleanup-on-exit"], wd.host_execution.Result(0, "", "", 0.1, False, exit_cleanup="none-left"), 0),
                 (["--cleanup-on-exit"], wd.host_execution.Result(1, "", "", 0.1, False, exit_cleanup="failed",
                                                                  exit_cleanup_detail="1 process(es) still in the Job Object"), 1)):
-            with tempfile.TemporaryDirectory() as td:
-                state = Path(td) / "state.json"
-                err = io.StringIO()
+            with self.subTest(code=code, cleanup=result.exit_cleanup):  # a row per entry (GPT on eeed58f, F9)
+                with tempfile.TemporaryDirectory() as td:
+                    state = Path(td) / "state.json"
+                    err = io.StringIO()
 
-                def run(cmd, timeout, cleanup_on_exit=False, _result=result):
-                    seen.append(cleanup_on_exit)
-                    return _result
-                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):  # site wd-cleanup/run act
-                    self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
-                                              "cmd"]), code)
-            lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
-            self.assertEqual(lines, [f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}"]
-                             if result.exit_cleanup else [])
+                    def run(cmd, timeout, cleanup_on_exit=False, _result=result):
+                        seen.append(cleanup_on_exit)
+                        return _result
+                    with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):  # site wd-cleanup/run act
+                        self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
+                                                  "cmd"]), code)
+                lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
+                self.assertEqual(lines, [f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}"]
+                                 if result.exit_cleanup else [])
         self.assertEqual(seen, [False, True, True])
         self.assertEqual(wd.host_execution.Result(0, "", "", 0, False, exit_cleanup="failed", exit_cleanup_detail="x")
                          .exit_cleanup_summary(), "cleanup FAILED (x)")

@@ -3371,6 +3371,39 @@ def unpacking_problems(calls: list, where: str | None) -> list[tuple[int, str]]:
     return out
 
 
+def loop_problems(text: str, tree: ast.AST) -> list[tuple[int, str]]:
+    """An act line (an act or act-block mark, or a site's act) inside a for or while loop of a test method with no
+    subTest row (a with self.subTest(...) inside the loop) around it: every iteration would be one case, the trace
+    one set of acts, so no row could be told from another (GPT on eeed58f, F9: a fault table uses subTest rows)."""
+    lines = text.split("\n")
+    marked = {n for n, line in enumerate(lines, 1) if MARK_IDS.search(line)}
+    parents = _parents(tree)
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    out = []
+    for fn in ast.walk(tree):
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test")):
+            continue
+        for loop in ast.walk(fn):
+            if not isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
+                continue
+            p = parents.get(id(loop))
+            while p is not None and not isinstance(p, funcs):
+                p = parents.get(id(p))
+            if p is not fn:  # a helper's loop: it runs inside whichever row calls the helper
+                continue
+            helpers = [(d.lineno, d.end_lineno) for d in ast.walk(loop) if isinstance(d, funcs)]
+            marked_here = {n for n in marked if not any(lo <= n <= hi for lo, hi in helpers)}
+            rows = [w for w in ast.walk(loop) if isinstance(w, (ast.With, ast.AsyncWith)) and any(
+                isinstance(i.context_expr, ast.Call) and isinstance(i.context_expr.func, ast.Attribute)
+                and i.context_expr.func.attr == "subTest" for i in w.items)]
+            first = loop.body[0].lineno
+            for n in sorted(marked_here):
+                if first <= n <= loop.end_lineno and not any(w.lineno <= n <= w.end_lineno for w in rows):
+                    out.append((n, "an act in a loop with no subTest row around it: its iterations are one case, "
+                                   "no row told from another (GPT on eeed58f, F9)"))
+    return sorted(set(out))
+
+
 def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | None = None,
                   written: dict | None = None, predicted: dict | None = None
                   ) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
@@ -3392,6 +3425,7 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     errors += script_problems(text, tree)
+    errors += loop_problems(text, tree)
     unpacked, errs = unpacking_calls(tree, parents, names, rel)
     errors += errs
     judged = {code for _, _, code, _ in scripts(text, tree)}
@@ -5260,10 +5294,10 @@ def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | No
 # acts that apply that row's own fault. b_row_problems() checks the traced run against them.
 def _b(test: str, *rows) -> dict[tuple[str, str], tuple[str, ...]]:
     """B_ROWS entries for one test (its id after "tools."): each row a one-level subTest's message (a str) or params
-    (a dict), or None for a test that iterates its table without subtests (the test is its one row), with the acts
-    that apply that row's fault."""
+    (a dict), with the acts that apply that row's fault. A table iterated without subTest rows has no row to pin
+    (GPT on eeed58f, F9)."""
     test = "tools." + test
-    return {(test, "" if r is None else _dumps({"msg": canonical(r), "params": canonical({})}) if isinstance(r, str)
+    return {(test, _dumps({"msg": canonical(r), "params": canonical({})}) if isinstance(r, str)
              else _dumps({"params": canonical(dict(r))})): tuple(acts) for r, acts in rows}
 
 
@@ -5271,9 +5305,9 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
     # GPT on 5a84be7, F7: tables whose rows share their acts and supply different values while the code under
     # test runs (a bound, a stat result, a broken copy, a repeated failure): live substitutions, so B
     **_b('test_grok_host.BreakTest742.test_h2_a_module_that_cannot_be_loaded_is_a_refusal_whatever_the_error',
-         ('AttributeError', ('h2/here',)),
-         ('ModuleNotFoundError', ('h2/here',)),
-         ('SyntaxError', ('h2/here',))),
+         ('AttributeError', ('h2/here', 'bt742/attributeerror')),  # each row applies its own fault (GPT on eeed58f,
+         ('ModuleNotFoundError', ('h2/here', 'bt742/modulenotfounderror')),  # F9)
+         ('SyntaxError', ('h2/here', 'bt742/syntaxerror'))),
     **_b('test_grok_host.GPTReview7da420c.test_q16_a_new_ledger_pair_is_published_with_its_directory_flushed',
          ({'attempt': 0}, ('q16/dir-flush-raise', 'q16/fsync-fails')),
          ({'attempt': 1}, ('q16/dir-flush-raise', 'q16/fsync-fails')),
@@ -5448,7 +5482,9 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
          ('fsync', ('wd-sibling-interrupt/fsync-raise',))),
     **_b('test_host_watchdog.Watchdog.test_cleanup_on_exit_is_off_by_default_and_its_result_is_printed_beside_the_o'
          'utcome',
-         (None, ('wd-cleanup/run',))),
+         ({'cleanup': None, 'code': 0}, ('wd-cleanup/run',)),  # subTest rows (GPT on eeed58f, F9)
+         ({'cleanup': 'none-left', 'code': 0}, ('wd-cleanup/run',)),
+         ({'cleanup': 'failed', 'code': 1}, ('wd-cleanup/run',))),
 }
 
 
@@ -5477,6 +5513,42 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
         if missing:
             problems.append(f"B_ROW\t{case}\tthis row did not execute its own declared acts {missing}")
     declared = {t for t, _ in rows}
+    for test, label in sorted(rows):
+        if label == "" and (traced is None or test in traced):
+            problems.append(f"B_ROW\t{test}\ta fault table iterated without subTest rows: no row told from another "
+                            "(GPT on eeed58f, F9)")
+    for test, cases in sorted(by_test.items()):  # GPT on eeed58f, F9: a row's fault applies in that row alone
+        own = {case: set(rows[b_named[case]]) for case in cases if case in b_named}
+        if not own:
+            continue
+        shared = set.intersection(*own.values())
+        for case in cases:
+            if case in own or case in c_named:
+                continue
+            stray = sorted((set(hits.get(case, [])) & set().union(*own.values())) - shared)
+            if stray:  # a parent, or an enclosing level: its verdict is any row's, so a sibling's failure would do
+                problems.append(f"B_ROW\t{case}\tran {stray}, acts of single rows, outside those rows (each fault is "
+                                "applied inside its own row: GPT on eeed58f, F9)")
+        for case in cases:
+            if case in own:
+                stray = sorted((set(hits.get(case, [])) & set().union(*own.values())) - own[case])
+                if stray:
+                    problems.append(f"B_ROW\t{case}\tran {stray}, another row's own acts")
+    for test, cases in sorted(by_test.items()):  # a control: no act every row does not share, and its checks passed
+        controls = [c for c in cases if c in c_named]
+        if not controls:
+            continue
+        leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
+        rows_ = [c for c in leaves if c not in c_named]
+        shared = set.intersection(*(set(hits.get(c, [])) for c in rows_)) if rows_ else set()
+        for c in controls:
+            extra = sorted(set(hits.get(c, [])) - shared)
+            if extra:
+                problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that ran {extra}, acts not every row of its "
+                                "test runs: a fault applied in a control (GPT on eeed58f, F9)")
+            if results.get(c, {}).get("outcome") != "pass":
+                problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that did not pass its own checks "
+                                f"({results.get(c, {}).get('outcome')}): its declared behaviour is unshown")
     for test, cases in sorted(by_test.items()):
         leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
         if test in declared:

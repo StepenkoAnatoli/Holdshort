@@ -4026,6 +4026,37 @@ class T(unittest.TestCase):
 '''
 
 
+# A table iterated without subTest rows (GPT on eeed58f, F9): its iterations are one case; a helper's loop runs
+# inside the row calling it.
+UNROWED_LOOP = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_rows(self):
+        for fault in (True, False):
+            got = []
+            if fault:
+                got.append(1)  # act fx/loop write -> pass
+            self.assertEqual(len(got), 1 if fault else 0)
+
+    def test_control_rows(self):
+        for fault in (True, False):
+            with self.subTest(fault=fault):
+                got = []
+                if fault:
+                    got.append(1)  # act fx/rowed write -> pass
+                self.assertEqual(len(got), 1 if fault else 0)
+
+    def test_control_a_helper_looping_inside_a_row(self):
+        def each(items):
+            for x in items:
+                x.append(1)  # act fx/helper write -> pass
+        with self.subTest("one"):
+            each([[]])
+'''
+
+
 UNCOVERED_ROW = '''
 import unittest
 
@@ -5234,13 +5265,14 @@ class Inventory(unittest.TestCase):
                 names = {t.id for t in n.targets if isinstance(t, ast.Name)}
                 if "MALFORMED" in names:
                     sources["MALFORMED"] = n.value
-                keys = {getattr(k, "value", None) for k in n.value.keys}
-                if "breakages" in names and "ModuleNotFoundError" in keys:
-                    sources["bt742"] = n.value
+            if isinstance(n, ast.FunctionDef) and n.name.startswith("test_h2_"):  # each row's own broken text
+                sources["bt742"] = [a.value for a in ast.walk(n) if isinstance(a, ast.Assign)  # (GPT on eeed58f, F9)
+                                    and [ast.unparse(x) for x in a.targets] == ["text"]]
         for label, wanted in (("breakages", ("breakages/",)), ("MALFORMED", ("malformed/",)), ("bt742", ("bt742/",))):
             with self.subTest(label):
-                self.assertIsInstance(sources[label], ast.Dict)
-                for value in sources[label].values:
+                values = sources[label].values if isinstance(sources[label], ast.Dict) else sources[label]
+                self.assertTrue(values, label)
+                for value in values:
                     self.assertTrue(covered(value, wanted), (label, value.lineno))
         calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                  and n.func.attr == "tree" and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"]
@@ -5374,6 +5406,12 @@ class Inventory(unittest.TestCase):
                     expected.add(1)
                 self.assertEqual(sorted(set(problem_lines(p))), sorted(expected), p.stdout)
 
+    def test_gpt_r36_f9_a_loop_running_acts_needs_subtest_rows(self):
+        tree = Tree({"fx_loops.py": UNROWED_LOOP})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        self.assertEqual(problem_lines(p), [at(UNROWED_LOOP, "fx/loop write")], p.stdout)
+
     def test_an_import_replacement_is_exempt_only_where_installed_and_forwarding_unchanged(self):
         for name, text in (("fx_forwarding.py", FORWARDING),):
             with self.subTest(name):
@@ -5414,9 +5452,36 @@ class Inventory(unittest.TestCase):
         self.assertEqual(FM.b_row_problems(results, own, {("n.T.u", "x"): ("fx/x",)}, controls, {"m.T.t"}),
                          ["B_ROW\tm.T.t\tits rows execute acts: a fault table with no B_ROWS (its rows must be "
                           "declared, whether or not they differ in acts: GPT on 5a84be7, F7)"])
-        whole = {"w.T.t": {"outcome": "pass"}}  # a fault table iterated without subtests: the test is its row
-        self.assertEqual(FM.b_row_problems(whole, {"w.T.t": ["fx/a"]}, {("w.T.t", ""): ("fx/a",)}, {}), [])
-        self.assertEqual(len(FM.b_row_problems(whole, {"w.T.t": []}, {("w.T.t", ""): ("fx/a",)}, {})), 1)
+        whole = {"w.T.t": {"outcome": "pass"}}  # a fault table iterated without subtests: refused (GPT on eeed58f,
+        self.assertEqual(FM.b_row_problems(whole, {"w.T.t": ["fx/a"]}, {("w.T.t", ""): ("fx/a",)}, {}), [  # F9)
+            "B_ROW\tw.T.t\ta fault table iterated without subTest rows: no row told from another (GPT on eeed58f, "
+            "F9)"])
+        self.assertEqual(len(FM.b_row_problems(whole, {"w.T.t": []}, {("w.T.t", ""): ("fx/a",)}, {})), 2)
+
+    def test_gpt_r36_f9_a_rows_fault_runs_in_that_row_and_a_control_runs_none(self):
+        """h2's faults ran before its rows, so the parent's verdict stood for every row (GPT on eeed58f, F9): a row's
+        own act outside its row, or in a sibling, is an error; a control may run only acts every row runs, and must
+        pass."""
+        FM = load_tool()
+
+        def case(label):
+            return "m.T.t" + FM.case_level([("tools/x.py", 3)], label, {})
+        r1, r2, r3 = case("one"), case("two"), case("control")
+        results = {c: {"outcome": "pass"} for c in ("m.T.t", r1, r2, r3)}
+        rows = {("m.T.t", FM.case_label(r1)): ("fx/setup", "fx/fault-one"),
+                ("m.T.t", FM.case_label(r2)): ("fx/setup", "fx/fault-two")}
+        controls = {("m.T.t", FM.case_label(r3)): "an input"}
+        own = {r1: ["fx/setup", "fx/fault-one"], r2: ["fx/setup", "fx/fault-two"], r3: ["fx/setup"]}
+        self.assertEqual(FM.b_row_problems(results, own, rows, controls), [])  # control
+        before = {**own, "m.T.t": ["fx/fault-one", "fx/fault-two"]}  # h2's shape: the faults applied before the rows
+        self.assertEqual(len(FM.b_row_problems(results, before, rows, controls)), 1)
+        sibling = {**own, r2: ["fx/setup", "fx/fault-two", "fx/fault-one"]}
+        self.assertTrue(any("another row's own acts" in p for p in FM.b_row_problems(results, sibling, rows, controls)))
+        faulted = {**own, r3: ["fx/setup", "fx/fault-one"]}
+        self.assertTrue(any("a fault applied in a control" in p
+                            for p in FM.b_row_problems(results, faulted, rows, controls)))
+        failed = {**results, r3: {"outcome": "fail"}}
+        self.assertTrue(any("did not pass its own checks" in p for p in FM.b_row_problems(failed, own, rows, controls)))
 
     def test_a_pin_names_exactly_one_full_case(self):
         """A B_ROWS or CONTROL_CASES pin names exactly one case: a label two cases share (one message at two call

@@ -1833,11 +1833,14 @@ class BreakTest742(Dispatch):
         good = (D.HERE / "brief_route.py").read_text(encoding="utf-8")
         fut = "from __future__ import annotations\n"
         self.assertEqual(good.count(fut), 1)
-        breakages = {"ModuleNotFoundError": good.replace(fut, fut + "import holdshort_bt742_no_such_module\n"),  # act bt742/modulenotfounderror replace -> breakages = {'ModuleNotFoundError': good,
-                     "SyntaxError": good + "\ndef (\n",  # not a cut: where a cut lands depends on the length  # act bt742/syntaxerror replace -> 'SyntaxError': good,
-                     "AttributeError": good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")}  # act bt742/attributeerror replace -> 'AttributeError': good}
-        for kind, text in breakages.items():
+        for kind in ("ModuleNotFoundError", "SyntaxError", "AttributeError"):  # each fault applied in its own row
             with self.subTest(kind):
+                if kind == "ModuleNotFoundError":
+                    text = good.replace(fut, fut + "import holdshort_bt742_no_such_module\n")  # act bt742/modulenotfounderror replace -> text = good
+                elif kind == "SyntaxError":
+                    text = good + "\ndef (\n"  # not a cut: where a cut lands depends on the length  # act bt742/syntaxerror replace -> text = good
+                else:
+                    text = good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")  # act bt742/attributeerror replace -> text = good
                 root = self.dir / f"copy-{kind}"
                 shutil.copytree(D.HERE, root / "hosts" / "grok")
                 (root / "tools").symlink_to(D.HERE.parents[1] / "tools")
