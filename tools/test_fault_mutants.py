@@ -3296,6 +3296,19 @@ class Another(unittest.TestCase):
         other.send(Path("unexpected.csv"))
 
 
+class Described(unittest.TestCase):
+    @property
+    def other(self):
+        return self
+
+    def put_it(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_gpt_r36_a_property_returning_self(self):
+        self.put_it(Path("known.txt"))
+        self.other.put_it(Path("different.csv"))
+
+
 class Skipped(unittest.TestCase):
     @unittest.skipIf(False, "never skipped")
     def emit_skipped(self, path):
@@ -3356,6 +3369,37 @@ class E:
         Path("child.py").write_text(self.STATIC)
 
 
+class G:
+    SHOWN = "pass"
+
+    def emit_shown(self):
+        Path("child.py").write_text(self.SHOWN)  # EXPECT
+
+
+class H(unittest.TestCase):
+    KEPT_H = "pass"
+
+    def emit_h(self):
+        Path("child.py").write_text(self.KEPT_H)
+
+    def test_r36_self_calls_only_control(self):
+        self.emit_h()
+
+
+class K:
+    KS = "pass"
+
+    def emit_k(self):
+        Path("child.py").write_text(self.KS)  # EXPECT
+
+
+class L:
+    LS = "pass"
+
+    def emit_l(self):
+        Path("child.py").write_text(self.LS)
+
+
 def through_a_parameter(C):
     Path("p.py").write_text(C.SCRIPT)  # EXPECT
 
@@ -3388,6 +3432,14 @@ class T(unittest.TestCase):
         E().emit_rebound()
         E().emit_kept()
         E().emit_skipped()
+
+    def test_gpt_r36_an_unbound_call_given_another_object(self):
+        G.emit_shown(SimpleNamespace(SHOWN="print(2)"))
+
+    def test_r36_an_instance_made_elsewhere(self):  # only <Class>().<method>() inline is the class's own instance
+        k = K()
+        k.emit_k()
+        L().emit_l()
 
 
 class U(T):

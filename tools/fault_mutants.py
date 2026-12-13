@@ -2113,7 +2113,9 @@ class WrittenNames:
         the file outside the family (Broken.write); a name every binding of which is an import, or the value (or
         a with item's target) of a call of something outside the family (open, io.StringIO, Tee()); or self.<x>
         (x not method) whose every store in the file is such a value (self.wfile = Tee()), or which the file never
-        stores (set by a library base class). Anything else, self or a name bound to it included, is not."""
+        stores (set by a library base class), and which no class of the file binds in its body (a def, a property or
+        any other descriptor, a class attribute: what self.<x> gives is then unproven: GPT on eeed58f, F6). Anything
+        else, self or a name bound to it included, is not."""
         if depth > 8:
             return False
         if isinstance(e, ast.Name):
@@ -2123,6 +2125,8 @@ class WrittenNames:
             return bool(bound) and all(self._value_outside(b, family, method, depth) for b in bound)
         if (isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id == "self"
                 and e.attr != method):
+            if any(isinstance(c, ast.ClassDef) and e.attr in _class_body_names(c) for c in ast.walk(self.tree)):
+                return False  # a def, property, descriptor or class attribute of that name: unproven
             stores = [n for n in ast.walk(self.tree) if isinstance(n, ast.Attribute) and n.attr == e.attr
                       and isinstance(n.ctx, (ast.Store, ast.Del))]
             return all(self._value_outside(s, family, method, depth) for s in stores)
@@ -2932,6 +2936,55 @@ def _copied_tree(node: ast.Call, path: ast.AST, names: Names, parents: dict[int,
                and ast.unparse(n.args[1]) == ast.unparse(path.left) for n in ast.walk(scope))
 
 
+def _class_body_names(c: ast.ClassDef) -> set[str]:
+    """The names a class body binds directly: its defs, classes and assigned attributes."""
+    out = set()
+    for s in c.body:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(s.name)
+        for t in (s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(
+                s, (ast.AnnAssign, ast.AugAssign)) else []):
+            out |= {x.id for x in ast.walk(t) if isinstance(x, ast.Name)}
+    return out
+
+
+def _only_self_called(tree: ast.AST, method: ast.FunctionDef, up) -> bool:
+    """Every reference to method's name in the file is self.<name>(...) called in a method of method's class or of
+    a subclass of it in the file (each self its method's instance, _self_method), or <Class>().<name>(...) on a new
+    instance of one of those classes (its name bound once, to it), and no string in the file names it
+    (a getattr): its self is then always an instance of that class, never another object an unbound call passes
+    (GPT on eeed58f, F6: C.emit(SimpleNamespace(SCRIPT="print(2)")))."""
+    name, owner = method.name, up(method)
+    family, grew = {owner.name}, True
+    classes = [c for c in ast.walk(tree) if isinstance(c, ast.ClassDef)]
+    classes_by = {c.name: c for c in classes}
+    while grew:
+        grew = False
+        for c in classes:
+            if c.name not in family and any(isinstance(b, ast.Name) and b.id in family for b in c.bases):
+                family.add(c.name)
+                grew = True
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Constant) and n.value == name:
+            return False
+        if isinstance(n, ast.Name) and n.id == name:
+            return False
+        if isinstance(n, ast.Attribute) and n.attr == name:
+            call = up(n)
+            if not (isinstance(call, ast.Call) and call.func is n):
+                return False
+            v = n.value
+            if (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id in family
+                    and [b for b in _bindings(tree, v.func.id, whole=True)] == [classes_by[v.func.id]]):
+                continue  # <Class>().<name>(...): a new instance of the family, bound to it
+            if not (isinstance(v, ast.Name) and v.id == "self"):
+                return False
+            m = _self_method(v, up)
+            if m is None or not isinstance(up(m), ast.ClassDef) or up(m).name not in family:
+                return False
+    return True
+
+
 def _self_method(node: ast.Name, up) -> ast.FunctionDef | None:
     """The method whose instance node (a Name self) is, else None: the function holding node that stands directly in
     a class body, undecorated but by unittest's skip decorators (_keeps_instance: a staticmethod's or classmethod's
@@ -3009,9 +3062,10 @@ def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
         return _bindings(tree, c.name, whole=True) == [c]
     if e.value.id != "self":  # Class.NAME: the name the class statement binds, bound nowhere else (GPT on 660c1df,
         return s.value.value if e.value.id == cls.name and bound_once(cls) else None  # F5: a local C shadowed it)
-    node = _self_method(e.value, lambda n: getattr(n, "fm_parent", None))  # self: its method's instance, the
-    if node is None:  # method undecorated and self bound by nothing else in it (GPT on 5a84be7, F4)
-        return None
+    up = lambda n: getattr(n, "fm_parent", None)  # noqa: E731
+    node = _self_method(e.value, up)  # self: its method's instance, the method undecorated and self bound by nothing
+    if node is None or not _only_self_called(tree, node, up):  # else in it (GPT on 5a84be7, F4), and the method
+        return None  # reached only by self calls in its class family (GPT on eeed58f, F6)
     node = node.fm_parent
     seen = set()
     while node is not None and node.name not in seen:  # the method's class, or one of its bases in the file, each
