@@ -2242,6 +2242,23 @@ class ReviewRoundF1cf6b2(unittest.TestCase):
         self.assertTrue(sc._pr_number_ok(1))
 
 
+def _isolate_from_ambient_proxies(test: unittest.TestCase) -> None:
+    """For a test that drives the default opener (sc._open, proxies from the
+    environment) against a loopback server: bypass every proxy, and set an
+    unreachable one, so an ambient proxy can neither carry the request nor go
+    unnoticed if the bypass ever stopped working."""
+    import os
+    from unittest import mock
+
+    patcher = mock.patch.dict(os.environ, {
+        "http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+        "no_proxy": "*", "NO_PROXY": "*",
+    })
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class BreakTest740fef3(unittest.TestCase):
     """Break test of 740fef3: contract probes from a fresh reader. Each is red
     on 740fef3."""
@@ -2295,6 +2312,7 @@ class BreakTest740fef3(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        _isolate_from_ambient_proxies(self)
         api = sc.GitHub("dummy", api_root=f"http://127.0.0.1:{server.server_port}")
         for method in ("POST", "PATCH", "DELETE"):
             with self.subTest(method=method):
@@ -2354,6 +2372,7 @@ class ReviewRound2f2b813(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        _isolate_from_ambient_proxies(self)
         return sc.GitHub("dummy", api_root=f"http://127.0.0.1:{server.server_port}"), seen
 
     def test_f2_a_write_redirect_to_a_malformed_location_is_its_own_status(self):
