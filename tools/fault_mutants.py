@@ -3743,6 +3743,45 @@ def inventory():
 # ---- the trace and the per-case results (run inside a copy of the tree) ----
 
 _CASE = ["-"]
+_THREAD = threading.local()  # a thread's own case: the one open at its Thread.start (GPT on eeed58f, F11)
+_ENDED: set = set()  # the cases (rows, tests) that have ended
+_LATE: dict[str, list] = {}  # a case: what its threads did after it ended
+
+
+def _case() -> str:
+    """The case an event of this thread belongs to: the case open now, for the main thread; for any other thread, the
+    case open when it was started (a per-request handler thread, the requesting row), whichever case is open when it
+    acts. An event of a thread whose case has ended is recorded as late (_LATE): an error (the coordinator's rule on
+    GPT on eeed58f, F11: a worker started in row A and released in row B acts for A, after A ended)."""
+    mine = getattr(_THREAD, "case", None)
+    if mine is None:
+        return _CASE[0]
+    if mine in _ENDED:
+        late = _LATE.setdefault(mine, [])
+        if len(late) < 8:
+            late.append(threading.current_thread().name)
+    return mine
+
+
+def _thread_cases():
+    """Capture the case open at each Thread.start and carry it into the thread (_case()). Returns a function that
+    undoes it."""
+    start, inner = threading.Thread.start, threading.Thread._bootstrap_inner
+
+    def started(self):
+        self._holdshort_case = _CASE[0]
+        return start(self)
+
+    def bootstrap(self):
+        _THREAD.case = getattr(self, "_holdshort_case", None)
+        return inner(self)
+    threading.Thread.start, threading.Thread._bootstrap_inner = started, bootstrap
+
+    def undo():
+        threading.Thread.start, threading.Thread._bootstrap_inner = start, inner
+    return undo
+
+
 _HITS: dict[str, set] = {}
 _MARKS: dict[str, dict[int, list[str]]] = {}
 
@@ -3818,7 +3857,7 @@ def _tracer(out=None):
         if event == "line":
             ids = _marks_for(frame.f_code.co_filename).get(frame.f_lineno)
             if ids:
-                case = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if out else _CASE[0]
+                case = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if out else _case()
                 new = [i for i in ids if i not in _HITS.setdefault(case, set())]
                 if new:
                     _HITS[case].update(new)
@@ -3977,7 +4016,7 @@ def _audit_caller(frame) -> list | None:
 def _audit_record(rec: dict):
     rec["t"] = time.monotonic_ns()  # one clock for every process: writes ordered before a child's start (F3)
     rec["pid"], rec["proc"] = os.getpid(), _AUDIT["proc"]  # a process: its pid and its hook's own token (a pid
-    rec["case"] = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if _AUDIT["child"] else _CASE[0]  # can be reused)
+    rec["case"] = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if _AUDIT["child"] else _case()  # can be reused)
     os.write(_AUDIT["fd"], (json.dumps(rec, default=repr) + "\n").encode("utf-8"))
 
 
@@ -4885,6 +4924,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
         os.environ["PYTHONPATH"] = os.pathsep.join([str(trace_dir / "site"), os.environ.get("PYTHONPATH", "")])
         os.environ["HOLDSHORT_ACT_FILES"] = os.pathsep.join(FILES)
         audit_install(str(trace_dir), str(ROOT), FILES, False)  # before any test module is imported
+        _thread_cases()
     original_subtest = unittest.TestCase.subTest
 
     def set_case(case):
@@ -4909,6 +4949,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
             try:
                 yield
             finally:
+                _ENDED.add(key)
                 set_case(previous)
     unittest.TestCase.subTest = subTest
 
@@ -4923,6 +4964,10 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
         def startTest(self, test):
             super().startTest(test)
             set_case(test.id())
+
+        def stopTest(self, test):
+            _ENDED.add(test.id())
+            super().stopTest(test)
 
         def addSuccess(self, test):
             record(key_of(test), {"outcome": "pass"})
@@ -4993,7 +5038,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
                     audit.append(json.loads(line))
                 except ValueError:  # a record cut short (a killed child): an error of its own
                     audit.append({"event": "?", "error": f"a record that does not parse in {f.name}"})
-    out.write_text(json.dumps({"results": results, "hits": hits, "audit": audit}), encoding="utf-8")
+    out.write_text(json.dumps({"results": results, "hits": hits, "audit": audit, "late": _LATE}), encoding="utf-8")
     return 0
 
 
@@ -5605,6 +5650,9 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     preds = extra_predictions({rel: predictions(rel, snapshot) for rel in FILES}, list(extra))
     audit, counts = audit_problems(traced.get("audit", []), preds, str(snapshot.resolve()), head)
     uncovered += audit
+    uncovered += [f"THREAD\t{case}\ta thread started in this case acted after it ended ({', '.join(names)[:120]}): "
+                  "what it did has no case of its own (GPT on eeed58f, F11)"
+                  for case, names in sorted(traced.get("late", {}).items())]
     for test, n in sorted(counts.items()):  # deletes, chmods and the like: counted, never judged (AUDIT_RECORDED)
         print(f"RECORDED\t{test}\t" + ", ".join(f"{e} {k}" for e, k in sorted(n.items())), flush=True)
     for line in uncovered:

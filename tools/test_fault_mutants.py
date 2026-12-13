@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -5489,6 +5490,33 @@ class Inventory(unittest.TestCase):
                             for p in FM.b_row_problems(results, faulted, rows, controls)))
         failed = {**results, r3: {"outcome": "fail"}}
         self.assertTrue(any("did not pass its own checks" in p for p in FM.b_row_problems(failed, own, rows, controls)))
+
+    def test_gpt_r36_f11_a_worker_keeps_the_row_that_started_it(self):
+        """GPT's two-row barrier (on eeed58f, F11): a worker started in row A, released after row B opened, acts for
+        A, after A ended: recorded as late; a thread the test started acts for the test, never for the row open."""
+        FM = load_tool()
+        undo = FM._thread_cases()
+        self.addCleanup(undo)
+        self.addCleanup(FM._ENDED.clear)
+        self.addCleanup(FM._LATE.clear)
+        go, got = threading.Event(), {}
+
+        def worker(name):
+            go.wait(10)
+            got[name] = FM._case()
+        FM._CASE[0] = "m.T.t"
+        server = threading.Thread(target=worker, args=("server",))
+        server.start()  # started by the test, before its rows
+        FM._CASE[0] = "m.T.t @A"
+        row_a = threading.Thread(target=worker, args=("a",))
+        row_a.start()
+        FM._ENDED.add("m.T.t @A")  # row A ends; row B opens
+        FM._CASE[0] = "m.T.t @B"
+        go.set()
+        row_a.join(10)
+        server.join(10)
+        self.assertEqual(got, {"a": "m.T.t @A", "server": "m.T.t"})
+        self.assertEqual(FM._LATE, {"m.T.t @A": [row_a.name]})  # the server's test is still open: not late
 
     def test_a_pin_names_exactly_one_full_case(self):
         """A B_ROWS or CONTROL_CASES pin names exactly one case: a label two cases share (one message at two call
