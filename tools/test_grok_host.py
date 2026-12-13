@@ -3342,7 +3342,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         target.write_text("keep")
         cases = {"a directory at watchdog-state.json.tmp": lambda tmp: tmp.mkdir()}
         if os.name != "nt":
-            cases["a symbolic link at watchdog-state.json.tmp"] = lambda tmp: os.symlink(target, tmp)
+            cases["a symbolic link at watchdog-state.json.tmp"] = lambda tmp: os.symlink(target, tmp)  # no-act: a fixture's entry, prepared before the call
         for n, (label, prepare) in enumerate(cases.items()):
             with self.subTest(label):
                 st = self.dir / f"q1-st-{n}"
@@ -3468,7 +3468,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
         fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)  # no-act: the run's own ledger, created empty
         os.close(fd)
-        os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))
+        os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))  # no-act: the run's own ledger pair, linked before the call
         t, rc, out = self.run_parent(D, self.dispatch_args(brief))
         self.assert_refused_before_reservation(out, rc, t, h, self.dir / "st", "is the same file as")
         self.assertEqual(self.ledger.read_bytes(), b"")
@@ -3527,7 +3527,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         before = state.read_bytes()
         ledger = self.dir / "q8-linked-ledger.txt"
         try:
-            os.link(state, ledger)
+            os.link(state, ledger)  # no-act: the fixture's linked ledger, prepared before the call
         except OSError as e:
             self.skipTest(f"no hard links here ({e})")
         t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q8-link"))
@@ -4424,7 +4424,7 @@ sys.exit(d.main(sys.argv[1:]))
         import shutil
         src = ROOT / "tests" / "fixtures" / "grok-legacy-ledgers" / name
         dst = self.dir / f"legacy-{name}"
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst)  # no-act: a legacy fixture's copy, prepared before the call
         for f in dst.iterdir():
             os.chmod(f, 0o600)
         return dst / "ledger.txt"
@@ -4468,7 +4468,7 @@ sys.exit(d.main(sys.argv[1:]))
             with self.subTest(label):
                 if fixture:
                     self.ledger = self.legacy_copy(fixture)
-                    shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))
+                    shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))  # no-act: the legacy fixture moved, before the call
                     self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
                 else:
                     (self.dir / f"q29b-{n}").mkdir()
@@ -4493,7 +4493,7 @@ sys.exit(d.main(sys.argv[1:]))
             with self.subTest(f"control {n}"):
                 self.ledger = self.dir / f"q29b-new-{n}.txt"
                 if pre:
-                    self.ledger.with_name(self.ledger.name + pre).touch(0o600)
+                    self.ledger.with_name(self.ledger.name + pre).touch(0o600)  # no-act: a control's ledger file, created before the call
                 p, st = self.dispatch(brief, self.decision_for(brief), state=f"q29b-new-{n}")
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertTrue(self.ledger.read_text().startswith("generation "))

@@ -1781,8 +1781,8 @@ WRITE_NAME_FORMS = {
 # The suffixes, and the names without one, of every non-.py file the host suites write (tools/test_fault_mutants.py
 # checks they write exactly these); a .py name is a script's carrier.
 WRITTEN_SUFFIXES = frozenset({".auth", ".bin", ".json", ".lock", ".log", ".paused", ".returned", ".tmp", ".txt",
-                              "elsewhere", "ledger-fifo", "made-through-the-link", "q1-elsewhere", "q35-release",
-                              "ran"})
+                              ".1", ".bak", "a-fifo", "elsewhere", "grok", "ledger-fifo", "made-through-the-link",
+                              "q1-elsewhere", "q35-release", "ran", "tools"})
 # A launch: a literal list whose first element is sys.executable, then these flags only, then "-c" and a literal
 # script, or a script path whose final names all end in .py.
 LAUNCH_FLAGS = (("-X", "utf8"),)
@@ -1838,9 +1838,29 @@ UNNAMED_WRITES = {
         (3, 'hand-off file', 'a replacement writes the authorization at the path dispatch passes it'),
     'fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),':
         (1, 'watchdog state', "a fixture's state file, the parameter of a lambda in a fixture table"),
+    'cases["a symbolic link at watchdog-state.json.tmp"] = lambda tmp: os.symlink(target, tmp)':
+        (1, 'watchdog state', "a fixture's link at the temporary name the code under test passes it"),
+    'os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))':
+        (1, 'ledger pair', 'self.ledger, rebound by tests, linked as its own auth ledger'),
+    'os.link(state, ledger)':
+        (1, 'ledger', 'a ledger name bound twice in its test, linked to the state'),
+    'shutil.copytree(src, dst)':
+        (1, 'fixture copy', "legacy_copy's destination, named by its caller's fixture"),
+    'shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))':
+        (1, 'fixture copy', "a legacy fixture's directory, moved under a per-case name"),
+    'self.ledger.with_name(self.ledger.name + pre).touch(0o600)':
+        (1, 'ledger pair', "self.ledger, rebound by tests, its pair's present file"),
+    'os.mkfifo(path)':
+        (1, 'brief', "a swap helper called as a value from its loop's literal tuple, on the brief dispatch reads"),
+    'os.mkfifo(brief)':
+        (1, 'brief', "a swap helper called as a value from its loop's tuple, on the brief the child reads"),
+    'os.rename(f, f.with_name(f.name + ".old"))':
+        (1, 'ledger pair', 'the files its caller passes, moved aside'),
+    'f.rename(f.with_name(f.name + ".archive"))':
+        (1, 'ledger pair', 'self.ledger and its auth ledger, rebound by tests, moved aside'),
+    'shutil.copy2(b_dir / name, auth.parent / name)':
+        (1, 'hand-off file', "a replacement copies another hand-off's files into the directory dispatch passes it"),
 }
-OTHER_WRITERS = {"rename": 0, "replace": 0, "link": 1, "symlink": 1, "symlink_to": None, "hardlink_to": None,
-                 "copy": 1, "copy2": 1, "copyfile": 1, "copytree": 1, "move": 1, "touch": None, "mkfifo": 0}
 
 
 class WrittenNames:
@@ -2051,10 +2071,31 @@ def written_suffix(name: str) -> str:
     return suffix or name
 
 
+CREATING_CALLS = {"os.rename": 1, "os.replace": 1, "os.link": 1, "os.symlink": 1, "os.mkfifo": 0, "os.mknod": 0,
+                  "shutil.copy": 1, "shutil.copy2": 1, "shutil.copyfile": 1, "shutil.copytree": 1, "shutil.move": 1}
+CREATING_METHODS = {"rename": 0, "replace": 0, "link_to": 0, "symlink_to": None, "hardlink_to": None, "touch": None}
+
+
 def _write_target(call: ast.Call, names: Names):
     """(what, the written path's expression, the content's expression or None) of a write, else None; (what,
-    None, None) for an open() whose mode is no literal."""
+    None, None) for an open() whose mode is no literal. A write is also every call that creates or replaces a file
+    (GPT on 660c1df, F3): CREATING_CALLS (its destination argument), classified by what the callee resolves to before
+    any method is read, and CREATING_METHODS (pathlib's: the destination argument, or the path itself), of which
+    .replace with other than one positional argument is str.replace."""
     f = call.func
+    meaning = names.resolve(f)
+    if meaning in CREATING_CALLS:
+        k = CREATING_CALLS[meaning]
+        return meaning, (call.args[k] if len(call.args) > k and not isinstance(call.args[k], ast.Starred)
+                         and not call.keywords else None), None
+    if isinstance(f, ast.Attribute) and f.attr in CREATING_METHODS and not (meaning or "").startswith(("os.",
+                                                                                                         "shutil.")):
+        if f.attr == "replace" and (len(call.args) != 1 or call.keywords):
+            return None  # str.replace(old, new[, count])
+        k = CREATING_METHODS[f.attr]
+        if k is None:
+            return "." + f.attr, f.value, None
+        return "." + f.attr, (call.args[k] if len(call.args) > k else None), None
     if isinstance(f, ast.Attribute) and f.attr in ("write_text", "write_bytes"):
         return f.attr, f.value, call.args[0] if call.args else None
     meaning = names.resolve(f)
@@ -2497,26 +2538,6 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
                     continue
                 out.append((node.lineno, f"{an(what)} of a .py file ({name}) whose content is no script the "
                                          f"inventory judges {note}"))
-    for node in ast.walk(tree):  # where a .py file is run or loaded, every other writer names its file
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr in OTHER_WRITERS):
-            continue
-        ran = run.get(id(names.scopes(node)[0]))
-        if not ran or node.func.attr == "replace" and len(node.args) != 1:  # str.replace takes two
-            continue
-        at = OTHER_WRITERS[node.func.attr]
-        if names.resolve(node.func) in ("os.rename", "os.replace", "os.link", "os.symlink"):
-            at = 1
-        dest = node.func.value if at is None else (node.args[at] if len(node.args) > at else None)
-        got = wn.final(dest)
-        if got is None and unnamed_code(lines[node.lineno - 1]) in UNNAMED_WRITES and _accounted(
-                node, lines, names, parents, marked):
-            unnamed.append(node)
-            seen["unnamed"].append(unnamed_code(lines[node.lineno - 1]))
-            continue
-        if got is None or got & ran:
-            out.append((node.lineno, f"a {node.func.attr} where a .py file is run or loaded, to a file the inventory "
-                                     f"cannot name or the one run {note}"))
     for node, scope, got in launches:  # a carrier run: written by name in the same function, no unnamed write there
         if not all(any(s is scope and n == name for s, n in carriers) for name in got):
             out.append((node.lineno, f"a launch of {sorted(got)}, a .py file not written by name in the same function "

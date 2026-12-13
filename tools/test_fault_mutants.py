@@ -3090,6 +3090,60 @@ class T(unittest.TestCase):
 '''
 
 
+CREATING = '''
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+def move_aside():
+    os.rename("data.txt", "child.py")  # EXPECT
+
+
+class T(unittest.TestCase):
+    def test_gpt_os_replace(self):
+        Path("child.py").write_text("pass")
+        Path("data.txt").write_text("print(1)")
+        os.replace("data.txt", "child.py")  # EXPECT
+        subprocess.run([sys.executable, "child.py"])
+
+    def test_gpt_path_replace(self):
+        Path("child.py").write_text("pass")
+        Path("data.txt").write_text("print(1)")
+        Path("data.txt").replace(Path("child.py"))  # EXPECT
+        subprocess.run([sys.executable, "child.py"])
+
+    def test_gpt_a_nested_helper_renames(self):
+        Path("child.py").write_text("pass")
+        Path("data.txt").write_text("print(1)")
+        move_aside()
+        subprocess.run([sys.executable, "child.py"])
+
+    def test_string_replace_control(self):
+        self.assertEqual("a.txt".replace(".txt", ".json"), "a.json")
+        Path("data.txt").write_text("x".replace("x", "y"))
+
+    def test_class(self):
+        shutil.copy("data.txt", "c.py")  # EXPECT
+        shutil.copy2("data.txt", Path("d.py"))  # EXPECT
+        os.link("data.txt", "e.py")  # EXPECT
+        os.symlink("data.txt", "f.py")  # EXPECT
+        Path("g.py").symlink_to("data.txt")  # EXPECT
+        Path("h.py").hardlink_to("data.txt")  # EXPECT
+        Path("i.py").touch()  # EXPECT
+        shutil.move("data.txt", "j.py")  # EXPECT
+        shutil.copy("data.txt", "k.csv")  # EXPECT
+        os.rename("data.txt", self.where())  # EXPECT
+        shutil.copy("data.txt", "kept.json")
+
+    def where(self):
+        return "x.json"
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -4557,6 +4611,17 @@ class Inventory(unittest.TestCase):
             self.assertIn(f'patch.object({obj}, "{attr}"', texts[file])
         for name in tool.UNSTARTABLE:
             self.assertTrue(any(f'"{name}"' in text for text in texts.values()), name)
+
+    def test_every_call_that_creates_or_replaces_a_file_is_a_named_write(self):
+        for name, text in (("fx_creating.py", CREATING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})
