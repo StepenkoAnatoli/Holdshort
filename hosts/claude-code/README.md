@@ -170,7 +170,12 @@ before the next run. A file this run did remove from its path (after a failed wr
 of the copy) is said to be removed again only when that descriptor then shows it has no name left: another process may
 have given it a second name meanwhile (the copy at the stats' path, say), which the removal leaves. Then it is said to
 still have a directory entry, or, if its link count cannot be read, that whether it still exists could not be checked,
-and it is left to be checked before the next run (for the copy, with the stats). The same look decides a write that succeeded: a decision or
+and it is left to be checked before the next run (for the copy, with the stats). A removal that fails for another reason
+(`EPERM`, say) shows only that the file may still stand: its path and its link count are looked at again, and it is named
+for removal (and a decision or Outcome file said to stand without its ledger line) only where it is still this run's at
+its path with no other name. Otherwise the message says what that look found (another file at its path, the path empty
+and the file with no name left or with one elsewhere, a second name, or a look that could not be made), the file is left
+as it is, and the checks are asked for as above: for the copy, the stats as well. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before
@@ -221,7 +226,9 @@ atomic compare-and-remove, and a lock retaken between that check and the removal
 because nothing stood at the path is taken to leave the lock gone (its folder is the trace, and moving a trace while a
 run holds it is unsupported), and one another run took since is left, not named. A lock that could not
 be written or removed is named, for the lead to remove, and one whose path could not be looked at is named, to be
-removed only if no run is in progress. Folders are known as this run's by path, for the same reason: one
+removed only if no run is in progress. A removal that fails for another reason than an empty path is named from the look
+made before it, as the lock's descriptor is closed first: a lock removed and retaken between them is named too, which
+is the unsupported case above (unlike a file this run wrote, which is looked at again). Folders are known as this run's by path, for the same reason: one
 this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. A
 `ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
 it is removed only while the path names that file, and a file put at the path between that check and the removal is
