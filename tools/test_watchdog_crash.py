@@ -902,6 +902,10 @@ After GPT's sixty-ninth review of #179 (test code only):
     a test-made virtual environment of this Python (recording_python) whose startup hook records them (RECORD_HOOK).
     Each record starts with its process's command line, from /proc, which the tests require to be production's, with
     the real host_keeper.py (keeper_opened)
+  - C8, R9 and R12's end-to-end case killed the keeper once the command ran, and the keeper could be killed before it
+    reported the command's pid, which leaves production on another path than the one they check. The keeper is now
+    killed only once the supervisor has taken that report (ACK_REPORT: a mark written right after production's
+    take_fd() that follows it, whether or not a pidfd came), within 10 s (R9, R12) or 30 s (C8), or the test fails
   - B4's refusal path took an unreadable or malformed /proc/<pid>/stat for an ended process, and skipped while the
     namespace ran. B4 keeps the identity its scan read before the open (the start time); only an entry shown gone, a
     zombie, or another start time counts as ended, and any other observation fails the test with it. B4b drives B4
@@ -1052,20 +1056,26 @@ class Crash(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def start(self, task: str, timeout: float, cmd: list[str], name: str = "first",
-              record: tuple[Path, Path] | None = None) -> subprocess.Popen:
-        """The watchdog, started as `python host_watchdog.py`. With RECORD, that Python is the recording one
+              record: tuple[Path, Path] | None = None, ack: Path | None = None) -> subprocess.Popen:
+        """The watchdog, started as `python host_watchdog.py`. With RECORD or ACK, that Python is the recording one
         (recording_python), whose startup hook writes each of production's kills through a pidfd to RECORD's first
-        file, and every pidfd call the watchdog's keeper makes to its second: the watchdog and its keeper are each
-        started as production starts them (GPT's sixty-ninth review, F1)."""
+        file, and every pidfd call the watchdog's keeper makes to its second (the watchdog and its keeper each started
+        as production starts them: GPT's sixty-ninth review, F1), and marks ACK once the watchdog has taken the keeper's
+        report of the command (ACK_REPORT; its F2)."""
         out = open(self.dir / f"{name}.out", "wb")
         self.addCleanup(out.close)
         python, env = sys.executable, None
-        if record:
+        if record or ack:
             python = recording_python(self.dir / "recording-venv")
-            for f in record:
-                f.write_text("")
-            env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(TOOL): {"kills": str(record[0])},
-                                                                REAL_KEEPER: {"calls": str(record[1])}}))
+            plan: dict = {os.path.realpath(TOOL): {}}
+            if record:
+                for f in record:
+                    f.write_text("")
+                plan[os.path.realpath(TOOL)]["kills"], plan[REAL_KEEPER] = str(record[0]), {"calls": str(record[1])}
+            if ack:
+                ack.unlink(missing_ok=True)
+                plan[os.path.realpath(TOOL)]["ack"] = str(ack)
+            env = dict(os.environ, HOLDSHORT_RECORD=json.dumps(plan))
         p = subprocess.Popen([python, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
                               "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd], stdout=out,
                              stderr=subprocess.STDOUT, env=env)
@@ -1286,8 +1296,13 @@ class Crash(unittest.TestCase):
     def test_c8_a_killed_keeper_stops_the_task_as_outcome_unknown_and_kills_the_command_on_linux(self):
         record = self.dir / "kills.jsonl"  # production's kills through a pidfd, as the watchdog made them (Linux)
         keeper_log = self.dir / "keeper-calls.jsonl"  # and every pidfd call its keeper made, as it made it
-        p = self.start("keeper", 120, self.tree("plain"), record=(record, keeper_log) if LINUX else None)
+        taken = self.dir / "report-taken"  # the watchdog has taken the keeper's report of the command
+        p = self.start("keeper", 120, self.tree("plain"), record=(record, keeper_log) if LINUX else None, ack=taken)
         child, grand = self.pids_of_tree()
+        # the keeper is killed only once the watchdog has taken its report of the command (GPT's sixty-ninth review, F2:
+        # it was killed once the command ran, and could be killed before it reported, which leaves production on
+        # another path than the one this test checks), within 30 s, or the test fails
+        self.assertTrue(wait_for(taken, 30), "the watchdog did not take the keeper's report of the command within 30 s")
         own_pid_view()  # pgrep reads this runner's pids in /proc
         keepers = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
         self.assertEqual(len(keepers), 1, f"the watchdog should have one child, its keeper: {keepers}")
@@ -1533,9 +1548,34 @@ def record_pidfd_calls(log=None):
 # - "kills": first {"argv", "pid", "sitecustomize"}, then, for each of production's kills through a pidfd (host_execution's
 #   _signal_command_group and _kill_keeper_group, wrapped; host_execution imported here from the script's directory,
 #   which the script then imports again, so the same module), the pidfd it was given, every pidfd call made during it,
-#   and what it returned.
+#   and what it returned;
+# - "ack": the mark that the supervisor has taken the keeper's report of the command (ACK_REPORT, below).
 # Nothing else is changed: the script then runs as its command line says.
-RECORD_HOOK = PIDFD_RECORD + r"""
+# The supervisor's receipt of the keeper's report of the command (GPT's sixty-ninth review, F2: the command, or the
+# test, killed the keeper as soon as the command ran, and the keeper could be killed before it reported the command's
+# pid, which leaves production on another path than the one the test checks). Production's report reader
+# (host_execution._Reports) is wrapped, each call passed through unchanged; right after the take_fd() that follows a
+# report with the command's pid, ACK is written, once (a rename: it is there whole or not at all). Whether a pidfd came
+# with the report is not looked at, so a production that drops one is still caught.
+ACK_REPORT = r"""
+def acknowledge_report(he, ack):
+    import os
+    real_next, real_take, last = he._Reports.next, he._Reports.take_fd, {}
+    def next_report(self, until):
+        report = real_next(self, until)
+        last[id(self)] = report
+        return report
+    def take_fd(self):
+        fd = real_take(self)
+        report = last.get(id(self))
+        if isinstance(report, dict) and type(report.get("pid")) is int and not os.path.exists(ack):
+            with open(ack + ".part", "w") as out:
+                out.write(str(report["pid"]))
+            os.rename(ack + ".part", ack)
+        return fd
+    he._Reports.next, he._Reports.take_fd = next_report, take_fd
+"""
+RECORD_HOOK = PIDFD_RECORD + ACK_REPORT + r"""
 import json, os, signal, site, sys
 def own_argv():
     try:
@@ -1570,13 +1610,16 @@ def start():
         note(entry["calls"], dict(who, api={"pidfd_open": hasattr(os, "pidfd_open"),
                                             "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}))
         record_pidfd_calls(entry["calls"])
-    if "kills" in entry:
-        note(entry["kills"], who)
+    if "kills" in entry or "ack" in entry:
         sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))
         try:
             import host_execution as he
         finally:
             del sys.path[0]
+    if "ack" in entry:
+        acknowledge_report(he, entry["ack"])
+    if "kills" in entry:
+        note(entry["kills"], who)
         calls = record_pidfd_calls()
         for name in ("_signal_command_group", "_kill_keeper_group"):
             def kill(*args, _name=name, _real=getattr(he, name)):
@@ -1641,6 +1684,7 @@ RECORDED_CASES = ("alive", "member-after-reap", "keeper-killed", "keeper-autorea
 PIDFD_API = {"pidfd_open": hasattr(os, "pidfd_open"), "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}
 PIDFD_CALLS = record_pidfd_calls() if case in RECORDED_CASES else []
 #@RECORD_KEEPER@
+#@ACK_REPORT@
 # a kernel before 6.9 refuses pidfd_send_signal's flags with EINVAL; only where this Python has the call (the class
 # check of GPT's sixty-first review: it was read unchecked, and R6's and R9's older-kernel cases failed at their start on
 # a Python without it, where their test now skips). It answers a call with flags before the call is made, and records
@@ -2013,11 +2057,20 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
     command_kills, keeper_kills = recorded_kills("_signal_command_group"), recorded_kills("_kill_keeper_group")
     keeper_log = os.path.join(d, "keeper-calls.jsonl")  # what production's keeper itself opens, as it opens it
     record_keeper(he, keeper_log)
+    # the command kills its keeper once the supervisor has taken the keeper's report of it (ACK_REPORT), within 10 s;
+    # past that it kills it all the same, and the test fails on the missing mark (GPT's sixty-ninth review, F2)
+    ack = os.path.join(d, "report-taken")
+    if os.path.exists(ack):
+        os.unlink(ack)
+    acknowledge_report(he, ack)
     code = ("import os, signal, subprocess, sys, time; d = sys.argv[1]\n"
             "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             "open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))\n"
             "open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))\n"
             "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not os.path.exists(os.path.join(d, 'report-taken')) and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
             "os.kill(os.getppid(), signal.SIGKILL)\n"
             "time.sleep(60)\n")
     out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d]  # the keeper's launch, its test checks
@@ -2026,6 +2079,7 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
         out["error"] = None
     except he.OutcomeUnknown as e:
         out["error"] = str(e)
+    out["report_taken"] = os.path.exists(ack)
     time.sleep(0.5)
     if had_open:  # this process's own pidfd_open again (recorded), as before the run
         he.os.pidfd_open = real_open
@@ -2042,11 +2096,20 @@ elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores
     command_kills = recorded_kills("_signal_command_group")
     keeper_log = os.path.join(d, "keeper-calls.jsonl")  # what production's keeper itself opens, as it opens it
     record_keeper(he, keeper_log)
+    # the command kills its keeper once the supervisor has taken the keeper's report of it (ACK_REPORT), within 10 s;
+    # past that it kills it all the same, and the test fails on the missing mark (GPT's sixty-ninth review, F2)
+    ack = os.path.join(d, "report-taken")
+    if os.path.exists(ack):
+        os.unlink(ack)
+    acknowledge_report(he, ack)
     code = ("import os, signal, subprocess, sys, time; d = sys.argv[1]\n"
             "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             "open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))\n"
             "open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))\n"
             "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not os.path.exists(os.path.join(d, 'report-taken')) and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
             "os.kill(os.getppid(), signal.SIGKILL)\n"
             "time.sleep(60)\n")
     out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d]  # the keeper's launch, its test checks
@@ -2055,6 +2118,7 @@ elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores
         out["error"] = None
     except he.OutcomeUnknown as e:
         out["error"] = str(e)
+    out["report_taken"] = os.path.exists(ack)
     time.sleep(0.5)
     out["keeper"], out["child"] = wait_file("keeper.pid"), wait_file("child.pid")
     out["command_alive"], out["member_alive"] = alive(out["child"]), alive(wait_file("grandchild.pid"))
@@ -3309,6 +3373,7 @@ print("CONTROL", sys.argv[1], "ok", flush=True)
 REUSE = REUSE.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))
 REUSE = REUSE.replace("#@PIDFD_RECORD@\n", PIDFD_RECORD.lstrip("\n"))
 REUSE = REUSE.replace("#@RECORD_KEEPER@\n", RECORD_KEEPER)
+REUSE = REUSE.replace("#@ACK_REPORT@\n", ACK_REPORT.lstrip("\n"))
 REUSE = REUSE.replace("#@B3_CONTROL@\n", f"B3_CONTROL = {B3_CONTROL!r}\n")
 
 
@@ -4181,6 +4246,10 @@ class GroupIdReuse(unittest.TestCase):
                     self.pidfds_unusable(r["pidfds_unusable"])
                 if supervisor != "as is":  # the supervisor ran without pidfd_open, as its record's API line shows
                     self.assertEqual(r["pidfd_api"]["pidfd_open"], False, r)
+                # the command killed its keeper after the supervisor took the keeper's report of it (GPT's sixty-ninth
+                # review, F2): the path this test checks, not the keeper's end before it reported
+                self.assertTrue(r["report_taken"], f"the supervisor did not take the keeper's report of the command "
+                                                   f"within 10 s: {r}")
                 self.assertEqual(r["opened_by_pid"], [], f"the supervisor opened a pidfd by pid for another process: {r}")
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
@@ -4252,6 +4321,10 @@ class GroupIdReuse(unittest.TestCase):
         for old in ((False, True) if LINUX else (False,)):
             with self.subTest("SIGCHLD ignored, end to end", old_kernel=old):
                 r = self.case("keeper-autoreaped", old)
+                # the command killed its keeper after the supervisor took the keeper's report of it (GPT's sixty-ninth
+                # review, F2): the path this test checks, not the keeper's end before it reported
+                self.assertTrue(r["report_taken"], f"the supervisor did not take the keeper's report of the command "
+                                                   f"within 10 s: {r}")
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["keeper"]], [],
                                  f"the keeper's group id was signalled after the kernel reaped the keeper: {r}")
