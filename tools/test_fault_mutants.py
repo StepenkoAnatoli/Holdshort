@@ -3695,11 +3695,13 @@ class CaseKeys(unittest.TestCase):
         pin = ("m.T.t", FM.case_label("m.T.t" + lv))
         self.assertNotIn("tools/x.py", pin[1])  # pinned by message and params, never by line
         self.assertEqual(FM.uncovered_cases(results, hits, {pin: "a control row"}), [])
-        stale = ("m.T.t", FM.case_label("m.T.t" + lv2))  # it ran an act: no control row
+        also = ("m.T.t", FM.case_label("m.T.t" + lv2))  # it ran an act: a fault table's control, not stale (F8)
+        self.assertEqual(FM.uncovered_cases(results, hits, {pin: "a control row", also: "x"}), [])
+        stale = ("m.T.t", '{"params":["dict",[]]}')  # names no case at all
         self.assertEqual(len(FM.uncovered_cases(results, hits, {pin: "a control row", stale: "x"})), 1)
         self.assertEqual(FM.uncovered_cases(results, hits, {pin: "a control row", ("n.T.u", "{}"): "x"}, {"m.T.t"}),
                          [])  # a pin for a test not traced is not judged
-        self.assertEqual(len(FM.uncovered_cases(results, {}, {pin: "a control row"})), 1)  # no act anywhere: stale
+        self.assertEqual(FM.uncovered_cases(results, {}, {pin: "a control row"}), [])  # no act anywhere: still a case
         self.assertEqual(FM.uncovered_cases(results, {}, {}), [])  # a test with no act in any case is not judged
 
     def test_two_helper_files_with_one_name_are_told_apart_by_their_paths(self):
@@ -4926,6 +4928,44 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_each_fault_table_row_executes_its_own_declared_acts(self):
+        """B_ROWS (GPT on 660c1df, F8): a row passes only by executing the acts declared for it, never by a shared
+        setup act; every row of a fault table is a B row or a control; a test whose rows execute different acts is a
+        fault table and must be declared; a stale pin is an error, an untraced test's pins are not judged."""
+        FM = load_tool()
+
+        def case(label):
+            return "m.T.t" + FM.case_level([("tools/x.py", 3)], label, {})
+        r1, r2, r3 = case("one"), case("two"), case("control")
+        results = {"m.T.t": {"outcome": "pass"}, r1: {"outcome": "pass"}, r2: {"outcome": "pass"},
+                   r3: {"outcome": "pass"}}
+        rows = {("m.T.t", FM.case_label(r1)): ("fx/fault-one",), ("m.T.t", FM.case_label(r2)): ("fx/fault-two",)}
+        controls = {("m.T.t", FM.case_label(r3)): "an input"}
+        shared = {r1: ["fx/setup"], r2: ["fx/setup"], r3: ["fx/setup"]}  # GPT's case: only the shared act fired
+        self.assertEqual(len(FM.b_row_problems(results, shared, rows, controls)), 2)
+        own = {r1: ["fx/setup", "fx/fault-one"], r2: ["fx/setup", "fx/fault-two"], r3: ["fx/setup"]}
+        self.assertEqual(FM.b_row_problems(results, own, rows, controls), [])
+        self.assertEqual(len(FM.b_row_problems(results, own, rows, {})), 1)  # the control row unaccounted
+        self.assertEqual(len(FM.b_row_problems(results, own, {}, {})), 1)  # rows differ: an undeclared table
+        stale = {**rows, ("m.T.t", "gone"): ("fx/x",)}
+        self.assertEqual(len(FM.b_row_problems(results, own, stale, controls)), 1)
+        self.assertEqual(FM.b_row_problems(results, own, {("n.T.u", "x"): ("fx/x",)}, controls, {"m.T.t"}),
+                         [f"B_ROW\tm.T.t\tits rows execute different acts: a fault table with no B_ROWS"])
+        whole = {"w.T.t": {"outcome": "pass"}}  # a fault table iterated without subtests: the test is its row
+        self.assertEqual(FM.b_row_problems(whole, {"w.T.t": ["fx/a"]}, {("w.T.t", ""): ("fx/a",)}, {}), [])
+        self.assertEqual(len(FM.b_row_problems(whole, {"w.T.t": []}, {("w.T.t", ""): ("fx/a",)}, {})), 1)
+
+    def test_every_line_of_an_act_block_records_its_act(self):
+        """A row's own act on an act block's inner or last line is recorded for the case that runs it (GPT on
+        660c1df, F8: the old-brief_route rows never showed theirs)."""
+        tool = load_tool()
+        marks = tool._marks_for(str(TOOLS / "test_grok_host.py"))
+        text = (TOOLS / "test_grok_host.py").read_text(encoding="utf-8").split("\n")
+        first = next(n for n, line in enumerate(text, 1) if "act-block breakages/old-brief-route" in line)
+        last = next(n for n, line in enumerate(text, 1) if "act-end breakages/old-brief-route" in line)
+        for n in range(first, last + 1):
+            self.assertIn("breakages/old-brief-route", marks.get(n, []), n)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

@@ -3330,6 +3330,17 @@ def _marks_for(filename: str):
             ids = [x for k in range(lo, hi + 1) for m in MARK_IDS.finditer(lines[k - 1]) for x in m.groups() if x]
             if ids:
                 marks[n] = ids
+        open_blocks = []  # every line of an act block, its act-end's too, runs the block's act (GPT on 660c1df,
+        for n, line in enumerate(lines, 1):  # F8: a row's own act on a block's last line went unrecorded)
+            b = BLOCK.search(line)
+            if b:
+                open_blocks.append((b.group(1), n))
+            e = END.search(line)
+            if e and open_blocks and open_blocks[-1][0] == e.group(1):
+                ident, first = open_blocks.pop()
+                for k in range(first, n + 1):
+                    if k not in in_string and ident not in marks.get(k, []):
+                        marks.setdefault(k, []).append(ident)
         _MARKS[filename] = marks
     return _MARKS[filename]
 
@@ -3874,6 +3885,15 @@ CONTROL_CASES: dict[tuple[str, str], str] = {
     **_rows("GPTReview7e9564d.test_l2_a_ledger_past_its_bounds_or_not_utf8_is_refused",
             "input: the ledger's bytes, written before the call (only the too-large row substitutes a bound)",
             "long-line", "long-last-line", "not-utf8"),
+    **_rows("BreakTest742.test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte",
+            "input: a file of the size given, its stat as the loader reads it (the stale rows substitute one)",
+            *({"what": w, "multibyte": m, "size": s, "stale": False} for w, s in (("brief", 262144),
+                                                                                  ("decision", 2097152))
+              for m in (False, True))),
+    **_rows("GPTReview7da420c.test_q10_a_ledger_pair_binds_reservation_issuance_and_consumption_by_its_generation",
+            "input: the ledger pair's state, written before the call (only the capacity row substitutes a bound)",
+            "both, before the issuance", "the auth ledger alone", "the ledger alone", "after issuance: auth ledger",
+            "after issuance: both"),
     **_rows("OwnerDecisions46fa979.test_o5_a_ledger_another_user_owns_or_can_write_is_refused",
             "input: the file's real mode, set before the call (only another owner is substituted, by site o5/fstat)",
             "ledger writable by group", "ledger writable by others", "auth ledger writable by others"),
@@ -3897,7 +3917,7 @@ def case_label(case: str) -> str:
 def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | None = None) -> list[str]:
     """The problems of the control rule: in a test where at least one subTest case executed an act, a subTest case
     that executed none (a leaf: one that opened no subTest of its own; skipped cases aside) and is not pinned in pins;
-    and a pin that names no such case, for a test traced (traced: the full ids of the tests run; None: all)."""
+    and a pin that names no case at all, for a test traced (traced: the full ids of the tests run; None: all)."""
     by_test: dict[str, list[str]] = {}
     for case, r in results.items():
         if " @" in case and r.get("outcome") != "skip":
@@ -3915,9 +3935,221 @@ def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | No
                 used.add(key)
             else:
                 problems.append(f"UNCOVERED\t{c}\tno act ran in this case; another case of the test ran one")
-    for key in sorted(set(pins) - used):
-        if traced is None or key[0] in traced:
-            problems.append(f"UNCOVERED\tstale control pin {key!r}: no such case without an act")
+    exist = {(c.split(" ")[0], case_label(c)) for cs in by_test.values() for c in cs}
+    for key in sorted(set(pins) - used - exist):  # a control is also a fault table's row with no applying act
+        if traced is None or key[0] in traced:  # (b_row_problems): stale only when it names no case at all
+            problems.append(f"UNCOVERED\tstale control pin {key!r}: no such case")
+    return problems
+
+
+# The fault tables' rows (GPT on 660c1df, F8; the coordinator's direction): each row of a table whose entries are
+# applied while the code under test runs (Part 34's B), by its test and its case's levels (case_label()), and the
+# acts that apply that row's own fault. b_row_problems() checks the traced run against them.
+def _b(test: str, *rows) -> dict[tuple[str, str], tuple[str, ...]]:
+    """B_ROWS entries for one test (its id after "tools."): each row a one-level subTest's message (a str) or params
+    (a dict), or None for a test that iterates its table without subtests (the test is its one row), with the acts
+    that apply that row's fault."""
+    test = "tools." + test
+    return {(test, "" if r is None else _dumps({"msg": canonical(r), "params": canonical({})}) if isinstance(r, str)
+             else _dumps({"params": canonical(dict(r))})): tuple(acts) for r, acts in rows}
+
+
+B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
+    **_b('test_grok_host.BreakTest742.test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte',
+         ({'what': 'brief', 'multibyte': False, 'size': 262144, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'brief', 'multibyte': False, 'size': 262145, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'brief', 'multibyte': False, 'size': 266241, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'brief', 'multibyte': True, 'size': 262144, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'brief', 'multibyte': True, 'size': 262145, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'brief', 'multibyte': True, 'size': 266241, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'decision', 'multibyte': False, 'size': 2097152, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'decision', 'multibyte': False, 'size': 2097153, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'decision', 'multibyte': False, 'size': 2101249, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'decision', 'multibyte': True, 'size': 2097152, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'decision', 'multibyte': True, 'size': 2097153, 'stale': True}, ('k5b/stat',)),
+         ({'what': 'decision', 'multibyte': True, 'size': 2101249, 'stale': True}, ('k5b/stat',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q10_a_ledger_pair_binds_reservation_issuance_and_consumption_by_its_'
+         'generation',
+         ('the capacity bound', ('q10/bound',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q20_the_state_dir_probe_is_removed_whatever_its_close_raises',
+         ('EIO', ('q20/close-raise',)),
+         ('interrupt', ('q20/close-raise',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q25_a_child_killed_after_its_consumption_leaves_the_job_blocked',
+         ({'killed': 'after'}, ('q25/kill-after',)),
+         ({'killed': 'before'}, ('q25/kill-before',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q29e_an_interrupted_unlock_still_closes_every_descriptor',
+         ('the release after use', ('q29e/unlock-interrupt',)),
+         ('the renamed-snapshot retry', ('q29e/partner-appears', 'q29e/unlock-interrupt'))),
+    **_b('test_grok_host.GPTReview7da420c.test_q40_complete_responses_resolve_and_release',
+         ({'first': 'length', 'rerun': True}, ('outcome-server/finish',)),
+         ({'first': 'unmarked', 'rerun': True}, ('outcome-server/unmarked',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q41_an_unrecognised_reply_leaves_the_task_unresolved',
+         ({'reply': '502'}, ('outcome-server/status',)),
+         ({'reply': '504'}, ('outcome-server/status',)),
+         ({'reply': 'error200'}, ('outcome-server/error200',)),
+         ({'reply': 'filter'}, ('outcome-server/finish',)),
+         ({'reply': 'length-and-chunked'}, ('outcome-server/chunked',)),
+         ({'reply': 'tools'}, ('outcome-server/finish',)),
+         ({'reply': 'truncated'}, ('outcome-server/truncated',)),
+         ({'reply': 'two-lengths'}, ('outcome-server/two-lengths',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q42_crashes_around_the_completion_record',
+         ('child killed after the response', ('kill-after-response/kill',)),
+         ('parent killed after completion', ('after-completion/kill',)),
+         ('parent killed before completion', ('before-completion/kill',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q44_a_completion_record_that_cannot_be_written_leaves_the_task_unres'
+         'olved',
+         ({'closure': 'closed_flush_fails'}, ('q44/closed-flush-raise', 'q44/closed-flush-write')),
+         ({'closure': 'closed_marker_fails'}, ('q44/closed-marker-raise', 'q44/closed-marker-write')),
+         ({'closure': 'closed_not_written'}, ('q44/closed-not-written-raise',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q50_an_error_inside_a_choice_or_a_choice_count_other_than_one_blocks',
+         ({'reply': 'choice-error'}, ('outcome-server/choice-error',)),
+         ({'reply': 'choice-error-unfinished'}, ('outcome-server/choice-error',)),
+         ({'reply': 'finish-error'}, ('outcome-server/finish-error',)),
+         ({'reply': 'message-error'}, ('outcome-server/message-error',)),
+         ({'reply': 'no-choices'}, ('outcome-server/no-choices',)),
+         ({'reply': 'role-user'}, ('outcome-server/role-user',)),
+         ({'reply': 'two-choices'}, ('outcome-server/two-choices',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q52_an_explicit_null_finish_reason_or_a_deep_body_blocks',
+         ({'reply': 'deep'}, ('outcome-server/deep',)),
+         ({'reply': 'no-finish'}, ('outcome-server/no-finish',)),
+         ({'reply': 'null-finish'}, ('outcome-server/null-finish',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q53_a_bare_constant_or_a_duplicate_member_is_malformed',
+         ({'reply': 'duplicate-finish'}, ('outcome-server/raw',)),
+         ({'reply': 'nan'}, ('outcome-server/raw',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q54_the_child_and_the_parent_share_one_completion_point',
+         ({'mode': 'fail-final-dir-flush'}, ('fail-final-dir-flush/raise', 'fail-final-dir-flush/sync')),
+         ({'mode': 'marker-flush-fails'}, ('marker-flush-fails/raise', 'marker-flush-fails/write')),
+         ({'mode': 'marker-torn'}, ('marker-torn/write',)),
+         ({'mode': 'marker-write-fails'}, ('marker-write-fails/raise', 'marker-write-fails/write-private'))),
+    **_b('test_grok_host.GPTReview7da420c.test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_witho'
+         'ut_a_traceback',
+         ('a list as the nonce', ('q57/replace', 'q57/write')),
+         ('a nonce of another form', ('q57/replace', 'q57/write')),
+         ('a number as the nonce', ('q57/replace', 'q57/write')),
+         ("a refusal note nested past the decoder's limit", ('q57/replace', 'q57/write')),
+         ("another hand-off's nonce", ('q57/replace', 'q57/write')),
+         ("nested past the decoder's limit", ('q57/replace', 'q57/write')),
+         ('not an object', ('q57/replace', 'q57/write'))),
+    **_b('test_grok_host.GPTReview7da420c.test_q59_a_refusal_after_consumption_survives_an_unreadable_replacement',
+         ("nested past the decoder's limit",
+          ('refuse_after_consumption_with/replace', 'refuse_after_consumption_with/write')),
+         ('not UTF-8', ('refuse_after_consumption_with/replace', 'refuse_after_consumption_with/write')),
+         ('removed', ('refuse_after_consumption_with/replace',))),
+    **_b('test_grok_host.GPTReview7da420c.test_q60_the_parent_reports_a_childs_closure_whatever_became_of_the_autho'
+         'rization_file',
+         ("another hand-off's", ('q60/foreign', 'q60/replace', 'q60/write')),
+         ("nested past the decoder's limit", ('q60/nested', 'q60/replace', 'q60/write')),
+         ('one space more', ('q60/one-space', 'q60/replace', 'q60/write')),
+         ('removed', ('q60/replace',)),
+         ('removed, the pair moved aside', ('q60/move-aside', 'q60/replace'))),
+    **_b('test_grok_host.GPTReview7da420c.test_q61_a_genuine_publication_or_refusal_of_another_dispatch_never_resol'
+         'ves_this_one',
+         ('publication', ('q61/copy',)),
+         ('refusal note', ('q61/copy',))),
+    **_b('test_grok_host.GPTReview7e9564d.test_l2_a_ledger_past_its_bounds_or_not_utf8_is_refused',
+         ('too-large', ('l2/bounds',))),
+    **_b('test_grok_host.GPTReview9d89e01.test_f1a_the_parent_refuses_helper_exports_of_the_wrong_shape',
+         ('BRIEF_MAX_BYTES-zero', ('malformed/brief_max_bytes-zero',)),
+         ('BriefError-not-a-class', ('malformed/brieferror-not-a-class',)),
+         ('DECISION_MAX_BYTES-a-string', ('malformed/decision_max_bytes-a-string',)),
+         ('POLICY_MAX_BYTES-missing', ('malformed/policy_max_bytes-missing',)),
+         ('decide-generator', ('malformed/decide-generator',)),
+         ('decide-now-required', ('malformed/decide-now-required',)),
+         ('decide-one-argument', ('malformed/decide-one-argument',)),
+         ('load_brief-async-generator', ('malformed/load_brief-async-generator',)),
+         ('load_brief-not-callable', ('malformed/load_brief-not-callable',)),
+         ('load_host_policy-async-callable-object', ('malformed/load_host_policy-async-callable-object',)),
+         ('load_host_policy-async-partial-subclass', ('malformed/load_host_policy-async-partial-subclass',)),
+         ('supervise-a-class', ('malformed/supervise-a-class',)),
+         ('supervise-async', ('malformed/supervise-async',)),
+         ('supervise-async-behind-wraps', ('malformed/supervise-async-behind-wraps',)),
+         ('supervise-async-partialmethod-call', ('malformed/supervise-async-partialmethod-call',)),
+         ('supervise-one-argument', ('malformed/supervise-one-argument',)),
+         ('supervise-partial-of-a-class', ('malformed/supervise-partial-of-a-class',)),
+         ('supervise-partial-of-wrapped-async', ('malformed/supervise-partial-of-wrapped-async',))),
+    **_b('test_grok_host.GPTReview9d89e01.test_f1b_the_sending_child_refuses_helper_exports_of_the_wrong_shape',
+         ('DECISION_MAX_BYTES-a-string', ('malformed/decision_max_bytes-a-string',)),
+         ('decide-generator', ('malformed/decide-generator',)),
+         ('decide-now-required', ('malformed/decide-now-required',)),
+         ('decide-one-argument', ('malformed/decide-one-argument',)),
+         ('supervise-async', ('malformed/supervise-async',)),
+         ('supervise-one-argument', ('malformed/supervise-one-argument',))),
+    **_b('test_grok_host.GPTReview9d89e01.test_f2a_the_parent_hashes_the_brief_within_its_bound_and_refuses_otherwi'
+         'se',
+         ('fifo', ('f2a/to-fifo',)),
+         ('oversized', ('f2a/oversized',))),
+    **_b('test_grok_host.GPTReview9d89e01.test_f2b_the_sending_child_hashes_brief_and_policy_within_their_bounds',
+         ('brief-fifo', ('f2b/to-fifo',)),
+         ('policy-oversized', ('f2b/oversized',))),
+    **_b('test_grok_host.GPTReviewBfd78ba.test_g1a_the_parent_refuses_a_helper_that_exits_or_is_an_incompatible_ver'
+         'sion',
+         ('SyntaxError-in-route', ('breakages/syntaxerror',)),
+         ('SystemExit', ('breakages/systemexit',)),
+         ('old-brief_route', ('breakages/old-brief-route',)),
+         ('old-route', ('breakages/old-route',))),
+    **_b('test_grok_host.GPTReviewBfd78ba.test_g1b_the_sending_child_refuses_a_helper_that_exits_or_is_an_incompati'
+         'ble_version',
+         ('SyntaxError-in-route', ('breakages/syntaxerror',)),
+         ('SystemExit', ('breakages/systemexit',)),
+         ('old-brief_route', ('breakages/old-brief-route',)),
+         ('old-route', ('breakages/old-route',))),
+    **_b('test_grok_host.OwnerDecisions46fa979.test_o5_a_ledger_another_user_owns_or_can_write_is_refused',
+         ('auth ledger owned by another user', ('o5/fstat',)),
+         ('ledger owned by another user', ('o5/fstat',))),
+    **_b('test_host_watchdog.SupervisorPreflight.test_a_directory_too_short_for_a_default_report_is_refused_before_'
+         'the_command',
+         ({'limit': 32}, ('wd-short-dir/pathconf',)),
+         ({'limit': 33}, ('wd-short-dir/pathconf',)),
+         ({'status': 'blocked'}, ('wd-short-dir/pathconf-minimum',)),
+         ({'status': 'needs-human'}, ('wd-short-dir/pathconf-minimum',))),
+    **_b('test_host_watchdog.SupervisorPreflight.test_state_write_problem_removes_its_sibling_when_interrupted',
+         ('close', ('wd-sibling-interrupt/close-raise',)),
+         ('fsync', ('wd-sibling-interrupt/fsync-raise',))),
+    **_b('test_host_watchdog.Watchdog.test_cleanup_on_exit_is_off_by_default_and_its_result_is_printed_beside_the_o'
+         'utcome',
+         (None, ('wd-cleanup/run',))),
+}
+
+
+def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced: set[str] | None = None) -> list[str]:
+    """The fault-table rule (GPT on 660c1df, F8; the coordinator's direction): every row of B_ROWS (a test and its
+    case's levels, as case_label() gives them) executes each of its declared acts, the acts that apply its own fault;
+    in a test with a B row, every leaf row is a B row or a CONTROL_CASES control; and a test whose leaf rows execute
+    different acts (beyond those all its rows share) is a fault table, so has B rows. A pin naming no case of a test
+    traced (traced: the full ids of the tests run; None: all) is an error."""
+    by_test: dict[str, list[str]] = {}
+    for case, r in results.items():
+        if r.get("outcome") != "skip":
+            by_test.setdefault(case.split(" ")[0], []).append(case)
+    labels = {case: (case.split(" ")[0], case_label(case) if " @" in case else "") for cases in by_test.values()
+              for case in cases}
+    found = {}
+    for case, key in labels.items():
+        found.setdefault(key, case)
+    problems = []
+    for key, acts in sorted(rows.items()):
+        if traced is not None and key[0] not in traced:
+            continue
+        case = found.get(key)
+        if case is None:
+            problems.append(f"B_ROW\tstale B_ROWS pin {key!r}: no such case")
+            continue
+        missing = sorted(set(acts) - set(hits.get(case, [])))
+        if missing:
+            problems.append(f"B_ROW\t{case}\tthis row did not execute its own declared acts {missing}")
+    declared = {t for t, _ in rows}
+    for test, cases in sorted(by_test.items()):
+        leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
+        if test in declared:
+            for c in leaves or [test]:
+                if labels[c] not in rows and labels[c] not in controls:
+                    problems.append(f"B_ROW\t{c}\ta row of a fault table neither in B_ROWS nor in CONTROL_CASES")
+            continue
+        if len(leaves) > 1:
+            sets = [frozenset(hits.get(c, [])) for c in leaves]
+            common = frozenset.intersection(*sets)
+            if any(s - common for s in sets):
+                problems.append(f"B_ROW\t{test}\tits rows execute different acts: a fault table with no B_ROWS")
     return problems
 
 
@@ -3936,6 +4168,8 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     pins = {k: v for k, v in CONTROL_CASES.items()  # the pins of the files under proof (FILES) only
             if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
     uncovered = uncovered_cases(results, hits, pins, traced_tests)
+    b_pins = {k: v for k, v in B_ROWS.items() if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
+    uncovered += b_row_problems(results, hits, b_pins, pins, traced_tests)
     for line in uncovered:
         print(line, flush=True)
     by_act: dict[str, list[str]] = {}
