@@ -3,7 +3,7 @@
 
 docs/proposals/calibration-first-onboarding.md Item 4.3. Run in the regression gate (tools/run_regression.py).
 
-usage: check_calibration_evidence.py [FOLDER ...]
+usage: check_calibration_evidence.py [--user-checkout CHECKOUT] [FOLDER ...]
 
 Default folders: every docs/evidence/*/claude-code-calibration*/ and docs/evidence/*/*-calibration-*/ directory.
 Each folder is checked under nine named rules:
@@ -33,6 +33,13 @@ A KIT RUN is a folder whose protocol.json carries the kit's keys (classification
 relayed_operator_text) at the kit template's schema_version or later; every rule applies in full. A LEGACY RUN carries
 none of those keys and one of calibration runs 1-3's run ids (they predate the kit; the class is closed, N4); it is checked for what the folder can answer, and what it
 cannot answer prints as a limitation, never as a pass. A legacy run is refused only for an internal contradiction.
+
+Pack roots: a pack's manifest is looked for in the kit's subject-pack directory, then in each directory
+HOLDSHORT_CALIBRATION_PACK_ROOTS names (pack_roots()). A relative one is taken from the working directory; with
+--user-checkout CHECKOUT (the pre-commit gate passes the user's checkout, tools/run_regression.py) it is taken from
+CHECKOUT, as when the gate ran there, and one inside CHECKOUT is also read at the same path in this checkout, which
+under the gate holds the commit (tools/user_checkout.py): the copies of both are candidates, and the manifest is
+still the one whose hash the protocol records.
 
 Output, one line each:   FAIL <folder> <rule>: <text>     LIMIT <folder> <rule>: <text>
 then one summary line. Exit 0 when no folder fails (a folder with limitations and no failures passes), else 1.
@@ -95,6 +102,7 @@ def _load(path: Path, name: str):
 # the kit's builder is the derivation: its vote, prong and review-result functions, not a copy of them
 OBS = _load(KIT / "observations.py", "calibration_observations")
 SECRETS = _load(ROOT / "tools" / "check_secrets.py", "check_secrets")
+user_checkout = _load(ROOT / "tools" / "user_checkout.py", "user_checkout")
 PRONGS = list(OBS.PRONGS)
 
 
@@ -583,12 +591,25 @@ def text_hash(raw: bytes) -> str:
     return hashlib.sha256(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
 
 
+# --user-checkout: the user's checkout, from which relative pack roots are taken (see the top of this file)
+USER_CHECKOUT: Path | None = None
+
+
 def pack_roots() -> list[Path]:
     """Where a pack's manifest is looked for: the kit's subject-pack directory, then any directory named in
     HOLDSHORT_CALIBRATION_PACK_ROOTS (os.pathsep-separated, the same <kind>/<pack>/manifest.json layout; the kit's tests
-    name their fixture pack's)."""
-    extra = os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "")
-    return [KIT / "subject-pack"] + [Path(p) for p in extra.split(os.pathsep) if p]
+    name their fixture pack's). With USER_CHECKOUT, a relative one is taken from it, and one inside it is read at the
+    same path in this checkout first."""
+    extra = [p for p in os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "").split(os.pathsep) if p]
+    roots = [KIT / "subject-pack"]
+    for entry in extra:
+        if USER_CHECKOUT is None:
+            roots.append(Path(entry))
+            continue
+        where = user_checkout.anchored(entry, USER_CHECKOUT)
+        committed = user_checkout.counterpart(where, USER_CHECKOUT, ROOT)
+        roots += [committed, where] if committed is not None else [where]
+    return roots
 
 
 GIT_TIMEOUT_SECONDS = 60
@@ -1159,10 +1180,21 @@ def discover(root: Path = ROOT) -> list[Path]:
 
 
 def main(argv=None) -> int:
+    global USER_CHECKOUT
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help") for a in args):
         print(__doc__)
         return 0
+    USER_CHECKOUT = None
+    if "--user-checkout" in args:
+        at = args.index("--user-checkout")
+        given = Path(args[at + 1]) if at + 1 < len(args) else None
+        if given is None or not given.is_absolute() or not given.is_dir():
+            print(f"check_calibration_evidence: --user-checkout needs an absolute path to a directory "
+                  f"(got {None if given is None else str(given)!r})")
+            return 2
+        USER_CHECKOUT = given
+        del args[at:at + 2]
     folders = [Path(a) for a in args] if args else discover()
     reports = check_folders(folders)
     n_fail = n_limit = 0

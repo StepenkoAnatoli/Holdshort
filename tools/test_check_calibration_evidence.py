@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1013,6 +1014,80 @@ class Provenance(unittest.TestCase):
         (out / "provenance.json").unlink()
         p = run_check(out)
         self.assertIn("provenance.json is missing", p.stdout)
+
+
+class PackRoots(unittest.TestCase):
+    """--user-checkout (GPT review of b8a9f7b, F3): under the pre-commit gate the check runs in a checkout of the commit,
+    so a relative HOLDSHORT_CALIBRATION_PACK_ROOTS entry is taken from the user's checkout, as when the gate ran there,
+    and one inside it is read at the same path in the checkout that holds the commit too. The manifest is still the copy
+    whose hash the protocol records."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.user, self.tree, self.outside = base / "user", base / "tree", base / "outside"
+        for d in (self.user, self.tree, self.outside):
+            d.mkdir()
+        self.check = load_check()
+        self.check.ROOT = self.tree
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def roots(self, *entries: str, checkout=None) -> list[Path]:
+        self.check.USER_CHECKOUT = checkout
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": os.pathsep.join(entries)}):
+            return self.check.pack_roots()[1:]
+
+    def test_relative_and_inside_entries_are_read_in_both_checkouts_and_outside_ones_as_given(self):
+        kit = self.check.pack_roots()[0]
+        self.assertEqual(kit, KIT / "subject-pack")
+        self.assertEqual(self.roots("packs", checkout=self.user), [self.tree / "packs", self.user / "packs"])
+        self.assertEqual(self.roots(str(self.user / "a" / "packs"), checkout=self.user),
+                         [self.tree / "a" / "packs", self.user / "a" / "packs"])
+        self.assertEqual(self.roots(str(self.outside / "packs"), checkout=self.user), [self.outside / "packs"])
+        self.assertEqual(self.roots("packs", str(self.outside), checkout=self.user),
+                         [self.tree / "packs", self.user / "packs", self.outside])
+        self.assertEqual(self.roots("packs"), [Path("packs")], "without --user-checkout, as before")
+
+    def manifest_at(self, root: Path, raw: bytes) -> None:
+        where = root / "packs" / "host" / "p" / "manifest.json"
+        where.parent.mkdir(parents=True)
+        where.write_bytes(raw)
+
+    def links(self, sha: str):
+        report = self.check.Report(Path(self.tmp.name))
+        report.protocol = {"subject_pack": {"kind": "host", "pack": "p", "manifest_sha256": sha}, "revision": "0" * 40}
+        self.check.USER_CHECKOUT = self.user
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": "packs"}):
+            return self.check.manifest_links(report)
+
+    def test_the_copy_that_matches_is_used_wherever_it_is_and_a_mismatch_alone_fails(self):
+        good = b'{"checkout": {"links": ["b", "a"]}}\n'
+        bad = b'{"checkout": {"links": ["z"]}}\n'
+        sha = self.check.text_hash(good)
+        self.manifest_at(self.tree, good)    # the commit's copy matches, the working tree's does not
+        self.manifest_at(self.user, bad)
+        self.assertEqual(self.links(sha), (["a", "b"], None))
+        shutil.rmtree(self.tree / "packs")   # only the working tree's copy, and it does not match
+        links, why = self.links(sha)
+        self.assertIsNone(links)
+        self.assertIn("no copy of the pack's manifest here hashes", why)
+        shutil.rmtree(self.user / "packs")
+        self.manifest_at(self.user, good)    # the working tree's copy matches, the commit has none
+        self.assertEqual(self.links(sha), (["a", "b"], None))
+
+    def test_the_option_needs_an_absolute_directory_and_does_not_outlive_its_call(self):
+        for bad in ([], ["relative"], [str(self.user / "missing")]):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(self.check.main(["--user-checkout", *bad]), 2, bad)
+            self.assertIn("--user-checkout needs an absolute path to a directory", out.getvalue())
+        self.check.USER_CHECKOUT = self.user
+        with mock.patch.object(self.check, "check_folders", return_value=[]) as folders, \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.check.main([str(self.outside)])
+        folders.assert_called_once_with([self.outside])
+        self.assertIsNone(self.check.USER_CHECKOUT)
 
 
 class LegacyRuns(unittest.TestCase):

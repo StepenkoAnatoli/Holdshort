@@ -68,7 +68,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import json
 import os
+import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -271,6 +274,65 @@ def _git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=60)
 
 
+class Inventory(unittest.TestCase):
+    """OUTSIDE_THE_TREE (GPT review of b8a9f7b): every file a check of the gate runs that reads
+    the environment, the home directory or the working directory is listed, with what the gate
+    does about it, and nothing else is. Files are found from each check's script (test suites
+    excepted: they set up their own environment) through the files of this repository it
+    imports or loads by name, transitively."""
+
+    READS = re.compile(r"os\.environ|getenv\(|Path\.home\(|expanduser\(|Path\.cwd\(|getcwd\(")
+
+    @staticmethod
+    def loaded(path: Path) -> set[Path]:
+        out = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                names = [node.module]
+            for name in names:
+                for base in (path.parent, gate.REPO_ROOT / "tools"):
+                    module = base / (name.replace(".", "/") + ".py")
+                    if module.is_file():
+                        out.add(module.resolve())
+                        break
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
+                for base in (path.parent, gate.REPO_ROOT / "tools", gate.REPO_ROOT):
+                    if (base / node.value).is_file():
+                        out.add((base / node.value).resolve())
+        return out
+
+    def files_run(self) -> set[Path]:
+        todo = []
+        for _name, cmd in gate.CHECKS:
+            script = next(a for a in cmd if a.endswith(".py"))
+            if not Path(script).name.startswith("test_"):
+                todo.append((gate.REPO_ROOT / script).resolve())
+        seen: set[Path] = set()
+        while todo:
+            f = todo.pop()
+            if f not in seen:
+                seen.add(f)
+                todo += self.loaded(f) - seen
+        return seen
+
+    def test_every_file_a_check_runs_that_reads_outside_the_tree_is_listed(self):
+        run = self.files_run()
+        self.assertIn((gate.REPO_ROOT / "tools" / "user_checkout.py").resolve(), run,
+                      "precondition: a module loaded by name is followed")
+        reading = {f.relative_to(gate.REPO_ROOT).as_posix() for f in run
+                   if self.READS.search(f.read_text(encoding="utf-8"))}
+        self.assertEqual(set(gate.OUTSIDE_THE_TREE), reading)
+
+    def test_the_checks_the_option_points_at_the_checkout_say_so(self):
+        scripts = {name: next(a for a in cmd if a.endswith(".py")) for name, cmd in gate.CHECKS}
+        for label, names in (("HOME_CHECKS:", gate.HOME_CHECKS), ("FROM_CHECKOUT:", gate.FROM_CHECKOUT)):
+            for name in names:
+                self.assertTrue(gate.OUTSIDE_THE_TREE[scripts[name]].startswith(label), name)
+
+
 class LocalState(unittest.TestCase):
     """The checks that audit untracked local state also run on the checkout the hook names."""
 
@@ -287,12 +349,17 @@ class LocalState(unittest.TestCase):
             expected = []
             for name, cmd in gate.CHECKS:
                 if name in gate.HOME_CHECKS:
-                    # on the committed tree and on the user's checkout, in place of the plain
-                    # run (HomeChecks below)
+                    # on the commit, with the user's checkout's locations, and on the user's
+                    # checkout, in place of the plain run (HomeChecks below)
                     expected.append((f"{name} (committed tree)",
-                                     cmd + ["--committed-tree", str(gate.REPO_ROOT)]))
+                                     cmd + ["--user-checkout", str(root),
+                                            "--committed-tree", str(gate.REPO_ROOT)]))
                     expected.append((f"{name} (user's checkout {root})",
                                      cmd + ["--user-checkout", str(root)]))
+                    continue
+                if name in gate.FROM_CHECKOUT:
+                    # once, its relative paths from the user's checkout (CalibrationPackRoots)
+                    expected.append((f"{name} (paths from {root})", cmd + ["--user-checkout", str(root)]))
                     continue
                 # The check itself, unchanged: it audits the gate's own checkout, where a
                 # tracked copy of the state is the one being committed.
@@ -306,6 +373,7 @@ class LocalState(unittest.TestCase):
         # Renaming a check must not silently drop its copy.
         self.assertEqual(set(gate.LOCAL_STATE_ARGS) - {n for n, _ in gate.CHECKS}, set())
         self.assertEqual(set(gate.HOME_CHECKS) - {n for n, _ in gate.CHECKS}, set())
+        self.assertEqual(set(gate.FROM_CHECKOUT) - {n for n, _ in gate.CHECKS}, set())
 
     def test_only_the_top_of_a_checkout_of_the_same_repository_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -410,6 +478,7 @@ class LocalState(unittest.TestCase):
 
         real_run = subprocess.run
         checks = [("credential_hygiene", ["python", "tools/check_credential_hygiene.py"]),
+                  ("check_calibration_evidence", ["python", "tools/check_calibration_evidence.py"]),
                   ("other", ["other-check"])]
         root = gate.REPO_ROOT.resolve()
         with mock.patch.dict(os.environ, {"HOME": "/caller-home", **INJECTED}), \
@@ -419,8 +488,10 @@ class LocalState(unittest.TestCase):
             self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root)]), 0)
             expected_env = gate.check_env()
         self.assertEqual([cmd for cmd, _ in calls],
-                         [["python", "tools/check_credential_hygiene.py", "--committed-tree", str(gate.REPO_ROOT)],
+                         [["python", "tools/check_credential_hygiene.py", "--user-checkout", str(root),
+                           "--committed-tree", str(gate.REPO_ROOT)],
                           ["python", "tools/check_credential_hygiene.py", "--user-checkout", str(root)],
+                          ["python", "tools/check_calibration_evidence.py", "--user-checkout", str(root)],
                           ["other-check"]])
         for _, kwargs in calls:
             # the same working directory and environment as every other check: only the
@@ -533,7 +604,7 @@ class HomeChecks(unittest.TestCase):
         committed tree, with `tree` (default: the stand-in worktree) in place of the gate's."""
         cmd = self.command(name, run)
         if run == "committed":
-            self.assertEqual(cmd[-2:], ["--committed-tree", str(gate.REPO_ROOT)])
+            self.assertEqual(cmd[-4:], ["--user-checkout", str(self.user), "--committed-tree", str(gate.REPO_ROOT)])
             cmd = [*cmd[:-1], str(tree or self.worktree)]
         else:
             self.assertEqual(cmd[-2:], ["--user-checkout", str(self.user)])
@@ -638,7 +709,7 @@ class HomeChecks(unittest.TestCase):
         env = {**self.base, "GIT_CONFIG_GLOBAL": str(glob)}
         committed = self.run_check("credential_hygiene", env, run="committed")
         self.assertEqual(committed.returncode, 1, committed.stdout + committed.stderr)
-        self.assertIn("stale-plaintext-credential: store-file:example.invalid", committed.stdout)
+        self.assertIn("committed-credential: commit:store-file:example.invalid", committed.stdout)
         self.assertIn("in the commit", committed.stdout)
         self.assertNotIn("not-a-secret", committed.stdout + committed.stderr)
         self.assertEqual(self.run_check("credential_hygiene", env).returncode, 0)
@@ -648,7 +719,7 @@ class HomeChecks(unittest.TestCase):
         (self.worktree / ".secrets" / "holdshort" / "router-key-file").write_text("x", encoding="utf-8")
         committed = self.run_check("credential_hygiene", self.base, run="committed")
         self.assertEqual(committed.returncode, 1, committed.stdout + committed.stderr)
-        self.assertIn("plaintext-credential-file: plaintext-file:router-key-file", committed.stdout)
+        self.assertIn("committed-credential: commit:plaintext-file:router-key-file", committed.stdout)
 
     def test_an_app_store_in_the_users_checkout_fails_the_gate(self):
         self.app_store(self.user / ".config" / "freebuff-desktop")
@@ -677,6 +748,90 @@ class HomeChecks(unittest.TestCase):
         # read from the user's checkout: resolved anywhere else, no hosts.yml is there (clean)
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("unrecognized hosts.yml structure", done.stderr)
+
+    # Locations named in the environment: in the user's checkout, and in the commit -------
+    # (each that lies inside the user's checkout is read at the same path in the commit too)
+
+    def tree(self, label):
+        """A fresh stand-in for the gate's checkout of the commit."""
+        where = self.tmp / f"tree-{label}"
+        where.mkdir()
+        return where
+
+    def runs(self, name, env, tree):
+        """(committed run's exit, user run's exit, both outputs)."""
+        committed = self.run_check(name, env, run="committed", tree=tree)
+        done = self.run_check(name, env)
+        return committed.returncode, done.returncode, committed.stdout + committed.stderr + done.stdout + done.stderr
+
+    def test_an_app_root_named_in_the_environment_is_read_in_the_commit_too(self):
+        # The stash-based hook read FREEBUFF_APP_DB_DIR's directory as staged (the stash left
+        # the index in the working tree); the working tree may hold it otherwise.
+        clean = self.user / f"{_REL}app"
+        clean.mkdir()                                    # the user's copy: a directory, no token
+        for spelling in (f"{_REL}app", str(clean)):      # relative, and absolute inside the checkout
+            env = {**self.base, "FREEBUFF_APP_DB_DIR": spelling}
+            with self.subTest(spelling=spelling, commit="a file where the directory is"):
+                tree = self.tree(f"file-{len(spelling)}")
+                (tree / f"{_REL}app").write_text("not a directory\n", encoding="utf-8")
+                committed, user, out = self.runs("app_db_secrets", env, tree)
+                self.assertEqual((committed, user), (2, 0), out)
+                self.assertIn("not as a directory", out)
+            with self.subTest(spelling=spelling, commit="a store holding a token"):
+                tree = self.tree(f"store-{len(spelling)}")
+                self.app_store(tree / f"{_REL}app" / "projects" / "p1")
+                committed, user, out = self.runs("app_db_secrets", env, tree)
+                self.assertEqual((committed, user), (1, 0), out)
+                self.assertIn(str(tree), out)
+            with self.subTest(spelling=spelling, commit="none"):
+                committed, user, out = self.runs("app_db_secrets", env, self.tree(f"none-{len(spelling)}"))
+                self.assertEqual((committed, user), (0, 0), out)
+        # outside the user's checkout: the machine's own, read by the user run alone
+        machine = self.tmp / "machine-app"
+        self.app_store(machine)
+        tree = self.tree("machine")
+        self.app_store(tree / "machine-app")
+        committed, user, out = self.runs("app_db_secrets", {**self.base, "FREEBUFF_APP_DB_DIR": str(machine)}, tree)
+        self.assertEqual((committed, user), (0, 1), out)
+
+    def test_gh_config_in_the_commit_is_read_where_gh_would_read_it(self):
+        good = "github.com:\n    user: someone\n    oauth_token: !!!\n"
+        bad = "- not gh's layout\n"
+        inline = "github.com:\n    user: someone\n    oauth_token: " + _piece("plain", "-value") + "\n"
+        for label, extra, rel in (("default", {}, Path(".config") / "gh"),
+                                  ("GH_CONFIG_DIR", {"GH_CONFIG_DIR": f"{_REL}gh"}, Path(f"{_REL}gh")),
+                                  ("XDG_CONFIG_HOME", {"XDG_CONFIG_HOME": f"{_REL}xdg"}, Path(f"{_REL}xdg") / "gh")):
+            env = {**self.base, **extra}
+            (self.user / rel).mkdir(parents=True, exist_ok=True)
+            (self.user / rel / "hosts.yml").write_text(good, encoding="utf-8")   # corrected in the working tree
+            for text, expected, marker in ((bad, 2, "unrecognized hosts.yml structure"),
+                                           (inline, 1, "committed-credential: commit:hosts-token:github.com")):
+                with self.subTest(selected_by=label, commit=marker):
+                    tree = self.tree(f"{label}-{expected}")
+                    (tree / rel).mkdir(parents=True)
+                    (tree / rel / "hosts.yml").write_text(text, encoding="utf-8")
+                    committed, user, out = self.runs("credential_hygiene", env, tree)
+                    self.assertEqual((committed, user), (expected, 0), out)
+                    self.assertIn(marker, out)
+                    self.assertNotIn("plain-value", out)
+
+    def test_git_config_files_in_the_commit_must_be_readable(self):
+        unset = {k: v for k, v in self.base.items() if k != "GIT_CONFIG_GLOBAL"}
+        for label, env, rel in (("home", unset, Path(".gitconfig")),
+                                ("XDG default", unset, Path(".config") / "git" / "config"),
+                                ("GIT_CONFIG_GLOBAL", {**self.base, "GIT_CONFIG_GLOBAL": f"{_REL}global"},
+                                 Path(f"{_REL}global"))):
+            with self.subTest(file=label):
+                tree = self.tree(label.replace(" ", "-"))
+                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tree / rel).write_text("[unclosed\n", encoding="utf-8")
+                committed, user, out = self.runs("credential_hygiene", env, tree)
+                self.assertEqual((committed, user), (2, 0), out)
+                self.assertIn("cannot be read as git config", out)
+        with self.subTest(file="readable"):
+            tree = self.tree("readable")
+            (tree / ".gitconfig").write_text("[credential]\n\thelper = store\n", encoding="utf-8")
+            self.assertEqual(self.runs("credential_hygiene", unset, tree)[:2], (0, 0))
 
     # The gate's toolchain, and nothing changed in the user's checkout --------------------
 
@@ -742,6 +897,64 @@ class HomeChecks(unittest.TestCase):
                     uc.adopt(bad, ("A",))
                 self.assertEqual((os.environ["HOME"], os.environ["A"]), ("/caller-home", given["A"]),
                                  "nothing changed")
+
+
+@unittest.skipIf(sys.platform == "win32", "the gate's checks run on Linux and macOS; the Windows job runs "
+                 "this file for git isolation")
+class CalibrationPackRoots(unittest.TestCase):
+    """check_calibration_evidence as the gate runs it with a local-state checkout: relative
+    pack roots in HOLDSHORT_CALIBRATION_PACK_ROOTS are taken from the user's checkout, as when
+    the stash-based hook ran it there. On a copy of a real evidence folder whose pack is in no
+    root of the repository, with a manifest in an ignored pack root of the user's checkout."""
+
+    EVIDENCE = gate.REPO_ROOT / "docs" / "evidence" / "2026-11-30" / "claude-code-calibration-10"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
+        self.user = self.tmp / "user"
+        self.user.mkdir()
+        self.folder = self.tmp / "evidence" / self.EVIDENCE.name
+        shutil.copytree(self.EVIDENCE, self.folder)
+        self.protocol = json.loads((self.folder / "protocol.json").read_text(encoding="utf-8"))
+        pack = self.protocol["subject_pack"]
+        self.kit_manifest = (gate.REPO_ROOT / "tools" / "calibration" / "subject-pack" / pack["kind"]
+                             / pack["pack"] / "manifest.json")
+        pack["pack"] = f"{_REL}pack"   # in no root of the repository, nor at the protocol's revision
+        self.manifest = self.user / f"{_REL}packs" / pack["kind"] / pack["pack"] / "manifest.json"
+        self.manifest.parent.mkdir(parents=True)
+        self.env = {**os.environ, "HOLDSHORT_CALIBRATION_PACK_ROOTS": f"{_REL}packs"}
+
+    def check(self, revision, plain=False):
+        self.protocol["revision"] = revision
+        (self.folder / "protocol.json").write_text(json.dumps(self.protocol, indent=2) + "\n", encoding="utf-8")
+        (cmd,) = [c for n, c in gate.commands(self.user) if n.startswith("check_calibration_evidence")]
+        self.assertEqual(cmd[-2:], ["--user-checkout", str(self.user)])
+        cmd = cmd[:-2] if plain else cmd
+        done = subprocess.run([*cmd, str(self.folder)], cwd=gate.REPO_ROOT, env=gate.check_env(self.env),
+                              capture_output=True, text=True, timeout=300)
+        return done.returncode, [ln for ln in done.stdout.splitlines() if ln.startswith("FAIL")]
+
+    def test_a_manifest_that_does_not_match_fails_as_under_the_old_hook(self):
+        revision = self.protocol["revision"]
+        have = subprocess.run(["git", "-C", str(gate.REPO_ROOT), "cat-file", "-e", f"{revision}^{{commit}}"],
+                              capture_output=True, env=gate.check_env())
+        if have.returncode != 0:
+            self.skipTest("this checkout does not hold the protocol's revision (a shallow clone)")
+        self.manifest.write_text('{"pack": "another"}\n', encoding="utf-8")
+        code, fails = self.check(revision)
+        self.assertEqual(code, 1, fails)
+        self.assertTrue(any("exists, and neither the copy here" in ln for ln in fails), fails)
+        self.assertEqual(self.check(revision, plain=True), (0, []),
+                         "precondition: from the gate's checkout the relative root names nothing")
+
+    def test_a_manifest_that_matches_is_read_as_under_the_old_hook(self):
+        shutil.copyfile(self.kit_manifest, self.manifest)
+        unreadable = "0" * 40   # without a copy here, the check cannot read the pack's links: a FAIL
+        self.assertEqual(self.check(unreadable), (0, []))
+        code, fails = self.check(unreadable, plain=True)
+        self.assertEqual(code, 1, "precondition: from the gate's checkout no copy is found")
+        self.assertTrue(any("no copy of the pack's manifest here" in ln for ln in fails), fails)
 
 
 # Which test files must call isolate_git_config(), read from their syntax trees. This is

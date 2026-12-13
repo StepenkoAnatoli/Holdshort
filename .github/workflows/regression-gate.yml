@@ -159,10 +159,12 @@ jobs:
 
   # The pre-commit hook's own suite (tools/test_pre_commit_hook.py) on macOS, where no gate job
   # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
-  # user's files alone, and still refuses on a failing gate. The second step runs it under the
-  # system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the suite
-  # inside the gate (regression-gate and gate-older-toolchain, on the runner image's Git) and
-  # on Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
+  # user's files alone, and still refuses on a failing gate. With it, the suites of what the
+  # hook's gate runs on the user's checkout and the commit (tools/test_run_regression.py,
+  # tools/test_credential_hygiene.py, tools/test_app_db_secrets.py). The second step runs them
+  # under the system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the
+  # suites inside the gate (regression-gate and gate-older-toolchain, on the runner image's Git)
+  # and on Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
   pre-commit-hook-macos:
     name: pre-commit-hook-macos
     runs-on: macos-latest
@@ -172,21 +174,29 @@ jobs:
         with:
           python-version: "3.12"
       - name: Pre-commit hook suite
-        run: python tools/test_pre_commit_hook.py
+        run: |
+          set -e
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+            echo "::group::$suite"; python "tools/$suite.py"; echo "::endgroup::"
+          done
       - name: Pre-commit hook suite under the system bash and git
         if: ${{ !cancelled() }}
         run: |
+          set -e
           PY="$(command -v python)"
           export PATH="/bin:/usr/bin:$PATH"
           command -v bash git python3
           bash --version | head -n 1
           git --version
-          "$PY" tools/test_pre_commit_hook.py
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+            echo "::group::$suite"; "$PY" "tools/$suite.py"; echo "::endgroup::"
+          done
 
   # The hook's suite on Git 2.34, the distribution Git of Ubuntu 22.04, with its
-  # Python 3.10. The step fails if the Git it installs is not 2.34. Run as root, then
-  # as a user without root's file-permission override, for whom the test of a
-  # worktree that cannot be removed runs instead of skipping.
+  # Python 3.10, and with it the suites of what the hook's gate runs on the user's
+  # checkout and the commit (as on macOS above). The step fails if the Git it installs
+  # is not 2.34. Run as root, then as a user without root's file-permission override,
+  # for whom the test of a worktree that cannot be removed runs instead of skipping.
   pre-commit-hook-git-2-34:
     name: pre-commit-hook-git-2.34
     runs-on: ubuntu-24.04
@@ -203,13 +213,17 @@ jobs:
           git --version | grep -q '^git version 2\.34\.' || { echo "expected Git 2.34"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Pre-commit hook suite on Git 2.34 (root)
-        run: python3 tools/test_pre_commit_hook.py
+        run: |
+          set -e
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+            echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"
+          done
       - name: Pre-commit hook suite on Git 2.34 (a user without root's override)
         if: ${{ !cancelled() }}
         run: |
           useradd -m tester
           chown -R tester .
-          su tester -c 'python3 tools/test_pre_commit_hook.py'
+          su tester -c 'set -e; for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"; done'
 
   # Windows check of the git isolation the gate's tests rely on (tools/git_env.py):
   # caller and personal git config kept out, the empty stand-in config file, and a

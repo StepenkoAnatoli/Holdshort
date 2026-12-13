@@ -15,12 +15,16 @@ Invariants under test (each one is a real failure mode, not decoration):
       the allowlist
   A9. truncated token prefixes (the harmless `github_pat_` + 11 chars that a
       diagnostic once echoed) do NOT trip the scan — precision matters
-  A10. --committed-tree scans only <tree>/.config/freebuff-desktop (a token there
-       refuses; none there is SKIP), whatever FREEBUFF_APP_DB_DIR, USERPROFILE and
-       HOME name; it takes no --db-dir or --user-checkout, and only an absolute
-       directory
+  A10. --committed-tree scans the commit, never the machine: <tree>/.config/freebuff-desktop
+       always (a token there refuses; none there is SKIP), whatever FREEBUFF_APP_DB_DIR,
+       USERPROFILE and HOME name; it takes no --db-dir, and only an absolute directory
   A11. --user-checkout DIR: DIR is HOME, and a relative FREEBUFF_APP_DB_DIR is
        taken from DIR, while the check runs elsewhere; only an absolute directory
+  A12. --committed-tree TREE --user-checkout CHECKOUT (GPT review of b8a9f7b, F1): an app
+       root FREEBUFF_APP_DB_DIR names inside CHECKOUT, relatively or not, is read at the same
+       path in TREE, whatever the working tree holds there: a store with a token refuses,
+       the commit holding that path as a file fails CLOSED, and a root outside CHECKOUT is
+       the machine run's alone
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -32,6 +36,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -198,17 +203,16 @@ class AppDbSecrets(unittest.TestCase):
             tree.mkdir()
             skip = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env)
             self.assertEqual(skip.returncode, 0, skip.stdout + skip.stderr)
-            self.assertIn("SKIP — the committed tree", skip.stdout)
+            self.assertIn(f"SKIP — the commit in {tree} holds no desktop-v2.* store", skip.stdout)
             make_app(tree, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
             hit = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env)
             self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
             self.assertIn(str(tree), hit.stdout)
             self.assertIn("anthropic-key", hit.stdout)
             self.assertNotIn("github-pat", hit.stdout, "the machine's store is not read")
-            for extra in (["--db-dir", str(machine)], ["--user-checkout", str(tmp)]):
-                with self.subTest(extra=extra[0]):
-                    r = self._run(None, tmp / "b.json", "--committed-tree", str(tree), *extra, env=env)
-                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            refused = self._run(None, tmp / "b.json", "--committed-tree", str(tree), "--db-dir", str(machine),
+                                env=env)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
             relative = subprocess.run([sys.executable, str(TOOL), "--committed-tree", "tree"], cwd=tmp,
                                       capture_output=True, text=True, timeout=120, env=env)
             self.assertEqual(relative.returncode, 2, relative.stdout + relative.stderr)
@@ -237,6 +241,52 @@ class AppDbSecrets(unittest.TestCase):
             refused = run("--user-checkout", "checkout")
             self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
 
+
+    # A12 ------------------------------------------------------------------
+    def test_a12_an_app_root_named_in_the_checkout_is_read_in_the_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, tree, machine):
+                d.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def committed(app_dir: str):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120,
+                    env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
+
+            for spelled in ("data/app", str(checkout / "data" / "app")):
+                with self.subTest(app_dir=spelled):
+                    # the working tree's copy is clean; only the commit's holds a token
+                    clean_store = checkout / "data" / "app" / "projects" / "p1"
+                    clean_store.mkdir(parents=True, exist_ok=True)
+                    (clean_store / "desktop-v2.db").write_bytes(b"nothing here")
+                    store = tree / "data" / "app" / "projects" / "p1"
+                    store.mkdir(parents=True)
+                    (store / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+                    hit = committed(spelled)
+                    self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+                    self.assertIn("anthropic-key", hit.stdout)
+                    shutil.rmtree(tree / "data")
+                    (tree / "data").mkdir()
+                    (tree / "data" / "app").write_text("a file where the app root is named\n", encoding="utf-8")
+                    bad = committed(spelled)
+                    self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+                    self.assertIn("FREEBUFF_APP_DB_DIR names data/app, which the commit holds, and not as a "
+                                  "directory", bad.stdout + bad.stderr)
+                    shutil.rmtree(tree / "data")
+                    none = committed(spelled)
+                    self.assertEqual(none.returncode, 0, none.stdout + none.stderr)
+                    self.assertIn("SKIP", none.stdout)
+            # outside the checkout: the machine's, not read here, even holding a token
+            make_app(machine, {"desktop-v2.db": b"x " + FAKE.encode()})
+            outside = committed(str(machine / ".config" / "freebuff-desktop"))
+            self.assertEqual(outside.returncode, 0, outside.stdout + outside.stderr)
+            self.assertNotIn("github-pat", outside.stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

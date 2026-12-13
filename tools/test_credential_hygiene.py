@@ -40,12 +40,23 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        USERPROFILE it keeps HOME (under the hook, the user's checkout).
   C22. --committed-tree audits only what a commit puts at home-relative paths: a legacy
        custody folder fails CLOSED (exit 2), a .git-credentials line and a .secrets/holdshort
-       entry are findings (exit 1) whatever helper is configured, and nothing about the
-       machine is read (no git runs; a legacy folder in the real home does not count). It
-       takes no other surface, and only an absolute directory.
+       entry are committed-credential findings (exit 1) whatever helper is configured, and
+       nothing about the machine is read (no git runs; a legacy folder in the real home does
+       not count). It takes no other surface but --user-checkout, and only an absolute
+       directory.
   C23. --user-checkout DIR audits DIR as the home, with git config read as git reads it in
        DIR (its local config) and relative paths in the environment taken from DIR, while
        the check runs elsewhere; only an absolute directory is accepted.
+  C24. --committed-tree TREE --user-checkout CHECKOUT reads the commit where the CHECKOUT run
+       reads, for every location inside CHECKOUT (GPT review of b8a9f7b, F2): a gh config dir
+       named relatively in GH_CONFIG_DIR or XDG_CONFIG_HOME, and a git config file. A
+       malformed hosts.yml or an unreadable git config file in the commit fails CLOSED while
+       the working tree's copy is fine; an inline token is a finding that a machine baseline
+       entry does not silence; locations outside CHECKOUT are the machine run's alone, and
+       naming one does not take the commit's default places (.config/gh, .gitconfig) out.
+  C25. the gh config dir is resolved in gh's own order (go-gh pkg/config ConfigDir()):
+       GH_CONFIG_DIR, $XDG_CONFIG_HOME/gh, %APPDATA%/GitHub CLI on Windows only, then
+       <home>/.config/gh. XDG wins over APPDATA, and APPDATA means nothing off Windows.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -132,6 +143,7 @@ def env_for(tmp: Path, *, gitconfig_path: Path | None = None, home_dir: Path | N
     env["HOME"] = str(home)
     env["APPDATA"] = str(tmp / "appdata-with-no-gh")
     env.pop("GH_CONFIG_DIR", None)
+    env.pop("XDG_CONFIG_HOME", None)    # gh reads $XDG_CONFIG_HOME/gh first: not the caller's
     env.update(extra or {})
     return env
 
@@ -564,16 +576,16 @@ class CredentialHygiene(unittest.TestCase):
             (tree / ".secrets" / "holdshort" / "router-key-file").write_text(FAKE_PAT, encoding="utf-8")
             found = committed(tmp, tree, env)
             self.assertEqual(found.returncode, 1, found.stdout + found.stderr)
-            self.assertIn("stale-plaintext-credential: store-file:github.com", found.stdout)
-            self.assertIn("plaintext-credential-file: plaintext-file:router-key-file", found.stdout)
+            self.assertIn("committed-credential: commit:store-file:github.com", found.stdout)
+            self.assertIn("committed-credential: commit:plaintext-file:router-key-file", found.stdout)
             self.assertNotIn(FAKE_PAT, found.stdout + found.stderr)
 
             (tree / ".secrets" / "smart-router").mkdir()
             legacy = committed(tmp, tree, env)
             self.assertEqual(legacy.returncode, 2, legacy.stdout + legacy.stderr)
-            self.assertIn(f"legacy custody folder {tree / '.secrets' / 'smart-router'}", legacy.stderr)
+            self.assertIn("legacy custody folder .secrets/smart-router is in the commit", legacy.stderr)
 
-            for extra in (["--user-checkout", str(tmp)], ["--secrets-dir", str(tmp)],
+            for extra in (["--secrets-dir", str(tmp)],
                           ["--store-listing", str(tmp / "x")], ["--credentials-file", str(tmp / "x")],
                           ["--gh-config-dir", str(tmp)]):
                 with self.subTest(extra=extra[0]):
@@ -626,6 +638,97 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
                     self.assertIn("not an absolute path to a directory", refused.stderr)
 
+
+    # C24 ------------------------------------------------------------------
+    def test_c24_the_commit_is_read_where_the_user_checkout_run_reads(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")              # POSIX: HOME decides
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, tree, machine):
+                d.mkdir()
+            baseline = tmp / "baseline.json"
+            baseline.write_text(json.dumps({"entries": {"hosts-token:github.com": "triaged on the machine"}}),
+                                encoding="utf-8")
+
+            def committed(**extra_env):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(baseline), "--user-checkout", str(checkout),
+                     "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **extra_env})
+
+            def hosts(root: Path, rel: str, text: str) -> None:
+                (root / rel).mkdir(parents=True, exist_ok=True)
+                (root / rel / "hosts.yml").write_text(text, encoding="utf-8")
+
+            token = f"github.com:\n    oauth_token: {FAKE_PAT}\n    user: someone\n"
+            fine = "github.com:\n    user: someone\n"
+            for rel, extra_env in ((".config/gh", {}), ("rel-gh", {"GH_CONFIG_DIR": "rel-gh"}),
+                                   ("xdg/gh", {"XDG_CONFIG_HOME": "xdg"})):
+                with self.subTest(gh=rel):
+                    hosts(checkout, rel, fine)          # the working tree's copy has been corrected
+                    hosts(tree, rel, "- not gh's layout\n")
+                    bad = committed(**extra_env)
+                    self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+                    self.assertIn("unrecognized hosts.yml structure", bad.stderr)
+                    hosts(tree, rel, token)
+                    found = committed(**extra_env)
+                    self.assertEqual(found.returncode, 1, found.stdout + found.stderr)
+                    self.assertIn("committed-credential: commit:hosts-token:github.com", found.stdout)
+                    self.assertNotIn(FAKE_PAT, found.stdout + found.stderr)
+                    hosts(tree, rel, fine)
+                    clean = committed(**extra_env)
+                    self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+                    self.assertIn(f"{rel}/hosts.yml", clean.stdout)
+            # a gh config dir outside the checkout is machine state: the commit has nothing there
+            hosts(machine, "gh", "- not gh's layout\n")
+            outside = committed(GH_CONFIG_DIR=str(machine / "gh"))
+            self.assertEqual(outside.returncode, 0, outside.stdout + outside.stderr)
+            # and it does not take the commit's default one out of the audit
+            hosts(tree, ".config/gh", token)
+            floor = committed(GH_CONFIG_DIR=str(machine / "gh"))
+            self.assertEqual(floor.returncode, 1, floor.stdout + floor.stderr)
+            self.assertIn("committed-credential: commit:hosts-token:github.com", floor.stdout)
+            hosts(tree, ".config/gh", fine)
+
+            for rel, extra_env in ((".gitconfig", {}), (".config/git/config", {}),
+                                   ("conf/global", {"GIT_CONFIG_GLOBAL": "conf/global"})):
+                with self.subTest(git_config=rel):
+                    (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (checkout / rel).write_text("[user]\n\tname = fine\n", encoding="utf-8")
+                    (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (tree / rel).write_text("[unclosed\n", encoding="utf-8")
+                    bad = committed(**extra_env)
+                    self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+                    self.assertIn(f"{rel} in the commit cannot be read as git config", bad.stderr)
+                    (tree / rel).write_text("[user]\n\tname = fine\n", encoding="utf-8")
+                    clean = committed(**extra_env)
+                    self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            # a GIT_CONFIG_GLOBAL outside the checkout does not take the commit's ~/.gitconfig out
+            (tree / ".gitconfig").write_text("[unclosed\n", encoding="utf-8")
+            (machine / "global").write_text("", encoding="utf-8")
+            floor = committed(GIT_CONFIG_GLOBAL=str(machine / "global"))
+            self.assertEqual(floor.returncode, 2, floor.stdout + floor.stderr)
+            self.assertIn(".gitconfig in the commit cannot be read as git config", floor.stderr)
+
+    # C25 ------------------------------------------------------------------
+    def test_c25_gh_config_dir_in_ghs_own_order(self):
+        resolve = cch.resolve_gh_config_dir
+        full = {"GH_CONFIG_DIR": "/g", "XDG_CONFIG_HOME": "/x", "APPDATA": "/a", "USERPROFILE": "/u", "HOME": "/h"}
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                self.assertEqual(resolve(None, full, platform), Path("/g"))
+                env = {k: v for k, v in full.items() if k != "GH_CONFIG_DIR"}
+                self.assertEqual(resolve(None, env, platform), Path("/x") / "gh")
+                env.pop("XDG_CONFIG_HOME")
+                self.assertEqual(resolve(None, env, platform),
+                                 Path("/a") / "GitHub CLI" if platform == "nt" else Path("/u") / ".config" / "gh")
+                env.pop("APPDATA")
+                self.assertEqual(resolve(None, env, platform), Path("/u") / ".config" / "gh")
+                self.assertEqual(resolve(Path("/o"), full, platform), Path("/o"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

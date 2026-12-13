@@ -90,24 +90,31 @@ Python's setup); the option only adds arguments that name what a check audits. W
     the checkout the gate runs in (where a tracked copy of that state is the committed one),
     and again on the named checkout;
   * the checks in HOME_CHECKS audit the user's machine through a home directory (USERPROFILE,
-    else HOME): credentials and their git config, the app stores. The stash-based hook ran
-    them in the user's checkout with HOME set to it, so on POSIX they read the files at
-    home-relative paths there (.git-credentials, .secrets/, .config/): the staged tree's (the
-    stash had left the index in the working tree) and the ignored ones; and
+    else HOME) and paths in their environment: credentials and their git and gh config, the
+    app stores. The stash-based hook ran them in the user's checkout with HOME set to it, so
+    on POSIX they read the files at home-relative paths there (.git-credentials, .secrets/,
+    .config/), and a relative path in their environment from there: the staged tree's files
+    (the stash had left the index in the working tree) and the ignored ones; and
     credential_hygiene read the git config that applies to the user's checkout (its branch
     for includeIf "onbranch:", its paths for "gitdir:" and a relative GIT_CONFIG_GLOBAL).
     From the worktree, on a detached HEAD at another path, that config can differ either
-    way. So each runs twice, in place of its plain run: with --committed-tree <the gate's
-    checkout>, which audits only what the commit puts at those paths and reads nothing about
-    the machine; and with --user-checkout <the named checkout>, which makes that checkout the
-    home inside the check, after Python has started (and credential_hygiene reads git config
-    as git does there); see tools/user_checkout.py. custody_acl reads USERPROFILE, else HOME,
-    too, but judges only on Windows, where USERPROFILE names the real profile under any
-    HOME, so it runs as without the option.
+    way. So each runs twice, in place of its plain run: with --user-checkout <the named
+    checkout> (the machine), which makes that checkout the home inside the check, after
+    Python has started, takes relative paths in the environment from it, and reads every
+    location where it is (credential_hygiene reads git config as git does there); and with
+    --committed-tree <the gate's checkout> as well (the commit), which reads each of those
+    locations that lies inside the named checkout at the same path in the gate's checkout,
+    and the default home-relative ones whatever the environment names, and nothing outside
+    it. See tools/user_checkout.py;
+  * check_calibration_evidence takes relative pack roots in HOLDSHORT_CALIBRATION_PACK_ROOTS
+    from the working directory, which the stash-based hook made the user's checkout. It runs
+    once, with --user-checkout <the named checkout> in place of its plain run: relative
+    roots are taken from that checkout, and one inside it is read at the same path in the
+    gate's checkout too, all as candidates for the manifest the protocol's hash names.
+OUTSIDE_THE_TREE below lists every file a check of the gate runs that reads the environment,
+the home directory or the working directory (tools/test_run_regression.py holds it to the
+code), and what the gate does about it.
 Without the option, every check runs as before.
-Of the gate's other checks, none reads a home directory or the working directory's untracked
-files, and tools/check_hook_wiring.py reads only the repository's own config file
-(`git config --local`, no includes), which is the same in every checkout.
 
 Note: tools/check_clone_freshness.py itself is deliberately NOT a gate step —
 it can only answer with the remote reachable, and this gate must run offline
@@ -259,25 +266,56 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     return root
 
 
-# The checks that audit the user's machine through a home directory, and, for
-# credential_hygiene, the git config that applies to the user's checkout. With
-# LOCAL_STATE_OPTION each runs on the committed tree and on that checkout, in place of its
-# plain run (see the top of this file).
+# The checks that audit the user's machine through a home directory and paths in their
+# environment, and, for credential_hygiene, the git config that applies to the user's
+# checkout. With LOCAL_STATE_OPTION each runs on the commit and on that checkout, in place of
+# its plain run (see the top of this file).
 HOME_CHECKS = ("credential_hygiene", "app_db_secrets")
+# The checks that take relative paths in their environment from the user's checkout, in one
+# run in place of their plain one, reading the commit's copy of those inside it too.
+FROM_CHECKOUT = ("check_calibration_evidence",)
+
+# Every file a check of the gate runs (the script of each check that is not a test suite, and
+# the files of this repository it loads) whose code reads the environment, the home directory
+# or the working directory, and what the gate does about it with LOCAL_STATE_OPTION.
+# tools/test_run_regression.py (Inventory) fails when such a file is not here, or one here is
+# not such a file.
+OUTSIDE_THE_TREE = {
+    "tools/check_credential_hygiene.py": "HOME_CHECKS: the OS store, gh's config dir (GH_CONFIG_DIR, "
+        "XDG_CONFIG_HOME, APPDATA on Windows, home), <home>/.git-credentials, .secrets/holdshort and "
+        ".secrets/smart-router, git's global and system config files",
+    "tools/check_app_db_secrets.py": "HOME_CHECKS: the app root (FREEBUFF_APP_DB_DIR, USERPROFILE, HOME)",
+    "tools/check_calibration_evidence.py": "FROM_CHECKOUT: HOLDSHORT_CALIBRATION_PACK_ROOTS",
+    "tools/user_checkout.py": "the mechanism HOME_CHECKS and FROM_CHECKOUT use",
+    "tools/check_custody_acl.py": "USERPROFILE, else HOME, judged only on Windows, where USERPROFILE "
+        "names the real profile under any HOME: runs as without the option",
+    "tools/check_hook_wiring.py": "GITHUB_ACTIONS, whether it runs on CI: not data",
+    "tools/comparison_manifest.py": "HOLDSHORT_PRIVATE_TASKS_DIR, an absolute directory outside the "
+        "repository, read only for a private task set's content: the gate checks the private "
+        "manifest with --structure-only, which does not read it",
+    "tools/host_execution.py": "LC_CTYPE, passed on to a command it builds: not data",
+    "tools/host_keeper.py": "the environment, passed whole to the command it starts, with "
+        "LC_CTYPE as host_execution.py passes it: not data",
+}
 
 
 def commands(root: Path | None = None) -> list:
     """(name, command) for each check, in order; each runs in the checkout the gate runs in.
     With a local-state checkout, each local-state check also runs on it, right after the same
-    check on the gate's checkout, and each home check runs twice in place of its plain run:
-    on the committed tree (the gate's checkout), then on that checkout."""
+    check on the gate's checkout; each home check runs twice in place of its plain run: on the
+    commit (the gate's checkout, with that checkout's locations), then on that checkout; and
+    each FROM_CHECKOUT check runs once, with that checkout, in place of its plain run."""
     if root is None:
         return list(CHECKS)
     out = []
     for name, cmd in CHECKS:
         if name in HOME_CHECKS:
-            out.append((f"{name} (committed tree)", cmd + ["--committed-tree", str(REPO_ROOT)]))
+            out.append((f"{name} (committed tree)",
+                        cmd + ["--user-checkout", str(root), "--committed-tree", str(REPO_ROOT)]))
             out.append((f"{name} (user's checkout {root})", cmd + ["--user-checkout", str(root)]))
+            continue
+        if name in FROM_CHECKOUT:
+            out.append((f"{name} (paths from {root})", cmd + ["--user-checkout", str(root)]))
             continue
         out.append((name, cmd))
         if name in LOCAL_STATE_ARGS:
