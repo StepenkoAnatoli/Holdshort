@@ -1213,14 +1213,17 @@ function ledgerLine(policy, rec) {
   if (why) throw new RouterError(2, `refusing to append an invalid LedgerRecord (${why})`);
   return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
 }
-// an append that fails leaves the file as it was (GPT review of #193, round 5): the part of the line it wrote is cut
-// off, and a file it created is removed, even when nothing reached it (second break test: H9). Only this run's own part
+// an append that fails is undone where this run can undo it (GPT review of #193, round 5): the part of the line it
+// wrote is cut off, and a file it created is removed, even when nothing reached it (second break test: H9). What the
+// read-back and the look at the path then showed is what the error says (its left, below): the file is not said to be
+// as it was, as another process may change it after them (eighth break test of #193: GPT review, round 34: R34-2;
+// before, this comment said a failed append left the file as it was). Only this run's own part
 // is cut: the file must still begin with all it held and everything after must be a beginning of the line, so a line
-// another run appended meanwhile is never cut. Nothing is called restored unless the file, read back, is byte for byte
+// another run appended meanwhile is never cut. Nothing is called undone unless the file, read back, is byte for byte
 // what it held before the append, or absent as it was (GPT review of #193, round 9: a ledger one byte shorter was
 // called restored). The append opens the file and keeps it: the bytes it held, the append, the read-back and the cut
 // all go through that descriptor, so a failure is undone on the file this run appended to, and the path is removed or
-// called restored only while it still names that file (GPT review of #193, a second review of round 10: F1-R10;
+// called undone only while it still names that file (GPT review of #193, a second review of round 10: F1-R10;
 // matching bytes were taken for the same file, and a file another process put at the path was removed or cut). A file
 // is created, by an exclusive create ('ax+'), only when the run read none, and is then this run's new one; one the run
 // read is opened without creating one, so a link that leads nowhere fails the append rather than start a ledger where
@@ -1416,12 +1419,15 @@ function removed(name, fd) {
     ? { gone: true, text: `${name} was removed again` }
     : { gone: false, text: `${name} was removed from its path again, but still has a directory entry` };
 }
-// a file this run wrote and holds open, whose path was found to name another file: another process replaced it, and may
-// have given it a second name first (a decision file another name in decisions/, where categoryMap reads every .json,
-// without its ledger line). The descriptor tells whether it still has a name in any folder (its link count): with none,
-// what the replaced path says is all, kind replaced, as before; with one, or a count that cannot be read, the message
-// adds it, and the file is to be checked, kind unsure (GPT review of #193, round 30: R30-1; before, a replaced path
-// asked for no check of the file this run wrote). Its text follows the clause that says the path was replaced
+// a file this run wrote and holds open, whose path's own entry was found not to be that file: another process put
+// another entry there (another file, or a link, which may lead to the file this run wrote: eighth break test of #193,
+// GPT review, round 34: R34-2; before, this comment said the path named another file, which another process had put
+// in its place), and may have given the file a second name first (a decision file another name in decisions/, where
+// categoryMap reads every .json, without its ledger line). The descriptor tells whether it still has a name in any
+// folder (its link count): with none, what the look at the path says is all, kind replaced, as before; with one, or a
+// count that cannot be read, the message adds it, and the file is to be checked, kind unsure (GPT review of #193, round
+// 30: R30-1; before, a replaced path asked for no check of the file this run wrote). Its text follows the clause that
+// says what the look at the path found
 function stillNamed(fd) {
   try {
     return fstatSync(fd).nlink === 0 ? { kind: 'replaced', text: '' }

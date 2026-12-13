@@ -106,7 +106,8 @@ neither a file nor a folder, such as a FIFO or a socket, which is not read), a w
 could not be taken, or released after a command that otherwise succeeded (below; a command that failed keeps its own
 exit code, and its message names the lock or folder left).
 The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
-a ledger it cannot write) is exit 4 and leaves `ledger.jsonl` or `usage.jsonl` as it was. The append opens the file once
+a ledger it cannot write) is exit 4, and this run tries to leave `ledger.jsonl` or `usage.jsonl` as it was: the
+message says what it found when it read the file back and looked at its path, and what to check (below). The append opens the file once
 and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
 acts only on the file this run appended to. A part-written line is cut off when the file still begins with all it held
 and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
