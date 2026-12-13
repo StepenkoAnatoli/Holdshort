@@ -56,6 +56,9 @@ Invariants under test (each one is a real failure mode, not decoration):
        every hit in it is new (a token triaged at rest in the machine's own store passed as
        clean in the commit), and --update-baseline does not record it; a store the commit does
        not change is still read against the baseline
+  A22. (GPT review of 7133cc0, R20-F1) the machine's walk and the commit's walk take a name for a store alike,
+       as Path.rglob() does on the platform: natively, on every CI platform, and with Windows' case rule
+       simulated, where the commit's walk passed over a DESKTOP-V2.DB that the machine's walk took for a store
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -65,17 +68,20 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fnmatch
 import hashlib
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
@@ -717,6 +723,65 @@ class AppDbSecrets(unittest.TestCase):
                     self.assertIn("p\\udcff", done.stdout)
                     self.assertIn("anthropic-key", done.stdout)
                     self.assertNotIn("Traceback", done.stderr)
+
+    # A22 ------------------------------------------------------------------
+    def test_a22_the_machine_and_the_commit_take_a_store_name_alike(self):
+        """GPT review of 7133cc0, R20-F1: the machine's walk (store_files(strict=True)) matched a name with
+        fnmatch.fnmatch(), which folds case on Windows, and the commit's walk (user_checkout.files_below()) with
+        fnmatch.fnmatchcase(), which never does. A DESKTOP-V2.DB the commit held went unscanned on Windows, where the
+        machine's walk took the same name for a store. Both walks now match as Path.rglob() does on the platform
+        (user_checkout.name_matches()). Natively, on every CI platform, the two walks and Path.rglob() find the same
+        names. With Windows' case rule simulated (user_checkout.NAMES_FOLD_CASE, and fnmatch's os.path.normcase()
+        taken from ntpath, as on Windows, which the machine's walk used before), so do the two walks, and the commit's
+        run scans the store. Each name is in a directory of its own, for file systems that fold case."""
+        uc = cads.user_checkout
+        names = ("desktop-v2.db", "Desktop-V2.db", "DESKTOP-V2.DB-wal", "desktop-v2", "other.db")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            checkout.mkdir()
+            for root in (tree, machine):
+                for i, name in enumerate(names):
+                    project = root / ".config" / "freebuff-desktop" / "projects" / f"p{i}"
+                    project.mkdir(parents=True)
+                    (project / name).write_bytes(b"x " + FAKE.encode())
+            mine = machine / ".config" / "freebuff-desktop"
+            held = checkout / ".config" / "freebuff-desktop"
+
+            def found(paths, base):
+                return sorted(Path(p).relative_to(base).as_posix() for p in paths)
+
+            def walks():
+                return (found(cads.store_files(mine, strict=True), mine),
+                        found(uc.files_below(held, checkout, tree, cads.STORE_GLOB), held))
+
+            folds = sys.platform == "win32"
+            native = [f"projects/p{i}/{n}" for i, n in enumerate(names)
+                      if (n.lower() if folds else n).startswith("desktop-v2.")]
+            machine_walk, commit_walk = walks()
+            self.assertEqual(found(cads.store_files(mine), mine), native, "Path.rglob() on this platform")
+            self.assertEqual(machine_walk, native)
+            self.assertEqual(commit_walk, machine_walk)
+            folded = [f"projects/p{i}/{n}" for i, n in enumerate(names) if n.lower().startswith("desktop-v2.")]
+            with mock.patch.object(uc, "NAMES_FOLD_CASE", True, create=True), \
+                    mock.patch.object(fnmatch, "os", types.SimpleNamespace(path=ntpath)):
+                machine_walk, commit_walk = walks()
+                self.assertEqual(machine_walk, folded, "Windows' case rule, on the machine")
+                self.assertEqual(commit_walk, machine_walk, "Windows' case rule, in the commit")
+                stores = cads.committed_stores(tree, checkout, [(held, None)], set())
+                self.assertEqual(found((path for path, _, _ in stores), tree / ".config" / "freebuff-desktop"),
+                                 folded)
+                self.assertTrue(all(changed for _, changed, _ in stores), "every store is the commit's")
+                upper = tree / ".config" / "freebuff-desktop" / "projects" / "p1" / "Desktop-V2.db"
+                self.assertEqual(len(cads.scan_store(upper)), 1, "the token in it is found")
+            # the matcher itself, against pathlib's own rule for each flavour
+            for name in (*names, "desktop-v2.", "xdesktop-v2.db", ".desktop-v2.db", "DESKTOP-V2.db.bak"):
+                for fold, flavour in ((True, PureWindowsPath), (False, PurePosixPath)):
+                    with self.subTest(name=name, fold=fold), mock.patch.object(uc, "NAMES_FOLD_CASE", fold):
+                        self.assertEqual(uc.name_matches(name, cads.STORE_GLOB),
+                                         flavour(name).match(cads.STORE_GLOB))
+            self.assertEqual(uc.NAMES_FOLD_CASE, os.path.normcase("Aa") != "Aa")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -43,6 +43,7 @@ check_credential_hygiene.py).
 import errno
 import fnmatch
 import os
+import re
 import stat
 import sys
 from dataclasses import dataclass
@@ -319,9 +320,26 @@ def listing(location: str | os.PathLike, checkout: Path, tree: Path) -> list[str
     return sorted(names)
 
 
+# Whether this platform's Path.rglob() folds case when it matches a name: pathlib's own test (the platform's
+# os.path.normcase() changes "Aa"). True on Windows, False elsewhere, macOS included, whatever its file system does.
+NAMES_FOLD_CASE = os.path.normcase("Aa") != "Aa"
+
+
+def name_matches(name: str, pattern: str) -> bool:
+    """Whether the file name `name` matches the glob `pattern` as this platform's Path.rglob() matches it: the
+    pattern translated by fnmatch, matched with re.IGNORECASE where NAMES_FOLD_CASE (Windows), as Path.rglob()
+    does on Python 3.10 to 3.13, and exactly elsewhere. Every walk that decides which entries match a pattern uses
+    it (files_below() in the commit, check_app_db_secrets.store_files() on the machine), so the run on the
+    user's checkout and the run on the commit never take one name differently. With fnmatch.fnmatchcase() in the
+    commit's walk and fnmatch.fnmatch() in the machine's, a DESKTOP-V2.DB the commit holds went unscanned on
+    Windows, where the machine's walk took the same name for a store."""
+    return re.fullmatch(fnmatch.translate(pattern), name, re.IGNORECASE if NAMES_FOLD_CASE else 0) is not None
+
+
 def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern: str) -> list[Path]:
     """Path.rglob(pattern) on the directory at `location`, as the stash-based hook's checkout held it: every
-    entry below it whose name matches, by its name under `location` (read it with locate() or committed()),
+    entry below it whose name matches (name_matches(), as Path.rglob() matches it on this platform), by its name
+    under `location` (read it with locate() or committed()),
     descending into directories, not into links to them. Raises OSError where a directory cannot be listed, or
     an entry below it cannot be looked up, so cannot be told a directory or not (Path.rglob() passes over both,
     and would leave what is below them unread)."""
@@ -330,7 +348,7 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
     def visit(directory: Path) -> None:
         for name in listing(directory, checkout, tree):
             child = directory / name
-            if fnmatch.fnmatchcase(name, pattern):
+            if name_matches(name, pattern):
                 found.append(child)
             here = locate(child, checkout, tree, follow=False)
             if here.state == "error":

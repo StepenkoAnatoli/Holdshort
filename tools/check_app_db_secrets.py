@@ -80,7 +80,6 @@ another transcript.
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
 import os
@@ -182,7 +181,9 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     descending into directories, not into links to them. With `strict` (this check's own run), the walk is this
     check's own: a directory below the root that cannot be listed, or an entry in it whose type cannot be told
     (DirEntry.is_dir() fails), fails closed. Path.rglob() and os.walk() pass over both, taking the entry for a
-    file, and a store below it would go unscanned. The watcher (tools/watch_app_db_secrets.py) calls it without."""
+    file, and a store below it would go unscanned. It takes a name for a store as Path.rglob() does
+    (user_checkout.name_matches(), as the commit's walk does: case folded on Windows). The watcher
+    (tools/watch_app_db_secrets.py) calls it without."""
     if not strict:
         return sorted(app_dir.rglob(STORE_GLOB))
     found: list[Path] = []
@@ -197,7 +198,7 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
                              "would go unscanned") from e
         for entry in entries:
             path = directory / entry.name
-            if fnmatch.fnmatch(entry.name, STORE_GLOB):
+            if user_checkout.name_matches(entry.name, STORE_GLOB):
                 found.append(path)
             try:
                 into = entry.is_dir(follow_symlinks=False)
