@@ -5371,7 +5371,12 @@ class GroupIdReuse(unittest.TestCase):
         of the command through the pidfd its keeper sent reaches the stand-in so, first; every call that reaches it is
         also in the case's own record of its calls (PIDFD_RECORD), in the same order with the same answers. Where its
         keeper could send no pidfd, the case's own open of the command afterwards was refused, nothing reaches the
-        stand-in, and R9 skips with that refusal."""
+        stand-in, and R9 skips with that refusal. Where a case's own /proc is not its PID view, as the case itself
+        reports ("pid-view", at its first read of a pid there, which every R6 and R9 case makes; B2's cases mount their
+        own), case() ends the driven test there (own_pid_view), and nothing that case met can be read: each case asked
+        is then its subtest's row, skipped with the text case() ended it with (failed, with HOLDSHORT_REQUIRE_PIDNS=1),
+        and this subtest ends as own_pid_view ends a test (this round's own check, in a runner without a /proc of its
+        own: the record of such a case was read as if it had run, and the test ended in a KeyError)."""
         import itertools
         from unittest import mock
         b2 = "test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped"
@@ -5392,11 +5397,18 @@ class GroupIdReuse(unittest.TestCase):
                     test = type(self)(name)
                     result, calls, handled = DrivenRows(test), [], []
 
-                    def case(case_name, old_kernel=False, prefix=(), real_case=test.case, calls=calls, err=err):
+                    def case(case_name, old_kernel=False, prefix=(), real_case=test.case, calls=calls, err=err,
+                             driven=test):
                         log = self.dir / f"standin-{next(serial)}.log"
                         asked = {"case": case_name, "old_kernel": old_kernel}
                         calls.append(asked)
-                        r = real_case(case_name, old_kernel, prefix, prelude=STAND_IN.format(log=str(log), err=err))
+                        try:
+                            r = real_case(case_name, old_kernel, prefix, prelude=STAND_IN.format(log=str(log), err=err))
+                        except (unittest.SkipTest, AssertionError) as end:  # case() ended the driven test here: with
+                            # the case's own report that its /proc is not its PID view, if it made one, and the text
+                            view = driven.dir / "pid-view"
+                            asked["ended"] = (view.read_text() if view.exists() else None, str(end))
+                            raise
                         record = [json.loads(line) for line in (log.read_text().splitlines() if log.exists() else [])]
                         asked.update(refused=r.get("pidfds_refused"), unusable=r.get("pidfds_unusable"),
                                      api=[e["api"] for e in record if "api" in e],
@@ -5420,6 +5432,20 @@ class GroupIdReuse(unittest.TestCase):
                         if strict:
                             os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
                         test.run(result)
+                    ended = [c["ended"] for c in calls if "ended" in c]
+                    if ended:  # case() ended the driven test: only where the case reported its own /proc not its PID
+                        # view, with that report in the text, and then in every case asked, each R6's or R9's (each
+                        # reads a pid there). Nothing that case met can be read: each row is the end case() gave it
+                        self.assertEqual((name == b2, len(ended), all(view and view in text for view, text in ended)),
+                                         (False, len(calls), True), (err, name, calls, result.rows))
+                        asked = "alive" if name == r6 else "keeper-killed"
+                        self.assertEqual([(c["case"], c["old_kernel"]) for c in calls],
+                                         [(asked, old) for old in (False, True)], (err, name, strict))
+                        self.assertEqual(result.rows, [({"old_kernel": c["old_kernel"]},
+                                                        "fail" if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1"
+                                                        else "skip", c["ended"][1]) for c in calls],
+                                         (err, name, strict))
+                        own_pid_view(ended[0][0])  # this subtest skips, or fails with HOLDSHORT_REQUIRE_PIDNS=1
                     if name == b2:
                         if not calls:  # B2's own prerequisites are unmet here: only its handler's skip says so
                             if (os.environ.get("HOLDSHORT_REQUIRE_PIDNS") != "1" and len(handled) == 1
