@@ -5333,6 +5333,37 @@ class Inventory(unittest.TestCase):
             1 for k in tool.STARRED_CALLS if k[0] in (key[0], key[0] + " script") and k != key))
         self.assertEqual(tool.unpacking_problems([], None), [])  # a file with no pins: nothing stale
 
+    def test_r37_f12_a_script_that_runs_its_dashes_has_that_command_judged_at_its_launch(self):
+        """A launch of a SCRIPT_RUNNERS script judges the command after its "--" at that launch: what the script
+        forwards, by itself or through a keeper, is one its launch line judges (the coordinator on F2/F3, F12)."""
+        text = '''
+            import subprocess
+            import sys
+            import unittest
+            from pathlib import Path
+            TOOL = Path(__file__).resolve().parent / "host_watchdog.py"
+
+
+            class T(unittest.TestCase):
+                def test_c(self):
+                    command = [sys.executable, "-c", "print(1)"]
+                    subprocess.run([sys.executable, str(TOOL), "--", *command], timeout=5)  # LAUNCH
+
+                def test_other(self):
+                    subprocess.run([sys.executable, str(TOOL), "--", "/bin/true"], timeout=5)  # EXPECT
+        '''
+        tree = Tree({"test_host_watchdog.py": text, "host_watchdog.py": "import sys\n"})
+        self.addCleanup(tree.close)
+        tool = load_tool()
+        got = tool.predictions("tools/test_host_watchdog.py", tree.dir)
+        line = at(text, "# LAUNCH")
+        self.assertIn(("launch", line, line, ("py", frozenset({"host_watchdog.py"}))), got["lines"])
+        self.assertTrue(any(k == "launch" and lo == line and d[0] == "c" for k, lo, _, d in got["lines"]), got)
+        p = tree.run("--inventory")
+        problems = {int(x.split(":")[1]) for x in p.stdout.splitlines() if x.startswith("PROBLEM ")}
+        self.assertIn(at(text, "# EXPECT"), problems, p.stdout)
+        self.assertNotIn(line, problems, p.stdout)
+
     def test_a_launch_runs_through_a_known_runner_a_command_never_changed(self):
         for name, text in (("fx_launches.py", LAUNCHES), ("fx_launch_contexts.py", LAUNCH_CONTEXTS)):
             with self.subTest(name):
@@ -5360,6 +5391,8 @@ class Inventory(unittest.TestCase):
             self.assertIn(f"*{param}]", texts[file])
         for file, module in tool.MAIN_RUNNERS:
             self.assertIn(f"{module}.main([", texts[file])
+        for file, script in tool.SCRIPT_RUNNERS:
+            self.assertIn(f'"{script}"', texts[file])
         for file, obj, attr in tool.SUBSTITUTED_RUNNERS:
             self.assertIn(f'patch.object({obj}, "{attr}"', texts[file])
         for name in tool.UNSTARTABLE:
@@ -5822,8 +5855,9 @@ class Matcher(unittest.TestCase):
             forwarded.pop(k)
         got = self.problems(preds, [forwarded, w["spawn"]])
         self.assertTrue(any("by the code under test" in p and "0 startup handshakes" in p for p in got), got)
-        other = dict(forwarded, argv=["/bin/true"])
-        self.assertEqual(self.problems(preds, [other, w["spawn"]]), [])  # control: no Python, no handshake
+        preds["tools/fx.py"]["lines"].append(("launch", 10, 10, ("unstartable", "/bin/true")))
+        other = dict(forwarded, argv=["/bin/true"], tests=[["test", "tools/fx.py", 10]])
+        self.assertEqual(self.problems(preds, [other, w["spawn"]]), [])  # control: no Python, no handshake, judged
 
     def test_r36_f2_a_repository_program_started_without_the_hook_is_counted(self):
         preds, w = world()
@@ -5914,7 +5948,8 @@ class Matcher(unittest.TestCase):
             keeper = str(Path(td) / "tools" / "keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
             launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper],
-                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), **{"class": "repo"})
+                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", 10]],
+                          **{"class": "repo"})
             shake = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) kept the parent's token, not its own
             main = dict(w["main"], pid=102)
             got = load_tool().audit_problems([launch, w["spawn"], shake, main], preds, td)[0]
@@ -5922,6 +5957,68 @@ class Matcher(unittest.TestCase):
             other = dict(main, text="print(3)\n", main="print(3)\n")  # a script no launch judges
             got = load_tool().audit_problems([launch, w["spawn"], shake, other], preds, td)[0]
             self.assertTrue(any("a child ran" in p for p in got), got)
+
+    def keeper(self, td: str, w: dict, given: list, line: int = 10) -> dict:
+        """The keeper (a repository program the code under test started without the hook, its bytes the head's),
+        reached from tools/fx.py:line, given a command after "--"."""
+        (Path(td) / "tools").mkdir(exist_ok=True)
+        path = str(Path(td) / "tools" / "keeper.py")
+        Path(path).write_text("pass\n", encoding="utf-8")
+        return dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", path, "--", *given],
+                    script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", line]],
+                    **{"class": "repo"})
+
+    def test_r37_f12_a_forwarded_command_of_no_python_program_is_one_its_origin_judged(self):
+        preds, w = world()
+        preds["tools/fx.py"]["lines"].append(("launch", 11, 11, ("unstartable", "holdshort-x")))
+        with tempfile.TemporaryDirectory() as td:
+            for given, line, flagged in ((["holdshort-x"], 11, False), (["holdshort-y"], 11, True),
+                                         (["holdshort-x", "-v"], 11, True), (["holdshort-x"], 10, True)):
+                k = self.keeper(td, w, given, line)
+                got = load_tool().audit_problems([k, w["spawn"]], preds, td)[0]
+                self.assertEqual(any("a command of no Python program" in p for p in got), flagged, (given, line, got))
+
+    def test_r37_f12_a_forwarded_hooked_child_runs_what_its_origin_judged(self):
+        preds, w = world()
+        preds["tools/fx.py"]["lines"].append(("launch", 30, 30, ("c", 1)))  # judged at another line of the suite
+        preds["tools/fx.py"]["templates"].append(
+            {"first": 31, "code": "print(3)", "coarse": True, "sentinels": [], "held": []})
+        with tempfile.TemporaryDirectory() as td:
+            for text, line, flagged in (("pass", 10, False), ("print(3)", 10, True), ("print(3)", 30, False),
+                                        ("pass", 12, True)):  # a line judging no command
+                k = self.keeper(td, w, [PY, "-c", text], line)
+                shake = dict(w["shake"], ppid=101, pid=102)
+                main = dict(w["main"], pid=102, main=text + "\n", text=text + "\n", argv=[PY, "-c", text])
+                got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
+                self.assertEqual(any("no script the inventory judges" in p for p in got), flagged, (text, line, got))
+
+    def test_r37_f12_a_child_running_a_repository_file_runs_the_heads_bytes(self):
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            k = self.keeper(td, w, [PY, str(Path(td) / "tools" / "keeper.py")])
+            shake = dict(w["shake"], ppid=101, pid=102)
+            for text, flagged in (("pass\n", False), ("print('edited')\n", True)):
+                main = dict(w["main"], pid=102, event="cpython.run_file", main=str(Path(td) / "tools" / "keeper.py"),
+                            text=text)
+                got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
+                self.assertEqual(any("whose bytes are not that file's at the head" in p for p in got), flagged, got)
+
+    def test_r37_f12_a_grandchild_is_judged_by_the_same_rules(self):
+        preds, w = world()
+        preds["tools/fx.py"]["lines"].append(("launch", 20, 20, ("c", 1)))  # the child's script launches print(4)
+        preds["tools/fx.py"]["templates"].append(
+            {"first": 32, "code": "print(4)", "coarse": True, "sentinels": [], "held": []})
+        launch = {"event": "subprocess.Popen", "kind": "launch", "class": "code", "file": "<string>", "line": 1,
+                  "argv": [PY, "-c", "print(4)"], "executable": None, "python": PY, "unhooked": False, "spawn": "s2",
+                  "pid": 101, "proc": "c", "case": w["launch"]["case"], "inside": [], "caller": None}
+        spawn = dict(w["spawn"], spawn="s2", child=103, pid=101, proc="c")
+        shake = dict(w["shake"], parent="c", ppid=101, pid=103, proc="g")
+        main = dict(w["main"], pid=103, proc="g", main="print(4)\n", text="print(4)\n", argv=[PY, "-c", "print(4)"])
+        base = [*w.values(), launch, spawn]
+        self.assertEqual(self.problems(preds, [*base, shake, main]), [])  # control: hooked, judged at its line
+        self.assertTrue(any("0 startup handshakes" in p for p in self.problems(preds, [*base, main])))
+        other = dict(main, main="print(5)\n", text="print(5)\n")
+        self.assertTrue(any("no script the inventory judges" in p for p in self.problems(preds, [*base, shake, other])))
 
     def test_gpt_r36_f4_a_replacement_passes_only_by_forwarding(self):
         preds, w = world()

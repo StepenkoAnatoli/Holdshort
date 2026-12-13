@@ -2282,6 +2282,10 @@ SUBSTITUTED_RUNNERS = {  # (file, the object and attribute a marked site substit
 MAIN_RUNNERS = {  # (file, the module-level name a production module is loaded to): its main runs what follows "--"
     ("tools/test_host_watchdog.py", "wd"): "host_watchdog.main runs every argument after \"--\" as the command",
 }
+SCRIPT_RUNNERS = {  # (file, a repository script a launch runs): it runs what follows "--", judged at that launch
+    ("tools/test_host_watchdog.py", "host_watchdog.py"):
+        "host_watchdog.py runs every argument after \"--\" as the supervised command (the coordinator on F2/F3, F12)",
+}
 LAUNCH_HELPERS = {  # (file, module-level function, its parameter run as a command): why it is one
     ("tools/test_host_watchdog.py", "run_watchdog", "cmd"):
         "host_watchdog.py runs every argument after \"--\" as the supervised command",
@@ -2635,6 +2639,11 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         run[id(scope)] = run.get(id(scope), frozenset()) | got
         launched["places"].append((call, seq, k, got))
         predict.append(("launch", call.lineno, call.end_lineno, ("py", got)))
+        if len(got) == 1 and (rel, next(iter(got))) in SCRIPT_RUNNERS:  # the command it forwards: judged here too
+            dash = [i for i, x in enumerate(seq) if i > k and x[0] == "node" and isinstance(x[1], ast.Constant)
+                    and x[1].value == "--"]
+            if dash and not any(x[0] == "param" for x in seq[dash[0] + 1:dash[0] + 2]):  # a helper's: at each call
+                judge(seq[dash[0] + 1:], call, into)
         places = wn.full(first[1])
         if not (places and all(p.startswith(FAKE_ROOT + "/") for p in places)):  # not a repo file: a carrier
             launches.append((call, _test_function(call, names), got))
@@ -4013,6 +4022,22 @@ def _audit_caller(frame) -> list | None:
     return None
 
 
+def _audit_frames(frame) -> list:
+    """[class, file (repository-relative for a host suite, else its real path), line] of each host-suite or
+    judged-script frame outward of frame, innermost first: the lines a launch was reached from (the coordinator on
+    F2/F3, F12)."""
+    out = []
+    while frame is not None and len(out) < 32:
+        c, rel = _audit_class(frame.f_code.co_filename)
+        if c == "test":
+            out.append([c, rel, frame.f_lineno])
+        elif c == "code":
+            name = frame.f_code.co_filename
+            out.append([c, name if name.startswith("<") else os.path.realpath(name), frame.f_lineno])
+        frame = frame.f_back
+    return out
+
+
 def _audit_record(rec: dict):
     rec["t"] = time.monotonic_ns()  # one clock for every process: writes ordered before a child's start (F3)
     rec["pid"], rec["proc"] = os.getpid(), _AUDIT["proc"]  # a process: its pid and its hook's own token (a pid
@@ -4058,7 +4083,7 @@ def _audit_event(event, args):
         _audit_record({"event": event, "kind": "elsewhere", "class": c, "argv": _audit_argv(args[1]),
                        "executable": os.fsdecode(args[0]) if args[0] is not None else None, "python": sys.executable,
                        "unhooked": _audit_unhooked(args[3]), "spawn": _AUDIT["spawning"].get(threading.get_ident()),
-                       "script_sha": _script_sha(_audit_argv(args[1]))})
+                       "script_sha": _script_sha(_audit_argv(args[1])), "tests": _audit_frames(frame)})
         return  # a launch by the code under test, or the tool: recorded only to tell which children run the hook
     if c not in ("test", "code"):
         return  # the standard library or this tool alone, or the code under test: not the test's effect
@@ -4129,6 +4154,7 @@ def _audit_event(event, args):
                 rec["unhooked"] = _audit_unhooked(args[3])
                 rec["python"] = sys.executable
                 rec["spawn"] = _AUDIT["spawning"].get(threading.get_ident())
+                rec["tests"] = _audit_frames(frame)
             else:
                 rec["argv"] = [repr(a)[:200] for a in args[:2]]
         elif kind == "exec":
@@ -4471,27 +4497,17 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
 
     def launched_as(main: dict, text: str | None) -> list:
         """The scripts judged at the one launch that started this child (by process identity, in the child's own case:
-        GPT on eeed58f, F3), that its code is: a -c script judged at that line; a carrier file the same test wrote at
-        that path (carriers()); for a launch by the code under test, a -c script judged at a launch of the case's own
-        host suite. No launch, or one of another case: none."""
+        GPT on eeed58f, F3), that its code is: a -c script judged at that line; a carrier file of a name judged there,
+        whose last write before it ran judged that text (carriers()). A launch by the code under test (a command a test
+        handed it, run directly or forwarded by the keeper) stands at the lines it was reached from (origin(): the
+        coordinator on F2/F3, F12), never at any line of the suite. No launch, or one of another case: none."""
         x = launcher(main)
         if x is None or x.get("case") != main.get("case"):
             return []
         found = templates(text)
-        if x.get("kind") == "elsewhere" or x.get("class") != "test":
-            if x.get("kind") == "elsewhere":
-                own = next((rel for rel in preds if main.get("case", "").startswith(rel[:-3].replace("/", ".") + ".")),
-                           None)
-                tail = (main.get("argv") or [])[1:]  # the child's own command, after its interpreter
-                given = bool(tail) and any(  # handed on as it stands by a launch its own test case made (a
-                    y.get("class") == "test" and y.get("case") == main.get("case")  # program run with "-- <command>")
-                    and any(y["argv"][j:j + len(tail)] == tail for j in range(1, len(y.get("argv") or [])))
-                    for y in popens.values())
-                out = {(rel, i) for rel, i in found if rel == own and (given or any(
-                    k == "launch" and d and d[0] == "c" and d[1] == i for k, _, _, d in preds[rel]["lines"]))}
-                if main.get("event") == "cpython.run_file":  # a carrier its own test wrote, run by the code under test
-                    out |= set(carriers(main["main"], text, main))
-                return sorted(out)
+        if x.get("kind") == "elsewhere":
+            places = origin(x)
+        elif x.get("class") != "test":
             where = at(x)
             places = [] if isinstance(where, str) else where
         else:
@@ -4501,12 +4517,44 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             for d in predicted(rel, line, "launch"):
                 if d[0] == "c" and (rel, d[1]) in found:
                     out.append((rel, d[1]))
-                elif d[0] == "py" and main.get("event") == "cpython.run_file":
+                elif (d[0] == "py" and main.get("event") == "cpython.run_file"
+                      and PurePosixPath(main["main"].replace("\\", "/")).name in d[1]):  # the file the line names
                     out += carriers(main["main"], text, main)
                 elif d[0] == "judged":  # a script running the command it was given (sys.argv[k:], its launch checked
                     out += (carriers(main["main"], text, main) if main.get("event") == "cpython.run_file" else
                             [(rel2, i) for rel2, i in found if rel2 == rel])  # by launch_ok): bound the same way
         return sorted(set(out))
+
+    def origin(x: dict, seen: frozenset = frozenset()) -> list:
+        """The host-suite lines a launch was reached from: the test frames on its stack, and the lines of the judged
+        scripts on it (a script calling the code under test); for a launch in a process with neither (a repository
+        program a launch started), the origin of that launch, in the same case. A command the code under test runs is
+        the test's to judge at these lines (the coordinator on F2/F3: bound to its own test case's launch)."""
+        frames = x.get("tests")
+        if frames is None and x.get("class") == "test":  # a record written without its frames: its line and caller
+            frames = [["test", x["file"], x["line"]]] + ([x["caller"]] if (x.get("caller") or [""])[0] == "test"
+                                                         else [])
+        out = []
+        for c, f, line in frames or []:
+            if c == "test":
+                out.append((f, line))
+            else:
+                where = at({"class": "code", "file": f, "line": line, "proc": x.get("proc"), "pid": x["pid"],
+                            "case": x.get("case")})
+                out += [] if isinstance(where, str) else where
+        key = (x.get("proc"), x.get("pid"))
+        if not out and key not in seen:
+            m = mains.get(key)
+            y = launcher(m) if m is not None else None
+            if y is not None and y.get("case") == x.get("case"):
+                out = origin(y, seen | {key})
+        return sorted(set(out))
+
+    def judged_plain(argv: list, x: dict) -> bool:
+        """A command of no Python program (no hook can start in it) that a line the launch x was reached from judges
+        as it stands: an UNSTARTABLE name, alone (the coordinator on F2/F3, F12)."""
+        return any(d[0] == "unstartable" and argv == [d[1]] for rel, line in origin(x)
+                   for d in predicted(rel, line, "launch"))
 
     def at(r: dict) -> list[tuple[str, int]] | str:
         """Where a record's effect stands in a host suite: its line, or each judged script's line; else why not."""
@@ -4640,6 +4688,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             test = r.get("case", "-").split(" ")[0]
             counts.setdefault(test, {}).setdefault("launch attempted, not started", 0)
             counts[test]["launch attempted, not started"] += 1
+        elif not _python_program(r) and r.get("kind") == "elsewhere" and not judged_plain(r.get("argv") or [], r):
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program no hook "
+                            "can start in, that no line it was reached from judges: what it ran would go unchecked "
+                            "(the coordinator on F2/F3, F12)")
         elif _python_program(r):
             n = len([x for x in shakes.get((r["pid"], s.get("child")), [])  # a parent token, if the child got
                      if x.get("parent") in (None, r.get("proc"))])  # one, is the launching process's
@@ -4661,15 +4713,25 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                         problems.append(f"AUDIT	{r.get('case', '-')}	{place} of {str(argv)[:120]}: a repository "
                                         f"program given a Python command whose child shows {shown} hooked starts, "
                                         "not one: what it ran would go unchecked (GPT on eeed58f, F2)")
+                elif given and not judged_plain(given, r):  # no hook can start in it: judged as it stands, or none
+                    problems.append(f"AUDIT	{r.get('case', '-')}	{place} of {str(argv)[:120]}: a repository "
+                                    f"program given a command of no Python program ({str(given)[:60]}) that no line "
+                                    "it was reached from judges (the coordinator on F2/F3, F12)")
             elif n != 1:
                 problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a Python child "
                                 f"(pid {s.get('child')}) that recorded {n} startup handshakes, not one: its effects "
                                 "would go unchecked (GPT on eeed58f, F2)")
     for r in mains.values():  # every child's main code, as it ran: a repository file, or a script the inventory judges
         main = r["main"]
-        if r["event"] == "cpython.run_file" and ((main + os.sep).startswith(root.rstrip(os.sep) + os.sep)
-                                                 or copy_of_repo(main, r.get("text"), r)):
-            continue  # the code under test's own file (or the harness's), or a copy of it
+        if r["event"] == "cpython.run_file" and (main + os.sep).startswith(root.rstrip(os.sep) + os.sep):
+            rel = os.path.relpath(main, root)
+            text = r.get("text")
+            if text is None or head_shas().get(rel) != hashlib.sha256(text.encode("utf-8")).hexdigest():
+                problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran {rel}, whose bytes are not that file's at "
+                                "the head under proof (the coordinator on F2/F3, F12)")
+            continue  # the code under test's own file (or the harness's), as the head has it
+        if r["event"] == "cpython.run_file" and copy_of_repo(main, r.get("text"), r):
+            continue  # a copy of it
         text = _given(r["text"]) if r["event"] == "cpython.run_command" else r.get("text")
         if not launched_as(r, text):
             x = launcher(r)
