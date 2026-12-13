@@ -29,7 +29,9 @@ run. Order:
 The first directory is scanned. A machine with no app directory (CI runners,
 fresh clones) exits 0 with SKIP. A default candidate before it that is there but
 is not a directory (a file, a link that leads nowhere) or cannot be looked up
-fails closed: it is not absent, and whether it holds a store cannot be told.
+fails closed: it is not absent, and whether it holds a store cannot be told. So
+does a directory below the root that cannot be listed, or whose entries cannot be
+looked up: Path.rglob() would pass over it, and a store in it would go unscanned.
 
 Where it looks (tools/run_regression.py chooses; the pre-commit hook names the
 user's checkout):
@@ -68,6 +70,7 @@ another transcript.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -163,9 +166,22 @@ def resolve_app_dir() -> Path | None:
     return None
 
 
-def store_files(app_dir: Path) -> list[Path]:
-    """Every desktop-v2.* store under the app root (sorted, deterministic)."""
-    return sorted(app_dir.rglob(STORE_GLOB))
+def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
+    """Every desktop-v2.* store under the app root (sorted, deterministic): what Path.rglob(STORE_GLOB) finds,
+    descending into directories, not into links to them. With `strict` (this check's own run), a directory below
+    the root that cannot be listed fails closed: Path.rglob() passes over it, and a store in it would go unscanned.
+    The watcher (tools/watch_app_db_secrets.py) calls it without."""
+    if not strict:
+        return sorted(app_dir.rglob(STORE_GLOB))
+
+    def unlisted(e: OSError) -> None:
+        raise FailClosed(f"{e.filename} below the app root cannot be listed ({e.strerror or e}): a store in it would "
+                         "go unscanned") from e
+
+    found: list[Path] = []
+    for top, dirs, files in os.walk(app_dir, onerror=unlisted):
+        found += [Path(top) / name for name in dirs + files if fnmatch.fnmatch(name, STORE_GLOB)]
+    return sorted(found)
 
 
 def scan_store(path: Path) -> list[tuple[str, int, str]]:
@@ -353,7 +369,7 @@ def run(args) -> int:
             print("app_db_secrets: SKIP — no Freebuff app dir on this machine "
                   "(expected on CI runners and fresh clones)")
             return 0
-        stores = store_files(app_dir)
+        stores = store_files(app_dir, strict=True)
         if not stores:
             print(f"app_db_secrets: SKIP — {app_dir} has no {STORE_GLOB} stores")
             return 0

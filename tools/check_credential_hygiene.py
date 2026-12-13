@@ -613,16 +613,20 @@ def refuse_legacy_secrets_dir(home: Path | None) -> None:
 def plaintext_names(secrets_dir: Path | None) -> tuple[list[str], str]:
     """Top-level entry names under the secrets dir. Contents are NEVER read.
 
-    Returns (names, description). A missing dir is clean; a present-but-unlistable
-    dir (or an override that is not a directory) is fail-closed — an unreadable
-    dir could be hiding key files.
+    Returns (names, description). A missing dir (or a link that leads nowhere) is
+    clean; a present-but-unlistable dir, one that cannot be looked up (a link loop,
+    no permission), or an override that is not a directory is fail-closed — an
+    unreadable dir could be hiding key files, and is not absent.
     """
     if secrets_dir is None:
         return [], "no user home resolvable"
-    if not secrets_dir.exists():
+    what = user_checkout.what_is_at(secrets_dir)
+    if what in ("missing", "a link that leads nowhere"):
         return [], f"no {SECRETS_DIR_NAME} dir at {secrets_dir}"
-    if not secrets_dir.is_dir():
+    if what == "file" or what.startswith("neither"):
         raise FailClosed(f"{secrets_dir} exists but is not a directory")
+    if what != "dir":
+        raise FailClosed(f"{secrets_dir} cannot be looked up ({what})")
     try:
         names = sorted(e.name for e in secrets_dir.iterdir())
     except OSError as e:

@@ -34,6 +34,10 @@ Invariants under test (each one is a real failure mode, not decoration):
   A15. (GPT review of 21880ae, F3) each store is decided on its own: a store the commit changes
        below an app root it does not change (a link to a file the commit holds) is scanned in
        the commit
+  A16. (GPT's invariant on 21880ae: discovery completeness) a directory below the app root
+       that cannot be listed, or whose entries cannot be looked up, fails CLOSED, on the
+       machine and in the commit: Path.rglob() passed over it, and its stores went unscanned
+       (non-root only: root reads every directory)
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -414,6 +418,42 @@ class AppDbSecrets(unittest.TestCase):
             (tree / "data" / "app.db").write_bytes(b"nothing here")
             same = run("--committed-tree", str(tree))
             self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+
+    @unittest.skipIf(sys.platform == "win32" or os.geteuid() == 0,
+                     "root reads every directory; Windows has no POSIX modes (CI's non-root steps run this)")
+    def test_a16_a_directory_below_the_app_root_that_cannot_be_listed_fails_closed(self):
+        """Discovery completeness (GPT's invariant on 21880ae): a store below a directory the check cannot list
+        (mode 000), or whose entries it cannot look up (mode 444), is neither found nor known to be absent. The
+        machine's run walked with Path.rglob(), which passes over both, and reported the app clean or SKIP; the
+        committed run passed over the second."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            machine.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+            app = make_app(checkout, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            empty = tmp / "tree"
+            empty.mkdir()
+
+            def run(*extra):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            self.assertEqual(run().returncode, 1, "precondition: the machine's run finds the store")
+            try:
+                for mode in (0o000, 0o444):
+                    with self.subTest(mode=oct(mode)):
+                        os.chmod(app / "projects", mode)
+                        done = run()
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn("cannot be listed", done.stderr)
+                        done = run("--committed-tree", str(empty))
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn("cannot be", done.stderr)
+            finally:
+                os.chmod(app / "projects", 0o755)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

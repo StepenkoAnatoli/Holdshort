@@ -1321,6 +1321,34 @@ class Locate(unittest.TestCase):
         self.assertEqual(self.uc.files_below(self.user / "dir", self.user, self.commit, "desktop-v2.*"),
                          [self.user / "dir" / "sub" / "desktop-v2.db"])
 
+    @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
+    def test_a_listing_that_cannot_be_made_is_never_empty(self):
+        """Discovery completeness (GPT's invariant on 21880ae): a directory whose lookup fails, or an entry below
+        it that cannot be looked up, so cannot be told a directory or not, raises; Path.rglob() passes over both,
+        and what is below them would go unread."""
+        os.symlink("loop", self.user / "loop")
+        with self.assertRaises(OSError):
+            self.uc.listing(self.user / "loop", self.user, self.commit)
+        with self.assertRaises(OSError):
+            self.uc.files_below(self.user / "loop", self.user, self.commit, "desktop-v2.*")
+        self.assertEqual(self.uc.listing(self.user / "absent", self.user, self.commit), [], "nothing there: empty")
+        # a link below is not descended, as Path.rglob() does not descend it, so a loop there is no error
+        self.assertEqual(self.uc.files_below(self.user, self.user, self.commit, "desktop-v2.*"), [])
+        if os.geteuid() == 0:
+            return      # root reads every directory: CI's non-root steps run the rest
+        (self.user / "locked" / "sub").mkdir(parents=True)
+        (self.user / "locked" / "sub" / "desktop-v2.db").write_text("x\n", encoding="utf-8")
+        try:
+            for mode in (0o000, 0o444):     # unreadable; readable but its entries cannot be looked up
+                with self.subTest(mode=oct(mode)):
+                    os.chmod(self.user / "locked", mode)
+                    with self.assertRaises(OSError):
+                        self.uc.files_below(self.user / "locked", self.user, self.commit, "desktop-v2.*")
+        finally:
+            os.chmod(self.user / "locked", 0o755)
+        self.assertEqual(self.uc.files_below(self.user / "locked", self.user, self.commit, "desktop-v2.*"),
+                         [self.user / "locked" / "sub" / "desktop-v2.db"])
+
 
 class TestsIsolateGitConfig(unittest.TestCase):
     def test_every_test_file_that_starts_git_isolates_it(self):

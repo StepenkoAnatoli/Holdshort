@@ -75,6 +75,9 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        holds (a --separate-git-dir whose name holds a newline or ends in a space: each directory
        asked for on its own, read as bytes), and what it includes is checked in the commit; a
        checkout git finds no repository in fails CLOSED.
+  C30. (GPT's invariant on 21880ae: discovery completeness) the machine's secrets dir that is
+       a link loop cannot be looked up and fails CLOSED; it is not "no secrets dir". One that
+       is not there, or a link that leads nowhere, is still clean.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -929,6 +932,33 @@ class CredentialHygiene(unittest.TestCase):
                 lost = committed(tree, nowhere)
                 self.assertEqual(lost.returncode, 2, lost.stdout + lost.stderr)
                 self.assertIn("git finds no repository in", lost.stderr)
+
+    # C30 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
+    def test_c30_a_secrets_dir_that_cannot_be_looked_up_is_not_absent(self):
+        """Discovery completeness (GPT's invariant on 21880ae): Path.exists() takes a link loop for nothing there,
+        so the machine's .secrets/holdshort as a loop read as "no secrets dir", and any key files were never
+        listed. It fails closed now; not there, or a link that leads nowhere, is still clean."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+
+            def run(secrets: Path):
+                return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                       "--secrets-dir", str(secrets)], capture_output=True, text=True,
+                                      timeout=120, env=env)
+
+            os.symlink("loop", tmp / "loop")
+            looped = run(tmp / "loop")
+            self.assertEqual(looped.returncode, 2, looped.stdout + looped.stderr)
+            self.assertIn("cannot be looked up", looped.stderr)
+            os.symlink("nowhere", tmp / "dangling")
+            for gone in (tmp / "absent", tmp / "dangling"):
+                with self.subTest(secrets=gone.name):
+                    done = run(gone)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertIn("no .secrets/holdshort dir at", done.stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

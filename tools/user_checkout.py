@@ -257,11 +257,29 @@ def _own_dir(checkout: Path, below: tuple[str, ...]) -> bool:
         raise
 
 
+def _stat_if_there(path: Path, follow: bool) -> os.stat_result | None:
+    """os.stat() (or os.lstat()) of `path`; None where nothing is there (ENOENT, or ENOTDIR on the way). Any other
+    error is raised: what is there and cannot be looked up is not absent."""
+    try:
+        return os.stat(path) if follow else os.lstat(path)
+    except OSError as e:
+        if e.errno in _MISSING:
+            return None
+        raise
+
+
+def _unlisted(location: str | os.PathLike, loc: Location) -> OSError:
+    return OSError(errno.EIO, f"whether {location} is a directory cannot be told: its lookup fails ({loc.error})")
+
+
 def listing(location: str | os.PathLike, checkout: Path, tree: Path) -> list[str]:
     """The names in the directory at `location` as the stash-based hook's checkout held it (locate()): inside the
     checkout, the commit's entries and the checkout's own untracked and ignored ones; elsewhere, the directory's.
-    [] when it is not a directory. Raises OSError when a directory cannot be listed."""
+    [] when nothing is there or it is not a directory. Raises OSError where it cannot be told: a lookup that fails
+    (a loop, no permission), or a directory that cannot be listed. A failure is never an empty listing."""
     loc = locate(location, checkout, tree)
+    if loc.state == "error":
+        raise _unlisted(location, loc)
     if loc.state != "present" or loc.kind != "dir":
         return []
     if loc.below is None:
@@ -269,18 +287,23 @@ def listing(location: str | os.PathLike, checkout: Path, tree: Path) -> list[str
     names: set[str] = set()
     if not any(c.lower() == ".git" for c in loc.below):
         mine = tree.joinpath(*loc.below)
-        st = os.lstat(mine) if os.path.lexists(mine) else None
+        st = _stat_if_there(mine, follow=False)
         if st is not None and stat.S_ISDIR(st.st_mode):
             names |= {n for n in os.listdir(mine) if loc.below or n.lower() != ".git"}
-    if _own_dir(checkout, loc.below) and os.path.isdir(checkout.joinpath(*loc.below)):
-        names |= set(os.listdir(checkout.joinpath(*loc.below)))
+    if _own_dir(checkout, loc.below):
+        own = checkout.joinpath(*loc.below)
+        st = _stat_if_there(own, follow=True)
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            names |= set(os.listdir(own))
     return sorted(names)
 
 
 def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern: str) -> list[Path]:
     """Path.rglob(pattern) on the directory at `location`, as the stash-based hook's checkout held it: every
     entry below it whose name matches, by its name under `location` (read it with locate() or committed()),
-    descending into directories, not into links to them. Raises OSError when a directory cannot be listed."""
+    descending into directories, not into links to them. Raises OSError where a directory cannot be listed, or
+    an entry below it cannot be looked up, so cannot be told a directory or not (Path.rglob() passes over both,
+    and would leave what is below them unread)."""
     found: list[Path] = []
 
     def visit(directory: Path) -> None:
@@ -288,7 +311,10 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
             child = directory / name
             if fnmatch.fnmatchcase(name, pattern):
                 found.append(child)
-            if locate(child, checkout, tree, follow=False).kind == "dir":
+            here = locate(child, checkout, tree, follow=False)
+            if here.state == "error":
+                raise _unlisted(child, here)
+            if here.kind == "dir":
                 visit(child)
 
     visit(Path(location) if Path(location).is_absolute() else Path(checkout) / location)
