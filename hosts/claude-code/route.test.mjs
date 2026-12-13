@@ -620,6 +620,10 @@ function onClock(fn, act = () => 0) {
 // append, the read-back and the cut go through that descriptor (appendFileSync, readSync, ftruncateSync and fstatSync get
 // it, not the path). onAppend(path, hooks) replaces the given functions for calls on the descriptor an append opened on
 // path, and leaves every other call (node:fs's own reads of the same file on older Node included) to the original
+// the descriptors this process holds, or null off Linux, where /proc/self/fd is not: a test compares two counts, so off
+// Linux it compares null with null (seventh break test of #193: H6; before, these tests failed there on the scandir, as
+// R16-1 and R17-2, skipped off Linux, would have)
+const openFds = () => (process.platform === 'linux' ? FS.readdirSync('/proc/self/fd').length : null);
 function onAppend(want, hooks) {
   // an append's open: 'ax+', or O_RDWR|O_APPEND; not the read-only open of the read before it (readRegular)
   return onFds(want, (flags) => flags === 'ax+' || (typeof flags === 'number' && (flags & 3) === FS.constants.O_RDWR), hooks);
@@ -2499,7 +2503,7 @@ test('GPT review of #193, round 21 (R21-1): a decision or Outcome file, or quali
   const kept = run(req({ taskId: 'b21-0' }), { traceDir: t });
   const ledger = join(t, 'ledger.jsonl');
   const lock = join(t, 'route.lock');
-  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const fds = openFds;
   const standsAt = (p) => { try { FS.lstatSync(p); return true; } catch { return false; } };
   // the write's look at the path's own entry, after the write and the hold: the first lstat of the file. act runs
   // there, and an error it returns is that lstat's
@@ -2583,7 +2587,7 @@ test('sixth break test of #193 (H2): after any failed append the decision or Out
   let looked = null;
   const secondLook = (file) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === file && ++seen === 2) { looked = readFileSync(file); throw fsError('EIO'); } return orig(p, ...rest); }; } });
   const unchanged = (file) => existsSync(file) && looked !== null && looked.length > 0 && readFileSync(file).equals(looked);
-  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const fds = openFds;
   const released = (dir, open, what) => {
     assert.ok(!existsSync(join(dir, 'route.lock')), `${what}: the lock is released`);
     assert.equal(fds(), open, `${what}: no descriptor is left open`);
@@ -2736,8 +2740,8 @@ test('sixth break test of #193 (H4): a copy of qualification-stats.json whose lo
 });
 // sixth break test of #193 (at 7895a9f), H5, reproduced there: the descriptor a written file is held through was checked
 // closed only on failures, so a regression that left it open after a successful decide, outcome or rate passed every test
-test('sixth break test of #193 (H5): a decide, an outcome and a rate that succeed leave no descriptor open', () => {
-  const fds = () => FS.readdirSync('/proc/self/fd').length;
+test('sixth break test of #193 (H5): a decide, an outcome and a rate that succeed leave no descriptor open', { skip: process.platform !== 'linux' }, () => {
+  const fds = openFds;
   const t = tmp();
   run(req({ taskId: 'b6-8' }), { traceDir: t });
   rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
@@ -2758,7 +2762,7 @@ test('sixth break test of #193 (H5): a decide, an outcome and a rate that succee
 // stands at its own path, the stats are now looked at through the copy's descriptor before the message speaks of them
 test('seventh break test of #193 (R23-2): after a failed rename, qualification-stats.json is looked at before the message speaks of it: a rename that took effect all the same is said so, and one that cannot be checked is left to be checked', () => {
   const tmpName = `qualification-stats.json.${process.pid}.tmp`;
-  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const fds = openFds;
   const setUp = (id) => {
     const t = tmp();
     run(req({ taskId: `${id}-0` }), { traceDir: t });
