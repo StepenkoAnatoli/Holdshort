@@ -15,8 +15,10 @@ Run as part of the regression gate (folded into tools/run_regression.py).
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
+import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -35,7 +37,14 @@ def check_store(path: Path) -> list[str]:
     if not path.exists():
         return findings
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # A URI of the path itself: SQLite reads `?` in a URI as the start of its query, `#` as its
+        # fragment and `%` as an escape, so `file:{path}` for a path under `C#/` opened, and created
+        # read-write (the query was lost), a file named `C` beside it, and passed (break test of d8f143e).
+        # Every byte of the path is escaped, `/` and `\` too: SQLite takes the bytes back, and nothing
+        # after `file:` starts with `//`, which SQLite would read as an authority (a UNC path's server,
+        # which it refuses, where Path.as_uri() would give one).
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.fsencode(path), safe="") + "?mode=ro",
+                               uri=True)
     except sqlite3.Error as e:
         return [f"{path}: unreadable ({e})"]
     try:

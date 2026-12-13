@@ -12,6 +12,8 @@ Invariants:
   T6. a wrong schema version fails the guard.
   T7. a missing store is clean (nothing unprotected).
   T8. a healthy store passes the guard (exit 0).
+  T9. (break test of d8f143e) a store whose path holds `#`, `%` or `?` is the store inspected,
+      read-only: a bare table there fails the guard, and nothing is made beside it.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -149,6 +151,31 @@ class MessageSchema(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             r = self._guard(fresh_db(Path(td)))
             self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_t9_a_path_holding_uri_characters_is_the_store_inspected(self):
+        # Break test of d8f143e: the guard opened `file:{path}?mode=ro`, where SQLite reads `#` as a
+        # fragment, `?` as a query and `%` as an escape: under `C#x/` it opened, and created read-write,
+        # a file `C` beside it and passed a bare table; under `p%41q/` it looked for `pAq/`.
+        names = ["C#x", "p%41q"] + ([] if sys.platform == "win32" else ["w?y"])
+        for name in names:
+            with self.subTest(directory=name), tempfile.TemporaryDirectory() as td:
+                where = Path(td) / name
+                where.mkdir()
+                healthy = fresh_db(where)
+                r = self._guard(healthy)
+                self.assertEqual(r.returncode, 0, r.stdout)
+                bare = where / "bare.db"
+                conn = sqlite3.connect(str(bare))
+                conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.commit()
+                conn.close()
+                r = self._guard(bare)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{bare}: messages table missing trigger", r.stdout)
+                self.assertEqual(sorted(p.name for p in Path(td).iterdir()), [name],
+                                 "nothing is made beside the store's directory")
+                self.assertEqual(sorted(p.name for p in where.iterdir()), ["bare.db", "m.db"],
+                                 "no other file is made there")
 
 
 if __name__ == "__main__":
