@@ -1459,7 +1459,9 @@ function writeNew(name, path, text, unchanged) {
 // the old file as it was. The copy is held from its write (writeNew), and renamed, or removed after a failed rename,
 // only while its path names it (GPT review of #193, round 20: R20-1's class; before, the copy's path was renamed or
 // removed whatever stood there). A copy another process put at the path is left as it is, one it removed is gone; one
-// put there between that look and the rename or the removal is renamed or removed too (the lock's limit)
+// put there between that look and the rename or the removal is renamed or removed too (the lock's limit). After a
+// failed rename, a copy that no longer stands at its own path may have been renamed all the same, so the stats are looked
+// at through its descriptor before the message speaks of them (seventh break test of #193: R23-2)
 function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
@@ -1483,7 +1485,19 @@ function replaceWhole(path, text) {
       renameSync(tmp, path);
     } catch (e) {
       const after = notOurs();
-      if (after !== null) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, and ${after}`);
+      if (after !== null) {
+        // the copy no longer stands at its own path, so the rename may have taken effect though it reported a failure:
+        // the stats are looked at through the copy's descriptor before the message speaks of them (seventh break test
+        // of #193: R23-2, the sixth's H6; before, they were said to be as they were without a look)
+        let into;
+        try {
+          into = entryIs(path, held);
+        } catch (r) {
+          throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); whether the rename took effect all the same could not be checked (${r?.code ?? 'error'}), so ${name} and ${copy} are left as they are: check them before the next run`);
+        }
+        if (into === true) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); the rename took effect all the same: ${name} is the copy this run wrote`);
+        throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, and ${after}`);
+      }
       try {
         unlinkSync(tmp);
       } catch (r) {

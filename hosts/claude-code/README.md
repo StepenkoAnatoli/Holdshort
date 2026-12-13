@@ -163,7 +163,10 @@ write (exit 4, nothing recorded, the stats as they were), left as it is or said 
 the ledger line is appended: a file removed or replaced after it is recorded all the same, as after any later change to
 the trace (a later dispatch refuses a decision file that is missing, and a later decide one that does not parse). The copy of `qualification-stats.json` is held open from its
 write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
-put there is left as it is, and the stats are as they were. A file put at the copy's path between that look and the
+put there is left as it is, and the stats are as they were. A rename that reports a failure may have taken effect all
+the same: when the copy no longer stands at its own path, the stats are looked at through its descriptor, and the
+message says the rename took effect, or that it could not be checked (both left as they are), rather than that the
+stats are as they were (exit 4 in each case). A file put at the copy's path between that look and the
 rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
 is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
 do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot

@@ -2691,6 +2691,56 @@ test('sixth break test of #193 (H5): a decide, an outcome and a rate that succee
   assert.equal(fds(), open, 'rate');
 });
 
+// seventh break test of #193 (at eb92aee), R23-2 (GPT review, round 23; the sixth break test's H6), reproduced there with
+// a rename that took effect and then reported an error (simulated): rate said qualification-stats.json was as it was,
+// and that another process had removed the copy, without looking at either. After a failed rename whose copy no longer
+// stands at its own path, the stats are now looked at through the copy's descriptor before the message speaks of them
+test('seventh break test of #193 (R23-2): after a failed rename, qualification-stats.json is looked at before the message speaks of it: a rename that took effect all the same is said so, and one that cannot be checked is left to be checked', () => {
+  const tmpName = `qualification-stats.json.${process.pid}.tmp`;
+  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const setUp = (id) => {
+    const t = tmp();
+    run(req({ taskId: `${id}-0` }), { traceDir: t });
+    rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+    run(req({ taskId: `${id}-1` }), { traceDir: t });
+    return { t, stats: join(t, 'qualification-stats.json'), copy: join(t, tmpName) };
+  };
+  // the rename takes effect, then reports EIO; wrote is what the copy held as it was renamed
+  let renamed = false;
+  let wrote = null;
+  const tookEffect = (copy) => ({ renameSync: (orig) => (from, to) => { if (String(from) === copy) { wrote = readFileSync(from); orig(from, to); renamed = true; throw fsError('EIO'); } return orig(from, to); } });
+  {
+    const { t, stats, copy } = setUp('b7-1');
+    const before = readFileSync(stats);
+    const open = fds();
+    assert.throws(() => withFs(tookEffect(copy), () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+      { code: 4, message: 'cannot replace qualification-stats.json (EIO); the rename took effect all the same: qualification-stats.json is the copy this run wrote' });
+    assert.ok(wrote !== null && !wrote.equals(before) && readFileSync(stats).equals(wrote), 'took effect: the stats are the copy this run wrote');
+    assert.ok(!existsSync(copy) && !existsSync(join(t, 'route.lock')), 'took effect: no copy left, the lock released');
+    assert.equal(fds(), open, 'took effect: no descriptor is left open');
+  }
+  {
+    // the same, and the stats cannot be looked at: nothing is said of either, both are left
+    const { t, stats, copy } = setUp('b7-2');
+    renamed = false;
+    wrote = null;
+    let unseenLooks = 0;
+    const unseen = { lstatSync: (orig) => (p, ...rest) => { if (renamed && String(p) === stats) { unseenLooks += 1; throw fsError('EIO'); } return orig(p, ...rest); } };
+    const open = fds();
+    assert.throws(() => withFs({ ...tookEffect(copy), ...unseen }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+      { code: 4, message: `cannot replace qualification-stats.json (EIO); whether the rename took effect all the same could not be checked (EIO), so qualification-stats.json and ${tmpName} are left as they are: check them before the next run` });
+    assert.ok(unseenLooks > 0 && wrote !== null && readFileSync(stats).equals(wrote) && !existsSync(copy) && !existsSync(join(t, 'route.lock')), 'not looked at: the look was made, the stats as the rename left them, the lock released');
+    assert.equal(fds(), open, 'not looked at: no descriptor is left open');
+  }
+  {
+    // the control: a rename that did not take effect leaves the stats as they were, the copy removed (as before)
+    const { t, stats, copy } = setUp('b7-3');
+    const before = readFileSync(stats);
+    assert.throws(() => withFs({ renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) throw fsError('EIO'); return orig(from, ...rest); } }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+      { code: 4, message: 'cannot replace qualification-stats.json (EIO); it is as it was' });
+    assert.ok(readFileSync(stats).equals(before) && !existsSync(copy) && !existsSync(join(t, 'route.lock')), 'not done: the stats as they were');
+  }
+});
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed
