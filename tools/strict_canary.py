@@ -195,6 +195,13 @@ class GitHubUnavailable(EnvironmentBlocked):
     never raise this."""
 
 
+def _sha(raw) -> str | None:
+    """A commit SHA from a payload, or None. GitHub sends a non-empty string;
+    anything else counts as missing, so a malformed value fails the probe's own
+    check instead of raising on `[:7]` with no verdict."""
+    return raw if isinstance(raw, str) and raw else None
+
+
 def _state_text(raw) -> str:
     """A mergeable_state as text. GitHub sends a string; anything else (a
     number, a list, an object) is shown by its repr so that it can never equal
@@ -561,7 +568,7 @@ class StrictCanary:
     def _pick_base(self) -> tuple[str, str]:
         status, tip_payload = self._get(f"/repos/{self.repo}/commits/main", "commits/main")
         self._require(status == 200, f"GET commits/main -> HTTP {status}")
-        tip = _field(tip_payload, "sha")
+        tip = _sha(_field(tip_payload, "sha"))
         self._require(bool(tip), "commits/main returned no sha")
 
         status, listing = self._get(
@@ -572,7 +579,7 @@ class StrictCanary:
             isinstance(listing, list) and len(listing) > STALE_BASE_DEPTH,
             f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)",
         )
-        base = _field(listing[STALE_BASE_DEPTH], "sha")
+        base = _sha(_field(listing[STALE_BASE_DEPTH], "sha"))
         self._require(bool(base), "history entry carried no sha")
         self._require(base != tip, "picked base equals main's tip, so the head could not be stale")
         self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]}")
@@ -612,7 +619,7 @@ class StrictCanary:
             },
         )
         self._require(200 <= status < 300, f"PUT contents/{MARKER_PATH} -> HTTP {status}: {payload}")
-        sha = _field(_field(payload, "commit", {}) or {}, "sha")
+        sha = _sha(_field(_field(payload, "commit", {}) or {}, "sha"))
         self._require(bool(sha), "marker commit carried no sha")
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
@@ -874,7 +881,7 @@ class StrictCanary:
         while new_head == self.head:
             get_status, pr = self._get(f"/repos/{self.repo}/pulls/{self.pr}", f"pulls/{self.pr}")
             self._require(get_status == 200, f"GET pulls/{self.pr} -> HTTP {get_status}")
-            new_head = _field(_field(pr, "head", {}) or {}, "sha") or self.head
+            new_head = _sha(_field(_field(pr, "head", {}) or {}, "sha")) or self.head
             if new_head != self.head or self._monotonic() >= deadline:
                 break
             self._pause(deadline)

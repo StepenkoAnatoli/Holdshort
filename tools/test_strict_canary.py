@@ -1867,6 +1867,53 @@ class BreakTestDa022c2(unittest.TestCase):
         self.assertTrue(canary.merged)
         self.assertIn("PROTECTION REGRESSED", canary.failure)
 
+    def test_h3_a_non_string_sha_fails_the_probe_with_a_verdict(self):
+        class TipNotText(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/commits/main":
+                    self.calls.append((method, path, body))
+                    return 200, {"sha": 12345}
+                return super().call(method, path, body)
+
+        class MarkerShaNotText(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and "/contents/" in path:
+                    super().call(method, path, body)
+                    return 201, {"commit": {"sha": {"a": 1}}}
+                return super().call(method, path, body)
+
+        class BaseShaNotText(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path.startswith(f"/repos/{REPO}/commits?sha=main"):
+                    self.calls.append((method, path, body))
+                    return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": ["b"]}]
+                return super().call(method, path, body)
+
+        for api, text in ((TipNotText(), "commits/main returned no sha"),
+                          (MarkerShaNotText(), "marker commit carried no sha"),
+                          (BaseShaNotText(), "history entry carried no sha")):
+            with self.subTest(api=type(api).__name__):
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertIn(text, canary.failure)
+                self.assertIn("strict-canary: FAIL", sc.render(canary))
+
+    def test_h3_a_non_string_refreshed_head_after_the_refusal_is_a_verdict(self):
+        # After the 405 the refreshed-head wait reads head.sha; a non-string
+        # one used to raise TypeError on [:7], losing the verdict.
+        class RefreshedHeadNotText(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99" and self.refreshed:
+                    payload = dict(payload)
+                    payload["head"] = {"sha": 7}
+                return status, payload
+
+        canary, code = run_probe(RefreshedHeadNotText())
+        self.assertEqual(code, 1)
+        self.assertIn("merge-refused", " ".join(canary.steps))
+        self.assertIn("head never moved", canary.failure)
+
 
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
