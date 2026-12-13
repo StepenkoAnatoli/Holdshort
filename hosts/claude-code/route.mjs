@@ -1500,8 +1500,8 @@ function writeNew(name, path, text, unchanged) {
     if (held !== null) shut(held);
   }
 }
-// a file rewritten whole (qualification-stats.json) is written beside it and renamed over it, so a failed write leaves
-// the old file as it was. The copy is held from its write (writeNew), and renamed, or removed after a failed rename,
+// a file rewritten whole (qualification-stats.json) is written beside it and renamed over it, so a failed write does
+// not replace the old file. The copy is held from its write (writeNew), and renamed, or removed after a failed rename,
 // only while its path names it (GPT review of #193, round 20: R20-1's class; before, the copy's path was renamed or
 // removed whatever stood there). A copy another process put at the path is left as it is, one it removed is gone; one
 // put there between that look and the rename or the removal is renamed or removed too (the lock's limit). A rename that
