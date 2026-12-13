@@ -1058,13 +1058,26 @@ class CredentialHygiene(unittest.TestCase):
             shown = cch.git_shown(cr)
             long = os.fsencode(tmp)     # a name git's message cuts, in components a filesystem takes
             while len(long) < cch.GIT_MESSAGE_MAX - 40:
-                long += b"/" + b"x" * min(200, cch.GIT_MESSAGE_MAX - 41 - len(long))
+                long += b"/" + b"x" * max(1, min(200, cch.GIT_MESSAGE_MAX - 41 - len(long)))
             cut = (b"fatal: unable to read config file '" + long + b"': No such file or directory")[:cch.GIT_MESSAGE_MAX - 1]
             self.assertEqual(shown.count(b"?"), 1)
-            self.assertNotEqual(cut[-1:], b"y", "the message is cut in git's words")
-            found.append(("a message cut at git's length, named by git var", [answer(128, err=cut + b"\n"),
-                                                                               answer(0, long + b"\n")],
-                          os.fsdecode(long)))
+            self.assertTrue(cut.startswith(b"fatal: unable to read config file '" + long + b"': "),
+                            "the message is cut in git's words, after the name")
+            # git var names it; whether anything is there is then asked of the system. Linux looks a name this long
+            # up (nothing there). macOS cannot (a path there stops at 1024 bytes: ENAMETOOLONG), and a name that
+            # cannot be looked up is not taken for nothing there, so there the check fails closed
+            long_case = ("a message cut at git's length, named by git var",
+                         [answer(128, err=cut + b"\n"), answer(0, long + b"\n")])
+            try:
+                os.stat(long)
+                looked_up = None
+            except OSError as e:
+                looked_up = e.errno
+            if sys.platform.startswith("linux"):
+                self.assertEqual(looked_up, errno.ENOENT, "Linux looks the name up")
+            long_gone = looked_up in (errno.ENOENT, errno.ENOTDIR)
+            if long_gone:
+                found.append((*long_case, os.fsdecode(long)))
             if sys.platform != "win32":
                 found += [("a control byte, named by git var", [unread(os.fsdecode(shown), b"No such file or directory"),
                                                                  answer(0, cr + b"\n")], os.fsdecode(cr)),
@@ -1124,6 +1137,8 @@ class CredentialHygiene(unittest.TestCase):
                        ("a message cut in the name", [answer(128, err=(
                            b"fatal: unable to read config file '" + long + b"x" * 100 + b"': No such file or directory"
                        )[:cch.GIT_MESSAGE_MAX - 1] + b"\n")])]
+            if not long_gone:
+                refused.append((long_case[0] + ", which the system cannot look up", long_case[1]))
             for label, answers, expected in found:
                 with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
                         mock.patch.object(cch.subprocess, "run", side_effect=answers) as run:
