@@ -2949,6 +2949,43 @@ def module_names():
 '''
 
 
+UNPACKING = '''
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+class T(unittest.TestCase):
+    def test_gpt_open_star(self):
+        open(*[Path("probe.csv"), "w"]).close()  # EXPECT
+
+    def test_gpt_open_double_star(self):
+        open("probe.csv", **{"mode": "w"}).close()  # EXPECT
+
+    def test_read_control(self):
+        open("probe.json").close()
+        open(Path("probe.json"), "r").close()
+
+    def test_class(self):
+        args = ("probe.txt", os.O_WRONLY | os.O_CREAT)
+        os.close(os.open(*args))  # EXPECT
+        Path("probe.txt").write_text(**{"data": "x"})  # EXPECT
+        subprocess.run(*[[sys.executable, "-c", "pass"]])  # EXPECT
+        shutil.copy(*("a.txt", "b.txt"))  # EXPECT
+        Path("a.txt").replace(*["b.txt"])  # EXPECT
+        os.replace(*("a.txt", "b.txt"))  # EXPECT
+
+    def test_an_unpinned_wrapper(self):
+        def wrapper(*a, **k):
+            return len(*a, **k)  # EXPECT
+        self.assertEqual(wrapper("ab"), 2)
+        self.assertEqual(dict({"a": 1}, **{"b": 2}), {"a": 1, "b": 2})  # EXPECT
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -3135,6 +3172,17 @@ class T(unittest.TestCase):
 '''
 
 
+def problem_lines(p) -> list[int]:
+    """The lines of the PROBLEM rows an inventory or a --dev proof printed."""
+    return sorted(int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM "))
+
+
+def unpacking_lines(tree, name) -> list[int]:
+    """The lines of a fixture's calls with unpacked keyword arguments to subTest (GPT on 660c1df, F1)."""
+    text = (tree.dir / "tools" / name).read_text(encoding="utf-8")
+    return [n for n, line in enumerate(text.split("\n"), 1) if "subTest(**" in line]
+
+
 class CaseKeys(unittest.TestCase):
     """GPT on 62999b9, F4: results keyed by method name and subtest description let one case's failure stand for
     another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. GPT
@@ -3256,13 +3304,16 @@ class CaseKeys(unittest.TestCase):
         self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout)
 
-    def nested(self, name, text, levels):
+    def nested(self, name, text, levels, dev=False):
         """Run the proof on a nested fixture; levels: [(needles of the call sites from the test method down to the
         row's subTest call, message, params)] from the outermost. Returns the keys of the rows of the baseline's
-        branch, outermost first."""
+        branch, outermost first. dev: the fixture keys its rows by unpacked keyword arguments, an inventory error
+        (GPT on 660c1df, F1): proved despite it, and its only problems are those calls."""
         tree = Tree({name: text})
         self.addCleanup(tree.close)
-        p = tree.run("--jobs", "1", "--timeout", "120")
+        p = tree.run(*(("--dev",) if dev else ()), "--jobs", "1", "--timeout", "120")
+        if dev:
+            self.assertEqual(problem_lines(p), unpacking_lines(tree, name), p.stdout)
         f = f"tools/{name}"
         key, keys = f"tools.{name[:-3]}.T.test_one", []
         for needles, msg, params in levels:
@@ -3296,7 +3347,7 @@ class CaseKeys(unittest.TestCase):
 
     def test_rows_whose_params_display_alike_are_distinct_cases(self):
         p, keys = self.nested("fx_twins.py", DISPLAY_TWINS,
-                              [(["self.subTest(**params)"], ABSENT_MSG, {"x": 1, "y": 2})])
+                              [(["self.subTest(**params)"], ABSENT_MSG, {"x": 1, "y": 2})], dev=True)
         expected = {"tools.fx_twins.T.test_one": "RED", keys[0]: "HARNESS"}  # the baseline's row is missing, not red
         self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
@@ -3313,7 +3364,7 @@ class CaseKeys(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout)
 
     def test_no_message_and_msg_none_are_distinct_cases(self):
-        p, keys = self.nested("fx_presence.py", MSG_PRESENCE, [(["self.subTest(**kwargs)"], ABSENT_MSG, {})])
+        p, keys = self.nested("fx_presence.py", MSG_PRESENCE, [(["self.subTest(**kwargs)"], ABSENT_MSG, {})], dev=True)
         expected = {"tools.fx_presence.T.test_one": "RED", keys[0]: "HARNESS"}  # the baseline's row is missing
         self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
@@ -3322,7 +3373,8 @@ class CaseKeys(unittest.TestCase):
     def test_a_character_and_its_surrogate_pair_are_never_one_case(self):
         tree = Tree({"fx_surrogates.py": SURROGATES})
         self.addCleanup(tree.close)
-        p = tree.run("--jobs", "1", "--timeout", "120")
+        p = tree.run("--dev", "--jobs", "1", "--timeout", "120")  # its rows are keyed by unpacked keyword arguments,
+        self.assertEqual(problem_lines(p), unpacking_lines(tree, "fx_surrogates.py"), p.stdout)  # an error (F1)
         f, m = "tools/fx_surrogates.py", "tools.fx_surrogates.T"
         one = "\U0001F600"
         baseline = {
@@ -3347,7 +3399,7 @@ class CaseKeys(unittest.TestCase):
 
     def test_kwargs_in_different_orders_are_different_cases(self):
         p, keys = self.nested("fx_kwargs_order.py", KWARGS_ORDER, [(["self.subTest(**kwargs)"], ABSENT_MSG,
-                                                                    {"a": 1, "b": 2})])
+                                                                    {"a": 1, "b": 2})], dev=True)
         expected = {"tools.fx_kwargs_order.T.test_one": "RED", keys[0]: "HARNESS"}  # the baseline's row is missing
         self.assertEqual(rows(p.stdout).get("fx/flag"), ("HARNESS", expected), p.stdout + p.stderr)
         self.assertIn(f"    HARNESS\t{keys[0]}\tcase missing", p.stdout)
@@ -4336,6 +4388,39 @@ class Inventory(unittest.TestCase):
                                                                          else n.targets[0])))
                 source = ast.unparse(holder.iter if isinstance(holder, ast.For) else holder.value)
                 self.assertRegex(source, r"^self\.(breakages\(\)\.items\(\)|MALFORMED\.items\(\)|MALFORMED\[\w+\])$")
+
+    def test_an_unpacked_argument_is_refused_but_in_the_host_suites_exact_calls(self):
+        for name, text in (("fx_unpacking.py", UNPACKING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_make_exactly_the_pinned_unpacking_calls(self):
+        """STARRED_CALLS is exactly the calls with a * or ** argument the host suites and their scripts make, with
+        their counts; a count that drifts, or a pin the file no longer makes, is an error; no pin is a call that opens,
+        writes, copies, renames, links or runs (GPT on 660c1df, F1)."""
+        import ast
+        import collections
+        tool = load_tool()
+        made = collections.Counter()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            sources = [(rel, tree)] + [(f"{rel} script", s) for _, _, _, s in tool.scripts(text, tree)]
+            for where, t in sources:
+                calls, errors = tool.unpacking_calls(t, tool._parents(t), tool.Names(t), where)
+                self.assertEqual(errors, [], where)
+                made.update(key for key, _ in calls)
+        self.assertEqual(made, collections.Counter({k: v[0] for k, v in tool.STARRED_CALLS.items()}))
+        key = next(iter(tool.STARRED_CALLS))
+        self.assertEqual(len(tool.unpacking_problems([(key, 3)] * (tool.STARRED_CALLS[key][0] + 1), key[0])), 1 + sum(
+            1 for k in tool.STARRED_CALLS if k[0] in (key[0], key[0] + " script") and k != key))
+        self.assertEqual(tool.unpacking_problems([], None), [])  # a file with no pins: nothing stale
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

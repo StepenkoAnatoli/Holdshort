@@ -2060,6 +2060,9 @@ def _write_target(call: ast.Call, names: Names):
     if isinstance(f, ast.Attribute) and f.attr in ("write_text", "write_bytes"):
         return f.attr, f.value, call.args[0] if call.args else None
     meaning = names.resolve(f)
+    unpacked = any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords)
+    if meaning in ("open", "builtins.open", "io.open", "os.open") and unpacked:  # mode and file unreadable (GPT on
+        return ("open" if meaning != "os.open" else "os.open"), None, None  # 660c1df, F1), never a read
     if meaning in ("open", "builtins.open", "io.open"):
         mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
         if mode is None:
@@ -2300,6 +2303,218 @@ def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
     return None
 
 
+# Unpacked call arguments (GPT on 660c1df, F1: open(*[...]) and open(..., **{...}) were read as reads). A * or **
+# argument in any call is an error but in the exact calls the host suites make, pinned by their file (a script's:
+# "<file> script"), the enclosing functions and classes, and the call's text, with their count in that file and the
+# reason; and in a call that opens, writes, copies, renames, links or runs anything it is an error even pinned
+# (UNPACKING_REFUSED). tools/test_fault_mutants.py checks the host suites make exactly these.
+_FORWARD = "a wrapper passing its own *a and **k (its parameters, never rebound) on to the callable it wraps"
+_MERGE = "a dict merged with a literal mapping"
+_ROW = "the elements of a literal table row or a literal tuple"
+STARRED_CALLS: dict[tuple[str, str, str], tuple[int, str]] = {
+    ('tools/test_grok_host.py',
+     'BreakTest46fa979.tes'
+     't_b2_removing_lock_files_while_a_reservation_is_held_does_not_allow_a_second.scan',
+     'real_scan(path, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'BreakTest742.test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte.understated',
+     'real_stat(self_, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'BreakTest993.test_k5_the_brief_loader_reads_no_more_than_its_bound_after_a_stale_stat.stale',
+     'real_stat(self_, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'Dispatch.test_d12_a_different_profile_at_the_real_time_is_refused',
+     "dict(cheap, id='mock-grok-FAKE-b', model='mock-grok-FAKE-b', **{'expires': (now +"
+     " timedelta(days=20)).date().isoformat(), 'qualified-identity':"
+     " dict(cheap['qualified-identity'], **{'host-profile-id': 'mock-grok-FAKE-b', 'model-id':"
+     " 'mock-grok-FAKE-b'})})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'Dispatch.test_d12_a_different_profile_at_the_real_time_is_refused',
+     "dict(cheap['qualified-identity'], **{'host-profile-id': 'mock-grok-FAKE-b', 'model-id':"
+     " 'mock-grok-FAKE-b'})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'Dispatch.test_d13_a_duplicate_profile_id_policy_decides_and_sends_nothing',
+     "dict(good, model='UNQUALIFIED-FAKE', **{'qualified-for': []})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'Dispatch.test_d3_every_blocked_brief_sends_nothing_and_starts_nothing',
+     "dict(good, **{'task-id': b.get('taskId')})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'Dispatch.test_d4_tampering_and_substitution_are_refused',
+     "dict(good, **{'all-in-bound-usd': 0.0})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'Dispatch.test_d4_tampering_and_substitution_are_refused',
+     "dict(pol['allowances'], **{'cash-remaining-usd': 5.0})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'GPTReview6067c87.test_p1_partialmethod_backed_helpers_are_judged_by_their_function',
+     'D._accepts(*args)'): (2, _ROW),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.scripted_parent.load.<lambda>',
+     'sup([cmd[0], str(recorder), str(exits), cmd[0], str(script), str(DISPATCH), mode, *cmd[2:]],'
+     ' *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.tes'
+     't_q10_a_ledger_pair_binds_reservation_issuance_and_consumption_by_its_generation',
+     "aside(*((A,) if which == 'auth ledger' else (L, A)))"): (1, _ROW),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.test_q20_the_state_dir_probe_is_removed_whatever_its_close_raises.opener',
+     'real_open(path, flags, mode, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.tes'
+     't_q24_a_refusal_before_the_send_closes_its_handoff_and_the_repair_sends_once.load.supervise',
+     'sup(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.test_q29c_two_first_reservations_on_a_new_pair_both_reserve.opening',
+     'real_open(path, flags, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.test_q29e_an_interrupted_unlock_still_closes_every_descriptor.opening',
+     'real_open(path, flags, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview7da420c.tes'
+     't_q56_a_committed_outcome_is_reported_with_the_ledgers_own_admission_verdict.read_pair',
+     'real_read(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview8734a32.test_c2_a_dispatch_reserved_at_the_capacity_bound_completes.reserve',
+     'real_reserve(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview8734a32.test_s1_async_or_generator_at_any_nested_call_layer_is_not_synchronous.wa',
+     'a(*args, **kw)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview8734a32.test_s1_async_or_generator_at_any_nested_call_layer_is_not_synchronous.wg',
+     'g(*args, **kw)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReview8734a32.test_s1_async_or_generator_at_any_nested_call_layer_is_not_synchronous.ws',
+     'sync(*args, **kw)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReviewBde1039.tes'
+     't_v1_a_class_or_an_async_call_at_any_layer_is_not_a_helper_function.<lambda>',
+     'Helper(*a)'): (2, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReviewBde1039.tes'
+     't_v1_a_class_or_an_async_call_at_any_layer_is_not_a_helper_function.SyncPartial.__call__',
+     'super().__call__(*args, **kwargs)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReviewBfd78ba.tes'
+     't_g2a_a_brief_replac'
+     'ed_by_a_fifo_after_the_check_is_refused_without_blocking.checked_before_the_swap',
+     'real_stat(regular if self_ == fifo else self_, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GPTReviewEb817e9.tes'
+     't_w1_a_layer_reached_twice_is_not_a_cycle_and_a_class_is_not_a_helper.<lambda>',
+     'sync(*args)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'GptRound1Routing.test_g2_gate5_without_economics_or_a_priced_lead_cannot_compare',
+     "dict(p.get('economics') or {}, **{'delegate-overhead-usd': 0.001})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'OwnerDecisions46fa97'
+     '9.test_o8_a_ledger_renamed_while_locked_is_still_the_one_scanned_and_appended_to.scan',
+     'real_scan(path, *a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'Routing.test_r15_a_duplicate_profile_id_blocks_at_gate1',
+     "dict(good, model='UNQUALIFIED-FAKE', **{'qualified-for': []})"): (1, _MERGE),
+    ('tools/test_grok_host.py',
+     'observed.run',
+     'fn(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     '_wrapped_supervise2',
+     '_async_supervise2(*args, **kwargs)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     'consume',
+     'real(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     'consume',
+     'real_consume(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     'observed.run',
+     'fn(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     'patched.supervise',
+     'sup(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     'record',
+     'real(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py script',
+     'supervise',
+     '_async_supervise(*args, **kwargs)'): (1, _FORWARD),
+    ('tools/test_host_watchdog.py',
+     'SupervisorPreflight.test_a_state_named_like_a_default_report_is_refused',
+     "run_watchdog(a, 'a', '--timeout', '5', '--allowance', '0', *extra, cmd=fail)"): (1, _ROW),
+    ('tools/test_host_watchdog.py',
+     'SupervisorPreflight.test_distinct_states_never_share_a_default_report',
+     "run_watchdog(s, 't', '--timeout', '5', '--allowance', '0', *extra, cmd=fail)"): (1, _ROW),
+    ('tools/test_host_watchdog.py',
+     'SupervisorPreflight.'
+     'test_state_write_problem_refuses_a_rename_the_sticky_bit_forbids.faked.call',
+     'real(p, *a, **k)'): (1, _FORWARD),
+    ('tools/test_host_watchdog.py',
+     'SupervisorPreflight.test_the_default_report_of_a_long_state_name_is_published',
+     "run_watchdog(s, 't', '--timeout', '5', '--allowance', '0', *extra, cmd=fail)"): (1, _ROW),
+    ('tools/test_host_watchdog.py',
+     'Watchdog.test_a_usage_error_is_invalid_configuration_exit_3',
+     "run_watchdog(root / 'state.json', 'usage', *extra, cmd=ran)"): (1, _ROW),
+    ('tools/test_host_watchdog.py',
+     'Watchdog.test_terminal_timeout_and_gate_survive_restart',
+     'run_watchdog(state, name, *flags, cmd=command)'): (1, _ROW),
+    ('tools/test_host_watchdog.py',
+     'observed.run',
+     'fn(*a, **k)'): (1, _FORWARD),
+}
+UNPACKING_REFUSED = {"open", "builtins.open", "io.open", "os.open", "os.fdopen", "os.rename", "os.replace", "os.link",
+                     "os.symlink", "os.system", "os.popen", "os.truncate", "os.remove", "os.unlink"}
+UNPACKING_REFUSED_PREFIXES = ("subprocess.", "os.exec", "os.spawn", "os.posix_spawn", "shutil.")
+UNPACKING_REFUSED_METHODS = {"write_text", "write_bytes", "touch", "rename", "replace", "symlink_to", "hardlink_to",
+                             "link_to", "open"}
+
+
+def _qualname(node: ast.AST, parents: dict[int, ast.AST]) -> str:
+    """The functions and classes enclosing node, outermost first, joined by "." (a lambda is <lambda>), or <module>."""
+    chain, p = [], parents.get(id(node))
+    while p is not None:
+        if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            chain.append(p.name)
+        elif isinstance(p, ast.Lambda):
+            chain.append("<lambda>")
+        p = parents.get(id(p))
+    return ".".join(reversed(chain)) or "<module>"
+
+
+def unpacking_calls(tree: ast.AST, parents: dict[int, ast.AST], names: Names, where: str | None):
+    """([(key, line)] of the calls with a * or ** argument, [(line, error)] for those that may never unpack)."""
+    calls, errors = [], []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and (any(isinstance(a, ast.Starred) for a in node.args)
+                                                or any(k.arg is None for k in node.keywords))):
+            continue
+        meaning = names.resolve(node.func) or ""
+        if (meaning in UNPACKING_REFUSED or meaning.startswith(UNPACKING_REFUSED_PREFIXES)
+                or isinstance(node.func, ast.Attribute) and node.func.attr in UNPACKING_REFUSED_METHODS):
+            errors.append((node.lineno, f"a call that opens, writes, copies, renames, links or runs with an unpacked "
+                                        f"argument ({ast.unparse(node)[:60]}): the inventory reads only its explicit "
+                                        "arguments (GPT on 660c1df, F1)"))
+            continue
+        calls.append(((where, _qualname(node, parents), ast.unparse(node)), node.lineno))
+    return calls, errors
+
+
+def unpacking_problems(calls: list, where: str | None) -> list[tuple[int, str]]:
+    """Every unpacking call (from unpacking_calls, of a file and all its scripts) not pinned in STARRED_CALLS, and
+    every pin of where whose count the file does not make exactly."""
+    out, count, first = [], {}, {}
+    for key, line in calls:
+        count[key] = count.get(key, 0) + 1
+        first.setdefault(key, line)
+    for key, n in sorted(count.items(), key=lambda kv: first[kv[0]]):
+        if key not in STARRED_CALLS:
+            out.append((first[key], f"a call with an unpacked argument ({key[2][:60]}) the host suites do not make: "
+                                    "the inventory reads only explicit arguments (GPT on 660c1df, F1)"))
+        elif STARRED_CALLS[key][0] != n:
+            out.append((first[key], f"{key[2][:60]} is made {n} time(s); STARRED_CALLS pins {STARRED_CALLS[key][0]}"))
+    wheres = {where, f"{where} script"} if where else set()
+    for key, (n, _) in STARRED_CALLS.items():
+        if key[0] in wheres and key not in count:
+            out.append((1, f"STARRED_CALLS pins {key[2][:60]} in {key[1]}, which this file no longer makes"))
+    return out
+
+
 def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | None = None,
                   written: dict | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
@@ -2317,6 +2532,8 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     errors += script_problems(text, tree)
+    unpacked, errs = unpacking_calls(tree, parents, names, rel)
+    errors += errs
     judged = {code for _, _, code, _ in scripts(text, tree)}
     errors += write_problems(text, tree, parents, names, outer, judged, seen=written)
     launched = WrittenNames(tree, parents, names, outer)
@@ -2337,6 +2554,9 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
         inner = Resolver(stree, sparents, snames, placeholders=held,
                          sentinels={s: k for k, s in enumerate(stree.fm_sentinels)})
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
+        calls, unpack_errs = unpacking_calls(stree, sparents, snames, f"{rel} script" if rel else None)
+        unpacked += [(key, first + line - 1) for key, line in calls]
+        errs = errs + unpack_errs
         launch = getattr(stree, "fm_launch", None)
 
         def argv(k, launch=launch):  # sys.argv[k] in this script: its launch list's element k after the script
@@ -2353,6 +2573,7 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
         else:
             sites += [(first + n - 1, "script " + what) for _, n, what, _ in found]
         errors += [(first + n - 1 if n else first, "script: " + e) for n, e in errs]
+    errors += unpacking_problems(unpacked, rel)
     if used is not None:
         used |= outer.used
     return sorted(set(sites)), sorted(set(errors))
