@@ -2576,40 +2576,87 @@ test('sixth break test of #193 (H2): after any failed append the decision or Out
   const notOurs = 'is not the file this run wrote (another process put it there meanwhile), so it is left as it is';
   const gone = 'is gone (another process removed it meanwhile)';
   const unchecked = (name) => `whether ${name} is still the file this run wrote could not be checked (EIO), so it is left as it is`;
-  // the second lstat of the file is the look after the append (the first is the write's own)
-  const secondLook = (file) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === file && ++seen === 2) throw fsError('EIO'); return orig(p, ...rest); }; } });
+  // the second lstat of the file is the look after the append (the first is the write's own). Its bytes are read there,
+  // so a file not looked at is required unchanged after the refusal, not just standing; every case also requires the lock
+  // released and no descriptor left open (seventh break test of #193: R23-1; before, a regression that cut the file
+  // before refusing, kept the lock or touched the ledger in the restored and Outcome cases passed this test)
+  let looked = null;
+  const secondLook = (file) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === file && ++seen === 2) { looked = readFileSync(file); throw fsError('EIO'); } return orig(p, ...rest); }; } });
+  const unchanged = (file) => existsSync(file) && looked !== null && looked.length > 0 && readFileSync(file).equals(looked);
+  const fds = () => FS.readdirSync('/proc/self/fd').length;
+  const released = (dir, open, what) => {
+    assert.ok(!existsSync(join(dir, 'route.lock')), `${what}: the lock is released`);
+    assert.equal(fds(), open, `${what}: no descriptor is left open`);
+  };
   // not restored: this run's new ledger replaced by another's empty one as the append fails (as rr-1), the decision file
   // removed, replaced or not looked at meanwhile
   const replacedLedger = 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run';
   for (const [what, act, extra, tail, left] of [
     ['removed', (file) => FS.rmSync(file), () => ({}), (name) => `${name} ${gone}`, (file) => !existsSync(file)],
     ['replaced', (file) => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, () => ({}), (name) => `${name} ${notOurs}`, (file) => readFileSync(file, 'utf8') === 'theirs'],
-    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, (file) => existsSync(file)]
+    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, unchanged]
   ]) {
+    looked = null;
     const fresh = join(tmp(), 'fresh');
     const ledger = join(fresh, 'ledger.jsonl');
     const file = join(fresh, 'decisions', 'b6-1-1.json');
     const theirs = () => () => { FS.rmSync(ledger, { force: true }); FS.writeFileSync(ledger, ''); act(file); throw fsError('ENOSPC'); };
+    const open = fds();
     assert.throws(() => withFs({ appendFileSync: theirs, ...extra(file) }, () => run(req({ taskId: 'b6-1' }), { traceDir: fresh })),
       { code: 4, message: `${replacedLedger}; ${tail('decision file b6-1-1.json')}` }, `not restored, ${what}`);
     assert.ok(left(file), `not restored, ${what}: what stands at the path`);
     assert.equal(readFileSync(ledger, 'utf8'), '', `not restored, ${what}: the other process's ledger is left`);
+    released(fresh, open, `not restored, ${what}`);
   }
   // the whole line written and the cut failing (as bt-8): the line stands, and the file is looked at too
   const wholeLine = 'cannot append to ledger.jsonl (EIO); the whole line was written and could not be cut off, so it stands';
   for (const [what, act, extra, tail, left] of [
     ['removed', (file) => FS.rmSync(file), () => ({}), (name) => `${name} ${gone}, so the line stands without it`, (file) => !existsSync(file)],
     ['replaced', (file) => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, () => ({}), (name) => `${name} ${notOurs}, and the line stands without the file this run wrote`, (file) => readFileSync(file, 'utf8') === 'theirs'],
-    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, (file) => existsSync(file)]
+    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, unchanged]
   ]) {
+    looked = null;
     const t = tmp();
     run(req({ taskId: 'b6-2' }), { traceDir: t });
     const file = join(t, 'decisions', 'b6-2-2.json');
     const whole = (orig) => (p, text) => { orig(p, text); act(file); throw fsError('EIO'); };
+    const open = fds();
     assert.throws(() => withFs({ appendFileSync: whole, ftruncateSync: failing('EPERM'), ...extra(file) }, () => run(req({ taskId: 'b6-2', now: '2026-10-17T19:30:00Z' }), { traceDir: t })),
       { code: 4, message: `${wholeLine}; ${tail('decision file b6-2-2.json')}` }, `whole, ${what}`);
     assert.ok(left(file), `whole, ${what}: what stands at the path`);
     assert.deepEqual(readLedger(t).map((r) => r.seq), [1, 2], `whole, ${what}: the line stands`);
+    released(t, open, `whole, ${what}`);
+  }
+  // uncertain (part of the line written, the cut failing) and unknown (the whole line written, the close failing): the file
+  // is looked at there too (seventh break test of #193: H1; before, no case reached the look after either, so a
+  // regression that skipped it there, and called a removed file kept or named another's for removal, passed every test)
+  const cases = [
+    ['removed', (file) => FS.rmSync(file), () => ({}), (name) => `${name} ${gone}`, (file) => !existsSync(file)],
+    ['replaced', (file) => { FS.rmSync(file); FS.writeFileSync(file, 'theirs'); }, () => ({}), (name) => `${name} ${notOurs}`, (file) => readFileSync(file, 'utf8') === 'theirs'],
+    ['not looked at', () => {}, (file) => secondLook(file), (name) => `${unchecked(name)}: check it before the next run`, unchanged]
+  ];
+  for (const [left, head, fail, ledgerNow] of [
+    ['uncertain', 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run',
+      (file, act) => ({ appendFileSync: (orig) => (fd, text) => { orig(fd, String(text).slice(0, 10)); act(file); throw fsError('ENOSPC'); }, ftruncateSync: failing('EPERM') }),
+      (now, was) => now.length === was.length + 10 && now.subarray(0, was.length).equals(was)],
+    ['unknown', 'cannot append to ledger.jsonl (EIO); the line was written, but ledger.jsonl could not be closed, so what it holds is not known: check it before the next run',
+      (file, act, ledger) => onAppend(ledger, { closeSync: (orig) => (fd) => { orig(fd); act(file); throw fsError('EIO'); } }),
+      (now, was) => now.length > was.length && now.subarray(0, was.length).equals(was) && now.toString('utf8').endsWith('\n')]
+  ]) {
+    for (const [what, act, extra, tail, stands] of cases) {
+      looked = null;
+      const t = tmp();
+      run(req({ taskId: 'b6-6' }), { traceDir: t });
+      const ledger = join(t, 'ledger.jsonl');
+      const was = readFileSync(ledger);
+      const file = join(t, 'decisions', 'b6-7-1.json');
+      const open = fds();
+      assert.throws(() => withFs({ ...fail(file, act, ledger), ...extra(file) }, () => run(req({ taskId: 'b6-7' }), { traceDir: t })),
+        { code: 4, message: `${head}; ${tail('decision file b6-7-1.json')}` }, `${left}, ${what}`);
+      assert.ok(stands(file), `${left}, ${what}: what stands at the path`);
+      assert.ok(ledgerNow(readFileSync(ledger), was), `${left}, ${what}: the ledger holds what the append left`);
+      released(t, open, `${left}, ${what}`);
+    }
   }
   // restored (the ledger replaced with the same bytes, so nothing was appended): a file whose look cannot be made is left,
   // to be checked, not named for removal (before, 'so it is kept: remove it only if no whole line of ledger.jsonl
@@ -2620,9 +2667,14 @@ test('sixth break test of #193 (H2): after any failed append the decision or Out
   const ledger = join(t, 'ledger.jsonl');
   const replaced = () => { FS.writeFileSync(`${ledger}.new`, FS.readFileSync(ledger)); FS.renameSync(`${ledger}.new`, ledger); };
   const file = join(t, 'decisions', 'b6-4-1.json');
+  const was = readFileSync(ledger);
+  looked = null;
+  let open = fds();
   assert.throws(() => withFs({ ...atAppend(t, replaced), ...secondLook(file) }, () => run(req({ taskId: 'b6-4' }), { traceDir: t })),
     { code: 4, message: `${refusal}; ${unchecked('decision file b6-4-1.json')} and nothing is recorded: check it before the next run` });
-  assert.ok(existsSync(file), 'restored, not looked at: the file is left');
+  assert.ok(unchanged(file), 'restored, not looked at: the file is left as it is');
+  assert.ok(readFileSync(ledger).equals(was), 'restored, not looked at: the ledger as it was');
+  released(t, open, 'restored, not looked at');
   // an Outcome file the same way: the append not restored, the file removed meanwhile
   const o = tmp();
   const kept = run(req({ taskId: 'b6-5' }), { traceDir: o });
@@ -2630,9 +2682,12 @@ test('sixth break test of #193 (H2): after any failed append the decision or Out
   const oLedger = join(o, 'ledger.jsonl');
   const oFile = join(o, 'outcomes', 'b6-5-3.json');
   const swap = () => () => { FS.rmSync(oLedger); FS.writeFileSync(oLedger, 'theirs\n'); FS.rmSync(oFile); throw fsError('ENOSPC'); };
+  open = fds();
   assert.throws(() => withFs({ appendFileSync: swap }, () => recordOutcome(outcome({ 'task-id': 'b6-5', 'original-brief-fingerprint': kept.briefFingerprint }), { traceDir: o, policyPath: POLICY_PATH, now: NOW })),
     { code: 4, message: `cannot append to ledger.jsonl (ENOSPC); ledger.jsonl is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run; outcome b6-5-3.json ${gone}` });
   assert.ok(!existsSync(oFile));
+  assert.equal(readFileSync(oLedger, 'utf8'), 'theirs\n', 'outcome: the other process\'s ledger is left');
+  released(o, open, 'outcome');
 });
 // sixth break test of #193 (at 7895a9f), H4, reproduced there: no test reached the copy's look before or after its
 // rename failing, or a lock not kept whose look failed, so a regression that renamed or removed the copy whatever stood
