@@ -989,6 +989,25 @@ class HomeChecks(unittest.TestCase):
                 finally:
                     shutil.rmtree(self.user / ".config")
 
+    def test_a_store_the_run_on_the_users_checkout_does_not_read_is_read_in_the_commit(self):
+        """GPT review of 25a0222, F1: a store the commit does not change was left to the run on the user's
+        checkout, which reads one app root. USERPROFILE names <checkout>/profile, whose app root the working tree
+        has (no store), so that run reads it alone. The commit holds `profile` as a file, which makes the default
+        <checkout>/.config/freebuff-desktop the first directory in the commit, and the checkout's own store there
+        was read by neither run. Where that run reads it (no profile root), it is left to that run."""
+        env = {**self.base, "USERPROFILE": f"{_REL}profile"}
+        (self.user / f"{_REL}profile" / ".config" / "freebuff-desktop").mkdir(parents=True)
+        root = self.user / ".config" / "freebuff-desktop"
+        self.app_store(root / "projects" / "p1")
+        tree = self.tree("profile-file")
+        (tree / f"{_REL}profile").write_text("not a directory\n", encoding="utf-8")
+        committed, user, out = self.runs("app_db_secrets", env, tree)
+        self.assertEqual((committed, user), (1, 0), out)
+        self.assertIn(f"{root / 'projects' / 'p1' / 'desktop-v2.db'} (not the commit's", out)
+        shutil.rmtree(self.user / f"{_REL}profile")
+        committed, user, out = self.runs("app_db_secrets", env, tree)
+        self.assertEqual((committed, user), (0, 1), out)
+
     # The gate's toolchain, and nothing changed in the user's checkout --------------------
 
     def test_programs_are_found_as_for_every_other_check(self):

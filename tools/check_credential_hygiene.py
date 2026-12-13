@@ -415,23 +415,50 @@ def git_config_files(env: dict) -> list[Path]:
 def builtin_system_config(env: dict) -> Path | None:
     """The system config file git is built with ($(prefix)/etc/gitconfig), where git reads it from `env` (no
     GIT_CONFIG_SYSTEM, and GIT_CONFIG_NOSYSTEM false) and it holds anything: git names it as the origin of its
-    entries. None otherwise: a file with no entries includes nothing."""
+    entries. None where git reads nothing from it: it holds no entries (a file with no entries includes nothing),
+    or git names it as a file it cannot read and nothing is there (not there, or a link that leads nowhere: git
+    skips such a file when it reads config). Any other failure to list it fails closed: a file git cannot read
+    (unreadable, malformed, a directory), or an answer this check does not recognize, is never taken for no file.
+    Only an answer is kept for the next call; a failure is asked again."""
     if env.get("GIT_CONFIG_SYSTEM") is not None or (
             "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])):
         return None
     if not _BUILTIN_SYSTEM:
-        quiet = {k: v for k, v in env.items() if k not in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")}
+        # git's own messages, untranslated: an unread file is recognized by git's words, then looked at here
+        quiet = {k: v for k, v in env.items() if k not in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "LANGUAGE")}
+        quiet["LC_ALL"] = "C"
         try:
             proc = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
                                   env=quiet, capture_output=True, timeout=60)
-        except OSError as e:
-            raise FailClosed(f"git config could not run ({e})") from e
-        origin = proc.stdout.split(b"\0", 1)[0] if proc.returncode == 0 else b""
-        _BUILTIN_SYSTEM.append(Path(os.fsdecode(origin[len(b"file:"):])) if origin.startswith(b"file:") else None)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise FailClosed(f"git config could not run to name its system config file ({e})") from e
+        if proc.returncode == 0:
+            origin = proc.stdout.split(b"\0", 1)[0]
+            if origin and not origin.startswith(b"file:"):
+                raise FailClosed(f"git names {decode(origin)[:200]!r}, not a file, as its system config")
+            _BUILTIN_SYSTEM.append(Path(os.fsdecode(origin[len(b"file:"):])) if origin else None)
+        else:
+            unread = UNREAD_CONFIG.match(proc.stderr)
+            if unread is None or not _not_there(os.fsdecode(unread.group(1))):
+                raise FailClosed(f"git cannot list its system config file (exit {proc.returncode}): "
+                                 f"{decode(proc.stderr)[:200]}")
+            _BUILTIN_SYSTEM.append(None)
     return _BUILTIN_SYSTEM[0]
 
 
-_BUILTIN_SYSTEM: list[Path | None] = []    # the path is fixed when git is built: asked once
+def _not_there(path: str) -> bool:
+    """Whether nothing is at `path`, links followed (ENOENT, or ENOTDIR on the way): what git skips. What is there
+    and cannot be looked up is there."""
+    try:
+        os.stat(path)
+    except OSError as e:
+        return e.errno in (errno.ENOENT, errno.ENOTDIR)
+    return False
+
+
+_BUILTIN_SYSTEM: list[Path | None] = []    # the path is fixed when git is built: an answer is kept
+# git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno())
+UNREAD_CONFIG = re.compile(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", re.S)
 
 
 def repository_path(checkout: Path, env: dict, option: str) -> str:
@@ -600,11 +627,20 @@ def surface_locations(env: dict | None = None) -> dict[str, Path | None]:
 
 
 def refuse_legacy_secrets_dir(home: Path | None) -> None:
-    """Fail closed while <home>/.secrets/smart-router exists (ADR-0003). Nothing in it is read."""
+    """Fail closed while <home>/.secrets/smart-router exists (ADR-0003), or whether it exists cannot be told (its
+    lookup fails otherwise than with nothing there: a loop, no permission; os.path.lexists() took that for no
+    folder). Nothing in it is read."""
     if home is None:
         return
     legacy = home / LEGACY_SECRETS_DIR_NAME
-    if os.path.lexists(legacy):     # in any form: a link to it, even one that leads nowhere, is the old name
+    try:
+        os.lstat(legacy)            # in any form: a link to it, even one that leads nowhere, is the old name
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return
+        raise FailClosed(f"whether the legacy custody folder {legacy} is there cannot be told "
+                         f"({e.strerror or e})") from e
+    else:
         raise FailClosed(f"legacy custody folder {legacy} is present; rename it to "
                          f"{home / SECRETS_DIR_NAME}, or move its files into that folder if it "
                          "already exists (ADR-0003, CHANGELOG migration)")

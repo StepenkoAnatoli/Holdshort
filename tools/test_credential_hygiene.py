@@ -78,6 +78,14 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C30. (GPT's invariant on 21880ae: discovery completeness) the machine's secrets dir that is
        a link loop cannot be looked up and fails CLOSED; it is not "no secrets dir". One that
        is not there, or a link that leads nowhere, is still clean.
+  C31. (GPT review of 25a0222, F3) the system config file git is built with is "none" only
+       where git lists no entry, or names a file it cannot read and nothing is there; any
+       other failure to list it (unreadable, malformed, an answer not recognized) fails
+       CLOSED, and only an answer is kept for the next call. git's own words for a file it
+       cannot read are matched against the git that runs the tests.
+  C32. (the class of GPT's F3 on 25a0222) the legacy custody folder that cannot be looked up
+       (a link loop on the way) fails CLOSED, with an explicit --secrets-dir elsewhere too;
+       os.path.lexists() took it for no folder.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -959,6 +967,84 @@ class CredentialHygiene(unittest.TestCase):
                     done = run(gone)
                     self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                     self.assertIn("no .secrets/holdshort dir at", done.stdout)
+
+    # C31 ------------------------------------------------------------------
+    def test_c31_the_system_config_is_none_only_where_nothing_is_there(self):
+        """GPT review of 25a0222, F3: builtin_system_config() took every nonzero git answer for no system file,
+        and kept that answer: a system file git cannot read (no permission, malformed) left its includes unread.
+        Recognized absence is None; every other failure fails closed and is asked again."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = {"PATH": os.environ.get("PATH", ""), "LANGUAGE": "de", "LC_ALL": "de_DE.UTF-8"}
+            gone, there = tmp / "gitconfig", tmp / "present"
+            there.write_text("[a]\n\tb = c\n", encoding="utf-8")
+
+            def answer(code, out=b"", err=b""):
+                return subprocess.CompletedProcess(["git"], code, out, err)
+
+            def unread(path, why):
+                return answer(128, err=b"fatal: unable to read config file '" + os.fsencode(path) + b"': " + why + b"\n")
+
+            found = [("listed", answer(0, b"file:" + os.fsencode(there) + b"\0a.b\nc\0"), there),
+                     ("no entries", answer(0), None),
+                     ("not there", unread(gone, b"No such file or directory"), None),
+                     ("below a file", unread(there / "gitconfig", b"Not a directory"), None)]
+            if sys.platform != "win32":
+                os.symlink(tmp / "nowhere", tmp / "dangling")
+                found.append(("a link that leads nowhere", unread(tmp / "dangling", b"No such file or directory"), None))
+            refused = [("there but unreadable", unread(there, b"Permission denied")),
+                       ("a directory", unread(tmp, b"Is a directory")),
+                       ("malformed", answer(128, err=b"fatal: bad config line 3 in file " + os.fsencode(there) + b"\n")),
+                       ("no access", answer(128, err=b"fatal: unable to access '" + os.fsencode(there) + b"': Permission denied\n")),
+                       ("more than git's one line", answer(128, err=b"warning: x\n" + unread(gone, b"No such file").stderr)),
+                       ("a line after git's", answer(128, err=unread(gone, b"No such file").stderr + b"error: y\n")),
+                       ("not a file", answer(0, b"command line:\0a.b\nc\0"))]
+            for label, proc, expected in found:
+                with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
+                        mock.patch.object(cch.subprocess, "run", return_value=proc) as run:
+                    self.assertEqual(cch.builtin_system_config(env), expected)
+                    self.assertEqual(cch.builtin_system_config(env), expected)
+                    self.assertEqual(run.call_count, 1, "an answer is kept")
+                    asked = run.call_args.kwargs["env"]
+                    self.assertEqual((asked["LC_ALL"], "LANGUAGE" in asked), ("C", False), "git's own words")
+            for label, proc in refused:
+                with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []) as kept, \
+                        mock.patch.object(cch.subprocess, "run", return_value=proc) as run:
+                    for _ in range(2):
+                        with self.assertRaises(cch.FailClosed):
+                            cch.builtin_system_config(env)
+                    self.assertEqual((run.call_count, kept), (2, []), "a failure is not kept")
+            with self.subTest("git could not run"), mock.patch.object(cch, "_BUILTIN_SYSTEM", []) as kept, \
+                    mock.patch.object(cch.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 60)):
+                with self.assertRaises(cch.FailClosed):
+                    cch.builtin_system_config(env)
+                self.assertEqual(kept, [])
+            # the words matched are git's own: the git that runs the tests, listing a system file that is not there
+            real = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
+                                  env={**os.environ, "GIT_CONFIG_SYSTEM": str(gone), "LC_ALL": "C"},
+                                  capture_output=True, timeout=60)
+            self.assertNotEqual(real.returncode, 0, real.stdout)
+            said = cch.UNREAD_CONFIG.match(real.stderr)
+            self.assertIsNotNone(said, real.stderr)
+            self.assertEqual(Path(os.fsdecode(said.group(1))), gone)
+
+    # C32 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
+    def test_c32_a_legacy_folder_that_cannot_be_looked_up_is_not_absent(self):
+        """Discovery completeness, the class of GPT's F3 on 25a0222: os.path.lexists() answers False where the
+        lookup fails, so a legacy custody folder behind a link loop read as no folder, and with --secrets-dir
+        elsewhere nothing else looked at the home's .secrets. It fails closed now; nothing there is still clean."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            elsewhere = tmp / "elsewhere" / "holdshort"
+            os.symlink(".secrets", tmp / "userhome" / ".secrets")
+            looped = run_cli(tmp, env, "--secrets-dir", str(elsewhere))
+            self.assertEqual(looped.returncode, 2, looped.stdout + looped.stderr)
+            self.assertIn("whether the legacy custody folder", looped.stderr)
+            (tmp / "userhome" / ".secrets").unlink()
+            clean = run_cli(tmp, env, "--secrets-dir", str(elsewhere))
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

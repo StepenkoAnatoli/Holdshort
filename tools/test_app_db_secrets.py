@@ -38,6 +38,14 @@ Invariants under test (each one is a real failure mode, not decoration):
        that cannot be listed, or whose entries cannot be looked up, fails CLOSED, on the
        machine and in the commit: Path.rglob() passed over it, and its stores went unscanned
        (non-root only: root reads every directory)
+  A17. (GPT review of 25a0222, F1) a store the commit does not change is left to the run on
+       the user's checkout only where that run's own scan reads it: where the commit makes
+       another default app root the first directory (USERPROFILE's root becomes a file), or
+       FREEBUFF_APP_DB_DIR names another root, the checkout's own store at the default root
+       is scanned in the commit; where that run reads it, it is left to that run
+  A18. (GPT review of 25a0222, F2) the machine's walk fails CLOSED where the type of an entry
+       below the app root cannot be told (DirEntry.is_dir() fails): os.walk() took it for a
+       file and never descended, so a store below it went unscanned
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -45,8 +53,11 @@ itself, and no test ever prints a credential-shaped value.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -55,6 +66,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "check_app_db_secrets.py"
@@ -454,6 +466,109 @@ class AppDbSecrets(unittest.TestCase):
                         self.assertIn("cannot be", done.stderr)
             finally:
                 os.chmod(app / "projects", 0o755)
+
+    # A17 ------------------------------------------------------------------
+    def test_a17_a_store_is_left_to_the_machine_only_where_its_scan_reads_it(self):
+        """GPT review of 25a0222, F1: the commit's run skipped every store the commit does not change, as the
+        machine's. The machine's run reads one app root: USERPROFILE's, where the working tree has it. The commit
+        holds that path as a file, so in the commit the default <checkout>/.config/freebuff-desktop is the first
+        directory, and the checkout's own store there (a token, unchanged by the commit) was read by neither."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (tree, machine, checkout / "profile" / ".config" / "freebuff-desktop"):
+                d.mkdir(parents=True)
+            env = self._env(HOME=str(machine), USERPROFILE="profile")
+            store = make_app(checkout, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()}) / "projects" / "p1"
+            store = store / "desktop-v2.db"
+            (tree / "profile").write_text("not a directory\n", encoding="utf-8")
+
+            def run(*extra, env=env):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            mine = run()
+            self.assertEqual(mine.returncode, 0, "precondition: the machine's run reads USERPROFILE's root alone\n"
+                             + mine.stdout + mine.stderr)
+            hit = run("--committed-tree", str(tree))
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn(f"{store} (not the commit's", hit.stdout)
+            self.assertIn(f"--db-dir {str(checkout / '.config' / 'freebuff-desktop')!r} --update-baseline", hit.stdout)
+            self.assertNotIn("take the store out of the commit", hit.stdout)
+            # FREEBUFF_APP_DB_DIR names another root: the default one is read in the commit, its store too
+            other = tmp / "other-app"
+            other.mkdir()
+            named = {**env, "FREEBUFF_APP_DB_DIR": str(other)}
+            self.assertEqual(run(env=named).returncode, 0, "precondition: the machine's run reads the named root")
+            bare = tmp / "bare"
+            bare.mkdir()
+            also = run("--committed-tree", str(bare), env=named)
+            self.assertEqual(also.returncode, 1, also.stdout + also.stderr)
+            # where the machine's run reads it, it is left to that run
+            shutil.rmtree(checkout / "profile")
+            self.assertEqual(run().returncode, 1, "precondition: the machine's run reads the default root")
+            left = run("--committed-tree", str(tree))
+            self.assertEqual(left.returncode, 0, left.stdout + left.stderr)
+            self.assertIn("SKIP", left.stdout)
+
+    # A18 ------------------------------------------------------------------
+    def test_a18_an_entry_whose_type_cannot_be_told_fails_closed(self):
+        """GPT review of 25a0222, F2: where readdir() gives no type (DT_UNKNOWN), DirEntry.is_dir() looks the
+        entry up and can fail (EIO, EACCES). os.walk() took such an entry for a file, so a store below it went
+        unscanned and the run read SKIP or clean. The failure is simulated: the walk's own os.scandir() entries
+        fail is_dir() for one directory."""
+        real = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self._entry, self.name, self.path = entry, entry.name, entry.path
+
+            def is_dir(self, follow_symlinks=True):
+                if self.name == "projects":
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), self.path)
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def __getattr__(self, name):
+                return getattr(self._entry, name)
+
+        class Listing:
+            def __init__(self, path):
+                self._listing = real(path)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._listing.close()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return Entry(next(self._listing))
+
+            def close(self):
+                self._listing.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td).resolve(), {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            self.assertEqual(len(cads.store_files(app, strict=True)), 1, "precondition: the store is found")
+            if sys.platform != "win32":     # the walk finds what Path.rglob() finds: not below a link to a directory
+                aside = make_app(Path(td).resolve() / "aside", {"desktop-v2.db": b"z"})
+                os.symlink(aside / "projects", app / "linked")
+                (app / "projects" / "desktop-v2.wal").write_bytes(b"w")
+                self.assertEqual(cads.store_files(app, strict=True), cads.store_files(app))
+                self.assertEqual(len(cads.store_files(app, strict=True)), 2)
+            with mock.patch.object(os, "scandir", Listing):
+                with self.assertRaises(cads.FailClosed) as told:
+                    cads.store_files(app, strict=True)
+                self.assertIn("cannot be looked up", str(told.exception))
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stderr(said):
+                    done = cads.run(cads.parse_args(["--baseline", str(Path(td) / "b.json"), "--db-dir", str(app)]))
+                self.assertEqual(done, 2, said.getvalue())
+                self.assertIn("FAIL-CLOSED", said.getvalue())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

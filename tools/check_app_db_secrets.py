@@ -30,8 +30,9 @@ The first directory is scanned. A machine with no app directory (CI runners,
 fresh clones) exits 0 with SKIP. A default candidate before it that is there but
 is not a directory (a file, a link that leads nowhere) or cannot be looked up
 fails closed: it is not absent, and whether it holds a store cannot be told. So
-does a directory below the root that cannot be listed, or whose entries cannot be
-looked up: Path.rglob() would pass over it, and a store in it would go unscanned.
+does a directory below the root that cannot be listed, or an entry whose type cannot
+be told: Path.rglob() and os.walk() pass over both, and a store below would go
+unscanned, so this check walks the root itself (store_files()).
 
 Where it looks (tools/run_regression.py chooses; the pre-commit hook names the
 user's checkout):
@@ -52,12 +53,16 @@ user's checkout):
     checkout held it (the commit's entries and the checkout's own), and each store
     below it is decided on its own: one the commit changes (an entry of the commit on
     its way, and the working tree's lookup does not end at the same entry) is
-    scanned, wherever the commit's links lead; one it does not change is the
-    machine's, read by the --user-checkout run. A candidate the commit changes into
-    anything but a directory fails closed, as the machine's run does: an explicit
-    FREEBUFF_APP_DB_DIR in any such state (not there, a link that leads nowhere, a
-    file, unreadable), a default one where something is there (a file, a link that
-    leads nowhere) or the lookup fails. SKIP when the commit changes no store.
+    scanned, wherever the commit's links lead; one it does not change is left to the
+    --user-checkout run only where that run's own scan lists it (the root it selects,
+    walked as it walks it), and is scanned here otherwise: that run may read another
+    root (the commit can make another default root the first directory, and
+    FREEBUFF_APP_DB_DIR or USERPROFILE can name another). A candidate the commit
+    changes into anything but a directory fails closed, as the machine's run does: an
+    explicit FREEBUFF_APP_DB_DIR in any such state (not there, a link that leads
+    nowhere, a file, unreadable), a default one where something is there (a file, a
+    link that leads nowhere) or the lookup fails. SKIP when no store is left to scan
+    here.
 
 Matching: stores are binary; each file is decoded latin-1 (1 char == 1 byte,
 lossless) so the audited str patterns from tools/check_secrets.py can be
@@ -168,19 +173,33 @@ def resolve_app_dir() -> Path | None:
 
 def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     """Every desktop-v2.* store under the app root (sorted, deterministic): what Path.rglob(STORE_GLOB) finds,
-    descending into directories, not into links to them. With `strict` (this check's own run), a directory below
-    the root that cannot be listed fails closed: Path.rglob() passes over it, and a store in it would go unscanned.
-    The watcher (tools/watch_app_db_secrets.py) calls it without."""
+    descending into directories, not into links to them. With `strict` (this check's own run), the walk is this
+    check's own: a directory below the root that cannot be listed, or an entry in it whose type cannot be told
+    (DirEntry.is_dir() fails), fails closed. Path.rglob() and os.walk() pass over both, taking the entry for a
+    file, and a store below it would go unscanned. The watcher (tools/watch_app_db_secrets.py) calls it without."""
     if not strict:
         return sorted(app_dir.rglob(STORE_GLOB))
-
-    def unlisted(e: OSError) -> None:
-        raise FailClosed(f"{e.filename} below the app root cannot be listed ({e.strerror or e}): a store in it would "
-                         "go unscanned") from e
-
     found: list[Path] = []
-    for top, dirs, files in os.walk(app_dir, onerror=unlisted):
-        found += [Path(top) / name for name in dirs + files if fnmatch.fnmatch(name, STORE_GLOB)]
+    todo = [app_dir]
+    while todo:
+        directory = todo.pop()
+        try:
+            with os.scandir(directory) as listed:
+                entries = list(listed)
+        except OSError as e:
+            raise FailClosed(f"{directory} below the app root cannot be listed ({e.strerror or e}): a store in it "
+                             "would go unscanned") from e
+        for entry in entries:
+            path = directory / entry.name
+            if fnmatch.fnmatch(entry.name, STORE_GLOB):
+                found.append(path)
+            try:
+                into = entry.is_dir(follow_symlinks=False)
+            except OSError as e:
+                raise FailClosed(f"{path} below the app root cannot be looked up ({e.strerror or e}): whether a "
+                                 "store is below it cannot be told") from e
+            if into:
+                todo.append(path)
     return sorted(found)
 
 
@@ -249,7 +268,8 @@ def parse_args(argv: list[str] | None = None):
                     help="scan the commit checked out in this directory: every store below each app "
                          "root the --user-checkout run considers, looked up as that checkout (default: "
                          "this directory) held it with this commit in it (links followed, wherever "
-                         "they lead); a store the commit does not change is left to that run")
+                         "they lead); a store the commit does not change is left to that run where "
+                         "that run's own scan reads it, and scanned here otherwise")
     args = ap.parse_args(argv)
     if args.committed_tree is not None and args.db_dir is not None:
         ap.error("--committed-tree reads the app roots a --user-checkout run considers")
@@ -290,14 +310,32 @@ def committed_app_dirs(tree: Path, checkout: Path) -> list[tuple[Path, "user_che
     return found
 
 
-def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "user_checkout.Location"]]) -> list[Path]:
-    """Every desktop-v2.* store below each of `app_dirs` as the stash-based hook's checkout held it
-    (user_checkout.files_below()), where its lookup ends (user_checkout.locate()), decided store by store: one
-    the commit changes (user_checkout.changes(): an entry of the commit on its way, and the working tree's lookup
-    does not end at the same entry) is scanned here, below a root the commit changes or not; one it does not
-    change is the --user-checkout run's. One the commit changes that cannot be read fails closed, as scan_store()
+def machine_stores() -> set[str]:
+    """The stores the --user-checkout run scans, by the names it reads them at: store_files() of the app root
+    resolve_app_dir() selects, in the environment adopt() leaves (the same as that run's), walked as that run
+    walks it. Empty where it selects none, and where its scan cannot be established (it fails closed: its root, or
+    a directory below it, cannot be read): then no store is taken as read by that run, and every store is scanned
+    here, while that run refuses the commit on its own. A failure never makes a store count as read."""
+    try:
+        app_dir = resolve_app_dir()
+        return set() if app_dir is None else {str(s) for s in store_files(app_dir, strict=True)}
+    except FailClosed:
+        return set()
+
+
+def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "user_checkout.Location"]],
+                     machine: set[str]) -> list[tuple[Path, bool, Path]]:
+    """(where to read it, whether the commit changes it, the app root it is below) for every desktop-v2.* store below each of `app_dirs` as
+    the stash-based hook's checkout held it (user_checkout.files_below()), where its lookup ends
+    (user_checkout.locate()), decided store by store. One the commit changes (user_checkout.changes(): an entry of
+    the commit on its way, and the working tree's lookup does not end at the same entry) is scanned here, below a
+    root the commit changes or not. One it does not change is left to the --user-checkout run only where that
+    run's own scan reads it: its name is among `machine` (machine_stores()), and the working tree's lookup of that
+    name ends where this one does. Otherwise it is scanned here too: that run reads another root (the commit makes
+    another default root the first directory, or FREEBUFF_APP_DB_DIR or USERPROFILE names another), and a store
+    neither run reads would go unscanned. One to scan here that cannot be read fails closed, as scan_store()
     does."""
-    stores: list[Path] = []
+    stores: list[tuple[Path, bool, Path]] = []
     for cand, _loc in app_dirs:
         try:
             names = user_checkout.files_below(cand, checkout, tree, STORE_GLOB)
@@ -305,13 +343,16 @@ def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "use
             raise FailClosed(f"{user_checkout.shown(cand, checkout)} in the commit cannot be listed ({e})") from e
         for name in names:
             loc = user_checkout.locate(name, checkout, tree)
-            if not user_checkout.changes(name, loc, checkout):
+            changed = user_checkout.changes(name, loc, checkout)
+            if not changed and str(name) in machine:
                 continue
             if loc.state != "present":
                 raise FailClosed(f"{user_checkout.shown(name, checkout)} in the commit is "
                                  f"{user_checkout.describe(loc)}: the store cannot be read")
-            if loc.path not in stores:
-                stores.append(loc.path)
+            if all(loc.path != path for path, _, _ in stores):
+                stores.append((loc.path, changed, cand))
+            elif changed:
+                stores = [(path, mine or path == loc.path, root) for path, mine, root in stores]
     return stores
 
 
@@ -326,24 +367,32 @@ def run_committed(args) -> int:
     except ValueError as e:
         raise FailClosed(str(e)) from e
     app_dirs = committed_app_dirs(tree, checkout)
-    stores = committed_stores(tree, checkout, app_dirs)
+    stores = committed_stores(tree, checkout, app_dirs, machine_stores())
     if not stores:
         print(f"app_db_secrets: SKIP — the commit in {tree} holds no {STORE_GLOB} store where this "
-              f"check reads ({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
+              f"check reads that the run on the user's checkout does not read "
+              f"({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
         return 0
     baseline = load_baseline(args.baseline)
-    new_hits = [(s, n, o, d) for s in stores for n, o, d in scan_store(s) if d not in baseline]
+    new_hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)
+                if d not in baseline]
     if new_hits and not args.update_baseline:
-        print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) in the commit in {tree} — "
+        print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
               "DO NOT COMMIT until triaged:")
-        for store, name, offset, digest in new_hits[:20]:
-            print(f"  {store}: {name} @0x{offset:x} sha256={digest[:16]}...")
+        for store, mine, _root, name, offset, digest in new_hits[:20]:
+            whose = "" if mine else " (not the commit's: the run on the user's checkout reads another app root)"
+            print(f"  {store}{whose}: {name} @0x{offset:x} sha256={digest[:16]}...")
         if len(new_hits) > 20:
             print(f"  ... and {len(new_hits) - 20} more")
-        print("  take the store out of the commit")
+        if any(mine for _s, mine, *_ in new_hits):
+            print("  take the store out of the commit")
+        for root in dict.fromkeys(root for _s, mine, root, *_ in new_hits if not mine):
+            print("  triage: remove the leak source; if the string is known/acceptable, run")
+            print(f"          python tools/check_app_db_secrets.py --db-dir {str(root)!r} --update-baseline "
+                  "--note \"...\"")
         return 1
     if args.update_baseline:
-        for _store, name, _offset, digest in new_hits:
+        for _store, _mine, _root, name, _offset, digest in new_hits:
             baseline[digest] = f"class={name}; {args.note}" if args.note else f"class={name}"
         save_baseline(args.baseline, baseline, args.note)
         print(f"app_db_secrets: baseline updated — {len(new_hits)} digest(s) recorded in {args.baseline}")
