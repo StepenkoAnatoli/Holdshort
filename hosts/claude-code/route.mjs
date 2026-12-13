@@ -1364,10 +1364,11 @@ function entryIs(path, fd) {
 }
 // a file this run wrote and holds open, whose path was found empty, when it was looked at or when its removal failed
 // with ENOENT or ENOTDIR: that shows only that nothing stood there then. Its descriptor tells whether the file still has
-// a name in any folder (its link count): with none, it is gone, and another process removed it; with one, another
-// process moved it, or a folder above it, and may have put it back, so it is not said to be gone (GPT review of #193,
-// round 24: R24-1; before, an empty path was taken to mean the file was gone, and a file whose folder was moved and put
-// back as it was removed was said to be gone while it stood without its ledger line)
+// a name in any folder (its link count): with none, it is gone, and another process removed it; with one, it still has
+// a directory entry, and it is not said to be gone (GPT review of #193, round 24: R24-1; before, an empty path was taken
+// to mean the file was gone, and a file whose folder was moved and put back as it was removed was said to be gone while
+// it stood without its ledger line). How it came to have that entry (its folder moved and put back, a second link made
+// and the first removed) is not known, and is not said (GPT review of #193, round 25: R25-2)
 function missing(name, fd, when) {
   let links;
   try {
@@ -1377,7 +1378,7 @@ function missing(name, fd, when) {
   }
   return links === 0
     ? { gone: true, text: `${name} is gone (another process removed it meanwhile)` }
-    : { gone: false, text: `${name} was not at its path ${when}, but still exists (another process moved it, or a folder above it, meanwhile)` };
+    : { gone: false, text: `${name} was not at its path ${when}, but still has a directory entry` };
 }
 function undoAppend(fd, path, created, original, line) {
   const base = original ?? Buffer.alloc(0);
@@ -1503,12 +1504,14 @@ function writeNew(name, path, text, unchanged) {
 // the old file as it was. The copy is held from its write (writeNew), and renamed, or removed after a failed rename,
 // only while its path names it (GPT review of #193, round 20: R20-1's class; before, the copy's path was renamed or
 // removed whatever stood there). A copy another process put at the path is left as it is, one it removed is gone; one
-// put there between that look and the rename or the removal is renamed or removed too (the lock's limit). After a
-// failed rename, a copy that no longer stands at its own path may have been renamed all the same, so the stats are looked
-// at through its descriptor before the message speaks of them (seventh break test of #193: R23-2), and the message says
-// what that look shows: only the copy this run wrote at the stats' path shows the rename took effect, and anything else
-// leaves it not known (GPT review of #193, round 24: R24-2). A path found empty is said to be gone only when the copy has
-// no name left (missing: R24-1)
+// put there between that look and the rename or the removal is renamed or removed too (the lock's limit). A rename that
+// reports a failure may have taken effect all the same, so after every failed rename the stats are looked at through the
+// copy's descriptor before the message speaks of them, and the message says what that look shows: the copy this run
+// wrote, another file, nothing, or a look that failed. They are never said to be as they were (seventh break test of
+// #193: R23-2; GPT review of #193, round 24: R24-2, and round 25: R25-1; before, a copy found at its own path again was
+// taken to show the rename had not taken effect, though another process could have moved it back from the stats' path).
+// A copy that no longer stands at its own path is left as it is; one that does is removed, as before. A path found empty
+// is said to be gone only when the copy has no name left (missing: R24-1)
 function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
@@ -1534,34 +1537,39 @@ function replaceWhole(path, text) {
     try {
       renameSync(tmp, path);
     } catch (e) {
+      const failed = `cannot replace ${name} (${e?.code ?? 'error'})`;
       const after = notOurs();
+      // the stats are looked at through the copy's descriptor after every failed rename, before the message speaks of
+      // them: the copy at its own path again does not show the rename did not take effect (GPT review of #193, round 25:
+      // R25-1; before, they were then said to be as they were). What the look finds is said, not which process put it
+      // there (R25-1: before, the copy found there was said to show the rename took effect)
+      let into;
+      let unseen = null;
+      try { into = entryIs(path, held); } catch (r) { unseen = r; }
       if (after !== null) {
-        // the copy no longer stands at its own path, so the rename may have taken effect though it reported a failure:
-        // the stats are looked at through the copy's descriptor before the message speaks of them (seventh break test
-        // of #193: R23-2, the sixth's H6; before, they were said to be as they were without a look)
-        let into;
-        try {
-          into = entryIs(path, held);
-        } catch (r) {
-          throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); whether the rename took effect all the same could not be checked (${r?.code ?? 'error'}), so ${name} and ${copy} are left as they are: check them before the next run`);
-        }
-        if (into === true) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); the rename took effect all the same: ${name} is the copy this run wrote`);
-        // another file, or none, at the stats' path does not show they are as they were: the rename may have taken
-        // effect and the stats then been removed or replaced (GPT review of #193, round 24: R24-2; before, "it is as it
-        // was")
+        // the copy no longer stands at its own path: it is left as it is (seventh break test of #193: R23-2, the sixth's
+        // H6; GPT review of #193, round 24: R24-2)
+        if (unseen !== null) throw new RouterError(4, `${failed}; whether the rename took effect all the same could not be checked (${unseen?.code ?? 'error'}), so ${name} and ${copy} are left as they are: check them before the next run`);
+        if (into === true) throw new RouterError(4, `${failed}, but ${name} is the copy this run wrote`);
         const seen = into === false ? `${name} is not the copy this run wrote` : `${name} was absent when it was looked at`;
-        throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}), and whether the rename took effect is not known: ${seen}, and ${after}: check them before the next run`);
+        throw new RouterError(4, `${failed}, and whether the rename took effect is not known: ${seen}, and ${after}: check them before the next run`);
       }
+      // the copy is this run's at its own path: it is removed, as before, and the message says what the look at the
+      // stats found (R25-1)
+      const seen = unseen !== null ? `whether ${name} is the copy this run wrote could not be checked (${unseen?.code ?? 'error'})`
+        : into === true ? `${name} is the copy this run wrote`
+          : into === false ? `${name} is not the copy this run wrote` : `${name} was absent when it was looked at`;
       try {
         unlinkSync(tmp);
       } catch (r) {
         // nothing stood at the copy's path: it is gone only if it has no name left; one put there since is another's
         // (seventh break test of #193: H2, as writeRecorded; GPT review of #193, round 24: R24-1)
-        if (!['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, but ${copy} could not be removed (${r?.code ?? 'error'}): remove it`);
+        if (!['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `${failed}; ${seen}, and ${copy} could not be removed (${r?.code ?? 'error'}): remove it, and check ${name} before the next run`);
         const m = missing(copy, held, `when it was to be removed (${r.code})`);
-        if (!m.gone) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, and ${m.text}: check it before the next run`);
+        throw new RouterError(4, m.gone ? `${failed}; ${seen}, and ${m.text}: check ${name} before the next run`
+          : `${failed}; ${seen}, and ${m.text}, so it was not removed: check them before the next run`);
       }
-      throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was`);
+      throw new RouterError(4, `${failed}; ${seen}, and ${copy} was removed again: check ${name} before the next run`);
     }
   } finally {
     shut(held);
