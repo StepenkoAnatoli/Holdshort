@@ -1941,6 +1941,21 @@ class BreakTestDa022c2(unittest.TestCase):
             (["--repo", REPO, "--api-root", "https://-bad-.example/x"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://[::g]/x"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://host/a b"], "--api-root"),
+            # GPT review of afc87aa: legacy numeric IPv4 forms, dot and empty
+            # path segments, a trailing-dot host, an over-long host name.
+            (["--repo", REPO, "--api-root", "https://1.2.3/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://012.1.1.1/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://123/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://999.1.1.1/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://0x7f.1/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://0x7f000001/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://api.github.com./"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://" + ".".join(["a" * 63] * 4) + "/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/../v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/%2E%2e/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/./api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host//api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3//"], "--api-root"),
             (["--repo", "owner/my repo", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner/name/extra", "--api-root", "http://127.0.0.1:9"], "--repo"),
@@ -1969,7 +1984,14 @@ class BreakTestDa022c2(unittest.TestCase):
                            ("alice_contoso/project", "https://api.github.com"),
                            ("o/r", "https://xn--bcher-kva.example/api/v3"),
                            ("o/r", "https://10.0.0.1:65535/caf%C3%A9/"),
-                           ("o/r", "http://[2001:db8::1]/api/v3")):
+                           ("o/r", "http://[2001:db8::1]/api/v3"),
+                           # GPT review of afc87aa: schemes are case-insensitive.
+                           ("o/r", "HTTPS://api.github.com"),
+                           ("o/r", "Http://127.0.0.1:9/"),
+                           ("o/r", "https://192.168.0.10/api/v3"),
+                           ("o/r", "https://1password.example/api/v3"),
+                           ("o/r", "https://host.example/a.b/..c/v3"),
+                           ("o/r", "https://" + ".".join(["a" * 63] * 3 + ["a" * 61]))):
             with self.subTest(repo=repo, root=root):
                 self.assertIsNone(sc.target_error(repo, root))
 
@@ -2006,8 +2028,37 @@ class BreakTestDa022c2(unittest.TestCase):
                            (10 ** 5000, "https://h"), ("o/r", None)):
             with self.subTest(repo=type(repo).__name__, root=type(root).__name__):
                 self.assertIsInstance(sc.target_error(repo, root), str)
-        message = sc.target_error("o/r", "https://user:s3cret@example.invalid")
-        self.assertNotIn("s3cret", message)
+
+    def test_a_rejected_value_is_never_echoed(self):
+        # GPT review of afc87aa, F2 and F4: a mistyped argument can hold a
+        # token, and a str subclass's repr can raise.
+        import contextlib
+        import os
+        from unittest import mock
+
+        class BadString(str):
+            def __repr__(self):
+                raise RuntimeError("repr")
+
+        for repo, root in (("o/r", "https://user:TEST_SECRET@example.invalid"),
+                           ("o/r", "https://example.invalid/api/v3?access_token=TEST_SECRET"),
+                           ("o/r", "https://example.invalid/api/v3#TEST_SECRET"),
+                           ("o/r", "TEST_SECRET"),
+                           ("ghp_TEST_SECRET", "https://api.github.com"),
+                           ("o/r TEST_SECRET", "https://api.github.com"),
+                           (BadString("TEST_SECRET"), "https://api.github.com"),
+                           ("o/r", BadString("TEST_SECRET"))):
+            with self.subTest(repo=str.__str__(repo), root=str.__str__(root)):
+                message = sc.target_error(repo, root)
+                self.assertIsInstance(message, str)
+                self.assertNotIn("TEST_SECRET", message)
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
+                        mock.patch.object(sc.urllib.request, "urlopen", side_effect=AssertionError), \
+                        contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = sc.main(["--run-id", "1", "--repo", str.__str__(repo), "--api-root", str.__str__(root)])
+                self.assertEqual(code, 2)
+                self.assertNotIn("TEST_SECRET", err.getvalue())
 
     def test_every_accepted_root_builds_a_request(self):
         # The contract the allowlist exists for: a root it accepts never makes
@@ -2016,7 +2067,7 @@ class BreakTestDa022c2(unittest.TestCase):
 
         for root in ("https://api.github.com", "https://ghe.example.com:8443/api/v3/",
                      "http://[::1]:9", "https://xn--bcher-kva.example/api/v3",
-                     "https://10.0.0.1:65535/caf%C3%A9/"):
+                     "https://10.0.0.1:65535/caf%C3%A9/", "HTTPS://api.github.com"):
             with self.subTest(root=root):
                 self.assertIsNone(sc.target_error(REPO, root))
                 request = urllib.request.Request(root.rstrip("/") + "/repos/o/r/commits/main")

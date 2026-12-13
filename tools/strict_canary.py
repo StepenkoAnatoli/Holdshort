@@ -287,54 +287,79 @@ def polling_error(poll_timeout, poll_interval) -> str | None:
 _REPO_RE = re.compile(r"[A-Za-z0-9_-]+/(?!\.\.?$)[A-Za-z0-9._-]+")
 
 
-#: --api-root, as an allowlist: http or https; a host that is an ASCII DNS name
-#: (IDNA names in their xn-- form), a dotted IPv4 address or a bracketed IPv6
-#: literal; an optional port; an optional path of RFC 3986 path characters or
-#: %XX escapes (GHES's /api/v3). Nothing else: no userinfo, query, fragment,
-#: whitespace or non-ASCII. Each piece that urllib or http.client would reject,
-#: re-encode or read differently was a way for a bad root to end as a traceback
-#: or as "GitHub unavailable" instead of exit 2.
+#: --api-root, as an allowlist: http or https (any letter case); a host that is
+#: an ASCII DNS name (IDNA names in their xn-- form, at most 253 characters, no
+#: trailing dot), a canonical dotted IPv4 address or a bracketed IPv6 literal;
+#: an optional port from 1 to 65535; an optional path of RFC 3986 path
+#: characters or %XX escapes (GHES's /api/v3), with no empty, "." or ".."
+#: segment (escaped or not) and at most one trailing '/'. Nothing else: no
+#: userinfo, query, fragment, whitespace or non-ASCII. Each piece that urllib,
+#: http.client, the resolver or a proxy would reject, re-encode or read
+#: differently was a way for a bad root to end as a traceback, as "GitHub
+#: unavailable", or at an address other than the one written, instead of exit 2.
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _API_ROOT_RE = re.compile(
-    r"https?://"
+    r"(?i:https?)://"
     r"(?P<host>\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|" + _LABEL + r"(?:\." + _LABEL + r")*)"
     r"(?::(?P<port>[0-9]{1,5}))?"
-    r"(?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)*"
+    r"(?P<path>(?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)*)"
 )
+#: A last host label that inet_aton (which getaddrinfo falls back to) reads as
+#: a number: decimal, octal or 0x hex. Such a host is an IPv4 address in some
+#: legacy form (1.2.3 is 1.2.0.3, 012.1.1.1 is 10.1.1.1, 123 is 0.0.0.123) and
+#: must be the canonical dotted quad. The same test as WHATWG's "ends in a number".
+_NUMERIC_LABEL_RE = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
+_DOT_SEGMENTS = frozenset({".", ".."})
 
 
-def _shown(value) -> str:
-    """How a bad argument is named in an error: a str by its repr, anything
-    else by its type only (its repr could raise, or be enormous)."""
-    return repr(value) if isinstance(value, str) else f"a {type(value).__name__}"
+def _host_ok(match) -> bool:
+    if match.group("ipv6") is not None:
+        try:
+            ipaddress.IPv6Address(match.group("ipv6"))
+        except ValueError:
+            return False
+        return True
+    host = match.group("host")
+    if _NUMERIC_LABEL_RE.fullmatch(host.rsplit(".", 1)[-1]):
+        try:
+            return str(ipaddress.IPv4Address(host)) == host
+        except ValueError:
+            return False
+    return len(host) <= 253
+
+
+def _path_ok(path: str) -> bool:
+    if path in ("", "/"):
+        return True
+    segments = path[1:].removesuffix("/").split("/")
+    return all(
+        segment and re.sub(r"%2[eE]", ".", segment) not in _DOT_SEGMENTS
+        for segment in segments
+    )
 
 
 def target_error(repo, api_root) -> str | None:
     """Why --repo or --api-root cannot name a GitHub API target, or None. Never
-    raises. Without this, an --api-root with no scheme raised ValueError from
-    urllib (a traceback, no verdict), and a --repo with a space or control
-    character raised http.client.InvalidURL, which as a transport failure was
-    retried four times and reported as GitHub unavailable (exit 3) — a fault of
-    the input, the same on every run."""
-    if not isinstance(repo, str) or not _REPO_RE.fullmatch(repo):
-        return f"--repo must be owner/name, got {_shown(repo)}"
-    match = _API_ROOT_RE.fullmatch(api_root) if isinstance(api_root, str) else None
-    ok = match is not None
-    if ok and match.group("ipv6") is not None:
-        try:
-            ipaddress.IPv6Address(match.group("ipv6"))
-        except ValueError:
-            ok = False
-    if ok and match.group("port") is not None:
-        ok = 1 <= int(match.group("port")) <= 65535
+    raises, and never echoes the rejected value: a mistyped argument can hold a
+    token (a user part, ?access_token=, a pasted secret), and the message goes
+    to the job log. Without this check, an --api-root with no scheme raised
+    ValueError from urllib (a traceback, no verdict), and a --repo with a space
+    or control character raised http.client.InvalidURL, which as a transport
+    failure was retried four times and reported as GitHub unavailable (exit 3)
+    — a fault of the input, the same on every run."""
+    if type(repo) is not str or not _REPO_RE.fullmatch(repo):
+        return ("--repo must be owner/name (an owner of letters, digits, '-' and '_'; "
+                "a name of letters, digits, '.', '-' and '_'); the value given is not shown")
+    match = _API_ROOT_RE.fullmatch(api_root) if type(api_root) is str else None
+    ok = (match is not None and _host_ok(match) and _path_ok(match.group("path"))
+          and (match.group("port") is None or 1 <= int(match.group("port")) <= 65535))
     if ok:
         return None
-    # A root with userinfo may carry a password: do not echo it.
-    shown = "(not shown: it has an '@')" if isinstance(api_root, str) and "@" in api_root else _shown(api_root)
     return (
-        "--api-root must be http(s)://host[:port][/path] with an ASCII host name "
-        "(xn-- for IDNA), an IPv4 address or a [IPv6] literal, a port from 1 to 65535, "
-        f"an ASCII path (%XX escapes allowed) and no user, query or fragment; got {shown}"
+        "--api-root must be http(s)://host[:port][/path]: an ASCII host name (xn-- for "
+        "IDNA, no trailing dot), a dotted IPv4 address or a [IPv6] literal; a port from 1 "
+        "to 65535; an ASCII path (%XX escapes allowed) with no empty, '.' or '..' "
+        "segment; no user, query or fragment. The value given is not shown"
     )
 
 
