@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+import stat
 import sys
 import urllib.parse
 from pathlib import Path
@@ -36,6 +37,15 @@ def check_store(path: Path) -> list[str]:
     findings: list[str] = []
     if not path.exists():
         return findings
+    # SQLite opens a store by its name and waits on a FIFO that has no writer, which hung the guard and
+    # the gate (break test of d8f143e): anything but a regular file fails here, unread. A FIFO put at
+    # the name between this look and SQLite's open still waits, as SQLite opens it by name.
+    try:
+        regular = stat.S_ISREG(path.stat().st_mode)
+    except OSError as e:
+        return [f"{path}: cannot be looked up ({e})"]
+    if not regular:
+        return [f"{path}: not a regular file, so not read"]
     try:
         # A URI of the path itself: SQLite reads `?` in a URI as the start of its query, `#` as its
         # fragment and `%` as an escape, so `file:{path}` for a path under `C#/` opened, and created

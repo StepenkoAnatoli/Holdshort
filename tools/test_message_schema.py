@@ -14,11 +14,14 @@ Invariants:
   T8. a healthy store passes the guard (exit 0).
   T9. (break test of d8f143e) a store whose path holds `#`, `%` or `?` is the store inspected,
       read-only: a bare table there fails the guard, and nothing is made beside it.
+  T10. (break test of d8f143e) a store that is not a regular file (a FIFO, which SQLite waited
+      on, or a directory) fails the guard, unread.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
 
 from contextlib import closing
+import os
 import sqlite3
 import subprocess
 import sys
@@ -176,6 +179,21 @@ class MessageSchema(unittest.TestCase):
                                  "nothing is made beside the store's directory")
                 self.assertEqual(sorted(p.name for p in where.iterdir()), ["bare.db", "m.db"],
                                  "no other file is made there")
+
+    def test_t10_a_store_that_is_no_regular_file_fails_unread(self):
+        # Break test of d8f143e: SQLite waited on a FIFO with no writer, and the guard, the gate and the
+        # commit with them; the guard is run with a timeout here, so a wait fails the test, not the suite.
+        with tempfile.TemporaryDirectory() as td:
+            kinds = {"a directory": Path(td) / "dir.db"}
+            kinds["a directory"].mkdir()
+            if hasattr(os, "mkfifo"):
+                kinds["a FIFO"] = Path(td) / "fifo.db"
+                os.mkfifo(kinds["a FIFO"])
+            for kind, path in kinds.items():
+                with self.subTest(kind=kind):
+                    r = self._guard(path)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"{path}: not a regular file, so not read", r.stdout)
 
 
 if __name__ == "__main__":
