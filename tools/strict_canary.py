@@ -1137,7 +1137,7 @@ class StrictCanary:
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
-            elif listed and self.pr_created_unnumbered and self._closed_pr_found():
+            elif listed and not ours and self.pr_created_unnumbered and self._closed_pr_found():
                 pass
             elif listed and self.pr_created_unnumbered:
                 # The create answered 2xx, so a pull request exists: not
@@ -1175,12 +1175,18 @@ class StrictCanary:
 
     def _closed_pr_found(self) -> bool:
         """After a 2xx create with no usable number and no open match: True if
-        exactly one closed pull request of this run is listed, so it needs no
-        closing. Anything else leaves the failure to the caller."""
+        exactly one pull request of this run is listed that itself says it is
+        closed, so it needs no closing. Anything else (none, several, or one
+        whose state is not "closed") leaves the failure to the caller. Only
+        called when the open listing had no match at all, so several open
+        matches are never overridden by a closed one."""
         owner = self.repo.split("/", 1)[0]
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
-        closed = self._this_runs_prs(pulls) if status == 200 else []
+        closed = [
+            pull for pull in (self._this_runs_prs(pulls) if status == 200 else [])
+            if _field(pull, "state") == "closed"
+        ]
         if len(closed) != 1:
             return False
         self.cleanup.append(f"PR #{closed[0]['number']} was created and is already closed")

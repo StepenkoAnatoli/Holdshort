@@ -2418,6 +2418,22 @@ class ReviewRound2f2b813(unittest.TestCase):
         self.assertIn("created (2xx) but not found", canary.failure)
         self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
 
+    def test_r14_f1_contradictory_closed_evidence_stays_a_cleanup_failure(self):
+        # GPT review of bbcac96, F1: two open matches are ambiguous, and a
+        # "closed" listing entry that says it is open is not proof of closing.
+        two_open = [{"number": 98, "state": "open", "base": {"ref": "main"}},
+                    {"number": 97, "state": "open", "base": {"ref": "main"}}]
+        closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
+        says_open = [{"number": 99, "state": "open", "base": {"ref": "main"}}]
+        no_state = [{"number": 99, "base": {"ref": "main"}}]
+        for open_listing, closed_listing in ((two_open, closed), ([], says_open), ([], no_state)):
+            with self.subTest(open=len(open_listing), closed=closed_listing[0].get("state")):
+                api, canary, code = self._created_then_cut(open_listing, closed_listing)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed, canary.cleanup)
+                self.assertNotIn("already closed", " ".join(canary.cleanup))
+                self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+
     def test_f3_a_created_pr_found_closed_is_not_a_cleanup_failure(self):
         closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
         api, canary, code = self._created_then_cut([], closed)
