@@ -434,74 +434,125 @@ def git_system_file(env: dict) -> str | None:
     return None
 
 
-def git_normalized(path: str) -> str:
+def git_normalized(path: str, windows: bool | None = None) -> str:
     """`path` as git_system_config() (config.c) leaves GIT_CONFIG_SYSTEM before git opens it: normalized in place by
-    normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, the POSIX build's (`/` the
-    only separator), on the bytes git is given (os.fsencode(), as the environment and every open() take the string), not
-    on characters. Git for Windows also takes `\\` as a separator and keeps a drive or UNC prefix (is_dir_sep(),
-    offset_1st_component()); this port does not. The hook runs on Windows too, under Git for Windows' bash, so a
-    GIT_CONFIG_SYSTEM spelled with either may be normalized there otherwise than git normalizes it; that has not been
-    run, as no CI job commits through the hook on Windows. Repeated separators and `.` components dropped, `x/..` taken
-    out, lexically; a trailing separator kept, and one left where the last component was `.` or `..` (`x/.` is `x/`, a
-    directory). "" where nothing is left (`.`, `x/..`): git opens no such file. Where the path climbs above its start
-    (`../x`, `a/../../b`, `/..`), git's normalization fails and git ignores that, opening what the copy left in its
-    buffer: the path itself, or a part of it already rewritten in place, byte by byte (`./x/../../b` is left as
-    `x/x/../../b`, and `./é/../../b` as `é/` and then the last byte of `é`'s two, `/../../b`). That is returned too, for
-    the filesystem to resolve as git's open does; os.fsdecode() keeps a byte that is no character (surrogateescape), so
-    the name opened is the bytes git opens."""
-    raw = os.fsencode(path)
+    normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, on the bytes git is
+    given, not on characters. Two builds, as git has them (`windows`: Git for Windows' where this runs on Windows):
+      * POSIX: `/` the only separator (is_dir_sep()), and a leading `/` the root (offset_1st_component()). The bytes
+        are os.fsencode()'s, as the environment and every open() take the string.
+      * Git for Windows (compat/win32/path-utils.[ch], v2.43.0.windows.1): `/` and `\\` both separators, each written
+        as `/`; the root (win32_offset_1st_component()) a drive prefix (`C:`, or any first character of up to four
+        UTF-8 bytes and `:`, win32_has_dos_drive_prefix()) and the separator after it if there is one, or, with no
+        drive prefix, a UNC root `//server/share/` (two leading separators and a server with no separator after it:
+        no root at all), or else one leading separator. The bytes are UTF-8, as Git for Windows takes its
+        environment. A value that is no Unicode text, or a result that is no UTF-8 (a character split where the
+        normalization fails), is refused (FailClosed): which file Git for Windows opens then is not modeled.
+    Repeated separators and `.` components dropped, `x/..` taken out, lexically; a trailing separator kept, and one left
+    where the last component was `.` or `..` (`x/.` is `x/`, a directory). "" where nothing is left (`.`, `x/..`): git
+    opens no such file. Where the path climbs above its root (`../x`, `a/../../b`, `/..`, `C:/..`), git's normalization
+    fails and git ignores that, opening what the copy left in its buffer: the path itself, or a part of it already
+    rewritten in place, byte by byte (`./x/../../b` is left as `x/x/../../b`, and `./é/../../b` as `é/` and then the
+    last byte of `é`'s two, `/../../b`). That is returned too, for the filesystem to resolve as git's open does;
+    os.fsdecode() keeps a byte that is no character (surrogateescape), so on POSIX the name opened is the bytes git
+    opens."""
+    if windows is None:
+        windows = sys.platform == "win32"
+    if windows:
+        try:
+            raw = path.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise FailClosed(f"GIT_CONFIG_SYSTEM={path!r} is no Unicode text: which file Git for Windows reads from "
+                             "it is not modeled") from e
+    else:
+        raw = os.fsencode(path)
     buf = bytearray(raw) + b"\0"
-    slash, dot, end = ord("/"), ord("."), 0
-    src = dst = 0
-    if buf[0] == slash:                     # offset_1st_component(): the root
-        dst = src = 1
+    slash, backslash, dot, end = ord("/"), ord("\\"), ord("."), 0
+    seps = (slash, backslash) if windows else (slash,)
+    src = dst = _first_component(buf, windows)
+    for i in range(src):                    # the root, copied in place: each separator in it written as '/'
+        if buf[i] in seps:
+            buf[i] = slash
     dst0 = dst
-    while buf[src] == slash:
+    while buf[src] in seps:
         src += 1
     while True:
         up = False
         if buf[src] == dot:
             if buf[src + 1] == end:         # (1) "." and ends: ignore it and end
                 src += 1
-            elif buf[src + 1] == slash:     # (2) "./": ignore it, eat the slashes and go on
+            elif buf[src + 1] in seps:      # (2) "./": ignore it, eat the separators and go on
                 src += 2
-                while buf[src] == slash:
+                while buf[src] in seps:
                     src += 1
                 continue
             elif buf[src + 1] == dot:
                 if buf[src + 2] == end:     # (3) ".." and ends: strip one and end
                     src += 2
                     up = True
-                elif buf[src + 2] == slash:  # (4) "../": strip one, eat the slashes and go on
+                elif buf[src + 2] in seps:  # (4) "../": strip one, eat the separators and go on
                     src += 3
-                    while buf[src] == slash:
+                    while buf[src] in seps:
                         src += 1
                     up = True
         if up:
             dst -= 1                        # to the trailing '/'
             if dst <= dst0:
-                return os.fsdecode(bytes(buf[:len(raw)]))   # failed: git opens what is in the buffer
+                return _git_named(bytes(buf[:len(raw)]), windows, path)   # failed: git opens what is in the buffer
             while dst0 < dst and buf[dst - 1] != slash:
                 dst -= 1
             continue
-        # copy up to the next '/', and eat all '/'
+        # copy up to the next separator, write it as '/', and eat all separators
         c = buf[src]
         src += 1
-        while c != end and c != slash:
+        while c != end and c not in seps:
             buf[dst] = c
             dst += 1
             c = buf[src]
             src += 1
-        if c == slash:
+        if c in seps:
             buf[dst] = slash
             dst += 1
-            while c == slash:
+            while c in seps:
                 c = buf[src]
                 src += 1
             src -= 1
         else:
             break
-    return os.fsdecode(bytes(buf[:dst]))
+    return _git_named(bytes(buf[:dst]), windows, path)
+
+
+def _first_component(buf: bytearray, windows: bool) -> int:
+    """offset_1st_component() of the NUL-ended `buf`: the length of its root (git_normalized())."""
+    slash, backslash, colon = ord("/"), ord("\\"), ord(":")
+    if not windows:
+        return 1 if buf[0] == slash else 0
+    seps = (slash, backslash)
+    if not buf[0] & 0x80:                   # win32_has_dos_drive_prefix()
+        pos = 2 if buf[0] and buf[1] == colon else 0
+    else:
+        i = 1
+        while i < 4 and buf[i] & 0x80:      # skip the first UTF-8 character
+            i += 1
+        pos = i + 1 if buf[i] == colon else 0
+    if not pos and buf[0] in seps and buf[1] in seps:   # a UNC path
+        server_end = next((i for i in range(2, len(buf) - 1) if buf[i] in seps), None)   # strpbrk(pos + 2, "\\/")
+        if server_end is None:
+            return 0                        # malformed: no root
+        pos = server_end + 1
+        while buf[pos] and buf[pos] not in seps:
+            pos += 1
+    return pos + (1 if buf[pos] in seps else 0)
+
+
+def _git_named(name: bytes, windows: bool, path: str) -> str:
+    """The name git_normalized() leaves, as a string: os.fsdecode()'s on POSIX; on Windows, UTF-8, or refused."""
+    if not windows:
+        return os.fsdecode(name)
+    try:
+        return name.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise FailClosed(f"GIT_CONFIG_SYSTEM={path!r} normalizes, as Git for Windows normalizes it, to a name that is no "
+                         f"UTF-8 ({name!r}): which file Git for Windows opens then is not modeled") from e
 
 
 def builtin_system_config(env: dict) -> str | None:

@@ -135,6 +135,14 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        include of an unreadable file, are refused, as git dies there (the system file was
        passed), GIT_CONFIG_SYSTEM's and the one git is built with alike. Each compared with
        git's own outcome; the same files readable are read.
+  C39. (GPT review of 7133cc0, R20-F2) git_normalized() ports Git for Windows' build too: `\\` a
+       separator, a drive prefix (any first character) or a UNC root the root, each separator
+       written `/`; on every platform, against values worked by hand from its source. A value
+       that is no Unicode text, or that leaves a name that is no UTF-8, is refused there.
+  C40. (GPT review of 7133cc0, R20-F2) on Windows, git_normalized() against Git for Windows'
+       own answer, as C35 on POSIX: the name git gives where it cannot read the file, and the
+       file git reads where the port names one in the case's directory (run by the Windows
+       CI job; skipped elsewhere).
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -147,6 +155,7 @@ from __future__ import annotations
 import errno
 import importlib.util
 import json
+import ntpath
 import os
 import re
 import subprocess
@@ -1795,6 +1804,110 @@ class CredentialHygiene(unittest.TestCase):
             finally:
                 secret.chmod(0o644)
                 locked.chmod(0o755)
+
+    # C39 ------------------------------------------------------------------
+    def test_c39_git_for_windows_normalizes_as_its_own_build_does(self):
+        """GPT review of 7133cc0, R20-F2: git_normalized() ported the POSIX build of normalize_path_copy() alone, while
+        the hook runs on Windows too, where Git for Windows also takes `\\` for a separator and a drive or UNC
+        prefix for the root (compat/win32/path-utils.c, v2.43.0.windows.1): a GIT_CONFIG_SYSTEM spelled so was
+        normalized otherwise than git normalizes it, and another file was read than git reads. Each value is
+        checked against what that code leaves, worked by hand from it, on every platform; C40 checks git itself on
+        Windows. A value that is no Unicode text, or whose result is no UTF-8, is refused there."""
+        worked = {
+            "C:\\x\\..\\y": "C:/y",                          # the drive root kept, `\\` a separator
+            "C:/a//b/./c/": "C:/a/b/c/",
+            "C:..\\x": "C:..\\x",                              # a drive with no separator: `..` climbs above it
+            "C:\\..": "C:/..",                                 # climbing above the root: the root already rewritten
+            "C:": "C:",
+            "C:\\": "C:/",
+            "\u00e9:\\x\\..": "\u00e9:/",                       # any first character is a drive letter
+            "\\\\srv\\share\\a\\..\\b": "//srv/share/b",          # a UNC root: server and share
+            "\\\\srv\\share": "//srv/share",
+            "//srv/sh/../x": "//srv/sh/../x",                 # nothing climbs above the share
+            "\\\\srv": "srv",                                 # a server with no separator after it: no root
+            "\\x\\..\\y": "/y",                               # one leading separator: the root
+            "a\\b\\..\\..\\..\\c": "a/b/..\\..\\..\\c",           # failed: what the buffer holds, `\\` left in it
+            "x/./y\\z/../w": "x/y/w",
+            "x\\\\y\\.\\": "x/y/",
+            "x\\..": "",
+        }
+        for raw, want in worked.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(cch.git_normalized(raw, windows=True), want)
+        self.assertEqual(cch.git_normalized("x/./y\\z/../w", windows=False), "x/w", "POSIX: `\\` is no separator")
+        self.assertEqual(cch.git_normalized("C:\\x\\..\\y", windows=False), "C:\\x\\..\\y")
+        for raw in ("./\u00e9/../../b", "x\udcff"):
+            with self.subTest(refused=raw), self.assertRaises(cch.FailClosed):
+                cch.git_normalized(raw, windows=True)
+        self.assertEqual(cch.git_normalized("./\u00e9/../../b", windows=False).encode("utf-8", "surrogateescape"),
+                         b"\xc3\xa9/\xa9/../../b", "POSIX keeps the bytes git opens")
+
+    # C40 ------------------------------------------------------------------
+    @unittest.skipUnless(sys.platform == "win32", "Git for Windows' own answer: the Windows CI job runs it")
+    def test_c40_git_normalized_is_git_for_windows_own_normalization(self):
+        """GPT review of 7133cc0, R20-F2: C35 on Windows. For each value, relative and absolute (the case's directory
+        in front, with `\\` and with `/`), rooted and with a drive: the name Git for Windows gives where it cannot
+        read the system file, and, where the port names a file in the case's directory (Windows takes `..` by name,
+        so where is ntpath.normpath()'s), the file git reads, named as it is (--show-origin -z). No value names
+        another server (UNC) or a file outside the case's directory that could be there."""
+        rel = ["x\\.", "x\\..", ".", "..", "..\\c40", "a\\..\\..\\b", ".\\x\\..\\..\\b", "x\\\\y", "a\\\\b\\.\\",
+               "x\\.\\y\\..\\z\\", "x/..\\y", "x\\../y/.", "..\\..\\x\\y", "a\\b\\..\\..\\..\\c", "a/b\\c/../..\\..",
+               ".\\.", "a\\.\\..\\b", "\u00e9\\..\\x", "\u65e5\u672c\\x\\..\\y", "x/../../y/./z", "..x", ".x\\y", "a\\b\\",
+               "a/b/../c", "x\\..\\\\y", "d\\..\\..\\d\\x", "./x/../../b", "a/./../b", "x//y", "a/b/c/../../..",
+               "a/b/c/../../../..", "\u00e9/./\u65e5\u672c/", "./\u00e9/../x", "./\u00e9/../../b"]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            drive = ntpath.splitdrive(str(tmp))[0]
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "LC_ALL": "C",
+                   **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}}
+
+            def git_reads(cwd, raw):
+                done = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
+                                      cwd=cwd, capture_output=True, timeout=60, env={**env, "GIT_CONFIG_SYSTEM": raw})
+                return done.returncode, done.stdout, done.stderr.replace(b"\r\n", b"\n")
+
+            qualified = compared = refusals = 0
+            for n, value in enumerate(rel, 1):
+                root = tmp / f"case-{n}"
+                cwd = root / "a" / "b" / "c" / "d"
+                cwd.mkdir(parents=True)
+                spellings = [value, f"{cwd}\\{value}", f"{cwd}/{value}"]
+                if n == 1:      # rooted and drive forms, each naming nothing that could be there
+                    spellings += [f"\\c40-{tmp.name}\\..\\c40-{tmp.name}-2", f"/c40-{tmp.name}/./x",
+                                  f"{drive}\\c40-{tmp.name}\\..\\c40-{tmp.name}-3", f"{drive}/..\\c40-{tmp.name}",
+                                  f"{drive}c40-x\\..\\y", f"{drive}..\\c40-{tmp.name}"]
+                for raw in spellings:
+                    with self.subTest(raw=raw):
+                        try:
+                            port = cch.git_normalized(raw).encode("utf-8")
+                        except cch.FailClosed:
+                            refusals += 1     # a result that is no UTF-8: refused, not compared
+                            continue
+                        code, out, err = git_reads(cwd, raw)
+                        named = (re.search(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", err, re.S)
+                                 or re.match(rb"warning: unable to access '(.*?)': [^\n]*\n", err))
+                        self.assertEqual(code, 128, out)
+                        self.assertIsNotNone(named, err)
+                        self.assertEqual(cch.git_shown(port), named.group(1))
+                        name = port.decode("utf-8")
+                        last = re.split(r"[\\/]", name)[-1]
+                        where = ntpath.normpath(ntpath.join(str(cwd), name)) if name else ""
+                        if (not name or last in ("", ".", "..")
+                                or not where.lower().startswith(str(root).lower() + "\\")):
+                            continue
+                        qualified += 1
+                        os.makedirs(ntpath.dirname(where), exist_ok=True)
+                        with open(where, "wb") as f:
+                            f.write(b"[c40]\n\tk = v\n")
+                        code, out, err = git_reads(cwd, raw)
+                        self.assertEqual((code, out), (0, b"file:" + port + b"\0c40.k\nv\0"), err)
+                        os.unlink(where)
+                        compared += 1
+            self.assertEqual(compared, qualified, "git read every file made")
+            # 64 spellings name a file in their case's directory; one (`./é/../../b`, relative) leaves a name that is
+            # no UTF-8 and is refused (both counted with the port and ntpath on Linux, and asserted, so that a narrower
+            # qualification cannot pass with fewer files read)
+            self.assertEqual((qualified, refusals), (64, 1), "the cases that name a file, and the one refused")
 
 
 if __name__ == "__main__":
