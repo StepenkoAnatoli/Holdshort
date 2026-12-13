@@ -2961,23 +2961,9 @@ def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
         return _bindings(tree, c.name, whole=True) == [c]
     if e.value.id != "self":  # Class.NAME: the name the class statement binds, bound nowhere else (GPT on 660c1df,
         return s.value.value if e.value.id == cls.name and bound_once(cls) else None  # F5: a local C shadowed it)
-    node = getattr(e, "fm_parent", None)  # self: the first parameter of the method it is read in, never rebound
-    while isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) or not isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, type(None))):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            if isinstance(getattr(node, "fm_parent", None), ast.ClassDef):
-                break  # the method
-            a = node.args
-            if any(x.arg == "self" for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x):
-                return None  # a nested function's own self
-        node = getattr(node, "fm_parent", None)
-    if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and isinstance(getattr(node, "fm_parent", None), ast.ClassDef)
-            and node.args.args and node.args.args[0].arg == "self" and not node.args.posonlyargs):
+    node = _self_method(e.value, lambda n: getattr(n, "fm_parent", None))  # self: its method's instance, the
+    if node is None:  # method undecorated and self bound by nothing else in it (GPT on 5a84be7, F4)
         return None
-    if any(isinstance(n, ast.Name) and n.id == "self" and isinstance(n.ctx, (ast.Store, ast.Del))
-           for n in ast.walk(node)):
-        return None  # self rebound in the method
     node = node.fm_parent
     seen = set()
     while node is not None and node.name not in seen:  # the method's class, or one of its bases in the file, each

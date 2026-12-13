@@ -3324,6 +3324,31 @@ class D:
     KEPT = "pass"
 
 
+class E:
+    STATIC = "pass"
+
+    @staticmethod
+    def emit(self):
+        Path("child.py").write_text(self.STATIC)  # EXPECT
+
+    @classmethod
+    def emit_class(self):
+        Path("child.py").write_text(self.STATIC)  # EXPECT
+
+    def emit_rebound(self):
+        try:
+            raise ValueError
+        except ValueError as self:
+            Path("child.py").write_text(self.STATIC)  # EXPECT
+
+    def emit_kept(self):
+        Path("child.py").write_text(self.STATIC)
+
+    @unittest.skipIf(False, "never skipped")
+    def emit_skipped(self):
+        Path("child.py").write_text(self.STATIC)
+
+
 def through_a_parameter(C):
     Path("p.py").write_text(C.SCRIPT)  # EXPECT
 
@@ -3349,6 +3374,13 @@ class T(unittest.TestCase):
         Path("child.py").write_text(self.CHILD)
         Path("d.py").write_text(D.KEPT)
         subprocess.run([sys.executable, "child.py"])
+
+    def test_gpt_r35_a_static_method(self):
+        E.emit(SimpleNamespace(STATIC="print(1)"))
+        E.emit_class()
+        E().emit_rebound()
+        E().emit_kept()
+        E().emit_skipped()
 
 
 class U(T):
