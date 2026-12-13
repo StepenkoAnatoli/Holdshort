@@ -6392,9 +6392,6 @@ class GroupIdReuse(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
-        import contextlib
-        import select
-        import host_execution as he
         own_pid_view()  # it finds the launcher's children in /proc by this runner's pids
         # prerequisites, each shown at run time: a pid namespace, and the pidfd calls this test makes, made on the
         # processes it makes them on (GPT's sixty-seventh review: they were asked of an ordinary child of this runner,
@@ -6407,11 +6404,132 @@ class GroupIdReuse(unittest.TestCase):
             self.no_pid_namespace("this Python has no pidfds")
         self.need_unshare()
         self.need_namespace(CASE_NS, self.no_pid_namespace)
+        self.b4_namespace_ends(CASE_NS)
+
+    @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
+    def test_b4b_linux_b4_fails_where_the_refused_process_cannot_be_observed(self):
+        """B4's refusal path, isolated (GPT's sixty-ninth review, F3): B4's namespace outlives its killed launcher (no
+        --kill-child: a cleanup that fails), B4's pidfd_open of the namespace's pid 1 is refused, and that process's
+        /proc/<pid>/stat cannot be read from then on (EACCES). Nothing shows that the namespace ended, so B4 must fail,
+        with that read's error; on the round-69 head it skipped here, as if the namespace had ended. The stand-ins are
+        this test's own, given to B4's run (b4_namespace_ends), and each is shown used: the refused open once, of the
+        process B4's scan identified, and the unreadable read at least once. The namespace left running is then shown
+        running and ended here, through its pid 1, by the identity B4's scan kept (its start time)."""
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            self.no_pid_namespace("this Python has no pidfds")
+        own_pid_view()  # B4 finds the launcher's children in /proc by this runner's pids
+        prefix = ("unshare", "-rpf", "--mount-proc")  # without --kill-child: the namespace outlives its launcher
+        self.need_unshare()
+        self.need_namespace(prefix, self.no_pid_namespace)
+        refused: list[int] = []
+        unread: list[int] = []
+        identity: dict[int, str] = {}
+
+        def refuse(pid: int, flags: int = 0) -> int:
+            refused.append(pid)
+            raise PermissionError(errno.EPERM, "pidfd_open refused (B4b's stand-in for a sandbox)")
+
+        def read_stat(pid: int) -> str:
+            if pid in refused:
+                unread.append(pid)
+                raise PermissionError(errno.EACCES, "Permission denied (B4b's stand-in)", f"/proc/{pid}/stat")
+            return Path(f"/proc/{pid}/stat").read_text()
+
+        left_running = []
+        try:
+            try:
+                self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity)
+                outcome: object = "B4 passed"
+            except unittest.SkipTest as e:
+                outcome = f"B4 skipped: {e}"
+            except AssertionError as e:
+                outcome = e
+            self.assertIsInstance(outcome, AssertionError, f"B4 should have failed: {outcome}")
+            self.assertIn("cannot be established", str(outcome))
+            self.assertIn("Permission denied (B4b's stand-in)", str(outcome))
+            self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
+            self.assertIn(refused[0], identity, f"B4's scan did not identify the process it opened: {identity}")
+            self.assertTrue(unread, "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
+        finally:  # the namespace's pid 1, left running by the killed launcher: shown running, by the start time B4's
+            for pid in set(refused):  # scan kept, then ended (its descendant ends with it)
+                start = identity.get(pid)
+                if start is not None and self.b4b_end(pid, start):
+                    left_running.append(pid)
+        self.assertEqual(left_running, refused, "the namespace B4 could not observe had ended by itself: nothing here "
+                                                "shows that B4's failure was needed")
+
+    def b4b_end(self, pid: int, start: str) -> bool:
+        """Whether process PID still ran as the process B4's scan identified (its start time START, not a zombie); if it
+        did, it is killed (through its pidfd, or, where this runner's pidfd_open is refused, by its pid right after the
+        same check: it is the namespace's pid 1, which sleeps until killed) and shown gone within 10 s."""
+        def now() -> list[str] | None:
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+
+        def same(fields: list[str] | None) -> bool:
+            return fields is not None and fields[0] != "Z" and fields[19] == start
+
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            fd = None
+        try:
+            if not same(now()):
+                return False
+            if fd is not None:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        deadline = time.monotonic() + 10
+        while same(now()):
+            if time.monotonic() > deadline:
+                self.fail(f"the namespace's pid 1 ({pid}) left running here outlived its SIGKILL")
+            time.sleep(0.05)
+        return True
+
+    def b4_namespace_ends(self, prefix: tuple[str, ...], pidfd_open=None, read_stat=None,
+                          seen: dict | None = None) -> None:
+        """B4's run: a namespace made with PREFIX, whose pid 1 starts a descendant and hangs, as a stuck case would; its
+        launcher is killed, and the namespace must end with it. PIDFD_OPEN and READ_STAT (os.pidfd_open, and a read of
+        /proc/<pid>/stat) are this test's calls, given here by B4b; SEEN, if given, receives what the scan identified
+        (pid: start time)."""
+        import contextlib
+        import select
+        import host_execution as he
+        pidfd_open = pidfd_open or os.pidfd_open
+        read_stat = read_stat or (lambda pid: Path(f"/proc/{pid}/stat").read_text())
+        identity: dict[int, str] = seen if seen is not None else {}  # each process the scan identified: its start time
         # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
         code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
 
         class Refused(Exception):
             """A pidfd call of this test's, on the namespace's own processes, refused here: (why, the pid it named)."""
+
+        class Unobservable(Exception):
+            """/proc/<pid>/stat could not be read, other than as gone, or did not parse: whether it runs is unknown."""
+
+        def observe(pid: int) -> tuple[str, int, str] | None:
+            """/proc/<pid>/stat's (state, parent, start time), from one read; None only where its entry is shown gone
+            (ENOENT; ESRCH, for a process that ended during the read). Any other error, and a stat that does not
+            parse, raise Unobservable: never taken for an end (GPT's sixty-ninth review, F3: they were read as gone)."""
+            try:
+                text = read_stat(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+            except OSError as e:
+                raise Unobservable(f"/proc/{pid}/stat could not be read: {e!r}") from e
+            try:
+                fields = text.rsplit(")", 1)[1].split()
+                return fields[0], int(fields[1]), fields[19]
+            except (IndexError, ValueError) as e:
+                raise Unobservable(f"/proc/{pid}/stat does not parse: {text!r}") from e
 
         def end_by_pidfd(fd: int) -> None:
             ended = select.poll()  # a pidfd is readable once its process has ended: nothing is sent then
@@ -6435,7 +6553,7 @@ class GroupIdReuse(unittest.TestCase):
         # reverse order, each one even if a step after it raised, and every error raised stays visible (chained):
         # each pidfd is signalled, then closed; then the launcher is killed, waited for (bounded) and its pipe closed.
         with contextlib.ExitStack() as cleanup:
-            launcher = subprocess.Popen([*CASE_NS, sys.executable, "-c", code], stdout=subprocess.PIPE)
+            launcher = subprocess.Popen([*prefix, sys.executable, "-c", code], stdout=subprocess.PIPE)
             cleanup.callback(launcher.stdout.close)
             cleanup.callback(launcher.wait, timeout=30)
             cleanup.callback(end_launcher, launcher)
@@ -6457,27 +6575,43 @@ class GroupIdReuse(unittest.TestCase):
 
             def child_of(parent: int, parent_fd: int | None) -> int:
                 """A pidfd for the one child of `parent`, shown to be its child while `parent` is unreaped: the scan
-                proposes the pid, the pidfd binds it, and the parent link is read again after the open."""
+                proposes the pid, with its start time, from one read, kept before the open (its identity: GPT's
+                sixty-ninth review, F3); the pidfd binds it; the parent link and the start time are read again after
+                the open. An entry the scan cannot read is not proposed, and then no child is found: a failure."""
                 for name in os.listdir("/proc"):
-                    if name.isdigit() and (he._proc_stat(int(name)) or ("?", -1))[1] == parent:
-                        try:
-                            fd = os.pidfd_open(int(name))
-                        except ProcessLookupError:
-                            continue  # gone already
-                        except OSError as e:  # refused here: an identified unmet prerequisite (above)
-                            if e.errno is None:
-                                raise
-                            raise Refused(f"pidfd_open of a process of the namespace was refused here: "
-                                          f"{os.strerror(e.errno)}", int(name)) from e
-                        try:
-                            unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
-                            if (he._proc_stat(int(name)) or ("?", -1))[1] == parent and unreaped:
-                                cleanup.callback(os.close, fd)  # from here on the ExitStack closes it
-                                return fd
-                        except BaseException:
-                            os.close(fd)
+                    if not name.isdigit():
+                        continue
+                    pid = int(name)
+                    try:
+                        found = observe(pid)
+                    except Unobservable:
+                        continue
+                    if found is None or found[1] != parent:
+                        continue
+                    identity[pid] = found[2]
+                    try:
+                        fd = pidfd_open(pid)
+                    except ProcessLookupError:
+                        continue  # gone already
+                    except OSError as e:  # refused here: an identified unmet prerequisite (above)
+                        if e.errno is None:
                             raise
+                        raise Refused(f"pidfd_open of a process of the namespace was refused here: "
+                                      f"{os.strerror(e.errno)}", pid) from e
+                    try:
+                        unreaped = launcher.poll() is None if parent_fd is None else he._unreaped(parent_fd)
+                        try:
+                            after = observe(pid)
+                        except Unobservable as unknown:
+                            self.fail(f"the child {pid} of {parent} could not be shown its child after its open: "
+                                      f"{unknown}")
+                        if after is not None and after[1:] == (parent, found[2]) and unreaped:
+                            cleanup.callback(os.close, fd)  # from here on the ExitStack closes it
+                            return fd
+                    except BaseException:
                         os.close(fd)
+                        raise
+                    os.close(fd)
                 self.fail(f"no child of {parent} found")
 
             def hold(fd: int) -> None:
@@ -6500,13 +6634,6 @@ class GroupIdReuse(unittest.TestCase):
                         gone.add(fd)
                         ended.unregister(fd)  # an ended pidfd stays readable: polled again, it would spin
                 return gone
-
-            def stat_of(pid: int) -> tuple[str, str] | None:  # /proc/<pid>/stat's (state, start time), or None (gone)
-                try:
-                    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                    return fields[0], fields[19]
-                except (OSError, IndexError):
-                    return None
 
             try:
                 deadline = time.monotonic() + 10
@@ -6533,14 +6660,23 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertTrue(he._unreaped(held[0]), "production's _unreaped() did not find the namespace's live pid 1")
                 hold(child_of(ns_init, held[0]))
             except Refused as e:  # the namespace is shown ended with its launcher before the skip: through the pidfds
-                why, pid = e.args  # held, and the process the refused call named by its /proc entry: gone, a zombie,
-                # or its pid another process's (another start time)
-                first = stat_of(pid)
+                why, pid = e.args  # held, and the process the refused call named, by the identity the scan kept for it
+                # before its open: its /proc entry shown gone (ENOENT, ESRCH), a zombie, or another start time (its pid
+                # another process's). A read that shows none of these, an error or a stat that does not parse,
+                # establishes nothing, and the test fails with it (GPT's sixty-ninth review, F3: it was taken for an
+                # end, before and after the launcher's kill, and the test skipped while the namespace ran)
+                start = identity.get(pid)
+                if start is None:
+                    self.fail(f"{why}, and process {pid} was not one the scan identified")
                 gone = ended_after_launcher()
                 deadline = time.monotonic() + 10
-                while first is not None:
-                    now = stat_of(pid)
-                    if now is None or now[0] == "Z" or now[1] != first[1]:
+                while True:
+                    try:
+                        now = observe(pid)
+                    except Unobservable as unknown:
+                        self.fail(f"{why}, and whether process {pid} of the namespace ended cannot be established: "
+                                  f"{unknown}")
+                    if now is None or now[0] == "Z" or now[2] != start:
                         break
                     if time.monotonic() > deadline:
                         self.fail(f"{why}, and process {pid} of the namespace outlived its killed launcher")
