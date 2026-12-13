@@ -3500,6 +3500,24 @@ class T(unittest.TestCase):
         with mock.patch.object(builtins, "__import__", importer):  # site fx/import act
             pass
 
+    def test_gpt_r35_installed_then_called_directly(self):
+        real = builtins.__import__
+
+        def direct(name, globals_=None, locals_=None, fromlist=(), level=0):
+            return real(name, globals_, locals_, fromlist, level)  # EXPECT
+        with mock.patch.object(builtins, "__import__", direct):  # site fx/direct act
+            pass
+        direct(self.module)
+
+    def test_gpt_r35_a_forwarded_list_changed_in_place(self):
+        real = builtins.__import__
+
+        def appending(name, globals_=None, locals_=None, fromlist=(), level=0):
+            fromlist.append("x")
+            return real(name, globals_, locals_, fromlist, level)  # EXPECT
+        with mock.patch.object(builtins, "__import__", appending):  # site fx/appending act
+            pass
+
     def test_gpt_the_same_name_elsewhere(self):
         real = builtins.__import__
 

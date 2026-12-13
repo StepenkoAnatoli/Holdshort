@@ -1621,6 +1621,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                                     "inventory accepts only vars(<a module-level class>) iterated for its keys (the "
                                     "coordinator's direction on 76088b5; GPT on 76088b5, F3, F5)"))
     import_replacements = {}  # id of the def a patch installs in place of an import function -> what it replaces
+    installs = set()  # ids of the names that install one
     for n in ast.walk(tree):  # by binding, never by its name (GPT on 660c1df, F7)
         if (isinstance(n, ast.Call) and names.resolve(n.func) in PATCH_API and len(n.args) >= 3
                 and isinstance(n.args[2], ast.Name) and isinstance(n.args[1], ast.Constant)
@@ -1629,6 +1630,12 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             target = names.resolve(n.args[0])
             if len(bound) == 1 and isinstance(bound[0], ast.FunctionDef) and target:
                 import_replacements[id(bound[0])] = f"{target}.{n.args[1].value}"
+                installs.add(id(n.args[2]))
+    for n in ast.walk(tree):  # every use of an exempt def is its installation: called directly, or passed anywhere
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in installs:  # else, it is judged
+            bound = names.chain_bindings(n, n.id)  # as any other function (GPT on 5a84be7, F6)
+            if len(bound) == 1 and id(bound[0]) in import_replacements:
+                del import_replacements[id(bound[0])]
     for node in ast.walk(tree):  # an import names the module it returns (GPT on ccac7d5, F1; on 4298e71, F1)
         at[0] = node
         meaning = names.resolve(node.func) if isinstance(node, ast.Call) else None
@@ -2786,8 +2793,9 @@ def _reach(tree: ast.AST, names: Names):
 
 def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, parents: dict[int, ast.AST]) -> bool:
     """call is fn's forwarding to the function it replaces: <real>(<fn's positional parameters, in order>), no
-    keyword, <real> a name bound once, by a plain assignment, to target (builtins.__import__ ...), and no parameter
-    of fn rebound in it (GPT on 660c1df, F7)."""
+    keyword, <real> a name bound once, by a plain assignment, to target (builtins.__import__ ...), no parameter of fn
+    rebound in it (GPT on 660c1df, F7), and no parameter's contents changed in place (_changed_in_place: GPT on
+    5a84be7, F6)."""
     a = fn.args
     params = [x.arg for x in a.posonlyargs + a.args]
     if a.vararg or a.kwonlyargs or a.kwarg or call.keywords:
@@ -2797,11 +2805,39 @@ def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, pa
     if any(isinstance(n, ast.Name) and n.id in params and isinstance(n.ctx, (ast.Store, ast.Del))
            for n in ast.walk(fn)):
         return False
+    if _changed_in_place(fn, params, call, names):
+        return False
     if not isinstance(call.func, ast.Name):
         return False
     bound = names.chain_bindings(call.func, call.func.id)
     stmt = parents.get(id(bound[0])) if len(bound) == 1 else None
     return isinstance(stmt, ast.Assign) and stmt.targets == [bound[0]] and names.resolve(stmt.value) == target
+
+
+MUTATING = frozenset({"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "popitem",
+                      "sort", "reverse", "add", "discard", "__setitem__", "__delitem__", "__iadd__", "__ior__"})
+
+
+def _changed_in_place(fn: ast.AST, params: list[str], forward: ast.Call, names: Names) -> bool:
+    """A parameter of fn may have its contents changed before it is forwarded (GPT on 5a84be7, F6): a subscript or
+    attribute of it stored or deleted (fromlist[0] = ..., p.x = ...), a mutating method called on it
+    (fromlist.append(...)), or it passed to any call but the forwarding itself and the readers that cannot change it
+    (len, sorted, isinstance ...). Reading it (a comparison, (globals_ or {}).get(...)) changes nothing."""
+    def holds(e):
+        return any(isinstance(x, ast.Name) and x.id in params for x in ast.walk(e))
+    for n in ast.walk(fn):
+        if isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.ctx, (ast.Store, ast.Del)) and holds(n.value):
+            return True
+        if isinstance(n, ast.Call) and n is not forward:
+            if isinstance(n.func, ast.Attribute) and n.func.attr in MUTATING and holds(n.func.value):
+                return True
+            if (names.resolve(n.func) or "") in NAMESPACE_READERS | {"isinstance", "type"}:
+                continue
+            if any(isinstance(a.value if isinstance(a, ast.Starred) else a, ast.Name) and
+                   (a.value if isinstance(a, ast.Starred) else a).id in params
+                   for a in n.args + [k.value for k in n.keywords]):
+                return True
+    return False
 
 
 def _substituted(call: ast.Call, parents: dict[int, ast.AST], lines: list[str], rel: str | None) -> bool:
