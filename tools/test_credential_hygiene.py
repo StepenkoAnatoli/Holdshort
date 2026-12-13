@@ -43,7 +43,9 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        entry are committed-credential findings (exit 1) whatever helper is configured, and
        nothing about the machine is judged (a legacy folder in the real home does not count).
        git runs to find the config files git reads; without it the run fails CLOSED. It takes
-       no other surface but --user-checkout, and only an absolute directory.
+       no other surface but --user-checkout, and only an absolute directory. (break test of
+       d8f143e) no baseline entry covers a credential the commit holds, its `commit:` subject
+       included, and --update-baseline records none.
   C23. --user-checkout DIR audits DIR as the home, with git config read as git reads it in
        DIR (its local config) and relative paths in the environment taken from DIR, while
        the check runs elsewhere; only an absolute directory is accepted.
@@ -674,6 +676,21 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("committed-credential: commit:store-file:github.com", found.stdout)
             self.assertIn("committed-credential: commit:plaintext-file:router-key-file", found.stdout)
             self.assertNotIn(FAKE_PAT, found.stdout + found.stderr)
+            # break test of d8f143e: no baseline entry covers a credential the commit holds, not even one naming
+            # its `commit:` subject (under the hook the baseline is the commit's own, so one added beside the
+            # credential passed it), and --update-baseline records none and leaves the baseline as it was
+            held = json.dumps({"entries": {"commit:store-file:github.com": "class=committed-credential",
+                                           "commit:plaintext-file:router-key-file": "class=committed-credential"}})
+            (tmp / "baseline.json").write_text(held, encoding="utf-8")
+            covered = committed(tmp, tree, env)
+            self.assertEqual(covered.returncode, 1, covered.stdout + covered.stderr)
+            self.assertIn("committed-credential: commit:store-file:github.com", covered.stdout)
+            self.assertIn("committed-credential: commit:plaintext-file:router-key-file", covered.stdout)
+            (tmp / "baseline.json").unlink()
+            recorded = committed(tmp, tree, env, "--update-baseline", "--note", "triaged")
+            self.assertEqual(recorded.returncode, 1, recorded.stdout + recorded.stderr)
+            self.assertFalse((tmp / "baseline.json").exists(), "--update-baseline wrote no baseline")
+            self.assertEqual(committed(tmp, tree, env).returncode, 1, "the next run still finds both")
 
             (tree / ".secrets" / "smart-router").mkdir()
             legacy = committed(tmp, tree, env)

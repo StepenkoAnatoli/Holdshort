@@ -41,7 +41,9 @@ Classes (each a real observed state on this machine, 2026-10-12):
   * committed-credential — a credential the commit itself holds where this check reads
     (--committed-tree below): a .git-credentials line, an inline hosts.yml oauth_token, or
     a .secrets/holdshort entry. Its subject starts `commit:`, so a baseline entry triaging
-    the machine's own copy never silences one in the repository.
+    the machine's own copy never silences one in the repository, and no baseline entry
+    covers one at all: --update-baseline records none, as the baseline the hook's gate reads
+    is the commit's own.
 
 Surfaces and resolution (each overridable for tests, matching the app_db precedent):
   * OS store: `cmdkey /list` on Windows. On other platforms the surface does not exist
@@ -111,7 +113,8 @@ check cannot prompt for or emit a credential).
 Exit codes (stop-the-line, matching check_secrets.py / check_app_db_secrets.py):
   0  clean, or every finding is already in the baseline (triaged)
   1  NEW finding(s) — refuse the commit; clean the store, or record the subject in the
-     baseline after triage: `--update-baseline --note "<why this one is known>"`
+     baseline after triage: `--update-baseline --note "<why this one is known>"` (not a
+     committed-credential: no baseline entry covers one, so take it out of the commit)
   2  fail-closed — a surface could not be read or parsed, or the baseline is malformed;
      an unreadable hosts.yml could be hiding an orphan, so it is never "clean". Also while
      the pre-rename custody folder <home>/.secrets/smart-router exists (ADR-0003), with or
@@ -1328,7 +1331,8 @@ def parse_args(argv: list[str] | None = None):
                     help="audit the commit checked out in this directory: every location the "
                          "--user-checkout run reads, looked up as that checkout (default: this "
                          "directory) held it with this commit in it (links followed, wherever they "
-                         "lead); a location the commit does not change is left to that run")
+                         "lead); a location the commit does not change is left to that run. No "
+                         "baseline entry covers a credential the commit holds")
     args = ap.parse_args(argv)
     if args.committed_tree is not None and any(
             v is not None for v in (args.store_listing, args.gh_config_dir, args.credentials_file,
@@ -1371,7 +1375,11 @@ def inspect(store_path: Path | None = None, gh_config_override: Path | None = No
 
 
 def run_committed(args) -> int:
-    """--committed-tree: the findings of committed_findings(), judged against the baseline."""
+    """--committed-tree: the findings of committed_findings(), each one new whatever the baseline holds. Every one is
+    the commit's (a `commit:` subject): a baseline entry triages the machine's own copy of a credential, never one the
+    commit would put in the repository, so none silences one and --update-baseline records none, as
+    check_app_db_secrets.py does for a store the commit holds. Under the hook the baseline read here is the commit's
+    own, and an entry it added beside the credential passed it."""
     tree = args.committed_tree
     checkout = args.user_checkout if args.user_checkout is not None else tree
     if not tree.is_absolute() or not tree.is_dir():
@@ -1382,24 +1390,20 @@ def run_committed(args) -> int:
         raise FailClosed(str(e)) from e
     findings, read = committed_findings(tree, checkout)
     baseline = load_baseline(args.baseline)
-    new = [f for f in findings if f.subject not in baseline]
-    known = [f for f in findings if f.subject in baseline]
-    if args.update_baseline:
-        for f in new:
-            baseline[f.subject] = f"class={f.cls}; {args.note}" if args.note else f"class={f.cls}"
-        save_baseline(args.baseline, baseline, args.note)
-        print(f"credential_hygiene: baseline updated — {len(new)} entry(ies) recorded in "
-              f"{args.baseline}")
-        return 0
-    if new:
-        print(f"credential_hygiene: {len(new)} NEW finding(s) in the committed tree {tree} — "
+    if findings:
+        print(f"credential_hygiene: {len(findings)} NEW finding(s) in the committed tree {tree} — "
               "DO NOT COMMIT until triaged:")
-        for f in new:
+        for f in findings:
             for line in f.render():
                 print(line)
+        print("  take each out of the commit (a baseline entry does not cover a credential the commit holds)")
         return 1
-    print(f"credential_hygiene: committed tree {tree} clean (0 new findings; {len(known)} "
-          f"baselined; read: {', '.join(read) or 'nothing the commit holds where this check reads'})")
+    if args.update_baseline:
+        save_baseline(args.baseline, baseline, args.note)
+        print(f"credential_hygiene: baseline updated — 0 entry(ies) recorded in {args.baseline}")
+        return 0
+    print(f"credential_hygiene: committed tree {tree} clean (0 findings; "
+          f"read: {', '.join(read) or 'nothing the commit holds where this check reads'})")
     return 0
 
 
