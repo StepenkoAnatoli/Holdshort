@@ -63,11 +63,14 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     with (CI, and a run by hand).
   * --user-checkout DIR: the user's checkout, as the stash-based pre-commit hook ran this check
     there. DIR is the home (HOME; USERPROFILE still wins where it is set), relative paths in
-    USERPROFILE, APPDATA, XDG_CONFIG_HOME, GH_CONFIG_DIR, GIT_CONFIG_GLOBAL and
-    GIT_CONFIG_SYSTEM are taken from DIR, and git config is read as git reads it in DIR
-    (`git -C DIR config`): its local config, and an includeIf "onbranch:" or "gitdir:", apply
-    as to the user's own git. The check itself still runs where it was started: its own files,
-    the programs PATH finds, Python's setup (tools/user_checkout.py).
+    USERPROFILE, APPDATA, XDG_CONFIG_HOME, GH_CONFIG_DIR and GIT_CONFIG_GLOBAL are taken from
+    DIR (joined as strings: a trailing slash or a last `.` stays), and git config is read as git
+    reads it in DIR (`git -C DIR config`): its local config, and an includeIf "onbranch:" or
+    "gitdir:", apply as to the user's own git. GIT_CONFIG_SYSTEM is left as it is: git normalizes
+    it before it takes a relative one from DIR (`sub/..` names no file; taken from DIR first, it
+    would name DIR), and every git this check starts there runs in DIR. The check itself still
+    runs where it was started: its own files, the programs PATH finds, Python's setup
+    (tools/user_checkout.py).
   * --committed-tree DIR [--user-checkout CHECKOUT]: the commit, in DIR, a checkout of the
     staged tree (the stash-based hook's HOME held the staged tree too). Every location the
     --user-checkout run reads (resolved exactly as it resolves them, CHECKOUT defaulting to
@@ -138,10 +141,14 @@ SECRETS_DIR_NAME = ".secrets/holdshort"
 # ADR-0003: the custody folder's name before the rename. A machine that still has it has not
 # migrated, and its keys would sit outside this check, so its presence fails closed. Never read.
 LEGACY_SECRETS_DIR_NAME = ".secrets/smart-router"
-# With --user-checkout, relative paths in these are taken from the checkout, as when this
-# check ran there (git itself also runs there, `git -C`).
+# The variables that move a place this check reads (user_checkout.readings() also reads each
+# place without them). With --user-checkout, relative paths in all but GIT_CONFIG_SYSTEM are taken
+# from the checkout, as when this check ran there (ADOPTED_FROM_CHECKOUT). GIT_CONFIG_SYSTEM is
+# git's own to resolve: git normalizes it first (git_normalized()), then takes a relative result
+# from its working directory, the checkout (`git -C`); committed_git_config() does the same.
 RELATIVE_FROM_CHECKOUT = ("USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", GH_CONFIG_ENV,
                           "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
+ADOPTED_FROM_CHECKOUT = tuple(n for n in RELATIVE_FROM_CHECKOUT if n != "GIT_CONFIG_SYSTEM")
 
 # Helpers that read from a store this check can see. Matching is by the family name a
 # helper is written as (`manager`, a path to git-credential-manager, `!`-commands, ...).
@@ -396,7 +403,7 @@ def git_config_files(env: dict) -> list[str]:
     (git_bool()); then GIT_CONFIG_GLOBAL wherever it is set (set and empty: no global file at all), or else the XDG
     file ($XDG_CONFIG_HOME, or <home>/.config, then git/config) and <home>/.gitconfig. Each is the string git
     reads: a trailing slash, or a last `.`, requires a directory there (user_checkout.locate()), where pathlib
-    would drop it."""
+    would drop it. A relative one is git's working directory's, the checkout's (committed_git_config())."""
     files: list[str] = []
     nosystem = "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])
     if env.get("GIT_CONFIG_SYSTEM") and not nosystem and git_normalized(env["GIT_CONFIG_SYSTEM"]):
@@ -416,20 +423,68 @@ def git_config_files(env: dict) -> list[str]:
 
 
 def git_normalized(path: str) -> str:
-    """`path` as git's normalize_path_copy() (path.c) leaves GIT_CONFIG_SYSTEM: `.` components and repeated
-    separators dropped and `x/..` taken out, as os.path.normpath() does, with a trailing separator kept, and kept
-    where the last component was `.` or `..` (`x/.` is `x/`, a directory). "" where nothing is left (`.`, `x/..`):
-    git opens no such file."""
-    out = os.path.normpath(path)
-    if out == ".":
-        return ""
-    last = path.replace(os.altsep, os.sep) if os.altsep else path
-    if last.rsplit(os.sep, 1)[-1] in ("", ".", "..") and not out.endswith(os.sep):
-        out += os.sep
-    return out
+    """`path` as git_system_config() (config.c) leaves GIT_CONFIG_SYSTEM before git opens it: normalized in place by
+    normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, the POSIX build's
+    (`/` the only separator; the hook runs only there). Repeated separators and `.` components dropped, `x/..`
+    taken out, lexically; a trailing separator kept, and one left where the last component was `.` or `..` (`x/.`
+    is `x/`, a directory). "" where nothing is left (`.`, `x/..`): git opens no such file. Where the path climbs
+    above its start (`../x`, `a/../../b`, `/..`), git's normalization fails and git ignores that, opening what the
+    copy left in the buffer: the path itself, or a part of it already rewritten in place (`./x/../../b` is left as
+    `x/x/../../b`). That is returned too, for the filesystem to resolve as git's open does."""
+    buf = list(path) + ["\0"]
+    src = dst = 0
+    if buf[0] == "/":                       # offset_1st_component(): the root
+        dst = src = 1
+    dst0 = dst
+    while buf[src] == "/":
+        src += 1
+    while True:
+        up = False
+        if buf[src] == ".":
+            if buf[src + 1] == "\0":         # (1) "." and ends: ignore it and end
+                src += 1
+            elif buf[src + 1] == "/":       # (2) "./": ignore it, eat the slashes and go on
+                src += 2
+                while buf[src] == "/":
+                    src += 1
+                continue
+            elif buf[src + 1] == ".":
+                if buf[src + 2] == "\0":     # (3) ".." and ends: strip one and end
+                    src += 2
+                    up = True
+                elif buf[src + 2] == "/":   # (4) "../": strip one, eat the slashes and go on
+                    src += 3
+                    while buf[src] == "/":
+                        src += 1
+                    up = True
+        if up:
+            dst -= 1                        # to the trailing '/'
+            if dst <= dst0:
+                return "".join(buf[:len(path)])     # failed: git opens what is in the buffer
+            while dst0 < dst and buf[dst - 1] != "/":
+                dst -= 1
+            continue
+        # copy up to the next '/', and eat all '/'
+        c = buf[src]
+        src += 1
+        while c != "\0" and c != "/":
+            buf[dst] = c
+            dst += 1
+            c = buf[src]
+            src += 1
+        if c == "/":
+            buf[dst] = "/"
+            dst += 1
+            while c == "/":
+                c = buf[src]
+                src += 1
+            src -= 1
+        else:
+            break
+    return "".join(buf[:dst])
 
 
-def builtin_system_config(env: dict) -> Path | None:
+def builtin_system_config(env: dict) -> str | None:
     """Where git reads the system config file it is built with ($(prefix)/etc/gitconfig) from `env`: its path, as
     git names it, whether anything is there or not and whatever it holds, so that the commit's view looks it up
     as well (a link from it into the checkout leads to what the commit holds there). None only where git reads no
@@ -439,7 +494,8 @@ def builtin_system_config(env: dict) -> Path | None:
     it (_system_config_listed()); a file there with no entries is named by `git var GIT_CONFIG_SYSTEM`
     (_system_config_var(): git 2.42 and later). Any other answer fails closed: a file there that git cannot read
     (unreadable, malformed, a directory), an answer this check does not recognize, a file an older git cannot
-    name. Only a path is kept for the next call; a failure is asked again."""
+    name. Only a path is kept for the next call, as git names it (a string: nothing dropped from it); a failure
+    is asked again."""
     if env.get("GIT_CONFIG_SYSTEM") is not None or (
             "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])):
         return None
@@ -453,12 +509,12 @@ def builtin_system_config(env: dict) -> Path | None:
         elif proc.returncode == 0:
             path = _system_config_var(quiet)
         else:
-            unread = UNREAD_CONFIG.match(proc.stderr)
+            unread = UNREAD_CONFIG.match(proc.stderr) if proc.returncode == 128 else None
             if unread is None or not _not_there(os.fsdecode(unread.group(1))):
                 raise FailClosed(f"git cannot list its system config file (exit {proc.returncode}): "
                                  f"{decode(proc.stderr)[:200]}")
             path = os.fsdecode(unread.group(1))
-        _BUILTIN_SYSTEM.append(Path(path))
+        _BUILTIN_SYSTEM.append(path)
     return _BUILTIN_SYSTEM[0]
 
 
@@ -471,10 +527,12 @@ def _ask_git(args: list[str], env: dict) -> subprocess.CompletedProcess:
 
 def _system_config_listed(out: bytes) -> str:
     """The file `git config --system --list --show-origin --no-includes -z` names as the origin of every entry it
-    printed (`file:<path>` NUL `<key>` LF `<value>` NUL, for each). Anything else fails closed."""
+    printed (`file:<path>` NUL `<key>` [LF `<value>`] NUL, for each, the key as git prints one: LISTED_KEY).
+    Anything else fails closed."""
     fields = out.split(b"\0")
     origins, entries = fields[0:-1:2], fields[1:-1:2]
-    if (fields[-1] or len(origins) != len(entries) or not all(entries) or len(set(origins)) != 1
+    if (fields[-1] or len(origins) != len(entries) or len(set(origins)) != 1
+            or not all(LISTED_KEY.fullmatch(entry.partition(b"\n")[0]) for entry in entries)
             or not origins[0].startswith(b"file:") or origins[0] == b"file:"):
         raise FailClosed(f"git config --system --list printed what this check does not recognize: "
                          f"{decode(out)[:200]!r}")
@@ -513,8 +571,13 @@ def _not_there(path: str) -> bool:
     return False
 
 
-_BUILTIN_SYSTEM: list[Path] = []    # the path is fixed when git is built: a path is kept
-# git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno())
+# A key as `git config --list` prints one (config.c get_base_var(), get_value()): the section, lowercased (letters,
+# digits, `-`, and `.` of the old `[section.sub]` form); a subsection, as written (anything but LF and NUL); the
+# name, lowercased, a letter then letters, digits and `-`.
+LISTED_KEY = re.compile(rb"[a-z0-9.-]+(?:\.[^\n\0]*)?\.[a-z][a-z0-9-]*")
+_BUILTIN_SYSTEM: list[str] = []     # the path is fixed when git is built: a path is kept
+# git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno(),
+# exit 128)
 UNREAD_CONFIG = re.compile(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", re.S)
 
 
@@ -911,13 +974,15 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     done: set[tuple[str, str | None, bool, int]] = set()
 
     def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool) -> None:
-        where = Path(name) if os.path.isabs(name) else checkout / name
-        if (str(where), home, via is not None, depth) in done:
+        # the name as git reads it, the lookup's and the visit's identity: a trailing slash or a last `.` requires a
+        # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown
+        raw = user_checkout.raw_path(name, checkout)
+        where = Path(raw)
+        if (raw, home, via is not None, depth) in done:
             return
-        done.add((str(where), home, via is not None, depth))
-        # the name as git reads it: a trailing slash or a last `.` requires a directory (Path drops both)
-        loc = user_checkout.locate(name if os.path.isabs(name) else os.path.join(checkout, name), checkout, tree)
-        judged = via is not None or user_checkout.changes(where, loc, checkout)
+        done.add((raw, home, via is not None, depth))
+        loc = user_checkout.locate(raw, checkout, tree)
+        judged = via is not None or user_checkout.changes(raw, loc, checkout)
         label = user_checkout.shown(where, checkout)
         if loc.holder == "commit":
             label += " in the commit"
@@ -970,7 +1035,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         home = genv.get("HOME")
         roots = git_config_files(genv)
         system = builtin_system_config(genv)
-        roots += [str(system)] if system is not None else []
+        roots += [system] if system is not None else []
         for name in roots:
             visit(name, home, 0, None, True)
         for name in repository:
@@ -1186,7 +1251,7 @@ def run_committed(args) -> int:
     if not tree.is_absolute() or not tree.is_dir():
         raise FailClosed(f"--committed-tree {str(tree)!r} is not an absolute path to a directory")
     try:
-        user_checkout.adopt(checkout, RELATIVE_FROM_CHECKOUT)
+        user_checkout.adopt(checkout, ADOPTED_FROM_CHECKOUT)
     except ValueError as e:
         raise FailClosed(str(e)) from e
     findings, read = committed_findings(tree, checkout)
@@ -1218,7 +1283,7 @@ def run(args) -> int:
             return run_committed(args)
         if args.user_checkout is not None:
             try:
-                user_checkout.adopt(args.user_checkout, RELATIVE_FROM_CHECKOUT)
+                user_checkout.adopt(args.user_checkout, ADOPTED_FROM_CHECKOUT)
             except ValueError as e:
                 raise FailClosed(str(e)) from e
         (entries, store_desc, store_available, hosts, hosts_desc,

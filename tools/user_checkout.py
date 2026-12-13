@@ -52,6 +52,8 @@ from pathlib import Path
 def adopt(checkout: Path, relative_from_checkout: tuple[str, ...]) -> None:
     """HOME=checkout, and each relative path among `relative_from_checkout` taken from it,
     as when the check ran in that checkout. An empty or unset variable is left as it is.
+    The value is joined as a string (raw_path()), so a trailing slash or a last `.` stays: the
+    filesystem takes either to require a directory, where pathlib would drop it.
     Raises ValueError, changing nothing, unless `checkout` is an absolute path to a directory."""
     checkout = Path(checkout)
     if not checkout.is_absolute() or not checkout.is_dir():
@@ -60,7 +62,14 @@ def adopt(checkout: Path, relative_from_checkout: tuple[str, ...]) -> None:
     for name in relative_from_checkout:
         value = os.environ.get(name)
         if value and not os.path.isabs(value):
-            os.environ[name] = str(checkout / value)
+            os.environ[name] = raw_path(value, checkout)
+
+
+def raw_path(location: str | os.PathLike, checkout: Path) -> str:
+    """`location` as the string the filesystem is given, a relative one taken from `checkout` by joining the
+    strings: no component dropped, a trailing slash or a last `.` kept (each requires a directory there)."""
+    raw = os.fspath(location)
+    return raw if os.path.isabs(raw) else os.path.join(os.fspath(checkout), raw)
 
 
 def readings(moving: tuple[str, ...]) -> list[dict]:
@@ -239,8 +248,8 @@ def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:
     (_same_entry()). Where the working tree's lookup fails, or ends elsewhere, the commit changes it."""
     if not loc.used_commit:
         return False
-    location = Path(location) if Path(location).is_absolute() else Path(checkout) / location
-    return not (loc.state == "present" and loc.holder != "commit" and _same_entry(loc.path, location))
+    return not (loc.state == "present" and loc.holder != "commit"
+                and _same_entry(loc.path, raw_path(location, checkout)))
 
 
 def committed(location: str | os.PathLike, checkout: Path, tree: Path) -> Location | None:
@@ -255,9 +264,8 @@ def same_place(location: str | os.PathLike, loc: Location, checkout: Path, tree:
     """Whether the working tree's lookup of `location` succeeds and ends at the entry locate()'s `loc` names (the
     checkout's own directory, for one inside it), as _same_entry() decides: a directory there is the one the run
     on the user's checkout lists."""
-    location = Path(location) if Path(location).is_absolute() else Path(checkout) / location
     place = Path(checkout).joinpath(*loc.below) if loc.below is not None else loc.path
-    return _same_entry(place, location)
+    return _same_entry(place, raw_path(location, checkout))
 
 
 def _own_dir(checkout: Path, below: tuple[str, ...]) -> bool:

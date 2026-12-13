@@ -1058,13 +1058,17 @@ class HomeChecks(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("user_checkout", TOOLS / "user_checkout.py")
         uc = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(uc)
-        given = {"HOME": "/caller-home", "A": os.path.join("rel", "x"), "B": str(self.tmp), "C": ""}
+        # GPT review of a0790ed, F2: joined as strings, so a trailing slash or a last `.` stays (Path drops both, and
+        # the filesystem takes either to require a directory)
+        given = {"HOME": "/caller-home", "A": os.path.join("rel", "x"), "B": str(self.tmp), "C": "",
+                 "E": "rel/x/", "F": "rel/x/.", "G": "./rel//x", "H": "../up/x/"}
         with mock.patch.dict(os.environ, given):
             os.environ.pop("D", None)
-            uc.adopt(self.user, ("A", "B", "C", "D"))
-            self.assertEqual({k: os.environ.get(k) for k in ("HOME", "A", "B", "C", "D")},
+            uc.adopt(self.user, ("A", "B", "C", "D", "E", "F", "G", "H"))
+            self.assertEqual({k: os.environ.get(k) for k in ("HOME", "A", "B", "C", "D", "E", "F", "G", "H")},
                              {"HOME": str(self.user), "A": str(self.user / "rel" / "x"), "B": str(self.tmp),
-                              "C": "", "D": None})
+                              "C": "", "D": None, "E": f"{self.user}/rel/x/", "F": f"{self.user}/rel/x/.",
+                              "G": f"{self.user}/./rel//x", "H": f"{self.user}/../up/x/"})
         (self.tmp / "a-file").write_text("", encoding="utf-8")
         for bad in (Path("relative"), self.tmp / "missing", self.tmp / "a-file"):
             with self.subTest(checkout=str(bad)), mock.patch.dict(os.environ, given):
