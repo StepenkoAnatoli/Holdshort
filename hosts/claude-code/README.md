@@ -133,10 +133,15 @@ adapter opens for writing is created exclusively, so it is no file that stood an
 read while the lock is held (`rate`'s `ledger-sha256` and `usage-sha256`, a decision's `policy-sha256`) is of the bytes
 that read took, never of a second read. A request, an Outcome or a usage reading named on the command line is read
 before the lock is taken, as given (a pipe, as from `<(...)`, is read whole).
-The file is then read back through the descriptor, and is called restored only when it is byte for byte what
-it held and the path still names it, or, for a file this run created, when nothing stands at the path; only then is the
-decision or Outcome file written with that line removed again, so no file stands without its ledger line and the same
-command can run again (if the removal fails too, the message names the file to remove). It is removed only while its path
+The file is then read back through the descriptor, and the append is taken as undone only when the file read back byte
+for byte as it held and its path then named it, or, for a file this run created, when nothing stood at the path when it
+was looked at; only then is the decision or Outcome file written with that line removed again, so that no file stands
+without its ledger line and the same command can run again (if the removal fails too, the message says what was found,
+and the lead removes the file only on finding it still this run's and no whole ledger line recording it). The message
+says what the read-back and the look showed when they were made, and asks for the ledger (or `usage.jsonl`) to be
+checked before the next run: another process may write the line back to the same file after them, and the run cannot
+tell. Only where nothing was written (what comes before the append failed, or the file was not what the run read) does
+the message say nothing is recorded. It is removed only while its path
 names the file this run wrote, held open until then: one another process removed meanwhile is said to be gone, and one
 it put at the path is left as it is, and the message says so; a file put at the path between that look and the removal
 is removed too (`node:fs` has no remove-only-if-it-is-this-one, as for the lock below). When the whole line was written
@@ -193,7 +198,9 @@ wrote is said to be without the file this run wrote only where that file has no 
 write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
-write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before
+write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. An entry at its
+path that is not the file this run wrote is said not to have been that file when it was looked at, not to have replaced
+it: a link put there may still lead to it. The look is made once, before
 the ledger line is appended: a file removed or replaced after it is recorded all the same, as after any later change to
 the trace (a later dispatch refuses a decision file that is missing, and a later decide one that does not parse). The copy of `qualification-stats.json` is held open from its
 write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
