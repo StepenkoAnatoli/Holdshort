@@ -55,6 +55,7 @@ import builtins
 import concurrent.futures
 import contextlib
 import functools
+import hashlib
 import inspect
 import io
 import json
@@ -3743,6 +3744,9 @@ def _audit_where(frame):
     inside = []
     while frame is not None:
         code = frame.f_code
+        if code is _audit_execute_child.__code__:  # the hook's own wrapper of a child's start: no frame of its own
+            frame = frame.f_back
+            continue
         c, what = _audit_class(code.co_filename)
         if c != "stdlib":
             return c, code.co_filename, frame.f_lineno, inside, frame
@@ -3756,6 +3760,9 @@ def _audit_caller(frame) -> list | None:
     the standard library's: who called a test's function ("repo": the code under test ran a replacement)."""
     frame = frame.f_back if frame is not None else None
     while frame is not None:
+        if frame.f_code is _audit_execute_child.__code__:
+            frame = frame.f_back
+            continue
         c, rel = _audit_class(frame.f_code.co_filename)
         if c != "stdlib":
             return [c, rel if c == "test" else frame.f_code.co_filename, frame.f_lineno]
@@ -3805,7 +3812,9 @@ def _audit_event(event, args):
     c, filename, line, inside, at_frame = _audit_where(frame)
     if event == "subprocess.Popen" and c not in ("test", "code"):
         _audit_record({"event": event, "kind": "elsewhere", "class": c, "argv": _audit_argv(args[1]),
-                       "unhooked": _audit_unhooked(args[3])})
+                       "executable": os.fsdecode(args[0]) if args[0] is not None else None, "python": sys.executable,
+                       "unhooked": _audit_unhooked(args[3]), "spawn": _AUDIT["spawning"].get(threading.get_ident()),
+                       "script_sha": _script_sha(_audit_argv(args[1]))})
         return  # a launch by the code under test, or the tool: recorded only to tell which children run the hook
     if c not in ("test", "code"):
         return  # the standard library or this tool alone, or the code under test: not the test's effect
@@ -3866,6 +3875,7 @@ def _audit_event(event, args):
                 rec["executable"] = os.fsdecode(args[0]) if args[0] is not None else None
                 rec["unhooked"] = _audit_unhooked(args[3])
                 rec["python"] = sys.executable
+                rec["spawn"] = _AUDIT["spawning"].get(threading.get_ident())
             else:
                 rec["argv"] = [repr(a)[:200] for a in args[:2]]
         elif kind == "exec":
@@ -3911,11 +3921,32 @@ def _site_dirs() -> list[str]:
         return []
 
 
+def _audit_execute_child(self, *args, **kwargs):
+    """subprocess.Popen._execute_child as the hook installs it: every child's start is recorded under the token its
+    subprocess.Popen record carries, with the child's pid once it started, or that it did not start (an attempted
+    launch, no child: GPT on eeed58f, F2)."""
+    me = threading.get_ident()
+    token = os.urandom(6).hex()
+    _AUDIT["spawning"][me] = token
+    try:
+        _AUDIT["execute_child"](self, *args, **kwargs)
+    except BaseException as e:
+        _audit_record({"event": "spawn", "spawn": token, "ok": False, "error": type(e).__name__})
+        raise
+    finally:
+        _AUDIT["spawning"].pop(me, None)
+    _audit_record({"event": "spawn", "spawn": token, "ok": True, "child": self.pid})
+
+
 def audit_install(out_dir: str, root: str, files, child: bool):
     """Install the hook: records to out_dir/audit-<pid>.jsonl (a forked child keeps the parent's file: each record
-    carries its pid)."""
+    carries its pid). Every child this process starts names it (HOLDSHORT_ACT_PROC, its token) and is recorded with
+    its pid (_audit_execute_child); a child that installs the hook records a handshake naming its parent's token and
+    pid, after the hook is in place: a started Python child with no handshake ran unchecked (GPT on eeed58f, F2)."""
+    import subprocess
     import sysconfig
     paths = sysconfig.get_paths()
+    parent = os.environ.get("HOLDSHORT_ACT_PROC") if child else None
     _AUDIT.update(
         fd=os.open(os.path.join(out_dir, f"audit-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                    0o600),
@@ -3924,8 +3955,13 @@ def audit_install(out_dir: str, root: str, files, child: bool):
         main=None, site=os.path.join(out_dir, "site"),
         stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
         third=tuple({os.path.realpath(p) + os.sep for p in [paths["purelib"], paths["platlib"], *_site_dirs()]}),
-        tools=frozenset({__file__, os.path.realpath(__file__), os.path.join(out_dir, "site", "sitecustomize.py")}))
+        tools=frozenset({__file__, os.path.realpath(__file__), os.path.join(out_dir, "site", "sitecustomize.py")}),
+        spawning={}, execute_child=subprocess.Popen._execute_child)
+    os.environ["HOLDSHORT_ACT_PROC"] = _AUDIT["proc"]
+    subprocess.Popen._execute_child = _audit_execute_child
     sys.addaudithook(_audit_hook)
+    if child:
+        _audit_record({"event": "handshake", "parent": parent, "ppid": os.getppid(), "hooked": True})
 
 
 AUDIT_STDLIB_CODEGEN: dict[str, str] = {}  # pinned: a standard module whose own exec/compile a test call may cause
@@ -3956,6 +3992,47 @@ def _python(argv: list[str], python: str | None) -> int | None:
     return k
 
 
+def _script_operand(argv: list) -> str | None:
+    """The script a Python command runs (python [flags] <file> ...), or None (-c, -m, stdin, none)."""
+    k = 1
+    while k < len(argv) and argv[k].startswith("-") and argv[k] != "-c":
+        k += 2 if argv[k] in ("-X", "-W") else 1
+    return None if k >= len(argv) or argv[k] in ("-c", "-m", "-") else argv[k]
+
+
+def _script_sha(argv: list) -> str | None:
+    """The sha256 of the bytes the script operand holds as the launch is made (recorded by the hook)."""
+    path = _script_operand(argv)
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except (OSError, TypeError):
+        return None
+
+
+def _repo_program(r: dict, root: str, head: dict) -> bool:
+    """A launch made in a production frame (class "repo") of a repository program whose bytes, as the launch was made,
+    are that file's at the head under proof (head: path -> sha256, taken before the run; never a path suffix): the
+    keeper, started -E -s. Its own effects are production's, which layer B never judges, and it may run without the
+    hook. Limit: what such a program starts is seen only if it keeps the hook (its children's handshakes name the
+    process that started it, F3's launcher())."""
+    path = _script_operand(r.get("argv") or [])
+    if r.get("class") != "repo" or path is None or not path.endswith(".py"):
+        return False
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    return not rel.startswith("..") and r.get("script_sha") is not None and head.get(rel) == r["script_sha"]
+
+
+def _python_program(r: dict) -> bool:
+    """A launch record whose program is a Python interpreter: this one (by its real path), or any named python*."""
+    argv = r.get("argv") or []
+    program = r.get("executable") or (argv[0] if argv else "")
+    if re.fullmatch(r"python[0-9.]*(?:\.exe)?", PurePosixPath(str(program).replace("\\", "/")).name or ""):
+        return True
+    python = r.get("python")
+    return bool(python and os.path.isabs(program) and os.path.realpath(program) == os.path.realpath(python))
+
+
 def _given(command: str | None) -> str | None:
     """A -c command as its launch gave it: CPython reports it with one line break appended."""
     return command[:-1] if command and command.endswith("\n") else command
@@ -3967,7 +4044,8 @@ def _module_of(path: str, root: str) -> str:
     return rel[:-9].replace("/", ".") if rel.endswith("/__init__") else rel.replace("/", ".")
 
 
-def audit_problems(audit: list[dict], preds: dict[str, dict], root: str) -> tuple[list[str], dict]:
+def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: dict | None = None
+                   ) -> tuple[list[str], dict]:
     """(problems, counts): every test effect the traced run recorded that the inventory did not accept at its line
     (see AUDIT_JUDGED), every child whose main code is neither a repository file nor a script the inventory judges,
     and per test the counts of what was recorded only (AUDIT_RECORDED, and the steps of a shutil or tempfile call).
@@ -3983,8 +4061,33 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str) -> tupl
     texts: dict[tuple, str | None] = {}
     mains: dict[tuple, dict] = {}
     launches: dict[tuple, list] = {}
+    spawns: dict[tuple, dict] = {}  # (proc, pid, token): a child's start, or its failure
+    shas: dict[str, str] = dict(head or {})
+    kids: dict[int, list] = {}  # a parent's pid: its children's handshakes
+    starts: dict[int, set] = {}  # a parent's pid: the pids of its children that began installing the hook
+
+    def head_shas() -> dict:  # the repository's .py files as they were before the run (prove()), else read now
+        if head is None and not shas:
+            for dirpath, _, names in os.walk(root):
+                for n in names:
+                    if n.endswith(".py"):
+                        full = os.path.join(dirpath, n)
+                        with open(full, "rb") as f:
+                            shas[os.path.relpath(full, root)] = hashlib.sha256(f.read()).hexdigest()
+        return shas
+    shakes: dict[tuple, list] = {}  # (the parent's pid, the child's pid): the child's hook installed, the parent named
     for r in audit:
         ev = r.get("event")
+        if ev == "spawn":
+            spawns[(r.get("proc"), r["pid"], r.get("spawn"))] = r
+        elif ev == "handshake":
+            shakes.setdefault((r.get("ppid"), r["pid"]), []).append(r)
+            kids.setdefault(r.get("ppid"), []).append(r)
+        elif ev == "starting":  # began installing the hook; a handshake follows unless it stopped before its code
+            starts.setdefault(r.get("ppid"), set()).add(r["pid"])
+        elif ev == "cpython.run_module":
+            problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran -m {r.get('main')}: an entry mode the matcher "
+                            "does not model (GPT on eeed58f, F2)")
         if ev == "cpython.run_command":  # its code as given (CPython runs it with a line break added)
             texts[(r.get("proc"), r["pid"], "<string>")] = _given(r["text"])
         elif ev in ("cpython.run_file", "code") and r.get("text") is not None:
@@ -4147,6 +4250,44 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str) -> tupl
             return check(r, kind, caller[1], caller[2])
         return why
 
+    for r in audit:  # every started Python child, the test's or the code under test's, installed the hook
+        if r.get("event") != "subprocess.Popen" or r.get("kind") not in ("launch", "elsewhere"):
+            continue
+        place = (f"{r['file']}:{r['line']}: a launch" if r.get("class") == "test" else
+                 f"a launch by {'the code under test' if r.get('kind') == 'elsewhere' else r.get('file')}")
+        s = spawns.get((r.get("proc"), r["pid"], r.get("spawn")))
+        if s is None:
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]} whose start the "
+                            "hook did not record (GPT on eeed58f, F2)")
+        elif not s.get("ok"):
+            test = r.get("case", "-").split(" ")[0]
+            counts.setdefault(test, {}).setdefault("launch attempted, not started", 0)
+            counts[test]["launch attempted, not started"] += 1
+        elif _python_program(r):
+            n = len([x for x in shakes.get((r["pid"], s.get("child")), [])  # a parent token, if the child got
+                     if x.get("parent") in (None, r.get("proc"))])  # one, is the launching process's
+            test = r.get("case", "-").split(" ")[0]
+            if n == 0 and s.get("child") in starts.get(r["pid"], set()):  # stopped while installing the hook (a
+                counts.setdefault(test, {}).setdefault("Python child stopped before its code ran", 0)  # kill, or an
+                counts[test]["Python child stopped before its code ran"] += 1  # install failure: it exits 97)
+            elif n == 0 and r.get("kind") == "elsewhere" and _repo_program(r, root, head_shas()):
+                counts.setdefault(test, {}).setdefault("repository program started without the hook", 0)
+                counts[test]["repository program started without the hook"] += 1
+                argv = r.get("argv") or []
+                given = argv[argv.index("--") + 1:] if "--" in argv else []
+                if given and _python_program({"argv": given, "python": r.get("python")}):  # a Python command it was
+                    # handed must show its child:
+                    shown = len({x["pid"] for x in kids.get(s.get("child"), [])  # one child: its handshake naming
+                                 if x.get("parent") in (None, r.get("proc"))}  # the program as its parent, or
+                                | starts.get(s.get("child"), set()))  # its start (each child writes both)
+                    if shown != 1:
+                        problems.append(f"AUDIT	{r.get('case', '-')}	{place} of {str(argv)[:120]}: a repository "
+                                        f"program given a Python command whose child shows {shown} hooked starts, "
+                                        "not one: what it ran would go unchecked (GPT on eeed58f, F2)")
+            elif n != 1:
+                problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a Python child "
+                                f"(pid {s.get('child')}) that recorded {n} startup handshakes, not one: its effects "
+                                "would go unchecked (GPT on eeed58f, F2)")
     for r in mains.values():  # every child's main code, as it ran: a repository file, or a script the inventory judges
         main = r["main"]
         if r["event"] == "cpython.run_file" and ((main + os.sep).startswith(root.rstrip(os.sep) + os.sep)
@@ -4191,17 +4332,24 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str) -> tupl
 
 SITECUSTOMIZE = """import os, sys
 if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of tools/fault_mutants.py
-    import importlib.util
-    _spec = importlib.util.spec_from_file_location(
-        "_holdshort_fault_trace", os.path.join(os.environ["HOLDSHORT_ACT_ROOT"], "tools", "fault_mutants.py"))
-    _fm = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_fm)
-    _t = _fm._tracer(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "child-%d.tsv" % os.getpid()))
-    sys.settrace(_t)
-    import threading
-    threading.settrace(_t)
-    _fm.audit_install(os.environ["HOLDSHORT_ACT_TRACE"], os.environ["HOLDSHORT_ACT_ROOT"],
-                      os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True)
+    _fd = os.open(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "audit-%d.jsonl" % os.getpid()),
+                  os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.write(_fd, ('{"event": "starting", "pid": %d, "ppid": %d}\\n' % (os.getpid(), os.getppid())).encode())
+    os.close(_fd)  # the child began installing the hook: its own code runs only once this file has returned
+    try:
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location(
+            "_holdshort_fault_trace", os.path.join(os.environ["HOLDSHORT_ACT_ROOT"], "tools", "fault_mutants.py"))
+        _fm = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_fm)
+        _t = _fm._tracer(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "child-%d.tsv" % os.getpid()))
+        sys.settrace(_t)
+        import threading
+        threading.settrace(_t)
+        _fm.audit_install(os.environ["HOLDSHORT_ACT_TRACE"], os.environ["HOLDSHORT_ACT_ROOT"],
+                          os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True)
+    except BaseException:  # a child whose hook is not in place runs none of its own code (GPT on eeed58f, F2)
+        os._exit(97)
 """
 
 
@@ -5060,6 +5208,9 @@ def extra_predictions(preds: dict[str, dict], extra: list) -> dict[str, dict]:
 def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str] = (), extra: list = ()):
     snapshot = base / "snapshot"
     copy_tree(ROOT, snapshot)
+    head = {}  # the tree's .py files before the traced run: a repository program is these bytes (GPT on eeed58f, F2)
+    for path in snapshot.rglob("*.py"):
+        head[str(path.relative_to(snapshot))] = hashlib.sha256(path.read_bytes()).hexdigest()
     traced = run_harness(snapshot, list(only), True, timeout * 6)
     if isinstance(traced, str):
         raise SystemExit(f"the traced run failed: {traced}")
@@ -5075,7 +5226,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     b_pins = {k: v for k, v in B_ROWS.items() if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
     uncovered += b_row_problems(results, hits, b_pins, pins, traced_tests)
     preds = extra_predictions({rel: predictions(rel, snapshot) for rel in FILES}, list(extra))
-    audit, counts = audit_problems(traced.get("audit", []), preds, str(snapshot.resolve()))
+    audit, counts = audit_problems(traced.get("audit", []), preds, str(snapshot.resolve()), head)
     uncovered += audit
     for test, n in sorted(counts.items()):  # deletes, chmods and the like: counted, never judged (AUDIT_RECORDED)
         print(f"RECORDED\t{test}\t" + ", ".join(f"{e} {k}" for e, k in sorted(n.items())), flush=True)

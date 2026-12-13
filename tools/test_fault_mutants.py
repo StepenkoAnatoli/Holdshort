@@ -6,6 +6,7 @@ tool on it as the host suites are run, so the tool is judged by what it reports,
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -3718,6 +3719,9 @@ class T(unittest.TestCase):
     def test_a_child_without_the_hook(self):
         subprocess.run([sys.executable, "-c", "pass"], env={})
 
+    def test_gpt_r36_a_child_keeping_the_path_but_not_the_hook(self):
+        subprocess.run([sys.executable, "-c", "pass"], env=dict(os.environ, HOLDSHORT_ACT_TRACE=""))
+
     def test_control_child(self):
         subprocess.run([sys.executable, "-c", "pass"])
 '''
@@ -5523,8 +5527,100 @@ class Runtime(unittest.TestCase):
                             "judge" in line for line in audit), audit)
         self.assertTrue(any(f"fx_unknown.py:{at(UNKNOWN_EVENTS, 'env={}')}: a Python child started with an "
                             "environment that drops the hook" in line for line in audit), audit)
+        self.assertTrue(any(f"fx_unknown.py:{at(UNKNOWN_EVENTS, 'HOLDSHORT_ACT_TRACE=')}: a launch of " in line
+                            and "that recorded 0 startup handshakes" in line for line in audit), audit)  # r36 F2
         self.assertFalse([line for line in audit if ".test_control" in line], audit)
         self.assertEqual(p.returncode, 1)
+
+
+PY = "/usr/bin/python3-fixture"
+
+
+def world(case="tools.fx.T.test_a"):
+    """A matcher fixture (GPT on eeed58f): a test launch at tools/fx.py:10 of a -c script judged there, its child
+    started (pid 101), its handshake, and the child's main code; and the predictions of tools/fx.py."""
+    preds = {"tools/fx.py": {"lines": [("launch", 10, 10, ("c", 0))],
+                             "templates": [{"first": 20, "code": "pass", "coarse": True, "sentinels": [], "held": []}]}}
+    launch = {"event": "subprocess.Popen", "kind": "launch", "class": "test", "file": "tools/fx.py", "line": 10,
+              "argv": [PY, "-c", "pass"], "executable": None, "python": PY, "unhooked": False, "spawn": "s1",
+              "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None}
+    spawn = {"event": "spawn", "spawn": "s1", "ok": True, "child": 101, "pid": 100, "proc": "p", "case": case}
+    shake = {"event": "handshake", "parent": "p", "ppid": 100, "hooked": True, "pid": 101, "proc": "c", "case": case}
+    main = {"event": "cpython.run_command", "main": "pass\n", "argv": [PY, "-c", "pass"], "text": "pass\n",
+            "pid": 101, "proc": "c", "case": case}
+    return preds, {"launch": launch, "spawn": spawn, "shake": shake, "main": main}
+
+
+class Matcher(unittest.TestCase):
+    """audit_problems() on records written here: GPT's matcher reproducers on eeed58f, each with its control."""
+
+    def problems(self, preds, records):
+        tool = load_tool()
+        return tool.audit_problems(list(records), preds, "/nonexistent-root")[0]
+
+    def test_gpt_r36_f2_a_started_python_child_needs_one_handshake(self):
+        preds, w = world()
+        self.assertEqual(self.problems(preds, w.values()), [])  # control: started, handshake, judged main
+        no_shake = [r for k, r in w.items() if k != "shake"]
+        self.assertTrue(any("0 startup handshakes" in p for p in self.problems(preds, no_shake)))
+        twice = [*w.values(), dict(w["shake"])]
+        self.assertTrue(any("2 startup handshakes" in p for p in self.problems(preds, twice)))
+        no_start = [r for k, r in w.items() if k != "spawn"]
+        self.assertTrue(any("whose start the hook did not record" in p for p in self.problems(preds, no_start)))
+        failed = [w["launch"], dict(w["spawn"], ok=False, child=None)]
+        self.assertEqual(self.problems(preds, failed), [])  # attempted, not started: no child, nothing ran
+
+    def test_gpt_r36_f2_the_code_under_tests_python_children_need_a_handshake_too(self):
+        preds, w = world()
+        forwarded = dict(w["launch"], kind="elsewhere", **{"class": "repo"})
+        for k in ("file", "line", "inside", "caller"):
+            forwarded.pop(k)
+        got = self.problems(preds, [forwarded, w["spawn"]])
+        self.assertTrue(any("by the code under test" in p and "0 startup handshakes" in p for p in got), got)
+        other = dict(forwarded, argv=["/bin/true"])
+        self.assertEqual(self.problems(preds, [other, w["spawn"]]), [])  # control: no Python, no handshake
+
+    def test_r36_f2_a_repository_program_started_without_the_hook_is_counted(self):
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tools").mkdir()
+            (Path(td) / "tools" / "keeper.py").write_text("pass\n", encoding="utf-8")
+            base = dict(w["launch"], kind="elsewhere", script_sha=hashlib.sha256(b"pass\n").hexdigest(),
+                        **{"class": "repo"})
+            keeper = str(Path(td) / "tools" / "keeper.py")
+            for path, sha, flagged in ((keeper, base["script_sha"], False), ("/elsewhere/keeper.py", None, True),
+                                       (keeper, hashlib.sha256(b"edited").hexdigest(), True)):  # other bytes
+                r = dict(base, argv=[PY, "-E", "-s", path, "6"], script_sha=sha)
+                tool = load_tool()
+                got = tool.audit_problems([r, w["spawn"]], preds, td)[0]
+                self.assertEqual(bool(got), flagged, got)
+
+    def test_r36_f2_a_child_stopped_while_installing_the_hook_ran_none_of_its_code(self):
+        preds, w = world()
+        starting = {"event": "starting", "pid": 101, "ppid": 100}
+        self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], starting]), [])  # killed in sitecustomize
+        got = self.problems(preds, [w["launch"], w["spawn"], dict(starting, ppid=99)])  # another parent's child
+        self.assertTrue(any("0 startup handshakes" in p for p in got), got)
+
+    def test_r36_f2_a_repository_program_given_a_python_command_shows_its_child(self):
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tools").mkdir()
+            keeper = str(Path(td) / "tools" / "keeper.py")
+            Path(keeper).write_text("pass\n", encoding="utf-8")
+            launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
+                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), **{"class": "repo"})
+            child = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) ran the command: pid 102
+            tool = load_tool()
+            got = tool.audit_problems([launch, w["spawn"]], preds, td)[0]
+            self.assertTrue(any("whose child shows 0 hooked starts" in p for p in got), got)
+            self.assertEqual(tool.audit_problems([launch, w["spawn"], child], preds, td)[0], [])  # control
+
+    def test_gpt_r36_f2_a_module_entry_is_refused(self):
+        preds, w = world()
+        module = dict(w["main"], event="cpython.run_module", main="json.tool", text=None)
+        got = self.problems(preds, [w["launch"], w["spawn"], w["shake"], module])
+        self.assertTrue(any("a child ran -m json.tool" in p for p in got), got)
 
 
 if __name__ == "__main__":
