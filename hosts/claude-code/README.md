@@ -157,8 +157,11 @@ is removed again, exit 4, and `qualification-stats.json` is written beside itsel
 leaves it as it was. A file this run created is removed after such a failure only while its path names it, looked at
 while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
 and one whose path cannot be looked at is left and named; one put at the path between that look and the removal is
-removed too. A removal that fails because nothing stood at the path (`ENOENT`, `ENOTDIR`) says this run's file is gone,
-and a file put there since is another's, left as it is and not named for removal. The same look decides a write that succeeded: a decision or
+removed too. A removal that fails because nothing stood at the path (`ENOENT`, `ENOTDIR`) leaves a file put there since
+as another's, left as it is and not named for removal. A path found empty, by that removal or by a look, shows only that
+nothing stood there then: the file is said to be gone only when the descriptor held on it shows it has no name left in
+any folder. One that still has a name (another process moved it, or a folder above it, and may have put it back) is
+said to still exist, is not removed, and is left to be checked before the next run. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats as they were), left as it is or said to be gone. The look is made once, before
@@ -167,8 +170,9 @@ the trace (a later dispatch refuses a decision file that is missing, and a later
 write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
 put there is left as it is, and the stats are as they were. A rename that reports a failure may have taken effect all
 the same: when the copy no longer stands at its own path, the stats are looked at through its descriptor, and the
-message says the rename took effect, or that it could not be checked (both left as they are), rather than that the
-stats are as they were (exit 4 in each case). A file put at the copy's path between that look and the
+message says what that look shows. When the stats are the copy this run wrote, the rename took effect. When they are
+another file, or absent, or cannot be looked at, whether the rename took effect is not known, and both are left to be
+checked; the stats are not said to be as they were (exit 4 in each case). A file put at the copy's path between that look and the
 rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
 is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
 do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
@@ -201,7 +205,8 @@ its create to its release, and removes it only while the path names the file it 
 (its own lock truncated or rewritten in place is removed). A lock removed by hand and taken by another run is left, and
 so is anything else another process put at the path (a folder, a link, a FIFO, a socket, a file), but `node:fs` has no
 atomic compare-and-remove, and a lock retaken between that check and the removal is removed too. A removal that fails
-because nothing stood at the path leaves the lock gone, and one another run took since is left, not named. A lock that could not
+because nothing stood at the path is taken to leave the lock gone (its folder is the trace, and moving a trace while a
+run holds it is unsupported), and one another run took since is left, not named. A lock that could not
 be written or removed is named, for the lead to remove, and one whose path could not be looked at is named, to be
 removed only if no run is in progress. Folders are known as this run's by path, for the same reason: one
 this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. A
