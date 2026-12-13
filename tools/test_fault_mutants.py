@@ -2807,13 +2807,13 @@ def listed_not_accounted(policy, saved):
 
 
 def listed_accounted(policy, saved):
-    policy.write_bytes(saved)  # no-act: a fixture's own
+    policy.write_bytes(saved)  # no-act: a fixture's own  # EXPECT
 
 
 def launches_beside_unnamed(policy, saved):
     script = Path("run.py")
     script.write_text(CHILD)
-    policy.write_bytes(saved)  # no-act: beside a launch
+    policy.write_bytes(saved)  # no-act: beside a launch  # EXPECT
     subprocess.run([sys.executable, str(script)])  # EXPECT
 
 
@@ -3266,6 +3266,96 @@ class T(unittest.TestCase):
 class U(T):
     def test_a_subclass_control(self):
         Path("child.py").write_text(self.CHILD)
+'''
+
+
+PROPAGATED = '''
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+def truncate(p):
+    open(p, "w").close()  # EXPECT
+
+
+class T(unittest.TestCase):
+    CHILD = "import sys\\nsys.exit(0)\\n"
+
+    def test_gpt_the_marker_truncates_the_carrier(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        marker = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]  # EXPECT
+        subprocess.run(marker + [str(child)])
+        subprocess.run([sys.executable, str(child)])
+
+    def test_a_helper_writes_unnamed(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        self.helper()
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def helper(self):
+        truncate(self.target)
+
+    def test_a_script_writes_unnamed(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        subprocess.run([sys.executable, "-c",
+                        "import sys; open(sys.argv[1] + sys.argv[2], 'w').close()", "a", "b"])  # EXPECT
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def test_control(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        Path("data.json").write_text("{}")
+        subprocess.run([sys.executable, str(child)])
+'''
+
+PINNED_PROPAGATED = """
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+class T(unittest.TestCase):
+    CHILD = "import sys\\nsys.exit(0)\\n"
+
+    def record(self):
+        with open(self.log, "a", encoding="utf-8") as f:  # no-act: a pinned line, reused in a helper
+            f.write("x")
+
+    def test_a_helper_writes_unnamed(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        self.record()
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def test_a_script_writes_unnamed(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        subprocess.run([sys.executable, "-c", '''from pathlib import Path
+for f in [Path(p) for p in sys.argv[1:]]:
+    f.write_text(text)  # no-act: a pinned line, reused in a script
+'''])
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def test_control(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        subprocess.run([sys.executable, str(child)])
+"""
+
+BORROWED_PIN = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def record(self):
+        with open(self.log, "a", encoding="utf-8") as f:  # no-act: a host pin's text, borrowed  # EXPECT
+            f.write("x")
 '''
 
 
@@ -4769,6 +4859,21 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_written_carrier_is_launched_only_where_no_unnamed_write_is_reached(self):
+        """An unnamed write, pinned or refused, in the test, in a function it calls or in a script it runs, means the
+        test may launch no written carrier; a host pin's text in any other file is no pin (GPT on 660c1df, F6)."""
+        for name, text in (("fx_propagated.py", PROPAGATED), ("fx_borrowed_pin.py", BORROWED_PIN),
+                           ("test_grok_host.py", PINNED_PROPAGATED)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                if name == "test_grok_host.py":  # named as the host suite, so its pins apply; their calls are absent
+                    expected.add(1)
+                self.assertEqual(sorted(set(problem_lines(p))), sorted(expected), p.stdout)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

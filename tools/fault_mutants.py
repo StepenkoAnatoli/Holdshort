@@ -62,6 +62,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ("tools/test_grok_host.py", "tools/test_host_watchdog.py")
+HOST_SUITES = FILES  # the files UNNAMED_WRITES and PRODUCTION_COPY_WRITES pin lines of (a script's: "<file> script")
 KINDS = ("raise", "kill", "write", "copy", "replace", "delete", "rename", "pause", "interleave", "substitute",
          "shape", "composite")
 SITE_CLASSES = ("act", "instrument", "tripwire", "owned")
@@ -2450,7 +2451,7 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         seen.setdefault(key, set() if key in ("forms", "suffixes", "launch") else [])
     out, wn = [], WrittenNames(tree, parents, names, resolver, argv)
     note = "(the coordinator's direction on de1295d; GPT on de1295d, F3)"
-    lines, unnamed, carriers, launches = text.split("\n"), [], [], []
+    lines, unnamed, carriers, launches, unnamed_refused = text.split("\n"), [], [], [], []
     marked = _marked_names(text, tree)
     run: dict[int, frozenset] = {}  # scope -> the .py names run or loaded there
     commands = Commands(tree, parents, names, rel, _installed(text, tree, names, parents), argv_slice)
@@ -2559,18 +2560,20 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
         if path is None:
             out.append((node.lineno, f"{an(what)} whose mode or file the inventory cannot read {note}"))
             continue
-        if ast.get_source_segment(text, node) in PRODUCTION_COPY_WRITES and _copied_tree(node, path, names, parents):
+        if (ast.get_source_segment(text, node) in PRODUCTION_COPY_WRITES and _host(rel)
+                and _copied_tree(node, path, names, parents)):
             seen["production"].append(ast.get_source_segment(text, node))
             continue  # edited production source in a copy of the host's own tree (pinned)
         got = wn.final(path)
         if got is None:
             line = unnamed_code(lines[node.lineno - 1]) if node.lineno <= len(lines) else ""
-            if line in UNNAMED_WRITES and _accounted(node, lines, names, parents, marked):
+            if line in UNNAMED_WRITES and _host(rel) and _accounted(node, lines, names, parents, marked):
                 unnamed.append(node)
                 seen["unnamed"].append(line)
                 continue
-            why = "is not in UNNAMED_WRITES" if line not in UNNAMED_WRITES else "is no accounted act (an act or " \
-                  "no-act line, an act block, a function a marked line installs)"
+            unnamed_refused.append(node)
+            why = ("is not in UNNAMED_WRITES" if line not in UNNAMED_WRITES or not _host(rel) else
+                   "is no accounted act (an act or no-act line, an act block, a function a marked line installs)")
             out.append((node.lineno, f"{an(what)} of a file the inventory cannot name ({ast.unparse(path)[:50]}) that "
                                      f"{why} {note}"))
             continue
@@ -2588,15 +2591,70 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
                     continue
                 out.append((node.lineno, f"{an(what)} of a .py file ({name}) whose content is no script the "
                                          f"inventory judges {note}"))
+    reach = _reach(tree, names)
+    unnamed = unnamed + unnamed_refused  # pinned or refused, a write the inventory cannot name taints its callers
+    launched["reach"], launched["carrier_launches"], launched["unnamed"] = reach, launches, unnamed
     for node, scope, got in launches:  # a carrier run: written by name in the same function, no unnamed write there
         if not all(any(s is scope and n == name for s, n in carriers) for name in got):
             out.append((node.lineno, f"a launch of {sorted(got)}, a .py file not written by name in the same function "
                                      f"{note}"))
-        if any(any(w is x for x in ast.walk(scope)) for w in unnamed):
-            out.append((node.lineno, f"a launch of a written .py file in a function holding a write the inventory "
-                                     f"cannot name {note}"))
+        called = reach(scope)  # the function and every function it can call in the file (GPT on 660c1df, F6)
+        if any(_enclosing(w, parents) & called for w in unnamed):
+            out.append((node.lineno, f"a launch of a written .py file where the test, or a function it calls, holds a "
+                                     f"write the inventory cannot name (GPT on 660c1df, F6)"))
     seen["forms"] |= wn.used
     return out
+
+
+def _host(rel: str | None) -> bool:
+    """rel is a host suite, or a script in one: the only files whose lines UNNAMED_WRITES and PRODUCTION_COPY_WRITES
+    pin (a pin's text in any other file is no pin: GPT on 660c1df, F6)."""
+    return rel is not None and (rel in HOST_SUITES or rel.endswith(" script") and rel[:-7] in HOST_SUITES)
+
+
+def _enclosing(node: ast.AST, parents: dict[int, ast.AST]) -> set[int]:
+    """The ids of the functions and lambdas holding node, and of the module."""
+    out, p = set(), parents.get(id(node))
+    while p is not None:
+        if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Module)):
+            out.add(id(p))
+        p = parents.get(id(p))
+    return out
+
+
+def _reach(tree: ast.AST, names: Names):
+    """reach(scope): the ids of scope and of every function of the file it can call, transitively: a name bound to a
+    def (called or passed on), and self.<m> or cls.<m> (every method of that name in the file). More than Python
+    may call, never less (GPT on 660c1df, F6: a helper's unnamed write counts for every test calling it)."""
+    defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    methods: dict[str, list[ast.AST]] = {}
+    for c in ast.walk(tree):
+        if isinstance(c, ast.ClassDef):
+            for s in c.body:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods.setdefault(s.name, []).append(s)
+    ids = {id(d) for d in defs}
+    memo: dict[int, frozenset] = {}
+
+    def reach(scope):
+        if id(scope) in memo:
+            return memo[id(scope)]
+        found, todo = {id(scope)}, [scope]
+        while todo:
+            f = todo.pop()
+            for n in ast.walk(f):
+                targets = []
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    targets = [b for b in names.chain_bindings(n, n.id) if id(b) in ids]
+                elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in ("self", "cls"):
+                    targets = methods.get(n.attr, [])
+                for d in targets:
+                    if id(d) not in found:
+                        found.add(id(d))
+                        todo.append(d)
+        memo[id(scope)] = frozenset(found)
+        return memo[id(scope)]
+    return reach
 
 
 def _substituted(call: ast.Call, parents: dict[int, ast.AST], lines: list[str], rel: str | None) -> bool:
@@ -3049,8 +3107,17 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
             for call, seq, i in places:
                 launched["judge"](seq[i + k:], call, errors)
             return [[("judged",)]]
+        inner_launched = {}
         errs = errs + write_problems(code, stree, sparents, snames, inner, judged, argv=argv, seen=written,
-                                     rel=f"{rel} script" if rel else None, argv_slice=argv_slice)
+                                     rel=f"{rel} script" if rel else None, argv_slice=argv_slice,
+                                     launched=inner_launched)
+        if inner_launched.get("unnamed"):  # a script writing a file the inventory cannot name: no test reaching its
+            for node, scope, got in launched.get("carrier_launches", []):  # launch may launch a written carrier
+                called = launched["reach"](scope)  # (GPT on 660c1df, F6)
+                if any(_enclosing(call, parents) & called for call, _, _ in places):
+                    errors.append((node.lineno, f"a launch of {sorted(got)}, a written .py file, where the test also "
+                                                f"runs a script (line {first}) holding a write the inventory cannot "
+                                                "name (GPT on 660c1df, F6)"))
         if used is not None:
             used |= inner.used
         if stree.fm_coarse:
