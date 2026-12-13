@@ -3101,6 +3101,34 @@ def rows(output: str) -> dict[str, tuple[str, dict[str, str]]]:
     return out
 
 
+# An injected fault that is itself a script, as MALFORMED's helper edits are: the act's removal takes the script with
+# it, inside the act's own lines. The mutant is judged, not refused for a script gone (the coordinator on de1295d).
+SCRIPTED_FAULT = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_fault(self):
+        edits = {"broken": lambda t: t + "\\nimport json\\n"}  # act fx/broken replace -> edits = {"broken": str}
+        self.assertIn("import json", edits["broken"]("x = 1\\n"))
+'''
+
+
+UNCOVERED_ROW = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_rows(self):
+        for label, fault in {"faulted": True, "bypassed": False}.items():
+            with self.subTest(label=label):
+                got = []
+                if fault:
+                    got.append(1)  # act fx/row write -> pass
+                self.assertEqual(len(got), 1 if fault else 0)
+'''
+
+
 class CaseKeys(unittest.TestCase):
     """GPT on 62999b9, F4: results keyed by method name and subtest description let one case's failure stand for
     another's red. GPT on eb84b1a, F3: an invocation number is not the same case in the baseline and the mutant. GPT
@@ -3166,6 +3194,45 @@ class CaseKeys(unittest.TestCase):
         self.assertIn(f"    HARNESS\t{first}\tcase missing", p.stdout)
         self.assertNotIn(second, got.get("fx/flag", ("", {}))[1])
         self.assertEqual(p.returncode, 1, p.stdout)
+
+    def test_a_fault_that_is_itself_a_script_is_removed_with_its_act(self):
+        """A removal may take a script inside the act's own lines with it (an injected fault that is a script): the
+        mutant runs and is red; every script outside the act's lines must stay, and every script must compile."""
+        tree = Tree({"fx_scripted_fault.py": SCRIPTED_FAULT})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        self.assertEqual(rows(p.stdout).get("fx/broken", ("?",))[0], "RED", p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_row_that_executes_no_act_beside_one_that_does_fails_the_proof(self):
+        """The coordinator on de1295d, Q2: in a test where one subTest case executes an act, a case that executes
+        none is a fault-table entry that bypasses its act, unless CONTROL_CASES pins it as a control row."""
+        tree = Tree({"fx_uncovered_row.py": UNCOVERED_ROW})
+        self.addCleanup(tree.close)
+        p = tree.run("--jobs", "1", "--timeout", "120")
+        self.assertEqual(rows(p.stdout).get("fx/row", ("?",))[0], "RED", p.stdout + p.stderr)
+        uncovered = [line for line in p.stdout.splitlines() if line.startswith("UNCOVERED\t")]
+        self.assertEqual(len(uncovered), 1, p.stdout)
+        self.assertIn("tools.fx_uncovered_row.T.test_rows @", uncovered[0])
+        self.assertIn('["str","bypassed"]', uncovered[0])  # the bypassing row, not the faulted one
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+
+    def test_a_control_row_is_pinned_and_a_stale_pin_is_an_error(self):
+        FM = load_tool()
+        lv = FM.case_level([("tools/x.py", 3)], FM.ABSENT, {"label": "bypassed"})
+        lv2 = FM.case_level([("tools/x.py", 3)], FM.ABSENT, {"label": "faulted"})
+        results = {"m.T.t": {"outcome": "pass"}, "m.T.t" + lv: {"outcome": "pass"}, "m.T.t" + lv2: {"outcome": "pass"}}
+        hits = {"m.T.t" + lv2: ["fx/row"]}
+        self.assertEqual(len(FM.uncovered_cases(results, hits, {})), 1)
+        pin = ("m.T.t", FM.case_label("m.T.t" + lv))
+        self.assertNotIn("tools/x.py", pin[1])  # pinned by message and params, never by line
+        self.assertEqual(FM.uncovered_cases(results, hits, {pin: "a control row"}), [])
+        stale = ("m.T.t", FM.case_label("m.T.t" + lv2))  # it ran an act: no control row
+        self.assertEqual(len(FM.uncovered_cases(results, hits, {pin: "a control row", stale: "x"})), 1)
+        self.assertEqual(FM.uncovered_cases(results, hits, {pin: "a control row", ("n.T.u", "{}"): "x"}, {"m.T.t"}),
+                         [])  # a pin for a test not traced is not judged
+        self.assertEqual(len(FM.uncovered_cases(results, {}, {pin: "a control row"})), 1)  # no act anywhere: stale
+        self.assertEqual(FM.uncovered_cases(results, {}, {}), [])  # a test with no act in any case is not judged
 
     def test_two_helper_files_with_one_name_are_told_apart_by_their_paths(self):
         tree = Tree(SAME_BASENAME)
@@ -4215,6 +4282,54 @@ class Inventory(unittest.TestCase):
             text = textwrap.dedent(text).lstrip()
             tool.control_sites(text, ast.parse(text), "tools/fx_forms.py", written=exercised)
         self.assertEqual(sorted(set(tool.WRITE_NAME_FORMS) - exercised["forms"]), [])
+
+    def test_every_edit_written_into_a_production_copy_is_an_act(self):
+        """Each PRODUCTION_COPY_WRITES entry's content comes only from edits that are marked acts with its ids: every
+        edit tree() is given comes from self.breakages() or self.MALFORMED, and every entry of those, and of the bt742
+        test's breakages, lies inside such an act (the coordinator on de1295d, item 4 (i), point 2)."""
+        import ast
+        tool = load_tool()
+        text = (TOOLS / "test_grok_host.py").read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        acts = tool.parse_markers(text, "tools/test_grok_host.py")
+        prefixes = {entry[1] for entry in tool.PRODUCTION_COPY_WRITES.values()}
+        self.assertEqual(prefixes, {("bt742/",), ("breakages/", "malformed/")})
+
+        def covered(node, wanted):
+            return any(a.first <= node.lineno and node.end_lineno <= a.last and a.id.startswith(wanted) for a in acts)
+        sources = {"breakages": None, "MALFORMED": None, "bt742": None}
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef) and n.name == "breakages":
+                sources["breakages"] = next(r.value for r in ast.walk(n) if isinstance(r, ast.Return))
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict):
+                names = {t.id for t in n.targets if isinstance(t, ast.Name)}
+                if "MALFORMED" in names:
+                    sources["MALFORMED"] = n.value
+                keys = {getattr(k, "value", None) for k in n.value.keys}
+                if "breakages" in names and "ModuleNotFoundError" in keys:
+                    sources["bt742"] = n.value
+        for label, wanted in (("breakages", ("breakages/",)), ("MALFORMED", ("malformed/",)), ("bt742", ("bt742/",))):
+            with self.subTest(label):
+                self.assertIsInstance(sources[label], ast.Dict)
+                for value in sources[label].values:
+                    self.assertTrue(covered(value, wanted), (label, value.lineno))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == "tree" and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"]
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            with self.subTest(line=call.lineno):
+                edit = call.args[2]
+                self.assertIsInstance(edit, ast.Name)
+                fn = next(f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                          and any(x is call for x in ast.walk(f)))
+                bindings = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == edit.id
+                            and isinstance(n.ctx, ast.Store)]
+                self.assertEqual(len(bindings), 1)
+                holder = next(n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.Assign))
+                              and any(x is bindings[0] for x in ast.walk(n.target if isinstance(n, ast.For)
+                                                                         else n.targets[0])))
+                source = ast.unparse(holder.iter if isinstance(holder, ast.For) else holder.value)
+                self.assertRegex(source, r"^self\.(breakages\(\)\.items\(\)|MALFORMED\.items\(\)|MALFORMED\[\w+\])$")
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

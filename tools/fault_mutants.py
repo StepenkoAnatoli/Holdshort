@@ -1757,13 +1757,15 @@ WRITTEN_SUFFIXES = frozenset({".auth", ".bin", ".json", ".lock", ".log", ".pause
 # script, or a script path whose final names all end in .py.
 LAUNCH_FLAGS = (("-X", "utf8"),)
 # The two writes of edited production source into a copy of the host's own hosts/grok made by shutil.copytree in the
-# same function (the coordinator on de1295d, item 4 (i)): pinned by their exact text; any other .py write whose
+# same function (the coordinator on de1295d, item 4 (i)): pinned by their exact text, each with the acts whose edits
+# make its content (its content computed from read_text() of the same relative file, in the original tree or in the
+# same function's copy; tools/test_fault_mutants.py checks every edit is one of those acts); any other .py write whose
 # content is no literal script is an error.
 PRODUCTION_COPY_WRITES = {
     '(root / "hosts" / "grok" / "brief_route.py").write_text(text, encoding="utf-8")':
-        "bt742 h2: brief_route.py with an import, a syntax or an attribute error injected",
+        ("bt742 h2: brief_route.py with an import, a syntax or an attribute error injected", ("bt742/",)),
     'target.write_text(edit(target.read_text(encoding="utf-8")), encoding="utf-8")':
-        "GPTReviewBfd78ba.tree: one file of the copy rewritten by its caller's edit",
+        ("GPTReviewBfd78ba.tree: one file of the copy rewritten by its caller's edit", ("breakages/", "malformed/")),
 }
 # The writes whose file the code under test chooses at run time, or that come through state the test does not hold,
 # pinned by their exact line (the coordinator on de1295d, item 4 (C1)): the kind of file each writes, and why it
@@ -2967,8 +2969,12 @@ def compiles(text: str) -> str | None:
     return None
 
 
-def _script_count(text: str) -> int:
-    return len(scripts(text, ast.parse(text)))
+def _scripts_outside(text: str, act: Act) -> list[str]:
+    """The code of every script the file runs outside the act's lines (a mutant keeps every line's number): a mutant
+    must leave each of them, and only a script inside the act's own lines may go with its removal (the coordinator on
+    de1295d: an injected fault that is itself a script, removed); every script left must still compile (compiles)."""
+    return sorted(code for first, last, code, _ in scripts(text, ast.parse(text))
+                  if last < act.first or first > act.last)
 
 
 # ---- the proof ----
@@ -3016,6 +3022,80 @@ def verdict(case: str, results: dict) -> tuple[str, str]:
     return {"fail": "RED", "pass": "GREEN"}.get(r["outcome"], "HARNESS"), r.get("detail", r["outcome"])
 
 
+# The subTest cases that execute no act in a test where another of its subTest cases executes one (the coordinator on
+# de1295d, Q2): each is a control row, valid by design, pinned by its test id and its levels' messages and params
+# (case_label()) with the reason. Every other such case is an error: a fault-table entry that bypasses its act.
+def _rows(test: str, reason: str, *rows) -> dict[tuple[str, str], str]:
+    """CONTROL_CASES entries for one test of the grok host suite: each row a one-level subTest's message (a str) or
+    its params (a dict), pinned as case_label() gives it."""
+    test = "tools.test_grok_host." + test
+    return {(test, _dumps({"msg": canonical(r), "params": canonical({})} if isinstance(r, str) else
+                          {"params": canonical(dict(r))})): reason for r in rows}
+
+
+CONTROL_CASES: dict[tuple[str, str], str] = {
+    **_rows("GPTReview7da420c.test_q40_complete_responses_resolve_and_release",
+            "control: the outcome server's valid MOCK reply (its no-act branch), completed beside the faulted rows",
+            {"first": "mock", "rerun": False}, {"first": "mock", "rerun": True}),
+    **_rows("GPTReview7da420c.test_q50_an_error_inside_a_choice_or_a_choice_count_other_than_one_blocks",
+            "input: a body given to classify() as its argument (the served rows above are the faulted ones)",
+            *({"body": b} for b in ("an error in the only choice", "an error in a choice without finish_reason",
+                                    "a second choice with an error", "two clean choices", "no choices",
+                                    "finish_reason error", "choices not a list", "an error in the message",
+                                    "a user message", "a message that is not an object"))),
+    **_rows("GPTReview7da420c.test_q53_a_bare_constant_or_a_duplicate_member_is_malformed",
+            "input: a RAW_REPLIES body given to classify() as its argument (the served rows are the faulted ones)",
+            *({"body": b} for b in ("nan", "infinity", "duplicate-finish", "duplicate-mock", "duplicate-content"))),
+    **_rows("GPTReview7e9564d.test_l2_a_ledger_past_its_bounds_or_not_utf8_is_refused",
+            "input: the ledger's bytes, written before the call (only the too-large row substitutes a bound)",
+            "long-line", "long-last-line", "not-utf8"),
+    **_rows("OwnerDecisions46fa979.test_o5_a_ledger_another_user_owns_or_can_write_is_refused",
+            "input: the file's real mode, set before the call (only another owner is substituted, by site o5/fstat)",
+            "ledger writable by group", "ledger writable by others", "auth ledger writable by others"),
+}
+
+
+def case_label(case: str) -> str:
+    """A case's levels without their call chains: each level's message (when given) and params, as canonical JSON,
+    outermost first, separated by " / "; the text CONTROL_CASES pins a case by."""
+    _, levels = decode_case(case)
+    out = []
+    for level in levels:
+        if level == "unkeyable":
+            out.append("unkeyable")
+            continue
+        _, msg, params = level
+        out.append(_dumps(dict({} if msg is ABSENT else {"msg": canonical(msg)}, params=canonical(dict(params)))))
+    return " / ".join(out)
+
+
+def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | None = None) -> list[str]:
+    """The problems of the control rule: in a test where at least one subTest case executed an act, a subTest case
+    that executed none (a leaf: one that opened no subTest of its own; skipped cases aside) and is not pinned in pins;
+    and a pin that names no such case, for a test traced (traced: the full ids of the tests run; None: all)."""
+    by_test: dict[str, list[str]] = {}
+    for case, r in results.items():
+        if " @" in case and r.get("outcome") != "skip":
+            by_test.setdefault(case.split(" ")[0], []).append(case)
+    problems, used = [], set()
+    for test, cases in sorted(by_test.items()):
+        leaves = [c for c in cases if not any(o != c and o.startswith(c + " @") for o in cases)]
+        if not any(hits.get(c) for c in leaves):
+            continue
+        for c in sorted(leaves):
+            if hits.get(c):
+                continue
+            key = (test, case_label(c))
+            if key in pins:
+                used.add(key)
+            else:
+                problems.append(f"UNCOVERED\t{c}\tno act ran in this case; another case of the test ran one")
+    for key in sorted(set(pins) - used):
+        if traced is None or key[0] in traced:
+            problems.append(f"UNCOVERED\tstale control pin {key!r}: no such case without an act")
+    return problems
+
+
 def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str] = ()):
     snapshot = base / "snapshot"
     copy_tree(ROOT, snapshot)
@@ -3027,6 +3107,12 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     skipped = {c: r for c, r in results.items() if r["outcome"] == "skip"}  # environment skips: no act ran in them
     for c, r in sorted(skipped.items()):
         print(f"SKIPPED\t{c}\t{r.get('detail', '')}", flush=True)
+    traced_tests = {c.split(" ")[0] for c in results} if only else None
+    pins = {k: v for k, v in CONTROL_CASES.items()  # the pins of the files under proof (FILES) only
+            if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
+    uncovered = uncovered_cases(results, hits, pins, traced_tests)
+    for line in uncovered:
+        print(line, flush=True)
     by_act: dict[str, list[str]] = {}
     for case, ids in hits.items():
         for i in ids:
@@ -3050,7 +3136,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
             except (SystemExit, Exception) as e:  # no removal could be derived: reported, never red
                 return act, cases, "INVALID", [("-", ("HARNESS", f"mutation: {e}"))]
             problem = compiles(mutated)
-            if problem is None and _script_count(mutated) != _script_count(before):
+            if problem is None and _scripts_outside(mutated, act) != _scripts_outside(before, act):
                 problem = "an embedded script no longer parses"
             if problem:
                 return act, cases, "INVALID", [("-", ("HARNESS", problem))]
@@ -3071,7 +3157,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
                   f"{len(cases)} case(s)", flush=True)
             for c, (v, d) in per:
                 print(f"    {v}\t{c}\t{d}", flush=True)
-    return rows, bad_base
+    return rows, bad_base, uncovered
 
 
 def main(argv=None) -> int:
@@ -3112,7 +3198,7 @@ def main(argv=None) -> int:
         found = [a for a in found if a.id in args.ids]
     base = Path(tempfile.mkdtemp(prefix="fault-mutants-"))
     try:
-        rows, bad_base = prove(found, base, args.jobs, args.timeout, args.dev_tests)
+        rows, bad_base, uncovered = prove(found, base, args.jobs, args.timeout, args.dev_tests)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if bad_base:
@@ -3121,8 +3207,10 @@ def main(argv=None) -> int:
             print(f"    {c}\t{r['outcome']}\t{r.get('detail', '')}")
     red = sum(1 for _, _, o, _ in rows if o == "RED")
     cases = sum(len(c) for _, c, _, _ in rows)
-    print(f"{len(rows)} acts, {cases} act-case pairs; {red} acts red in every case; {len(rows) - red} not")
-    return 0 if red == len(rows) and not bad_base and not problems and not (args.dev or args.dev_tests) else 1
+    print(f"{len(rows)} acts, {cases} act-case pairs; {red} acts red in every case; {len(rows) - red} not; "
+          f"{len(uncovered)} control-rule problem(s)")
+    return 0 if red == len(rows) and not bad_base and not uncovered and not problems and not (
+        args.dev or args.dev_tests) else 1
 
 
 if __name__ == "__main__":

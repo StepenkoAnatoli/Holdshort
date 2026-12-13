@@ -1833,9 +1833,9 @@ class BreakTest742(Dispatch):
         good = (D.HERE / "brief_route.py").read_text(encoding="utf-8")
         fut = "from __future__ import annotations\n"
         self.assertEqual(good.count(fut), 1)
-        breakages = {"ModuleNotFoundError": good.replace(fut, fut + "import holdshort_bt742_no_such_module\n"),
-                     "SyntaxError": good + "\ndef (\n",  # not a cut: where a cut lands depends on the length
-                     "AttributeError": good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")}
+        breakages = {"ModuleNotFoundError": good.replace(fut, fut + "import holdshort_bt742_no_such_module\n"),  # act bt742/modulenotfounderror replace -> breakages = {'ModuleNotFoundError': good,
+                     "SyntaxError": good + "\ndef (\n",  # not a cut: where a cut lands depends on the length  # act bt742/syntaxerror replace -> 'SyntaxError': good,
+                     "AttributeError": good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")}  # act bt742/attributeerror replace -> 'AttributeError': good}
         for kind, text in breakages.items():
             with self.subTest(kind):
                 root = self.dir / f"copy-{kind}"
@@ -2205,63 +2205,63 @@ class GPTReview9d89e01(GPTReviewBfd78ba):
     """GPT's review of 9d89e01 (PR #185): helper exports of the wrong shape, unbounded hashing reads, Windows writes."""
 
     MALFORMED = {  # label: (file, edit of its text, expected words in the refusal)
-        "DECISION_MAX_BYTES-a-string": ("brief_route.py", lambda t: t.replace(
+        "DECISION_MAX_BYTES-a-string": ("brief_route.py", lambda t: t.replace(  # act-block malformed/decision_max_bytes-a-string replace -> 'DECISION_MAX_BYTES-a-string': ('brief_route.py', lambda t: t, 'DECISION_MAX_BYTES is not a positive int'),
             "DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", 'DECISION_MAX_BYTES = "2097152"\n', 1),
-            "DECISION_MAX_BYTES is not a positive int"),
-        "BRIEF_MAX_BYTES-zero": ("brief_route.py", lambda t: t + "\nBRIEF_MAX_BYTES = 0\n",
-                                 "BRIEF_MAX_BYTES is not a positive int"),
-        "BriefError-not-a-class": ("brief_route.py", lambda t: t + "\nBriefError = 'BriefError'\n",
-                                   "BriefError is not an Exception subclass"),
-        "decide-one-argument": ("brief_route.py", lambda t: t + "\ndef decide(brief):\n    return {}\n",
-                                "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),
-        "load_brief-not-callable": ("brief_route.py", lambda t: t + "\nload_brief = None\n",
-                                    "load_brief is not a synchronous function of (path)"),
-        "supervise-one-argument": ("route.py", lambda t: t + "\ndef supervise(command):\n    return 0\n",
+            "DECISION_MAX_BYTES is not a positive int"),  # act-end malformed/decision_max_bytes-a-string
+        "BRIEF_MAX_BYTES-zero": ("brief_route.py", lambda t: t + "\nBRIEF_MAX_BYTES = 0\n",  # act-block malformed/brief_max_bytes-zero replace -> 'BRIEF_MAX_BYTES-zero': ('brief_route.py', lambda t: t, 'BRIEF_MAX_BYTES is not a positive int'),
+                                 "BRIEF_MAX_BYTES is not a positive int"),  # act-end malformed/brief_max_bytes-zero
+        "BriefError-not-a-class": ("brief_route.py", lambda t: t + "\nBriefError = 'BriefError'\n",  # act-block malformed/brieferror-not-a-class replace -> 'BriefError-not-a-class': ('brief_route.py', lambda t: t, 'BriefError is not an Exception subclass'),
+                                   "BriefError is not an Exception subclass"),  # act-end malformed/brieferror-not-a-class
+        "decide-one-argument": ("brief_route.py", lambda t: t + "\ndef decide(brief):\n    return {}\n",  # act-block malformed/decide-one-argument replace -> 'decide-one-argument': ('brief_route.py', lambda t: t, 'decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)'),
+                                "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),  # act-end malformed/decide-one-argument
+        "load_brief-not-callable": ("brief_route.py", lambda t: t + "\nload_brief = None\n",  # act-block malformed/load_brief-not-callable replace -> 'load_brief-not-callable': ('brief_route.py', lambda t: t, 'load_brief is not a synchronous function of (path)'),
+                                    "load_brief is not a synchronous function of (path)"),  # act-end malformed/load_brief-not-callable
+        "supervise-one-argument": ("route.py", lambda t: t + "\ndef supervise(command):\n    return 0\n",  # act-block malformed/supervise-one-argument replace -> 'supervise-one-argument': ('route.py', lambda t: t, 'supervise is not a synchronous function of (command, task_id, state, timeout, repair_exit_codes=)'),
                                    "supervise is not a synchronous function of (command, task_id, state, timeout, "
-                                   "repair_exit_codes=)"),
-        "POLICY_MAX_BYTES-missing": ("route.py", lambda t: t + "\ndel POLICY_MAX_BYTES\n", "it lacks POLICY_MAX_BYTES"),
+                                   "repair_exit_codes=)"),  # act-end malformed/supervise-one-argument
+        "POLICY_MAX_BYTES-missing": ("route.py", lambda t: t + "\ndel POLICY_MAX_BYTES\n", "it lacks POLICY_MAX_BYTES"),  # act malformed/policy_max_bytes-missing replace -> 'POLICY_MAX_BYTES-missing': ('route.py', lambda t: t, 'it lacks POLICY_MAX_BYTES'),
         # GPT on 7e9564d (P2): the right parameters, but calling them runs nothing
-        "supervise-async": ("route.py", lambda t: t + "\nasync def supervise(command, task_id, state, timeout=30):\n"
-                            "    return 0\n", "supervise is not a synchronous function of"),
-        "supervise-async-behind-wraps": ("route.py", lambda t: t + (
+        "supervise-async": ("route.py", lambda t: t + "\nasync def supervise(command, task_id, state, timeout=30):\n"  # act-block malformed/supervise-async replace -> 'supervise-async': ('route.py', lambda t: t, 'supervise is not a synchronous function of'),
+                            "    return 0\n", "supervise is not a synchronous function of"),  # act-end malformed/supervise-async
+        "supervise-async-behind-wraps": ("route.py", lambda t: t + (  # act-block malformed/supervise-async-behind-wraps replace -> 'supervise-async-behind-wraps': ('route.py', lambda t: t, 'supervise is not a synchronous function of'),
             "\nimport functools\n\n\nasync def _async_supervise(command, task_id, state, timeout=30):\n    return 0\n\n\n"
             "@functools.wraps(_async_supervise)\ndef supervise(*args, **kwargs):\n    return _async_supervise(*args, **kwargs)\n"),
-            "supervise is not a synchronous function of"),
+            "supervise is not a synchronous function of"),  # act-end malformed/supervise-async-behind-wraps
         # GPT on 7e9564d (Convos #15, P2): dispatch also calls decide(brief, policy) without now
-        "decide-now-required": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, *, now):\n    return {}\n",
-                                "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),
+        "decide-now-required": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, *, now):\n    return {}\n",  # act-block malformed/decide-now-required replace -> 'decide-now-required': ('brief_route.py', lambda t: t, 'decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)'),
+                                "decide is not a synchronous function of (brief, policy) and of (brief, policy, now=)"),  # act-end malformed/decide-now-required
         # GPT on 8734a32 (P2): async behind a partial of a functools.wraps wrapper
-        "supervise-partial-of-wrapped-async": ("route.py", lambda t: t + (
+        "supervise-partial-of-wrapped-async": ("route.py", lambda t: t + (  # act-block malformed/supervise-partial-of-wrapped-async replace -> 'supervise-partial-of-wrapped-async': ('route.py', lambda t: t, 'supervise is not a synchronous function of'),
             "\nimport functools\n\n\nasync def _async_supervise2(command, task_id, state, timeout=30):\n    return 0\n\n\n"
             "@functools.wraps(_async_supervise2)\ndef _wrapped_supervise2(*args, **kwargs):\n"
             "    return _async_supervise2(*args, **kwargs)\n\n\nsupervise = functools.partial(_wrapped_supervise2)\n"),
-            "supervise is not a synchronous function of"),
+            "supervise is not a synchronous function of"),  # act-end malformed/supervise-partial-of-wrapped-async
         # GPT on eb817e9 (P2): a class binds the arguments but calling it constructs an object
-        "supervise-a-class": ("route.py", lambda t: t + (
+        "supervise-a-class": ("route.py", lambda t: t + (  # act-block malformed/supervise-a-class replace -> 'supervise-a-class': ('route.py', lambda t: t, 'supervise is not a synchronous function of'),
             "\nclass supervise:\n    def __init__(self, command, task_id, state, timeout=30):\n        pass\n"),
-            "supervise is not a synchronous function of"),
+            "supervise is not a synchronous function of"),  # act-end malformed/supervise-a-class
         # GPT on bde1039 (P2): a class or an async __call__ one layer in
-        "supervise-partial-of-a-class": ("route.py", lambda t: t + (
+        "supervise-partial-of-a-class": ("route.py", lambda t: t + (  # act-block malformed/supervise-partial-of-a-class replace -> 'supervise-partial-of-a-class': ('route.py', lambda t: t, 'supervise is not a synchronous function of'),
             "\nimport functools\n\n\nclass _SupervisorClass:\n    def __init__(self, command, task_id, state, timeout=30):\n"
             "        pass\n\n\nsupervise = functools.partial(_SupervisorClass)\n"),
-            "supervise is not a synchronous function of"),
-        "load_host_policy-async-partial-subclass": ("route.py", lambda t: t + (
+            "supervise is not a synchronous function of"),  # act-end malformed/supervise-partial-of-a-class
+        "load_host_policy-async-partial-subclass": ("route.py", lambda t: t + (  # act-block malformed/load_host_policy-async-partial-subclass replace -> 'load_host_policy-async-partial-subclass': ('route.py', lambda t: t, 'load_host_policy is not a synchronous function of'),
             "\nimport functools\n\n\nclass _AsyncPartial(functools.partial):\n    async def __call__(self, *args, **kwargs):\n"
             "        return None, 'x'\n\n\nload_host_policy = _AsyncPartial(lambda path: (None, 'x'))\n"),
-            "load_host_policy is not a synchronous function of"),
+            "load_host_policy is not a synchronous function of"),  # act-end malformed/load_host_policy-async-partial-subclass
         # GPT on 6067c87 (P2): an async function behind a partialmethod __call__ (passed on 3.10 and 3.11)
-        "supervise-async-partialmethod-call": ("route.py", lambda t: t + (
+        "supervise-async-partialmethod-call": ("route.py", lambda t: t + (  # act-block malformed/supervise-async-partialmethod-call replace -> 'supervise-async-partialmethod-call': ('route.py', lambda t: t, 'supervise is not a synchronous function of'),
             "\nimport functools\n\n\nclass _PartialmethodSupervisor:\n"
             "    async def _run(self, command, task_id, state, timeout=30):\n        return 0\n\n"
             "    __call__ = functools.partialmethod(_run)\n\n\nsupervise = _PartialmethodSupervisor()\n"),
-            "supervise is not a synchronous function of"),
-        "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",
-                             "decide is not a synchronous function of"),
-        "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",
-                                       "load_brief is not a synchronous function of"),
-        "load_host_policy-async-callable-object": ("route.py", lambda t: t + (
+            "supervise is not a synchronous function of"),  # act-end malformed/supervise-async-partialmethod-call
+        "decide-generator": ("brief_route.py", lambda t: t + "\ndef decide(brief, policy, now=None):\n    yield {}\n",  # act-block malformed/decide-generator replace -> 'decide-generator': ('brief_route.py', lambda t: t, 'decide is not a synchronous function of'),
+                             "decide is not a synchronous function of"),  # act-end malformed/decide-generator
+        "load_brief-async-generator": ("brief_route.py", lambda t: t + "\nasync def load_brief(path):\n    yield {}\n",  # act-block malformed/load_brief-async-generator replace -> 'load_brief-async-generator': ('brief_route.py', lambda t: t, 'load_brief is not a synchronous function of'),
+                                       "load_brief is not a synchronous function of"),  # act-end malformed/load_brief-async-generator
+        "load_host_policy-async-callable-object": ("route.py", lambda t: t + (  # act-block malformed/load_host_policy-async-callable-object replace -> 'load_host_policy-async-callable-object': ('route.py', lambda t: t, 'load_host_policy is not a synchronous function of'),
             "\nclass _AsyncPolicyLoader:\n    async def __call__(self, path):\n        return None, 'x'\n\n\n"
-            "load_host_policy = _AsyncPolicyLoader()\n"), "load_host_policy is not a synchronous function of"),
+            "load_host_policy = _AsyncPolicyLoader()\n"), "load_host_policy is not a synchronous function of"),  # act-end malformed/load_host_policy-async-callable-object
     }
 
     def test_f1a_the_parent_refuses_helper_exports_of_the_wrong_shape(self):
