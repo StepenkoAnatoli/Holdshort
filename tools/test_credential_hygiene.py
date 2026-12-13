@@ -65,6 +65,12 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        git and gh skip it, and what is there but is not a file fails CLOSED (GPT review of
        c96bda5, F4): a .gitconfig, hosts.yml or .git-credentials that is a directory; the legacy
        folder as a dangling link; a .secrets/holdshort file. The machine's hosts.yml too.
+  C28. where a link the commit holds leads a location to a place outside the commit that the
+       working tree does not lead to (.git-credentials to a file elsewhere, .config/gh or
+       .secrets/holdshort to a directory elsewhere), the commit's run fails CLOSED: what is there
+       is not the commit's to judge, and the run on the checkout reads another place. Where the
+       working tree holds the same link, the run on the checkout reads it, and the commit's
+       does not.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -821,6 +827,50 @@ class CredentialHygiene(unittest.TestCase):
                                  timeout=120, env=env)
             self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
             self.assertIn("is there but is not a file", run.stderr)
+
+    # C28 ------------------------------------------------------------------
+    def test_c28_a_place_the_commit_leads_elsewhere_fails_closed(self):
+        """A link in the commit that leads a location outside the commit, where the working tree leads elsewhere:
+        what is there is the machine's, which the commit's run cannot judge as the commit's and the run on the
+        checkout does not read, so the commit's run refuses (user_checkout.elsewhere())."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, machine, outside = tmp / "checkout", tmp / "machine", tmp / "outside"
+            for d in (checkout, machine, outside / "gh", outside / "keys"):
+                d.mkdir(parents=True)
+            (outside / "creds").write_text("https://someone:not-a-real-token@example.com\n", encoding="utf-8")
+            (outside / "gh" / "hosts.yml").write_text("github.com:\n    user: someone\n", encoding="utf-8")
+            (outside / "keys" / "a.key").write_text("x\n", encoding="utf-8")
+
+            def committed(tree: Path):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            for n, (rel, target) in enumerate(((".git-credentials", outside / "creds"),
+                                               (".config/gh", outside / "gh"),
+                                               (".secrets/holdshort", outside / "keys"))):
+                with self.subTest(rel=rel, working_tree="no such link"):
+                    tree = tmp / f"tree-{n}"
+                    (tree / rel).parent.mkdir(parents=True)
+                    os.symlink(target, tree / rel)
+                    done = committed(tree)
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(f"the commit leads {rel}", done.stderr)
+                    self.assertNotIn("not-a-real-token", done.stdout + done.stderr)
+                with self.subTest(rel=rel, working_tree="the same link"):
+                    (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(target, checkout / rel)
+                    try:
+                        done = committed(tree)
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    finally:
+                        os.unlink(checkout / rel)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
