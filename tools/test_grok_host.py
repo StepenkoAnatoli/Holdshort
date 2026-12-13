@@ -3068,7 +3068,8 @@ class GPTReviewEb817e9(GPTReview8734a32):
         self.assertEqual((len(issued), len(consumed)), (170, 42))
         g = len(GEN_LINE)  # the auth ledger's generation record
         o = D.OUTCOME_LINE_BYTES + D.COMMITTED_LINE_BYTES  # the longest outcome record and its marker: 327 + 43 in
-        self.assertEqual(o, 514)  # mock mode's format, 471 + 43 with #187's request id, cost and real record length
+        self.assertEqual(o, 520)  # mock mode's format, 477 + 43 with #187's request id, cost, real record length and
+        # longest class (content_filtered, the owner's decision of 2026-12-12)
         each = 170 + 42 + o  # what each dispatch owes until written: issued, consumed, its outcome and marker
         outcome = f"outcome {n1} {h1} {tj(h1)} completed 200 {'e5' * 32} 120 - -\ncommitted {n1}\n"
         cases = {  # label: (ledger, auth ledger, bytes needed for one more reservation)

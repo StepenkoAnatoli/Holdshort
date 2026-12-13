@@ -5402,7 +5402,7 @@ class Coord26_RealOutcomes(Base):
                  "length", D0.REJECTED_FINAL),
                 ("content_filter", dict(reply(), choices=[{"message": {"content": "part"},
                                                            "finish_reason": "content_filter"}]),
-                 "unverified", D0.REJECTED_FINAL),
+                 "content_filtered", D0.REJECTED_FINAL),
                 ("another model", reply(model="other-model"), "unverified", D0.REJECTED_FINAL)):
             with self.subTest(name):
                 self.fresh()
@@ -5415,6 +5415,135 @@ class Coord26_RealOutcomes(Base):
                 self.assertIn("NOT settled", self.out)
                 o = self.outcomes()
                 self.assertEqual([(x[4], x[9]) for x in o], [(cls, "-")], o)
+
+    # the owner's decision of 2026-12-12 (via the coordinator, after GPT's design answer, option A): a complete,
+    # identity-verified 200 reply whose one choice finishes "content_filter" is "content_filtered": final. It
+    # releases nothing for a retry: the child exits REJECTED_FINAL (never repaired), and the task id is refused any
+    # further dispatch before any reservation or request, whatever its repair allowance; a retry needs a new task id
+    @staticmethod
+    def filtered(usage="default"):
+        doc = reply(usage=usage) if usage != "default" else reply()
+        doc["choices"] = [{"message": {"content": "", "refusal": "declined"}, "finish_reason": "content_filter"}]
+        return doc
+
+    FILTERED = [
+        # name, usage, whether complete usage proves the cost (the outcome then records the settled cost; else "-",
+        # the spend ledger keeping its conservative settlement, as for any reply)
+        ("output generated, nonzero cost", {"prompt_tokens": 700, "completion_tokens": 40, "cost": 0.0011}, True),
+        ("no output, prompt charged", {"prompt_tokens": 700, "completion_tokens": 0, "cost": 0.0007}, True),
+        ("no output, zero cost", {"prompt_tokens": 700, "completion_tokens": 0, "cost": 0}, True),
+        ("no usage at all", None, False),
+    ]
+
+    def assertRefusedBeforeReservation(self, dec):
+        """A fresh decision for the same task id is refused before any reservation or request."""
+        spent = None
+        try:
+            spent = load("openrouter.py").spent_micro(self.spend)
+        except Exception:  # noqa: BLE001 - no spend ledger yet
+            pass
+        self._fresh_n = getattr(self, "_fresh_n", 0) + 1  # a new decision hash each time: never a replay
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=17000 + self._fresh_n))
+        self.assertEqual(dec2["task-id"], dec["task-id"])
+        rec2 = Recorder(payload=reply())
+        rc, _, D, OR = self.dispatch(bp, pp, dp, rec=rec2)
+        self.assertEqual((rc, rec2.calls), (D.REFUSED, []), self.out)
+        self.assertIn("content-filtered", self.out)
+        self.assertIn("No request sent", self.out)
+        if spent is not None:
+            self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
+        a = self.used.with_name(self.used.name + ".auth")
+        self.assertNotIn(dec2["decision-sha256"], self.used.read_text() + a.read_text(), "the refusal reserved it")
+
+    def test_a_content_filtered_reply_is_final_and_its_task_is_refused_again(self):
+        D0 = load("dispatch.py")
+        for name, usage, proven in self.FILTERED:
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=self.filtered(usage))
+                rc, child, dec, D, OR = self.run_one(rec)
+                self.assertEqual((child, len(rec.calls)), (D0.REJECTED_FINAL, 1), self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                spent = OR.spent_micro(self.spend)  # one call: the ledger holds its settlement
+                self.assertGreater(spent, 0)
+                cost = str(spent) if proven else "-"
+                self.assertEqual([(o[4], o[5], o[9]) for o in self.outcomes()], [("content_filtered", "200", cost)])
+                self.assertIn("stopped by a content filter: that outcome is final", self.out)
+                self.assertFalse((self.dir / "state" / "response-content.txt").exists())
+                self.assertRefusedBeforeReservation(dec)
+                # again, after a supervisor restart (a fresh watchdog state): the ledger still refuses it
+                for f in (self.dir / "state").glob("watchdog-state.json*"):
+                    f.unlink()
+                self.assertRefusedBeforeReservation(dec)
+
+    def test_a_content_filtered_reply_on_the_repair_after_a_rate_limit_is_final(self):
+        # two dispatches of one task id: the first is rate limited (429, released, its one repair allowed); the repair,
+        # a fresh decision, gets a filtered reply and is final (exit 8); a third is refused before any reservation
+        self.fresh()
+        first = self._http(429, RATE_LIMITED)
+        rc1, child1, dec1, D, OR = self.run_one(first)
+        self.assertEqual((child1, len(first.calls)), (D.RESPONSE_UNVERIFIED, 1), self.out)
+        child = []
+
+        def spy(D, OR):
+            real = D.send_child
+            D.send_child = lambda argv: child.append(real(argv)) or child[-1]
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=15000))
+        self.assertEqual(dec2["task-id"], dec1["task-id"])
+        rec = Recorder(payload=self.filtered())
+        rc2, _, D, OR = self.dispatch(bp, pp, dp, rec=rec, prepare=spy)
+        self.assertEqual((child, len(rec.calls)), ([D.REJECTED_FINAL], 1), self.out)
+        self.assertNotEqual(rc2, 0, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["rejected", "content_filtered"])
+        self.assertRefusedBeforeReservation(dec2)
+
+    def test_another_model_stays_unverified_and_repairable(self):
+        # only the content filter moved: a complete reply from another model or provider is "unverified", as before
+        self.fresh()
+        doc = reply(model="other-model")
+        doc["choices"][0]["finish_reason"] = "content_filter"
+        rec = Recorder(payload=doc)
+        rc, child, dec, D, OR = self.run_one(rec)
+        self.assertEqual(child, D.RESPONSE_UNVERIFIED, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()][:1], ["unverified"])
+
+    def test_a_content_filtered_outcome_that_cannot_be_recorded_blocks(self):
+        # the outcome write fails: nothing is recorded, the dispatch stays unresolved (blocked), never a success
+        self.fresh()
+        rec = Recorder(payload=self.filtered())
+
+        def broken(D, OR):
+            def fail(*a, **k):
+                self.fire("outcome write")
+                raise OSError(28, "No space left on device")
+            D._record_outcome = fail
+        rc, child, dec, D, OR = self.run_one(rec, prepare=broken)
+        self.assertFired("outcome write")
+        self.assertEqual(self.outcomes(), [])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(len(rec.calls), 1, self.out)
+        rc2, out2, _ = self.again()
+        self.assertNotEqual(rc2, 0, out2)
+        self.assertIn("job blocked", out2)
+
+    def test_content_filtered_is_a_valid_outcome_line_and_never_admits_its_task(self):
+        D = load("dispatch.py")
+        # its minimum recorded length is a reply classify_real() takes as content_filtered (as #185 pins its own)
+        minimal = {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}
+        self.assertEqual(D.MIN_RESPONSE_BYTES["content_filtered"], len(json.dumps(minimal, separators=(",", ":"))))
+        self.fresh()
+        self.run_one(Recorder(payload=self.filtered()))  # a real child's record, with the minimal reply in it
+        record = json.loads(sorted((self.dir / "state").glob("dispatch-*/response.json"))[-1].read_text())
+        self.assertEqual(D.classify_real(record)[0], "content_filtered")
+        self.assertEqual(D.classify_real(dict(record, response=minimal))[0], "content_filtered")
+        self.assertIn("content_filtered", D.OUTCOME_CLASSES)
+        self.assertEqual(D.child_exit("content_filtered"), D.REJECTED_FINAL)
+        self.assertEqual(D.child_exit("content_filtered", "200", repairable=False), D.REJECTED_FINAL)
+        longest = max(len(c) for c in D.OUTCOME_CLASSES)
+        line = D._outcome_line("a" * 32, "b" * 64, "t" * 128, "content_filtered", "200", "c" * 64,
+                               str(D.REAL_RECORD_MAX_BYTES), "r" * 128, "9" * D.COST_DIGITS)
+        self.assertLessEqual(len(line) + 1, D.OUTCOME_LINE_BYTES)  # the capacity accounting holds the longest class
+        self.assertGreaterEqual(D.OUTCOME_LINE_BYTES, len(line.replace("content_filtered", "x" * longest)) + 1)
 
     def test_a_rate_limit_whose_settlement_failed_is_never_repaired(self):
         # GPT round 25 on #187, F2: the one repairable rejection (429) is withheld its repair too when the spend ledger

@@ -673,10 +673,24 @@ opt-in OpenRouter real mode described below.
       choice finishing `stop` with string content, the decision's model and
       provider, settled in the spend ledger; `length` the same, finishing
       `length`.
-    - `unverified`: such a complete completion that fails local
-      verification: another model or provider, or `content_filter`. A
-      failed settlement is local bookkeeping: the reply keeps its own class
-      (`completed`, `length`, `unverified` or `rejected`) with cost `-`, the
+    - `unverified`: such a complete completion from another model or
+      provider.
+    - `content_filtered` (the owner's decision of 2026-12-12): such a
+      complete completion from the decision's model and provider whose one
+      choice finishes `content_filter`. It is final: the child exits 8
+      (never repaired), and the task id is refused any further dispatch,
+      under both locks and before any reservation or request, whatever
+      repair allowance is left; a deliberate retry needs a new task id. Its
+      spend is settled as for any reply (the actual charge kept). OpenRouter
+      normalises provider finishes, and `content_filter` also carries a
+      model's refusal (`message.refusal`); prompt processing may be charged
+      even when no content is generated, so a repair would likely pay again
+      for the same filtered result. Mock mode leaves the filter unresolved.
+      Records written before this decision keep their class (an earlier
+      `unverified` outcome is not reinterpreted).
+    - A failed settlement is local bookkeeping: the reply keeps its own class
+      (`completed`, `length`, `unverified`, `content_filtered` or
+      `rejected`) with cost `-`, the
       reservation stays at its worst case, the parent reports the failure,
       and nothing is repaired: a class that would be repair-eligible exits 8
       instead of 7 (released, never repaired).
@@ -721,11 +735,9 @@ opt-in OpenRouter real mode described below.
       usage proved it; otherwise `-`, and the spend ledger keeps its
       conservative settlement (an error is never read as a cost of zero).
       The parent records the outcome before publishing anything.
-  - Design choices for review (#187, not owner decisions): in real mode
-    `content_filter` is `unverified` (the provider ended the generation:
-    terminal, repair-eligible), where mock mode leaves it unresolved; only
-    a 429 rejection is repair-eligible; `length` is repair-eligible (#185's
-    own choice).
+  - Design choices for review (#187, not owner decisions): only a 429
+    rejection is repair-eligible; `length` is repair-eligible (#185's own
+    choice). A content-filtered reply is final (the owner's decision above).
   - Everything else leaves the dispatch unresolved and its task id blocked:
     a lost connection, a timeout, a killed child, a truncated or malformed
     body, a 200 carrying an error, any other status (502 and 504 included),
@@ -766,8 +778,12 @@ opt-in OpenRouter real mode described below.
     may follow (a fresh decision); the ledger counts these since the task's
     last `completed` outcome, so a new watchdog state directory never
     restores the allowance, and a later rerun after a `completed` outcome
-    starts a new run. The child exits 0 (completed), 7 (unverified or
-    length), 6 (closed before sending) or 5 (anything else), and the
+    starts a new run. After a `content_filtered` outcome (real mode) the
+    task id is never admitted again. The child exits 0 (completed), 7
+    (unverified, length or a 429 rejection), 8 (any other rejection, a
+    content-filtered reply, or a repair-eligible reply whose settlement
+    failed: released, never repaired), 6 (closed before sending) or 5
+    (anything else), and the
     supervisor is invoked with `--repair-exit-code 6 --repair-exit-code 7`:
     any other exit is terminal there. The exit code alone never admits a
     repair: the dispatcher admits one only under both locks, from the

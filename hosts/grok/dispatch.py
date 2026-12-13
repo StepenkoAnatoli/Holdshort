@@ -138,11 +138,16 @@ REAL_RECORD_MAX_BYTES = 6 * 16 * 1024 * 1024 + 1024 * 1024
 # status is that 4xx. The request id is the reply's generation id or "-"; the cost is the settled microdollars when
 # complete usage proved it, else "-" (unknown: the spend ledger keeps the conservative settlement). Real records are
 # bounded by REAL_RECORD_MAX_BYTES, mock responses by RESPONSE_MAX_BYTES.
-OUTCOME_CLASSES = ("closed", "completed", "unverified", "length", "rejected")
+# "content_filtered" (#187, the owner's decision of 2026-12-12): a complete, identity-verified 200 reply whose one choice
+# finishes "content_filter" (OpenRouter's normalised finish, which also carries a model's refusal, message.refusal).
+# It is final: the child exits REJECTED_FINAL (never repaired), and _job_problem refuses any further dispatch of its
+# task id, whatever repair allowance is left; a retry needs a new task id. Real mode only (#185's mock set leaves the
+# filter unresolved).
+OUTCOME_CLASSES = ("closed", "completed", "unverified", "length", "rejected", "content_filtered")
 REJECTION_STATUSES = ("400", "401", "402", "403", "404", "413", "422", "429")  # openrouter.REJECTION_STATUSES
 REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 COST_DIGITS = 16
-OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + len("unverified") + 1 + 3 + 1 + 64 + 1
+OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + max(map(len, OUTCOME_CLASSES)) + 1 + 3 + 1 + 64 + 1
                       + len(str(REAL_RECORD_MAX_BYTES)) + 1 + 128 + 1 + COST_DIGITS + 1)
 # An outcome counts only with its commit marker, "committed <nonce>", appended under the same locks after the outcome's
 # own flush succeeded (GPT on 31ce96a, F1): a line whose flush failed can stay visible, and a later flush that
@@ -159,7 +164,8 @@ REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance ro
 # outcomes that resolve a dispatch, and release its task id: "closed" (the authorization closed for good before any
 # request: by the child that consumed it and refused, or by the parent for one no child consumed), "completed" (HTTP
 # 200, the whole body, a valid chat completion that passes local verification), "unverified" (the same, failing local
-# verification) and "length" (a valid completion cut at its token limit). Anything else leaves the dispatch unresolved
+# verification) and "length" (a valid completion cut at its token limit); in real mode also "rejected" and
+# "content_filtered" (#187; the latter final: its task id is never admitted again). Anything else leaves the dispatch unresolved
 # and its task id blocked: a lost connection, a timeout, a kill, a truncated or malformed body, a 200 carrying an error,
 # any other status (502 and 504 included), an artifact that cannot be read, or a completion record that could not be
 # written. Repairs: after "closed", "unverified" or "length" one more dispatch of the task may follow (REPAIR_ALLOWANCE,
@@ -808,6 +814,10 @@ MIN_RESPONSE_BODIES = {
     "length": {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
 }
 MIN_RESPONSE_BYTES = {cls: len(json.dumps(body, separators=(",", ":"))) for cls, body in MIN_RESPONSE_BODIES.items()}
+# real mode's own class (#187): the shortest reply classify_real() takes as "content_filtered" (a test pins it); kept
+# out of MIN_RESPONSE_BODIES, which #185 pins to the mock classify()
+MIN_RESPONSE_BYTES["content_filtered"] = len(json.dumps(
+    {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}, separators=(",", ":")))
 
 
 def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
@@ -860,6 +870,12 @@ def _job_problem(pair, job: str, path: Path):
                     + (f" (nonce {n})" if n is not None else "") + f" is {state}; a task id has at most one unresolved "
                     "dispatch, and is admitted again only after a terminal outcome is recorded; there is no automatic "
                     'reconcile (see "Recovering an unresolved dispatch" in hosts/grok/README.md)')
+        if o.cls == "content_filtered":
+            # final (the owner's decision of 2026-12-12): never admitted again, whatever allowance is left; a filtered
+            # outcome never resets the repair count either
+            return (f"task {job} ended with a content-filtered reply in ledger {path.name} (decision {d}): a "
+                    "content-filtered outcome is final, and the task id is not dispatched again; a deliberate retry "
+                    "needs a new task id (see hosts/grok/README.md)")
         since_completed = 0 if o.cls == "completed" else since_completed + 1
     if since_completed > REPAIR_ALLOWANCE:
         return (f"task {job} has used its repair allowance in ledger {path.name}: {since_completed} dispatches since "
@@ -1772,13 +1788,16 @@ REPAIRABLE_REJECTIONS = ("429",)
 
 def child_exit(cls, status: str = "-", repairable: bool = True) -> int:
     """The child's exit for an outcome class (see Job identity): 0 completed; 7 unverified, length or a repairable
-    rejection (the supervisor's conditional repair); REJECTED_FINAL for any other rejection; 5 when unresolved.
+    rejection (the supervisor's conditional repair); REJECTED_FINAL for any other rejection and for content_filtered
+    (final); 5 when unresolved.
     repairable=False (a real reply whose settlement failed or whose record notes an error) turns the repair exit 7 into
     REJECTED_FINAL: resolved, never repaired (GPT round 25 on #187, F2)."""
     if cls == "completed":
         return 0
     if cls == "rejected":
         rc = RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
+    elif cls == "content_filtered":
+        rc = REJECTED_FINAL  # final (the owner's decision of 2026-12-12): released, never repaired
     else:
         rc = RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
     return REJECTED_FINAL if rc == RESPONSE_UNVERIFIED and not repairable else rc
@@ -1884,10 +1903,11 @@ def classify_real(r: dict, dec: dict | None = None):
       finish_reason "error"), one choice finishing "stop" with string content, the decision's model and provider,
       settled in the spend ledger and no error in the record;
     - length: the same, finishing "length";
-    - unverified: the same complete, error-free completion that fails local verification: another model or provider,
-      or finish_reason "content_filter" (a design choice for review: #185's mock set leaves it unresolved). A
-      settlement that failed, or an error noted in the record, keeps the reply's own class with cost "-": local
-      bookkeeping never makes a reply repairable;
+    - unverified: the same complete, error-free completion from another model or provider. A settlement that
+      failed, or an error noted in the record, keeps the reply's own class with cost "-": local bookkeeping never
+      makes a reply repairable;
+    - content_filtered: the same complete, error-free completion from the decision's model and provider, finishing
+      "content_filter": final (the owner's decision of 2026-12-12; #185's mock set leaves the filter unresolved);
     - rejected: an explicit provider rejection, an HTTP status in openrouter.REJECTION_STATUSES whose whole error body
       is an error object (the record's "rejection");
     - None: anything else (a 200 carrying any provider error, 408, every 5xx, a truncated, malformed or dropped body, a
@@ -1931,7 +1951,9 @@ def classify_real(r: dict, dec: dict | None = None):
         # report_real reports the failure (the coordinator on the plan)
         cost = "-"
     if finish == "content_filter":
-        return "unverified", "a complete reply stopped by a content filter", "200", rid, cost
+        # final (the owner's decision of 2026-12-12; GPT's design answer, option A): a repair would resend the same
+        # request, likely filtered again and charged again
+        return "content_filtered", "a complete reply stopped by a content filter (final)", "200", rid, cost
     if finish == "length":
         return "length", "a valid completion cut at its token limit", "200", rid, cost
     return "completed", "a complete, verified reply", "200", rid, cost
@@ -2748,6 +2770,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
         elif r.get("identity-ok") is True and not identity:
             print(shown(f"the reported model or provider is not this decision's ({r['model-reported']!r}, "
                         f"{r['provider-reported']!r})"))
+        elif r.get("status") == 200 and r.get("identity-ok") is True and finish == "content_filter":
+            # final (the owner's decision of 2026-12-12): classify_real's content_filtered
+            print("the reply was stopped by a content filter: that outcome is final, and this task id is not "
+                  "dispatched again (a deliberate retry needs a new task id)")
         elif r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
             print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:
