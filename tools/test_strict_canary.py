@@ -1950,6 +1950,30 @@ class BreakTestDa022c2(unittest.TestCase):
             with self.subTest(repo=repo, root=root):
                 self.assertIsNone(sc.target_error(repo, root))
 
+    def test_h4_a_definitely_refused_check_is_not_reported_as_left_behind(self):
+        for status in (403, 422):
+            with self.subTest(status=status):
+                canary, code = run_probe(FakeApi(check_runs_status=status, delete_status=500))
+                self.assertEqual(code, 1)
+                self.assertIn("cleanup failed", canary.failure)
+                self.assertNotIn("green check must not", canary.failure)
+                self.assertIn("no green check was placed yet", canary.failure)
+
+    def test_h4_a_refused_post_refresh_check_keeps_the_pre_merge_one(self):
+        # The pre-merge check is on a head; refusing the second POST must not
+        # make cleanup say no green check was placed.
+        class SecondCheckRefused(FakeApi):
+            def call(self, method, path, body=None):
+                if (method == "POST" and path == f"/repos/{REPO}/check-runs"
+                        and (body or {}).get("head_sha") == HEAD2):
+                    self.calls.append((method, path, body))
+                    return 422, {"message": "Unprocessable"}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(SecondCheckRefused(delete_status=500))
+        self.assertEqual(code, 1)
+        self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
 
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""

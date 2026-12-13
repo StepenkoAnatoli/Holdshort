@@ -206,9 +206,11 @@ def _sha(raw) -> str | None:
 
 
 def _state_text(raw) -> str:
-    """A mergeable_state as text. GitHub sends a string; anything else (a
-    number, a list, an object) is shown by its repr so that it can never equal
-    an accepted state, be unhashable in a set lookup, or break a join."""
+    """A mergeable_state as text. GitHub sends a non-empty string, kept as is.
+    A missing value (None) or an empty string reads as "unknown"; anything else
+    (a number, a boolean, a list, an object) is shown by its repr, so that it can
+    never equal an accepted state, be unhashable in a set lookup, or break a
+    join."""
     if isinstance(raw, str) and raw:
         return raw
     return "unknown" if raw in (None, "") else repr(raw)
@@ -711,7 +713,11 @@ class StrictCanary:
         self._step("head-is-stale", f"behind_by={behind}, ahead_by={ahead}, head={self.head[:7]}")
 
     def _synthetic_green_check(self, head: str, label: str) -> None:
-        self.check_attempted = True  # set before the POST: a lost answer may still have made one
+        # Set before the POST: a lost answer or a 5xx may still have made one.
+        # A definite 4xx made none, so the flag goes back to what it was (an
+        # earlier check, such as the pre-merge one, may still be on a head).
+        placed_before = self.check_attempted
+        self.check_attempted = True
         status, payload = self.api.call(
             "POST",
             f"/repos/{self.repo}/check-runs",
@@ -723,6 +729,8 @@ class StrictCanary:
                 "output": {"title": "synthetic check — not gate evidence", "summary": SYNTHETIC_DISCLOSURE},
             },
         )
+        if 400 <= status < 500:
+            self.check_attempted = placed_before
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot place the green {CHECK_NAME} check on the throwaway head (HTTP {status}): "
@@ -984,7 +992,7 @@ class StrictCanary:
                 self.cleanup_failed = True
                 self._fail(
                     f"cleanup failed: deleting {self.branch} -> HTTP {status} {payload} — "
-                    + ("a stale head with a green check must not be left behind"
+                    + ("a stale head with a green check must not be left behind"  # placed, or possibly placed
                        if self.check_attempted else
                        "no green check was placed yet, but the throwaway branch is left behind")
                 )
