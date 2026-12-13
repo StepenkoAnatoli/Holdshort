@@ -46,6 +46,7 @@ import concurrent.futures
 import contextlib
 import functools
 import inspect
+import io
 import json
 import os
 import posixpath
@@ -55,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tokenize
 import traceback
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -148,6 +150,20 @@ ALLOWED_SYNTAX = frozenset({
 # an annotation (a parameter's, a return's, an annotated assignment's) holds only these: names, attributes,
 # subscripts, constants, tuples and "|"; the host suites use exactly these.
 ANNOTATION_SYNTAX = frozenset({"Name", "Attribute", "Subscript", "Constant", "Tuple", "BinOp", "BitOr", "Load"})
+# A node's fields beyond its type (GPT on de1295d, F1): every field that holds neither a node, a list nor None is a
+# flag, with exactly the values the host suites use (an async comprehension is a comprehension with is_async 1, a
+# relative import an ImportFrom with level 1 or more, an import under another name an alias with an asname; a
+# type_comment is set only by a parse the inventory never makes), or text the name and constant rules judge; any
+# other value, of any other field, is an error (tools/test_fault_mutants.py checks both ways).
+FLAG_FIELDS = {("comprehension", "is_async"): frozenset({0}), ("ImportFrom", "level"): frozenset({0}),
+               ("AnnAssign", "simple"): frozenset({1}), ("FormattedValue", "conversion"): frozenset({-1, 114}),
+               ("Constant", "kind"): frozenset({None}), ("alias", "asname"): frozenset({None}),
+               **{(name, "type_comment"): frozenset({None})
+                  for name in ("Assign", "AsyncFunctionDef", "For", "FunctionDef", "With", "arg")}}
+TEXT_FIELDS = frozenset({("Name", "id"), ("Attribute", "attr"), ("alias", "name"), ("arg", "arg"),
+                         ("keyword", "arg"), ("FunctionDef", "name"), ("AsyncFunctionDef", "name"),
+                         ("ClassDef", "name"), ("ExceptHandler", "name"), ("ImportFrom", "module"),
+                         ("Constant", "value")})
 # the script runners: only exec, eval and compile by their own unbound builtin names, given a literal source (and,
 # for compile, a literal mode); runpy under any name, and a runner under any other binding, is an error
 RUNNERS = {"exec", "eval", "compile"}
@@ -156,10 +172,36 @@ RUNNERS = {"exec", "eval", "compile"}
 FRAME_ATTRS = {"__globals__", "f_globals", "f_locals", "f_builtins", "f_back", "gi_frame", "cr_frame", "ag_frame",
                "tb_frame"}
 OBJECT_REACHERS = {"gc", "ctypes"}
+# Every import the host suites and their scripts make, exactly (GPT on de1295d, F5, F6): ("import", module) for
+# `import module`, ("from", module, name) for `from module import name`, none under another name (alias.asname) or
+# relative (ImportFrom.level; both flags). Any other import statement is an error, used or not; an import call
+# (__import__, import_module, find_spec, resolve_name) may name only a module the host suites import by statement,
+# and a fromlist only names they import from it (tools/test_fault_mutants.py checks the set both ways).
+IMPORT_ALLOWLIST = frozenset({
+    ("from", "__future__", "annotations"), ("from", "contextlib", "redirect_stderr"),
+    ("from", "contextlib", "redirect_stdout"), ("from", "datetime", "datetime"), ("from", "datetime", "timedelta"),
+    ("from", "datetime", "timezone"), ("from", "pathlib", "Path"), ("from", "types", "SimpleNamespace"),
+    ("from", "unittest", "mock"), ("from", "unittest.mock", "patch"),
+    *(("import", m) for m in (
+        "builtins", "contextlib", "copy", "errno", "fcntl", "functools", "hashlib", "holdshort_bt742_no_such_module",
+        "http.server", "importlib.util", "io", "itertools", "json", "math", "os", "re", "select", "shutil",
+        "signal", "socket", "stat", "subprocess", "sys", "tempfile", "threading", "time", "tracemalloc", "unittest",
+        "urllib.error", "urllib.request"))})
+IMPORTED_MODULES = frozenset(form[1] for form in IMPORT_ALLOWLIST if form[0] == "import")
+
+
+def import_forms(node: ast.AST) -> list[tuple[str, ...]]:
+    """The import forms an import statement makes, as IMPORT_ALLOWLIST spells them (a relative one with its dots)."""
+    if isinstance(node, ast.Import):
+        return [("import", a.name) for a in node.names]
+    if isinstance(node, ast.ImportFrom):
+        return [("from", "." * node.level + (node.module or ""), a.name) for a in node.names]
+    return []
 
 
 def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
-    """Every node outside ALLOWED_SYNTAX, and every annotation outside ANNOTATION_SYNTAX, as (line, problem)."""
+    """Every node outside ALLOWED_SYNTAX, every flag field outside FLAG_FIELDS' values, every other field that is
+    no node, list, None or judged text, and every annotation outside ANNOTATION_SYNTAX, as (line, problem)."""
     out = []
 
     def line(node):
@@ -170,6 +212,14 @@ def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[in
         name = type(node).__name__
         if name not in ALLOWED_SYNTAX:
             out.append((line(node), f"a {name} (syntax no host suite uses): the inventory does not judge it"))
+        for field, value in ast.iter_fields(node):
+            if (name, field) in FLAG_FIELDS:
+                if value not in FLAG_FIELDS[name, field]:
+                    out.append((line(node), f"a {name} with {field} {value!r} (a form no host suite uses): the "
+                                            "inventory does not judge it (GPT on de1295d, F1)"))
+            elif (name, field) not in TEXT_FIELDS and not (value is None or isinstance(value, (ast.AST, list))):
+                out.append((line(node), f"a {name} with {field} {value!r} (a field no host suite sets): the inventory "
+                                        "does not judge it (GPT on de1295d, F1)"))
         notes = [node.annotation] if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation else []
         notes += [node.returns] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns else []
         for note in notes:
@@ -178,6 +228,131 @@ def syntax_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[in
                         or isinstance(n, ast.BinOp) and not isinstance(n.op, ast.BitOr)):
                     out.append((line(n), f"an annotation holding a {type(n).__name__}: the inventory accepts only "
                                          "names, attributes, subscripts, constants, tuples and |"))
+    return out
+
+
+# The token rules (the coordinator's direction on de1295d; GPT on de1295d, F4, F5): a dunder identifier or string
+# only at a position the host suites use one (token_position: the parent's type and field, a call argument's callee);
+# an identifier or string naming a standard module only as the host suites name one, unless they import a module of
+# that top-level name. tools/test_fault_mutants.py checks both sets are exactly the host suites'.
+# The standard library's module names, pinned: the union of sys.stdlib_module_names on Python 3.10, 3.11 and 3.13
+# (each fixed per version, on every platform), so a token means the same on each (imp, say, left the standard library
+# in 3.12); tools/test_fault_mutants.py checks the running Python's own are all here.
+STANDARD_MODULES = frozenset({
+    '__future__', '_abc', '_aix_support', '_android_support', '_apple_support', '_ast', '_asyncio', '_bisect',
+    '_blake2', '_bootsubprocess', '_bz2', '_codecs', '_codecs_cn', '_codecs_hk', '_codecs_iso2022', '_codecs_jp',
+    '_codecs_kr', '_codecs_tw', '_collections', '_collections_abc', '_colorize', '_compat_pickle', '_compression',
+    '_contextvars', '_crypt', '_csv', '_ctypes', '_curses', '_curses_panel', '_datetime', '_dbm', '_decimal',
+    '_elementtree', '_frozen_importlib', '_frozen_importlib_external', '_functools', '_gdbm', '_hashlib', '_heapq',
+    '_imp', '_interpchannels', '_interpqueues', '_interpreters', '_io', '_ios_support', '_json', '_locale', '_lsprof',
+    '_lzma', '_markupbase', '_md5', '_msi', '_multibytecodec', '_multiprocessing', '_opcode', '_opcode_metadata',
+    '_operator', '_osx_support', '_overlapped', '_pickle', '_posixshmem', '_posixsubprocess', '_py_abc', '_pydatetime',
+    '_pydecimal', '_pyio', '_pylong', '_pyrepl', '_queue', '_random', '_scproxy', '_sha1', '_sha2', '_sha256', '_sha3',
+    '_sha512', '_signal', '_sitebuiltins', '_socket', '_sqlite3', '_sre', '_ssl', '_stat', '_statistics', '_string',
+    '_strptime', '_struct', '_suggestions', '_symtable', '_sysconfig', '_thread', '_threading_local', '_tkinter',
+    '_tokenize', '_tracemalloc', '_typing', '_uuid', '_warnings', '_weakref', '_weakrefset', '_winapi', '_wmi',
+    '_zoneinfo', 'abc', 'aifc', 'antigravity', 'argparse', 'array', 'ast', 'asynchat', 'asyncio', 'asyncore', 'atexit',
+    'audioop', 'base64', 'bdb', 'binascii', 'binhex', 'bisect', 'builtins', 'bz2', 'cProfile', 'calendar', 'cgi',
+    'cgitb', 'chunk', 'cmath', 'cmd', 'code', 'codecs', 'codeop', 'collections', 'colorsys', 'compileall',
+    'concurrent', 'configparser', 'contextlib', 'contextvars', 'copy', 'copyreg', 'crypt', 'csv', 'ctypes', 'curses',
+    'dataclasses', 'datetime', 'dbm', 'decimal', 'difflib', 'dis', 'distutils', 'doctest', 'email', 'encodings',
+    'ensurepip', 'enum', 'errno', 'faulthandler', 'fcntl', 'filecmp', 'fileinput', 'fnmatch', 'fractions', 'ftplib',
+    'functools', 'gc', 'genericpath', 'getopt', 'getpass', 'gettext', 'glob', 'graphlib', 'grp', 'gzip', 'hashlib',
+    'heapq', 'hmac', 'html', 'http', 'idlelib', 'imaplib', 'imghdr', 'imp', 'importlib', 'inspect', 'io', 'ipaddress',
+    'itertools', 'json', 'keyword', 'lib2to3', 'linecache', 'locale', 'logging', 'lzma', 'mailbox', 'mailcap',
+    'marshal', 'math', 'mimetypes', 'mmap', 'modulefinder', 'msilib', 'msvcrt', 'multiprocessing', 'netrc', 'nis',
+    'nntplib', 'nt', 'ntpath', 'nturl2path', 'numbers', 'opcode', 'operator', 'optparse', 'os', 'ossaudiodev',
+    'pathlib', 'pdb', 'pickle', 'pickletools', 'pipes', 'pkgutil', 'platform', 'plistlib', 'poplib', 'posix',
+    'posixpath', 'pprint', 'profile', 'pstats', 'pty', 'pwd', 'py_compile', 'pyclbr', 'pydoc', 'pydoc_data', 'pyexpat',
+    'queue', 'quopri', 'random', 're', 'readline', 'reprlib', 'resource', 'rlcompleter', 'runpy', 'sched', 'secrets',
+    'select', 'selectors', 'shelve', 'shlex', 'shutil', 'signal', 'site', 'smtpd', 'smtplib', 'sndhdr', 'socket',
+    'socketserver', 'spwd', 'sqlite3', 'sre_compile', 'sre_constants', 'sre_parse', 'ssl', 'stat', 'statistics',
+    'string', 'stringprep', 'struct', 'subprocess', 'sunau', 'symtable', 'sys', 'sysconfig', 'syslog', 'tabnanny',
+    'tarfile', 'telnetlib', 'tempfile', 'termios', 'textwrap', 'this', 'threading', 'time', 'timeit', 'tkinter',
+    'token', 'tokenize', 'tomllib', 'trace', 'traceback', 'tracemalloc', 'tty', 'turtle', 'turtledemo', 'types',
+    'typing', 'unicodedata', 'unittest', 'urllib', 'uu', 'uuid', 'venv', 'warnings', 'wave', 'weakref', 'webbrowser',
+    'winreg', 'winsound', 'wsgiref', 'xdrlib', 'xml', 'xmlrpc', 'zipapp', 'zipfile', 'zipimport', 'zlib', 'zoneinfo'})
+_IMPORTED_TOPS = frozenset(m.split(".")[0] for m in IMPORTED_MODULES) | frozenset(
+    form[1].split(".")[0] for form in IMPORT_ALLOWLIST if form[0] == "from")
+DUNDER_POSITIONS = frozenset({
+    ('AsyncFunctionDef', '__call__', 'ClassDef.body'), ('Attribute', '__call__', 'Call.args of self.assertNotIn'),
+    ('Attribute', '__call__', 'Call.func'), ('Attribute', '__import__', 'Assign.value'),
+    ('Attribute', '__init__', 'Call.func'), ('Attribute', '__name__', 'Assign.value'),
+    ('Attribute', '__name__', 'BoolOp.values'), ('Attribute', '__name__', 'Compare.comparators'),
+    ('Attribute', '__name__', 'GeneratorExp.elt'), ('Attribute', '__name__', 'keyword.value'),
+    ('Attribute', '__setitem__', 'Call.func'), ('Attribute', '__wrapped__', 'Assign.targets'),
+    ('FunctionDef', '__call__', 'ClassDef.body'), ('FunctionDef', '__getattr__', 'ClassDef.body'),
+    ('FunctionDef', '__init__', 'ClassDef.body'), ('Name', '__call__', 'Assign.targets'),
+    ('Name', '__file__', 'Call.args of Path'), ('Name', '__file__', 'Call.args of os.path.abspath'),
+    ('Name', '__import__', 'Call.func'), ('Name', '__name__', 'Compare.left'),
+    ('str', '__import__', 'Call.args of mock.patch.object'), ('str', '__main__', 'Compare.comparators'),
+    ('str', '__name__', 'Call.args of (globals_ or {}).get')})
+MODULE_NAME_TOKENS = frozenset({
+    ('Attribute', 'code'), ('Attribute', 'glob'), ('Attribute', 'platform'), ('Name', 'cmd'), ('Name', 'code'),
+    ('Name', 'numbers'), ('Name', 'queue'), ('Name', 'token'), ('arg', 'cmd'), ('arg', 'code'), ('keyword', 'cmd'),
+    ('keyword', 'code'), ('keyword', 'profile'), ('str', 'abc'), ('str', 'array'), ('str', 'cmd'), ('str', 'code'),
+    ('str', 'nt'), ('str', 'profile'), ('str', 'secrets')})
+def _tokens(node: ast.AST):
+    """(kind, text) of every identifier and string a node holds itself: a name, an attribute, an import's name, a
+    keyword, a parameter, a definition's or a handler's name, a str constant."""
+    if isinstance(node, ast.Name):
+        yield "Name", node.id
+    elif isinstance(node, ast.Attribute):
+        yield "Attribute", node.attr
+    elif isinstance(node, ast.alias):
+        yield "alias", node.name
+    elif isinstance(node, ast.keyword) and node.arg:
+        yield "keyword", node.arg
+    elif isinstance(node, ast.arg):
+        yield "arg", node.arg
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield type(node).__name__, node.name
+    elif isinstance(node, ast.ExceptHandler) and node.name:
+        yield "ExceptHandler", node.name
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield "str", node.value
+
+
+def token_position(node: ast.AST, parents: dict[int, ast.AST]) -> str:
+    """Where a token's node stands: its parent's type and field, and for a call's argument the callee's text."""
+    parent = parents.get(id(node))
+    if parent is None:
+        return "Module"
+    field = next((f for f, v in ast.iter_fields(parent)
+                  if v is node or isinstance(v, list) and any(x is node for x in v)), "?")
+    where = f"{type(parent).__name__}.{field}"
+    if isinstance(parent, ast.Call) and field == "args":
+        where += f" of {ast.unparse(parent.func)}"
+    return where
+
+
+def _dunder(text: str) -> bool:
+    return len(text) > 4 and text.startswith("__") and text.endswith("__")
+
+
+def _module_named(text: str) -> str | None:
+    """The standard module a token names (itself, or the head of a dotted name), when the host suites import no
+    module of that top-level name; else None."""
+    head = text.split(".")[0]
+    if not text or not all(part.isidentifier() for part in text.split(".")) or head in _IMPORTED_TOPS:
+        return None
+    return head if head in STANDARD_MODULES else None
+
+
+def token_problems(tree: ast.AST, parents: dict[int, ast.AST]) -> list[tuple[int, str]]:
+    """Every dunder identifier or string outside DUNDER_POSITIONS, and every identifier or string naming a standard
+    module the host suites never import outside MODULE_NAME_TOKENS, as (line, problem) (the coordinator's direction
+    on de1295d; GPT on de1295d, F4, F5). An import's own names are judged by IMPORT_ALLOWLIST."""
+    out = []
+    for node in ast.walk(tree):
+        for kind, text in _tokens(node):
+            line = getattr(node, "lineno", None) or getattr(parents.get(id(node)), "lineno", 1)
+            if _dunder(text) and (kind, text, token_position(node, parents)) not in DUNDER_POSITIONS:
+                out.append((line, f"a dunder {kind} {text!r} at {token_position(node, parents)}, no position a host "
+                                  "suite uses one: the inventory does not judge it (GPT on de1295d, F4)"))
+            elif kind != "alias" and _module_named(text) and (kind, text) not in MODULE_NAME_TOKENS:
+                out.append((line, f"a {kind} {text!r} naming the module {_module_named(text)}, which no host suite "
+                                  "imports: the inventory does not judge it (GPT on de1295d, F5)"))
     return out
 
 
@@ -238,62 +413,73 @@ RUNNERS = {"exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtin
 _TRIPLE = re.compile(r"""^[rRbBuUfF]{0,2}(\"\"\"|\'\'\')""")
 
 
-def _literal(expr: ast.AST | None, tree: ast.AST):
-    """(code, placeholder nodes) of a str literal: a constant, an f-string (each field a placeholder), a "+" of them,
-    or a module-level name bound once, by a plain assignment, to one; else None."""
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return expr.value, []
-    if isinstance(expr, ast.JoinedStr):
-        parts, held = [], []
-        for v in expr.values:
-            if isinstance(v, ast.Constant):
-                parts.append(v.value)
-            else:
-                parts.append(repr(PLACEHOLDER % len(held)))
-                held.append(v)
-        return "".join(parts), held
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        left, right = _literal(expr.left, tree), _literal(expr.right, tree)
-        if left is None or right is None:
+def _sentinel(salt: int, k: int) -> str:
+    """The k-th f-string field's stand-in in a file's scripts: no identifier, no dunder, no module's name, and (by
+    the file's salt) no text the file holds, written or decoded (GPT on de1295d, F7)."""
+    return f"fault-mutants-field:{salt}:{k}"
+
+
+def _salt(text: str, tree: ast.AST) -> int:
+    """The least salt whose sentinels' prefix occurs neither in the file's text nor in any string it decodes."""
+    held = [text] + [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    salt = 0
+    while any(_sentinel(salt, "") in h for h in held):
+        salt += 1
+    return salt
+
+
+def _literal(expr: ast.AST | None, tree: ast.AST, salt: int = 0):
+    """(code, placeholder nodes) of a str literal: a constant, an f-string (the k-th field anywhere in it replaced
+    by the string _sentinel(salt, k)), a "+" of them, or a module-level name bound once, by a plain assignment, to
+    one; else None."""
+    held = []
+
+    def walk(e, depth):
+        if depth > 32:
             return None
-        shift = len(left[1])  # the right side's placeholders are numbered after the left side's
-        code = re.sub(r"__fault_mutants_placeholder_(\d+)__",
-                      lambda m: PLACEHOLDER % (int(m.group(1)) + shift), right[0])
-        return left[0] + code, left[1] + right[1]
-    if isinstance(expr, ast.Name):
-        bound = _bindings(tree, expr.id)
-        if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, expr.id, whole=True)[1:]
-                and isinstance(getattr(bound[0], "fm_parent", None), ast.Assign)):
-            return _literal(bound[0].fm_parent.value, tree)
-    return None
+        if isinstance(e, ast.Constant) and isinstance(e.value, str):
+            return e.value
+        if isinstance(e, ast.JoinedStr):
+            parts = []
+            for v in e.values:
+                if isinstance(v, ast.Constant):
+                    parts.append(v.value)
+                else:
+                    parts.append(repr(_sentinel(salt, len(held))))
+                    held.append(v)
+            return "".join(parts)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+            left = walk(e.left, depth + 1)
+            right = None if left is None else walk(e.right, depth + 1)
+            return None if right is None else left + right
+        if isinstance(e, ast.Attribute):  # a class attribute bound once to a str literal (form (g))
+            return _class_attribute(tree, e)
+        if isinstance(e, ast.Name):
+            bound = _bindings(tree, e.id)
+            if (len(bound) == 1 and isinstance(bound[0], ast.Name) and not _bindings(tree, e.id, whole=True)[1:]
+                    and isinstance(getattr(bound[0], "fm_parent", None), ast.Assign)):
+                return walk(bound[0].fm_parent.value, depth + 1)
+        return None
+    code = walk(expr, 0)
+    return None if code is None else (code, held)
 
 
 def _carriers(tree: ast.AST):
     """[(node naming the script, its expression or None, what carries it, must it be read, the mode it is compiled
-    in)]: every argument after "-c" in a list or tuple, the source given to exec, eval or compile (each must be a
-    script the inventory reads; eval's is an expression, compile's in its literal mode, None when that is no literal
-    mode), and the content written to a .py file (a script when it is a literal; any other value is a file's own
-    text)."""
+    in)]: every argument after "-c" in a list or tuple (a script the inventory must read), and the content written to
+    a .py file (a script when it is a literal; any other value is a file's own text). exec, eval and compile carry
+    none: no host suite uses them, and each is refused in any form (GPT on de1295d, F2, F8)."""
     out = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
             for i, e in enumerate(node.elts):
                 if isinstance(e, ast.Constant) and e.value == "-c":
                     nxt = node.elts[i + 1] if i + 1 < len(node.elts) else None
+                    if nxt is not None:  # its launch: the list, and the script's place in it
+                        nxt.fm_launch = (node, i + 1)
                     out.append((nxt or node, nxt, "a -c argument", True, "exec"))
         elif isinstance(node, ast.Call):
-            callee = ast.unparse(node.func)
-            if callee in RUNNERS:
-                src = node.args[0] if node.args else next(
-                    (k.value for k in node.keywords if k.arg in ("source", "expression", "object")), None)
-                mode = {"exec": "exec", "eval": "eval"}.get(callee)
-                if callee == "compile":  # compile(source, filename, mode, ...): its mode must be a literal one
-                    given = node.args[2] if len(node.args) > 2 else next(
-                        (k.value for k in node.keywords if k.arg == "mode"), None)
-                    mode = (given.value if isinstance(given, ast.Constant)
-                            and given.value in ("exec", "eval", "single") else None)
-                out.append((src or node, src, f"the source given to {callee}", True, mode))
-            elif (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "write_bytes" and node.args
                   and any(isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.endswith(".py")
                           for c in ast.walk(node.func.value))):
                 out.append((node.args[0], None, "bytes written to a .py file (no bytes script is accepted)", True,
@@ -326,6 +512,7 @@ def _scripts(text: str, tree: ast.AST):
         for child in ast.iter_child_nodes(node):
             child.fm_parent = node
     out, problems, seen = [], [], set()
+    salt = _salt(text, tree)
 
     def take(node, code, held, must, mode="exec"):
         try:
@@ -345,15 +532,22 @@ def _scripts(text: str, tree: ast.AST):
             for n in ast.walk(stree):  # whose marker has no line, is an error (control_sites)
                 if hasattr(n, "lineno"):
                     n.lineno = n.end_lineno = 1
-        stree.fm_placeholders = held
+        sentinels = [_sentinel(salt, k) for k in range(len(held))]
+        try:  # each field stands as a string literal of its own: its sentinel once, a whole STRING token (GPT on
+            strings = [tok.string for tok in tokenize.generate_tokens(io.StringIO(code).readline)  # de1295d, F7)
+                       if tok.type == tokenize.STRING]
+        except (tokenize.TokenError, SyntaxError):
+            strings = None
+        for k, s in enumerate(sentinels):
+            if strings is None or code.count(s) != 1 or strings.count(repr(s)) != 1:
+                problems.append((node.lineno, f"an f-string field {{{ast.unparse(held[k].value)[:40]}}} that is no "
+                                              "string literal of its own in its script (in a comment, inside another "
+                                              "string): the inventory cannot read it (GPT on de1295d, F7)"))
+        stree.fm_placeholders, stree.fm_sentinels = held, sentinels
         out.append((node.lineno, node.end_lineno, code, stree))
 
     for node, expr, what, must, mode in _carriers(tree):
-        if mode is None:
-            problems.append((node.lineno, f"{what}, with a mode that is no literal exec, eval or single: the inventory "
-                                          "cannot tell how it is compiled (GPT on 76088b5, F8)"))
-            continue
-        lit = _literal(expr, tree)
+        lit = _literal(expr, tree, salt)
         if lit is None:
             if must:
                 problems.append((node.lineno, f"{what} that is no literal the inventory can read: a script it cannot "
@@ -364,7 +558,10 @@ def _scripts(text: str, tree: ast.AST):
         if isinstance(expr, ast.Name):  # judged where it is written
             target = _bindings(tree, expr.id)[0].fm_parent.value
             seen.update(id(n) for n in ast.walk(target))
+        before = len(out)
         take(target, lit[0], lit[1], True, mode)
+        if len(out) > before:
+            out[-1][3].fm_launch = getattr(expr, "fm_launch", None)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("runpy."):
             problems.append((node.lineno, f"{ast.unparse(node.func)}: a script the inventory cannot read"))
@@ -372,7 +569,7 @@ def _scripts(text: str, tree: ast.AST):
             continue
         if isinstance(node, (ast.Constant, ast.JoinedStr)) and (not isinstance(node, ast.Constant)
                                                                 or isinstance(node.value, str)):
-            code, held = _literal(node, tree)
+            code, held = _literal(node, tree, salt)
             if "import " not in code:
                 continue
             try:
@@ -391,11 +588,12 @@ def _scripts(text: str, tree: ast.AST):
 
 def scripts(text: str, tree: ast.AST):
     """[(first line, last line, code, tree)]: every piece of Python a test runs, whatever its line count: every -c
-    argument, the source given to exec, eval or compile, a literal written to a .py file, and any other string
-    literal holding a top-level import (a scripted child or parent). Its f-string placeholders are replaced by a
-    constant so it parses: the k-th by the string PLACEHOLDER % k, which only Resolver reads (as the outer file's
-    value of that placeholder, or as unresolvable); the script's tree keeps the placeholders' own nodes
-    (fm_placeholders). A carrier the inventory cannot read, parse or map is a problem (script_problems)."""
+    argument, a literal written to a .py file, and any other string literal holding a top-level import (a scripted
+    child or parent). Its f-string placeholders are replaced by a
+    constant so it parses: the k-th by the string _sentinel(salt, k), a text the file holds nowhere, which only
+    Resolver reads (as the outer file's value of that placeholder, or as unresolvable); the script's tree keeps the
+    placeholders' own nodes (fm_placeholders) and sentinels (fm_sentinels). A carrier the inventory cannot read, parse
+    or map is a problem, and so is a field that is no string literal of its own (script_problems)."""
     return _scripts(text, tree)[0]
 
 
@@ -667,8 +865,6 @@ class Names:
         return None
 
 
-PLACEHOLDER = "__fault_mutants_placeholder_%d__"
-_PLACEHOLDER = re.compile(r"__fault_mutants_placeholder_(\d+)__")
 FAKE_ROOT = "/__repo__"  # a test file's __file__, as the resolver sees it: its path under a root no checkout shares
 PATH_TYPES = {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PosixPath"}
 # The only forms the resolver accepts (GPT on 0383ee1, F1-F3: modelling Python's binding rules case by case left
@@ -780,9 +976,9 @@ class Resolver:
     accepted."""
 
     def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, file: str | None = None,
-                 placeholders: dict[int, frozenset | None] | None = None):
+                 placeholders: dict[int, frozenset | None] | None = None, sentinels: dict[str, int] | None = None):
         self.tree, self.parents, self.names, self.file = tree, parents, names, file
-        self.placeholders = placeholders or {}
+        self.placeholders, self.sentinels = placeholders or {}, sentinels or {}
         self.used: set[str] = set()
 
     def value(self, expr: ast.AST | None, depth: int = 0) -> frozenset | None:
@@ -829,11 +1025,9 @@ class Resolver:
 
     def _typed(self, expr, depth):
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            whole = _PLACEHOLDER.fullmatch(expr.value)
-            if whole:
-                held = self.placeholders.get(int(whole.group(1)))
-                return self._accept("placeholder", held)
-            if _PLACEHOLDER.search(expr.value) or "\\" in expr.value or "\x00" in expr.value:
+            if expr.value in self.sentinels:  # this script's own field, exactly (GPT on de1295d, F7)
+                return self._accept("placeholder", self.placeholders.get(self.sentinels[expr.value]))
+            if any(s in expr.value for s in self.sentinels) or "\\" in expr.value or "\x00" in expr.value:
                 return None  # a backslash is a separator on Windows only; a NUL is no path (GPT on 5fdb3ed, F6)
             return self._accept("constant", frozenset({("str", expr.value)}))
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
@@ -1292,6 +1486,9 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
                 elif attrs and attrs & WATCHED_KEYS:
                     errors.append((node.lineno, f"getattr of {sorted(attrs & WATCHED_KEYS)} returns a watched "
                                                 "object: the inventory cannot follow it"))
+                elif attrs and attrs & FRAME_ATTRS:  # as an attribute is (GPT on de1295d, F4)
+                    errors.append((node.lineno, f"getattr of {sorted(attrs & FRAME_ATTRS)}: a function's or a frame's "
+                                                "globals (GPT on de1295d, F4)"))
             elif kind == "namespace" and _bound(node, meaning)[1]:
                 errors.append((node.lineno, f"a namespace call whose {_bound(node, meaning)[1]}: the inventory "
                                             "cannot tell whose names it holds"))
@@ -1363,9 +1560,19 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"{ast.unparse(node)[:40]}: the inventory accepts neither globals() nor "
                                         "locals(), in any form (the coordinator's direction on 76088b5)"))
             continue
-        if (isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, (ast.Store, ast.Del))
-                or isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_MUTATORS
+        if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, (ast.Store, ast.Del)):
+            if isinstance(parents.get(id(parent)), ast.AugAssign):  # read, then set (GPT on de1295d, F4)
+                both = ast.unparse(parents[id(parent)])[:60]
+                errors.append((node.lineno, f"a namespace item read and set back ({both}): the inventory accepts an "
+                                            "item only set or deleted (GPT on de1295d, F4)"))
+            continue  # a site, marked and judged above
+        if (isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in NAMESPACE_MUTATORS
                 and isinstance(parents.get(id(parent)), ast.Call) and parents[id(parent)].func is parent):
+            call = parents[id(parent)]
+            if not isinstance(parents.get(id(call)), ast.Expr):  # its result discarded, never a value (GPT on
+                errors.append((node.lineno, f"a namespace mutator's result kept or used ({ast.unparse(call)[:60]}): "
+                                            "the inventory accepts a mutator only called as a statement (GPT on "
+                                            "de1295d, F4)"))  # de1295d, F4; the coordinator's direction)
             continue  # a site, marked and judged above
         if _class_keys(node, parent, names):
             continue
@@ -1421,11 +1628,28 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"an import of the test file's own module ({sorted(targets & own)}) by call: "
                                         "its functions could be reached without their names (GPT on 76088b5, F2)"))
             continue
+        if targets is not None and any(_watched_module(t) for t in targets):
+            watched = ", ".join(repr(t) for t in sorted(targets) if _watched_module(t))
+            errors.append((node.lineno, f"an import of {watched} by call returns a watched module: the "
+                                        "inventory cannot follow it"))
+            continue
+        if targets is not None:  # only a module the host suites import, and only members they import from it
+            listed = _bound(node, meaning)[0].get("fromlist")
+            members = frozenset() if listed is None or (
+                isinstance(listed, ast.Constant) and listed.value is None) else None
+            if members is None and isinstance(listed, (ast.Tuple, ast.List)):
+                parts = [resolver.strings(e) for e in listed.elts]
+                members = None if any(p is None for p in parts) else frozenset().union(*parts)
+            outside = sorted(targets - IMPORTED_MODULES) + sorted(
+                f"{t}.{m}" for t in targets for m in (members or ()) if ("from", t, m) not in IMPORT_ALLOWLIST)
+            if members is None or outside:
+                what = f"{outside}" if members is not None else f"a fromlist the inventory cannot resolve " \
+                                                                 f"({ast.unparse(listed)[:40]})"
+                errors.append((node.lineno, f"an import by call of {what}: the inventory accepts only a module the "
+                                            "host suites import by statement, and a fromlist of names they import "
+                                            "from it (GPT on de1295d, F5)"))
+                continue
         if targets is not None:
-            if any(_watched_module(t) for t in targets):
-                watched = ", ".join(repr(t) for t in sorted(targets) if _watched_module(t))
-                errors.append((node.lineno, f"an import of {watched} by call returns a watched module: the "
-                                            "inventory cannot follow it"))
             continue
         if problem != "dynamic":
             errors.append((node.lineno, f"an import the inventory cannot resolve: {problem}"))
@@ -1449,7 +1673,7 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if bad:
             errors.append((node.lineno, f"{bad}: a member of a watched module no host suite uses; the inventory "
                                         "accepts only WATCHED_MEMBERS (GPT on 76088b5, F4)"))
-    for node in ast.walk(tree):  # a script runner only by its own unbound builtin name, called
+    for node in ast.walk(tree):  # no script runner in any form: no host suite runs one (GPT on de1295d, F2, F8)
         at[0] = node
         if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
             continue
@@ -1460,12 +1684,9 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if not (meaning in RUNNERS or meaning in {"builtins." + r for r in RUNNERS} or meaning == "runpy"
                 or meaning.startswith("runpy.")):
             continue
-        if (meaning in RUNNERS and isinstance(node, ast.Name) and not names.chain_bindings(node, node.id)
-                and isinstance(parent, ast.Call) and parent.func is node):
-            continue
-        errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}): a script runner under another binding, or not "
-                                    "called; the inventory accepts only exec, eval and compile by their own builtin "
-                                    "names, called with a literal source (GPT on 76088b5, F6)"))
+        errors.append((node.lineno, f"{ast.unparse(node)} ({meaning}): a script runner, which no host suite uses; "
+                                    "the inventory accepts exec, eval, compile and runpy in no form (the "
+                                    "coordinator's direction on de1295d; GPT on de1295d, F2, F8)"))
     for node in ast.walk(tree):  # the file's own module or globals never reached as an object (GPT on 76088b5, F2)
         at[0] = node
         what = None
@@ -1479,6 +1700,13 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
         if what:
             errors.append((node.lineno, f"{what}: the test file's own module, its globals or any object could be "
                                         "reached without the name the inventory follows (GPT on 76088b5, F2)"))
+    for node in ast.walk(tree):  # an import statement only as the host suites make one (GPT on de1295d, F6)
+        at[0] = node
+        outside = [form for form in import_forms(node) if form not in IMPORT_ALLOWLIST]
+        if outside:
+            errors.append((node.lineno, f"an import no host suite makes ({', '.join(' '.join(f) for f in outside)}): "
+                                        "the inventory accepts only IMPORT_ALLOWLIST, used or not (GPT on de1295d, "
+                                        "F6)"))
     for node in ast.walk(tree):  # an import of a watched callable or a runner only under its own name; never runpy
         at[0] = node
         if isinstance(node, ast.Import):
@@ -1494,16 +1722,563 @@ def _site_nodes(tree: ast.AST, names: Names, methods: set[int], parents: dict[in
             errors.append((node.lineno, f"an import of {bad} under another name, or of runpy: the inventory accepts "
                                         "a watched callable or a runner only under its own name (the coordinator's "
                                         "direction on 76088b5)"))
-    return out, errors + names.errors + syntax_problems(tree, parents)
+    return out, errors + names.errors + syntax_problems(tree, parents) + token_problems(tree, parents)
 
 
-def control_sites(text: str, tree: ast.AST, rel: str | None = None,
-                  used: set | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+# Every file a test writes is named through a form the inventory reads, and a .py file it writes holds a script the
+# inventory judges (the coordinator's direction on de1295d, item 4; GPT on de1295d, F3). A write: write_text and
+# write_bytes, open() with a literal mode that writes, os.open with flags other than os.O_RDONLY. Each form, with its
+# precondition (tools/test_fault_mutants.py checks the host suites use exactly these, and each precondition both
+# ways). The coordinator also allowed an if-else of named files, a nested function's parameter and a setUp attribute;
+# the host suites use none of them, so the inventory refuses each:
+WRITE_NAME_FORMS = {
+    "resolved": "a value the resolver reads (ACCEPTED_FORMS): each value's final name",
+    "/": "a / whose right part's final name resolves: that name",
+    "str() or Path()": "str() or Path() of one argument, no keyword, whose final name resolves",
+    "suffix": "an f-string, or x + a literal, whose last part is a literal holding the whole final suffix (a dot, no "
+              "separator after it, no field after it): the suffix only, never the name",
+    "local": "a local name each binding of which, in its own scope, is a plain assignment or one of the forms below, "
+             "every value resolving",
+    "tuple unpacking": "a flat tuple of names unpacking a tuple of equal length: the element at the name's place",
+    "for over a literal tuple": "a for-target (a name, or a flat tuple of names over tuples of equal length) over a "
+                                "literal tuple: every element; the target bound nowhere else in its scope",
+    "method parameter": "a plain parameter of a method, called only as self.<method>(...) in its class and the "
+                        "subclasses that keep it, each passing a resolving value positionally",
+    "with_name()": "x.with_name(a literal holding no separator), x resolving: the literal",
+    "launch argument": "sys.argv[k] in a -c script: the k-th element after the script in its launch's literal list, "
+                       "resolved where the launch stands",
+}
+# The suffixes, and the names without one, of every non-.py file the host suites write (tools/test_fault_mutants.py
+# checks they write exactly these); a .py name is a script's carrier.
+WRITTEN_SUFFIXES = frozenset({".auth", ".bin", ".csv", ".json", ".lock", ".log", ".paused", ".returned", ".tmp", ".txt",
+                              "elsewhere", "ledger-fifo", "made-through-the-link", "q1-elsewhere", "q35-release",
+                              "ran"})
+# A launch: a literal list whose first element is sys.executable, then these flags only, then "-c" and a literal
+# script, or a script path whose final names all end in .py.
+LAUNCH_FLAGS = (("-X", "utf8"),)
+# The two writes of edited production source into a copy of the host's own hosts/grok made by shutil.copytree in the
+# same function (the coordinator on de1295d, item 4 (i)): pinned by their exact text, each with the acts whose edits
+# make its content (its content computed from read_text() of the same relative file, in the original tree or in the
+# same function's copy; tools/test_fault_mutants.py checks every edit is one of those acts); any other .py write whose
+# content is no literal script is an error.
+PRODUCTION_COPY_WRITES = {
+    '(root / "hosts" / "grok" / "brief_route.py").write_text(text, encoding="utf-8")':
+        ("bt742 h2: brief_route.py with an import, a syntax or an attribute error injected", ("bt742/",)),
+    'target.write_text(edit(target.read_text(encoding="utf-8")), encoding="utf-8")':
+        ("GPTReviewBfd78ba.tree: one file of the copy rewritten by its caller's edit", ("breakages/", "malformed/")),
+}
+# The writes whose file the code under test chooses at run time, or that come through state the test does not hold,
+# pinned by their exact line (the coordinator on de1295d, item 4 (C1)): the kind of file each writes, and why it
+# cannot be named. Each is also an accounted act: on a marked act line, in an act block, in a function a marked line
+# installs, or on a line marked no-act with its reason. No such write stands in a test function that runs or loads a
+# .py file the test writes. Any other unnamed write is an error (tools/test_fault_mutants.py checks the host suites
+# have exactly these).
+UNNAMED_WRITES = {
+    'path.write_text(f"generation {gen}\\n" + text)':
+        (1, 'ledger pair', 'write_pair writes the ledger and the auth ledger its caller passes'),
+    'with open(self.log, "a", encoding="utf-8") as f:':
+        (1, 'mock server request log', "the mock server's log path, bound in its own __init__"),
+    '(dst / src.name).write_text(raw if obj is None else json.dumps(obj, indent=2), encoding="utf-8")':
+        (1, 'fixture copy', "live_fixtures copies each file of the repo's fixture directory, named by its listing"),
+    'os.close(os.open(brief, os.O_WRONLY | os.O_NONBLOCK))':
+        (2, 'FIFO release', "opens the brief FIFO for writing, writing nothing, to release a blocked reader"),
+    'path.write_bytes(b" " * (BR.BRIEF_MAX_BYTES + 1))':
+        (1, 'brief', "a swap helper called as a value from its loop's literal tuple, on the brief dispatch reads"),
+    'policy.write_bytes(b" " * (1024 * 1024 + 1))':
+        (1, 'policy JSON', "a swap helper called as a value from its loop's tuple, on the policy the child reads"),
+    'policy.write_bytes(saved)':
+        (1, 'policy JSON', "restores the policy at the path the child's own authorization names"),
+    'target.write_bytes(target.read_bytes() + b"cd" * 10)':
+        (1, 'ledger', 'the ledger or the auth ledger write_pair returned'),
+    'fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)':
+        (1, 'ledger', 'self.ledger, which tests rebind (legacy_copy among others)'),
+    'policy.write_text(json.dumps(doc, indent=2))':
+        (1, 'policy JSON', 'a supervise replacement edits the policy edited_policy made'),
+    'os.rename(f, aside / f.name)':
+        (1, 'ledger pair', 'the ledger pair (self.ledger, rebound by tests) moved aside, where dispatch.py runs'),
+    'f.write_text(GEN_LINE)':
+        (1, 'ledger', 'self.ledger and its auth ledger, rebound by tests'),
+    'f.write_text(text)':
+        (1, 'ledger pair', 'self.ledger and its auth ledger, rebound by tests'),
+    'with open(sys.argv[1], "a") as log:':
+        (1, 'exit log', "the exit recorder's log: the first argument of the command the supervisor runs"),
+    'fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)':
+        (1, 'hand-off file', 'a replacement writes the hand-off file at the path dispatch passes it'),
+    'briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")':
+        (1, 'brief', "a's brief, from the caller's two_handoffs"),
+    'fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)':
+        (3, 'hand-off file', 'a replacement writes the authorization at the path dispatch passes it'),
+    'fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),':
+        (1, 'watchdog state', "a fixture's state file, the parameter of a lambda in a fixture table"),
+    "import sys; open(sys.argv[1], 'w').close()":
+        (1, 'marker file', "the -c marker's path, appended to its launch list after the list is built"),
+}
+OTHER_WRITERS = {"rename": 0, "replace": 0, "link": 1, "symlink": 1, "symlink_to": None, "hardlink_to": None,
+                 "copy": 1, "copy2": 1, "copyfile": 1, "copytree": 1, "move": 1, "touch": None, "mkfifo": 0}
+
+
+class WrittenNames:
+    """The final names a written path can have, through WRITE_NAME_FORMS; a suffix-only form gives "*" + suffix.
+    None when the inventory cannot tell. self.used records each form accepted."""
+
+    def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, resolver: Resolver, argv=None):
+        self.tree, self.parents, self.names, self.resolver, self.argv = tree, parents, names, resolver, argv
+        self.used: set[str] = set()
+        self.classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+
+    def final(self, e: ast.AST | None, depth: int = 0) -> frozenset | None:
+        if e is None or depth > 16:
+            return None
+        values = self.resolver.value(e)
+        if values is not None:
+            out = {PurePosixPath(v.replace("\\", "/")).name for v in values}
+            return None if "" in out else self._use("resolved", frozenset(out))
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
+            return self._use("/", self.final(e.right, depth + 1))
+        if (isinstance(e, ast.Call) and self.names.resolve(e.func) in ("str", "pathlib.Path") and len(e.args) == 1
+                and not e.keywords):
+            return self._use("str() or Path()", self.final(e.args[0], depth + 1))
+        last = e.values[-1] if isinstance(e, ast.JoinedStr) and e.values else (
+            e.right if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add) else None)
+        if last is not None:
+            if isinstance(last, ast.Constant) and isinstance(last.value, str) and "." in last.value:
+                suffix = "." + last.value.rpartition(".")[2]
+                if "/" not in suffix and "\\" not in suffix and len(suffix) > 1:
+                    return self._use("suffix", frozenset({"*" + suffix}))
+            return None
+        if (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "with_name"
+                and len(e.args) == 1 and not e.keywords and self.final(e.func.value, depth + 1) is not None):
+            name = e.args[0]  # a literal holding no separator, or a name these rules classify (x.name + ".lock")
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                ok = name.value and "/" not in name.value and "\\" not in name.value
+                return self._use("with_name()", frozenset({name.value})) if ok else None
+            got = self.final(name, depth + 1)
+            return self._use("with_name()", got) if got and all(n.startswith("*") for n in got) else None
+        if (isinstance(e, ast.Subscript) and self.argv is not None and self.names.resolve(e.value) == "sys.argv"
+                and isinstance(e.slice, ast.Constant) and type(e.slice.value) is int and e.slice.value >= 1):
+            return self._use("launch argument", self.argv(e.slice.value))
+        if isinstance(e, ast.Name):
+            return self._name(e, depth)
+        return None
+
+    def full(self, e: ast.AST | None, depth: int = 0) -> frozenset | None:
+        """The whole paths e can be, as the resolver reads them, also from a comprehension or a nested scope: str() or
+        Path() of one argument, and a module-level name bound once by a top-level assignment or tuple unpacking."""
+        values = self.resolver.value(e)
+        if values is not None or e is None or depth > 8:
+            return values
+        if (isinstance(e, ast.Call) and self.names.resolve(e.func) in ("str", "pathlib.Path") and len(e.args) == 1
+                and not e.keywords):
+            return self.full(e.args[0], depth + 1)
+        if isinstance(e, ast.Name):
+            bound = self.names.chain_bindings(e, e.id)
+            if len(bound) == 1 and self.names.scopes(bound[0])[0] is self.tree:
+                target, value = self.parents.get(id(bound[0])), bound[0]
+                if isinstance(target, ast.Tuple):
+                    value, target = target, self.parents.get(id(target))
+                if isinstance(target, ast.Assign) and target in self.tree.body and len(target.targets) == 1:
+                    if value is bound[0]:
+                        return self.resolver.value(target.value)
+                    if isinstance(target.value, ast.Tuple) and len(target.value.elts) == len(value.elts):
+                        return self.resolver.value(target.value.elts[value.elts.index(bound[0])])
+        return None
+
+    def _use(self, form, out):
+        if out is not None:
+            self.used.add(form)
+        return out
+
+    def _name(self, e: ast.Name, depth: int):
+        for scope in self.names.scopes(e):
+            bound = self.names.binding_map(scope).get(e.id, [])
+            if not bound:
+                continue
+            if isinstance(scope, ast.ClassDef):
+                return None
+            if isinstance(scope, ast.Module):  # bound once, by a top-level plain assignment or tuple unpacking:
+                if len(bound) != 1:  # its value, from any scope (a comprehension's too), as the resolver reads it
+                    return None
+                target = self.parents.get(id(bound[0]))
+                value = bound[0]
+                if isinstance(target, ast.Tuple):
+                    value, target = target, self.parents.get(id(target))
+                if not (isinstance(target, ast.Assign) and target in scope.body and len(target.targets) == 1
+                        and target.targets[0] is value):
+                    return None
+                if value is bound[0]:
+                    return self.final(target.value, depth + 1)
+                if (isinstance(target.value, ast.Tuple) and len(target.value.elts) == len(value.elts)
+                        and all(isinstance(x, ast.Name) for x in value.elts)):
+                    return self.final(target.value.elts[value.elts.index(bound[0])], depth + 1)
+                return None
+            out = set()
+            for b in bound:
+                parent = self.parents.get(id(b))
+                if isinstance(parent, ast.comprehension):  # a comprehension's target binds in the comprehension only
+                    if any(x is e for x in ast.walk(self.parents.get(id(parent)))):
+                        return None
+                    continue
+                got = self._binding(b, scope, bound, depth)
+                if got is None:
+                    return None
+                out |= got
+            return self._use("local", frozenset(out))
+        return None
+
+    def _binding(self, b: ast.AST, scope: ast.AST, bound: list, depth: int):
+        if isinstance(b, ast.arg):
+            return self._parameter(b, scope, depth) if len(bound) == 1 else None
+        if not isinstance(b, ast.Name):
+            return None
+        parent = self.parents.get(id(b))
+        if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and parent.targets[0] is b:
+            return self.final(parent.value, depth + 1)
+        if (isinstance(parent, ast.Tuple) and all(isinstance(x, ast.Name) for x in parent.elts)
+                and isinstance(self.parents.get(id(parent)), ast.Assign)):
+            assign = self.parents[id(parent)]
+            if (len(assign.targets) == 1 and assign.targets[0] is parent and isinstance(assign.value, ast.Tuple)
+                    and len(assign.value.elts) == len(parent.elts)):
+                return self._use("tuple unpacking", self.final(assign.value.elts[parent.elts.index(b)], depth + 1))
+            return None
+        loop, at = (parent, None) if isinstance(parent, ast.For) else (self.parents.get(id(parent)), parent)
+        if not (isinstance(loop, ast.For) and (loop.target is b or at is not None and loop.target is at)
+                and isinstance(loop.iter, (ast.Tuple, ast.List))):
+            return None
+        if any(x is not b and any(x is y for s in loop.body for y in ast.walk(s)) for x in bound):
+            return None  # rebound in the loop's body
+        if at is not None and not all(isinstance(x, ast.Name) for x in at.elts):
+            return None
+        out = set()
+        for element in loop.iter.elts:
+            if at is not None:
+                if not (isinstance(element, ast.Tuple) and len(element.elts) == len(at.elts)):
+                    return None
+                element = element.elts[at.elts.index(b)]
+            got = self.final(element, depth + 1)
+            if got is None:
+                return None
+            out |= got
+        return self._use("for over a literal tuple", frozenset(out))
+
+    def _plain(self, fn) -> list[str] | None:
+        a = fn.args
+        if fn.decorator_list or a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or a.defaults:
+            return None
+        return [x.arg for x in a.args]
+
+    def _parameter(self, b: ast.arg, fn: ast.AST, depth: int):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or self._plain(fn) is None:
+            return None
+        params = self._plain(fn)
+        outer = self.names.scopes(fn)[0] if self.parents.get(id(fn)) is not None else None
+        if isinstance(outer, ast.ClassDef) and params and params[0] == "self" and b.arg != "self":
+            calls = self._method_calls(outer, fn.name)
+            form, at = "method parameter", params.index(b.arg) - 1
+            params = params[1:]
+        else:
+            return None
+        if not calls:
+            return None
+        out = set()
+        for call in calls:
+            if (call.keywords or len(call.args) != len(params)
+                    or any(isinstance(x, ast.Starred) for x in call.args)):
+                return None
+            got = self.final(call.args[at], depth + 1)
+            if got is None:
+                return None
+            out |= got
+        return self._use(form, frozenset(out))
+
+    def _method_calls(self, cls: ast.ClassDef, method: str) -> list[ast.Call] | None:
+        """Every self.<method>(...) in cls and the module's classes deriving from it that do not define method;
+        None if self.<method> stands there as anything but a call's callee."""
+        family, grew = {cls.name}, True
+        while grew:
+            grew = False
+            for name, c in self.classes.items():
+                if name not in family and any(isinstance(x, ast.Name) and x.id in family for x in c.bases) and not any(
+                        isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == method for s in c.body):
+                    family.add(name)
+                    grew = True
+        calls = []
+        for name in family:
+            for n in ast.walk(self.classes[name]):
+                if (isinstance(n, ast.Attribute) and n.attr == method and isinstance(n.value, ast.Name)
+                        and n.value.id == "self"):
+                    call = self.parents.get(id(n))
+                    if not (isinstance(call, ast.Call) and call.func is n):
+                        return []
+                    calls.append(call)
+        return calls
+
+
+def an(what: str) -> str:
+    return ("an " if what[0] in "aeiou" else "a ") + what
+
+
+def written_suffix(name: str) -> str:
+    """A written name's class: ".py" for a script; else its suffix, or the whole name when it has none."""
+    if name.startswith("*"):
+        return name[1:]
+    suffix = PurePosixPath(name).suffix
+    return suffix or name
+
+
+def _write_target(call: ast.Call, names: Names):
+    """(what, the written path's expression, the content's expression or None) of a write, else None; (what,
+    None, None) for an open() whose mode is no literal."""
+    f = call.func
+    if isinstance(f, ast.Attribute) and f.attr in ("write_text", "write_bytes"):
+        return f.attr, f.value, call.args[0] if call.args else None
+    meaning = names.resolve(f)
+    if meaning in ("open", "builtins.open", "io.open"):
+        mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
+        if mode is None:
+            return None
+        if not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)):
+            return "open", None, None
+        return ("open", call.args[0] if call.args else None, None) if set(mode.value) & set("wax+") else None
+    if meaning == "os.open":
+        flags = call.args[1] if len(call.args) > 1 else None
+        if flags is not None and names.resolve(flags) == "os.O_RDONLY":
+            return None
+        return "os.open", call.args[0] if call.args else None, None
+    return None
+
+
+def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names: Names, resolver: Resolver,
+                   judged: set[str], argv=None, seen: dict | None = None) -> list[tuple[int, str]]:
+    """Every write whose file the inventory cannot name, or names with a suffix no host suite writes; every .py write
+    whose content is no script the inventory judges (but PRODUCTION_COPY_WRITES); every .open method on anything
+    but an opener; every launch outside the accepted form; and, where a .py file is run or loaded, every other
+    writer whose destination the inventory cannot name, or that names the file run (the coordinator's direction on
+    de1295d, item 4; GPT on de1295d, F3). judged: the code of every script the file's inventory judged. seen, if
+    given, collects the forms accepted ("forms"), the suffixes written ("suffixes"), and the UNNAMED_WRITES and
+    PRODUCTION_COPY_WRITES lines met ("unnamed", "production")."""
+    seen = seen if seen is not None else {}
+    for key in ("forms", "suffixes", "unnamed", "production"):
+        seen.setdefault(key, set() if key in ("forms", "suffixes") else [])
+    out, wn = [], WrittenNames(tree, parents, names, resolver, argv)
+    note = "(the coordinator's direction on de1295d; GPT on de1295d, F3)"
+    lines, unnamed, carriers, launches = text.split("\n"), [], [], []
+    marked = _marked_names(text, tree)
+    run: dict[int, frozenset] = {}  # scope -> the .py names run or loaded there
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and names.resolve(node.elts[0]) == "sys.executable":
+            rest = node.elts[1:]
+            for flags in LAUNCH_FLAGS:
+                if tuple(x.value if isinstance(x, ast.Constant) else None for x in rest[:len(flags)]) == flags:
+                    rest = rest[len(flags):]
+            first = rest[0] if rest else None
+            if isinstance(first, ast.Constant) and first.value == "-c":
+                continue  # its script: a carrier, judged
+            got = wn.final(first)
+            if not got or any(not n.endswith(".py") for n in got):
+                out.append((node.lineno, f"a launch whose script is neither a literal -c script nor a .py path the "
+                                         f"inventory names ({ast.unparse(first)[:40] if first else 'none'}) {note}"))
+                continue
+            scope = names.scopes(node)[0]
+            run[id(scope)] = run.get(id(scope), frozenset()) | got
+            places = wn.full(first)
+            if not (places and all(p.startswith(FAKE_ROOT + "/") for p in places)):  # not a repo file: a carrier
+                launches.append((node, _test_function(node, names), got))
+        elif isinstance(node, (ast.Name, ast.Attribute)) and names.resolve(node) == "sys.executable":
+            parent = parents.get(id(node))
+            if not (isinstance(parent, (ast.List, ast.Tuple)) and parent.elts and parent.elts[0] is node):
+                out.append((node.lineno, f"sys.executable outside a launch's literal list {note}"))
+        elif isinstance(node, ast.Call) and names.resolve(node.func) == "importlib.util.spec_from_file_location":
+            places = resolver.value(node.args[1]) if len(node.args) > 1 else None
+            if places:
+                scope = names.scopes(node)[0]
+                run[id(scope)] = run.get(id(scope), frozenset()) | {PurePosixPath(p).name for p in places}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr == "open" and names.resolve(f) != "os.open":
+            opener = f.value
+            bound = names.chain_bindings(opener, opener.id) if isinstance(opener, ast.Name) else []
+            if not (len(bound) == 1 and isinstance(parents.get(id(bound[0])), ast.Assign)
+                    and isinstance(parents[id(bound[0])].value, ast.Call)
+                    and names.resolve(parents[id(bound[0])].value.func) == "urllib.request.build_opener"):
+                out.append((node.lineno, f"a .open method on {ast.unparse(f.value)[:40]}, which the inventory cannot "
+                                         f"tell from a file's: it accepts .open only on a build_opener's opener "
+                                         f"{note}"))
+            continue
+        target = _write_target(node, names)
+        if target is None:
+            continue
+        what, path, content = target
+        if path is None:
+            out.append((node.lineno, f"{an(what)} whose mode or file the inventory cannot read {note}"))
+            continue
+        if ast.get_source_segment(text, node) in PRODUCTION_COPY_WRITES and _copied_tree(node, path, names, parents):
+            seen["production"].append(ast.get_source_segment(text, node))
+            continue  # edited production source in a copy of the host's own tree (pinned)
+        got = wn.final(path)
+        if got is None:
+            line = unnamed_code(lines[node.lineno - 1]) if node.lineno <= len(lines) else ""
+            if line in UNNAMED_WRITES and _accounted(node, lines, names, parents, marked):
+                unnamed.append(node)
+                seen["unnamed"].append(line)
+                continue
+            why = "is not in UNNAMED_WRITES" if line not in UNNAMED_WRITES else "is no accounted act (an act or " \
+                  "no-act line, an act block, a function a marked line installs)"
+            out.append((node.lineno, f"{an(what)} of a file the inventory cannot name ({ast.unparse(path)[:50]}) that "
+                                     f"{why} {note}"))
+            continue
+        for name in got:
+            if written_suffix(name) == ".py":
+                carriers.append((_test_function(node, names), name))
+        seen["suffixes"] |= {written_suffix(n) for n in got} - {".py"}
+        unpinned = sorted({written_suffix(n) for n in got} - WRITTEN_SUFFIXES - {".py"})
+        if unpinned:
+            out.append((node.lineno, f"{an(what)} of {unpinned}, which no host suite writes {note}"))
+        for name in sorted(got):
+            if written_suffix(name) == ".py":
+                literal = _literal(content, tree, _salt(text, tree)) if what == "write_text" else None
+                if literal is not None and literal[0] in judged:
+                    continue
+                out.append((node.lineno, f"{an(what)} of a .py file ({name}) whose content is no script the "
+                                         f"inventory judges {note}"))
+    for node in ast.walk(tree):  # where a .py file is run or loaded, every other writer names its file
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in OTHER_WRITERS):
+            continue
+        ran = run.get(id(names.scopes(node)[0]))
+        if not ran or node.func.attr == "replace" and len(node.args) != 1:  # str.replace takes two
+            continue
+        at = OTHER_WRITERS[node.func.attr]
+        if names.resolve(node.func) in ("os.rename", "os.replace", "os.link", "os.symlink"):
+            at = 1
+        dest = node.func.value if at is None else (node.args[at] if len(node.args) > at else None)
+        got = wn.final(dest)
+        if got is None and unnamed_code(lines[node.lineno - 1]) in UNNAMED_WRITES and _accounted(
+                node, lines, names, parents, marked):
+            unnamed.append(node)
+            seen["unnamed"].append(unnamed_code(lines[node.lineno - 1]))
+            continue
+        if got is None or got & ran:
+            out.append((node.lineno, f"a {node.func.attr} where a .py file is run or loaded, to a file the inventory "
+                                     f"cannot name or the one run {note}"))
+    for node, scope, got in launches:  # a carrier run: written by name in the same function, no unnamed write there
+        if not all(any(s is scope and n == name for s, n in carriers) for name in got):
+            out.append((node.lineno, f"a launch of {sorted(got)}, a .py file not written by name in the same function "
+                                     f"{note}"))
+        if any(any(w is x for x in ast.walk(scope)) for w in unnamed):
+            out.append((node.lineno, f"a launch of a written .py file in a function holding a write the inventory "
+                                     f"cannot name {note}"))
+    seen["forms"] |= wn.used
+    return out
+
+
+def unnamed_code(line: str) -> str:
+    """A line's code, as UNNAMED_WRITES spells it: before its first two-space comment, stripped."""
+    return line.split("  #")[0].strip()
+
+
+def _test_function(node: ast.AST, names: Names) -> ast.AST:
+    """The outermost function holding node (a test method, a helper; nested functions and lambdas are part of it), or
+    the module."""
+    found = [s for s in names.scopes(node) if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+    return found[-1] if found else names.tree
+
+
+def _marked_names(text: str, tree: ast.AST) -> set[str]:
+    """The names of the functions a marked line (an act, act block or site marker) refers to: those a marked site
+    installs."""
+    lines, out = text.split("\n"), set()
+    defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in defined and isinstance(n.ctx, ast.Load) and n.lineno <= len(lines):
+            line = lines[n.lineno - 1]
+            if ACT.search(line) or BLOCK.search(line) or SITE.search(line):
+                out.add(n.id)
+    return out
+
+
+def _accounted(node: ast.AST, lines: list[str], names: Names, parents: dict[int, ast.AST], marked: set[str]) -> bool:
+    """node is on a marked act line or a no-act line, in an act block, or in a function a marked line installs."""
+    line = lines[node.lineno - 1]
+    if ACT.search(line) or NOACT.search(line) or BLOCK.search(line):
+        return True
+    depth = 0
+    for text in reversed(lines[:node.lineno - 1]):  # an act block open at node's line
+        if END.search(text):
+            depth += 1
+        elif BLOCK.search(text):
+            if depth == 0:
+                return True
+            depth -= 1
+    return any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name in marked for s in names.scopes(node))
+
+
+def _copied_tree(node: ast.Call, path: ast.AST, names: Names, parents: dict[int, ast.AST]) -> bool:
+    """path is <dst> / <file> (directly, or through a name bound once to it) where <dst> is the destination of a
+    shutil.copytree in the same function: a copy of the host's own tree, its file rewritten."""
+    if isinstance(path, ast.Name):
+        bound = names.chain_bindings(path, path.id)
+        if len(bound) != 1 or not isinstance(parents.get(id(bound[0])), ast.Assign):
+            return False
+        path = parents[id(bound[0])].value
+    if not (isinstance(path, ast.BinOp) and isinstance(path.op, ast.Div)):
+        return False
+    scope = names.scopes(node)[0]
+    return any(isinstance(n, ast.Call) and names.resolve(n.func) == "shutil.copytree" and len(n.args) == 2
+               and ast.unparse(n.args[1]) == ast.unparse(path.left) for n in ast.walk(scope))
+
+
+def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
+    """The str literal self.NAME or Class.NAME holds (the coordinator on de1295d, form (g)): NAME bound exactly once
+    in the file, by a plain assignment of a str literal directly in a class body, and nowhere else (no other class,
+    no self.NAME or other instance assignment, no setattr or delattr of it, no def or class of that name); read as
+    Class.NAME, or as self.NAME in that class or a subclass of it in the file. Else None."""
+    if not isinstance(e.value, ast.Name):
+        return None
+    name, binds = e.attr, []
+    classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ClassDef):
+            for s in n.body:
+                targets = s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(
+                    s, (ast.AnnAssign, ast.AugAssign)) else []
+                if any(isinstance(x, ast.Name) and x.id == name for tgt in targets for x in ast.walk(tgt)):
+                    binds.append((n, s))
+                elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and s.name == name:
+                    binds.append((n, s))
+        elif isinstance(n, ast.Attribute) and n.attr == name and isinstance(n.ctx, (ast.Store, ast.Del)):
+            binds.append((None, n))
+        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("setattr", "delattr")
+              and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and n.args[1].value == name):
+            binds.append((None, n))
+    if len(binds) != 1 or binds[0][0] is None:
+        return None
+    cls, s = binds[0]
+    if not (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+            and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)):
+        return None
+    if e.value.id != "self":
+        return s.value.value if e.value.id == cls.name else None
+    node = getattr(e, "fm_parent", None)
+    while node is not None and not isinstance(node, ast.ClassDef):
+        node = getattr(node, "fm_parent", None)
+    seen = set()
+    while node is not None and node.name not in seen:  # the reading class, or one of its bases in the file
+        if node.name == cls.name:
+            return s.value.value
+        seen.add(node.name)
+        node = next((classes[b.id] for b in node.bases if isinstance(b, ast.Name) and b.id in classes), None)
+    return None
+
+
+def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | None = None,
+                  written: dict | None = None) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """([(line, what)], [(line, error)]): every place a test takes control (site_nodes, in the file and in each
     script it runs, each with its own imports) and every handler class a test defines; and what cannot be followed.
     rel, the file's path in the tree, is its __file__ to the resolver; a script's placeholders are resolved in the
     file (an f-string field with !r is the string it gives; any other is unresolvable). used, if given, collects
-    the forms the resolvers accepted (ACCEPTED_FORMS)."""
+    the forms the resolvers accepted (ACCEPTED_FORMS); written, what write_problems saw (its seen)."""
     sites, errors = [], []
     names, parents = Names(tree), _parents(tree)
     outer = Resolver(tree, parents, names, file=f"{FAKE_ROOT}/{rel}" if rel else None)
@@ -1514,18 +2289,34 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None,
         if isinstance(node, ast.ClassDef) and any("RequestHandler" in ast.unparse(b) for b in node.bases):
             sites.append((node.lineno, "handler " + node.name))
     errors += script_problems(text, tree)
+    judged = {code for _, _, code, _ in scripts(text, tree)}
+    errors += write_problems(text, tree, parents, names, outer, judged, seen=written)
+    launched = WrittenNames(tree, parents, names, outer)
     for first, _, code, stree in scripts(text, tree):
+        inner_scripts, inner_problems = _scripts(code, stree)
+        if inner_scripts or inner_problems:  # no host suite's script carries one (GPT on de1295d, F2)
+            errors.append((first, "script: a script that carries another script (a -c argument, a .py file's content "
+                                  "or a scripted literal): the inventory accepts none (the coordinator's direction "
+                                  "on de1295d; GPT on de1295d, F2)"))
         held = {k: outer.texts(v.value) if v.conversion == 114 and v.format_spec is None else None
                 for k, v in enumerate(stree.fm_placeholders)}
-        whole = {n.value for n in ast.walk(stree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-        for k, v in enumerate(stree.fm_placeholders):  # (GPT on 76088b5, F7)
-            if held[k] is None or PLACEHOLDER % k not in whole:
+        for k, v in enumerate(stree.fm_placeholders):  # (GPT on 76088b5, F7; where it stands: _scripts)
+            if held[k] is None:
                 errors.append((first, f"script: an f-string field {{{ast.unparse(v.value)[:40]}}} the inventory cannot "
                                       "read: it accepts only a !r field it resolves to literal strings, standing as a "
                                       "literal of its own"))
         snames, sparents = Names(stree), _parents(stree)
-        inner = Resolver(stree, sparents, snames, placeholders=held)
+        inner = Resolver(stree, sparents, snames, placeholders=held,
+                         sentinels={s: k for k, s in enumerate(stree.fm_sentinels)})
         found, errs = site_nodes(stree, snames, _methods(stree), sparents, inner)
+        launch = getattr(stree, "fm_launch", None)
+
+        def argv(k, launch=launch):  # sys.argv[k] in this script: its launch list's element k after the script
+            if launch is None or launch[1] + k >= len(launch[0].elts):
+                return None
+            element = launch[0].elts[launch[1] + k]
+            return None if isinstance(element, ast.Starred) else launched.final(element)
+        errs = errs + write_problems(code, stree, sparents, snames, inner, judged, argv=argv, seen=written)
         if used is not None:
             used |= inner.used
         if stree.fm_coarse:
@@ -2178,8 +2969,12 @@ def compiles(text: str) -> str | None:
     return None
 
 
-def _script_count(text: str) -> int:
-    return len(scripts(text, ast.parse(text)))
+def _scripts_outside(text: str, act: Act) -> list[str]:
+    """The code of every script the file runs outside the act's lines (a mutant keeps every line's number): a mutant
+    must leave each of them, and only a script inside the act's own lines may go with its removal (the coordinator on
+    de1295d: an injected fault that is itself a script, removed); every script left must still compile (compiles)."""
+    return sorted(code for first, last, code, _ in scripts(text, ast.parse(text))
+                  if last < act.first or first > act.last)
 
 
 # ---- the proof ----
@@ -2227,6 +3022,83 @@ def verdict(case: str, results: dict) -> tuple[str, str]:
     return {"fail": "RED", "pass": "GREEN"}.get(r["outcome"], "HARNESS"), r.get("detail", r["outcome"])
 
 
+# The subTest cases that execute no act in a test where another of its subTest cases executes one (the coordinator on
+# de1295d, Q2): each is a control row, valid by design, pinned by its test id and its levels' messages and params
+# (case_label()) with the reason. Every other such case is an error: a fault-table entry that bypasses its act.
+def _rows(test: str, reason: str, *rows) -> dict[tuple[str, str], str]:
+    """CONTROL_CASES entries for one test of the grok host suite: each row a one-level subTest's message (a str) or
+    its params (a dict), pinned as case_label() gives it."""
+    test = "tools.test_grok_host." + test
+    return {(test, _dumps({"msg": canonical(r), "params": canonical({})} if isinstance(r, str) else
+                          {"params": canonical(dict(r))})): reason for r in rows}
+
+
+CONTROL_CASES: dict[tuple[str, str], str] = {
+    **_rows("GPTReview7da420c.test_q40_complete_responses_resolve_and_release",
+            "control: the outcome server's valid MOCK reply (its no-act branch), completed beside the faulted rows",
+            {"first": "mock", "rerun": False}, {"first": "mock", "rerun": True}),
+    **_rows("GPTReview7da420c.test_q50_an_error_inside_a_choice_or_a_choice_count_other_than_one_blocks",
+            "input: a body given to classify() as its argument (the served rows above are the faulted ones)",
+            *({"body": b} for b in ("an error in the only choice", "an error in a choice without finish_reason",
+                                    "a second choice with an error", "two clean choices", "no choices",
+                                    "finish_reason error", "choices not a list", "an error in the message",
+                                    "a user message", "a message that is not an object"))),
+    **_rows("GPTReview7da420c.test_q53_a_bare_constant_or_a_duplicate_member_is_malformed",
+            "input: a RAW_REPLIES body given to classify() as its argument (the served rows are the faulted ones)",
+            *({"body": b} for b in ("nan", "infinity", "duplicate-finish", "duplicate-mock", "duplicate-content"))),
+    **_rows("GPTReview7e9564d.test_l2_a_ledger_past_its_bounds_or_not_utf8_is_refused",
+            "input: the ledger's bytes, written before the call (only the too-large row substitutes a bound)",
+            "long-line", "long-last-line", "not-utf8"),
+    **_rows("OwnerDecisions46fa979.test_o5_a_ledger_another_user_owns_or_can_write_is_refused",
+            "input: the file's real mode, set before the call (only another owner is substituted, by site o5/fstat)",
+            "ledger writable by group", "ledger writable by others", "auth ledger writable by others"),
+    **_rows("IncompleteMock.test_i3_an_unverified_or_incomplete_reply_spends_no_watchdog_repair",
+            "control: a successful \"stop\" reply spends no repair (its no-act branch), beside the faulted outcomes",
+            {"finish": "stop"}),
+}
+
+
+def case_label(case: str) -> str:
+    """A case's levels without their call chains: each level's message (when given) and params, as canonical JSON,
+    outermost first, separated by " / "; the text CONTROL_CASES pins a case by."""
+    _, levels = decode_case(case)
+    out = []
+    for level in levels:
+        if level == "unkeyable":
+            out.append("unkeyable")
+            continue
+        _, msg, params = level
+        out.append(_dumps(dict({} if msg is ABSENT else {"msg": canonical(msg)}, params=canonical(dict(params)))))
+    return " / ".join(out)
+
+
+def uncovered_cases(results: dict, hits: dict, pins: dict, traced: set[str] | None = None) -> list[str]:
+    """The problems of the control rule: in a test where at least one subTest case executed an act, a subTest case
+    that executed none (a leaf: one that opened no subTest of its own; skipped cases aside) and is not pinned in pins;
+    and a pin that names no such case, for a test traced (traced: the full ids of the tests run; None: all)."""
+    by_test: dict[str, list[str]] = {}
+    for case, r in results.items():
+        if " @" in case and r.get("outcome") != "skip":
+            by_test.setdefault(case.split(" ")[0], []).append(case)
+    problems, used = [], set()
+    for test, cases in sorted(by_test.items()):
+        leaves = [c for c in cases if not any(o != c and o.startswith(c + " @") for o in cases)]
+        if not any(hits.get(c) for c in leaves):
+            continue
+        for c in sorted(leaves):
+            if hits.get(c):
+                continue
+            key = (test, case_label(c))
+            if key in pins:
+                used.add(key)
+            else:
+                problems.append(f"UNCOVERED\t{c}\tno act ran in this case; another case of the test ran one")
+    for key in sorted(set(pins) - used):
+        if traced is None or key[0] in traced:
+            problems.append(f"UNCOVERED\tstale control pin {key!r}: no such case without an act")
+    return problems
+
+
 def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str] = ()):
     snapshot = base / "snapshot"
     copy_tree(ROOT, snapshot)
@@ -2238,6 +3110,12 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     skipped = {c: r for c, r in results.items() if r["outcome"] == "skip"}  # environment skips: no act ran in them
     for c, r in sorted(skipped.items()):
         print(f"SKIPPED\t{c}\t{r.get('detail', '')}", flush=True)
+    traced_tests = {c.split(" ")[0] for c in results} if only else None
+    pins = {k: v for k, v in CONTROL_CASES.items()  # the pins of the files under proof (FILES) only
+            if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
+    uncovered = uncovered_cases(results, hits, pins, traced_tests)
+    for line in uncovered:
+        print(line, flush=True)
     by_act: dict[str, list[str]] = {}
     for case, ids in hits.items():
         for i in ids:
@@ -2261,7 +3139,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
             except (SystemExit, Exception) as e:  # no removal could be derived: reported, never red
                 return act, cases, "INVALID", [("-", ("HARNESS", f"mutation: {e}"))]
             problem = compiles(mutated)
-            if problem is None and _script_count(mutated) != _script_count(before):
+            if problem is None and _scripts_outside(mutated, act) != _scripts_outside(before, act):
                 problem = "an embedded script no longer parses"
             if problem:
                 return act, cases, "INVALID", [("-", ("HARNESS", problem))]
@@ -2282,7 +3160,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
                   f"{len(cases)} case(s)", flush=True)
             for c, (v, d) in per:
                 print(f"    {v}\t{c}\t{d}", flush=True)
-    return rows, bad_base
+    return rows, bad_base, uncovered
 
 
 def main(argv=None) -> int:
@@ -2323,7 +3201,7 @@ def main(argv=None) -> int:
         found = [a for a in found if a.id in args.ids]
     base = Path(tempfile.mkdtemp(prefix="fault-mutants-"))
     try:
-        rows, bad_base = prove(found, base, args.jobs, args.timeout, args.dev_tests)
+        rows, bad_base, uncovered = prove(found, base, args.jobs, args.timeout, args.dev_tests)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if bad_base:
@@ -2332,8 +3210,10 @@ def main(argv=None) -> int:
             print(f"    {c}\t{r['outcome']}\t{r.get('detail', '')}")
     red = sum(1 for _, _, o, _ in rows if o == "RED")
     cases = sum(len(c) for _, c, _, _ in rows)
-    print(f"{len(rows)} acts, {cases} act-case pairs; {red} acts red in every case; {len(rows) - red} not")
-    return 0 if red == len(rows) and not bad_base and not problems and not (args.dev or args.dev_tests) else 1
+    print(f"{len(rows)} acts, {cases} act-case pairs; {red} acts red in every case; {len(rows) - red} not; "
+          f"{len(uncovered)} control-rule problem(s)")
+    return 0 if red == len(rows) and not bad_base and not uncovered and not problems and not (
+        args.dev or args.dev_tests) else 1
 
 
 if __name__ == "__main__":
