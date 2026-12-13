@@ -914,7 +914,10 @@ function removeMade(made) {
   }
   if (stuck === null) return '';
   const above = chain.filter((d) => stuck.at.startsWith(`${d}${sep}`)).pop();
-  return `${stuck.at} was made by this run and could not be removed (${stuck.code}): remove it${above ? `, then the folders above it up to ${above}, which this run made, if they are empty` : ''}`;
+  // the look found it empty once: another run may have put its lock in it since, so its removal is conditional, as the
+  // folders' above it are (eighth break test of #193: H4; before, the lead was told to remove it, though another run's
+  // lock could stand in it by then)
+  return `${stuck.at} was made by this run and could not be removed (${stuck.code}), and was empty when it was looked at: remove it if it is still empty${above ? `, then the folders above it up to ${above}, which this run made, if they are empty` : ''}`;
 }
 // the trace folder for the lock, made one folder at a time from the first that is missing, so the folders this run made
 // are known: one that another run made meanwhile (EEXIST) is not this run's (GPT review of #193, round 10). A link counts

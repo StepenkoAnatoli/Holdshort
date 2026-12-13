@@ -1166,7 +1166,7 @@ test('GPT review of #193, round 9 (F4): a ledger or usage.jsonl that cannot be r
   assert.throws(() => withFs({ mkdirSync: partway }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: 'cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written' });
   assert.deepEqual(readdirSync(base), [], 'the folder made before the failure is removed again');
   const stuck = (orig) => (path) => { if (String(path) === join(base, 'a')) throw fsError('EBUSY'); return orig(path); };
-  assert.throws(() => withFs({ mkdirSync: partway, rmdirSync: stuck }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: `cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written; ${join(base, 'a')} was made by this run and could not be removed (EBUSY): remove it` });
+  assert.throws(() => withFs({ mkdirSync: partway, rmdirSync: stuck }, () => run(req({ taskId: 'r9-6' }), { traceDir: deep })), { code: 4, message: `cannot lock the trace: its folder cannot be made (EACCES); nothing is read or written; ${join(base, 'a')} was made by this run and could not be removed (EBUSY), and was empty when it was looked at: remove it if it is still empty` });
   assert.deepEqual(readdirSync(base), ['a']);
   // the trace folder this run made goes away while it waits, and making it again fails: the folders the run made are
   // removed. Before, the first of them stayed, and the message named the lock's ENOENT
@@ -1239,13 +1239,13 @@ test('GPT review of #193, round 10 (F4): the lock removes only folders this run 
   const t2 = join(base2, 'x', 't');
   const lockFails = (orig) => (path, ...rest) => { if (basename(String(path)) === 'route.lock' && rest[0] === 'wx') throw fsError('EACCES'); return orig(path, ...rest); };
   const busy = (orig) => (path) => { if (String(path) === t2) throw fsError('EBUSY'); return orig(path); };
-  assert.throws(() => withFs({ openSync: lockFails, rmdirSync: busy }, () => run(req({ taskId: 'r10-3' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: `cannot lock the trace: route.lock (EACCES); nothing is read or written; ${t2} was made by this run and could not be removed (EBUSY): remove it, then the folders above it up to ${join(base2, 'x')}, which this run made, if they are empty` });
+  assert.throws(() => withFs({ openSync: lockFails, rmdirSync: busy }, () => run(req({ taskId: 'r10-3' }), { traceDir: t2 }), { lockToo: true }), { code: 4, message: `cannot lock the trace: route.lock (EACCES); nothing is read or written; ${t2} was made by this run and could not be removed (EBUSY), and was empty when it was looked at: remove it if it is still empty, then the folders above it up to ${join(base2, 'x')}, which this run made, if they are empty` });
   assert.deepEqual(readdirSync(base2, { recursive: true }).sort(), ['x', join('x', 't')]);
   // the same after a command that fails having written nothing (an invalid request, exit 2)
   const base3 = tmp();
   const t3 = join(base3, 't');
   const busy3 = (orig) => (path) => { if (String(path) === t3) throw fsError('EBUSY'); return orig(path); };
-  assert.throws(() => withFs({ rmdirSync: busy3 }, () => run(req({ taskId: 'r10-4', objective: '' }), { traceDir: t3 })), { code: 2, message: new RegExp(`; ${t3.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} was made by this run and could not be removed \\(EBUSY\\): remove it$`) });
+  assert.throws(() => withFs({ rmdirSync: busy3 }, () => run(req({ taskId: 'r10-4', objective: '' }), { traceDir: t3 })), { code: 2, message: new RegExp(`; ${t3.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} was made by this run and could not be removed \\(EBUSY\\), and was empty when it was looked at: remove it if it is still empty$`) });
   // a folder that holds what the command wrote is not this run's to remove, whatever its removal fails with (EACCES is
   // met before ENOTEMPTY): the command succeeds and names nothing
   const base4 = tmp();
@@ -10243,4 +10243,31 @@ test('eighth break test of #193 (H3): a last line a failed append wrote whole bu
   assert.deepEqual(readLedger(t).map((r) => `${r.kind} ${r.seq}`), ['decision 1']);
   dispatch('h3-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: t, policyPath: POLICY_PATH, now: NOW });
   assert.deepEqual(readLedger(t).map((r) => `${r.kind} ${r.seq}`), ['decision 1', 'dispatch 2']);
+});
+
+// eighth break test of #193 (H4), reproduced at 16cdfab: a folder this run made that stood empty when it was looked at
+// and could not be removed was named with "remove it", though another run, waiting on the same trace, could put its lock
+// in it after the look; a lead removing it then removes that run's lock while it runs. The look is now said as what it
+// showed, and the removal is conditional, as the folders' above it were
+test('eighth break test of #193 (H4): a folder this run made and could not remove is named for removal only if it is still empty', () => {
+  for (const [what, other] of [['another run put its lock in it after the look', true], ['nothing put in it', false]]) {
+    const base = tmp();
+    const trace = join(base, 'p', 't');
+    let looked = 0;
+    const hooks = {
+      rmdirSync: (orig) => (p, ...rest) => { if (String(p) === trace) throw fsError('EBUSY'); return orig(p, ...rest); },
+      readdirSync: (orig) => (p, ...rest) => {
+        const out = orig(p, ...rest);
+        if (String(p) === trace) {
+          looked += 1;
+          if (other) writeFileSync(join(trace, 'route.lock'), `${JSON.stringify({ pid: 1, command: 'decide', since: NOW })}\n`);
+        }
+        return out;
+      }
+    };
+    // an invalid request (exit 2): the command writes nothing, so the folders the lock made are removed again
+    assert.throws(() => withFs(hooks, () => run(req({ taskId: 'h4-1', dataClasses: [] }), { traceDir: trace })), { code: 2, message: `invalid request: declare at least one data class; ${trace} was made by this run and could not be removed (EBUSY), and was empty when it was looked at: remove it if it is still empty, then the folders above it up to ${join(base, 'p')}, which this run made, if they are empty` }, what);
+    assert.equal(looked, 1, `${what}: the folder was looked at once`);
+    assert.equal(existsSync(join(trace, 'route.lock')), other, `${what}: the other run's lock ${other ? 'stands' : 'was never there'}`);
+  }
 });

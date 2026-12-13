@@ -226,7 +226,8 @@ and `rate`, which list it before anything is written. The lock makes a missing t
 one folder at a time, so it knows which it made (one another run made meanwhile is not its own); a folder another run
 removes meanwhile is looked for and made again, up to three looks. When the lock is not taken, or the command wrote
 nothing, it removes again only the folders it made, and only while empty. One that stands empty and
-cannot be removed is named; one that holds anything stays. One run
+cannot be removed is named, for the lead to remove if it is still empty (another run may have put its lock in it
+since); one that holds anything stays. One run
 at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
 and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
 the lock waits up to 10 s, then refuses (exit 4) and writes nothing. Its first try is made whatever the wait, so a wait of
