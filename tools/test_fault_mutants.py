@@ -2781,7 +2781,7 @@ def rebound(x):
 
 def argv_appended():
     cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()"]  # EXPECT
-    cmd.append(str(Path("m.txt")))
+    cmd.append(str(Path("m.txt")))  # EXPECT
     return subprocess.run(cmd)
 
 
@@ -2983,6 +2983,110 @@ class T(unittest.TestCase):
             return len(*a, **k)  # EXPECT
         self.assertEqual(wrapper("ab"), 2)
         self.assertEqual(dict({"a": 1}, **{"b": 2}), {"a": 1, "b": 2})  # EXPECT
+'''
+
+
+LAUNCHES = '''
+import os
+import subprocess
+import sys
+import unittest
+
+
+def helper(cmd):
+    cmd.append("x")
+
+
+class T(unittest.TestCase):
+    def test_gpt_another_executable(self):
+        subprocess.run(["python3", "-V"])  # EXPECT
+
+    def test_gpt_an_element_replaced(self):
+        cmd = [sys.executable, "-c", "pass"]
+        cmd[2] = "print(1)"  # EXPECT
+        subprocess.run(cmd)
+
+    def test_gpt_the_command_reassigned(self):
+        cmd = [sys.executable, "-c", "pass"]  # EXPECT
+        cmd = [sys.executable, "-c", "print(1)"]  # EXPECT
+        subprocess.run(cmd)  # EXPECT
+
+    def test_class_changes(self):
+        a = [sys.executable, "-c", "pass"]
+        a.append("x")  # EXPECT
+        subprocess.run(a)
+        b = [sys.executable, "-c", "pass"]  # EXPECT
+        b += ["x"]
+        subprocess.run(b)  # EXPECT
+        c = [sys.executable, "-c", "pass"]
+        del c[2]  # EXPECT
+        subprocess.run(c)
+        d = [sys.executable, "-c", "pass"]
+        helper(d)  # EXPECT
+        subprocess.run(d)
+
+    def test_class_runners(self):
+        os.system("true")  # EXPECT
+        os.execv(sys.executable, [sys.executable, "-c", "pass"])  # EXPECT
+        subprocess.check_output([sys.executable, "-c", "pass"])  # EXPECT
+        e = sys.executable  # EXPECT
+        subprocess.run([e, "-c", "pass"])  # EXPECT
+        subprocess.run(" ".join([sys.executable, "-c", "pass"]))  # EXPECT
+        unused = [sys.executable, "-c", "pass"]  # EXPECT
+
+    def test_controls(self):
+        subprocess.run([sys.executable, "-c", "pass"])
+        f = [sys.executable, "-c", "pass"]
+        subprocess.run(f)
+        subprocess.run(f + ["--x"])
+        g = [sys.executable, "-c", "pass"] if self else [sys.executable, "-c", "pass", "y"]
+        subprocess.Popen(g).wait()
+        for name, command in (("a", [sys.executable, "-c", "pass"]), ("b", [sys.executable, "-c", "pass"])):
+            subprocess.call(command)
+        subprocess.run(self.command(1))
+        extra = ("--a", "--b")
+        subprocess.run([sys.executable, "-c", "pass", *extra])
+
+    def command(self, n):
+        return [sys.executable, "-c", "pass", str(n)]
+'''
+
+LAUNCH_CONTEXTS = '''
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+
+class Box:
+    def supervise(self, cmd):
+        return 0
+
+
+class T(unittest.TestCase):
+    def test_forwarded(self):
+        def supervise(cmd, *a, **k):
+            return subprocess.run(cmd)  # no-act: runs the code under test's own command
+        with mock.patch.object(Box, "supervise", supervise):  # site fx/supervise act
+            Box().supervise([sys.executable, "-c", "pass"])
+
+    def test_not_installed(self):
+        def run(cmd):
+            return subprocess.run(cmd)  # EXPECT
+        run([sys.executable, "-c", "pass"])  # EXPECT
+
+    def test_installed_but_rebound(self):
+        def supervise(cmd, *a, **k):
+            cmd = [sys.executable, "-c", "print(1)"]  # EXPECT
+            return subprocess.run(cmd)  # EXPECT
+        with mock.patch.object(Box, "supervise", supervise):  # site fx/rebound act
+            Box().supervise([sys.executable, "-c", "pass"])
+
+    def test_a_script_runs_its_arguments(self):
+        subprocess.run([sys.executable, "-c", "import subprocess, sys; subprocess.call(sys.argv[1:])", sys.executable,
+                        "-c", "pass"])
+        subprocess.run([sys.executable, "-c", "import subprocess, sys; subprocess.call(sys.argv[1:])",  # EXPECT
+                        "python3", "-V"])
 '''
 
 
@@ -4421,6 +4525,38 @@ class Inventory(unittest.TestCase):
         self.assertEqual(len(tool.unpacking_problems([(key, 3)] * (tool.STARRED_CALLS[key][0] + 1), key[0])), 1 + sum(
             1 for k in tool.STARRED_CALLS if k[0] in (key[0], key[0] + " script") and k != key))
         self.assertEqual(tool.unpacking_problems([], None), [])  # a file with no pins: nothing stale
+
+    def test_a_launch_runs_through_a_known_runner_a_command_never_changed(self):
+        for name, text in (("fx_launches.py", LAUNCHES), ("fx_launch_contexts.py", LAUNCH_CONTEXTS)):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_the_host_suites_launch_by_exactly_the_launch_forms_and_pins(self):
+        """LAUNCH_FORMS is exactly the forms the host suites' launches are built by; every LAUNCH_HELPERS,
+        MAIN_RUNNERS, SUBSTITUTED_RUNNERS and UNSTARTABLE entry is one they use (GPT on 660c1df, F2)."""
+        import ast
+        tool = load_tool()
+        seen = {}
+        texts = {}
+        for rel in tool.FILES:
+            texts[rel] = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            tool.control_sites(texts[rel], ast.parse(texts[rel]), rel, written=seen)
+        self.assertEqual(sorted(seen["launch"]), sorted(tool.LAUNCH_FORMS))
+        for file, fn, param in tool.LAUNCH_HELPERS:
+            self.assertIn(f"def {fn}(", texts[file])
+            self.assertIn(f"*{param}]", texts[file])
+        for file, module in tool.MAIN_RUNNERS:
+            self.assertIn(f"{module}.main([", texts[file])
+        for file, obj, attr in tool.SUBSTITUTED_RUNNERS:
+            self.assertIn(f'patch.object({obj}, "{attr}"', texts[file])
+        for name in tool.UNSTARTABLE:
+            self.assertTrue(any(f'"{name}"' in text for text in texts.values()), name)
 
     def test_a_parameter_resolves_only_when_every_argument_of_every_call_does(self):
         tree = Tree({"fx_param_sibling.py": PARAM_SIBLING})

@@ -52,9 +52,9 @@ SLEEP5 = [sys.executable, "-c", "import time; time.sleep(5)"]
 def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str] | None = None,
                  cwd: Path | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
     argv = [sys.executable, str(TOOL), "--task-id", task, "--state", str(state), *extra]
-    if cmd is not None:
-        argv += ["--", *cmd]
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+    tail = ["--", *cmd] if cmd is not None else []
+    # the command: two lists, each bound once and never changed (GPT on 660c1df, F2)
+    return subprocess.run(argv + tail, capture_output=True, text=True, timeout=timeout,
                           cwd=cwd or REPO)
 
 
@@ -1466,7 +1466,7 @@ class RepairExitCode(unittest.TestCase):
             self.assertIn("not 6, 7", self.state(s)["terminal_reason"])
 
     def test_opted_in_any_other_failure_is_terminal(self):
-        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()  # no-act: the marker's path, appended"]
+        # the marker command stands below, its path in its literal list (GPT on 660c1df, F2, F6)
         for code in (1, 3, 5, 7, 255):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
                 s = Path(td) / "state.json"
@@ -1481,7 +1481,7 @@ class RepairExitCode(unittest.TestCase):
                 self.assertEqual(st["repairs_used"], 0)
                 marker = Path(td) / "ran"  # and nothing runs again for the task
                 r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
-                                 cmd=marker_cmd + [str(marker)])
+                                 cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", str(marker)])
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertFalse(marker.exists())
 

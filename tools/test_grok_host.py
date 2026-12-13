@@ -547,9 +547,9 @@ class Base(unittest.TestCase):
 
     def route(self, brief: Path, policy: Path = POLICY, decision_out: Path | None = None):
         cmd = [sys.executable, str(ROUTE), "--policy", str(policy), "--brief", str(brief)]
-        if decision_out:
-            cmd += ["--decision-out", str(decision_out)]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = ["--decision-out", str(decision_out)] if decision_out else []
+        # the command: two lists, each bound once and never changed (GPT on 660c1df, F2)
+        return subprocess.run(cmd + out, capture_output=True, text=True, timeout=60)
 
     def gate_line(self, out: str) -> str:
         lines = [x for x in out.splitlines() if x.startswith("FirstFailingGate:")]

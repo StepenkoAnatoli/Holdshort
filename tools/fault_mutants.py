@@ -544,6 +544,7 @@ def _scripts(text: str, tree: ast.AST):
                                               "string literal of its own in its script (in a comment, inside another "
                                               "string): the inventory cannot read it (GPT on de1295d, F7)"))
         stree.fm_placeholders, stree.fm_sentinels = held, sentinels
+        stree.fm_node = node  # the literal the script is read from
         out.append((node.lineno, node.end_lineno, code, stree))
 
     for node, expr, what, must, mode in _carriers(tree):
@@ -562,6 +563,7 @@ def _scripts(text: str, tree: ast.AST):
         take(target, lit[0], lit[1], True, mode)
         if len(out) > before:
             out[-1][3].fm_launch = getattr(expr, "fm_launch", None)
+            out[-1][3].fm_carrier = expr  # the -c argument, or the content written to a .py file
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("runpy."):
             problems.append((node.lineno, f"{ast.unparse(node.func)}: a script the inventory cannot read"))
@@ -1828,8 +1830,6 @@ UNNAMED_WRITES = {
         (1, 'ledger', 'self.ledger and its auth ledger, rebound by tests'),
     'f.write_text(text)':
         (1, 'ledger pair', 'self.ledger and its auth ledger, rebound by tests'),
-    'with open(sys.argv[1], "a") as log:':
-        (1, 'exit log', "the exit recorder's log: the first argument of the command the supervisor runs"),
     'fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)':
         (1, 'hand-off file', 'a replacement writes the hand-off file at the path dispatch passes it'),
     'briefs["a"].write_text(briefs["a"].read_text(encoding="utf-8") + " ", encoding="utf-8")':
@@ -1838,8 +1838,6 @@ UNNAMED_WRITES = {
         (3, 'hand-off file', 'a replacement writes the authorization at the path dispatch passes it'),
     'fx = [("fresh directory", lambda d, s: None), ("existing state", lambda d, s: s.write_text("{}")),':
         (1, 'watchdog state', "a fixture's state file, the parameter of a lambda in a fixture table"),
-    "import sys; open(sys.argv[1], 'w').close()":
-        (1, 'marker file', "the -c marker's path, appended to its launch list after the list is built"),
 }
 OTHER_WRITERS = {"rename": 0, "replace": 0, "link": 1, "symlink": 1, "symlink_to": None, "hardlink_to": None,
                  "copy": 1, "copy2": 1, "copyfile": 1, "copytree": 1, "move": 1, "touch": None, "mkfifo": 0}
@@ -2078,8 +2076,277 @@ def _write_target(call: ast.Call, names: Names):
     return None
 
 
+# Launches (GPT on 660c1df, F2: a list beginning with sys.executable was judged wherever it stood, while another
+# executable ran unjudged and a list could change before it ran). A launch is a call of a runner the host suites use
+# (PROCESS_RUNNERS), of the code under test's supervisor (a name bound once to <module>.supervise: route.supervise
+# runs its first argument), of a launch helper (LAUNCH_HELPERS) or of a module's main that runs what follows "--"
+# (MAIN_RUNNERS); any other process-starting call is an error. Its command
+# must be built by LAUNCH_FORMS only, from lists that are never changed; every sequence of elements it can be is
+# judged: sys.executable (or the code under test's own interpreter, cmd[0] of a command it passes), LAUNCH_FLAGS,
+# then "-c" and a literal script or a .py path the inventory names; the code under test's own command, passed on
+# unchanged, is its own.
+PROCESS_RUNNERS = {"subprocess.run", "subprocess.Popen", "subprocess.call"}
+RUNNERS_REFUSED = {"os.system", "os.popen", "os.startfile", "pty.spawn"}
+RUNNERS_REFUSED_PREFIXES = ("subprocess.", "os.exec", "os.spawn", "os.posix_spawn", "asyncio.create_subprocess")
+SUPERVISOR_ATTRS = {"supervise"}
+UNSTARTABLE = {  # a whole command the host suites run to see one that cannot start: no system has the program
+    "holdshort-no-such-command-xyz": "test_host_watchdog's missing-executable tests: the watchdog fails closed",
+    "synthetic-command": "test_host_watchdog's refusals before any run (their tripwire on subprocess.run)",
+}
+SUBSTITUTED_RUNNERS = {  # (file, the object and attribute a marked site substitutes): what follows "--" never starts
+    ("tools/test_host_watchdog.py", "wd.host_execution", "run"): "host_watchdog starts commands only through it",
+}
+MAIN_RUNNERS = {  # (file, the module-level name a production module is loaded to): its main runs what follows "--"
+    ("tools/test_host_watchdog.py", "wd"): "host_watchdog.main runs every argument after \"--\" as the command",
+}
+LAUNCH_HELPERS = {  # (file, module-level function, its parameter run as a command): why it is one
+    ("tools/test_host_watchdog.py", "run_watchdog", "cmd"):
+        "host_watchdog.py runs every argument after \"--\" as the supervised command",
+}
+LAUNCH_FORMS = (
+    "literal list",  # [e, ...]: each element a value, or *x of a command form (spliced)
+    "name",  # a name bound exactly once, by a plain assignment, read only as part of a launch's command
+    "loop row",  # the target of a for over a literal tuple of literal rows, not rebound in its body
+    "concatenation",  # a + b
+    "conditional",  # a if c else b: either
+    "method",  # self.m(...): a method of the test class whose every return is a command, called only as self.m(...)
+    "element",  # x[k] or x[k:] of a command form, k a literal integer
+    "helper parameter",  # a LAUNCH_HELPERS parameter: each call's argument is judged as a command
+    "arguments",  # *x after the script, of no command form: arguments the script reads, never its script
+    "forwarded",  # a parameter of a function a marked site installs: the code under test's own value, unchanged
+    "launch argument",  # sys.argv[k:] in a script: its launch's elements from k after the script
+    "unstartable",  # a whole command of one UNSTARTABLE program name
+    "substituted runner",  # a main's command, in a with statement whose marked site substitutes its runner
+)
+
+
+class Unmodeled(Exception):
+    """A command the inventory cannot model by LAUNCH_FORMS."""
+
+
+class Commands:
+    """Every launch in a file (or a script) and the element sequences its command can be. An element is ("node",
+    expr), ("forwarded",) for the code under test's own values spliced in, ("exe",) for its interpreter (cmd[0] of
+    a command it passes), or ("param", name) for a launch helper's own parameter. argv_slice(k), in a script: the
+    sequences its launch gives from k after the script (None when unknown)."""
+
+    def __init__(self, tree: ast.AST, parents: dict[int, ast.AST], names: Names, rel: str | None,
+                 installed: set[int], argv_slice=None):
+        self.tree, self.parents, self.names, self.rel = tree, parents, names, rel
+        self.installed, self.argv_slice = installed, argv_slice
+        self.used: set[str] = set()
+        self.reads: set[int] = set()  # ids of the Name loads a command was built from
+        self.bound: dict[int, ast.AST] = {}  # id of a binding a command reads -> the binding
+        self.lists: set[int] = set()  # ids of the literal lists commands are built from
+        self.launches: list[tuple[ast.Call, ast.AST | None, str]] = []  # (call, its command, what)
+        self.errors: list[tuple[int, str]] = []
+        self.classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        helpers = {f: p for (file, f, p) in LAUNCH_HELPERS if file == rel}
+        self.helpers = {}  # id of a helper's def -> its run parameter
+        for n in tree.body:
+            if isinstance(n, ast.FunctionDef) and n.name in helpers and _bindings(tree, n.name) == [n]:
+                self.helpers[id(n)] = helpers[n.name]
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            meaning = names.resolve(node.func) or ""
+            if meaning in PROCESS_RUNNERS:
+                cmd = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
+                self.launches.append((node, cmd, meaning))
+            elif meaning in RUNNERS_REFUSED or meaning.startswith(RUNNERS_REFUSED_PREFIXES):
+                self.errors.append((node.lineno, f"{meaning}: a way of starting a process no host suite uses"))
+            elif self._supervisor(node.func):
+                self.launches.append((node, node.args[0] if node.args else None, "the code under test's supervisor"))
+            elif (isinstance(node.func, ast.Attribute) and node.func.attr == "main"
+                  and isinstance(node.func.value, ast.Name) and (rel, node.func.value.id) in MAIN_RUNNERS
+                  and len(self.names.chain_bindings(node.func.value, node.func.value.id)) == 1
+                  and self.names.scopes(self.names.chain_bindings(node.func.value, node.func.value.id)[0])[0] is tree):
+                self.launches.append((node, node.args[0] if node.args else None, f"{node.func.value.id}.main --"))
+            elif isinstance(node.func, ast.Name) and self._helper(node.func) is not None:
+                fn, p = self._helper(node.func)
+                args = [a.arg for a in fn.args.args]
+                cmd = next((k.value for k in node.keywords if k.arg == p), None)
+                if cmd is None and p in args and args.index(p) < len(node.args):
+                    cmd = node.args[args.index(p)]
+                if not (isinstance(cmd, ast.Constant) and cmd.value is None):
+                    self.launches.append((node, cmd, f"{fn.name}'s {p}"))
+
+    def _supervisor(self, func) -> bool:
+        if isinstance(func, ast.Attribute):
+            return func.attr in SUPERVISOR_ATTRS
+        if not isinstance(func, ast.Name):
+            return False
+        bound = self.names.chain_bindings(func, func.id)
+        stmt = self.parents.get(id(bound[0])) if len(bound) == 1 else None
+        return (isinstance(stmt, ast.Assign) and stmt.targets == [bound[0]] and isinstance(stmt.value, ast.Attribute)
+                and stmt.value.attr in SUPERVISOR_ATTRS)
+
+    def _helper(self, func: ast.Name):
+        bound = self.names.chain_bindings(func, func.id)
+        if len(bound) == 1 and id(bound[0]) in self.helpers:
+            return bound[0], self.helpers[id(bound[0])]
+        return None
+
+    def sequences(self, expr: ast.AST | None, depth: int = 0) -> list[list[tuple]]:
+        """Every element sequence expr can be, by LAUNCH_FORMS; raises Unmodeled. A launch's first argument *a, of a
+        forwarded parameter, is the code under test's own command passed on."""
+        if expr is None or depth > 24:
+            raise Unmodeled("no command")
+        if isinstance(expr, ast.Starred) and depth == 0:
+            got = self.sequences(expr.value, depth + 1)
+            if got != [[("forwarded",)]]:
+                raise Unmodeled("an unpacked command other than the code under test's own")
+            return got
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            self.lists.add(id(expr))
+            out = [[]]
+            for e in expr.elts:
+                if isinstance(e, ast.Starred):
+                    try:
+                        parts = self.sequences(e.value, depth + 1)
+                    except Unmodeled:
+                        parts = [[("args", e)]]  # judged: only after the script
+                        self.used.add("arguments")
+                    out = [a + b for a in out for b in parts]
+                elif isinstance(e, ast.Subscript) and isinstance(e.slice, ast.Constant) and e.slice.value == 0:
+                    try:
+                        got = self.sequences(e, depth + 1)
+                    except Unmodeled:
+                        got = None
+                    out = [a + (got[0] if got == [[("exe",)]] else [("node", e)]) for a in out]
+                else:
+                    out = [a + [("node", e)] for a in out]
+            return self._use("literal list", out)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left, right = self.sequences(expr.left, depth + 1), self.sequences(expr.right, depth + 1)
+            return self._use("concatenation", [a + b for a in left for b in right])
+        if isinstance(expr, ast.IfExp):
+            return self._use("conditional", self.sequences(expr.body, depth + 1)
+                             + self.sequences(expr.orelse, depth + 1))
+        if isinstance(expr, ast.Subscript) and self.names.resolve(expr.value) == "sys.argv":
+            k = expr.slice.lower if isinstance(expr.slice, ast.Slice) else None
+            if (self.argv_slice is None or not isinstance(expr.slice, ast.Slice) or expr.slice.upper is not None
+                    or expr.slice.step is not None or not (isinstance(k, ast.Constant) and type(k.value) is int)
+                    or k.value < 1):
+                raise Unmodeled("sys.argv other than sys.argv[k:] in a script whose launch is known")
+            got = self.argv_slice(k.value)
+            if got is None:
+                raise Unmodeled("a script's arguments whose launch the inventory cannot read")
+            return self._use("launch argument", got)
+        if isinstance(expr, ast.Subscript):
+            index = expr.slice
+            whole = self.sequences(expr.value, depth + 1)
+            out = []
+            for seq in whole:
+                if seq == [("forwarded",)] and isinstance(index, ast.Constant) and index.value == 0:
+                    out.append([("exe",)])
+                elif seq == [("forwarded",)] and isinstance(index, ast.Slice):
+                    out.append([("forwarded",)])
+                elif (isinstance(index, ast.Constant) and type(index.value) is int and index.value >= 0
+                      and all(x[0] == "node" for x in seq[:index.value + 1]) and index.value < len(seq)):
+                    out.append([seq[index.value]])
+                elif (isinstance(index, ast.Slice) and index.upper is None and index.step is None
+                      and isinstance(index.lower, ast.Constant) and type(index.lower.value) is int
+                      and all(x[0] == "node" for x in seq[:index.lower.value])):
+                    out.append(seq[index.lower.value:])
+                else:
+                    raise Unmodeled(f"an element of a command ({ast.unparse(expr)[:40]})")
+            return self._use("element", out)
+        if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Name) and expr.func.value.id == "self"):
+            return self._method(expr, depth)
+        if isinstance(expr, ast.Name):
+            return self._name(expr, depth)
+        raise Unmodeled(f"{ast.unparse(expr)[:40]}")
+
+    def _use(self, form, out):
+        self.used.add(form)
+        return out
+
+    def _name(self, e: ast.Name, depth: int):
+        bound = self.names.chain_bindings(e, e.id)
+        if len(bound) != 1:
+            raise Unmodeled(f"{e.id}, bound {len(bound)} times")
+        out = self._bound_value(e, bound[0], depth)
+        self.reads.add(id(e))  # a command read it: every other read or change of it is judged (unchanged())
+        self.bound[id(bound[0])] = bound[0]
+        return out
+
+    def _bound_value(self, e: ast.Name, b: ast.AST, depth: int):
+        if isinstance(b, ast.arg):
+            fn = self._function_of(b)
+            if id(fn) in self.installed:
+                return self._use("forwarded", [[("forwarded",)]])
+            if id(fn) in self.helpers:  # its run parameter, or another (the arguments before "--")
+                return self._use("helper parameter", [[("param", b.arg)]])
+            raise Unmodeled(f"the parameter {b.arg}")
+        stmt = self.parents.get(id(b))
+        if isinstance(stmt, ast.Assign) and stmt.targets == [b]:
+            return self._use("name", self.sequences(stmt.value, depth + 1))
+        if isinstance(stmt, ast.Tuple) and isinstance(self.parents.get(id(stmt)), ast.For):
+            loop = self.parents[id(stmt)]
+            if (loop.target is stmt and isinstance(loop.iter, ast.Tuple)
+                    and all(isinstance(r, ast.Tuple) and len(r.elts) == len(stmt.elts) for r in loop.iter.elts)
+                    and all(isinstance(x, ast.Name) for x in stmt.elts)):
+                k = stmt.elts.index(b)
+                out = []
+                for row in loop.iter.elts:
+                    out += self.sequences(row.elts[k], depth + 1)
+                return self._use("loop row", out)
+        raise Unmodeled(f"{e.id}, bound otherwise than by one plain assignment or a literal loop's rows")
+
+    def _function_of(self, b: ast.arg):
+        p = self.parents.get(id(b))
+        while p is not None and not isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            p = self.parents.get(id(p))
+        return p
+
+    def _method(self, call: ast.Call, depth: int):
+        owner = self.parents.get(id(call))
+        while owner is not None and not isinstance(owner, ast.ClassDef):
+            owner = self.parents.get(id(owner))
+        name = call.func.attr
+        found = [s for s in (owner.body if owner else []) if isinstance(s, ast.FunctionDef) and s.name == name]
+        if len(found) != 1 or any(isinstance(n, ast.Attribute) and n.attr == name and not (
+                isinstance(self.parents.get(id(n)), ast.Call) and self.parents[id(n)].func is n
+                and isinstance(n.value, ast.Name) and n.value.id == "self") for n in ast.walk(self.tree)):
+            raise Unmodeled(f"self.{name}(): no method of the test class called only as self.{name}(...)")
+        returns = [r for r in ast.walk(found[0]) if isinstance(r, ast.Return)]
+        if not returns or any(r.value is None for r in returns):
+            raise Unmodeled(f"self.{name}() returns no command")
+        out = []
+        for r in returns:
+            out += self.sequences(r.value, depth + 1)
+        return self._use("method", out)
+
+    def unchanged(self) -> list[tuple[int, str]]:
+        """Every read or change of a name a command was built from but as part of a launch's command: an assignment
+        to an item, an augmented assignment, a method call (append, extend, ...), a deletion, any other read."""
+        out = []
+        for b in self.bound.values():
+            if isinstance(b, ast.arg):
+                fn = self._function_of(b)
+                if any(isinstance(n, ast.Name) and n.id == b.arg and isinstance(n.ctx, (ast.Store, ast.Del))
+                       for n in ast.walk(fn)):
+                    out.append((b.lineno, f"{b.arg}, a parameter a command is built from, is rebound"))
+                continue
+            scope = self.names.scopes(b)[0]
+            for n in ast.walk(scope):
+                if not (isinstance(n, ast.Name) and n.id == b.id) or n is b:
+                    continue
+                if self.names.chain_bindings(n, n.id) != [b] and not isinstance(n.ctx, (ast.Store, ast.Del)):
+                    continue
+                if isinstance(n.ctx, ast.Load) and id(n) in self.reads:
+                    continue
+                out.append((n.lineno, f"{b.id}, a list a command is built from, is changed or read otherwise "
+                                      f"({ast.unparse(self.parents.get(id(n), n))[:50]}): the inventory judges a "
+                                      "command only from lists never changed"))
+        return out
+
+
 def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names: Names, resolver: Resolver,
-                   judged: set[str], argv=None, seen: dict | None = None) -> list[tuple[int, str]]:
+                   judged: set[str], argv=None, seen: dict | None = None, rel: str | None = None,
+                   argv_slice=None, launched: dict | None = None) -> list[tuple[int, str]]:
     """Every write whose file the inventory cannot name, or names with a suffix no host suite writes; every .py write
     whose content is no script the inventory judges (but PRODUCTION_COPY_WRITES); every .open method on anything
     but an opener; every launch outside the accepted form; and, where a .py file is run or loaded, every other
@@ -2088,36 +2355,93 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
     given, collects the forms accepted ("forms"), the suffixes written ("suffixes"), and the UNNAMED_WRITES and
     PRODUCTION_COPY_WRITES lines met ("unnamed", "production")."""
     seen = seen if seen is not None else {}
-    for key in ("forms", "suffixes", "unnamed", "production"):
-        seen.setdefault(key, set() if key in ("forms", "suffixes") else [])
+    for key in ("forms", "suffixes", "unnamed", "production", "launch"):
+        seen.setdefault(key, set() if key in ("forms", "suffixes", "launch") else [])
     out, wn = [], WrittenNames(tree, parents, names, resolver, argv)
     note = "(the coordinator's direction on de1295d; GPT on de1295d, F3)"
     lines, unnamed, carriers, launches = text.split("\n"), [], [], []
     marked = _marked_names(text, tree)
     run: dict[int, frozenset] = {}  # scope -> the .py names run or loaded there
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and names.resolve(node.elts[0]) == "sys.executable":
-            rest = node.elts[1:]
-            for flags in LAUNCH_FLAGS:
-                if tuple(x.value if isinstance(x, ast.Constant) else None for x in rest[:len(flags)]) == flags:
-                    rest = rest[len(flags):]
-            first = rest[0] if rest else None
-            if isinstance(first, ast.Constant) and first.value == "-c":
-                continue  # its script: a carrier, judged
-            got = wn.final(first)
-            if not got or any(not n.endswith(".py") for n in got):
-                out.append((node.lineno, f"a launch whose script is neither a literal -c script nor a .py path the "
-                                         f"inventory names ({ast.unparse(first)[:40] if first else 'none'}) {note}"))
+    commands = Commands(tree, parents, names, rel, _installed(text, tree, names, parents), argv_slice)
+    out += commands.errors
+    launched = launched if launched is not None else {}
+    launched.setdefault("places", [])
+
+    def judge(seq: list, call: ast.Call, into: list | None = None):
+        """Judge one element sequence a launch at call can run (see Commands); its problems go to into (a script's
+        arguments, judged after this file's problems are returned), else to this file's."""
+        out_ = out if into is None else into
+        what = "a launch (GPT on 660c1df, F2)"
+        if seq in ([("forwarded",)], [("judged",)]):
+            return  # the code under test's own command, unchanged; or one judged where its script is launched
+        if (len(seq) == 1 and seq[0][0] == "node" and isinstance(seq[0][1], ast.Constant)
+                and seq[0][1].value in UNSTARTABLE):
+            seen["launch"].add("unstartable")
+            return
+        if not seq or seq[0] != ("exe",) and not (seq[0][0] == "node" and names.resolve(seq[0][1]) == "sys.executable"):
+            shown = ast.unparse(seq[0][1])[:40] if seq and seq[0][0] == "node" else "none"
+            out_.append((call.lineno, f"{what} of {shown}: the inventory accepts sys.executable, or the code under "
+                                     "test's own interpreter, only"))
+            return
+        k = 1
+        for flags in LAUNCH_FLAGS:
+            got = tuple(x[1].value if x[0] == "node" and isinstance(x[1], ast.Constant) else None
+                        for x in seq[k:k + len(flags)])
+            if got == flags:
+                k += len(flags)
+        first = seq[k] if k < len(seq) else None
+        dash_c = first and first[0] == "node" and isinstance(first[1], ast.Constant) and first[1].value == "-c"
+        if any(x[0] == "args" for x in seq[:k + (2 if dash_c else 1)]):
+            out_.append((call.lineno, f"{what} whose script or flags come from an unpacked value the inventory cannot "
+                                     "read"))
+            return
+        if first and first[0] == "node" and isinstance(first[1], ast.Constant) and first[1].value == "-c":
+            script = seq[k + 1] if k + 1 < len(seq) else None
+            if not (script and script[0] == "node" and isinstance(script[1], (ast.Constant, ast.JoinedStr, ast.Name))):
+                out_.append((call.lineno, f"{what} whose -c script is no literal the inventory reads"))
+                return
+            launched["places"].append((call, seq, k + 1, None))
+            return  # its script: a carrier, judged
+        got = wn.final(first[1]) if first and first[0] == "node" else None
+        if not got or any(not n.endswith(".py") for n in got):
+            shown = ast.unparse(first[1])[:40] if first and first[0] == "node" else "none"
+            out_.append((call.lineno, f"{what} whose script is neither a literal -c script nor a .py path the "
+                                     f"inventory names ({shown}) {note}"))
+            return
+        scope = names.scopes(call)[0]
+        run[id(scope)] = run.get(id(scope), frozenset()) | got
+        launched["places"].append((call, seq, k, got))
+        places = wn.full(first[1])
+        if not (places and all(p.startswith(FAKE_ROOT + "/") for p in places)):  # not a repo file: a carrier
+            launches.append((call, _test_function(call, names), got))
+    launched["judge"] = judge
+    for call, cmd, kind in commands.launches:
+        try:
+            seqs = commands.sequences(cmd)
+        except Unmodeled as e:
+            out.append((call.lineno, f"a launch ({kind}) whose command the inventory cannot model by LAUNCH_FORMS "
+                                     f"({e}) (GPT on 660c1df, F2)"))
+            continue
+        if kind.endswith(".main --") and _substituted(call, parents, lines, rel):
+            seen["launch"].add("substituted runner")
+            continue  # its runner substituted by a marked site in the with statement around it: nothing starts
+        for seq in seqs:
+            if any(x[0] == "param" for x in seq[:1]):
+                continue  # a launch helper's own command: judged at each call
+            if kind.endswith(".main --"):  # what follows "--" runs; a main given no "--" runs nothing
+                dash = [i for i, x in enumerate(seq) if x[0] == "node" and isinstance(x[1], ast.Constant)
+                        and x[1].value == "--"]
+                if dash:
+                    judge(seq[dash[0] + 1:], call)
                 continue
-            scope = names.scopes(node)[0]
-            run[id(scope)] = run.get(id(scope), frozenset()) | got
-            places = wn.full(first)
-            if not (places and all(p.startswith(FAKE_ROOT + "/") for p in places)):  # not a repo file: a carrier
-                launches.append((node, _test_function(node, names), got))
-        elif isinstance(node, (ast.Name, ast.Attribute)) and names.resolve(node) == "sys.executable":
+            judge(seq, call)
+    out += commands.unchanged()
+    seen["launch"] |= commands.used
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Name, ast.Attribute)) and names.resolve(node) == "sys.executable":
             parent = parents.get(id(node))
-            if not (isinstance(parent, (ast.List, ast.Tuple)) and parent.elts and parent.elts[0] is node):
-                out.append((node.lineno, f"sys.executable outside a launch's literal list {note}"))
+            if not (isinstance(parent, (ast.List, ast.Tuple)) and id(parent) in commands.lists):  # element 0: judged
+                out.append((node.lineno, f"sys.executable outside the literal list of a launch's command {note}"))
         elif isinstance(node, ast.Call) and names.resolve(node.func) == "importlib.util.spec_from_file_location":
             places = resolver.value(node.args[1]) if len(node.args) > 1 else None
             if places:
@@ -2201,6 +2525,45 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
             out.append((node.lineno, f"a launch of a written .py file in a function holding a write the inventory "
                                      f"cannot name {note}"))
     seen["forms"] |= wn.used
+    return out
+
+
+def _substituted(call: ast.Call, parents: dict[int, ast.AST], lines: list[str], rel: str | None) -> bool:
+    """call stands in a with statement one of whose items is patch.object(<object>, "<attribute>", ...) of a
+    SUBSTITUTED_RUNNERS entry of this file, on lines carrying a site marker."""
+    p = parents.get(id(call))
+    while p is not None:
+        if isinstance(p, ast.With) and any(SITE.search(lines[k - 1]) for k in range(p.lineno, p.body[0].lineno)
+                                           if 0 < k <= len(lines)):
+            for item in p.items:
+                c = item.context_expr
+                if (isinstance(c, ast.Call) and len(c.args) >= 2 and ast.unparse(c.func).endswith("patch.object")
+                        and isinstance(c.args[1], ast.Constant)
+                        and (rel, ast.unparse(c.args[0]), c.args[1].value) in SUBSTITUTED_RUNNERS):
+                    return True
+        p = parents.get(id(p))
+    return False
+
+
+def _installed(text: str, tree: ast.AST, names: Names, parents: dict[int, ast.AST]) -> set[int]:
+    """The ids of the functions a marked site installs: a def a name on a marked line is bound to (by its binding,
+    never by its spelling), and a lambda in a statement whose lines carry a marker."""
+    lines, out = text.split("\n"), set()
+
+    def marked(lo, hi):
+        return any(SITE.search(lines[k - 1]) or ACT.search(lines[k - 1]) for k in range(lo, hi + 1)
+                   if 0 < k <= len(lines))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and marked(n.lineno, n.lineno):
+            bound = names.chain_bindings(n, n.id)
+            if len(bound) == 1 and isinstance(bound[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.add(id(bound[0]))
+        elif isinstance(n, ast.Lambda):
+            stmt = parents.get(id(n))
+            while stmt is not None and not isinstance(stmt, ast.stmt):
+                stmt = parents.get(id(stmt))
+            if stmt is not None and marked(stmt.lineno, stmt.end_lineno):
+                out.add(id(n))
     return out
 
 
@@ -2535,8 +2898,28 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
     unpacked, errs = unpacking_calls(tree, parents, names, rel)
     errors += errs
     judged = {code for _, _, code, _ in scripts(text, tree)}
-    errors += write_problems(text, tree, parents, names, outer, judged, seen=written)
-    launched = WrittenNames(tree, parents, names, outer)
+    launched = {}
+    errors += write_problems(text, tree, parents, names, outer, judged, seen=written, rel=rel, launched=launched)
+    outer_names = WrittenNames(tree, parents, names, outer)
+
+    def places_of(stree):
+        """Where the file launches this script: [(call, sequence, the script's index)] (see write_problems)."""
+        carrier = getattr(stree, "fm_carrier", None)
+        out = [(call, seq, i) for call, seq, i, got in launched.get("places", [])
+               if got is None and seq[i][0] == "node" and seq[i][1] is carrier]
+        if out:
+            return out
+        writes = [getattr(carrier, "fm_parent", None)] if carrier is not None else []
+        node = getattr(stree, "fm_node", None)  # a class attribute's literal (form (g)): every write of it
+        if carrier is None and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            writes = [w for w in ast.walk(tree) if isinstance(w, ast.Call) and isinstance(w.func, ast.Attribute)
+                      and w.func.attr == "write_text" and w.args and isinstance(w.args[0], ast.Attribute)
+                      and _class_attribute(tree, w.args[0]) == node.value]
+        written = set()
+        for write in writes:  # the content written to a .py file: run under its name
+            if isinstance(write, ast.Call) and isinstance(write.func, ast.Attribute):
+                written |= outer_names.final(write.func.value) or set()
+        return [(call, seq, i) for call, seq, i, got in launched.get("places", []) if got and got & written]
     for first, _, code, stree in scripts(text, tree):
         inner_scripts, inner_problems = _scripts(code, stree)
         if inner_scripts or inner_problems:  # no host suite's script carries one (GPT on de1295d, F2)
@@ -2557,14 +2940,27 @@ def control_sites(text: str, tree: ast.AST, rel: str | None = None, used: set | 
         calls, unpack_errs = unpacking_calls(stree, sparents, snames, f"{rel} script" if rel else None)
         unpacked += [(key, first + line - 1) for key, line in calls]
         errs = errs + unpack_errs
-        launch = getattr(stree, "fm_launch", None)
+        places = places_of(stree)
 
-        def argv(k, launch=launch):  # sys.argv[k] in this script: its launch list's element k after the script
-            if launch is None or launch[1] + k >= len(launch[0].elts):
+        def argv(k, places=places):  # sys.argv[k] in this script: element k after the script, in every launch of it
+            out = set()
+            for _, seq, i in places:
+                if i + k >= len(seq) or seq[i + k][0] != "node":
+                    return None
+                got = outer_names.final(seq[i + k][1])
+                if got is None:
+                    return None
+                out |= got
+            return frozenset(out) if places else None
+
+        def argv_slice(k, places=places):  # sys.argv[k:] run by this script: judged where the file launches it
+            if not places:
                 return None
-            element = launch[0].elts[launch[1] + k]
-            return None if isinstance(element, ast.Starred) else launched.final(element)
-        errs = errs + write_problems(code, stree, sparents, snames, inner, judged, argv=argv, seen=written)
+            for call, seq, i in places:
+                launched["judge"](seq[i + k:], call, errors)
+            return [[("judged",)]]
+        errs = errs + write_problems(code, stree, sparents, snames, inner, judged, argv=argv, seen=written,
+                                     rel=f"{rel} script" if rel else None, argv_slice=argv_slice)
         if used is not None:
             used |= inner.used
         if stree.fm_coarse:
