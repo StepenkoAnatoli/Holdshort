@@ -2038,7 +2038,12 @@ class WrittenNames:
 
     def _method_calls(self, cls: ast.ClassDef, method: str) -> list[ast.Call] | None:
         """Every self.<method>(...) in cls and the module's classes deriving from it that do not define method;
-        None if self.<method> stands there as anything but a call's callee."""
+        none (refused) if self.<method> stands there as anything but a call's callee, if the method is referred to
+        anywhere else in the file in any way (Class.<method>(self, ...), super().<method>, a stored bound method, the
+        bare name, a getattr by its name: GPT on 660c1df, F4), or if a class of the family is bound by another
+        statement than its class statement (its calls could reach another class)."""
+        if any(_bindings(self.tree, n, whole=True) != [c] for n, c in self.classes.items()):
+            return []
         family, grew = {cls.name}, True
         while grew:
             grew = False
@@ -2056,7 +2061,52 @@ class WrittenNames:
                     if not (isinstance(call, ast.Call) and call.func is n):
                         return []
                     calls.append(call)
+        accepted = {id(c.func) for c in calls}
+        bases = {id(b) for c in self.classes.values() for b in c.bases}
+        for n in ast.walk(self.tree):  # every other way to reach the method, anywhere in the file
+            if isinstance(n, ast.Attribute) and n.attr == method and id(n) not in accepted:
+                receiver = n.value
+                while isinstance(receiver, ast.Attribute):
+                    receiver = receiver.value
+                if (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)
+                        and receiver.func.id in ("super", "type")
+                        or n.value is receiver and isinstance(receiver, ast.Name)
+                        and receiver.id in {"self", "cls"} | family):
+                    return []  # T.<method>(self, ...), a stored self.<method>, super().<method>, type(self) ...
+            elif isinstance(n, ast.Name) and (n.id == method or n.id in family and id(n) not in bases
+                                              and not self._class_read(n, method)):
+                return []  # the bare name; a class of the family used (an instance made, the class passed on)
+            elif (isinstance(n, ast.Call) and any(isinstance(a, ast.Constant) and a.value == method for a in n.args)
+                  and ast.unparse(n.func).split(".")[-1] in ("getattr", "hasattr", "setattr", "delattr",
+                                                             "methodcaller", "attrgetter")):
+                return []  # reached by its name
         return calls
+
+
+    def _class_read(self, n: ast.Name, method: str) -> bool:
+        """n, a class's name, used in no way that reaches method: <class>.<another attribute>; vars(<class>);
+        setattr(<class>, "<another name>", ...) or setattr(<class>, <name>, None), which can only make an attribute
+        None (a call of it fails, never reaches the method with other arguments); or an element of a literal tuple
+        that a for loop iterates whose target is used only in vars(<target>)."""
+        p = self.parents.get(id(n))
+        if isinstance(p, ast.Attribute) and p.value is n and p.attr != method:
+            return True
+        if (isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "setattr" and len(p.args) == 3
+                and p.args[0] is n and isinstance(p.args[1], ast.Constant) and p.args[1].value != method):
+            return True
+        if isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "vars" and p.args == [n]:
+            return True
+        if (isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "setattr" and len(p.args) == 3
+                and p.args[0] is n and isinstance(p.args[2], ast.Constant) and p.args[2].value is None):
+            return True
+        loop = self.parents.get(id(p))
+        if isinstance(p, ast.Tuple) and isinstance(loop, ast.For) and loop.iter is p and isinstance(loop.target,
+                                                                                                    ast.Name):
+            uses = [x for x in ast.walk(loop) if isinstance(x, ast.Name) and x.id == loop.target.id
+                    and x is not loop.target]
+            return all(isinstance(self.parents.get(id(x)), ast.Call) and isinstance(self.parents[id(x)].func, ast.Name)
+                       and self.parents[id(x)].func.id == "vars" and self.parents[id(x)].args == [x] for x in uses)
+        return False
 
 
 def an(what: str) -> str:

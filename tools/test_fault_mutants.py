@@ -3144,6 +3144,82 @@ class T(unittest.TestCase):
 '''
 
 
+METHOD_CALLS = '''
+import unittest
+from pathlib import Path
+
+
+class GPT(unittest.TestCase):
+    def emit(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_it(self):
+        self.emit(Path("known.txt"))
+        GPT.emit(self, Path("unexpected.csv"))
+
+
+class Stored(unittest.TestCase):
+    def put(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_it(self):
+        self.put(Path("known.txt"))
+        f = self.put
+        f(Path("unexpected.csv"))
+
+
+class Base(unittest.TestCase):
+    def keep(self, path):
+        path.write_text("fixture")  # EXPECT
+
+
+class Middle(Base):
+    def keep(self, path):
+        super().keep(Path("other.csv"))
+
+
+class Leaf(Middle):
+    def test_it(self):
+        self.keep(Path("known.txt"))
+
+
+class ByName(unittest.TestCase):
+    def save(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_it(self):
+        self.save(Path("known.txt"))
+        getattr(self, "save")(Path("unexpected.csv"))
+
+
+class ByType(unittest.TestCase):
+    def store(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_it(self):
+        self.store(Path("known.txt"))
+        type(self).store(self, Path("unexpected.csv"))
+
+
+class Made(unittest.TestCase):
+    def dump(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_it(self):
+        self.dump(Path("known.txt"))
+        Made("test_it").dump(Path("unexpected.csv"))
+
+
+class Control(unittest.TestCase):
+    def record(self, path):
+        path.write_text("fixture")
+
+    def test_it(self):
+        self.record(Path("known.txt"))
+        self.record(Path("other.json"))
+'''
+
+
 # Every judge that reads a value, as the tool's table names its members: the call ("{f}" the callee, "{v}" the
 # value), a watched and an unrelated target, and whether the value is a path (GPT on cc3d645, F1).
 JUDGED = {
@@ -4614,6 +4690,17 @@ class Inventory(unittest.TestCase):
 
     def test_every_call_that_creates_or_replaces_a_file_is_a_named_write(self):
         for name, text in (("fx_creating.py", CREATING),):
+            with self.subTest(name):
+                tree = Tree({name: text})
+                self.addCleanup(tree.close)
+                p = tree.run("--inventory")
+                lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_a_method_parameter_resolves_only_when_every_reference_is_a_self_call(self):
+        for name, text in (("fx_method_calls.py", METHOD_CALLS),):
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
