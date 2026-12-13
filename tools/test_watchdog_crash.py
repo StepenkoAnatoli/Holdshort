@@ -853,7 +853,7 @@ After GPT's sixty-seventh review of #179 (test code only): the tests read produc
     now always makes its kill on its own target, and the test takes what it expects from the answers to those calls
     (command_kill_expected(), keeper_kill_expected(), written here, which check the calls too): a kill made is checked
     by its effect, a refused one by production's report of it and then an identified skip (a failure with
-    HOLDSHORT_REQUIRE_SECCOMP=1). C8 runs the watchdog under the same record (WATCHDOG_RECORDED)
+    HOLDSHORT_REQUIRE_SECCOMP=1). C8 runs the watchdog under the same record (then in a wrapper: see below)
   - the evidence made calls production does not make: both the flagged and the unflagged send, and a real flagged one
     in the older kernel's rows, whose stand-in answers the flag before the call is made. A policy trapping either
     unused call ended the case. No pidfd call is made for these tests now but production's own, and the cases' opens
@@ -870,7 +870,7 @@ After GPT's sixty-eighth review of #179 (test code only):
   - the open of the command afterwards, in another process, could not show what the keeper had opened: where a policy
     let the keeper open the command's pidfd and refused the later open, a production that lost the keeper's pidfd
     passed C8 and R12 and skipped R9. Those opens are gone. C8, R9 and R12's end-to-end case run production's own keeper
-    under the record (KEEPER_RECORDED: production's KEEPER pointed at a file that records, as they are made, whether
+    under the record (then by production's KEEPER pointed at a file that records, as they are made, whether
     its Python has the calls and every pidfd call the keeper makes, then runs the real keeper as `python
     host_keeper.py` runs it). Production must have been given the command's pidfd exactly where the keeper opened it,
     and the keeper's own exactly where the keeper opened that (keeper_opened()); a refusal of the keeper's own open of
@@ -893,6 +893,24 @@ After GPT's sixty-eighth review of #179 (test code only):
     which hid the timeout; it keeps any end now, and fails with the driven test's rows. B4's teardown dropped a
     refused SIGKILL after a refusal of its own calls; a skip comes only once every held pidfd is shown ended (no kill
     is asked then), so it now raises it, chained to whatever ended the test
+
+After GPT's sixty-ninth review of #179 (test code only):
+  - production's keeper was recorded by starting it as a file of the test's, which then ran host_keeper.py: its command
+    line was not production's, and a policy keyed on the script could refuse the recorded keeper's opens while letting
+    production's own through, so C8 and R12 took their "unavailable" branch and R9 skipped. The keeper, and C8's
+    watchdog (started as `python -c <wrapper> ... host_watchdog.py` before), now run as production starts them, under
+    a test-made virtual environment of this Python (recording_python) whose startup hook records them (RECORD_HOOK).
+    Each record starts with its process's command line, from /proc, which the tests require to be production's, with
+    the real host_keeper.py (keeper_opened)
+  - B4's refusal path took an unreadable or malformed /proc/<pid>/stat for an ended process, and skipped while the
+    namespace ran. B4 keeps the identity its scan read before the open (the start time); only an entry shown gone, a
+    zombie, or another start time counts as ended, and any other observation fails the test with it. B4b drives B4
+    so, in isolation. Its class: this runner's alive() and gone_within() (test_watchdog_containment's alive() before)
+    and the case program's alive() took any error reading /proc/<pid>/stat for an end too; only an entry shown gone
+    is one now, and any other error fails the test (test_alive_takes_no_unreadable_proc_entry_for_an_end)
+  - R9's supervisor opens no pidfd (it is given the keeper's), yet it shared R6's gate: a supervisor without
+    pidfd_open ended R9 before production ran. Its case now needs pidfd_send_signal alone, and R9 runs each kernel's
+    row without the supervisor's pidfd_open too (R9_NO_OPEN)
 """
 from __future__ import annotations
 
@@ -1035,14 +1053,22 @@ class Crash(unittest.TestCase):
 
     def start(self, task: str, timeout: float, cmd: list[str], name: str = "first",
               record: tuple[Path, Path] | None = None) -> subprocess.Popen:
-        """The watchdog, started as `python host_watchdog.py` (or, with RECORD, under WATCHDOG_RECORDED, which writes
-        each of production's kills through a pidfd to RECORD's first file, and every pidfd call its keeper makes to
-        its second)."""
+        """The watchdog, started as `python host_watchdog.py`. With RECORD, that Python is the recording one
+        (recording_python), whose startup hook writes each of production's kills through a pidfd to RECORD's first
+        file, and every pidfd call the watchdog's keeper makes to its second: the watchdog and its keeper are each
+        started as production starts them (GPT's sixty-ninth review, F1)."""
         out = open(self.dir / f"{name}.out", "wb")
         self.addCleanup(out.close)
-        start = [sys.executable, "-c", WATCHDOG_RECORDED, *map(str, record)] if record else [sys.executable]
-        p = subprocess.Popen([*start, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
-                              "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd], stdout=out, stderr=subprocess.STDOUT)
+        python, env = sys.executable, None
+        if record:
+            python = recording_python(self.dir / "recording-venv")
+            for f in record:
+                f.write_text("")
+            env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(TOOL): {"kills": str(record[0])},
+                                                                REAL_KEEPER: {"calls": str(record[1])}}))
+        p = subprocess.Popen([python, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
+                              "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd], stdout=out,
+                             stderr=subprocess.STDOUT, env=env)
         self.procs.append(p)
         return p
 
@@ -1275,16 +1301,23 @@ class Crash(unittest.TestCase):
             self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
             return
         # what the supervisor's kill of the command through the keeper's pidfd was answered, as the watchdog made it
-        # (WATCHDOG_RECORDED): what production must report, and do, comes from those answers (GPT's sixty-seventh
-        # review: they were asked of a stand-in in another process, with calls production does not make)
+        # (the recording Python's hook): what production must report, and do, comes from those answers (GPT's
+        # sixty-seventh review: they were asked of a stand-in in another process, with calls production does not make).
+        # The record starts with the watchdog's own command line and pid: production's, as this test started it (GPT's
+        # sixty-ninth review, F1: it was started as a wrapper of the test's)
         kills = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
+        self.assertTrue(kills and kills[0] == {"argv": list(map(str, p.args)), "pid": p.pid,
+                                                "sitecustomize": RUNNER_SITECUSTOMIZE},
+                        f"the watchdog was not started as production's command, or its record does not say so: "
+                        f"{kills[:1]} {p.args}")
+        kills = kills[1:]
         command = [k for k in kills if k["kill"] == "_signal_command_group"]
         self.assertEqual(len(command), 1, f"production's kill of the command was not made once: {kills}")
         # what the keeper itself opened, from its own record (GPT's sixty-eighth review, F1: a later open of the command,
         # in another process, stood for it): production was given the command's pidfd exactly where the keeper opened
         # one, and the keeper's own exactly where the keeper opened its own
         keeper_record = [json.loads(line) for line in keeper_log.read_text().splitlines()] if keeper_log.exists() else []
-        own, opened = keeper_opened(keeper_record, child, int(keepers[0]))
+        own, opened = keeper_opened(keeper_record, child, int(keepers[0]), p.args[0], self.tree("plain"))
         self.assertEqual(command[0]["fd"] is not None, opened == "ok",
                          f"the keeper's open of the command was answered {answered(opened)}, and production was given "
                          f"{command[0]['fd']}: {kills} {keeper_record}")
@@ -1483,55 +1516,115 @@ def record_pidfd_calls(log=None):
         signal.pidfd_send_signal = pidfd_send_signal
     return calls
 '''
-# Production's own keeper under the record (GPT's sixty-eighth review, F1: where no pidfd of the command reached
-# production, a later open of the command, in another process, was taken to show that the keeper could open none; a
-# policy that let the keeper open it and refused the later open hid a production that lost the keeper's pidfd). A test
-# that runs production's keeper (C8, R9, R12's end-to-end case) points host_execution.KEEPER, which production starts
-# as `python -E -s KEEPER ARGS`, at a file of its own (record_keeper(), below). That file writes to LOG, first, whether
-# this Python has the two pidfd calls ({"api": ...}), then every pidfd call the keeper makes, each as it is made
-# (PIDFD_RECORD, each call passed through unchanged), and then runs the real host_keeper.py as `python host_keeper.py
-# ARGS` runs it (its directory first on sys.path, its path as argv[0], as __main__). The test reads what the keeper
-# itself opened from that record (keeper_opened()) and compares it with what production was given.
-KEEPER_RECORDED = PIDFD_RECORD + r'''
-import json, os, runpy, signal, sys
-with open(LOG, "a") as api:
-    api.write(json.dumps({"api": {"pidfd_open": hasattr(os, "pidfd_open"),
-                                  "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}}) + "\n")
-record_pidfd_calls(LOG)
-sys.argv[0], sys.path[0] = KEEPER, os.path.dirname(KEEPER)
-runpy.run_path(KEEPER, run_name="__main__")
-'''
-RECORD_KEEPER = f"KEEPER_RECORDED = {KEEPER_RECORDED!r}\n" + r'''
-def record_keeper(he, log):  # from here on, production starts its keeper under the record (KEEPER_RECORDED), into LOG,
-    path = os.path.join(os.path.dirname(log), "keeper_recorded.py")  # emptied here: a case's own record
-    with open(path, "w") as f:
-        f.write(f"LOG, KEEPER = {log!r}, {he.KEEPER!r}\n" + KEEPER_RECORDED)
+# The startup hook of the Python that runs production's keeper (C8, R9, R12's end-to-end case) and C8's watchdog, each
+# started as production starts it (GPT's sixty-ninth review, F1: the keeper was started as a file of the test's, which
+# then ran host_keeper.py, so its command line was not production's, and a policy keyed on the script could refuse the
+# recorded keeper's opens and not production's own). recording_python() makes a virtual environment of this Python whose
+# site-packages runs this hook at each start of that Python, with -E -s too (they drop PYTHON* variables and the user's
+# site directory, not site-packages). The hook first adds this runner's own site directories and runs their
+# sitecustomize (and the user's, where this runner's Python has the user's site and -s is not given), as this runner's
+# Python does at its start, so a process starts here as under the runner's Python, policies included. Then, only in a
+# process whose script (its argv[0], as a real path) is named in HOLDSHORT_RECORD (a JSON map the test sets; -E keeps
+# it, its name not being PYTHON*), it takes that script's entry out of the variable, so nothing this process starts
+# inherits it, and records into the entry's files, each a JSON line at a time:
+# - "calls": first {"api", "argv", "pid", "sitecustomize"} (whether this Python has the two pidfd calls; this process's
+#   command line, from /proc/self/cmdline; its pid; the sitecustomize its Python ran, as a real path, or None), then
+#   every pidfd call this process makes, each as it is made (PIDFD_RECORD: each call passed through unchanged);
+# - "kills": first {"argv", "pid", "sitecustomize"}, then, for each of production's kills through a pidfd (host_execution's
+#   _signal_command_group and _kill_keeper_group, wrapped; host_execution imported here from the script's directory,
+#   which the script then imports again, so the same module), the pidfd it was given, every pidfd call made during it,
+#   and what it returned.
+# Nothing else is changed: the script then runs as its command line says.
+RECORD_HOOK = PIDFD_RECORD + r"""
+import json, os, signal, site, sys
+def own_argv():
+    try:
+        with open("/proc/self/cmdline", "rb") as f:
+            return [a.decode(errors="surrogateescape") for a in f.read().split(b"\0")[:-1]]
+    except OSError:
+        return list(getattr(sys, "orig_argv", []))
+def note(path, entry):
+    with open(path, "a") as out:
+        out.write(json.dumps(entry) + "\n")
+def start():
+    for d in RUNNER_SITES:
+        site.addsitedir(d)
+    user = RUNNER_USER_SITE and not sys.flags.no_user_site
+    if user:
+        site.addsitedir(RUNNER_USER_SITE)
+    site.execsitecustomize()
+    if user:
+        site.execusercustomize()
+    plan = json.loads(os.environ.get("HOLDSHORT_RECORD") or "{}")
+    entry = plan.pop(os.path.realpath(sys.argv[0]), None) if sys.argv and sys.argv[0] else None
+    if entry is None:
+        return
+    if plan:
+        os.environ["HOLDSHORT_RECORD"] = json.dumps(plan)
+    else:
+        del os.environ["HOLDSHORT_RECORD"]
+    custom = sys.modules.get("sitecustomize")
+    who = {"argv": own_argv(), "pid": os.getpid(),
+           "sitecustomize": os.path.realpath(custom.__file__) if getattr(custom, "__file__", None) else None}
+    if "calls" in entry:
+        note(entry["calls"], dict(who, api={"pidfd_open": hasattr(os, "pidfd_open"),
+                                            "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}))
+        record_pidfd_calls(entry["calls"])
+    if "kills" in entry:
+        note(entry["kills"], who)
+        sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))
+        try:
+            import host_execution as he
+        finally:
+            del sys.path[0]
+        calls = record_pidfd_calls()
+        for name in ("_signal_command_group", "_kill_keeper_group"):
+            def kill(*args, _name=name, _real=getattr(he, name)):
+                fd = args[0].pidfd if _name == "_signal_command_group" else args[2]
+                before = len(calls)
+                outcome = _real(*args)
+                note(entry["kills"], {"kill": _name, "fd": fd, "calls": calls[before:], "outcome": outcome})
+                return outcome
+            setattr(he, name, kill)
+start()
+"""
+# the cases (REUSE) whose keeper is recorded: case() runs them under the recording Python (Linux)
+KEEPER_RECORDED_CASES = ("keeper-killed", "keeper-autoreaped")
+# In such a case, production's keeper records its pidfd calls into LOG (emptied here: a case's own record), through the
+# hook of the Python this case runs under, which production starts its keeper with (sys.executable)
+RECORD_KEEPER = r"""
+def record_keeper(he, log):
     open(log, "w").close()
-    he.KEEPER = path
-'''
-# C8's watchdog under the record: run as `python host_watchdog.py ARGS` runs it (its directory first on sys.path, its
-# path as argv[0], as __main__), started as `python -c WATCHDOG_RECORDED LOG KEEPER_LOG host_watchdog.py ARGS`.
-# Production's two kills through a pidfd are wrapped: each call writes to LOG, a JSON line, the pidfd it was given,
-# every pidfd call made during it (PIDFD_RECORD) and what it returned. Its keeper runs under the record too, into
-# KEEPER_LOG (record_keeper). Nothing else of the watchdog's is changed
-WATCHDOG_RECORDED = PIDFD_RECORD + RECORD_KEEPER + r'''
-import json, os, runpy, sys
-log, keeper_log, sys.argv = sys.argv[1], sys.argv[2], sys.argv[3:]
-sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))
-import host_execution as he
-calls = record_pidfd_calls()
-record_keeper(he, keeper_log)
-for name in ("_signal_command_group", "_kill_keeper_group"):
-    def kill(*args, _name=name, _real=getattr(he, name)):
-        fd = args[0].pidfd if _name == "_signal_command_group" else args[2]
-        before = len(calls)
-        outcome = _real(*args)
-        with open(log, "a") as record:
-            record.write(json.dumps({"kill": _name, "fd": fd, "calls": calls[before:], "outcome": outcome}) + "\n")
-        return outcome
-    setattr(he, name, kill)
-runpy.run_path(sys.argv[0], run_name="__main__")
-'''
+    plan = json.loads(os.environ.get("HOLDSHORT_RECORD") or "{}")
+    plan[os.path.realpath(he.KEEPER)] = {"calls": log}
+    os.environ["HOLDSHORT_RECORD"] = json.dumps(plan)
+"""
+REAL_KEEPER = os.path.realpath(ROOT / "tools" / "host_keeper.py")  # the keeper production starts, as a real path
+# the sitecustomize this runner's Python ran at its start (a real path, or None): a process the recording Python starts
+# must have run the same (RECORD_HOOK runs it first), so that what this runner's Python is given, policies included,
+# reaches the processes it records
+RUNNER_SITECUSTOMIZE = (os.path.realpath(sys.modules["sitecustomize"].__file__)
+                        if getattr(sys.modules.get("sitecustomize"), "__file__", None) else None)
+
+
+def recording_python(where: Path) -> str:
+    """This Python's interpreter in a virtual environment at WHERE, made on first use: its startup hook (RECORD_HOOK)
+    adds this runner's own site directories and runs their sitecustomize first, then records the processes that
+    HOLDSHORT_RECORD names (production's keeper; C8's watchdog), each started as production starts it."""
+    import site
+    import venv
+    python = where / "bin" / "python"
+    if not python.exists():
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(where)
+        purelib = subprocess.run([str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                 capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+        sites = [d for d in site.getsitepackages() if os.path.isdir(d)]
+        user = site.getusersitepackages() if site.ENABLE_USER_SITE and os.path.isdir(site.getusersitepackages()) else None
+        Path(purelib, "holdshort_record.py").write_text(f"RUNNER_SITES, RUNNER_USER_SITE = {sites!r}, {user!r}\n"
+                                                         + RECORD_HOOK)
+        Path(purelib, "holdshort_record.pth").write_text("import holdshort_record\n")
+    return str(python)
+
 
 REUSE = r'''
 import errno, json, mmap, os, signal, socket, subprocess, sys, time, types
@@ -1927,8 +2020,9 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
             "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
             "os.kill(os.getppid(), signal.SIGKILL)\n"
             "time.sleep(60)\n")
+    out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d]  # the keeper's launch, its test checks
     try:
-        he.run([sys.executable, "-c", code, d], 30, grace_s=1.0)
+        he.run(out["command"], 30, grace_s=1.0)
         out["error"] = None
     except he.OutcomeUnknown as e:
         out["error"] = str(e)
@@ -1955,8 +2049,9 @@ elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores
             "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
             "os.kill(os.getppid(), signal.SIGKILL)\n"
             "time.sleep(60)\n")
+    out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d]  # the keeper's launch, its test checks
     try:
-        he.run([sys.executable, "-c", code, d], 30, grace_s=1.0)
+        he.run(out["command"], 30, grace_s=1.0)
         out["error"] = None
     except he.OutcomeUnknown as e:
         out["error"] = str(e)
@@ -3622,15 +3717,33 @@ def command_kill_expected(kill: dict, old: bool = False, pid: int | None = None)
                   if word in REFUSED_KILL_WORDS else None)
 
 
-def keeper_opened(record: list, child: int, keeper: int) -> tuple[str | int, str | int]:
-    """What production's keeper itself opened, from its own record (KEEPER_RECORDED; GPT's sixty-eighth review, F1: it
-    was inferred from a later open of the command in another process): (its own pidfd, the command's), each "ok", the
-    errno of a refused pidfd_open, or "missing" where the keeper's Python has no pidfd_open. The record starts with
-    whether that Python has the call, once; where it has it, the keeper opened exactly two pidfds and made no other
-    pidfd call (it is killed before any cleanup of its own): itself (KEEPER) first, as _hello does, then the command
-    (CHILD), as it reports the command's pid; where it has not, none. Any other record fails the test."""
-    require(bool(record) and set(record[0]) == {"api"} and all("call" in e for e in record[1:]),
-            f"the keeper's record does not start with whether its Python has pidfd_open, once: {record}")
+def keeper_opened(record: list, child: int, keeper: int, python: str, command: list) -> tuple[str | int, str | int]:
+    """What production's keeper itself opened, from its own record (GPT's sixty-eighth review, F1: it was inferred from
+    a later open of the command in another process): (its own pidfd, the command's), each "ok", the errno of a refused
+    pidfd_open, or "missing" where the keeper's Python has no pidfd_open. The record (the recording Python's hook)
+    starts, once, with the keeper's pid (KEEPER), its command line from /proc, which must be production's own
+    (`PYTHON -E -s <the real host_keeper.py> REPORT CONTROL LC_CTYPE -- COMMAND`: GPT's sixty-ninth review, F1, the
+    keeper was started as a wrapper of the test's), the sitecustomize its Python ran, which must be this runner's (so
+    what this runner's Python is given reaches it), and whether its Python has pidfd_open; where it has it, the keeper
+    opened exactly two pidfds and made no other pidfd call (it is killed before any cleanup of its own): itself first,
+    as _hello does, then the command (CHILD), as it reports the command's pid; where it has not, none. Any other record
+    fails the test."""
+    require(bool(record) and set(record[0]) == {"api", "argv", "pid", "sitecustomize"}
+            and all("call" in e for e in record[1:]),
+            f"the keeper's record does not start with its launch and whether its Python has pidfd_open, once: {record}")
+    require(record[0]["sitecustomize"] == RUNNER_SITECUSTOMIZE,
+            f"the keeper's Python did not run this runner's sitecustomize ({RUNNER_SITECUSTOMIZE}) at its start: "
+            f"{record[0]}")
+    head, argv = record[0], record[0]["argv"]
+    try:
+        lc_ctype = json.loads(argv[6]) if len(argv) > 6 else False
+    except ValueError:
+        lc_ctype = False
+    require(head["pid"] == keeper and len(argv) == 8 + len(command) and argv[:3] == [python, "-E", "-s"]
+            and os.path.realpath(argv[3]) == REAL_KEEPER and argv[4].isdigit() and argv[5].isdigit()
+            and (lc_ctype is None or isinstance(lc_ctype, str)) and argv[7:] == ["--", *command],
+            f"the keeper ({keeper}) was not started as production starts it, `{python} -E -s {REAL_KEEPER} REPORT "
+            f"CONTROL LC_CTYPE -- {command}`: {head}")
     if not record[0]["api"]["pidfd_open"]:
         require(record[1:] == [], f"the keeper's Python has no pidfd_open, yet it made pidfd calls: {record}")
         return "missing", "missing"
@@ -3911,7 +4024,11 @@ class GroupIdReuse(unittest.TestCase):
             (self.dir / f).unlink(missing_ok=True)
         wrapper = (f"{prelude}\nimport runpy, sys\nsys.argv = sys.argv[1:]\n"
                    "runpy.run_path(sys.argv[0], run_name='__main__')")
-        start = [sys.executable, "-c", wrapper] if prelude else [sys.executable]
+        # a case whose keeper is recorded runs under the recording Python, which production then starts its keeper
+        # with, as it starts it (GPT's sixty-ninth review, F1)
+        python = (recording_python(self.dir / "recording-venv") if LINUX and name in KEEPER_RECORDED_CASES
+                  else sys.executable)
+        start = [python, "-c", wrapper] if prelude else [python]
         done = subprocess.run([*prefix, *start, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
                                str(self.dir / "tree.py"), name], capture_output=True, text=True, timeout=120, env=env)
         # a case in a pid namespace of its own (a prefix) writes that namespace's pids, which name other processes here;
@@ -4073,7 +4190,8 @@ class GroupIdReuse(unittest.TestCase):
                     # the command in the case stood for it): production was given the command's pidfd exactly where
                     # the keeper opened it, and kills the keeper's group through the keeper's own (GPT's fifth review)
                     # exactly where the keeper opened that
-                    own, opened = keeper_opened(r["keeper_record"], r["child"], r["keeper"])
+                    own, opened = keeper_opened(r["keeper_record"], r["child"], r["keeper"], r["python"],
+                                                r["command"])
                     self.assertEqual(r["command_kills"][0]["fd"] is not None, opened == "ok",
                                      f"the keeper's open of the command was answered {answered(opened)}: {r}")
                     self.assertTrue(r["keeper_fd_used"] and all(used == (own == "ok") for used in r["keeper_fd_used"]),
@@ -4143,7 +4261,7 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual(len(r["command_kills"]), 1, f"production's kill of the command was not made once: {r}")
                     # production was given the command's pidfd exactly where the keeper itself opened it, from the
                     # keeper's own record (GPT's sixty-eighth review, F1: a later open in the case stood for it)
-                    _, opened = keeper_opened(r["keeper_record"], r["child"], r["keeper"])
+                    _, opened = keeper_opened(r["keeper_record"], r["child"], r["keeper"], r["python"], r["command"])
                     self.assertEqual(r["command_kills"][0]["fd"] is not None, opened == "ok",
                                      f"the keeper's open of the command was answered {answered(opened)}: {r}")
                     kind, why = command_kill_expected(r["command_kills"][0], old, r["child"])
@@ -5634,7 +5752,8 @@ class GroupIdReuse(unittest.TestCase):
                             raise
                         record = [json.loads(line) for line in (log.read_text().splitlines() if log.exists() else [])]
                         asked.update(refused=r.get("pidfds_refused"), unusable=r.get("pidfds_unusable"),
-                                     keeper=(r.get("keeper_record"), r.get("child"), r.get("keeper")),
+                                     keeper=(r.get("keeper_record"), r.get("child"), r.get("keeper"),
+                                             r.get("python"), r.get("command")),
                                      api=[e["api"] for e in record if "api" in e],
                                      sequence=[e for e in record if "call" in e],
                                      opens=[{k: e[k] for k in ("self", "result")} for e in record
