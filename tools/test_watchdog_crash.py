@@ -913,7 +913,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "host_watchdog.py"
 sys.path.insert(0, str(ROOT / "tools"))
-from test_watchdog_containment import LINUX, TREE, WINDOWS, kill_quietly, alive as _alive, gone_within as _gone_within  # noqa: E402
+from test_watchdog_containment import LINUX, TREE, WINDOWS, kill_quietly, alive as _alive  # noqa: E402
 
 
 @functools.lru_cache(maxsize=1)
@@ -953,13 +953,58 @@ def own_pid_view(why: str | None = None) -> None:
 
 
 def alive(pid: int) -> bool:
+    """True while the process exists and is not a zombie (a process whose main thread ended while another thread runs
+    is alive). On Linux, read from /proc: only an entry shown gone (ENOENT; ESRCH, for one that ends while it is read)
+    is "not alive". Any other error, and a stat that does not parse, fails the test that asked: it is never read as an
+    end (the class check of GPT's sixty-ninth review, F3: test_watchdog_containment's alive(), which this file used,
+    took every error for one, so a test that a process ended could pass while it ran). Elsewhere, that file's alive()
+    (os.kill(pid, 0), then ps)."""
     own_pid_view()
-    return _alive(pid)
+    if not LINUX:
+        return _alive(pid)
+
+    def read(path: str) -> str | None:
+        try:
+            return Path(path).read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except OSError as e:
+            raise AssertionError(f"whether process {pid} runs cannot be established: {path}: {e!r}") from e
+
+    def state(text: str, path: str) -> str:
+        try:
+            return text[text.rindex(")") + 2]
+        except (ValueError, IndexError) as e:
+            raise AssertionError(f"whether process {pid} runs cannot be established: {path} does not parse: "
+                                 f"{text!r}") from e
+
+    stat = read(f"/proc/{pid}/stat")
+    if stat is None:
+        return False
+    if state(stat, f"/proc/{pid}/stat") != "Z":
+        return True
+    # Z is the main thread's state: a process whose main thread ended while another thread runs is still alive
+    try:
+        tasks = os.listdir(f"/proc/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError as e:
+        raise AssertionError(f"whether process {pid} runs cannot be established: /proc/{pid}/task: {e!r}") from e
+    for tid in tasks:
+        task = read(f"/proc/{pid}/task/{tid}/stat")
+        if task is not None and state(task, f"/proc/{pid}/task/{tid}/stat") not in "ZX":
+            return True
+    return False
 
 
 def gone_within(pid: int, seconds: float) -> bool:
-    own_pid_view()
-    return _gone_within(pid, seconds)
+    """Whether the process is shown ended (alive(), above) within SECONDS."""
+    deadline = time.monotonic() + seconds
+    while alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def wait_for(path: Path, seconds: float) -> bool:
@@ -1545,16 +1590,22 @@ def alive(pid):  # where /proc is not this case's own PID view, the runner is to
             if PID_VIEW[0]:
                 with open(os.path.join(d, "pid-view"), "w") as view:
                     view.write(PID_VIEW[0])
+        # only an entry shown gone (ENOENT; ESRCH while it is read) is "not alive"; any other error, and a stat that
+        # does not parse, is raised, and the case ends with it, so its test fails: never read as an end (the class
+        # check of GPT's sixty-ninth review, F3)
         try:
-            st = open(f"/proc/{pid}/stat").read()
-            return st[st.rindex(")") + 2] != "Z"
-        except OSError:
+            with open(f"/proc/{pid}/stat") as f:
+                st = f.read()
+        except (FileNotFoundError, ProcessLookupError):
             return False
+        return st[st.rindex(")") + 2] != "Z"
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:  # it exists (another user's)
+        return True
 def wait_file(name):
     path = os.path.join(d, name)
     while not (os.path.exists(path) and open(path).read().strip()):
@@ -1816,6 +1867,26 @@ elif case == "reuse":  # run as PID 1 of a pid namespace of its own, so that the
     out["other_alive"] = other.poll() is None
     other.kill()
     other.wait()
+elif case == "alive-unreadable":  # this program's alive(), asked of a live process whose /proc/<pid>/stat cannot be
+    # read (EACCES, the test's stand-in, in open() here): it must not answer that the process ended (the class check of
+    # GPT's sixty-ninth review, F3)
+    import builtins
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    target, real_open = f"/proc/{sleeper.pid}/stat", builtins.open
+    def unreadable(file, *args, **kwargs):
+        if file == target:
+            raise PermissionError(errno.EACCES, "Permission denied (the test's stand-in)", file)
+        return real_open(file, *args, **kwargs)
+    builtins.open = unreadable
+    try:
+        out["unreadable"] = f"answered {alive(sleeper.pid)!r}"
+    except OSError as e:
+        out["unreadable"] = type(e).__name__
+    finally:
+        builtins.open = real_open
+    out["readable"] = alive(sleeper.pid)
+    sleeper.kill()
+    sleeper.wait()
 elif case == "nopidfd":
     def refuse(pid, flags=0):
         raise OSError(errno.ENOSYS, "pidfd_open made to fail")
@@ -6427,6 +6498,37 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIn("still answered that it has an ended child after 100 were reaped", why or "")
         self.assertIn("has a child that has not ended", check([1000, "live"])[0] or "")
         self.assertIn("was refused (PermissionError", check(["refused"])[0] or "")
+
+    @unittest.skipUnless(LINUX, "/proc is Linux")
+    def test_alive_takes_no_unreadable_proc_entry_for_an_end(self):
+        """The class check of GPT's sixty-ninth review, F3: whether a process ended is read from /proc by this runner
+        (alive(), gone_within()) and by the case program (its alive()), and each took any error reading
+        /proc/<pid>/stat for an end, so a test that a process ended could pass while it ran. Asked of a live sleeper
+        whose stat cannot be read (EACCES: this test's stand-in), each now fails or raises with that error; with the
+        real read, each finds it running."""
+        from unittest import mock
+        own_pid_view()
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            target, real = Path(f"/proc/{sleeper.pid}/stat"), Path.read_text
+
+            def unreadable(path, *args, **kwargs):
+                if path == target:
+                    raise PermissionError(errno.EACCES, "Permission denied (this test's stand-in)", str(path))
+                return real(path, *args, **kwargs)
+            with mock.patch.object(Path, "read_text", unreadable):
+                for name, ask in (("alive", lambda: alive(sleeper.pid)),
+                                  ("gone_within", lambda: gone_within(sleeper.pid, 0.2))):
+                    with self.assertRaises(AssertionError, msg=name) as said:
+                        ask()
+                    self.assertIn("this test's stand-in", str(said.exception), name)
+            self.assertTrue(alive(sleeper.pid))
+            self.assertFalse(gone_within(sleeper.pid, 0.2))
+        finally:
+            sleeper.kill()
+            sleeper.wait(timeout=30)
+        r = self.case("alive-unreadable")
+        self.assertEqual((r["unreadable"], r["readable"]), ("PermissionError", True), r)
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
