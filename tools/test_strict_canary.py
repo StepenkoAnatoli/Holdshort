@@ -2327,6 +2327,107 @@ class BreakTest740fef3(unittest.TestCase):
         self.assertFalse(canary.cleanup_failed)
 
 
+class ReviewRound2f2b813(unittest.TestCase):
+    """GPT review of 2f2b813. Each test is red on 2f2b813."""
+
+    def _redirect_server(self, location: str, code: int):
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self):
+                seen.append((self.command, self.path))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(code)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _answer
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return sc.GitHub("dummy", api_root=f"http://127.0.0.1:{server.server_port}"), seen
+
+    def test_f2_a_write_redirect_to_a_malformed_location_is_its_own_status(self):
+        # urllib parsed the Location before asking whether to follow, and a
+        # malformed one raised ValueError out of cleanup: no verdict, no DELETE.
+        for code in (301, 302, 303, 307, 308):
+            api, seen = self._redirect_server("http://[broken/x", code)
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with self.subTest(code=code, method=method):
+                    seen.clear()
+                    status, _payload = api.call(method, "/repos/o/r/pulls/1", {"x": 1} if method != "DELETE" else None)
+                    self.assertEqual(status, code)
+                    self.assertEqual(len(seen), 1)
+
+    def test_f2_a_read_redirect_to_a_malformed_location_is_a_transport_error(self):
+        api, _seen = self._redirect_server("http://[broken/x", 301)
+        with self.assertRaises(sc.TransportError):
+            api.call("GET", "/repos/o/r/pulls")
+
+    def test_f1_a_body_lost_after_a_2xx_keeps_the_status(self):
+        import http.client
+
+        class Cut(io.BytesIO):
+            status = 201
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"{", 10)
+
+        api = sc.GitHub("dummy", opener=lambda request, timeout=None: Cut())
+        with self.assertRaises(sc.TransportError) as caught:
+            api.call("POST", "/repos/o/r/pulls", {"x": 1})
+        self.assertEqual(caught.exception.status, 201)
+
+    def _created_then_cut(self, open_listing, closed_listing):
+        class CreatedThenCut(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("POST pulls: HTTP 201, then IncompleteRead", status=201)
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    listing = closed_listing if "state=closed" in path else open_listing
+                    return 200, [dict(pull, title=self.pr_title, head={"ref": path.split("%3A", 1)[-1].split(":", 1)[-1].split("&")[0]})
+                                 for pull in listing] if listing else []
+                return super().call(method, path, body)
+
+        api = CreatedThenCut()
+        canary, code = run_probe(api)
+        return api, canary, code
+
+    def test_f1_a_2xx_create_whose_body_was_lost_and_not_found_is_a_cleanup_failure(self):
+        api, canary, code = self._created_then_cut([], [])
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("created (2xx) but not found", canary.failure)
+        self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+
+    def test_f3_a_created_pr_found_closed_is_not_a_cleanup_failure(self):
+        closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
+        api, canary, code = self._created_then_cut([], closed)
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.cleanup_failed, canary.cleanup)
+        self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+
+
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
 

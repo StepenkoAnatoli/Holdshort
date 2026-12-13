@@ -176,7 +176,13 @@ SYNTHETIC_DISCLOSURE = (
 
 
 class TransportError(RuntimeError):
-    """The request produced no HTTP response at all."""
+    """The request produced no usable HTTP response. `status` is the status
+    line that did arrive when only the body was lost (for example 201 and then
+    IncompleteRead), else None: a 2xx there shows the request took effect."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class ProbeError(RuntimeError):
@@ -426,7 +432,17 @@ class _NoWriteRedirects(urllib.request.HTTPRedirectHandler):
     301, 302 or 303 as a GET with no body, and the GET's 2xx was then taken as
     the create's: a branch reported created that was never made, and a
     cleanup DELETE that failed for a branch that did not exist. A write that is
-    redirected now comes back as its own 3xx status, which no write accepts."""
+    redirected now comes back as its own 3xx status, which no write accepts.
+    The write is refused before urllib reads the Location header, so a
+    malformed one (which raises ValueError while it is parsed) cannot stop a
+    write's verdict or the cleanup that follows."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if req.get_method() not in ("GET", "HEAD"):
+            return None
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if req.get_method() not in ("GET", "HEAD"):
@@ -469,7 +485,19 @@ class GitHub:
             request.add_header("Content-Type", "application/json")
         try:
             with self._opener(request, timeout=self._timeout) as response:
-                return response.status, _decode(response.read())
+                status = response.status
+                try:
+                    raw = response.read()
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    # The status arrived and the body did not: keep the status,
+                    # since a 2xx shows a write took effect.
+                    raise TransportError(
+                        f"{method} {path}: HTTP {status}, then {type(exc).__name__}: {exc}",
+                        status=status,
+                    ) from exc
+                return status, _decode(raw)
+        except TransportError:
+            raise
         except urllib.error.HTTPError as exc:
             # The status was received; an error body that cannot be read is
             # decoded as empty rather than losing the status.
@@ -480,10 +508,11 @@ class GitHub:
             return exc.code, _decode(raw)
         except urllib.error.URLError as exc:
             raise TransportError(f"{method} {path}: {exc.reason}") from exc
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             # urllib wraps only failures while sending the request; waiting for
             # or reading the response raises TimeoutError, RemoteDisconnected,
-            # a reset or IncompleteRead as they are. They are transport failures
+            # a reset or IncompleteRead as they are, and a malformed redirect
+            # Location on a read raises ValueError. They are transport failures
             # too, so the probe still reaches a verdict and cleanup goes on.
             raise TransportError(f"{method} {path}: {type(exc).__name__}: {exc}") from exc
 
@@ -961,9 +990,12 @@ class StrictCanary:
                     "body": pr_body(self.run_id, self.branch, self.head, base),
                 },
             )
-        except TransportError:
-            # The pull request may be open although no answer came back.
+        except TransportError as exc:
+            # The pull request may be open although no answer came back; a 2xx
+            # status line before the body was lost shows that it is.
             self.pr_create_unknown = True
+            if exc.status is not None and 200 <= exc.status < 300:
+                self.pr_created_unnumbered = True
             raise
         if status >= 500:
             self.pr_create_unknown = True
@@ -1101,17 +1133,12 @@ class StrictCanary:
             head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
             status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
             listed = status == 200 and isinstance(pulls, list)
-            ours = [
-                pull for pull in (pulls if listed else [])
-                if isinstance(pull, dict)
-                and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
-                and _field(_field(pull, "base", {}) or {}, "ref") == "main"
-                and _field(pull, "title") == pr_title(self.run_id)
-                and _pr_number_ok(_field(pull, "number"))
-            ]
+            ours = self._this_runs_prs(pulls) if listed else []
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
+            elif listed and self.pr_created_unnumbered and self._closed_pr_found():
+                pass
             elif listed and self.pr_created_unnumbered:
                 # The create answered 2xx, so a pull request exists: not
                 # finding it is not "none of this run's".
@@ -1135,6 +1162,29 @@ class StrictCanary:
                     f"cleanup failed: looking up the pull request after its create response was "
                     f"lost -> {answer}; deleting the branch closes any pull request it heads"
                 )
+
+    def _this_runs_prs(self, pulls) -> list:
+        return [
+            pull for pull in (pulls if isinstance(pulls, list) else [])
+            if isinstance(pull, dict)
+            and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
+            and _field(_field(pull, "base", {}) or {}, "ref") == "main"
+            and _field(pull, "title") == pr_title(self.run_id)
+            and _pr_number_ok(_field(pull, "number"))
+        ]
+
+    def _closed_pr_found(self) -> bool:
+        """After a 2xx create with no usable number and no open match: True if
+        exactly one closed pull request of this run is listed, so it needs no
+        closing. Anything else leaves the failure to the caller."""
+        owner = self.repo.split("/", 1)[0]
+        head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
+        status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
+        closed = self._this_runs_prs(pulls) if status == 200 else []
+        if len(closed) != 1:
+            return False
+        self.cleanup.append(f"PR #{closed[0]['number']} was created and is already closed")
+        return True
 
     def _cleanup(self) -> None:
         self._reconcile_lost_creates()
