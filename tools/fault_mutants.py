@@ -2748,8 +2748,9 @@ def _enclosing(node: ast.AST, parents: dict[int, ast.AST]) -> set[int]:
 
 def _reach(tree: ast.AST, names: Names):
     """reach(scope): the ids of scope and of every function of the file it can call, transitively: a name bound to a
-    def (called or passed on), and self.<m> or cls.<m> (every method of that name in the file). More than Python
-    may call, never less (GPT on 660c1df, F6: a helper's unnamed write counts for every test calling it)."""
+    def (called or passed on), and <anything>.<m> or a getattr of the string "<m>" (every method of that name in the
+    file, whatever the receiver: T.<m>(self), other.<m>, super().<m>: GPT on 5a84be7, F5). More than Python may call,
+    never less (GPT on 660c1df, F6: a helper's unnamed write counts for every test calling it)."""
     defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     methods: dict[str, list[ast.AST]] = {}
     for c in ast.walk(tree):
@@ -2770,8 +2771,10 @@ def _reach(tree: ast.AST, names: Names):
                 targets = []
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
                     targets = [b for b in names.chain_bindings(n, n.id) if id(b) in ids]
-                elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in ("self", "cls"):
+                elif isinstance(n, ast.Attribute):
                     targets = methods.get(n.attr, [])
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    targets = methods.get(n.value, [])  # getattr(x, "<m>"), operator.methodcaller("<m>") ...
                 for d in targets:
                     if id(d) not in found:
                         found.add(id(d))

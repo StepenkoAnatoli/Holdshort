@@ -3453,6 +3453,12 @@ class T(unittest.TestCase):
         self.record()
         subprocess.run([sys.executable, str(child)])  # EXPECT
 
+    def test_gpt_r35_the_class_receiver(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        T.record(self)
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
     def test_a_script_writes_unnamed(self):
         child = Path("child.py")
         child.write_text(self.CHILD)
