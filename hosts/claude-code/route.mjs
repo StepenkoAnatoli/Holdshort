@@ -1516,7 +1516,9 @@ function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
   const copy = basename(tmp);
-  const held = writeNew(copy, tmp, text, `${name} is as it was`);
+  // a failed write of the copy says only that this run did not replace the stats: another process may have (GPT review
+  // of #193, round 26: R26-2; before, "is as it was")
+  const held = writeNew(copy, tmp, text, `${name} was not replaced by this run`);
   // null when the copy is this run's, else why it is not renamed or removed
   const notOurs = () => {
     let at;
@@ -1533,7 +1535,9 @@ function replaceWhole(path, text) {
   };
   try {
     const before = notOurs();
-    if (before !== null) throw new RouterError(4, `cannot replace ${name}: ${before}, and ${name} is as it was`);
+    // no rename was made: the message says so, not that the stats are as they were, which another process may have
+    // changed, the copy included (GPT review of #193, round 26: R26-2)
+    if (before !== null) throw new RouterError(4, `cannot replace ${name}: ${before}, and ${name} was not replaced by this run: check them before the next run`);
     try {
       renameSync(tmp, path);
     } catch (e) {
@@ -1546,19 +1550,18 @@ function replaceWhole(path, text) {
       let into;
       let unseen = null;
       try { into = entryIs(path, held); } catch (r) { unseen = r; }
-      if (after !== null) {
-        // the copy no longer stands at its own path: it is left as it is (seventh break test of #193: R23-2, the sixth's
-        // H6; GPT review of #193, round 24: R24-2)
-        if (unseen !== null) throw new RouterError(4, `${failed}; whether the rename took effect all the same could not be checked (${unseen?.code ?? 'error'}), so ${name} and ${copy} are left as they are: check them before the next run`);
-        if (into === true) throw new RouterError(4, `${failed}, but ${name} is the copy this run wrote`);
-        const seen = into === false ? `${name} is not the copy this run wrote` : `${name} was absent when it was looked at`;
-        throw new RouterError(4, `${failed}, and whether the rename took effect is not known: ${seen}, and ${after}: check them before the next run`);
-      }
-      // the copy is this run's at its own path: it is removed, as before, and the message says what the look at the
-      // stats found (R25-1)
       const seen = unseen !== null ? `whether ${name} is the copy this run wrote could not be checked (${unseen?.code ?? 'error'})`
         : into === true ? `${name} is the copy this run wrote`
           : into === false ? `${name} is not the copy this run wrote` : `${name} was absent when it was looked at`;
+      if (after !== null) {
+        // the copy is not this run's at its own path, or cannot be looked at: it is left as it is, and the message says
+        // what both looks found (seventh break test of #193: R23-2, the sixth's H6; GPT review of #193, round 24: R24-2,
+        // and round 26: R26-1; before, when the stats were the copy, or could not be looked at, what the copy's own look found
+        // was left out)
+        throw new RouterError(4, `${failed}${into === true ? ', but' : ', and whether the rename took effect is not known:'} ${seen}, and ${after}: check them before the next run`);
+      }
+      // the copy is this run's at its own path: it is removed, as before, and the message says what the look at the
+      // stats found (R25-1)
       try {
         unlinkSync(tmp);
       } catch (r) {

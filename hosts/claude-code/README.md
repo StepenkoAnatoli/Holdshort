@@ -154,7 +154,8 @@ speaks of it: one another process removed meanwhile is said to be gone, one it p
 named for removal, and one whose path cannot be looked at is left, to be checked before the next run. A file is
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
-leaves it as it was. A file this run created is removed after such a failure only while its path names it, looked at
+does not replace it (the message says the stats were not replaced by this run, not that they are as they were: another
+process may have changed them). A file this run created is removed after such a failure only while its path names it, looked at
 while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
 and one whose path cannot be looked at is left and named; one put at the path between that look and the removal is
 removed too. A removal that fails because nothing stood at the path (`ENOENT`, `ENOTDIR`) leaves a file put there since
@@ -165,17 +166,18 @@ any folder. One that still has a name is said to still have a directory entry, w
 before the next run. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
-write (exit 4, nothing recorded, the stats as they were), left as it is or said to be gone. The look is made once, before
+write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before
 the ledger line is appended: a file removed or replaced after it is recorded all the same, as after any later change to
 the trace (a later dispatch refuses a decision file that is missing, and a later decide one that does not parse). The copy of `qualification-stats.json` is held open from its
 write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
-put there is left as it is, and the stats are as they were. A rename that reports a failure may have taken effect all
+put there is left as it is, and the message says the stats were not replaced by this run (not that they are as they
+were: another process may have renamed this run's copy over them) and asks for both to be checked. A rename that reports a failure may have taken effect all
 the same, even when the copy stands at its own path again (another process may have moved it back from the stats'
 path), so after every failed rename the stats are looked at through the copy's descriptor, and the message says what
 that look shows: the copy this run wrote, another file, nothing, or a look that failed. It does not say which process put
-it there, and the stats are never said to be as they were (exit 4 in each case). A copy that no longer stands at its own
-path is left as it is; when the stats are not the copy this run wrote, whether the rename took effect is not known, and
-both are left to be checked. A copy that still stands at its own path is removed, as before, and the stats are left to be
+it there, and the stats are never said to be as they were (exit 4 in each case). A copy that is not this run's at its own
+path, or cannot be looked at, is left as it is, the message says what both looks found, and both are left to be checked;
+when the stats are not the copy this run wrote, whether the rename took effect is not known. A copy that still stands at its own path is removed, as before, and the stats are left to be
 checked. A file put at the copy's path between that look and the
 rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
 is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
