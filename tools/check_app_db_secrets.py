@@ -15,8 +15,9 @@ Exit codes (stop-the-line, matching check_secrets.py):
   1  NEW token-shaped hit(s) — refuse the commit; remove the leak source, or
      record the digest in the baseline after triage:
      `--update-baseline --note "<why this one is known/acceptable>"`
-  2  fail-closed — the scan corpus is incomplete: a store is unreadable or
-     oversized, or the baseline file is unreadable/malformed
+  2  fail-closed — the scan corpus is incomplete: a store is unreadable,
+     oversized or not a regular file (a FIFO, a device: never waited on, read_store()),
+     or the baseline file is unreadable/malformed
 
 Path resolution — ordering matters: under the pre-commit hook HOME is the
 user's checkout (--user-checkout below, as the stash-based hook set HOME), so
@@ -80,6 +81,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -203,19 +205,52 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     return sorted(found)
 
 
-def scan_store(path: Path) -> list[tuple[str, int, str]]:
-    """(class, byte-offset, sha256-of-match) for one store. Value never returned."""
+class StoreGone(FailClosed):
+    """A store that is not there when it is opened: removed after it was listed."""
+
+
+class StoreTooBig(FailClosed):
+    """A store over the size this check reads."""
+
+
+def read_store(path: Path, max_bytes: int) -> bytes:
+    """The bytes of the store at `path` (links followed), read from one open file that is a regular file of at most
+    `max_bytes`. Opened without waiting (O_NONBLOCK: a FIFO with no writer, a device), then checked on the open
+    file itself (fstat), so what is checked is what is read, and read no further than `max_bytes`. Anything else
+    fails closed: not there (StoreGone), not a regular file, over the size, unreadable."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
     try:
-        size = path.stat().st_size
-    except OSError as e:
-        raise FailClosed(f"{path} cannot be stat'ed ({e})") from e
-    if size > MAX_BYTES:
-        raise FailClosed(f"{path} is {size} bytes (> {MAX_BYTES}) — refusing to skip it silently")
-    try:
-        data = path.read_bytes()
+        fd = os.open(path, flags)
+    except FileNotFoundError as e:
+        raise StoreGone(f"{path} cannot be opened ({e})") from e
     except OSError as e:
         raise FailClosed(f"{path} is unreadable ({e}) — close the app and retry") from e
-    text = data.decode("latin-1")  # lossless bytes<->chars: offsets are byte offsets
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FailClosed(f"{path} is not a regular file ({stat.filemode(st.st_mode)}): a store is a file, "
+                             "and this is not read")
+        if st.st_size > max_bytes:
+            raise StoreTooBig(f"{path} is {st.st_size} bytes (> {max_bytes}) — refusing to skip it silently")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(1 << 20, max_bytes + 1 - total))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise StoreTooBig(f"{path} grew past {max_bytes} bytes while it was read — refusing to skip it "
+                                  "silently")
+    except OSError as e:
+        raise FailClosed(f"{path} is unreadable ({e}) — close the app and retry") from e
+    finally:
+        os.close(fd)
+
+
+def scan_store(path: Path) -> list[tuple[str, int, str]]:
+    """(class, byte-offset, sha256-of-match) for one store (read_store()). Value never returned."""
+    text = read_store(path, MAX_BYTES).decode("latin-1")  # lossless bytes<->chars: offsets are byte offsets
     hits: list[tuple[str, int, str]] = []
     for name, pat in PATTERNS:
         for m in pat.finditer(text):

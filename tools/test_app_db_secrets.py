@@ -46,6 +46,9 @@ Invariants under test (each one is a real failure mode, not decoration):
   A18. (GPT review of 25a0222, F2) the machine's walk fails CLOSED where the type of an entry
        below the app root cannot be told (DirEntry.is_dir() fails): os.walk() took it for a
        file and never descended, so a store below it went unscanned
+  A19. (GPT review of fe30970, F3) a store that is not a regular file (a FIFO, a link to a
+       device, a directory) fails CLOSED without waiting: a FIFO with no writer blocked the
+       check, and a device was read as a store. A regular store is read, also through a link
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -569,6 +572,54 @@ class AppDbSecrets(unittest.TestCase):
                     done = cads.run(cads.parse_args(["--baseline", str(Path(td) / "b.json"), "--db-dir", str(app)]))
                 self.assertEqual(done, 2, said.getvalue())
                 self.assertIn("FAIL-CLOSED", said.getvalue())
+
+    # A19 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "FIFOs and device files are POSIX")
+    def test_a19_a_store_that_is_not_a_regular_file_fails_closed_without_waiting(self):
+        """GPT review of fe30970, F3: a store was read with read_bytes() after its size was checked, whatever it was.
+        A FIFO named like a store blocked the check, and so the gate, waiting for a writer that never came; a link
+        to a device was read as an empty store. Each fails closed now, at once (the run is given 60 seconds); a
+        regular store is still read, also through a link."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            app = make_app(tmp, {})
+            store = app / "projects" / "p1" / "desktop-v2.db"
+
+            def run():
+                return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--db-dir",
+                                       str(app)], capture_output=True, text=True, timeout=60, env=self._env())
+
+            for label, make in (("a FIFO", lambda: os.mkfifo(store)),
+                                ("a link to a device", lambda: os.symlink(os.devnull, store)),
+                                ("a directory", lambda: store.mkdir())):
+                with self.subTest(label):
+                    make()
+                    try:
+                        done = run()
+                    finally:
+                        if store.is_dir() and not store.is_symlink():
+                            store.rmdir()
+                        else:
+                            store.unlink()
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn("is not a regular file", done.stderr)
+            (tmp / "real.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+            os.symlink(tmp / "real.db", store)
+            found = run()
+            self.assertEqual(found.returncode, 1, found.stdout + found.stderr)
+            # a store over the size is refused before it is read, by the open file's size
+            with self.assertRaises(cads.StoreTooBig) as big:
+                cads.read_store(store, 8)
+            self.assertIn(f"is {len(FAKE_ANTHROPIC) + 2} bytes (> 8)", str(big.exception))
+            # read no further than the size allowed, whatever the open file's size said when it was checked
+            small = os.stat(tmp / "real.db")
+            shown = os.stat_result((small.st_mode, *small[1:6], 1, *small[7:]))
+            with mock.patch.object(cads.os, "fstat", return_value=shown):
+                with self.assertRaises(cads.StoreTooBig) as grew:
+                    cads.read_store(store, 8)
+            self.assertIn("grew past 8 bytes", str(grew.exception))
+            self.assertEqual(cads.read_store(store, 64), b"y " + FAKE_ANTHROPIC.encode())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

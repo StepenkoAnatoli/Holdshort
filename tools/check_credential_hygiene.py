@@ -85,7 +85,8 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     commit holds as the wrong kind of entry fails closed, while one that is not there (missing,
     or a link that leads nowhere) is not read, as git and gh do not read it. Every git config
     file git reads in CHECKOUT (the global, XDG and system files as git chooses them,
-    GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built with; the
+    GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built with, at the
+    path git names for it whatever the machine's copy holds, empty or not there included; the
     repository's own config, from its git and common directories as git names them, read
     whatever the names hold; a CHECKOUT git finds no repository in fails closed) and every file
     their include.path and includeIf.*.path entries name, followed as git follows them, is
@@ -388,38 +389,57 @@ def git_bool(name: str, value: str) -> bool:
     raise FailClosed(f"{name}={value!r} is not a boolean git accepts: every git command refuses to run")
 
 
-def git_config_files(env: dict) -> list[Path]:
+def git_config_files(env: dict) -> list[str]:
     """The config files git reads besides the repository's own and the system file it is built with, as git
     chooses them from `env` (git_env(); config.c git_system_config(), git_global_config()): GIT_CONFIG_SYSTEM,
-    normalized as git normalizes it, unless GIT_CONFIG_NOSYSTEM is true as git reads it (git_bool()); then
-    GIT_CONFIG_GLOBAL wherever it is set (set and empty: no global file at all), or else the XDG file
-    ($XDG_CONFIG_HOME, or <home>/.config, then git/config) and <home>/.gitconfig."""
-    files: list[Path] = []
+    normalized as git normalizes it (git_normalized()), unless GIT_CONFIG_NOSYSTEM is true as git reads it
+    (git_bool()); then GIT_CONFIG_GLOBAL wherever it is set (set and empty: no global file at all), or else the XDG
+    file ($XDG_CONFIG_HOME, or <home>/.config, then git/config) and <home>/.gitconfig. Each is the string git
+    reads: a trailing slash, or a last `.`, requires a directory there (user_checkout.locate()), where pathlib
+    would drop it."""
+    files: list[str] = []
     nosystem = "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])
-    if env.get("GIT_CONFIG_SYSTEM") and not nosystem:
-        files.append(Path(os.path.normpath(env["GIT_CONFIG_SYSTEM"])))
+    if env.get("GIT_CONFIG_SYSTEM") and not nosystem and git_normalized(env["GIT_CONFIG_SYSTEM"]):
+        files.append(git_normalized(env["GIT_CONFIG_SYSTEM"]))
     if "GIT_CONFIG_GLOBAL" in env:
         if env["GIT_CONFIG_GLOBAL"]:
-            files.append(Path(env["GIT_CONFIG_GLOBAL"]))
+            files.append(env["GIT_CONFIG_GLOBAL"])
         return files
     home = env.get("HOME")
     if env.get("XDG_CONFIG_HOME"):
-        files.append(Path(env["XDG_CONFIG_HOME"] + "/git/config"))
+        files.append(env["XDG_CONFIG_HOME"] + "/git/config")
     elif home is not None:
-        files.append(Path(home + "/.config/git/config"))
+        files.append(home + "/.config/git/config")
     if home is not None:
-        files.append(Path(home + "/.gitconfig"))
+        files.append(home + "/.gitconfig")
     return files
 
 
+def git_normalized(path: str) -> str:
+    """`path` as git's normalize_path_copy() (path.c) leaves GIT_CONFIG_SYSTEM: `.` components and repeated
+    separators dropped and `x/..` taken out, as os.path.normpath() does, with a trailing separator kept, and kept
+    where the last component was `.` or `..` (`x/.` is `x/`, a directory). "" where nothing is left (`.`, `x/..`):
+    git opens no such file."""
+    out = os.path.normpath(path)
+    if out == ".":
+        return ""
+    last = path.replace(os.altsep, os.sep) if os.altsep else path
+    if last.rsplit(os.sep, 1)[-1] in ("", ".", "..") and not out.endswith(os.sep):
+        out += os.sep
+    return out
+
+
 def builtin_system_config(env: dict) -> Path | None:
-    """The system config file git is built with ($(prefix)/etc/gitconfig), where git reads it from `env` (no
-    GIT_CONFIG_SYSTEM, and GIT_CONFIG_NOSYSTEM false) and it holds anything: git names it as the origin of its
-    entries. None where git reads nothing from it: it holds no entries (a file with no entries includes nothing),
-    or git names it as a file it cannot read and nothing is there (not there, or a link that leads nowhere: git
-    skips such a file when it reads config). Any other failure to list it fails closed: a file git cannot read
-    (unreadable, malformed, a directory), or an answer this check does not recognize, is never taken for no file.
-    Only an answer is kept for the next call; a failure is asked again."""
+    """Where git reads the system config file it is built with ($(prefix)/etc/gitconfig) from `env`: its path, as
+    git names it, whether anything is there or not and whatever it holds, so that the commit's view looks it up
+    as well (a link from it into the checkout leads to what the commit holds there). None only where git reads no
+    such file from `env`: GIT_CONFIG_SYSTEM names the file instead (git_config_files() has it), or
+    GIT_CONFIG_NOSYSTEM is true. The path is asked of git, never guessed, and apart from what is there:
+    `git config --system --list` names the file as the origin of its entries, or names it where it cannot read
+    it (_system_config_listed()); a file there with no entries is named by `git var GIT_CONFIG_SYSTEM`
+    (_system_config_var(): git 2.42 and later). Any other answer fails closed: a file there that git cannot read
+    (unreadable, malformed, a directory), an answer this check does not recognize, a file an older git cannot
+    name. Only a path is kept for the next call; a failure is asked again."""
     if env.get("GIT_CONFIG_SYSTEM") is not None or (
             "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])):
         return None
@@ -427,23 +447,60 @@ def builtin_system_config(env: dict) -> Path | None:
         # git's own messages, untranslated: an unread file is recognized by git's words, then looked at here
         quiet = {k: v for k, v in env.items() if k not in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "LANGUAGE")}
         quiet["LC_ALL"] = "C"
-        try:
-            proc = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
-                                  env=quiet, capture_output=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as e:
-            raise FailClosed(f"git config could not run to name its system config file ({e})") from e
-        if proc.returncode == 0:
-            origin = proc.stdout.split(b"\0", 1)[0]
-            if origin and not origin.startswith(b"file:"):
-                raise FailClosed(f"git names {decode(origin)[:200]!r}, not a file, as its system config")
-            _BUILTIN_SYSTEM.append(Path(os.fsdecode(origin[len(b"file:"):])) if origin else None)
+        proc = _ask_git(["config", "--system", "--list", "--show-origin", "--no-includes", "-z"], quiet)
+        if proc.returncode == 0 and proc.stdout:
+            path = _system_config_listed(proc.stdout)
+        elif proc.returncode == 0:
+            path = _system_config_var(quiet)
         else:
             unread = UNREAD_CONFIG.match(proc.stderr)
             if unread is None or not _not_there(os.fsdecode(unread.group(1))):
                 raise FailClosed(f"git cannot list its system config file (exit {proc.returncode}): "
                                  f"{decode(proc.stderr)[:200]}")
-            _BUILTIN_SYSTEM.append(None)
+            path = os.fsdecode(unread.group(1))
+        _BUILTIN_SYSTEM.append(Path(path))
     return _BUILTIN_SYSTEM[0]
+
+
+def _ask_git(args: list[str], env: dict) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", *args], env=env, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise FailClosed(f"git could not run to name its system config file ({e})") from e
+
+
+def _system_config_listed(out: bytes) -> str:
+    """The file `git config --system --list --show-origin --no-includes -z` names as the origin of every entry it
+    printed (`file:<path>` NUL `<key>` LF `<value>` NUL, for each). Anything else fails closed."""
+    fields = out.split(b"\0")
+    origins, entries = fields[0:-1:2], fields[1:-1:2]
+    if (fields[-1] or len(origins) != len(entries) or not all(entries) or len(set(origins)) != 1
+            or not origins[0].startswith(b"file:") or origins[0] == b"file:"):
+        raise FailClosed(f"git config --system --list printed what this check does not recognize: "
+                         f"{decode(out)[:200]!r}")
+    return os.fsdecode(origins[0][len(b"file:"):])
+
+
+def _system_config_var(quiet: dict) -> str:
+    """The system config file git just read and found no entries in, as `git var GIT_CONFIG_SYSTEM` names it
+    (git 2.42 and later; the path git reads, normalized as git normalizes it). No global config is read for it
+    (GIT_CONFIG_GLOBAL is the null device): what is asked is the system file's path. An older git cannot name
+    the file, so whether the commit changes what is read there cannot be told: that fails closed, with what to
+    do. A path that is not there is not the file git just read: that fails closed too."""
+    proc = _ask_git(["var", "GIT_CONFIG_SYSTEM"], {**quiet, "GIT_CONFIG_GLOBAL": os.devnull})
+    if proc.returncode == 129 and proc.stderr.startswith(b"usage: git var"):
+        raise FailClosed("git's system config file holds no entries, and this git cannot name it (`git var "
+                         "GIT_CONFIG_SYSTEM` needs git 2.42 or later): whether the commit changes what git reads "
+                         "there cannot be told. Set GIT_CONFIG_SYSTEM to that file's path, remove the empty file, "
+                         "or use git 2.42 or later")
+    path = proc.stdout[:-1]
+    if proc.returncode != 0 or not proc.stdout.endswith(b"\n") or not os.path.isabs(os.fsdecode(path)):
+        raise FailClosed(f"git cannot name its system config file (git var exit {proc.returncode}): "
+                         f"{decode(proc.stdout + proc.stderr)[:200]!r}")
+    if _not_there(os.fsdecode(path)):
+        raise FailClosed(f"git var names {decode(path)!r} as its system config file, but nothing is there, "
+                         "where git has just read that file")
+    return os.fsdecode(path)
 
 
 def _not_there(path: str) -> bool:
@@ -456,7 +513,7 @@ def _not_there(path: str) -> bool:
     return False
 
 
-_BUILTIN_SYSTEM: list[Path | None] = []    # the path is fixed when git is built: an answer is kept
+_BUILTIN_SYSTEM: list[Path] = []    # the path is fixed when git is built: a path is kept
 # git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno())
 UNREAD_CONFIG = re.compile(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", re.S)
 
@@ -858,7 +915,8 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         if (str(where), home, via is not None, depth) in done:
             return
         done.add((str(where), home, via is not None, depth))
-        loc = user_checkout.locate(where, checkout, tree)
+        # the name as git reads it: a trailing slash or a last `.` requires a directory (Path drops both)
+        loc = user_checkout.locate(name if os.path.isabs(name) else os.path.join(checkout, name), checkout, tree)
         judged = via is not None or user_checkout.changes(where, loc, checkout)
         label = user_checkout.shown(where, checkout)
         if loc.holder == "commit":
@@ -910,7 +968,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
         genv = git_env(env)
         home = genv.get("HOME")
-        roots = [str(f) for f in git_config_files(genv)]
+        roots = git_config_files(genv)
         system = builtin_system_config(genv)
         roots += [str(system)] if system is not None else []
         for name in roots:

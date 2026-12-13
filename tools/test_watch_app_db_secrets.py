@@ -15,6 +15,7 @@ Invariants under test (each a real failure mode):
       result AGREES with the check's own scan_store, and a pattern set that cannot be
       proven literal disables the prefilter instead of under-scanning
   W8. an unreadable store fails the pass CLOSED (exit 2) rather than reporting clean
+  W8c. a store that is not a regular file (a FIFO) fails the pass CLOSED at once, unread
   W9. a malformed baseline is fatal (exit 2)
   W10. --on-new receives the digest (and the class/store) in its environment, never the value
   W11. the loop's scan policy is pure and correct for each trigger
@@ -275,6 +276,22 @@ class Watcher(unittest.TestCase):
                           "--state", str(Path(td) / "s.json"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("exceeds the 8-byte scan cap", r.stdout + r.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "FIFOs are POSIX")
+    def test_w8c_a_store_that_is_not_a_regular_file_fails_the_pass_closed_at_once(self):
+        """GPT review of fe30970, F3 (the check's read_store(), which the watcher shares): a FIFO named like a
+        store blocked the pass waiting for a writer. It is incomplete now, at once, and never read."""
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {})
+            os.mkfifo(app / "projects" / "p1" / "desktop-v2.db")
+            r = self._run(app, "--once", "--state", str(Path(td) / "s.json"), timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("is not a regular file", r.stdout + r.stderr)
+        # a store removed after it was listed is still only a warning, as before: the next listing lacks it
+        with tempfile.TemporaryDirectory() as td:
+            hits, warnings, incomplete = watch.scan_stores([Path(td) / "desktop-v2.db"])
+        self.assertEqual((hits, incomplete), ([], False))
+        self.assertIn("rotated away", warnings[0])
 
     # W9 -------------------------------------------------------------------
     def test_w9_malformed_baseline_is_fatal(self):

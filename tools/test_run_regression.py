@@ -1282,6 +1282,32 @@ class Locate(unittest.TestCase):
         self.assertEqual(self.at("dangling").path, self.commit / "dangling")
         self.assertEqual(self.uc.locate(self.user / "dangling", self.user, self.commit, follow=False).kind, "link")
 
+    @unittest.skipIf(sys.platform == "win32", "the links are POSIX links")
+    def test_a_trailing_slash_or_a_last_dot_requires_a_directory(self):
+        """GPT review of fe30970, F2: Path() drops a trailing slash and a last `.`, so the commit's link to `plain/`
+        or `plain/.`, with `plain` a file, was found as that file; the filesystem refuses both (ENOTDIR), and git
+        skips such a config file. A directory passes either way. The same for a location given as a string. Each
+        relative link is also looked up by the filesystem itself, in the commit's directory, which holds it."""
+        (self.commit / "plain").write_text("not config\n", encoding="utf-8")
+        (self.commit / "dir").mkdir()
+        for n, target in enumerate(("plain/", "plain/.", "plain//", "dir/", "dir/.", "dir/./", "plain", "dir")):
+            wants = "dir" if target.startswith("dir") else "file" if target == "plain" else None
+            for spelled in (target, f"{self.user}/{target}"):
+                with self.subTest(target=spelled):
+                    link = self.commit / f"link-{n}-{len(spelled)}"
+                    os.symlink(spelled, link)
+                    found = self.at(link.name)
+                    if wants is None:
+                        self.assertEqual(found.state, "dangling", "a last link that leads nowhere: git skips it")
+                    else:
+                        self.assertEqual((found.state, found.kind), ("present", wants))
+                    if spelled == target:
+                        self.assertEqual(os.path.exists(link), wants is not None, "the filesystem's own lookup")
+        for rel, wants in (("plain/", None), ("plain/.", None), ("dir/", "dir"), ("dir/.", "dir"), ("plain", "file")):
+            with self.subTest(location=rel):
+                found = self.uc.locate(f"{self.user}/{rel}", self.user, self.commit)
+                self.assertEqual(found.kind if found.state == "present" else None, wants)
+
     @unittest.skipIf(sys.platform == "win32", "Windows takes `..` by name before the lookup: `a/../x` is `x` there")
     def test_the_same_entry_needs_both_lookups_to_succeed(self):
         """GPT review of 21880ae, F2: `a/../x` with `a` a directory in the commit and a file in the working tree

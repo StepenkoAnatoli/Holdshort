@@ -130,12 +130,14 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     `link/..` is the link target's parent; the checkout is entered wherever the walk reaches its directory, by any
     name (a link to it, /var for /private/var, another case), and left by `..` above it; anything else is the
     machine's, as it is. A relative `location` is taken from `checkout`. With follow=False a last link is not
-    followed: it is "present", of kind "link"."""
-    location, checkout, tree = Path(location), Path(checkout), Path(tree)
+    followed: it is "present", of kind "link". A trailing slash or a last `.` component, in `location` given as a
+    string or in a link's target, requires a directory there, as the filesystem requires one (_wants_dir())."""
+    raw = os.fspath(location)
+    location, checkout, tree = Path(raw), Path(checkout), Path(tree)
     if not location.is_absolute():
         location = checkout / location
     home = _key(os.stat(checkout))
-    todo = list(location.parts[1:])
+    todo = list(location.parts[1:]) + _wants_dir(raw)
     cur = Path(location.anchor)     # outside the checkout: the directory reached, a path without links
     pos: list[str] | None = None    # inside: the components below the checkout
     if _key(os.stat(cur)) == home:
@@ -170,13 +172,14 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                 return Location("present", where, holder, "link", used)
             if not todo and final_link is None:
                 final_link = (where, holder)
-            target = Path(os.readlink(where))
+            raw_target = os.readlink(where)
+            target = Path(raw_target)
             if target.is_absolute():
-                todo = list(target.parts[1:]) + todo
+                todo = list(target.parts[1:]) + _wants_dir(raw_target) + todo
                 cur = Path(target.anchor)
                 pos = [] if _key(os.stat(cur)) == home else None
             else:
-                todo = list(target.parts) + todo
+                todo = list(target.parts) + _wants_dir(raw_target) + todo
             continue
         if stat.S_ISDIR(st.st_mode):
             if pos is None:
@@ -198,6 +201,16 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     except OSError as e:
         return _failed(e, checkout.joinpath(*pos), None, used)
     return Location("present", where, holder, "dir", used or holder == "commit", below=tuple(pos))
+
+
+def _wants_dir(raw: str) -> list[str]:
+    """["."] where the path `raw` ends in a separator or in a `.` component, else []. pathlib drops both, but the
+    filesystem takes either to require a directory at the entry before it: `file/` and `file/.` are ENOTDIR where
+    `file` is a file. Left at the end of the walk, the "." makes locate() refuse a file before it (ENOTDIR),
+    follow a link before it, and pass a directory."""
+    for sep in filter(None, (os.altsep,)):
+        raw = raw.replace(sep, os.sep)
+    return ["."] if raw.rsplit(os.sep, 1)[-1] in ("", ".") else []
 
 
 def _failed(e: OSError, where: Path, final_link: tuple[Path, str] | None, used: bool) -> Location:

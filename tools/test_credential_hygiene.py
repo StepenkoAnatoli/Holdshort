@@ -78,14 +78,24 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C30. (GPT's invariant on 21880ae: discovery completeness) the machine's secrets dir that is
        a link loop cannot be looked up and fails CLOSED; it is not "no secrets dir". One that
        is not there, or a link that leads nowhere, is still clean.
-  C31. (GPT review of 25a0222, F3) the system config file git is built with is "none" only
-       where git lists no entry, or names a file it cannot read and nothing is there; any
-       other failure to list it (unreadable, malformed, an answer not recognized) fails
-       CLOSED, and only an answer is kept for the next call. git's own words for a file it
-       cannot read are matched against the git that runs the tests.
+  C31. (GPT review of 25a0222, F3; of fe30970, F1) the system config file git is built with
+       is named by its path wherever git reads one: the origin of its entries, the file git
+       names where it cannot read it and nothing is there, or, where it holds no entries,
+       `git var GIT_CONFIG_SYSTEM`. Every other answer fails CLOSED (unreadable, malformed, a
+       listing not recognized, an older git that cannot name an empty file), and only a path
+       is kept for the next call. git's own words are matched against the git that runs the
+       tests.
   C32. (the class of GPT's F3 on 25a0222) the legacy custody folder that cannot be looked up
        (a link loop on the way) fails CLOSED, with an explicit --secrets-dir elsewhere too;
        os.path.lexists() took it for no folder.
+  C33. (GPT review of fe30970, F1) the system config file is looked up in the commit wherever
+       git reads it, whatever the machine's copy holds: through a link into the checkout, where
+       the working tree's file is empty or not there and the commit's is malformed, the commit
+       is refused; a well-formed one is read in the commit.
+  C34. (GPT review of fe30970, F2) a home .gitconfig the commit links to `plain.txt/` or
+       `plain.txt/.`, with plain.txt a file, is not there to git (ENOTDIR): the commit is not
+       refused for what plain.txt holds. A link to plain.txt itself is read, and refused. The
+       same for GIT_CONFIG_GLOBAL naming `plain.txt/` or `plain.txt/.`.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -95,6 +105,7 @@ tools/check_secrets.py itself, and no test ever prints a credential-shaped value
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -781,6 +792,11 @@ class CredentialHygiene(unittest.TestCase):
             envs = [{}, {"GIT_CONFIG_GLOBAL": ""}, {"GIT_CONFIG_GLOBAL": str(files["global"])},
                     {"XDG_CONFIG_HOME": ""}, {"XDG_CONFIG_HOME": str(tmp / "xdg")},
                     {"GIT_CONFIG_SYSTEM": ""}, {"GIT_CONFIG_SYSTEM": str(tmp / "sys" / ".." / "sys" / "config")}]
+            # GPT review of fe30970, F2: a trailing slash or a last `.` requires a directory, and git skips the file
+            for tail in ("/", "/.", "//"):
+                envs += [{"GIT_CONFIG_GLOBAL": str(files["global"]) + tail},
+                         {"GIT_CONFIG_SYSTEM": str(files["system"]) + tail},
+                         {"XDG_CONFIG_HOME": str(tmp / "xdg") + tail}]
             for value in ("0", "1", "true", "FALSE", "", "yes", "Off", "0x0", "0x1", "010", "00", "-1", "1k", " 2",
                           "08", "2g", "3000000000", "bogus", "1x"):
                 envs.append({"GIT_CONFIG_SYSTEM": str(files["system"]), "GIT_CONFIG_NOSYSTEM": value})
@@ -797,7 +813,7 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(git.returncode, 0, git.stderr)
                     read = {Path(line.split("\t", 1)[0][len("file:"):]) for line in git.stdout.splitlines()
                             if line.startswith("file:") and str(tmp) in line}
-                    self.assertEqual({Path(os.path.realpath(f)) for f in mine if f.exists()},
+                    self.assertEqual({Path(os.path.realpath(f)) for f in mine if os.path.exists(f)},
                                      {Path(os.path.realpath(f)) for f in read})
 
     # C27 ------------------------------------------------------------------
@@ -969,15 +985,17 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertIn("no .secrets/holdshort dir at", done.stdout)
 
     # C31 ------------------------------------------------------------------
-    def test_c31_the_system_config_is_none_only_where_nothing_is_there(self):
-        """GPT review of 25a0222, F3: builtin_system_config() took every nonzero git answer for no system file,
-        and kept that answer: a system file git cannot read (no permission, malformed) left its includes unread.
-        Recognized absence is None; every other failure fails closed and is asked again."""
+    def test_c31_the_system_config_is_named_or_the_check_fails_closed(self):
+        """GPT review of 25a0222, F3: builtin_system_config() took every nonzero git answer for no system file, and
+        kept that answer. GPT review of fe30970, F1: it also gave no path where git lists no entry, or names a file
+        that is not there, so the commit's view never looked the file up. It names the path wherever git reads a
+        system file; every other answer fails closed and is asked again."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = {"PATH": os.environ.get("PATH", ""), "LANGUAGE": "de", "LC_ALL": "de_DE.UTF-8"}
-            gone, there = tmp / "gitconfig", tmp / "present"
+            gone, there, other = tmp / "gitconfig", tmp / "present", tmp / "other"
             there.write_text("[a]\n\tb = c\n", encoding="utf-8")
+            other.write_text("", encoding="utf-8")
 
             def answer(code, out=b"", err=b""):
                 return subprocess.CompletedProcess(["git"], code, out, err)
@@ -985,41 +1003,73 @@ class CredentialHygiene(unittest.TestCase):
             def unread(path, why):
                 return answer(128, err=b"fatal: unable to read config file '" + os.fsencode(path) + b"': " + why + b"\n")
 
-            found = [("listed", answer(0, b"file:" + os.fsencode(there) + b"\0a.b\nc\0"), there),
-                     ("no entries", answer(0), None),
-                     ("not there", unread(gone, b"No such file or directory"), None),
-                     ("below a file", unread(there / "gitconfig", b"Not a directory"), None)]
+            def listed(*pairs):
+                return answer(0, b"".join(b"file:" + os.fsencode(f) + b"\0" + e + b"\0" for f, e in pairs))
+
+            nothing = answer(0)
+            found = [("listed", [listed((there, b"a.b\nc"))], there),
+                     ("listed twice", [listed((there, b"a.b\nc"), (there, b"a.d\ne"))], there),
+                     ("not there", [unread(gone, b"No such file or directory")], gone),
+                     ("below a file", [unread(there / "gitconfig", b"Not a directory")], there / "gitconfig"),
+                     ("no entries, named by git var", [nothing, answer(0, os.fsencode(other) + b"\n")], other)]
             if sys.platform != "win32":
                 os.symlink(tmp / "nowhere", tmp / "dangling")
-                found.append(("a link that leads nowhere", unread(tmp / "dangling", b"No such file or directory"), None))
-            refused = [("there but unreadable", unread(there, b"Permission denied")),
-                       ("a directory", unread(tmp, b"Is a directory")),
-                       ("malformed", answer(128, err=b"fatal: bad config line 3 in file " + os.fsencode(there) + b"\n")),
-                       ("no access", answer(128, err=b"fatal: unable to access '" + os.fsencode(there) + b"': Permission denied\n")),
-                       ("more than git's one line", answer(128, err=b"warning: x\n" + unread(gone, b"No such file").stderr)),
-                       ("a line after git's", answer(128, err=unread(gone, b"No such file").stderr + b"error: y\n")),
-                       ("not a file", answer(0, b"command line:\0a.b\nc\0"))]
-            for label, proc, expected in found:
+                found.append(("a link that leads nowhere", [unread(tmp / "dangling", b"No such file or directory")],
+                              tmp / "dangling"))
+            refused = [("there but unreadable", [unread(there, b"Permission denied")]),
+                       ("a directory", [unread(tmp, b"Is a directory")]),
+                       ("malformed", [answer(128, err=b"fatal: bad config line 3 in file " + os.fsencode(there) + b"\n")]),
+                       ("no access", [answer(128, err=b"fatal: unable to access '" + os.fsencode(there) + b"': Permission denied\n")]),
+                       ("more than git's one line", [answer(128, err=b"warning: x\n" + unread(gone, b"No such file").stderr)]),
+                       ("a line after git's", [answer(128, err=unread(gone, b"No such file").stderr + b"error: y\n")]),
+                       ("not a file", [answer(0, b"command line:\0a.b\nc\0")]),
+                       ("an empty first origin", [answer(0, b"\0a.b\nc\0")]),
+                       ("file: with no path", [answer(0, b"file:\0a.b\nc\0")]),
+                       ("two files", [listed((there, b"a.b\nc"), (other, b"a.d\ne"))]),
+                       ("an origin with no entry", [answer(0, b"file:" + os.fsencode(there) + b"\0")]),
+                       ("no NUL at the end", [answer(0, b"file:" + os.fsencode(there) + b"\0a.b\nc")]),
+                       ("an origin after the last entry",
+                        [answer(0, listed((there, b"a.b\nc")).stdout + b"file:" + os.fsencode(there))]),
+                       ("an empty entry", [listed((there, b""))]),
+                       ("no entries, an older git", [nothing, answer(129, err=b"usage: git var (-l | <variable>)\n")]),
+                       ("no entries, git var fails", [nothing, answer(128, err=b"fatal: bad config line 1 in file x\n")]),
+                       ("no entries, git var names a file but fails", [nothing, answer(1, os.fsencode(other) + b"\n")]),
+                       ("no entries, git var names nothing there", [nothing, answer(0, os.fsencode(gone) + b"\n")]),
+                       # each names, but for the one thing refused, a file that is there
+                       ("no entries, git var ends no line", [nothing, answer(0, os.fsencode(other) + b"x")]),
+                       ("no entries, git var names a relative path",
+                        [nothing, answer(0, os.fsencode(os.path.relpath(other)) + b"\n")]),
+                       ("no entries, git var names nothing", [nothing, answer(0, b"\n")])]
+            for label, answers, expected in found:
                 with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
-                        mock.patch.object(cch.subprocess, "run", return_value=proc) as run:
+                        mock.patch.object(cch.subprocess, "run", side_effect=answers) as run:
                     self.assertEqual(cch.builtin_system_config(env), expected)
                     self.assertEqual(cch.builtin_system_config(env), expected)
-                    self.assertEqual(run.call_count, 1, "an answer is kept")
-                    asked = run.call_args.kwargs["env"]
-                    self.assertEqual((asked["LC_ALL"], "LANGUAGE" in asked), ("C", False), "git's own words")
-            for label, proc in refused:
+                    self.assertEqual(run.call_count, len(answers), "a path is kept")
+                    for call in run.call_args_list:
+                        asked = call.kwargs["env"]
+                        self.assertEqual((asked["LC_ALL"], "LANGUAGE" in asked), ("C", False), "git's own words")
+                    if len(answers) == 2:
+                        self.assertEqual(run.call_args.args[0], ["git", "var", "GIT_CONFIG_SYSTEM"])
+                        self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
+            for label, answers in refused:
                 with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []) as kept, \
-                        mock.patch.object(cch.subprocess, "run", return_value=proc) as run:
+                        mock.patch.object(cch.subprocess, "run", side_effect=answers * 2) as run:
                     for _ in range(2):
-                        with self.assertRaises(cch.FailClosed):
+                        with self.assertRaises(cch.FailClosed) as said:
                             cch.builtin_system_config(env)
-                    self.assertEqual((run.call_count, kept), (2, []), "a failure is not kept")
-            with self.subTest("git could not run"), mock.patch.object(cch, "_BUILTIN_SYSTEM", []) as kept, \
-                    mock.patch.object(cch.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 60)):
-                with self.assertRaises(cch.FailClosed):
-                    cch.builtin_system_config(env)
-                self.assertEqual(kept, [])
-            # the words matched are git's own: the git that runs the tests, listing a system file that is not there
+                    self.assertEqual((run.call_count, kept), (2 * len(answers), []), "a failure is not kept")
+                    if label == "no entries, an older git":
+                        self.assertIn("git 2.42", str(said.exception))
+            for label, runs in (("git could not run", [subprocess.TimeoutExpired("git", 60)]),
+                                ("git var could not run", [nothing, OSError(errno.ENOENT, "no git")])):
+                with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []) as kept, \
+                        mock.patch.object(cch.subprocess, "run", side_effect=runs):
+                    with self.assertRaises(cch.FailClosed):
+                        cch.builtin_system_config(env)
+                    self.assertEqual(kept, [])
+            # the words matched are git's own: the git that runs the tests, listing a system file that is not there,
+            # and naming one with git var (git 2.42 and later), or refusing the name as an older git does
             real = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
                                   env={**os.environ, "GIT_CONFIG_SYSTEM": str(gone), "LC_ALL": "C"},
                                   capture_output=True, timeout=60)
@@ -1027,6 +1077,14 @@ class CredentialHygiene(unittest.TestCase):
             said = cch.UNREAD_CONFIG.match(real.stderr)
             self.assertIsNotNone(said, real.stderr)
             self.assertEqual(Path(os.fsdecode(said.group(1))), gone)
+            var = subprocess.run(["git", "var", "GIT_CONFIG_SYSTEM"], capture_output=True, timeout=60,
+                                 env={**os.environ, "GIT_CONFIG_SYSTEM": str(other), "LC_ALL": "C",
+                                      "GIT_CONFIG_GLOBAL": os.devnull})
+            if var.returncode == 129:
+                self.assertTrue(var.stderr.startswith(b"usage: git var"), var.stderr)
+            else:
+                self.assertEqual((var.returncode, Path(os.fsdecode(var.stdout[:-1])), var.stdout[-1:]),
+                                 (0, other, b"\n"), var.stderr)
 
     # C32 ------------------------------------------------------------------
     @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
@@ -1045,6 +1103,99 @@ class CredentialHygiene(unittest.TestCase):
             (tmp / "userhome" / ".secrets").unlink()
             clean = run_cli(tmp, env, "--secrets-dir", str(elsewhere))
             self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+    # C33 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "the system file reaches the checkout through a link")
+    def test_c33_the_system_config_is_looked_up_in_the_commit_whatever_the_machine_holds(self):
+        """GPT review of fe30970, F1: the system config file git is built with was looked up in the commit only
+        where the machine's copy held entries. Through a link into the checkout, where the working tree's file is
+        empty or not there and the commit's is malformed, the commit's file was never read. Real git answers, as a
+        git built with that file answers: only git config --system and git var are given it, as GIT_CONFIG_SYSTEM,
+        which builtin_system_config() otherwise clears."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, etc, home = tmp / "checkout", tmp / "tree", tmp / "etc", tmp / "home"
+            for d in (tree, etc, home):
+                d.mkdir()
+            environ = {"PATH": os.environ.get("PATH", ""), "HOME": str(home)}
+            subprocess.run(["git", "init", "-q", str(checkout)], env=environ, check=True)
+            builtin = etc / "gitconfig"
+            os.symlink(checkout / "sys.cfg", builtin)
+            real_run = subprocess.run
+
+            def built_with(args, *more, **kwargs):
+                if args[1:3] == ["var", "GIT_CONFIG_SYSTEM"] or "--system" in args:
+                    kwargs["env"] = {**kwargs["env"], "GIT_CONFIG_SYSTEM": str(builtin)}
+                return real_run(args, *more, **kwargs)
+
+            older = real_run(["git", "var", "GIT_CONFIG_SYSTEM"], capture_output=True, timeout=60,
+                             env={**environ, "GIT_CONFIG_SYSTEM": str(builtin), "LC_ALL": "C"}).returncode == 129
+
+            def committed():
+                with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
+                        mock.patch.object(cch.subprocess, "run", side_effect=built_with):
+                    return cch.committed_git_config(tree, checkout)
+
+            for working in ("empty", "not there"):
+                with self.subTest(working=working):
+                    if working == "empty":
+                        (checkout / "sys.cfg").write_text("", encoding="utf-8")
+                    elif (checkout / "sys.cfg").exists():
+                        (checkout / "sys.cfg").unlink()
+                    (tree / "sys.cfg").write_text("[unclosed\n", encoding="utf-8")
+                    with self.assertRaises(cch.FailClosed) as refused:
+                        committed()
+                    if working == "empty" and older:
+                        self.assertIn("git 2.42", str(refused.exception))
+                        continue
+                    self.assertIn("cannot be read as git config", str(refused.exception))
+                    self.assertIn(str(builtin), str(refused.exception))
+                    (tree / "sys.cfg").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                    self.assertEqual([r for r in committed() if "in the commit" in r], [f"{builtin} in the commit"])
+
+    # C34 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "the links are POSIX links")
+    def test_c34_a_link_to_a_file_with_a_trailing_slash_is_not_there(self):
+        """GPT review of fe30970, F2: the commit's .gitconfig as a link to `plain.txt/` (or `plain.txt/.`), with
+        plain.txt a file that is not config, was read as plain.txt and refused; git skips it (ENOTDIR). The link to
+        plain.txt itself is read, and refused; a link to a directory is refused as before."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            machine.mkdir()
+            for n, (target, expected) in enumerate((("plain.txt/", 0), ("plain.txt/.", 0), ("plain.txt", 2),
+                                                    ("conf/", 2), ("conf/.", 2))):
+                with self.subTest(target=target):
+                    tree = tmp / f"tree-{n}"
+                    (tree / "conf").mkdir(parents=True)
+                    (tree / "plain.txt").write_text("not config\n[unclosed\n", encoding="utf-8")
+                    os.symlink(target, tree / ".gitconfig")
+                    done = subprocess.run(
+                        [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                         str(checkout), "--committed-tree", str(tree)],
+                        cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+                    self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+                    if expected:
+                        self.assertIn(".gitconfig", done.stderr)
+            # a config file's name from the environment, as git reads it: GIT_CONFIG_GLOBAL naming plain.txt/
+            tree = tmp / "tree-plain"
+            tree.mkdir()
+            (tree / "plain.txt").write_text("not config\n[unclosed\n", encoding="utf-8")
+            for name, expected in ((str(checkout / "plain.txt") + "/", 0), (str(checkout / "plain.txt") + "/.", 0),
+                                   (str(checkout / "plain.txt"), 2)):
+                with self.subTest(GIT_CONFIG_GLOBAL=name):
+                    done = subprocess.run(
+                        [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                         str(checkout), "--committed-tree", str(tree)],
+                        cwd=machine, capture_output=True, text=True, timeout=120,
+                        env={**env, "GIT_CONFIG_GLOBAL": name})
+                    self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
