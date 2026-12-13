@@ -25,6 +25,9 @@ Invariants under test (each one is a real failure mode, not decoration):
        path in TREE, whatever the working tree holds there: a store with a token refuses,
        the commit holding that path as a file fails CLOSED, and a root outside CHECKOUT is
        the machine run's alone
+  A13. (GPT review of c96bda5, F4 and F1) an app root FREEBUFF_APP_DB_DIR names that the commit
+       holds as a link that leads nowhere, or reaches through one, fails CLOSED: it is not
+       "absent"; and `link/../app` is looked up through the commit's link, `..` after it
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -276,7 +279,7 @@ class AppDbSecrets(unittest.TestCase):
                     (tree / "data" / "app").write_text("a file where the app root is named\n", encoding="utf-8")
                     bad = committed(spelled)
                     self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
-                    self.assertIn("FREEBUFF_APP_DB_DIR names data/app, which the commit holds, and not as a "
+                    self.assertIn("FREEBUFF_APP_DB_DIR names data/app, which in the commit is a file, not a "
                                   "directory", bad.stdout + bad.stderr)
                     shutil.rmtree(tree / "data")
                     none = committed(spelled)
@@ -287,6 +290,47 @@ class AppDbSecrets(unittest.TestCase):
             outside = committed(str(machine / ".config" / "freebuff-desktop"))
             self.assertEqual(outside.returncode, 0, outside.stdout + outside.stderr)
             self.assertNotIn("github-pat", outside.stdout)
+
+    def test_a13_an_app_root_that_is_there_but_no_directory_is_refused(self):
+        """GPT review of c96bda5, F4: FREEBUFF_APP_DB_DIR naming, in the commit, a link that leads nowhere (or a
+        path through one) is not "absent": the machine's run refuses it, and so does the commit's. And F1: the
+        root is looked up through the commit's links, `..` after them."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            (checkout / "data" / "app").mkdir(parents=True)       # the working tree's: a clean directory
+            machine.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def committed(tree: Path, app_dir: str = "data/app"):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120,
+                    env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
+
+            for n, (label, make, says) in enumerate((
+                    ("a link that leads nowhere", lambda t: os.symlink("nowhere", t / "data" / "app"),
+                     "a link that leads nowhere"),
+                    ("a path through one", lambda t: (os.rmdir(t / "data"), os.symlink("nowhere", t / "data")),
+                     "not there"))):
+                with self.subTest(app_root=label):
+                    tree = tmp / f"tree-{n}"
+                    (tree / "data").mkdir(parents=True)
+                    make(tree)
+                    done = committed(tree)
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(f"FREEBUFF_APP_DB_DIR names data/app, which in the commit is {says}",
+                                  done.stdout + done.stderr)
+            tree = tmp / "tree-links"
+            (tree / "sub" / "deep").mkdir(parents=True)
+            os.symlink(Path("sub") / "deep", tree / "link")
+            make_app(tree / "sub" / "app", {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            (tree / "app").write_text("the name without the link\n", encoding="utf-8")
+            hit = committed(tree, str(Path("link") / ".." / "app"))
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn("anthropic-key", hit.stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

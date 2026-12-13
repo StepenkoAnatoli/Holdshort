@@ -60,10 +60,11 @@
 # with the gate's environment like every other check: on the user's checkout
 # (--user-checkout), which the check takes as its home, and credential_hygiene
 # as the place it reads git config, after Python has started; and on the
-# committed tree (--committed-tree), read at the same paths as each place that
-# run reads inside the user's checkout, and at the default home-relative ones
-# (tools/user_checkout.py). The calibration evidence check likewise takes
-# relative pack roots from the user's checkout, and reads them in the commit too.
+# committed tree (--committed-tree), at each place that run reads, and at the
+# default home-relative ones, each looked up as the filesystem would in the
+# user's checkout with the commit in it (tools/user_checkout.py). The
+# calibration evidence check likewise takes relative pack roots from the
+# user's checkout, and reads them in the commit too.
 #
 # The hook used to isolate the staged tree with `git stash push
 # --include-untracked --keep-index` in the user's checkout. The stash's reset

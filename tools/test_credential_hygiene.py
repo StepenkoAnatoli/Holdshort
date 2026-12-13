@@ -41,9 +41,9 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C22. --committed-tree audits only what a commit puts at home-relative paths: a legacy
        custody folder fails CLOSED (exit 2), a .git-credentials line and a .secrets/holdshort
        entry are committed-credential findings (exit 1) whatever helper is configured, and
-       nothing about the machine is read (no git runs; a legacy folder in the real home does
-       not count). It takes no other surface but --user-checkout, and only an absolute
-       directory.
+       nothing about the machine is judged (a legacy folder in the real home does not count).
+       git runs to find the config files git reads; without it the run fails CLOSED. It takes
+       no other surface but --user-checkout, and only an absolute directory.
   C23. --user-checkout DIR audits DIR as the home, with git config read as git reads it in
        DIR (its local config) and relative paths in the environment taken from DIR, while
        the check runs elsewhere; only an absolute directory is accepted.
@@ -57,6 +57,14 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C25. the gh config dir is resolved in gh's own order (go-gh pkg/config ConfigDir()):
        GH_CONFIG_DIR, $XDG_CONFIG_HOME/gh, %APPDATA%/GitHub CLI on Windows only, then
        <home>/.config/gh. XDG wins over APPDATA, and APPDATA means nothing off Windows.
+  C26. git_config_files() chooses the files git reads as git does (GPT review of c96bda5, F3),
+       checked against git's own --show-origin: GIT_CONFIG_NOSYSTEM as git reads a boolean (a
+       value git refuses fails CLOSED), an empty GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM naming
+       no file, an empty XDG_CONFIG_HOME falling back to HOME, GIT_CONFIG_SYSTEM normalized.
+  C27. in the commit, what is not there (missing, a link that leads nowhere) is not read, as
+       git and gh skip it, and what is there but is not a file fails CLOSED (GPT review of
+       c96bda5, F4): a .gitconfig, hosts.yml or .git-credentials that is a directory; the legacy
+       folder as a dangling link; a .secrets/holdshort file. The machine's hosts.yml too.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -562,10 +570,13 @@ class CredentialHygiene(unittest.TestCase):
             env = env_for(tmp, gitconfig_path=store)
             # the real home holds a legacy folder: machine state, not the commit's
             (tmp / "userhome" / ".secrets" / "smart-router").mkdir(parents=True)
-            # no git on PATH: reading git config would fail closed
-            env["PATH"] = str(tmp / "no-programs")
             tree = tmp / "tree"
             tree.mkdir()
+            # git finds the files git reads (the repository's config, and what it includes): without git the
+            # run cannot tell what the commit changes there, and fails closed
+            blind = committed(tmp, tree, {**env, "PATH": str(tmp / "no-programs")})
+            self.assertEqual(blind.returncode, 2, blind.stdout + blind.stderr)
+            self.assertIn("could not run", blind.stderr)
             clean = committed(tmp, tree, env)
             self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
             self.assertIn("committed tree", clean.stdout)
@@ -729,6 +740,87 @@ class CredentialHygiene(unittest.TestCase):
                 env.pop("APPDATA")
                 self.assertEqual(resolve(None, env, platform), Path("/u") / ".config" / "gh")
                 self.assertEqual(resolve(Path("/o"), full, platform), Path("/o"))
+
+    # C26 ------------------------------------------------------------------
+    def test_c26_git_s_own_choice_of_config_files(self):
+        """GPT review of c96bda5, F3: GIT_CONFIG_NOSYSTEM is a boolean as git reads one, and GIT_CONFIG_GLOBAL,
+        GIT_CONFIG_SYSTEM and XDG_CONFIG_HOME select files as git selects them. Checked against git itself: the
+        files git reads (its --show-origin), or git refusing to run, for each environment."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            files = {"system": tmp / "sys" / "config", "global": tmp / "glob", "home": tmp / "home" / ".gitconfig",
+                     "home-xdg": tmp / "home" / ".config" / "git" / "config", "xdg": tmp / "xdg" / "git" / "config"}
+            for name, f in files.items():
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(f"[marker]\n\t{name.replace('-', '')} = 1\n", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "XDG_CONFIG_HOME"}
+            base["HOME"] = str(tmp / "home")
+            envs = [{}, {"GIT_CONFIG_GLOBAL": ""}, {"GIT_CONFIG_GLOBAL": str(files["global"])},
+                    {"XDG_CONFIG_HOME": ""}, {"XDG_CONFIG_HOME": str(tmp / "xdg")},
+                    {"GIT_CONFIG_SYSTEM": ""}, {"GIT_CONFIG_SYSTEM": str(tmp / "sys" / ".." / "sys" / "config")}]
+            for value in ("0", "1", "true", "FALSE", "", "yes", "Off", "0x0", "0x1", "010", "00", "-1", "1k", " 2",
+                          "08", "2g", "3000000000", "bogus", "1x"):
+                envs.append({"GIT_CONFIG_SYSTEM": str(files["system"]), "GIT_CONFIG_NOSYSTEM": value})
+            for extra in envs:
+                env = {**base, **extra}
+                with self.subTest(env=extra):
+                    git = subprocess.run(["git", "config", "--list", "--show-origin"], env=env,
+                                         capture_output=True, text=True, timeout=60)
+                    try:
+                        mine = cch.git_config_files(env)
+                    except cch.FailClosed:
+                        self.assertEqual(git.returncode, 128, git.stdout + git.stderr)
+                        continue
+                    self.assertEqual(git.returncode, 0, git.stderr)
+                    read = {Path(line.split("\t", 1)[0][len("file:"):]) for line in git.stdout.splitlines()
+                            if line.startswith("file:") and str(tmp) in line}
+                    self.assertEqual({Path(os.path.realpath(f)) for f in mine if f.exists()},
+                                     {Path(os.path.realpath(f)) for f in read})
+
+    # C27 ------------------------------------------------------------------
+    def test_c27_there_but_not_readable_is_not_absent(self):
+        """GPT review of c96bda5, F4: what is not there (missing, or a link that leads nowhere) is skipped as
+        gh and git skip it; what is there but is not a file (a directory) fails closed, as they would."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            checkout.mkdir()
+            machine.mkdir()
+
+            def committed(tree: Path):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            for n, (rel, make, expected, says) in enumerate((
+                    (".gitconfig", lambda f: f.mkdir(), 2, "git cannot read it as config"),
+                    (".gitconfig", lambda f: os.symlink("nowhere", f), 0, ""),
+                    (".config/gh/hosts.yml", lambda f: f.mkdir(), 2, "not a file gh can read"),
+                    (".config/gh/hosts.yml", lambda f: os.symlink("nowhere", f), 0, ""),
+                    (".git-credentials", lambda f: f.mkdir(), 2, "not a file git's credential store can read"),
+                    (".git-credentials", lambda f: os.symlink("nowhere", f), 0, ""),
+                    (".secrets/smart-router", lambda f: os.symlink("nowhere", f), 2, "legacy custody folder"),
+                    (".secrets/holdshort", lambda f: f.write_text("x\n", encoding="utf-8"), 2,
+                     "exists but is not a directory"))):
+                with self.subTest(rel=rel, expected=expected):
+                    tree = tmp / f"tree-{n}"
+                    (tree / rel).parent.mkdir(parents=True)
+                    make(tree / rel)
+                    done = committed(tree)
+                    self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+                    self.assertIn(says, done.stderr)
+            # the machine's own hosts.yml as a directory fails closed too
+            (tmp / "gh" / "hosts.yml").mkdir(parents=True)
+            run = subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                  "--gh-config-dir", str(tmp / "gh")], capture_output=True, text=True,
+                                 timeout=120, env=env)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIn("is there but is not a file", run.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

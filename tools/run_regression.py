@@ -102,15 +102,17 @@ Python's setup); the option only adds arguments that name what a check audits. W
     checkout> (the machine), which makes that checkout the home inside the check, after
     Python has started, takes relative paths in the environment from it, and reads every
     location where it is (credential_hygiene reads git config as git does there); and with
-    --committed-tree <the gate's checkout> as well (the commit), which reads each of those
-    locations that lies inside the named checkout at the same path in the gate's checkout,
-    and the default home-relative ones whatever the environment names, and nothing outside
-    it. See tools/user_checkout.py;
+    --committed-tree <the gate's checkout> as well (the commit), which looks each of those
+    locations up, and the default home-relative ones whatever the environment names, as the
+    filesystem would in the named checkout with the commit in it (the gate's checkout holds the
+    commit), and reads it where the commit changes what is there (credential_hygiene: every
+    git config file git reads there, and what they include). See tools/user_checkout.py;
   * check_calibration_evidence takes relative pack roots in HOLDSHORT_CALIBRATION_PACK_ROOTS
     from the working directory, which the stash-based hook made the user's checkout. It runs
     once, with --user-checkout <the named checkout> in place of its plain run: relative
-    roots are taken from that checkout, and one inside it is read at the same path in the
-    gate's checkout too, all as candidates for the manifest the protocol's hash names.
+    roots are taken from that checkout, and each manifest under them is also looked up as the
+    filesystem would in that checkout with the commit in it, all as candidates for the
+    manifest the protocol's hash names.
 OUTSIDE_THE_TREE below lists every file a check of the gate runs that reads the environment,
 the home directory or the working directory (tools/test_run_regression.py holds it to the
 code), and what the gate does about it.

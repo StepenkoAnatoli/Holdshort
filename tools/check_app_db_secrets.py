@@ -40,12 +40,16 @@ user's checkout):
     too). Each app-root candidate the --user-checkout run considers (resolved as it
     resolves them, CHECKOUT defaulting to DIR; also with CHECKOUT as the home where
     USERPROFILE names another, and without FREEBUFF_APP_DB_DIR, so the default
-    <home>/.config/freebuff-desktop is always read) that lies inside CHECKOUT is read at the same path in
-    DIR, and every one the commit holds as a directory is scanned. An explicit
-    FREEBUFF_APP_DB_DIR the commit holds as anything but a directory fails closed;
-    one it does not hold is not a finding (the --user-checkout run judges the
-    machine). A candidate outside CHECKOUT is the machine's, not read here. SKIP
-    when the commit holds none.
+    <home>/.config/freebuff-desktop is always read) is looked up as the filesystem
+    would in CHECKOUT with the commit in it (tools/user_checkout.py locate(): the
+    commit's entries and links, `..` after them, CHECKOUT by any name). Every one the
+    commit changes and leaves a directory is listed as that checkout held it (the
+    commit's entries and the checkout's own), and every store the commit changes
+    below it is scanned, wherever the commit's links lead. An explicit
+    FREEBUFF_APP_DB_DIR the commit changes into anything but a directory (not there,
+    a link that leads nowhere, a file, unreadable) fails closed, as the machine's run
+    does. A candidate or store the commit does not change is the machine's, read by
+    the --user-checkout run. SKIP when the commit holds none.
 
 Matching: stores are binary; each file is decoded latin-1 (1 char == 1 byte,
 lossless) so the audited str patterns from tools/check_secrets.py can be
@@ -215,31 +219,55 @@ def parse_args(argv: list[str] | None = None):
     return args
 
 
-def committed_app_dirs(tree: Path, checkout: Path) -> list[Path]:
-    """Each app root the commit holds as a directory: every candidate_app_dirs() entry inside
-    `checkout`, for each of user_checkout.readings() (the environment as adopt() left it,
-    without USERPROFILE, and without FREEBUFF_APP_DB_DIR: the default <home>/.config/
-    freebuff-desktop is always read in the commit), at the same path in `tree`. Where
-    FREEBUFF_APP_DB_DIR is set only it is a candidate of that reading, as for the machine; the
-    commit holding it as anything but a directory fails closed."""
-    found: list[Path] = []
+def committed_app_dirs(tree: Path, checkout: Path) -> list[tuple[Path, "user_checkout.Location"]]:
+    """Each app root the commit changes that the stash-based hook's checkout held as a directory, with where it is:
+    every candidate_app_dirs() entry, for each of user_checkout.readings() (the environment as adopt() left it,
+    without USERPROFILE, and without FREEBUFF_APP_DB_DIR: the default <home>/.config/freebuff-desktop is always
+    read in the commit), looked up as that checkout held it (user_checkout.committed()). Where FREEBUFF_APP_DB_DIR
+    is set only it is a candidate of that reading, as for the machine, and the commit leaving it anything but a
+    directory (not there, a link that leads nowhere, a file, unreadable) fails closed, as the machine's run does.
+    A candidate the commit does not change is the --user-checkout run's."""
+    found: list[tuple[Path, user_checkout.Location]] = []
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
         cands = candidate_app_dirs(env)
         explicit = bool(env.get(APP_DIR_ENV))
         for cand in cands[:1] if explicit else cands:
-            mapped = user_checkout.counterpart(cand, checkout, tree)
-            if mapped is None:
+            loc = user_checkout.committed(cand, checkout, tree)
+            if loc is None:
                 continue
-            if explicit and mapped.exists() and not mapped.is_dir():
-                raise FailClosed(f"{APP_DIR_ENV} names {mapped.relative_to(tree).as_posix()}, which the "
-                                 "commit holds, and not as a directory")
-            if mapped.is_dir() and mapped not in found:
-                found.append(mapped)
+            if loc.state == "present" and loc.kind == "dir":
+                if all(str(cand) != str(c) for c, _ in found):
+                    found.append((cand, loc))
+            elif explicit:
+                raise FailClosed(f"{APP_DIR_ENV} names {user_checkout.shown(cand, checkout)}, which in the commit "
+                                 f"is {user_checkout.describe(loc)}, not a directory")
     return found
 
 
+def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "user_checkout.Location"]]) -> list[Path]:
+    """Every desktop-v2.* store below each of `app_dirs` as the stash-based hook's checkout held it
+    (user_checkout.files_below()), where its lookup ends (user_checkout.locate()). A store the commit does not
+    change is the --user-checkout run's; one it changes that cannot be read fails closed, as scan_store() does."""
+    stores: list[Path] = []
+    for cand, _loc in app_dirs:
+        try:
+            names = user_checkout.files_below(cand, checkout, tree, STORE_GLOB)
+        except OSError as e:
+            raise FailClosed(f"{user_checkout.shown(cand, checkout)} in the commit cannot be listed ({e})") from e
+        for name in names:
+            loc = user_checkout.locate(name, checkout, tree)
+            if not user_checkout.changes(name, loc, checkout):
+                continue
+            if loc.state != "present":
+                raise FailClosed(f"{user_checkout.shown(name, checkout)} in the commit is "
+                                 f"{user_checkout.describe(loc)}: the store cannot be read")
+            if loc.path not in stores:
+                stores.append(loc.path)
+    return stores
+
+
 def run_committed(args) -> int:
-    """--committed-tree: scan every app root committed_app_dirs() finds, against the baseline."""
+    """--committed-tree: scan every store committed_stores() finds, against the baseline."""
     tree = args.committed_tree
     checkout = args.user_checkout if args.user_checkout is not None else tree
     if not tree.is_absolute() or not tree.is_dir():
@@ -249,10 +277,10 @@ def run_committed(args) -> int:
     except ValueError as e:
         raise FailClosed(str(e)) from e
     app_dirs = committed_app_dirs(tree, checkout)
-    stores = [s for d in app_dirs for s in store_files(d)]
+    stores = committed_stores(tree, checkout, app_dirs)
     if not stores:
         print(f"app_db_secrets: SKIP — the commit in {tree} holds no {STORE_GLOB} store where this "
-              f"check reads ({', '.join(d.relative_to(tree).as_posix() for d in app_dirs) or 'no app root'})")
+              f"check reads ({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
         return 0
     baseline = load_baseline(args.baseline)
     new_hits = [(s, n, o, d) for s in stores for n, o, d in scan_store(s) if d not in baseline]

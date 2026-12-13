@@ -37,9 +37,10 @@ cannot answer prints as a limitation, never as a pass. A legacy run is refused o
 Pack roots: a pack's manifest is looked for in the kit's subject-pack directory, then in each directory
 HOLDSHORT_CALIBRATION_PACK_ROOTS names (pack_roots()). A relative one is taken from the working directory; with
 --user-checkout CHECKOUT (the pre-commit gate passes the user's checkout, tools/run_regression.py) it is taken from
-CHECKOUT, as when the gate ran there, and one inside CHECKOUT is also read at the same path in this checkout, which
-under the gate holds the commit (tools/user_checkout.py): the copies of both are candidates, and the manifest is
-still the one whose hash the protocol records.
+CHECKOUT, as when the gate ran there, and each manifest under it is also looked up as the stash-based hook's checkout
+held it, with the commit in it: the commit's copy wherever it holds one, by the commit's own links (this checkout,
+under the gate, holds the commit; tools/user_checkout.py locate()). The copies of both are candidates, and the
+manifest is still the one whose hash the protocol records (manifest_candidates()).
 
 Output, one line each:   FAIL <folder> <rule>: <text>     LIMIT <folder> <rule>: <text>
 then one summary line. Exit 0 when no folder fails (a folder with limitations and no failures passes), else 1.
@@ -598,18 +599,29 @@ USER_CHECKOUT: Path | None = None
 def pack_roots() -> list[Path]:
     """Where a pack's manifest is looked for: the kit's subject-pack directory, then any directory named in
     HOLDSHORT_CALIBRATION_PACK_ROOTS (os.pathsep-separated, the same <kind>/<pack>/manifest.json layout; the kit's tests
-    name their fixture pack's). With USER_CHECKOUT, a relative one is taken from it, and one inside it is read at the
-    same path in this checkout first."""
+    name their fixture pack's). With USER_CHECKOUT, a relative one is taken from it."""
     extra = [p for p in os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "").split(os.pathsep) if p]
     roots = [KIT / "subject-pack"]
     for entry in extra:
-        if USER_CHECKOUT is None:
-            roots.append(Path(entry))
-            continue
-        where = user_checkout.anchored(entry, USER_CHECKOUT)
-        committed = user_checkout.counterpart(where, USER_CHECKOUT, ROOT)
-        roots += [committed, where] if committed is not None else [where]
+        roots.append(Path(entry) if USER_CHECKOUT is None else user_checkout.anchored(entry, USER_CHECKOUT))
     return roots
+
+
+def manifest_candidates(kind: str, pack: str) -> list[Path]:
+    """Every copy of a pack's manifest the check considers: <root>/<kind>/<pack>/manifest.json under each of
+    pack_roots(); with USER_CHECKOUT, each one named in the environment also as the stash-based hook's checkout held
+    it, the commit in it (tools/user_checkout.py locate(): the commit's own copy, or wherever its links lead), first.
+    Only a copy that hashes to the protocol's manifest_sha256 is used."""
+    out: list[Path] = []
+    for i, root in enumerate(pack_roots()):
+        where = root / kind / pack / "manifest.json"
+        if USER_CHECKOUT is not None and i > 0:
+            loc = user_checkout.locate(where, USER_CHECKOUT, ROOT)
+            if loc.state == "present" and loc.path not in out:
+                out.append(loc.path)
+        if where not in out:
+            out.append(where)
+    return out
 
 
 GIT_TIMEOUT_SECONDS = 60
@@ -678,7 +690,7 @@ def manifest_links(r: Report):
         links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
         return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
 
-    here = [root / sp["kind"] / sp["pack"] / "manifest.json" for root in pack_roots()]
+    here = manifest_candidates(sp["kind"], sp["pack"])
     here = [p.read_bytes() for p in here if p.is_file()]
     for raw in here:
         if text_hash(raw) == sp["manifest_sha256"]:

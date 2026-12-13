@@ -61,7 +61,14 @@ Pins:
       stale credential, and relative data paths in the environment are taken from it;
     - the checks find programs (PATH) and Python modules (PYTHONPATH, the user site directory)
       as every other check does, not from the user's checkout, and nothing in that checkout
-      changes (paths, types, modes, contents, link targets).
+      changes (paths, types, modes, contents, link targets);
+    - the commit is read as the filesystem would read it in the user's checkout with the commit
+      in it (tools/user_checkout.py locate(); GPT review of c96bda5): `link/..` after the commit's
+      link, the checkout by any name, its own untracked entries where the commit has none, .git
+      never from the commit, a dangling link or a loop told from a missing entry; git config
+      includes (relative from the repository's .git/config, absolute, includeIf, through ~/,
+      nested, to a file outside the checkout) are followed into the commit's copies, and
+      GIT_CONFIG_NOSYSTEM is read as git reads a boolean.
 """
 from __future__ import annotations
 
@@ -750,7 +757,7 @@ class HomeChecks(unittest.TestCase):
         self.assertIn("unrecognized hosts.yml structure", done.stderr)
 
     # Locations named in the environment: in the user's checkout, and in the commit -------
-    # (each that lies inside the user's checkout is read at the same path in the commit too)
+    # (each looked up in the commit as the filesystem would in the user's checkout with the commit in it)
 
     def tree(self, label):
         """A fresh stand-in for the gate's checkout of the commit."""
@@ -776,7 +783,7 @@ class HomeChecks(unittest.TestCase):
                 (tree / f"{_REL}app").write_text("not a directory\n", encoding="utf-8")
                 committed, user, out = self.runs("app_db_secrets", env, tree)
                 self.assertEqual((committed, user), (2, 0), out)
-                self.assertIn("not as a directory", out)
+                self.assertIn("which in the commit is a file, not a directory", out)
             with self.subTest(spelling=spelling, commit="a store holding a token"):
                 tree = self.tree(f"store-{len(spelling)}")
                 self.app_store(tree / f"{_REL}app" / "projects" / "p1")
@@ -832,6 +839,106 @@ class HomeChecks(unittest.TestCase):
             tree = self.tree("readable")
             (tree / ".gitconfig").write_text("[credential]\n\thelper = store\n", encoding="utf-8")
             self.assertEqual(self.runs("credential_hygiene", unset, tree)[:2], (0, 0))
+
+    def test_git_config_includes_are_followed_into_the_commit(self):
+        """GPT review of c96bda5, F2: a file a config file git reads includes is read as git reads it, and the
+        commit's copy checked. The working tree's fragment is valid, the commit's is not."""
+        frag = Path(f"{_REL}conf") / "frag"
+        (self.user / frag).parent.mkdir()
+        (self.user / frag).write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
+        outside = self.tmp / "global-outside"
+        local = ["git", "-C", str(self.user), "config"]
+        cases = (("relative, from the checkout's .git/config", None, ["include.path", f"../{frag.as_posix()}"]),
+                 ("absolute, from a global file outside the checkout", outside,
+                  ["include.path", str(self.user / frag)]),
+                 ("conditional", outside, [f"includeIf.gitdir:{self.tmp}/nowhere/.path", str(self.user / frag)]),
+                 ("through ~/, the checkout under the gate", outside, ["include.path", f"~/{frag.as_posix()}"]))
+        for n, (label, global_file, entry) in enumerate(cases):
+            with self.subTest(include=label):
+                if global_file is None:
+                    subprocess.run([*local, *entry], env=self.base, check=True)
+                    env = self.base
+                else:
+                    global_file.write_text("", encoding="utf-8")
+                    subprocess.run(["git", "config", "--file", str(global_file), *entry], env=self.base, check=True)
+                    env = {**self.base, "GIT_CONFIG_GLOBAL": str(global_file)}
+                try:
+                    tree = self.tree(f"include-{n}")
+                    (tree / frag).parent.mkdir()
+                    (tree / frag).write_text("[unclosed\n", encoding="utf-8")
+                    committed, user, out = self.runs("credential_hygiene", env, tree)
+                    self.assertEqual((committed, user), (2, 0), out)
+                    self.assertIn("cannot be read as git config", out)
+                    (tree / frag).write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                    self.assertEqual(self.runs("credential_hygiene", env, tree)[:2], (0, 0))
+                finally:
+                    if global_file is None:
+                        subprocess.run([*local, "--unset-all", entry[0]], env=self.base, check=True)
+        subprocess.run([*local, "include.path", f"../{frag.as_posix()}"], env=self.base, check=True)
+        for n, (label, make, expected) in enumerate((
+                ("the commit's copy includes a broken one", lambda f: (
+                    f.write_text("[include]\n\tpath = second\n", encoding="utf-8"),
+                    (f.parent / "second").write_text("[unclosed\n", encoding="utf-8")), 2),
+                ("the commit's copy includes itself", lambda f: f.write_text(
+                    "[include]\n\tpath = frag\n", encoding="utf-8"), 2),
+                ("the commit's copy includes a broken file outside the checkout", lambda f: (
+                    (self.tmp / "outside-broken").write_text("[unclosed\n", encoding="utf-8"),
+                    f.write_text(f"[include]\n\tpath = {self.tmp / 'outside-broken'}\n", encoding="utf-8")), 2),
+                ("a directory in the commit", lambda f: f.mkdir(), 2),
+                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), 0),
+                ("not in the commit", lambda f: None, 0))):
+            with self.subTest(commit=label):
+                tree = self.tree(f"nested-{n}")
+                (tree / frag).parent.mkdir()
+                make(tree / frag)
+                committed, user, out = self.runs("credential_hygiene", self.base, tree)
+                self.assertEqual((committed, user), (expected, 0), out)
+
+    def test_the_system_file_is_read_as_git_reads_GIT_CONFIG_NOSYSTEM(self):
+        """GPT review of c96bda5, F3: git reads GIT_CONFIG_NOSYSTEM as a boolean ("0" and "false" are false),
+        so the system file it names inside the checkout is read in the commit unless that is true."""
+        system = Path(f"{_REL}conf") / "system"
+        (self.user / system).parent.mkdir()
+        (self.user / system).write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
+        for value, committed_exit, user_exit in ((None, 2, 0), ("0", 2, 0), ("false", 2, 0), ("", 2, 0),
+                                                 ("1", 0, 0), ("true", 0, 0), ("bogus", 2, 2)):
+            with self.subTest(GIT_CONFIG_NOSYSTEM=value):
+                env = {**self.base, "GIT_CONFIG_SYSTEM": system.as_posix()}
+                if value is not None:
+                    env["GIT_CONFIG_NOSYSTEM"] = value
+                tree = self.tree(f"nosystem-{value}")
+                (tree / system).parent.mkdir()
+                (tree / system).write_text("[unclosed\n", encoding="utf-8")
+                committed, user, out = self.runs("credential_hygiene", env, tree)
+                self.assertEqual((committed, user), (committed_exit, user_exit), out)
+
+    def test_a_path_is_followed_through_the_commit_s_links(self):
+        """GPT review of c96bda5, F1: `link/../app` names the directory beside where the commit's link leads,
+        and a link the commit holds is followed with the commit's target."""
+        (self.user / f"{_REL}app").mkdir()                     # the working tree's: clean
+        env = {**self.base, "FREEBUFF_APP_DB_DIR": f"{_REL}link/../{_REL}app"}
+        tree = self.tree("links")
+        (tree / "sub" / "deep").mkdir(parents=True)
+        os.symlink(Path("sub") / "deep", tree / f"{_REL}link")
+        (self.user / "sub" / "deep").mkdir(parents=True)
+        os.symlink(Path("sub") / "deep", self.user / f"{_REL}link")
+        self.app_store(tree / "sub" / f"{_REL}app" / "projects" / "p1")
+        (tree / f"{_REL}app").write_text("a file at the name taken without the link\n", encoding="utf-8")
+        (self.user / "sub" / f"{_REL}app").mkdir()
+        committed, user, out = self.runs("app_db_secrets", env, tree)
+        self.assertEqual((committed, user), (1, 0), out)
+        self.assertIn(str(tree / "sub" / f"{_REL}app"), out)
+        for n, (label, make) in enumerate((
+                ("a link that leads nowhere", lambda t: os.symlink("nowhere", t / "sub" / f"{_REL}app")),
+                ("a file", lambda t: (t / "sub" / f"{_REL}app").write_text("x\n", encoding="utf-8")))):
+            with self.subTest(app_root=label):
+                tree = self.tree(f"links-{n}")
+                (tree / "sub" / "deep").mkdir(parents=True)
+                os.symlink(Path("sub") / "deep", tree / f"{_REL}link")
+                make(tree)
+                committed, user, out = self.runs("app_db_secrets", env, tree)
+                self.assertEqual((committed, user), (2, 0), out)
+                self.assertIn("not a directory", out)
 
     # The gate's toolchain, and nothing changed in the user's checkout --------------------
 
@@ -1003,6 +1110,121 @@ def isolates_at_load(source: str) -> bool:
             if name == "isolate_git_config":
                 return True
     return False
+
+
+class Locate(unittest.TestCase):
+    """tools/user_checkout.py locate(): a path as the filesystem resolves it in the user's checkout with the
+    commit in it, the stash-based hook's view (GPT review of c96bda5, F1). The commit's entries come from the
+    committed tree, each link with the target the commit gives it; `..` comes after the links before it; the
+    checkout is entered by any name for it; an entry the commit lacks is the checkout's own (untracked, ignored,
+    its .git)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.user, self.commit = self.tmp / "user", self.tmp / "commit"
+        self.user.mkdir()
+        self.commit.mkdir()
+        spec = importlib.util.spec_from_file_location("user_checkout_under_test", TOOLS / "user_checkout.py")
+        self.uc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.uc)
+
+    def at(self, rel):
+        return self.uc.locate(self.user / rel, self.user, self.commit)
+
+    def test_dot_dot_follows_the_commit_s_link_before_it(self):
+        # GPT's case: `link` -> sub/deep, so `link/../target` is sub/target, not the checkout's target.
+        # The working tree's link leads elsewhere: the commit's target is the one followed.
+        for root in (self.commit, self.user):
+            (root / "sub" / "deep").mkdir(parents=True)
+            (root / "elsewhere").mkdir()
+        (self.commit / "sub" / "target").mkdir()        # a directory in the commit
+        (self.commit / "target").write_text("a file\n", encoding="utf-8")
+        os.symlink(Path("sub") / "deep", self.commit / "link")
+        os.symlink("elsewhere", self.user / "link")      # the working tree's link differs
+        found = self.at(Path("link") / ".." / "target")
+        self.assertEqual((found.state, found.path, found.holder, found.kind),
+                         ("present", self.commit / "sub" / "target", "commit", "dir"))
+        self.assertEqual(self.at("target").path, self.commit / "target")
+        self.assertEqual(self.at(Path("link") / "..").path, self.commit / "sub")
+
+    def test_the_checkout_is_entered_by_any_name_and_left_by_dot_dot(self):
+        (self.commit / "x").write_text("the commit's\n", encoding="utf-8")
+        os.symlink(self.user, self.tmp / "alias")
+        for name in (self.user / "x", self.tmp / "alias" / "x", self.user / ".." / "user" / "x",
+                     self.tmp / "alias" / ".." / "user" / "x"):
+            with self.subTest(name=str(name)):
+                self.assertEqual(self.uc.locate(name, self.user, self.commit).path, self.commit / "x")
+        # the checkout itself named through a link (macOS: /var/... for /private/var/...): a lookup reaches
+        # its directory by the link's target, and enters it there
+        for name in (self.tmp / "alias" / "x", self.user / "x"):
+            with self.subTest(checkout=str(self.tmp / "alias"), name=str(name)):
+                found = self.uc.locate(name, self.tmp / "alias", self.commit)
+                self.assertEqual((found.path, found.holder), (self.commit / "x", "commit"))
+        (self.tmp / "outside").mkdir()
+        os.symlink(Path("..") / "outside", self.commit / "up")         # the commit leads out of the checkout
+        out = self.at("up")
+        self.assertEqual((out.state, out.path, out.holder), ("present", self.tmp / "outside", "machine"))
+        self.assertIsNotNone(self.uc.committed(self.user / "up", self.user, self.commit),
+                             "the working tree has no such link: the commit changes what is read there")
+        os.symlink(Path("..") / "outside", self.user / "up")
+        self.assertIsNone(self.uc.committed(self.user / "up", self.user, self.commit),
+                          "the working tree leads there too: the run on the user's checkout reads it")
+        os.symlink(self.user / "sub", self.commit / "absolute")        # an absolute link back into the checkout
+        (self.commit / "sub").mkdir()
+        (self.commit / "sub" / "y").write_text("y\n", encoding="utf-8")
+        self.assertEqual(self.at(Path("absolute") / "y").path, self.commit / "sub" / "y")
+
+    def test_what_the_commit_lacks_is_the_checkout_s_own(self):
+        (self.user / "ignored").mkdir()
+        (self.user / "ignored" / "f").write_text("untracked\n", encoding="utf-8")
+        own = self.at(Path("ignored") / "f")
+        self.assertEqual((own.path, own.holder, own.used_commit), (self.user / "ignored" / "f", "checkout", False))
+        self.assertIsNone(self.uc.committed(self.user / "ignored" / "f", self.user, self.commit))
+        # an untracked link of the checkout's, into what the commit holds: the commit's copy is read
+        (self.commit / "tracked").mkdir()
+        (self.commit / "tracked" / "g").write_text("the commit's\n", encoding="utf-8")
+        os.symlink("tracked", self.user / "untracked-link")
+        self.assertEqual(self.at(Path("untracked-link") / "g").path, self.commit / "tracked" / "g")
+        # .git is always the checkout's (the committed tree's own .git is its worktree file)
+        (self.user / ".git").mkdir()
+        (self.user / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        (self.commit / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+        self.assertEqual(self.at(Path(".git") / "config").path, self.user / ".git" / "config")
+        same = self.uc.locate(self.user / ".git" / "config", self.user, self.user)   # the checkout as the tree
+        self.assertEqual((same.holder, same.used_commit), ("checkout", False))
+        self.assertEqual(self.at(Path(".git") / ".." / "tracked" / "g").path, self.commit / "tracked" / "g")
+        # a directory the commit holds, which the working tree replaced by a link: nothing of the link's
+        (self.commit / "d").mkdir()
+        (self.tmp / "away").mkdir()
+        (self.tmp / "away" / "h").write_text("h\n", encoding="utf-8")
+        os.symlink(self.tmp / "away", self.user / "d")
+        self.assertEqual(self.at(Path("d") / "h").state, "missing")
+
+    def test_absent_dangling_wrong_type_and_loops_are_told_apart(self):
+        (self.commit / "file").write_text("f\n", encoding="utf-8")
+        os.symlink("nowhere", self.commit / "dangling")
+        os.symlink("loop-b", self.commit / "loop-a")
+        os.symlink("loop-a", self.commit / "loop-b")
+        os.symlink("nowhere", self.commit / "dangling-dir")
+        for rel, state in (("absent", "missing"), (Path("file") / "x", "missing"), ("dangling", "dangling"),
+                           (Path("dangling-dir") / "x", "missing"), ("loop-a", "error"), ("file", "present")):
+            with self.subTest(rel=str(rel)):
+                self.assertEqual(self.at(rel).state, state)
+        self.assertEqual(self.at("dangling").path, self.commit / "dangling")
+        self.assertEqual(self.uc.locate(self.user / "dangling", self.user, self.commit, follow=False).kind, "link")
+
+    def test_a_directory_lists_the_commit_s_entries_and_the_checkout_s_own(self):
+        for root, names in ((self.commit, ("tracked", "both")), (self.user, ("both", "untracked"))):
+            (root / "dir").mkdir()
+            for n in names:
+                (root / "dir" / n).write_text(n + "\n", encoding="utf-8")
+        self.assertEqual(self.uc.listing(self.user / "dir", self.user, self.commit), ["both", "tracked", "untracked"])
+        (self.commit / "dir" / "sub").mkdir()
+        (self.commit / "dir" / "sub" / "desktop-v2.db").write_text("x\n", encoding="utf-8")
+        os.symlink("sub", self.commit / "dir" / "not-descended")
+        self.assertEqual(self.uc.files_below(self.user / "dir", self.user, self.commit, "desktop-v2.*"),
+                         [self.user / "dir" / "sub" / "desktop-v2.db"])
 
 
 class TestsIsolateGitConfig(unittest.TestCase):

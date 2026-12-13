@@ -1039,16 +1039,41 @@ class PackRoots(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": os.pathsep.join(entries)}):
             return self.check.pack_roots()[1:]
 
+    def candidates(self, *entries: str, checkout=None) -> list[Path]:
+        self.check.USER_CHECKOUT = checkout
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": os.pathsep.join(entries)}):
+            return self.check.manifest_candidates("host", "p")[1:]
+
     def test_relative_and_inside_entries_are_read_in_both_checkouts_and_outside_ones_as_given(self):
         kit = self.check.pack_roots()[0]
         self.assertEqual(kit, KIT / "subject-pack")
-        self.assertEqual(self.roots("packs", checkout=self.user), [self.tree / "packs", self.user / "packs"])
-        self.assertEqual(self.roots(str(self.user / "a" / "packs"), checkout=self.user),
-                         [self.tree / "a" / "packs", self.user / "a" / "packs"])
-        self.assertEqual(self.roots(str(self.outside / "packs"), checkout=self.user), [self.outside / "packs"])
+        self.assertEqual(self.roots("packs", checkout=self.user), [self.user / "packs"])
         self.assertEqual(self.roots("packs", str(self.outside), checkout=self.user),
-                         [self.tree / "packs", self.user / "packs", self.outside])
+                         [self.user / "packs", self.outside])
         self.assertEqual(self.roots("packs"), [Path("packs")], "without --user-checkout, as before")
+        tail = Path("host") / "p" / "manifest.json"
+        for root in (self.tree / "packs", self.user / "a" / "packs", self.outside / "packs"):
+            (root / tail).parent.mkdir(parents=True)
+            (root / tail).write_text("{}\n", encoding="utf-8")
+        self.assertEqual(self.candidates("packs", checkout=self.user),
+                         [self.tree / "packs" / tail, self.user / "packs" / tail])
+        self.assertEqual(self.candidates(str(self.user / "a" / "packs"), checkout=self.user),
+                         [self.user / "a" / "packs" / tail], "the commit holds none there: the working tree's")
+        self.assertEqual(self.candidates(str(self.outside / "packs"), checkout=self.user),
+                         [self.outside / "packs" / tail])
+        self.assertEqual(self.candidates("packs"), [Path("packs") / tail], "without --user-checkout, as before")
+
+    def test_the_commit_s_links_are_followed_as_the_filesystem_follows_them(self):
+        """GPT review of c96bda5, F1: `link/../packs` is the parent of where the commit's link leads, not `packs`."""
+        tail = Path("host") / "p" / "manifest.json"
+        (self.tree / "sub" / "deep").mkdir(parents=True)
+        os.symlink(Path("sub") / "deep", self.tree / "link")
+        for root, text in ((self.tree / "sub" / "packs", "the commit's, by its link\n"),
+                           (self.tree / "packs", "the commit's, by the name alone\n")):
+            (root / tail).parent.mkdir(parents=True)
+            (root / tail).write_text(text, encoding="utf-8")
+        self.assertEqual(self.candidates(str(Path("link") / ".." / "packs"), checkout=self.user)[0],
+                         self.tree / "sub" / "packs" / tail)
 
     def manifest_at(self, root: Path, raw: bytes) -> None:
         where = root / "packs" / "host" / "p" / "manifest.json"

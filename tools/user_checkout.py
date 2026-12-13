@@ -13,11 +13,20 @@ What the old HOME showed is split in two, and each check reads both:
   * the machine: every location where it is, resolved as in the user's checkout (adopt(),
     and anchored() for a list of paths). The working tree, untracked and ignored files
     included; locations outside the checkout are the machine's own.
-  * the commit: each of those locations that lies inside the user's checkout, read at the
-    same path in the committed tree (counterpart()), for each of readings(): the environment
-    as it is, without USERPROFILE, and without any variable that moves a location (each at
-    its default place in the home), so that no variable takes the commit's home-relative files
-    out of the audit. A location outside the checkout holds nothing the commit can change.
+  * the commit: each of those locations, for each of readings() (the environment as it is,
+    without USERPROFILE, and without any variable that moves a location, each at its default
+    place in the home, so that no variable takes the commit's home-relative files out of the
+    audit), looked up as the filesystem would look it up in the stash-based hook's checkout
+    (locate()): component by component, each entry below the checkout the commit's (the
+    committed tree) or, where the commit has none, the checkout's own (untracked, ignored, its
+    .git); a link followed with the target the commit gives it; `..` after the links before it;
+    the checkout entered by any name that reaches its directory and left by `..` above it.
+    What the commit changes there (committed(), changes()) is read; a location where it changes
+    nothing (outside the checkout, untracked, or where the working tree leads to the same entry)
+    is the machine's. A directory lists the commit's entries and the checkout's own (listing(),
+    files_below()). Where the commit's links lead a location to a place it does not hold, which
+    the working tree does not lead to, a check reads what is there too, or, where it cannot judge
+    it as the commit's, refuses (elsewhere()).
 
 adopt() makes the checkout the home inside the running check, after Python has started:
 the interpreter's own setup (sys.path, the user site directory, the bytecode cache, which
@@ -27,9 +36,15 @@ paths named) changes. A git the check then starts reads the same environment, so
 check runs git as `git -C <checkout>` where git config is meant (see
 check_credential_hygiene.py).
 """
-from __future__ import annotations
 
+# No `from __future__ import annotations` here: check_calibration_evidence.py loads this file without entering it
+# in sys.modules, and a dataclass cannot resolve string annotations then.
+import errno
+import fnmatch
 import os
+import stat
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -64,18 +79,233 @@ def anchored(value: str | os.PathLike, checkout: Path) -> Path:
     return path if path.is_absolute() else Path(checkout) / path
 
 
-def counterpart(location: Path, checkout: Path, tree: Path) -> Path | None:
-    """Where the committed tree holds `location`, a path as resolved for the user's checkout:
-    the same path relative to `checkout`, under `tree`. None when `location` is not inside
-    `checkout` (a place on the machine, which no commit changes). Inside means under the
-    checkout as named, or under it once both are resolved (a link to the checkout)."""
-    location, checkout = Path(location), Path(checkout)
-    plain = Path(os.path.normpath(location))
-    for base, candidate in ((Path(os.path.normpath(checkout)), plain),
-                            (checkout.resolve(), plain),
-                            (checkout.resolve(), location.resolve())):
+MAX_LINKS = 32 if sys.platform == "darwin" else 40   # MAXSYMLINKS: links one lookup follows before ELOOP
+_MISSING = (errno.ENOENT, errno.ENOTDIR)               # what git, gh and the OS take as "not there"
+
+
+@dataclass(frozen=True)
+class Location:
+    """Where a lookup of a path ends, as the filesystem would end it in the commit (locate())."""
+    state: str               # "present", "missing", "dangling" (a last link that leads nowhere), or "error"
+    path: Path               # what to read: in the committed tree, the user's checkout, or elsewhere on the
+                             # machine; for "dangling", the link; for "missing" and "error", what was looked up
+    holder: str              # who holds that entry: "commit", "checkout" (its own untracked or ignored entry,
+                             # or its .git) or "machine" (outside the checkout)
+    kind: str = ""           # present: "dir", "file" or "other"
+    used_commit: bool = False  # an entry of the commit was on the way
+    error: str = ""          # "error": the error the lookup raises (ELOOP, EACCES, ...)
+    below: tuple[str, ...] | None = None  # a directory inside the checkout: its components below it
+
+
+def _key(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path, str, os.stat_result]:
+    """The entry `name` in the directory `pos` (components below the checkout) as the stash-based hook's
+    checkout held it: the commit's (the committed tree), else the checkout's own untracked or ignored one,
+    where the checkout has that directory itself (not through a link of its own, which the commit replaced).
+    .git and all below it are always the checkout's: no commit holds one, and the committed tree's is its own
+    worktree file. Raises OSError as lstat() does."""
+    if all(c.lower() != ".git" for c in (*pos, name)):
+        where = tree.joinpath(*pos, name)
         try:
-            return Path(tree) / candidate.relative_to(base)
-        except ValueError:
+            return where, "commit", os.lstat(where)
+        except OSError as e:
+            if e.errno not in _MISSING:
+                raise
+    for i in range(1, len(pos) + 1):
+        if not stat.S_ISDIR(os.lstat(checkout.joinpath(*pos[:i])).st_mode):
+            raise FileNotFoundError(errno.ENOENT, "not a directory of the checkout's own", str(checkout.joinpath(*pos[:i])))
+    where = checkout.joinpath(*pos, name)
+    return where, "checkout", os.lstat(where)
+
+
+def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool = True) -> Location:
+    """Look `location` up as the filesystem would in the user's checkout with the commit in it (the stash-based
+    hook's view): component by component from the root, each entry below the checkout taken from `tree` (the
+    commit) and, where the commit has none, from `checkout` itself (its untracked and ignored files, its .git).
+    A link is followed with its own target as the commit holds it; `..` is taken after the links before it, so
+    `link/..` is the link target's parent; the checkout is entered wherever the walk reaches its directory, by any
+    name (a link to it, /var for /private/var, another case), and left by `..` above it; anything else is the
+    machine's, as it is. A relative `location` is taken from `checkout`. With follow=False a last link is not
+    followed: it is "present", of kind "link"."""
+    location, checkout, tree = Path(location), Path(checkout), Path(tree)
+    if not location.is_absolute():
+        location = checkout / location
+    home = _key(os.stat(checkout))
+    todo = list(location.parts[1:])
+    cur = Path(location.anchor)     # outside the checkout: the directory reached, a path without links
+    pos: list[str] | None = None    # inside: the components below the checkout
+    if _key(os.stat(cur)) == home:
+        pos = []
+    links, used = 0, False
+    final_link: tuple[Path, str] | None = None
+    while todo:
+        name = todo.pop(0)
+        if name in ("", "."):
             continue
-    return None
+        if name == "..":
+            if pos:
+                pos.pop()
+                continue
+            cur = Path(os.path.realpath(checkout)).parent if pos is not None else cur.parent
+            pos = [] if _key(os.stat(cur)) == home else None
+            continue
+        try:
+            if pos is None:
+                where, holder, st = cur / name, "machine", os.lstat(cur / name)
+            else:
+                where, holder, st = _entry(name, pos, checkout, tree)
+        except OSError as e:
+            where = (cur if pos is None else checkout.joinpath(*pos)) / name
+            return _failed(e, where, final_link, used)
+        used = used or holder == "commit"
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > MAX_LINKS:
+                return Location("error", where, holder, used_commit=used, error=os.strerror(errno.ELOOP))
+            if not todo and not follow:
+                return Location("present", where, holder, "link", used)
+            if not todo and final_link is None:
+                final_link = (where, holder)
+            target = Path(os.readlink(where))
+            if target.is_absolute():
+                todo = list(target.parts[1:]) + todo
+                cur = Path(target.anchor)
+                pos = [] if _key(os.stat(cur)) == home else None
+            else:
+                todo = list(target.parts) + todo
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if pos is None:
+                cur = where
+                if _key(st) == home:
+                    pos = []
+            else:
+                pos.append(name)
+            continue
+        if todo:
+            return _failed(NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR)), where, final_link, used)
+        return Location("present", where, holder, "file" if stat.S_ISREG(st.st_mode) else "other", used)
+    if pos is None:
+        return Location("present", cur, "machine", "dir", used)
+    if not pos:
+        return Location("present", tree, "commit", "dir", True, below=())
+    try:
+        where, holder, st = _entry(pos[-1], pos[:-1], checkout, tree)
+    except OSError as e:
+        return _failed(e, checkout.joinpath(*pos), None, used)
+    return Location("present", where, holder, "dir", used or holder == "commit", below=tuple(pos))
+
+
+def _failed(e: OSError, where: Path, final_link: tuple[Path, str] | None, used: bool) -> Location:
+    if e.errno in _MISSING:
+        if final_link is not None:
+            return Location("dangling", final_link[0], final_link[1], used_commit=used)
+        return Location("missing", where, "machine", used_commit=used)
+    return Location("error", where, "machine", used_commit=used, error=e.strerror or str(e))
+
+
+def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:
+    """Whether the commit changes what is read at `location`, where locate() found `loc`: an entry of the commit is
+    on the way, and the way does not end at the entry the working tree leads to as well (which the run on the
+    user's checkout reads)."""
+    if not loc.used_commit:
+        return False
+    location = Path(location) if Path(location).is_absolute() else Path(checkout) / location
+    return not (loc.state == "present" and loc.holder != "commit"
+                and os.path.realpath(loc.path) == os.path.realpath(location))
+
+
+def committed(location: str | os.PathLike, checkout: Path, tree: Path) -> Location | None:
+    """locate(), where the commit changes what is read at `location` (changes()); None where it does not: the
+    location is the machine's, or the checkout's own untracked files, or the commit leads to where the working
+    tree leads as well. The run on the user's checkout reads those."""
+    loc = locate(location, checkout, tree)
+    return loc if changes(location, loc, checkout) else None
+
+
+def same_place(location: str | os.PathLike, loc: Location, checkout: Path, tree: Path) -> bool:
+    """Whether the working tree's lookup of `location` ends at the place locate()'s `loc` names: a directory there
+    is the one the run on the user's checkout lists."""
+    location = Path(location) if Path(location).is_absolute() else Path(checkout) / location
+    place = Path(checkout).joinpath(*loc.below) if loc.below is not None else loc.path
+    return os.path.realpath(place) == os.path.realpath(location)
+
+
+def _own_dir(checkout: Path, below: tuple[str, ...]) -> bool:
+    """The checkout has this directory itself: every component a directory, none a link."""
+    try:
+        return all(stat.S_ISDIR(os.lstat(checkout.joinpath(*below[:i])).st_mode) for i in range(1, len(below) + 1))
+    except OSError as e:
+        if e.errno in _MISSING:
+            return False
+        raise
+
+
+def listing(location: str | os.PathLike, checkout: Path, tree: Path) -> list[str]:
+    """The names in the directory at `location` as the stash-based hook's checkout held it (locate()): inside the
+    checkout, the commit's entries and the checkout's own untracked and ignored ones; elsewhere, the directory's.
+    [] when it is not a directory. Raises OSError when a directory cannot be listed."""
+    loc = locate(location, checkout, tree)
+    if loc.state != "present" or loc.kind != "dir":
+        return []
+    if loc.below is None:
+        return sorted(os.listdir(loc.path))
+    names: set[str] = set()
+    if not any(c.lower() == ".git" for c in loc.below):
+        mine = tree.joinpath(*loc.below)
+        st = os.lstat(mine) if os.path.lexists(mine) else None
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            names |= {n for n in os.listdir(mine) if loc.below or n.lower() != ".git"}
+    if _own_dir(checkout, loc.below) and os.path.isdir(checkout.joinpath(*loc.below)):
+        names |= set(os.listdir(checkout.joinpath(*loc.below)))
+    return sorted(names)
+
+
+def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern: str) -> list[Path]:
+    """Path.rglob(pattern) on the directory at `location`, as the stash-based hook's checkout held it: every
+    entry below it whose name matches, by its name under `location` (read it with locate() or committed()),
+    descending into directories, not into links to them. Raises OSError when a directory cannot be listed."""
+    found: list[Path] = []
+
+    def visit(directory: Path) -> None:
+        for name in listing(directory, checkout, tree):
+            child = directory / name
+            if fnmatch.fnmatchcase(name, pattern):
+                found.append(child)
+            if locate(child, checkout, tree, follow=False).kind == "dir":
+                visit(child)
+
+    visit(Path(location) if Path(location).is_absolute() else Path(checkout) / location)
+    return sorted(found)
+
+
+def elsewhere(where: Path, loc: Location, checkout: Path) -> str:
+    """Why a check refuses a location the commit leads somewhere it does not hold (committed() with a holder
+    other than "commit"): what the commit holds on the way makes the hook's checkout read another place than
+    the working tree does, and what is there is not the commit's to judge."""
+    return (f"the commit leads {shown(where, checkout)} to {loc.path}, which it does not hold, where the working "
+            "tree leads elsewhere: a link on the way is staged differently from the working tree; stage it as "
+            "the working tree has it, or the working tree as the commit has it")
+
+
+def shown(where: str | os.PathLike, checkout: Path) -> str:
+    """A location as the user's checkout names it: relative to it where it is below it by name."""
+    where = Path(where)
+    try:
+        return where.relative_to(checkout).as_posix()
+    except ValueError:
+        return str(where)
+
+
+def describe(loc: Location) -> str:
+    """What a lookup found, for a message."""
+    if loc.state == "present":
+        return {"dir": "a directory", "file": "a file", "link": "a link"}.get(loc.kind, "neither a file nor a directory")
+    if loc.state == "dangling":
+        return f"a link that leads nowhere ({loc.path})"
+    if loc.state == "error":
+        return f"not readable ({loc.error})"
+    return "not there"
