@@ -2140,6 +2140,7 @@ def written_suffix(name: str) -> str:
 CREATING_CALLS = {"os.rename": 1, "os.replace": 1, "os.link": 1, "os.symlink": 1, "os.mkfifo": 0, "os.mknod": 0,
                   "shutil.copy": 1, "shutil.copy2": 1, "shutil.copyfile": 1, "shutil.copytree": 1, "shutil.move": 1}
 CREATING_METHODS = {"rename": 0, "replace": 0, "link_to": 0, "symlink_to": None, "hardlink_to": None, "touch": None}
+COPIES_INTO = {"shutil.copy", "shutil.copy2", "shutil.move"}  # a directory destination: the source's name in it
 
 
 def _write_target(call: ast.Call, names: Names):
@@ -2156,12 +2157,17 @@ def _write_target(call: ast.Call, names: Names):
                          and not call.keywords else None), None
     if isinstance(f, ast.Attribute) and f.attr in CREATING_METHODS and not (meaning or "").startswith(("os.",
                                                                                                          "shutil.")):
-        if f.attr == "replace" and (len(call.args) != 1 or call.keywords):
-            return None  # str.replace(old, new[, count])
         k = CREATING_METHODS[f.attr]
+        starred = any(isinstance(a, ast.Starred) for a in call.args) or any(x.arg is None for x in call.keywords)
+        if starred:
+            return "." + f.attr, None, None  # its arguments unread: refused
         if k is None:
             return "." + f.attr, f.value, None
-        return "." + f.attr, (call.args[k] if len(call.args) > k else None), None
+        given = list(call.args) + [x.value for x in call.keywords if x.arg == "target"]
+        if len(given) != 1 or any(x.arg != "target" for x in call.keywords):
+            return None  # a shape pathlib's <method>(target) cannot bind raises before it writes: str.replace(a, b),
+            # datetime.replace(microsecond=0) (GPT on 5a84be7, F2: target= is pathlib's, judged below)
+        return "." + f.attr, given[0], None  # its target, given positionally or as target=
     if isinstance(f, ast.Attribute) and f.attr in ("write_text", "write_bytes"):
         return f.attr, f.value, call.args[0] if call.args else None
     meaning = names.resolve(f)
@@ -2626,6 +2632,10 @@ def write_problems(text: str, tree: ast.AST, parents: dict[int, ast.AST], names:
             predict.append(("write", node.lineno, node.end_lineno, "*"))
             continue  # edited production source in a copy of the host's own tree (pinned)
         got = wn.final(path)
+        if got is not None and what in COPIES_INTO:  # into a directory, it lands under the source's own name: the
+            src = node.args[0] if node.args and not isinstance(node.args[0], ast.Starred) else None  # both judged
+            source = wn.final(src)  # (GPT on 5a84be7, F2)
+            got = None if source is None else got | source
         if got is None:
             line = unnamed_code(lines[node.lineno - 1]) if node.lineno <= len(lines) else ""
             if line in UNNAMED_WRITES and _host(rel) and _accounted(node, lines, names, parents, marked):

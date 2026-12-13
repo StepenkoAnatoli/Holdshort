@@ -3137,6 +3137,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -3157,6 +3158,24 @@ class T(unittest.TestCase):
         Path("data.txt").replace(Path("child.py"))  # EXPECT
         subprocess.run([sys.executable, "child.py"])
 
+    def test_gpt_r35_path_replace_by_keyword(self):  # (CREATING imports datetime for the control below)
+        Path("child.py").write_text("pass")
+        Path("data.txt").write_text("print(1)")
+        Path("data.txt").replace(target=Path("child.py"))  # EXPECT
+        Path("data.txt").rename(target=Path("child.py"))  # EXPECT
+        subprocess.run([sys.executable, "child.py"])
+
+    def test_r35_other_replace_shapes(self):
+        Path("data.txt").replace(*[Path("child.py")])  # EXPECT
+        self.assertEqual("ab".replace("a", "b", 1), "bb")  # shapes pathlib's replace(target) cannot bind: no write
+        self.assertEqual(b"ab".replace(b"a", b"b", 1), b"bb")
+        self.assertIsNotNone(datetime.now(timezone.utc).replace(microsecond=0))
+
+    def test_gpt_r35_a_copy_into_a_directory(self):
+        shutil.copy(Path("payload.py"), Path("out"))  # EXPECT
+        shutil.move(Path("payload.py"), Path("out"))  # EXPECT
+        shutil.copy2(Path("data.txt"), Path("kept.json"))
+
     def test_gpt_a_nested_helper_renames(self):
         Path("child.py").write_text("pass")
         Path("data.txt").write_text("print(1)")
@@ -3176,7 +3195,7 @@ class T(unittest.TestCase):
         Path("h.py").hardlink_to("data.txt")  # EXPECT
         Path("i.py").touch()  # EXPECT
         shutil.move("data.txt", "j.py")  # EXPECT
-        shutil.copy("data.txt", "k.csv")  # EXPECT
+        shutil.copy("data.txt", "k.fixture-unwritten")  # EXPECT: a suffix no host suite will write
         os.rename("data.txt", self.where())  # EXPECT
         shutil.copy("data.txt", "kept.json")
 
@@ -5068,7 +5087,8 @@ class Inventory(unittest.TestCase):
             self.assertTrue(any(f'"{name}"' in text for text in texts.values()), name)
 
     def test_every_call_that_creates_or_replaces_a_file_is_a_named_write(self):
-        for name, text in (("fx_creating.py", CREATING),):
+        self.assertNotIn(".fixture-unwritten", load_tool().WRITTEN_SUFFIXES)  # the fixture's unwritten suffix (#187
+        for name, text in (("fx_creating.py", CREATING),):  # writes .csv)
             with self.subTest(name):
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
