@@ -3619,8 +3619,33 @@ def _marks_for(filename: str):
     return _MARKS[filename]
 
 
+_ENTRY: dict[int, list] = {}  # a running frame of a host suite: the paths and commands it was called with
+
+
+def _entry_values(frame) -> list:
+    """The values a function was called with that a write or a launch could forward: each parameter, *args element
+    and **kwargs value that is a path (as a string) or a sequence of them (as a tuple), as they were at its entry."""
+    code, loc = frame.f_code, frame.f_locals
+    k = code.co_argcount + code.co_kwonlyargcount
+    values = [loc.get(n) for n in code.co_varnames[:k]]
+    if code.co_flags & inspect.CO_VARARGS:
+        values += list(loc.get(code.co_varnames[k], ()) or ())
+        k += 1
+    if code.co_flags & inspect.CO_VARKEYWORDS:
+        values += list((loc.get(code.co_varnames[k], {}) or {}).values())
+    out = []
+    for v in values:
+        if isinstance(v, (str, bytes, os.PathLike)):
+            out.append(os.fsdecode(v))
+        elif isinstance(v, (list, tuple)) and v and all(isinstance(x, (str, bytes, os.PathLike)) for x in v):
+            out.append(tuple(os.fsdecode(x) for x in v))
+    return out
+
+
 def _tracer(out=None):
     def local(frame, event, arg):
+        if event == "return":
+            _ENTRY.pop(id(frame), None)
         if event == "line":
             ids = _marks_for(frame.f_code.co_filename).get(frame.f_lineno)
             if ids:
@@ -3634,7 +3659,13 @@ def _tracer(out=None):
         return local
 
     def glob(frame, event, arg):
-        return local if _marks_for(frame.f_code.co_filename) else None
+        if not _marks_for(frame.f_code.co_filename):
+            return None
+        try:  # what a replacement was called with, for the runtime check's forwarding evidence (GPT on eeed58f, F4)
+            _ENTRY[id(frame)] = _entry_values(frame)
+        except Exception:
+            _ENTRY.pop(id(frame), None)
+        return local
     return glob
 
 
@@ -3890,6 +3921,8 @@ def _audit_event(event, args):
                                                                  repr(code)[:80])
         elif kind == "import":
             rec["module"] = str(args[0])
+        if kind in ("write", "launch") and rec["caller"] and rec["caller"][0] == "repo":
+            rec["forwarded"] = _audit_forwarded(at_frame, rec)
         _audit_record(rec)
     elif event in AUDIT_RECORDED:
         rec["kind"] = "recorded"
@@ -3897,6 +3930,20 @@ def _audit_event(event, args):
     else:
         rec.update(kind="unknown", args=repr(args)[:200])
         _audit_record(rec)
+
+
+def _audit_forwarded(frame, rec: dict) -> bool:
+    """Forwarding evidence for an effect inside a function the code under test called (GPT on eeed58f, F4): a write's
+    destination, or a launch's whole command, is a value that code passed in, unchanged since the function's entry
+    (_entry_values, taken by the trace when the frame started). The event is the operation forwarded; anything else
+    the function does is its own effect."""
+    entry = _ENTRY.get(id(frame))
+    if not entry:
+        return False
+    if rec.get("kind") == "write":
+        target = os.path.realpath(str(rec.get("path", "")))
+        return any(isinstance(v, str) and os.path.realpath(v) == target for v in entry)
+    return tuple(rec.get("argv") or ()) in [v for v in entry if isinstance(v, tuple)]
 
 
 def _audit_argv(argv) -> list[str]:
@@ -4320,15 +4367,16 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
 
     def replaced(r: dict, kind: str, rel: str, line: int) -> str | None:
         """check(), but for a write or launch inside a replacement (a function a control site puts in place) that
-        the inventory does not accept at that line: judged where its caller stands. Called by the code under test,
-        it forwards that code's own write or launch (production's: its act covers it), but never of a .py file; called
-        by a test, it is that test line's own (a write through a patched Path.write_text, say)."""
+        the inventory does not accept at that line: judged where its caller stands. Called by the code under test, it
+        passes only with forwarding evidence (_audit_forwarded: the destination or command that code passed in,
+        unchanged), and never for a .py file; no file extension or caller alone is evidence (GPT on eeed58f, F4).
+        Called by a test, it is that test line's own (a write through a patched Path.write_text, say)."""
         why = check(r, kind, rel, line)
         caller = r.get("caller")
         if why is None or kind not in ("write", "launch") or not caller or not predicted(rel, line, "replacement"):
             return why
         if caller[0] == "repo":
-            return why if str(r.get("path", "")).endswith(".py") else None
+            return None if r.get("forwarded") and not str(r.get("path", "")).endswith(".py") else why
         if caller[0] == "test" and caller[1] in preds:
             return check(r, kind, caller[1], caller[2])
         return why

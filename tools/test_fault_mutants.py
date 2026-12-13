@@ -5678,6 +5678,33 @@ class Matcher(unittest.TestCase):
             got = load_tool().audit_problems([launch, w["spawn"], shake, other], preds, td)[0]
             self.assertTrue(any("a child ran" in p for p in got), got)
 
+    def test_gpt_r36_f4_a_replacement_passes_only_by_forwarding(self):
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("replacement", 40, 45, None)]
+        base = {"class": "test", "file": "tools/fx.py", "pid": 100, "proc": "p", "case": w["launch"]["case"],
+                "inside": [], "caller": ["repo", "/tree/hosts/grok/route.py", 5]}
+        write = dict(base, event="open", kind="write", line=42, path="/t/unexpected.csv", resolved="/t/unexpected.csv")
+        launch = dict(base, event="subprocess.Popen", kind="launch", line=43, argv=["/bin/echo", "hi"],
+                      executable=None, python=PY, unhooked=False, spawn="s9")
+        start = dict(w["spawn"], spawn="s9", child=200)
+        for r in (write, launch):
+            got = self.problems(preds, [r, start])
+            self.assertTrue(got and all(f"tools/fx.py:{r['line']}" in p for p in got), got)  # no evidence
+            self.assertEqual(self.problems(preds, [dict(r, forwarded=True), start]), [])  # control: forwarded
+
+    def test_gpt_r36_f4_forwarding_evidence_is_what_the_caller_passed_at_entry(self):
+        tool = load_tool()
+
+        def replacement(path, *args, **kwargs):
+            return sys._getframe()
+        frame = replacement(Path("/t/a.csv"), ["p", "q"], cmd=("r", "s"))
+        tool._ENTRY[id(frame)] = tool._entry_values(frame)
+        self.addCleanup(tool._ENTRY.pop, id(frame), None)
+        self.assertTrue(tool._audit_forwarded(frame, {"kind": "write", "path": "/t/a.csv"}))
+        self.assertFalse(tool._audit_forwarded(frame, {"kind": "write", "path": "/t/b.csv"}))
+        self.assertTrue(tool._audit_forwarded(frame, {"kind": "launch", "argv": ["r", "s"]}))
+        self.assertFalse(tool._audit_forwarded(frame, {"kind": "launch", "argv": ["p"]}))
+
     def test_gpt_r36_f2_a_module_entry_is_refused(self):
         preds, w = world()
         module = dict(w["main"], event="cpython.run_module", main="json.tool", text=None)
