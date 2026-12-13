@@ -69,7 +69,8 @@ Exit status
    a throwaway head with a green check may be left behind, which needs a person.
 2  misconfiguration — no token at all, a --timeout or --poll-interval that is
    not finite and positive (it could not bound a wait), a GITHUB_RUN_ID or
-   GITHUB_RUN_ATTEMPT that is not a positive integer, an --api-root that is not
+   GITHUB_RUN_ATTEMPT that is not a positive integer, a token that is not visible
+   ASCII, an --api-root that is not
    an http(s) URL with a host, a --repo that is not owner/name, or a --run-id
    that is not a plain ASCII label. Nothing is
    called.
@@ -420,6 +421,31 @@ def _field(payload, key: str, default=None):
     return payload.get(key, default) if isinstance(payload, dict) else default
 
 
+class _NoWriteRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect for a read only. urllib re-sends a POST that got a
+    301, 302 or 303 as a GET with no body, and the GET's 2xx was then taken as
+    the create's: a branch reported created that was never made, and a
+    cleanup DELETE that failed for a branch that did not exist. A write that is
+    redirected now comes back as its own 3xx status, which no write accepts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in ("GET", "HEAD"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(request, timeout):
+    """The default opener: urllib's, with redirects followed for reads only."""
+    return urllib.request.build_opener(_NoWriteRedirects).open(request, timeout=timeout)
+
+
+#: A token as it can go into an Authorization header: visible ASCII only. A
+#: newline (a secret pasted with one) or a non-Latin-1 character made
+#: http.client raise before any call, with no verdict, and a newline put the
+#: whole token into the traceback.
+_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
+
+
 class GitHub:
     """Minimal REST client. HTTP statuses are returned, never raised, so the
     probe can assert a refusal instead of catching an exception to see one."""
@@ -430,7 +456,7 @@ class GitHub:
         self._token = token
         self._api_root = api_root.rstrip("/")
         self._timeout = timeout
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _open
 
     def call(self, method: str, path: str, body: dict | None = None) -> tuple[int, object]:
         data = None if body is None else json.dumps(body).encode("utf-8")
@@ -528,6 +554,7 @@ class StrictCanary:
         self.check_attempted = False  # a synthetic green check may be on the head
         self.cleanup_failed = False
         self.pr: int | None = None
+        self.pr_created_unnumbered = False
         self.pr_url: str | None = None
         self.head: str | None = None
         self.branch_created = False
@@ -955,6 +982,7 @@ class StrictCanary:
             # Created, but by no number this run can use in a path: find it
             # in cleanup the way a lost create is found, by head, base and title.
             self.pr_create_unknown = True
+            self.pr_created_unnumbered = True
             raise ProbeError("the pull request create answered with no valid number")
         self.pr = number
         self._step("pr-opened", f"#{self.pr} {self.pr_url or ''}".strip())
@@ -1084,6 +1112,15 @@ class StrictCanary:
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
+            elif listed and self.pr_created_unnumbered:
+                # The create answered 2xx, so a pull request exists: not
+                # finding it is not "none of this run's".
+                self.cleanup_failed = True
+                self._fail(
+                    f"cleanup failed: the pull request was created (2xx) but not found by head, "
+                    f"base and title ({len(ours)} matching); deleting the branch closes any pull "
+                    "request it heads"
+                )
             elif listed:
                 self.cleanup.append(
                     f"no pull request of this run found after its create response was lost "
@@ -1201,6 +1238,11 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         print("strict-canary: no token in GH_TOKEN/GITHUB_TOKEN — refusing to guess", file=sys.stderr)
+        return 2
+    if not _TOKEN_RE.fullmatch(token):
+        print("strict-canary: the token in GH_TOKEN/GITHUB_TOKEN holds whitespace, a newline or a "
+              "non-ASCII character, so it cannot be sent as a header (the value is not shown) — "
+              "refusing to start", file=sys.stderr)
         return 2
 
     canary = StrictCanary(

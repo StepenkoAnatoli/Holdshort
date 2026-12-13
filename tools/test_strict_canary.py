@@ -1976,7 +1976,7 @@ class BreakTestDa022c2(unittest.TestCase):
                 err = io.StringIO()
                 opened = []
                 with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
-                        mock.patch.object(sc.urllib.request, "urlopen", side_effect=opened.append), \
+                        mock.patch.object(sc, "_open", side_effect=opened.append), \
                         contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     code = sc.main(["--run-id", "1", *args])
                 self.assertEqual(code, 2)
@@ -2064,7 +2064,7 @@ class BreakTestDa022c2(unittest.TestCase):
                 self.assertNotIn("TEST_SECRET", message)
                 err = io.StringIO()
                 with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
-                        mock.patch.object(sc.urllib.request, "urlopen", side_effect=AssertionError), \
+                        mock.patch.object(sc, "_open", side_effect=AssertionError), \
                         contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     code = sc.main(["--run-id", "1", "--repo", str.__str__(repo), "--api-root", str.__str__(root)])
                 self.assertEqual(code, 2)
@@ -2097,7 +2097,7 @@ class BreakTest0c0dccb(unittest.TestCase):
         opened, err = [], io.StringIO()
         values = {"GH_TOKEN": "dummy", "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", **(env or {})}
         with mock.patch.dict(os.environ, values), \
-                mock.patch.object(sc.urllib.request, "urlopen", side_effect=lambda req, *a, **k: opened.append(req)), \
+                mock.patch.object(sc, "_open", side_effect=lambda req, *a, **k: opened.append(req)), \
                 mock.patch.object(sc.time, "sleep", side_effect=AssertionError("no wait before exit 2")), \
                 contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             code = sc.main(argv)
@@ -2240,6 +2240,91 @@ class ReviewRoundF1cf6b2(unittest.TestCase):
         self.assertFalse(sc._pr_number_ok(True))
         self.assertFalse(sc._pr_number_ok("1"))
         self.assertTrue(sc._pr_number_ok(1))
+
+
+class BreakTest740fef3(unittest.TestCase):
+    """Break test of 740fef3: contract probes from a fresh reader. Each is red
+    on 740fef3."""
+
+    def test_h1_a_token_that_cannot_be_a_header_is_exit_two_and_not_shown(self):
+        import contextlib
+        import os
+        from unittest import mock
+
+        for token in ("FAKETOKEN123\n", "FAKETOKEN123\r\n", "FAKE…TOKEN123", "FAKE TOKEN123", " FAKETOKEN123"):
+            with self.subTest(token=token):
+                opened, out = [], io.StringIO()
+                with mock.patch.dict(os.environ, {"GH_TOKEN": token, "GITHUB_RUN_ID": "5"}), \
+                        mock.patch.object(sc, "_open", side_effect=lambda req, *a, **k: opened.append(req)), \
+                        contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+                    code = sc.main(["--run-id", "1", "--api-root", "http://127.0.0.1:9"])
+                self.assertEqual((code, opened), (2, []))
+                self.assertNotIn("TOKEN123", out.getvalue())
+
+    def test_h2_a_redirected_write_is_its_own_status_and_a_read_still_follows(self):
+        # urllib re-sent a POST that got a 301 as a GET, and the GET's 200 was
+        # taken as the create's. Real urllib against a loopback server.
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self):
+                seen.append((self.command, self.path))
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                if not self.path.startswith("/moved"):
+                    self.send_response(301)
+                    self.send_header("Location", "/moved" + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"[]"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _answer
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        api = sc.GitHub("dummy", api_root=f"http://127.0.0.1:{server.server_port}")
+        for method in ("POST", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                seen.clear()
+                status, _payload = api.call(method, "/repos/o/r/git/refs", {"x": 1} if method != "DELETE" else None)
+                self.assertEqual(status, 301)
+                self.assertEqual(seen, [(method, "/repos/o/r/git/refs")], "the write is not re-sent")
+        seen.clear()
+        self.assertEqual(api.call("GET", "/repos/o/r/pulls"), (200, []))
+        self.assertEqual(seen, [("GET", "/repos/o/r/pulls"), ("GET", "/moved/repos/o/r/pulls")])
+
+    def test_h3_a_created_but_unnumbered_pr_not_found_is_a_cleanup_failure(self):
+        class Unnumbered(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "POST" and path.endswith("/pulls"):
+                    payload = {**payload, "number": "99"}
+                if method == "GET" and "/pulls?" in path:
+                    payload = []
+                return status, payload
+
+        api = Unnumbered()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("created (2xx) but not found", canary.failure)
+        self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+        # A lost create that finds nothing is still not a failure.
+        canary, code = run_probe(FakeApi(lose_response={"pulls": "before"}))
+        self.assertFalse(canary.cleanup_failed)
 
 
 class _Response(io.BytesIO):
