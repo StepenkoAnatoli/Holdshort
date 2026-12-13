@@ -2063,6 +2063,7 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
         return real_open(pid, flags)
     if had_open:  # this process only; a Python without pidfd_open keeps none (GPT's sixty-ninth review, F4: the watch
         he.os.pidfd_open = record  # was installed over None, and production would have found a call its Python lacks)
+    out["supervisor_open"] = hasattr(he.os, "pidfd_open")  # what production is given here, which its test checks
     command_kills, keeper_kills = recorded_kills("_signal_command_group"), recorded_kills("_kill_keeper_group")
     keeper_log = os.path.join(d, "keeper-calls.jsonl")  # what production's keeper itself opens, as it opens it
     record_keeper(he, keeper_log)
@@ -4259,6 +4260,9 @@ class GroupIdReuse(unittest.TestCase):
                     self.pidfds_unusable(r["pidfds_unusable"])
                 if supervisor != "as is":  # the supervisor ran without pidfd_open, as its record's API line shows
                     self.assertEqual(r["pidfd_api"]["pidfd_open"], False, r)
+                # production, in the supervisor, was given pidfd_open exactly where its Python has it: the case's watch
+                # of its opens is installed only over a call that exists (GPT's sixty-ninth review, F4)
+                self.assertEqual(r["supervisor_open"], r["pidfd_api"]["pidfd_open"], r)
                 # the command killed its keeper after the supervisor took the keeper's report of it (GPT's sixty-ninth
                 # review, F2): the path this test checks, not the keeper's end before it reported
                 self.assertTrue(r["report_taken"], f"the supervisor did not take the keeper's report of the command "
