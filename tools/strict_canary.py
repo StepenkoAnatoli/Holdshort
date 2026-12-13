@@ -215,7 +215,10 @@ def _decode(raw: bytes):
         return {}
     try:
         return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # RecursionError: a body nested deeper than the parser's limit. It is
+        # not a ValueError, and it escaped run() with no verdict — on a merge
+        # 2xx that meant no PROTECTION REGRESSED report at all.
         return {}
 
 

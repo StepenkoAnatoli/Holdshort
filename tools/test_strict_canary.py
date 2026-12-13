@@ -1848,6 +1848,26 @@ class ReviewRound247cada(unittest.TestCase):
                 self.assertIn("a stale head with a green check must not be left behind", canary.failure)
 
 
+class BreakTestDa022c2(unittest.TestCase):
+    """Break test of #237 at da022c2: contract probes from a fresh reader."""
+
+    def test_h1_a_deeply_nested_body_decodes_as_empty(self):
+        self.assertEqual(sc._decode(b"[" * 100000), {})
+
+    def test_h1_a_merge_2xx_with_a_deeply_nested_body_is_still_a_regression(self):
+        class DeepMergeBody(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    return 200, sc._decode(b"[" * 100000)
+                return super().call(method, path, body)
+
+        canary, code = run_probe(DeepMergeBody())
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+
+
 class _Response(io.BytesIO):
     """Minimal urlopen() result: context manager with .status and .read()."""
 
