@@ -140,12 +140,16 @@ command can run again (if the removal fails too, the message names the file to r
 names the file this run wrote, held open until then: one another process removed meanwhile is said to be gone, and one
 it put at the path is left as it is, and the message says so; a file put at the path between that look and the removal
 is removed too (`node:fs` has no remove-only-if-it-is-this-one, as for the lock below). When the whole line was written
-and could not be cut off, the message says it stands, and the decision or Outcome file is kept with it. When the path no
-longer names the file appended to (another process removed or replaced it meanwhile), what stands there is left as it is,
-and the message says so. An append that succeeds is checked once its line is written, before the file is closed: if the
-path no longer leads to that file (a link to it still does), or that cannot be read, the command refuses (exit 4), and
-the line stands in the file it was written to, which is left as it is. The check is made once; a change after it comes after the record,
-as any later change to the trace does. When the file could not be restored, read back or closed, or was read back and its path
+and could not be cut off, the message says the file held it when it was read back, and that the decision or Outcome
+file, kept for that line, was at its path when it was looked at, and asks for both to be checked: another process may
+cut the line off after the read-back, and the run cannot tell. When the path did not name the file appended to when it
+was looked at (another process removed or replaced it meanwhile), what stood there is left as it is, and the message
+says what the look showed: for a file this run created, that the entry at its path was not that file (a link put there
+may lead to it); for one it read, that the path did not lead to it. An append that succeeds is checked once its line is
+written, before the file is closed: if the path did not lead to that file when it was looked at (a link to it still
+does), or that cannot be read, the command refuses (exit 4), and the message says so; the line was written to that file,
+which is left as it is. The check is made once; a change after it comes after the record, as any later change to the
+trace does. When the file could not be restored, read back or closed, or was read back and its path
 could not then be looked at, the message says so. In
 each of these cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
 all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. Whatever the
@@ -184,8 +188,9 @@ the file this run wrote still has a name: one it still has, or a count that cann
 to be checked, as another process may have given it a second name first (a decision file in `decisions/`, without its
 ledger line). A path that named the file when looked at again, whose count then read is 0, is said to disagree with it,
 and is left to be checked. An entry at the path that is not the file this run wrote (a link put there may lead to it
-under a second name) is not taken for that file: after a whole ledger line that could not be cut, the line is said to
-stand without the file this run wrote only where that file has no name left. The same look decides a write that succeeded: a decision or
+under a second name) is not taken for that file: after a whole ledger line that could not be cut, the line this run
+wrote is said to be without the file this run wrote only where that file has no name left. The same look decides a
+write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before
@@ -196,11 +201,13 @@ put there is left as it is, and the message says the stats were not replaced by 
 were: another process may have renamed this run's copy over them) and asks for both to be checked. A rename that reports a failure may have taken effect all
 the same, even when the copy stands at its own path again (another process may have moved it back from the stats'
 path), so after every failed rename the stats are looked at through the copy's descriptor, and the message says what
-that look shows: the copy this run wrote, another file, nothing, or a look that failed. It does not say which process put
+that look shows: the copy this run wrote, another entry, nothing, or a look that failed. An entry at the stats' path, or
+at the copy's, that is not the copy (a link put there may lead to it under a second name) is said not to be the copy
+when it was looked at, not taken for it. It does not say which process put
 it there, and the stats are never said to be as they were (exit 4 in each case). A copy that is not this run's at its own
 path, or cannot be looked at, is left as it is, the message says what both looks found, and both are left to be checked.
 A copy that still stands at its own path is removed, as before, and the stats are left to be checked. On either branch,
-when the stats are not the copy this run wrote, the message says that whether the rename took effect is not known. A file put at the copy's path between that look and the
+when the entry at the stats' path was not found to be the copy this run wrote, the message says that whether the rename took effect is not known. A file put at the copy's path between that look and the
 rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
 is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
 do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot

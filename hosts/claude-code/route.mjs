@@ -1224,15 +1224,18 @@ function ledgerLine(policy, rec) {
 // were taken for the same file, and a file another process put at the path was removed or cut). A file is created, by
 // an exclusive create ('ax+'), only when the run read none, and is then this run's new one; one the run read is opened
 // without creating one, so a link that leads nowhere fails the append rather than start a ledger where it points (third
-// break test: H1). The error's left says what the append left: 'restored'; 'whole', the file as it was with the whole
-// line after it, a line that stands (second break test: H8); 'replaced', the path no longer names the file appended to,
-// and what stands there is left as it is; 'unknown', the file could not be read back, or closed after the line was
-// written; 'unchecked', it was read back, but whether its path still names it could not be looked at (seventh break
-// test of #193: H3); or 'uncertain', anything else: it may end with part of the line, which readLedger and readUsage
-// refuse rather than append to (H7). What comes before the append (its folder, the file's open and read) fails the same way,
-// exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is what the run read before it built the
-// line (its bytes and the file they were read from, or null when none stood): the file opened must still be that, or
-// nothing is appended (fourth break test: H1)
+// break test: H1). The error's left says what the append left: 'restored'; 'whole', the file read back as it was with the
+// whole line after it (second break test: H8), said as what the read-back showed, and to be checked, as another process
+// may cut the line off after it (GPT review of #193, round 32: R32-1; before, the line was said to stand, and no check
+// was asked); 'replaced', the path did not name the file appended to when it was looked at (its entry, for a file this
+// run created, which a link put there may lead from to that file; otherwise the file it leads to), and what stood there
+// is left as it is, said as what the look showed (round 32: R32-1 and R32-2's class); 'unknown', the file could not be
+// read back, or closed after the line was written; 'unchecked', it was read back, but whether its path still names it
+// could not be looked at (seventh break test of #193: H3); or 'uncertain', anything else: it may end with part of the
+// line, which readLedger and readUsage refuse rather than append to (H7). What comes before the append (its folder, the
+// file's open and read) fails the same way, exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is
+// what the run read before it built the line (its bytes and the file they were read from, or null when none stood): the
+// file opened must still be that, or nothing is appended (fourth break test: H1)
 function appendWhole(path, text, read) {
   const name = basename(path);
   let fd = null;
@@ -1288,8 +1291,13 @@ function appendWhole(path, text, read) {
     shut(fd);
     const why = {
       restored: '',
-      whole: '; the whole line was written and could not be cut off, so it stands',
-      replaced: `; ${name} is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`,
+      whole: `; the whole line was written and could not be cut off, and ${name} held it when it was read back: check it before the next run`,
+      // what the look at the path showed, when it was made: its entry for a file this run created, which a link put
+      // there may lead to; otherwise the file it leads to (GPT review of #193, round 32: R32-1 and R32-2's class; before,
+      // the path was said no longer to be the file this run appended to)
+      replaced: created
+        ? `; the entry at the path of ${name} was not the file this run appended to when it was looked at (another process put it there meanwhile), and was left as it is: check it before the next run`
+        : `; the path of ${name} did not lead to the file this run appended to when it was looked at (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`,
       unknown: `; ${name} could not be read back, so what it holds is not known: check it before the next run`,
       unchecked: `; whether ${name} is still the file this run appended to could not be checked, so what it holds is not known: check it before the next run`,
       uncertain: `; ${name} could not be restored to what it held and may end with part or all of the line: check it before the next run`
@@ -1313,10 +1321,10 @@ function appendWhole(path, text, read) {
     // file, and a close that reports a deferred write error leaves what it holds unknown
     throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'}); the line was written, but ${name} could not be closed, so what it holds is not known: check it before the next run`), { left: 'unknown' });
   }
-  // the line stands in the file it was written to, which is left as it is, and so is what stands at the path; the
-  // decision or Outcome file is kept for the lead (writeRecorded)
+  // the line was written to the file it was appended to, which is left as it is, and so is what stood at the path when
+  // it was looked at; the decision or Outcome file is kept for the lead (writeRecorded)
   if (unread !== null) throw Object.assign(new RouterError(4, `the line was appended to ${name}, but whether ${name} is still the file this run appended to could not be read (${unread?.code ?? 'error'}): check it before the next run`), { left: 'unknown' });
-  if (at !== true) throw Object.assign(new RouterError(4, `the line was appended to ${name}, but ${name} is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`), { left: 'replaced' });
+  if (at !== true) throw Object.assign(new RouterError(4, `the line was appended to ${name}, but the path of ${name} did not lead to the file this run appended to when it was looked at (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`), { left: 'replaced' });
 }
 function shut(fd) {
   try { closeSync(fd); } catch { /* the descriptor is released either way */ }
@@ -1477,8 +1485,8 @@ function undoAppend(fd, path, created, original, line) {
   }
   try {
     const at = names(path, fd, created);
-    // the path no longer names this file: what stands there is another's, left as it is. A new file whose path names
-    // nothing now is absent, as it was
+    // the path did not name this file when it was looked at: what stood there is another's, left as it is. A new file
+    // whose path named nothing then is absent, as it was
     if (at !== true) return created && at === null ? 'restored' : 'replaced';
     if (cur.equals(base)) {
       if (!created) return 'restored';
@@ -1614,14 +1622,16 @@ function writeNew(name, path, text, unchanged, check = KEEP_FILE) {
 // put there between that look and the rename or the removal is renamed or removed too (the lock's limit). A rename that
 // reports a failure may have taken effect all the same, so after every failed rename the stats are looked at through the
 // copy's descriptor before the message speaks of them, and the message says what that look shows: the copy this run
-// wrote, another file, nothing, or a look that failed. They are never said to be as they were (seventh break test of
+// wrote, another entry, nothing, or a look that failed. They are never said to be as they were (seventh break test of
 // #193: R23-2; GPT review of #193, round 24: R24-2, and round 25: R25-1; before, a copy found at its own path again was
 // taken to show the rename had not taken effect, though another process could have moved it back from the stats' path).
 // A copy that no longer stands at its own path is left as it is; one that does is removed, as before. A path found empty
 // is said to be gone only when the copy has no name left (missing: R24-1), and a copy removed from its own path to be
 // removed again only then too (removed: R28-1); a copy whose removal fails otherwise is looked at again, and named for
 // removal only where it was still this run's at its path, with no other name (unremoved: R29-1), and then for the lead
-// to remove only on finding it so again (IF_OURS; GPT review of #193, round 31: R31-1)
+// to remove only on finding it so again (IF_OURS; GPT review of #193, round 31: R31-1). The entry at the stats' path, or
+// at the copy's, is said to be or not to be the copy when it was looked at: one that is not may lead to it (a link put
+// there), and is not taken for it (GPT review of #193, round 32: R32-2; before, the path was said not to be the copy)
 function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
@@ -1643,7 +1653,7 @@ function replaceWhole(path, text) {
       const m = missing(copy, held, 'when it was looked at');
       return m.gone ? m.text : `${m.text}, so it is left as it is`;
     }
-    return at ? null : `${copy} is not the copy this run wrote (another process replaced it meanwhile), so it is left as it is`;
+    return at ? null : `the entry at the path of ${copy} was not the copy this run wrote when it was looked at (another process put it there meanwhile), so it is left as it is`;
   };
   try {
     const before = notOurs();
@@ -1662,9 +1672,9 @@ function replaceWhole(path, text) {
       let into;
       let unseen = null;
       try { into = entryIs(path, held); } catch (r) { unseen = r; }
-      const seen = unseen !== null ? `whether ${name} is the copy this run wrote could not be checked (${unseen?.code ?? 'error'})`
-        : into === true ? `${name} is the copy this run wrote`
-          : into === false ? `${name} is not the copy this run wrote` : `${name} was absent when it was looked at`;
+      const seen = unseen !== null ? `whether the entry at the path of ${name} was the copy this run wrote could not be checked (${unseen?.code ?? 'error'})`
+        : into === true ? `the entry at the path of ${name} was the copy this run wrote when it was looked at`
+          : into === false ? `the entry at the path of ${name} was not the copy this run wrote when it was looked at` : `${name} was absent when it was looked at`;
       // what the looks show of the rename, said the same way on every branch: "but" only where the stats were found to be
       // the copy this run wrote; otherwise whether the rename took effect is not known (GPT review of #193, round 27:
       // R27-2; before, the branch that removes the copy did not say so)
@@ -1713,19 +1723,21 @@ function replaceWhole(path, text) {
 // removal only where it was still this run's there, with no other name (unremoved; GPT review of #193, round 29: R29-1),
 // and then for the lead to remove only on finding it so again (IF_OURS; round 31: R31-1). The file is removed only
 // when the ledger was read back as it was (GPT review of #193, round 9: a whole line that could not be cut off left a
-// record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
-// is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
-// who removes it only if its path still names the file this run wrote, with no other name, and no whole line of the
-// ledger records it, and otherwise checks it (IF_OURS: R31-1's class; before, the look made by this run was taken to
-// hold, and a second name was not spoken of). Whatever the append left, the file is looked at first:
-// one another process removed is said to be gone, one it put at the path is left as it is and not named for removal, and
+// record whose file was removed, or which the lead was told to remove). When the ledger held the whole line when it was
+// read back, the file is kept for that line, and both are to be checked: the message says what the read-back and the
+// look at the file's path showed, not that the record stands, as another process may cut the line off after the
+// read-back (GPT review of #193, round 32: R32-1). When the ledger could not be restored or read back, the file is kept
+// for the lead, who removes it only if its path still names the file this run wrote, with no other name, and no whole
+// line of the ledger records it, and otherwise checks it (IF_OURS: R31-1's class; before, the look made by this run was
+// taken to hold, and a second name was not spoken of). Whatever the append left, the file is looked at first: one
+// another process removed is said to be gone, one it put at the path is left as it is and not named for removal, and
 // one whose path cannot be looked at is left, to be checked (sixth break test of #193: H2). A file this run removed is
 // said to be removed again only when it then has no name left; one another process gave a second name meanwhile still
 // has a directory entry, to be checked (removed; GPT review of #193, round 28: R28-1). One whose path another process
 // put another file at is said to still have a directory entry, to be checked, where its link count shows one or cannot
 // be read: it may stand under another name without its line (stillNamed; GPT review of #193, round 30: R30-1). The entry
-// at its path is then said not to be the file this run wrote, which it may lead to (a link), and a whole line is said to
-// stand without that file only where the file has no name left (GPT review of #193, round 31: R31-2)
+// at its path is then said not to be the file this run wrote, which it may lead to (a link), and the whole line this run
+// wrote is said to be without that file only where the file has no name left (GPT review of #193, round 31: R31-2)
 function writeRecorded(name, path, text, traceDir, line, read) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1752,17 +1764,22 @@ function writeRecorded(name, path, text, traceDir, line, read) {
     if (at === null) {
       const m = missing(name, held, 'when it was looked at');
       throw new RouterError(4, m.gone
-        ? `${failed}; ${m.text}${restored ? ', so nothing is recorded' : whole ? ', so the line stands without it' : ''}`
-        : `${failed}; ${m.text}, so it is left as it is${restored ? ' and nothing is recorded' : whole ? ', and the line stands' : ''}: check it before the next run`);
+        ? `${failed}; ${m.text}${restored ? ', so nothing is recorded' : whole ? ', so the line this run wrote is without it' : ''}`
+        : `${failed}; ${m.text}, so it is left as it is${restored ? ' and nothing is recorded' : ''}: check it before the next run`);
     }
     if (at === false) {
       // the file this run wrote may still have a name elsewhere, without its line: the link count says (stillNamed: R30-1)
       const s = stillNamed(held);
-      // the entry at the path is not the file it may lead to (a link put there): the line is said to stand without the file
-      // this run wrote only where that file has no name left (GPT review of #193, round 31: R31-2)
-      throw new RouterError(4, `${failed}; the entry at the path of ${name} was not the file this run wrote when it was looked at (another process put it there meanwhile), so it is left as it is${restored ? ' and nothing is recorded' : whole ? `, and the line stands${s.kind === 'replaced' ? ' without the file this run wrote' : ''}` : ''}${s.text}${s.kind === 'replaced' ? '' : ': check it before the next run'}`);
+      // the entry at the path is not the file it may lead to (a link put there): the line this run wrote is said to be
+      // without the file this run wrote only where that file has no name left (GPT review of #193, round 31: R31-2), and
+      // what the read-back showed of the line is said once, in failed (round 32: R32-1)
+      throw new RouterError(4, `${failed}; the entry at the path of ${name} was not the file this run wrote when it was looked at (another process put it there meanwhile), so it is left as it is${restored ? ' and nothing is recorded' : whole && s.kind === 'replaced' ? ', and the file this run wrote had no name left when its link count was then read, so the line this run wrote is without it' : ''}${s.text}${s.kind === 'replaced' ? '' : ': check it before the next run'}`);
     }
-    if (whole) throw new RouterError(4, `${failed}; ${name} is kept with it`);
+    // the ledger held the whole line when it was read back, and the path named the file when it was looked at: both are
+    // said as what they showed then, and the file is kept for that line, to be checked with it (GPT review of #193, round
+    // 32: R32-1; before, the line was said to stand and the file to be kept with it, with no check, though another process
+    // could cut the line off after the read-back)
+    if (whole) throw new RouterError(4, `${failed}; ${name} is kept for that line, and its path named the file this run wrote when it was looked at: check it before the next run`);
     if (!restored) throw new RouterError(4, `${failed}; ${name} is kept: ${IF_OURS} remove it only if no whole line of ledger.jsonl records it; otherwise check it before the next run`);
     try {
       unlinkSync(path);
