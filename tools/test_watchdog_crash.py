@@ -1671,13 +1671,22 @@ if case in RECORDED_CASES:
 # _kill_keeper_group), made by production on its own target, and what they expect comes from the record of the calls it
 # made (GPT's sixty-seventh review: kill_path() made that kill on a stand-in first, which a policy keyed on its argv
 # refused while production's kill could be made, and the case then ended before production ran). Only a Python
-# without both calls ends them here, before production runs: an identified unmet prerequisite, reported as the reason
-# and as data (the call, no errno), which their tests skip on, or fail on with HOLDSHORT_REQUIRE_SECCOMP=1
-if he.LINUX and case in ("alive", "member-after-reap", "keeper-killed"):
+# without a call the case's own process makes ends them here, before production runs: an identified unmet
+# prerequisite, reported as the reason and as data (the call, no errno), which their tests skip on, or fail on with
+# HOLDSHORT_REQUIRE_SECCOMP=1. R6's cases open a pidfd of their command, as the keeper does, and production signals
+# through it: both calls. R9's supervisor opens no pidfd: it is given the keeper's, and signals through them, so it
+# needs pidfd_send_signal alone (GPT's sixty-ninth review, F4: a supervisor without pidfd_open ended R9 here, though
+# its keeper, a process of its own, opens and sends both pidfds, and production then kills through them)
+if he.LINUX and case in ("alive", "member-after-reap"):
     if not (hasattr(os, "pidfd_open") and hasattr(he.signal, "pidfd_send_signal")):
         out["pidfds_unusable"], out["pidfds_refused"] = "this Python has no pidfds", {"call": "python", "errno": None}
         print(json.dumps(out))
         sys.exit(0)
+if he.LINUX and case == "keeper-killed" and not hasattr(he.signal, "pidfd_send_signal"):
+    out["pidfds_unusable"] = "this Python has no pidfd_send_signal"
+    out["pidfds_refused"] = {"call": "python", "errno": None}
+    print(json.dumps(out))
+    sys.exit(0)
 if case in ("exit", "timeout"):
     he._become_subreaper()
     proc = subprocess.Popen([sys.executable, tree, d, "detach-setsid"], start_new_session=True,
@@ -1835,7 +1844,8 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
         if pid != os.getpid():
             raise OSError(errno.EPERM, "the supervisor must not open a pidfd by pid but for itself")
         return real_open(pid, flags)
-    he.os.pidfd_open = record  # this process only
+    if had_open:  # this process only; a Python without pidfd_open keeps none (GPT's sixty-ninth review, F4: the watch
+        he.os.pidfd_open = record  # was installed over None, and production would have found a call its Python lacks)
     command_kills, keeper_kills = recorded_kills("_signal_command_group"), recorded_kills("_kill_keeper_group")
     keeper_log = os.path.join(d, "keeper-calls.jsonl")  # what production's keeper itself opens, as it opens it
     record_keeper(he, keeper_log)
@@ -1854,8 +1864,6 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
     time.sleep(0.5)
     if had_open:  # this process's own pidfd_open again (recorded), as before the run
         he.os.pidfd_open = real_open
-    else:
-        del he.os.pidfd_open
     out["opened_by_pid"] = [pid for pid in opened if pid != os.getpid()]
     out["keeper_fd_used"] = [k["fd"] is not None for k in keeper_kills]
     out["command_kills"], out["keeper_kills"] = command_kills, keeper_kills  # what its test reads
@@ -3606,6 +3614,10 @@ def keeper_kill_expected(kill: dict, old: bool = False, held: bool = False) -> s
 # sixty-seventh review: such probes were of other processes than production's targets); the test reads what each
 # call of the case's met from this record. Each record is a JSON line in LOG, a file of the runner's that the case can
 # write, in its namespace too.
+# R9's rows without the supervisor's pidfd_open: run in the supervisor's own case process before the case program (a
+# prelude, as STAND_IN is); the keeper, started by production as a process of its own, keeps the call (F4 of GPT's
+# sixty-ninth review)
+R9_NO_OPEN = "import os\nif hasattr(os, 'pidfd_open'):\n    del os.pidfd_open\n"
 STAND_IN = """import errno, json, os, signal, sys
 def by_subprocess(frame):  # as made_by_subprocess: an open the subprocess module makes itself is not the case's
     while frame is not None and frame.f_globals.get('__name__') == '__main__':
@@ -3968,11 +3980,19 @@ class GroupIdReuse(unittest.TestCase):
         self.assertFalse(r["setsid_alive"], r)
 
     def test_r9_the_supervisor_kills_only_through_the_pidfd_the_keeper_sent(self):
-        for old in ((False, True) if LINUX else (False,)):
-            with self.subTest(old_kernel=old):
-                r = self.case("keeper-killed", old)
-                if r.get("pidfds_unusable"):  # this Python has no pidfds
+        # in each kernel's rows (Linux), R9 runs twice: with the supervisor's Python as it is, and without its pidfd_open
+        # (R9_NO_OPEN, in the supervisor's own process only; its keeper, a process of its own, keeps it). The supervisor
+        # opens no pidfd and kills through the keeper's, so the second row runs as the first (GPT's sixty-ninth review,
+        # F4: it ended R9 before production ran, as an unmet prerequisite)
+        rows = ([(old, supervisor) for old in (False, True) for supervisor in ("as is", "without pidfd_open")] if LINUX
+                else [(False, "as is")])
+        for old, supervisor in rows:
+            with self.subTest(old_kernel=old, supervisor=supervisor):
+                r = self.case("keeper-killed", old, prelude=R9_NO_OPEN if supervisor != "as is" else "")
+                if r.get("pidfds_unusable"):  # this Python has no pidfd_send_signal
                     self.pidfds_unusable(r["pidfds_unusable"])
+                if supervisor != "as is":  # the supervisor ran without pidfd_open, as its record's API line shows
+                    self.assertEqual(r["pidfd_api"]["pidfd_open"], False, r)
                 self.assertEqual(r["opened_by_pid"], [], f"the supervisor opened a pidfd by pid for another process: {r}")
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
@@ -4008,7 +4028,8 @@ class GroupIdReuse(unittest.TestCase):
                     # was refused (above): nothing is sent, and the reason says so; an identified unmet prerequisite
                     self.assertIn("nothing was signalled", r["error"], r)
                     self.assertTrue(r["command_alive"], r)
-                    self.pidfds_unusable(f"the keeper's pidfd_open of the command was refused here: {answered(opened)}")
+                    self.pidfds_unusable("the keeper's Python has no pidfd_open" if opened == "missing" else
+                                         f"the keeper's pidfd_open of the command was refused here: {answered(opened)}")
                 self.assertIn(kind, ("sent", "command"), r)  # the command ran: any other answer fails
                 if kind == "sent":
                     self.assertIn("SIGKILL was sent to the command's process group", r["error"])
@@ -5491,11 +5512,14 @@ class GroupIdReuse(unittest.TestCase):
         (pidfds_refused), its reason starts with the words for it written here (F3 of the sixty-third review), and
         nothing reaches the stand-in; opened, production's own kill reaches it once, SIGKILL with the group flag
         (without it on the older kernel's stand-in, which answers the flag first), and R6 skips with that refusal in
-        words written here. In R9's, the case opens no pidfd but of itself, and what its keeper opened is read from the
-        keeper's own record (KEEPER_RECORDED; F1 of the sixty-eighth review). Where the keeper opened the command's
-        pidfd, production's kill of the command through it reaches the stand-in so, first; every call that reaches it
-        is also in the case's own record of its calls (PIDFD_RECORD), in the same order with the same answers. Where the
-        keeper's own open of the command was refused, nothing reaches the stand-in, and R9 skips with that refusal.
+        words written here. R9 asks its case twice in each kernel's rows: with its supervisor as it is, and without its
+        pidfd_open (R9's own prelude, run before the stand-in; GPT's sixty-ninth review, F4), and both run production.
+        In R9's, the case opens no pidfd but of itself (none at all without pidfd_open), and what its keeper opened is
+        read from the keeper's own record (F1 of the sixty-eighth review). Where the keeper opened the command's pidfd,
+        production's kill of the command through it reaches the stand-in so, first; every call that reaches it is also
+        in the case's own record of its calls (PIDFD_RECORD), in the same order with the same answers. Where the
+        keeper's own open of the command was refused, or its Python has no pidfd_open, nothing reaches the stand-in, and
+        R9 skips with that.
         Where a case's own /proc is not its PID view, as the case itself reports ("pid-view", at its first read of a pid
         there, which every R6 and R9 case that runs production makes; B2's cases mount their own), case() ends the
         driven test there (own_pid_view), and nothing that case met can be read: each case asked is then its
@@ -5523,13 +5547,14 @@ class GroupIdReuse(unittest.TestCase):
                     test = type(self)(name)
                     result, calls, handled = DrivenRows(test), [], []
 
-                    def case(case_name, old_kernel=False, prefix=(), real_case=test.case, calls=calls, err=err,
-                             driven=test):
+                    def case(case_name, old_kernel=False, prefix=(), prelude="", real_case=test.case, calls=calls,
+                             err=err, driven=test):
                         log = self.dir / f"standin-{next(serial)}.log"
-                        asked = {"case": case_name, "old_kernel": old_kernel}
+                        asked = {"case": case_name, "old_kernel": old_kernel, "prelude": prelude}
                         calls.append(asked)
-                        try:
-                            r = real_case(case_name, old_kernel, prefix, prelude=STAND_IN.format(log=str(log), err=err))
+                        try:  # the driven test's own prelude first (R9's without pidfd_open), then the stand-in
+                            r = real_case(case_name, old_kernel, prefix,
+                                          prelude=prelude + STAND_IN.format(log=str(log), err=err))
                         except Exception as end:  # case() ended the driven test here: with the case's own report
                             # that its /proc is not its PID view, if it made one, and the text (any other end, a
                             # timeout or an unreadable output, then fails this test with the driven test's rows)
@@ -5560,11 +5585,17 @@ class GroupIdReuse(unittest.TestCase):
                         if strict:
                             os.environ["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
                         test.run(result)
-                    # the cases each driven test asks, in order, and the row each case's subtest gives: R6 asks both its
-                    # cases in each kernel's rows, each a subtest of its own (GPT's sixty-eighth review, F2); R9 one
-                    cases = ([(c, old) for old in (False, True) for c in ("alive", "member-after-reap")] if name == r6
-                             else [("keeper-killed", old) for old in (False, True)])
-                    params = [({"old_kernel": old, "case": c} if name == r6 else {"old_kernel": old}) for c, old in cases]
+                    # the cases each driven test asks, in order (with whether it gave a prelude of its own), and the row
+                    # each case's subtest gives: R6 asks both its cases in each kernel's rows, each a subtest of its own
+                    # (GPT's sixty-eighth review, F2); R9 its one case twice, with its supervisor as it is and without
+                    # its pidfd_open (its own prelude: GPT's sixty-ninth review, F4)
+                    cases = ([(c, old, False) for old in (False, True) for c in ("alive", "member-after-reap")]
+                             if name == r6 else
+                             [("keeper-killed", old, without) for old in (False, True) for without in (False, True)])
+                    params = [({"old_kernel": old, "case": c} if name == r6 else
+                               {"old_kernel": old, "supervisor": "without pidfd_open" if without else "as is"})
+                              for c, old, without in cases]
+                    asked_as = [(c["case"], c["old_kernel"], bool(c["prelude"])) for c in calls]
                     ended = [c["ended"] for c in calls if "ended" in c]
                     if ended:  # case() ended the driven test: only where the case reported its own /proc not its PID
                         # view, with that report in the text, and then in every case asked, each R6's or R9's (each
@@ -5572,7 +5603,7 @@ class GroupIdReuse(unittest.TestCase):
                         # rows. Nothing that case met can be read: each row is the end case() gave it
                         self.assertEqual((name == b2, len(ended), all(view and view in text for view, text in ended)),
                                          (False, len(calls), True), (err, name, calls, result.rows))
-                        self.assertEqual([(c["case"], c["old_kernel"]) for c in calls], cases, (err, name, strict))
+                        self.assertEqual(asked_as, cases, (err, name, strict))
                         self.assertEqual(result.rows, [(row, "fail" if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1"
                                                         else "skip", c["ended"][1]) for row, c in zip(params, calls)],
                                          (err, name, strict))
@@ -5606,7 +5637,7 @@ class GroupIdReuse(unittest.TestCase):
                             self.assertEqual(c["sequence"], expected, (err, c))
                         self.assertEqual([c["case"] for c in calls], b2_cases, err)
                         continue
-                    self.assertEqual([(c["case"], c["old_kernel"]) for c in calls], cases, (err, name, strict))
+                    self.assertEqual(asked_as, cases, (err, name, strict))
                     reasons = []  # each case's identified reason, as its test must give it
                     for c in calls:  # what this case met, from the record its own process kept (STAND_IN)
                         self.assertEqual(len(c["api"]), 1, (err, name, c))
@@ -5617,7 +5648,7 @@ class GroupIdReuse(unittest.TestCase):
                         refused_kill = (("pidfd_send_signal(SIGKILL) was refused here: " if c["old_kernel"] else
                                          "pidfd_send_signal(SIGKILL) with the group flag was refused here: ")
                                         + os.strerror(number))
-                        if not c["api"][0]:  # this Python has no pidfd_open: the case ends before production runs
+                        if name == r6 and not c["api"][0]:  # no pidfd_open here: R6's case ends before production runs
                             self.assertEqual((c["refused"], c["opens"], c["standin"]),
                                              ({"call": "python", "errno": None}, [], []), (err, name, c))
                             self.assertEqual(c["unusable"], words["python"], (err, name, c))
@@ -5635,17 +5666,24 @@ class GroupIdReuse(unittest.TestCase):
                                                  (err, name, c))
                                 reasons.append(refused_kill)
                         else:  # R9: the case opens no pidfd but of itself (production's own check); what its keeper
-                            # opened is read from the keeper's own record (KEEPER_RECORDED; GPT's sixty-eighth review,
-                            # F1). Where the keeper's open of the command was refused, nothing reaches the stand-in and
-                            # R9 skips with that refusal; else production's kill of the command through the pidfd the
-                            # keeper sent reaches the stand-in first, and all that reaches it is in the case's own
-                            # record too, in order, answered alike
+                            # opened is read from the keeper's own record (GPT's sixty-eighth review, F1). Without
+                            # pidfd_open in the supervisor (R9's own prelude, or this Python's), the case runs all the
+                            # same, and opens none at all (GPT's sixty-ninth review, F4). Where the keeper's open of the
+                            # command was refused, or its Python has no pidfd_open, nothing reaches the stand-in and R9
+                            # skips with that; else production's kill of the command through the pidfd the keeper sent
+                            # reaches the stand-in first, and all that reaches it is in the case's own record too, in
+                            # order, answered alike
                             self.assertEqual([o for o in c["opens"] if not o["self"]], [], (err, name, c))
+                            if c["prelude"]:
+                                self.assertEqual(c["api"][0], False, (err, name, c))
+                            if not c["api"][0]:
+                                self.assertEqual(c["opens"], [], (err, name, c))
                             _, opened = keeper_opened(*c["keeper"])
                             if opened != "ok":
                                 self.assertEqual((c["refused"], c["unusable"], c["standin"]), (None, None, []),
                                                  (err, name, c))
-                                reasons.append(f"the keeper's pidfd_open of the command was refused here: "
+                                reasons.append("the keeper's Python has no pidfd_open" if opened == "missing" else
+                                               f"the keeper's pidfd_open of the command was refused here: "
                                                f"{answered(opened)}")
                             else:
                                 self.assertEqual((c["refused"], c["unusable"], c["standin"][:1]), (None, None, [kill]),
