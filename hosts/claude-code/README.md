@@ -172,15 +172,20 @@ have given it a second name meanwhile (the copy at the stats' path, say), which 
 still have a directory entry, or, if its link count cannot be read, that whether it still exists could not be checked,
 and it is left to be checked before the next run (for the copy, with the stats). A removal that fails for another reason
 (`EPERM`, say) shows only that the file may still stand: its path and its link count are looked at again, and it is named
-for removal (and a decision or Outcome file said to stand without its ledger line) only where it is still this run's at
-its path with no other name. Otherwise the message says what that look found (another file at its path, the path empty
+for removal only where its path named the file this run wrote and the count then read was 1. Each look is said as what
+it showed when it was made: another process may move the file, put another at its path or give it a second name between
+them, or after them, so the lead is told to remove the file only if its path still names the file this run wrote, with
+no other name, and otherwise to check it (and so, after an append whose result is uncertain, for a decision or Outcome
+file that is kept). Otherwise the message says what that look found (another file at its path, the path empty
 and the file with no name left or with one elsewhere, a second name, or a look that could not be made), the file is left
 as it is, and the checks are asked for as above: for the copy, the stats as well. Wherever the path of a file this run
 wrote is found to name another file, before a removal or after one that failed, the descriptor's link count says whether
 the file this run wrote still has a name: one it still has, or a count that cannot be read, is said, and the file is
 to be checked, as another process may have given it a second name first (a decision file in `decisions/`, without its
 ledger line). A path that named the file when looked at again, whose count then read is 0, is said to disagree with it,
-and is left to be checked. The same look decides a write that succeeded: a decision or
+and is left to be checked. An entry at the path that is not the file this run wrote (a link put there may lead to it
+under a second name) is not taken for that file: after a whole ledger line that could not be cut, the line is said to
+stand without the file this run wrote only where that file has no name left. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before

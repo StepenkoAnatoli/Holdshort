@@ -1420,9 +1420,16 @@ function stillNamed(fd) {
 // the path, the link count still says whether the file this run wrote has a name left (stillNamed: GPT review of #193,
 // round 30: R30-1). Where the path named the file when looked at, but the count then read is 0, the two looks disagree
 // (another process removed it between them): neither is taken for the other, and the path is left to be checked (R30-2;
-// before, the file was said to have another directory entry besides its path)
+// before, the file was said to have another directory entry besides its path). Each text says what each look showed,
+// when it was made: the two are not one state, as another process may move the file, put another at its path or give
+// it a second name between them. A path that named the file and a count of 1 read after it are kind own, but the lead
+// is told to remove the file only if its path still names it with no other name, and otherwise to check it (IF_OURS;
+// GPT review of #193, round 31: R31-1; before, the two were taken for one state, the lead was told to remove the file
+// though another could stand at its path by then, and a count above 1 was said to be a name besides its path)
 function unremoved(name, path, fd, code) {
   const failed = `${name} could not be removed (${code})`;
+  const named = 'its path named the file this run wrote when it was looked at';
+  const counted = 'when its link count was then read';
   let at;
   try {
     at = entryIs(path, fd);
@@ -1431,24 +1438,27 @@ function unremoved(name, path, fd, code) {
   }
   if (at === false) {
     const s = stillNamed(fd);
-    return { kind: s.kind, text: `${failed}, and its path no longer names the file this run wrote (another process replaced it meanwhile)${s.text}` };
+    return { kind: s.kind, text: `${failed}, and its path did not name the file this run wrote when it was looked at (another process replaced it meanwhile)${s.text}` };
   }
   let links;
   try {
     links = fstatSync(fd).nlink;
   } catch (e) {
     return { kind: 'unsure', text: at === null
-      ? `${failed}, and its path holds nothing now, and whether it still exists could not be checked (${e?.code ?? 'error'})`
-      : `${failed}, and whether it has another directory entry could not be checked (${e?.code ?? 'error'})` };
+      ? `${failed}, and its path held nothing when it was looked at, and whether the file still exists could not then be checked (${e?.code ?? 'error'})`
+      : `${failed}, and ${named}, and whether the file had another directory entry could not then be checked (${e?.code ?? 'error'})` };
   }
   if (at === null) {
-    return links === 0 ? { kind: 'gone', text: `${failed}, but its path holds nothing now and it has no name left` }
-      : { kind: 'unsure', text: `${failed}, and its path holds nothing now, but it still has a directory entry` };
+    return links === 0 ? { kind: 'gone', text: `${failed}, but its path held nothing when it was looked at, and the file had no name left ${counted}` }
+      : { kind: 'unsure', text: `${failed}, and its path held nothing when it was looked at, but the file had a directory entry ${counted}` };
   }
-  if (links === 0) return { kind: 'unsure', text: `${failed}, and its path named the file this run wrote when it was looked at, but the file had no name left when its link count was then read` };
-  return links === 1 ? { kind: 'own', text: failed }
-    : { kind: 'unsure', text: `${failed}, and it still has another directory entry besides its path` };
+  if (links === 0) return { kind: 'unsure', text: `${failed}, and ${named}, but the file had no name left ${counted}` };
+  return links === 1 ? { kind: 'own', text: `${failed}, and ${named}, and the file had one directory entry ${counted}` }
+    : { kind: 'unsure', text: `${failed}, and ${named}, and the file had more than one directory entry ${counted}` };
 }
+// the condition on which the lead is told to remove a file this run wrote: what the run saw of it holds only when it
+// looked, so the lead looks again before removing (GPT review of #193, round 31: R31-1)
+const IF_OURS = 'if its path still names the file this run wrote, with no other name,';
 function undoAppend(fd, path, created, original, line) {
   const base = original ?? Buffer.alloc(0);
   // the most the file can hold is what it held with the whole line after it: one byte past that is another's
@@ -1493,8 +1503,10 @@ function appendLine(traceDir, line, read) {
 // write or close that fails after the create removes it again. EEXIST (a file already stands there) is thrown as it
 // is, and main refuses to overwrite; any other failure of the create is exit 4 (second break test: H5; before, an
 // unexpected error with exit 1). A removal that fails is named with the write's failure, and the path is looked at again:
-// the lead is told to remove the file only where it is still this run's there, with no other name, and is otherwise told
-// what the look found and asked to check (unremoved; GPT review of #193, round 29: R29-1). The file written is held: a
+// the lead is told to remove the file only where it was still this run's there, with no other name, and is otherwise told
+// what the look found and asked to check (unremoved; GPT review of #193, round 29: R29-1). Even then the lead removes it
+// only on finding it so again, and otherwise checks it (unsure), as the look holds only when it was made (IF_OURS; GPT
+// review of #193, round 31: R31-1). The file written is held: a
 // read-only descriptor on it is returned, opened before the one it was written through is closed, so it holds that
 // file, and its inode number cannot be another's while it is open; one that cannot be opened fails the write (fifth
 // break test of #193: H2), and the caller closes it. After a failure the file is removed only while the path's own
@@ -1583,7 +1595,7 @@ function writeNew(name, path, text, unchanged, check = KEEP_FILE) {
       }
       // looked at again: named for removal only where it is still this run's at its path, with no other name (R29-1)
       const u = unremoved('the part written', path, on, r?.code ?? 'error');
-      if (u.kind === 'own') throw new RouterError(4, `${head}; ${u.text}: remove it, then run the command again`);
+      if (u.kind === 'own') throw new RouterError(4, `${head}; ${u.text}: ${IF_OURS} remove it, then run the command again; otherwise ${check.unsure}`);
       throw new RouterError(4, u.kind === 'gone' ? `${head}; ${u.text}, so ${unchanged}${asked(check.gone)}`
         : `${head}; ${u.text}, so it is left as it is and ${unchanged}${asked(check[u.kind])}`);
     }
@@ -1608,7 +1620,8 @@ function writeNew(name, path, text, unchanged, check = KEEP_FILE) {
 // A copy that no longer stands at its own path is left as it is; one that does is removed, as before. A path found empty
 // is said to be gone only when the copy has no name left (missing: R24-1), and a copy removed from its own path to be
 // removed again only then too (removed: R28-1); a copy whose removal fails otherwise is looked at again, and named for
-// removal only where it is still this run's at its path, with no other name (unremoved: R29-1)
+// removal only where it was still this run's at its path, with no other name (unremoved: R29-1), and then for the lead
+// to remove only on finding it so again (IF_OURS; GPT review of #193, round 31: R31-1)
 function replaceWhole(path, text) {
   const name = basename(path);
   const tmp = `${path}.${process.pid}.tmp`;
@@ -1673,7 +1686,7 @@ function replaceWhole(path, text) {
         if (!['ENOENT', 'ENOTDIR'].includes(r?.code)) {
           // looked at again: named for removal only where it is still this run's at its path, with no other name (R29-1)
           const u = unremoved(copy, tmp, held, r?.code ?? 'error');
-          throw new RouterError(4, u.kind === 'own' ? `${outcome}, and ${u.text}: remove it, and check ${name} before the next run`
+          throw new RouterError(4, u.kind === 'own' ? `${outcome}, and ${u.text}: ${IF_OURS} remove it, and check ${name} before the next run; otherwise check them before the next run`
             : u.kind === 'gone' ? `${outcome}, and ${u.text}: check ${name} before the next run`
               : `${outcome}, and ${u.text}, so it is left as it is: check them before the next run`);
         }
@@ -1696,19 +1709,23 @@ function replaceWhole(path, text) {
 // meanwhile is gone, said so, and one it put at the path is left as it is (fifth break test of #193: H2; before, the
 // path was removed whatever it named, and a file already gone was named as one that stands). Between that check and the
 // removal, a file put at the path is removed too (node:fs has no remove-only-if-it-is-this-one; the lock's limit). A
-// removal that fails is named with the append's failure, and the path is looked at again: the file is said to stand
-// without its line, and named for removal, only where it is still this run's there, with no other name (unremoved; GPT
-// review of #193, round 29: R29-1). The file is removed only
+// removal that fails is named with the append's failure, and the path is looked at again: the file is named for
+// removal only where it was still this run's there, with no other name (unremoved; GPT review of #193, round 29: R29-1),
+// and then for the lead to remove only on finding it so again (IF_OURS; round 31: R31-1). The file is removed only
 // when the ledger was read back as it was (GPT review of #193, round 9: a whole line that could not be cut off left a
 // record whose file was removed, or which the lead was told to remove). When the ledger holds the whole line, the file
 // is kept with it: the record stands. When the ledger could not be restored or read back, the file is kept for the lead,
-// who removes it only if no whole line of the ledger records it. Whatever the append left, the file is looked at first:
+// who removes it only if its path still names the file this run wrote, with no other name, and no whole line of the
+// ledger records it, and otherwise checks it (IF_OURS: R31-1's class; before, the look made by this run was taken to
+// hold, and a second name was not spoken of). Whatever the append left, the file is looked at first:
 // one another process removed is said to be gone, one it put at the path is left as it is and not named for removal, and
 // one whose path cannot be looked at is left, to be checked (sixth break test of #193: H2). A file this run removed is
 // said to be removed again only when it then has no name left; one another process gave a second name meanwhile still
 // has a directory entry, to be checked (removed; GPT review of #193, round 28: R28-1). One whose path another process
 // put another file at is said to still have a directory entry, to be checked, where its link count shows one or cannot
-// be read: it may stand under another name without its line (stillNamed; GPT review of #193, round 30: R30-1)
+// be read: it may stand under another name without its line (stillNamed; GPT review of #193, round 30: R30-1). The entry
+// at its path is then said not to be the file this run wrote, which it may lead to (a link), and a whole line is said to
+// stand without that file only where the file has no name left (GPT review of #193, round 31: R31-2)
 function writeRecorded(name, path, text, traceDir, line, read) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -1741,10 +1758,12 @@ function writeRecorded(name, path, text, traceDir, line, read) {
     if (at === false) {
       // the file this run wrote may still have a name elsewhere, without its line: the link count says (stillNamed: R30-1)
       const s = stillNamed(held);
-      throw new RouterError(4, `${failed}; ${name} is not the file this run wrote (another process put it there meanwhile), so it is left as it is${restored ? ' and nothing is recorded' : whole ? ', and the line stands without the file this run wrote' : ''}${s.text}${s.kind === 'replaced' ? '' : ': check it before the next run'}`);
+      // the entry at the path is not the file it may lead to (a link put there): the line is said to stand without the file
+      // this run wrote only where that file has no name left (GPT review of #193, round 31: R31-2)
+      throw new RouterError(4, `${failed}; the entry at the path of ${name} was not the file this run wrote when it was looked at (another process put it there meanwhile), so it is left as it is${restored ? ' and nothing is recorded' : whole ? `, and the line stands${s.kind === 'replaced' ? ' without the file this run wrote' : ''}` : ''}${s.text}${s.kind === 'replaced' ? '' : ': check it before the next run'}`);
     }
     if (whole) throw new RouterError(4, `${failed}; ${name} is kept with it`);
-    if (!restored) throw new RouterError(4, `${failed}; ${name} is kept: remove it only if no whole line of ledger.jsonl records it`);
+    if (!restored) throw new RouterError(4, `${failed}; ${name} is kept: ${IF_OURS} remove it only if no whole line of ledger.jsonl records it; otherwise check it before the next run`);
     try {
       unlinkSync(path);
     } catch (r) {
@@ -1755,10 +1774,10 @@ function writeRecorded(name, path, text, traceDir, line, read) {
         const m = missing(name, held, `when it was to be removed (${r.code})`);
         throw new RouterError(4, m.gone ? `${failed}; ${m.text}, so nothing is recorded` : `${failed}; ${m.text}, so it was not removed and nothing is recorded: check it before the next run`);
       }
-      // looked at again: said to stand without its line, and named for removal, only where it is still this run's at its
-      // path, with no other name (R29-1)
+      // looked at again: named for removal, on the lead's own look (IF_OURS: R31-1), only where it was still this run's at
+      // its path, with no other name (R29-1)
       const u = unremoved(name, path, held, r?.code ?? 'error');
-      if (u.kind === 'own') throw new RouterError(4, `${failed}; ${u.text} and stands without its ledger line: remove it, then run the command again`);
+      if (u.kind === 'own') throw new RouterError(4, `${failed}; ${u.text}, so nothing is recorded: ${IF_OURS} remove it, then run the command again; otherwise check it before the next run`);
       throw new RouterError(4, u.kind === 'gone' ? `${failed}; ${u.text}, so nothing is recorded`
         : u.kind === 'replaced' ? `${failed}; ${u.text}, so it is left as it is and nothing is recorded`
           : `${failed}; ${u.text}, so it is left as it is and nothing is recorded: check it before the next run`);
