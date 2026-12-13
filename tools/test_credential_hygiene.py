@@ -48,7 +48,8 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        the check runs elsewhere; only an absolute directory is accepted.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
-read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture).
+read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
+calls made in this process too: setUp points HOME and USERPROFILE at an empty one).
 Fixture token values are piece-assembled so this tracked file never trips
 tools/check_secrets.py itself, and no test ever prints a credential-shaped value.
 """
@@ -62,6 +63,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "check_credential_hygiene.py"
@@ -145,6 +147,17 @@ def run_cli(tmp: Path, env: dict, *args: str):
 
 
 class CredentialHygiene(unittest.TestCase):
+
+    def setUp(self):
+        # Calls made in this process (C1's inspect()) read the home from os.environ: point it
+        # at an empty fixture, so the caller's home never decides a result. Under the hook
+        # that home is the gate's checkout, so a commit staging .secrets/smart-router made
+        # C1 fail closed in place of the check that judges the commit.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patched = mock.patch.dict(os.environ, {"HOME": home.name, "USERPROFILE": home.name})
+        patched.start()
+        self.addCleanup(patched.stop)
 
     # C1 -------------------------------------------------------------------
     def test_c1_non_windows_surface_is_na_and_token_presence_not_guessed(self):
