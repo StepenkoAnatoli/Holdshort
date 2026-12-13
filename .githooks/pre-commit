@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Pre-commit hook: no commit is created unless the full regression gate passes
-# on the content being committed (HEAD + the index git is committing), as the
-# index holds it at the hook's last check: git reads the index again after the
-# hook exits (see "A plain `git commit`" below for what that leaves open).
+# Pre-commit hook: `git commit` creates no commit unless the full regression
+# gate passes on the content being committed (HEAD + the index git is
+# committing), as the index holds it at the hook's last check: git reads the
+# index again after the hook exits (see "A plain `git commit`" below for what
+# that leaves open). Git runs this hook for `git commit` alone, which also ends
+# a merge, cherry-pick or revert that stopped for a conflict (with
+# `git commit` or the command's --continue). A merge git completes on its own,
+# a cherry-pick, revert or rebase step that applies cleanly, and
+# `git rebase --continue` run no pre-commit hook: nothing gates them here, and
+# CI runs the gate on every pull request and every push to main.
 # Fail-closed: a failure to build that content, a gate failure, a change to that
 # content before the hook's last check, a signal, or a failure to clean up after
 # the gate refuses the commit. Besides git and python3 the hook runs only mktemp,

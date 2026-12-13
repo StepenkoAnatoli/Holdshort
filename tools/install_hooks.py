@@ -77,7 +77,8 @@ def main() -> int:
         return 1
 
     print("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
-          "Every commit now runs the full regression gate on this clone.")
+          "Every `git commit` now runs the full regression gate on this clone (a clean merge, "
+          "cherry-pick, revert or rebase step runs no pre-commit hook: CI gates those).")
     return 0
 
 
