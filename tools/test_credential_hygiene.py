@@ -119,7 +119,16 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        escaped where the output is strict UTF-8, not a traceback; a malformed one is refused.
   C37. (GPT review of bfd0080, same class as F1) config_entries() reads git's -z listing: a
        value holding a newline is one entry (it read as more, here a helper no file sets), and
-       a key whose subsection holds `=` is whole; a valueless key is left out, as before.
+       a key whose subsection holds `=` is whole; a valueless key is left out, as before. (GPT
+       review of 51ce402, F1) a record git does not write (a key with no section, an empty
+       key, a file or blob with no name) fails closed, in both listings, and no refusal shows
+       what git printed, as a key or value can hold a credential.
+  C38. (break test of 51ce402) a config file this user may not read is judged as git judges it:
+       a global, XDG or GIT_CONFIG_GLOBAL file the commit links to one is skipped, as git skips
+       it (it was refused); a system file behind a directory this user may not search, and an
+       include of an unreadable file, are refused, as git dies there (the system file was
+       passed), GIT_CONFIG_SYSTEM's and the one git is built with alike. Each compared with
+       git's own outcome; the same files readable are read.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -159,6 +168,19 @@ spec.loader.exec_module(cch)
 
 # Two pieces: the literal in this file is never a full token shape.
 FAKE_PAT = "ghp_" + "A1b2C3d4E5" * 4
+
+
+def apfs_refused(e: OSError) -> bool:
+    """Whether `e` is macOS's refusal of a name that is no UTF-8, which APFS does not take (EILSEQ, "Illegal byte
+    sequence", as macOS CI shows it): the one failure the tests that make such names allow, and then only for a
+    name that is no UTF-8. Anything else, on any system, is raised by the caller."""
+    if sys.platform != "darwin" or e.errno != errno.EILSEQ or e.filename is None:
+        return False
+    try:
+        os.fsencode(e.filename).decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def listing(*entries: tuple[str, str]) -> str:
@@ -1204,13 +1226,15 @@ class CredentialHygiene(unittest.TestCase):
                             self.assertTrue(real.stderr.endswith(b"\n"))
             # and the keys as git prints them: sections and names lowercased, a subsection as written, no value
             keys = tmp / "keys"
-            keys.write_text('[Core]\n\tBare\n[Remote "Up.Stream x"]\n\tURL-2 = a\n[old.Style]\n\tk = multi\\nline\n',
-                            encoding="utf-8")
+            # (break test of 51ce402) and an empty section before a subsection, which git prints as `.Sub Ject.name`
+            keys.write_text('[Core]\n\tBare\n[Remote "Up.Stream x"]\n\tURL-2 = a\n[old.Style]\n\tk = multi\\nline\n'
+                            '[ "Sub Ject"]\n\tname = v\n[.]\n\tn = w\n', encoding="utf-8")
             real = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
                                   env={**os.environ, "GIT_CONFIG_SYSTEM": str(keys), "LC_ALL": "C"},
                                   capture_output=True, timeout=60)
             self.assertEqual(real.returncode, 0, real.stderr)
             self.assertEqual(cch._system_config_listed(real.stdout), str(keys), real.stdout)
+            self.assertIn(b"\0.Sub Ject.name\nv\0", real.stdout)
             var = subprocess.run(["git", "var", "GIT_CONFIG_SYSTEM"], capture_output=True, timeout=60,
                                  env={**os.environ, "GIT_CONFIG_SYSTEM": str(other), "LC_ALL": "C",
                                       "GIT_CONFIG_GLOBAL": os.devnull})
@@ -1409,7 +1433,8 @@ class CredentialHygiene(unittest.TestCase):
                     try:
                         (tree / made).mkdir(parents=True)
                     except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
-                        self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                        if not apfs_refused(e):
+                            raise
                         continue
                     (tree / "b").write_text("not config\n[unclosed\n", encoding="utf-8")
                     got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./é/../../b"})
@@ -1453,6 +1478,9 @@ class CredentialHygiene(unittest.TestCase):
                                            "GIT_CONFIG_SYSTEM": raw})
 
             n = 0
+            # GPT review of 51ce402, F2: the cases where a file is made and git reads it, and those the filesystem
+            # refuses (APFS, a name that is no UTF-8, on macOS only): every case is one or the other
+            qualified, compared, refused = 0, 0, 0
             for value in corpus:
                 n += 1
                 # each case in its own directory, deep enough that a path climbing from it stays in it
@@ -1477,6 +1505,7 @@ class CredentialHygiene(unittest.TestCase):
                                 or not where.startswith(os.fsencode(root) + b"/")):
                             continue
                         made = os.fsencode(cwd) + b"/" if not port.startswith(b"/") else b""
+                        qualified += 1
                         try:
                             for part in parts[:-1]:
                                 made += part + b"/"
@@ -1485,12 +1514,20 @@ class CredentialHygiene(unittest.TestCase):
                             with open(made + parts[-1], "wb") as f:
                                 f.write(b"[c35]\n\tk = v\n")
                         except OSError as e:     # APFS takes no name that is not UTF-8
-                            self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                            if not apfs_refused(e):
+                                raise
+                            refused += 1
                             continue
                         git = git_reads(cwd, raw)
                         self.assertEqual((git.returncode, git.stdout), (0, b"file:" + port + b"\0c35.k\nv\0"),
                                          git.stderr)
                         os.unlink(made + parts[-1])
+                        compared += 1
+            self.assertEqual(compared + refused, qualified, "each case is compared or refused by the filesystem")
+            # 90 cases name a file in their directory, 78 of them in UTF-8, which every filesystem takes
+            self.assertGreaterEqual(compared, 78, "git read the file made, case after case")
+            if sys.platform != "darwin":
+                self.assertEqual(refused, 0, "only APFS refuses a name")
 
 
     # C36 ------------------------------------------------------------------
@@ -1517,7 +1554,8 @@ class CredentialHygiene(unittest.TestCase):
                     try:
                         (tree / name).write_text(body, encoding="utf-8")
                     except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
-                        self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                        if not apfs_refused(e):
+                            raise
                         self.skipTest(f"this filesystem refuses a name that is no UTF-8 ({e})")
                     (tree / ".gitconfig").write_bytes(b"[include]\n\tpath = \xff.cfg\n")
                     done = subprocess.run(
@@ -1548,14 +1586,167 @@ class CredentialHygiene(unittest.TestCase):
                               (f"file:{cfg}", "credential.https://h/a=b.helper", "osxkeychain")])
             self.assertEqual(cch.helper_chain("https://example.com", entries),
                              ["store\nfile:/x\tcredential.helper=manager"])
-            for label, out in (("no NUL at the end", b"file:x\0a.b\nc"), ("an origin with no entry", b"file:x\0"),
-                               ("an entry with no origin", b"file:x\0a.b\nc\0d.e\nf\0\0"),
-                               ("an empty entry", b"file:x\0\0"), ("an origin git does not name", b"files:x\0a.b\nc\0"),
-                               ("an origin with no type", b"x\0a.b\nc\0")):
+            # (break test of 51ce402) every key git prints is read: an empty section before a subsection, from a file
+            # (`[ "Sub"]`) and from a command line (`-c .Sub.k=v`, here GIT_CONFIG_COUNT), and a subsection with a space
+            odd = tmp / "odd-gitconfig"
+            odd.write_text('[ "Sub Ject"]\n\tname = v1\n[.]\n\tn = v2\n[a.B]\n\tc = v3\n', encoding="utf-8")
+            entries = cch.config_entries({**env, "GIT_CONFIG_GLOBAL": str(odd), "GIT_CONFIG_COUNT": "2",
+                                          "GIT_CONFIG_KEY_0": ".Sub.k", "GIT_CONFIG_VALUE_0": "c0",
+                                          "GIT_CONFIG_KEY_1": "Sec.Mi d.Name", "GIT_CONFIG_VALUE_1": "c1"}, tmp)
+            self.assertEqual([(e.origin, e.key, e.value) for e in entries],
+                             [(f"file:{odd}", ".Sub Ject.name", "v1"), (f"file:{odd}", "..n", "v2"),
+                              (f"file:{odd}", "a.b.c", "v3"), ("command line:", ".Sub.k", "c0"),
+                              ("command line:", "sec.Mi d.name", "c1")])
+            # GPT review of 51ce402, F1: each record is one git writes, or the answer fails closed; and a refusal
+            # never shows what git printed, as a config key (`url.<url>.insteadOf`) or value can hold a credential
+            tok = FAKE_PAT.encode()
+            for label, out in (("no NUL at the end", b"file:x\0a.b\n" + tok), ("an origin with no entry", b"file:x\0"),
+                               ("an entry with no origin", b"file:x\0a.b\n" + tok + b"\0d.e\nf\0\0"),
+                               ("an empty entry", b"file:x\0\0"),
+                               ("an origin git does not name", b"files:x\0a.b\n" + tok + b"\0"),
+                               ("an origin with no type", b"x\0a.b\n" + tok + b"\0"),
+                               ("a key with no section", b"file:/tmp/config\0credential\0"),
+                               ("a key with no section, a value", b"file:/tmp/config\0" + tok + b"\nstore\0"),
+                               ("an empty key", b"file:/tmp/config\0\n" + tok + b"\0"),
+                               ("a file with no name", b"file:\0credential.helper\n" + tok + b"\0"),
+                               ("a blob with no name", b"blob:\0credential.helper\n" + tok + b"\0"),
+                               ("a submodule blob with no name", b"submodule-blob:\0a.b\n" + tok + b"\0"),
+                               ("a section git would lowercase", b"file:x\0Credential.helper\n" + tok + b"\0"),
+                               ("a name that is no name", b"file:x\0credential.1helper\n" + tok + b"\0"),
+                               ("a bad record after a good one",
+                                b"file:x\0a.b\nc\0file:x\0url.https://u:" + tok + b"@h/\0"),
+                               ("a key holding a token, no section", b"file:x\0" + tok + b"\0")):
                 with self.subTest(label), mock.patch.object(cch.subprocess, "run",
                                                             return_value=subprocess.CompletedProcess(["git"], 0, out, b"")):
-                    with self.assertRaises(cch.FailClosed):
+                    with self.assertRaises(cch.FailClosed) as said:
                         cch.config_entries(env, tmp)
+                    self.assertNotIn(FAKE_PAT, str(said.exception))
+                    self.assertNotIn("A1b2C3d4E5", str(said.exception))
+                    self.assertIn("git config --list --show-origin -z", str(said.exception))
+                with self.subTest(label, listing="system"):
+                    with self.assertRaises(cch.FailClosed) as said:
+                        cch._system_config_listed(out)
+                    self.assertNotIn("A1b2C3d4E5", str(said.exception))
+            # the origins and keys git writes are read: a command line and standard input name nothing after `:`
+            for label, out, read in (
+                    ("nothing", b"", []),
+                    ("a command line", b"command line:\0a.b\nc\0", [("command line:", "a.b", "c")]),
+                    ("standard input", b"standard input:\0a.b\nc\0", [("standard input:", "a.b", "c")]),
+                    ("a blob", b"blob:HEAD:.gitmodules\0a.b\nc\0", [("blob:HEAD:.gitmodules", "a.b", "c")]),
+                    ("an empty subsection, no value, an old section", b"file:x\0a..b\nc\0file:x\0d.e\0file:x\0f.g.h\ni\0",
+                     [("file:x", "a..b", "c"), ("file:x", "f.g.h", "i")]),
+                    ("a subsection as written", b"file:x\0url.https://H/A=b.c.insteadof\nd\0",
+                     [("file:x", "url.https://H/A=b.c.insteadof", "d")])):
+                with self.subTest(label), mock.patch.object(cch.subprocess, "run",
+                                                            return_value=subprocess.CompletedProcess(["git"], 0, out, b"")):
+                    self.assertEqual([(e.origin, e.key, e.value) for e in cch.config_entries(env, tmp)], read)
+            # the system listing: the entries of one file, or it fails closed, and says only how many
+            for label, out in (("two files", b"file:/a\0a.b\n" + tok + b"\0file:/b\0c.d\ne\0"),
+                               ("a command line", b"command line:\0a.b\n" + tok + b"\0")):
+                with self.subTest(label, listing="system"):
+                    with self.assertRaises(cch.FailClosed) as said:
+                        cch._system_config_listed(out)
+                    self.assertNotIn("A1b2C3d4E5", str(said.exception))
+                    self.assertIn("git config --system --list --show-origin -z", str(said.exception))
+            self.assertEqual(cch._system_config_listed(b"file:/a\0a.b\nc\0file:/a\0d.e\0"), "/a")
+
+    @unittest.skipIf(sys.platform == "win32" or os.geteuid() == 0,
+                     "a file mode binds only a user who is not root, on POSIX")
+    def test_c38_a_config_file_this_user_may_not_read_is_judged_as_git_judges_it(self):
+        """Break test of 51ce402: git reads the global and XDG files with ACCESS_EACCES_OK and skips one this user
+        may not read; it reads the system file, and an include, with no such allowance and dies (config.c
+        do_git_config_sequence(), handle_path_include()). The commit's .gitconfig linked to an unreadable file was
+        refused (exit 2) where git runs, and a relative GIT_CONFIG_SYSTEM the commit leads through a directory
+        this user may not search was passed where every git command dies. Each case is compared with git in a
+        repository holding the same link; then the same files, readable and malformed, are read and refused."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            machine.mkdir()
+            malformed = "[user]\n\tname = x\n[unclosed\n"
+            secret, locked = tmp / "secret.cfg", tmp / "locked"
+            secret.write_text(malformed, encoding="utf-8")
+            locked.mkdir()
+            (locked / "gitconfig").write_text(malformed, encoding="utf-8")
+            cases = (   # what the commit holds where git reads, the environment, the file to make unreadable
+                ("home .gitconfig", {".gitconfig": secret}, {}, secret),
+                ("XDG file", {".config/git/config": secret}, {}, secret),
+                ("GIT_CONFIG_GLOBAL", {"glob.cfg": secret}, {"GIT_CONFIG_GLOBAL": "glob.cfg"}, secret),
+                ("system file", {"sys": locked}, {"GIT_CONFIG_SYSTEM": "sys/gitconfig"}, locked),
+                ("system file named global too", {"sys": locked},
+                 {"GIT_CONFIG_SYSTEM": "sys/gitconfig", "GIT_CONFIG_GLOBAL": "sys/gitconfig"}, locked),
+                ("include", {".gitconfig": f"[include]\n\tpath = {secret}\n"}, {}, secret),
+            )
+            try:
+                for n, (what, holds, extra, refuse) in enumerate(cases):
+                    tree, mirror = tmp / f"tree-{n}", tmp / f"mirror-{n}"
+                    tree.mkdir()
+                    subprocess.run(["git", "init", "-q", str(mirror)], env=env, check=True)
+                    for where in (tree, mirror):
+                        for name, held in holds.items():
+                            (where / name).parent.mkdir(parents=True, exist_ok=True)
+                            if isinstance(held, Path):
+                                os.symlink(held, where / name)
+                            else:
+                                (where / name).write_text(held, encoding="utf-8")
+                    for mode, readable in ((0, False), (0o755 if refuse.is_dir() else 0o644, True)):
+                        refuse.chmod(mode)
+                        with self.subTest(what=what, readable=readable):
+                            done = subprocess.run(
+                                [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                 "--user-checkout", str(checkout), "--committed-tree", str(tree)],
+                                cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **extra})
+                            git = subprocess.run(["git", "-C", str(mirror), "config", "--list"],
+                                                 capture_output=True, text=True, timeout=60,
+                                                 env={**env, **extra, "HOME": str(mirror)})
+                            git_dies = what.startswith("system file") or what == "include"
+                            expected = 0 if not readable and not git_dies else 2
+                            self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+                            self.assertEqual(git.returncode, 0 if expected == 0 else 128, git.stdout + git.stderr)
+                            if expected:
+                                self.assertIn("FAIL-CLOSED", done.stderr)
+                    refuse.chmod(0o755 if refuse.is_dir() else 0o644)
+                # the system file git is built with, standing in as in C33 (only `git config --system` and git var
+                # are given its path): a link from it into the checkout, whose `sys` the commit leads to the
+                # directory this user may not search. git dies there, as on GIT_CONFIG_SYSTEM's file above.
+                home, tree = tmp / "builtin-home", tmp / "tree-builtin"
+                home.mkdir()
+                tree.mkdir()
+                os.symlink(locked, tree / "sys")
+                builtin, as_git = tmp / "etc" / "gitconfig", tmp / "etc-git" / "gitconfig"
+                for link, target in ((builtin, checkout / "sys" / "gitconfig"), (as_git, tree / "sys" / "gitconfig")):
+                    link.parent.mkdir()
+                    os.symlink(target, link)
+                environ = {"PATH": os.environ.get("PATH", ""), "HOME": str(home)}
+                real_run = subprocess.run
+
+                def built_with(args, *more, **kwargs):
+                    if args[1:3] == ["var", "GIT_CONFIG_SYSTEM"] or "--system" in args:
+                        kwargs["env"] = {**kwargs["env"], "GIT_CONFIG_SYSTEM": str(builtin)}
+                    return real_run(args, *more, **kwargs)
+
+                for mode, readable in ((0, False), (0o755, True)):
+                    locked.chmod(mode)
+                    with self.subTest(what="built-in system file", readable=readable):
+                        git = subprocess.run(["git", "-C", str(checkout), "config", "--list"], capture_output=True,
+                                             text=True, timeout=60, env={**environ, "GIT_CONFIG_SYSTEM": str(as_git)})
+                        self.assertEqual(git.returncode, 128, git.stdout + git.stderr)
+                        with mock.patch.dict(os.environ, environ, clear=True), \
+                                mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
+                                mock.patch.object(cch.subprocess, "run", side_effect=built_with), \
+                                self.assertRaises(cch.FailClosed) as refused:
+                            cch.committed_git_config(tree, checkout)
+                        self.assertIn(str(builtin), str(refused.exception))
+                        self.assertIn("cannot be read as git config" if readable else os.strerror(errno.EACCES),
+                                      str(refused.exception))
+            finally:
+                secret.chmod(0o644)
+                locked.chmod(0o755)
 
 
 if __name__ == "__main__":

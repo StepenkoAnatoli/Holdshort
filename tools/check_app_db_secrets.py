@@ -11,7 +11,8 @@ so the next commit is refused while an untriaged token-shaped string sits in
 those stores.
 
 Exit codes (stop-the-line, matching check_secrets.py):
-  0  clean, or every hit is already in the baseline (triaged)
+  0  clean, or every hit is already in the baseline (triaged); never for a hit in a
+     store the commit changes (--committed-tree), which no baseline entry covers
   1  NEW token-shaped hit(s) — refuse the commit; remove the leak source, or
      record the digest in the baseline after triage:
      `--update-baseline --note "<why this one is known/acceptable>"`
@@ -63,7 +64,10 @@ user's checkout):
     explicit FREEBUFF_APP_DB_DIR in any such state (not there, a link that leads
     nowhere, a file, unreadable), a default one where something is there (a file, a
     link that leads nowhere) or the lookup fails. SKIP when no store is left to scan
-    here.
+    here. A hit in a store the commit changes is new whatever the baseline holds: the
+    baseline triages a string at rest in the machine's own store, not one the commit
+    would put in the repository (the credential check keeps its `commit:` findings
+    apart alike), and --update-baseline does not record it.
 
 Matching: stores are binary; each file is decoded latin-1 (1 char == 1 byte,
 lossless) so the audited str patterns from tools/check_secrets.py can be
@@ -392,7 +396,11 @@ def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "use
 
 
 def run_committed(args) -> int:
-    """--committed-tree: scan every store committed_stores() finds, against the baseline."""
+    """--committed-tree: scan every store committed_stores() finds. A store the commit changes is the commit's, and
+    every hit in it is new: a baseline entry triages a string at rest in the machine's own store, never one the
+    commit would put in the repository (as the credential check's `commit:` subjects), so --update-baseline does not
+    record one either. A store the commit does not change is the machine's, read here only because the run on the
+    user's checkout does not read it: against the baseline."""
     tree = args.committed_tree
     checkout = args.user_checkout if args.user_checkout is not None else tree
     if not tree.is_absolute() or not tree.is_dir():
@@ -410,8 +418,8 @@ def run_committed(args) -> int:
         return 0
     baseline = load_baseline(args.baseline)
     new_hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)
-                if d not in baseline]
-    if new_hits and not args.update_baseline:
+                if mine or d not in baseline]
+    if new_hits and (not args.update_baseline or any(mine for _s, mine, *_ in new_hits)):
         print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
               "DO NOT COMMIT until triaged:")
         for store, mine, _root, name, offset, digest in new_hits[:20]:
@@ -420,7 +428,7 @@ def run_committed(args) -> int:
         if len(new_hits) > 20:
             print(f"  ... and {len(new_hits) - 20} more")
         if any(mine for _s, mine, *_ in new_hits):
-            print("  take the store out of the commit")
+            print("  take the store out of the commit (a baseline entry does not cover a store the commit holds)")
         for root in dict.fromkeys(root for _s, mine, root, *_ in new_hits if not mine):
             print("  triage: remove the leak source; if the string is known/acceptable, run")
             print(f"          python tools/check_app_db_secrets.py --db-dir {str(root)!r} --update-baseline "

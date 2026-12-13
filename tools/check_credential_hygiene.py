@@ -406,10 +406,8 @@ def git_config_files(env: dict) -> list[str]:
     file ($XDG_CONFIG_HOME, or <home>/.config, then git/config) and <home>/.gitconfig. Each is the string git
     reads: a trailing slash, or a last `.`, requires a directory there (user_checkout.locate()), where pathlib
     would drop it. A relative one is git's working directory's, the checkout's (committed_git_config())."""
-    files: list[str] = []
-    nosystem = "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])
-    if env.get("GIT_CONFIG_SYSTEM") and not nosystem and git_normalized(env["GIT_CONFIG_SYSTEM"]):
-        files.append(git_normalized(env["GIT_CONFIG_SYSTEM"]))
+    system = git_system_file(env)
+    files: list[str] = [system] if system is not None else []
     if "GIT_CONFIG_GLOBAL" in env:
         if env["GIT_CONFIG_GLOBAL"]:
             files.append(env["GIT_CONFIG_GLOBAL"])
@@ -422,6 +420,15 @@ def git_config_files(env: dict) -> list[str]:
     if home is not None:
         files.append(home + "/.gitconfig")
     return files
+
+
+def git_system_file(env: dict) -> str | None:
+    """The system file GIT_CONFIG_SYSTEM names in `env`, as git reads it (git_config_files() lists it first), or
+    None where it names none git reads: unset or empty, normalized to nothing, or GIT_CONFIG_NOSYSTEM true."""
+    nosystem = "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])
+    if env.get("GIT_CONFIG_SYSTEM") and not nosystem and git_normalized(env["GIT_CONFIG_SYSTEM"]):
+        return git_normalized(env["GIT_CONFIG_SYSTEM"])
+    return None
 
 
 def git_normalized(path: str) -> str:
@@ -566,16 +573,16 @@ def _ask_git(args: list[str], env: dict) -> subprocess.CompletedProcess:
 
 def _system_config_listed(out: bytes) -> str:
     """The file `git config --system --list --show-origin --no-includes -z` names as the origin of every entry it
-    printed (`file:<path>` NUL `<key>` [LF `<value>`] NUL, for each, the key as git prints one: LISTED_KEY).
-    Anything else fails closed."""
-    fields = out.split(b"\0")
-    origins, entries = fields[0:-1:2], fields[1:-1:2]
-    if (fields[-1] or len(origins) != len(entries) or len(set(origins)) != 1
-            or not all(LISTED_KEY.fullmatch(entry.partition(b"\n")[0]) for entry in entries)
-            or not origins[0].startswith(b"file:") or origins[0] == b"file:"):
-        raise FailClosed(f"git config --system --list printed what this check does not recognize: "
-                         f"{decode(out)[:200]!r}")
-    return os.fsdecode(origins[0][len(b"file:"):])
+    printed (`file:<path>` NUL `<key>` [LF `<value>`] NUL, for each, as listed_records() reads them). Anything
+    else fails closed, without showing what git printed."""
+    what = "git config --system --list"
+    records = listed_records(out, what)
+    origins = {origin for origin, _ in records}
+    if len(origins) != 1 or not next(iter(origins)).startswith(b"file:"):
+        raise FailClosed(f"{what} printed {len(records)} entries from {len(origins)} origins, where this check "
+                         "expects entries from one file: what it printed is not shown here, as a config key or "
+                         f"value can hold a credential (run `{what} --show-origin -z` to see it)")
+    return os.fsdecode(records[0][0][len(b"file:"):])
 
 
 def _system_config_var(quiet: dict) -> str:
@@ -621,10 +628,13 @@ def _not_there(path: str) -> bool:
     return False
 
 
-# A key as `git config --list` prints one (config.c get_base_var(), get_value()): the section, lowercased (letters,
-# digits, `-`, and `.` of the old `[section.sub]` form); a subsection, as written (anything but LF and NUL); the
-# name, lowercased, a letter then letters, digits and `-`.
-LISTED_KEY = re.compile(rb"[a-z0-9.-]+(?:\.[^\n\0]*)?\.[a-z][a-z0-9-]*")
+# A key as `git config --list` prints one (config.c get_base_var(), get_extended_base_var(), get_value(), and
+# git_config_parse_key() for a command line's): before its last `.`, something, and the name after it, lowercased, a
+# letter then letters, digits and `-`. What comes before is a section, lowercased (letters, digits, `-`), alone, or
+# a section, perhaps empty, then `.` and anything but LF and NUL: a subsection as written, or the rest of an old
+# `[section.sub]` form, lowercased. git prints an empty section before a subsection (`[ "Sub"]` is `.Sub.<name>`,
+# `-c .Sub.k=v` is `.Sub.k`), and never a key with nothing before its last `.`.
+LISTED_KEY = re.compile(rb"(?:[a-z0-9-]+|[a-z0-9-]*\.[^\n\0]*)\.[a-z][a-z0-9-]*")
 _BUILTIN_SYSTEM: list[str] = []     # the path is fixed when git is built: a path is kept
 # git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno(),
 # exit 128); the name in it as git shows it (git_shown())
@@ -633,6 +643,32 @@ UNREAD_CONFIG = re.compile(rb"fatal: unable to read config file '(.*)': [^\n]*\n
 GIT_MESSAGE_MAX = 4096
 # the origins `git config --show-origin` names (config.c, the same from git 2.34 to now), each then `:`
 CONFIG_ORIGINS = (b"blob", b"file", b"standard input", b"submodule-blob", b"command line")
+# the origins git always names a file or blob for, after the `:` (a command line or standard input has none)
+NAMED_ORIGINS = (b"blob", b"file", b"submodule-blob")
+
+
+def listed_records(out: bytes, what: str) -> list[tuple[bytes, bytes]]:
+    """The records of a `git config --list --show-origin -z` answer, as git writes each (config.c
+    show_config_origin(), show_all_config(), the same from git 2.34 to now): `<type>:<name>` NUL `<key>`
+    [LF `<value>`] NUL, the type one git names (CONFIG_ORIGINS), a name where git always gives one
+    (NAMED_ORIGINS), the key as git prints one (LISTED_KEY). An answer not in that form fails closed, and the
+    refusal names the record by its place, never what is in it: a config key (`url.<url>.insteadOf`) or value
+    can hold a credential, and this message is printed."""
+    fields = out.split(b"\0")
+    origins, entries = fields[0:-1:2], fields[1:-1:2]
+    if fields[-1] or len(origins) != len(entries):
+        raise FailClosed(f"{what} printed an answer that does not end as git ends one (an origin, NUL, an entry, "
+                         f"NUL, for each): it is not shown here, as a config key or value can hold a credential "
+                         f"(run `{what} --show-origin -z` to see it)")
+    for place, (origin, entry) in enumerate(zip(origins, entries), 1):
+        kind, colon, name = origin.partition(b":")
+        if not colon or kind not in CONFIG_ORIGINS or (kind in NAMED_ORIGINS and not name) \
+                or not LISTED_KEY.fullmatch(entry.partition(b"\n")[0]):
+            raise FailClosed(f"{what} printed {len(origins)} entries, and entry {place} is not one as git writes "
+                             "it (`<origin>:<name>` NUL `<key>` [LF `<value>`] NUL, the origin one git names, the "
+                             "key a section, `.`, a name): it is not shown here, as a config key or value can "
+                             f"hold a credential (run `{what} --show-origin -z` to see it)")
+    return list(zip(origins, entries))
 
 
 def repository_path(checkout: Path, env: dict, option: str) -> str:
@@ -673,7 +709,7 @@ def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]
     (`<origin>` NUL `<key>` [LF `<value>`] NUL), each as it is: without -z a value holding a
     newline reads as more entries, and a key whose subsection holds `=` is cut there. A key
     with no value (`[credential] helper`, no `=`) is no value and is left out, as before.
-    An answer that is not in that form, or names an origin git does not name, fails closed."""
+    An answer that is not in that form fails closed (listed_records())."""
     where = ["-C", str(checkout)] if checkout is not None else []
     try:
         proc = subprocess.run(["git", *where, "config", "--list", "--show-origin", "-z"], env=env,
@@ -683,14 +719,8 @@ def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]
     if proc.returncode != 0:
         raise FailClosed(f"git config --list failed (exit {proc.returncode}): "
                          f"{decode(proc.stderr)[:200]}")
-    fields = proc.stdout.split(b"\0")
-    origins, entries = fields[0:-1:2], fields[1:-1:2]
-    if fields[-1] or len(origins) != len(entries) or not all(entries) or not all(
-            o.partition(b":")[1] and o.partition(b":")[0] in CONFIG_ORIGINS for o in origins):
-        raise FailClosed(f"git config --list -z printed what this check does not recognize: "
-                         f"{proc.stdout[:200]!r}")
     out: list[ConfigEntry] = []
-    for origin, entry in zip(origins, entries):
+    for origin, entry in listed_records(proc.stdout, "git config --list"):
         key, newline, value = entry.partition(b"\n")
         if newline:
             out.append(ConfigEntry(decode(origin), decode(key), decode(value)))
@@ -1013,6 +1043,23 @@ def include_target(value: str, including: str, home: str | None) -> str | None:
     return including[:cut + 1] + value
 
 
+def access_refused(path: Path) -> bool:
+    """Whether git's access(path, R_OK) fails with EACCES there (wrapper.c access_or_die()): this user may not
+    read the file, or search a directory on the way. git skips a global or XDG file it finds so
+    (ACCESS_EACCES_OK, config.c do_git_config_sequence()). os.access() asks git's question, for the same (real)
+    user; where it says no, an open() tells EACCES from any other failure, which is left to the read that
+    follows (config_list()) to judge, as git dies there."""
+    if os.access(path, os.R_OK):
+        return False
+    try:
+        os.close(os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)))
+    except PermissionError as e:
+        return e.errno == errno.EACCES
+    except OSError:
+        return False
+    return False
+
+
 def config_list(path: Path, checkout: Path) -> subprocess.CompletedProcess:
     """`git config --file path --no-includes --list -z`, as git reads one file: its entries, includes unread."""
     try:
@@ -1030,8 +1077,10 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     met), each looked up as the stash-based hook's checkout held it (user_checkout.locate()). A file the commit
     changes (user_checkout.changes()), or that a file the commit changes includes, fails closed where git would
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
-    a lookup error, includes nested deeper than git follows. One that is not there is skipped, as git skips it.
-    The rest is the machine's: the --user-checkout run's git reads it."""
+    a lookup error, includes nested deeper than git follows. One that is not there is skipped, as git skips it,
+    and so is a global or XDG file this user may not read (EACCES, access_refused()); git reads the system file,
+    the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The rest
+    is the machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
     done: set[tuple[str, str | None, bool, int]] = set()
 
@@ -1057,6 +1106,8 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         if loc.state == "error":
             if judged and not (eacces_ok and loc.error == os.strerror(errno.EACCES)):
                 raise FailClosed(f"{label} cannot be read by git ({loc.error})")
+            return
+        if eacces_ok and access_refused(loc.path):
             return
         if depth > MAX_INCLUDE_DEPTH:
             if judged:
@@ -1095,11 +1146,17 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
         genv = git_env(env)
         home = genv.get("HOME")
-        roots = git_config_files(genv)
-        system = builtin_system_config(genv)
-        roots += [system] if system is not None else []
-        for name in roots:
-            visit(name, home, 0, None, True)
+        # in git's order, the system file first: git reads it (GIT_CONFIG_SYSTEM's or the one git is built with)
+        # with no EACCES allowance, so an EACCES there stops every git command, and the global and XDG files with
+        # ACCESS_EACCES_OK (config.c do_git_config_sequence(); system_gently is set only for the early and
+        # protected reads). A name is visited once (visit()), so where the system file is also named as a global
+        # one, the system file's visit is the one kept, as git dies there first.
+        builtin = builtin_system_config(genv)
+        if builtin is not None:
+            visit(builtin, home, 0, None, False)
+        system = git_system_file(genv)
+        for name in git_config_files(genv):
+            visit(name, home, 0, None, name != system)
         for name in repository:
             visit(name, home, 0, None, False)
     return read

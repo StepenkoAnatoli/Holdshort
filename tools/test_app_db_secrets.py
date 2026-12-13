@@ -51,7 +51,11 @@ Invariants under test (each one is a real failure mode, not decoration):
        check, and a device was read as a store. A regular store is read, also through a link
   A20. (GPT review of 8d198f8, F1, same class) a store below a directory whose name is no
        UTF-8 is reported, its name shown escaped, where the output is strict UTF-8: printing it
-       stopped the check with a traceback
+       stopped the check with a traceback (only macOS, whose APFS takes no such name, skips it)
+  A21. (break test of 51ce402, H1) a store the commit holds is not triaged by the baseline:
+       every hit in it is new (a token triaged at rest in the machine's own store passed as
+       clean in the commit), and --update-baseline does not record it; a store the commit does
+       not change is still read against the baseline
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -84,6 +88,19 @@ spec.loader.exec_module(cads)
 FAKE = "github_pat_" + "A1b2C3d4E5" * 6
 PARTIAL = "github_pat_" + "11CL4M2GQ0"          # 11 chars after prefix: sub-threshold
 FAKE_ANTHROPIC = "sk-ant-" + "fake0123456789" + "abcdef0123"
+
+
+def apfs_refused(e: OSError) -> bool:
+    """Whether `e` is macOS's refusal of a name that is no UTF-8, which APFS does not take (EILSEQ, "Illegal byte
+    sequence", as macOS CI shows it): the one failure the tests that make such names allow, and then only for a
+    name that is no UTF-8. Anything else, on any system, is raised by the caller."""
+    if sys.platform != "darwin" or e.errno != errno.EILSEQ or e.filename is None:
+        return False
+    try:
+        os.fsencode(e.filename).decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def make_app(root: Path, payloads: dict[str, bytes]) -> Path:
@@ -624,6 +641,55 @@ class AppDbSecrets(unittest.TestCase):
             self.assertEqual(cads.read_store(store, 64), b"y " + FAKE_ANTHROPIC.encode())
 
 
+    # A21 ------------------------------------------------------------------
+    def test_a21_a_store_the_commit_holds_is_not_triaged_by_the_baseline(self):
+        """Break test of 51ce402, H1: the baseline is keyed by a string's digest, and it triages the string at rest
+        in the machine's own store. A store the commit holds with that string passed as clean, where the credential
+        check keeps the commit's findings apart (`commit:`). Every hit in a store the commit changes is new, and
+        --update-baseline does not record it; a store the commit does not change is still read against it."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            baseline = tmp / "b.json"
+            triaged = {hashlib.sha256(s.encode()).hexdigest(): "class=x; triaged on the machine"
+                       for s in (FAKE, FAKE_ANTHROPIC)}
+            baseline.write_text(json.dumps({"note": "t", "digests": triaged}), encoding="utf-8")
+            env = self._env(HOME=str(checkout))
+            env.pop("USERPROFILE", None)
+            store = make_app(tree, {"desktop-v2.db": b"x " + FAKE.encode()}) / "projects" / "p1" / "desktop-v2.db"
+
+            def run(*extra, env=env):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(baseline), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            held = run("--committed-tree", str(tree))
+            self.assertEqual(held.returncode, 1, held.stdout + held.stderr)
+            self.assertIn(f"{store}: github-pat", held.stdout)
+            self.assertIn("take the store out of the commit", held.stdout)
+            self.assertNotIn(FAKE, held.stdout + held.stderr)
+            update = run("--committed-tree", str(tree), "--update-baseline", "--note", "n")
+            self.assertEqual(update.returncode, 1, update.stdout + update.stderr)
+            self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["digests"], triaged)
+            # the machine's own store, read here as the run on the user's checkout does not read it (A17), is triaged
+            bare = tmp / "bare"
+            bare.mkdir()
+            other = tmp / "other-app"
+            other.mkdir()
+            make_app(checkout, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            named = {**env, "FREEBUFF_APP_DB_DIR": str(other)}
+            self.assertEqual(run(env=named).returncode, 0, "precondition: the machine's run reads the named root")
+            machines = run("--committed-tree", str(bare), env=named)
+            self.assertEqual(machines.returncode, 0, machines.stdout + machines.stderr)
+            self.assertIn("is clean (1 store(s))", machines.stdout)
+            baseline.write_text(json.dumps({"note": "t", "digests": {}}), encoding="utf-8")
+            untriaged = run("--committed-tree", str(bare), env=named)
+            self.assertEqual(untriaged.returncode, 1, untriaged.stdout + untriaged.stderr)
+            self.assertIn("(not the commit's", untriaged.stdout)
+
+
     # A20 ------------------------------------------------------------------
     def test_a20_a_name_that_is_no_text_is_shown_not_fatal(self):
         """GPT review of 8d198f8, F1 (same class): a name is bytes, and one that is no UTF-8 reaches Python as
@@ -637,7 +703,8 @@ class AppDbSecrets(unittest.TestCase):
                 for root in (tmp / "machine", tmp / "tree"):
                     (root / ".config" / "freebuff-desktop" / "projects" / name).mkdir(parents=True)
             except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
-                self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                if not apfs_refused(e):
+                    raise
                 self.skipTest(f"this filesystem refuses a name that is no UTF-8 ({e})")
             for root in (tmp / "machine", tmp / "tree"):
                 (root / ".config" / "freebuff-desktop" / "projects" / name / "desktop-v2.db").write_bytes(

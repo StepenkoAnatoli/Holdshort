@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Pre-commit hook: no commit is created unless the full regression gate passes
-# on the exact content being committed (HEAD + the index git is committing).
+# on the content being committed (HEAD + the index git is committing), as the
+# index holds it at the hook's last check: git reads the index again after the
+# hook exits (see "A plain `git commit`" below for what that leaves open).
 # Fail-closed: a failure to build that content, a gate failure, a change to that
-# content before the hook exits, a signal, or a failure to clean up after the
-# gate refuses the commit. Besides git and python3 the hook runs only mktemp,
+# content before the hook's last check, a signal, or a failure to clean up after
+# the gate refuses the commit. Besides git and python3 the hook runs only mktemp,
 # cp and rm, and decides nothing on whether another command could run.
 #
 # How: git names the index it is committing in GIT_INDEX_FILE (a temporary
@@ -40,11 +42,18 @@
 # index file's modification time to now, as every git command that reads the
 # index does (`git commit` included), so that the file is not pruned.
 #
-# A plain `git commit` does not hold the index lock while its hooks run, and it
-# commits the index as it is when the hook exits: anything staged meanwhile
-# would be committed without being gated. So the hook's last check, after its
-# worktree is removed, compares that index with the gated tree. A difference
-# refuses the commit.
+# A plain `git commit` does not hold the index lock while its hooks run: once
+# the hook exits, git reads the index again and commits what it reads then
+# (builtin/commit.c prepare_to_commit(), the same in Git 2.34 and 2.43), so
+# anything staged while the gate ran would be committed without being gated.
+# The hook's last check, after its worktree is removed, compares that index
+# with the gated tree, and a difference refuses the commit. Content staged
+# after that check and before git's own read is not caught: git gives a hook
+# no lock to hold. That stretch is longest for a commit that opens an editor,
+# where git lists the working tree's status, untracked files included, before
+# it reads the index; only another process that stages files (an editor, a
+# watcher) can stage there. CI runs the gate again on every pull request and
+# push to main.
 #
 # Two checks audit local state that git does not track (tools/live_fill_sheet.json
 # and .local/messages.db), which the temporary worktree does not hold. The hook
@@ -346,8 +355,9 @@ if [ "$GATE_EXIT" -ne 0 ]; then
   echo "pre-commit: regression gate FAILED (exit $GATE_EXIT) — commit refused" >&2
   exit 1
 fi
-# Last, with nothing of the hook's left to remove: the index git commits once
-# the hook exits must hold the tree the gate checked. Read-only, and no lock.
+# Last, with nothing of the hook's left to remove: the index git reads once the
+# hook exits must hold the tree the gate checked. Read-only, and no lock: what
+# is staged after this check is not seen (see "A plain `git commit`" above).
 # Intent-to-add entries are left out, as `git write-tree` and `git commit` leave
 # them out; submodule commits are compared whatever the config says.
 DIFF_EXIT=0
