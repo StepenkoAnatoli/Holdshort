@@ -2117,7 +2117,7 @@ class BreakTest0c0dccb(unittest.TestCase):
         # A non-ASCII id raised UnicodeEncodeError after the branch was made;
         # '#' and '%2F' made reads and the cleanup DELETE name another branch;
         # an empty id skipped the GITHUB_RUN_ATTEMPT check and raised.
-        for run_id in ("é", "1#x", "1%2Fx", "", "-x", ".x", "a..b", "x.lock", "a b",
+        for run_id in ("é", "1#x", "1%2Fx", "", "-x", ".x", "a..b", "x.lock", "a b", "test.",
                        "a/b", "a" * 65, "SECRET\n"):
             with self.subTest(run_id=run_id):
                 code, opened, err = self._main([f"--run-id={run_id}"], {"GITHUB_RUN_ATTEMPT": "x"})
@@ -2153,6 +2153,50 @@ class BreakTest0c0dccb(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertFalse(any(bad in call[1] for call in api.calls))
         self.assertEqual(sc._sha("A" * 64), "A" * 64)
+
+
+class ReviewRoundF1cf6b2(unittest.TestCase):
+    """GPT review of f1cf6b2. Each test is red on f1cf6b2."""
+
+    def test_f1_a_run_id_ending_in_a_dot_is_refused(self):
+        # git check-ref-format refuses canary/strict-probe-test.
+        for run_id in ("test.", "a.", "1-2."):
+            with self.subTest(run_id=run_id):
+                self.assertIsNotNone(sc.run_id_error(run_id))
+        self.assertIsNone(sc.run_id_error("a.b"))
+
+    def test_f2_a_bad_pr_number_is_reconciled_not_put_in_a_path(self):
+        # A 2xx create answer whose number is not a positive int: before, a
+        # truthy "é" went into the merge and close paths (UnicodeEncodeError,
+        # no verdict); now the PR is found by head, base and title in
+        # cleanup, closed by its real number, and the branch is deleted.
+        for bad in ("é", "99", "1/../2", True, 0, -1, 1.5, None, [99]):
+            with self.subTest(number=bad):
+                class BadNumber(FakeApi):
+                    def call(self, method, path, body=None):
+                        if not path.isascii() or " " in path:
+                            raise UnicodeEncodeError("ascii", path, 0, 1, "not ASCII")
+                        status, payload = super().call(method, path, body)
+                        if method == "POST" and path.endswith("/pulls"):
+                            payload = {**payload, "number": bad}
+                        return status, payload
+
+                api = BadNumber()
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertIn("no valid number", canary.failure)
+                paths = [call[1] for call in api.calls]
+                self.assertTrue(any(p.endswith("/pulls/99") for p in paths if "pulls/" in p),
+                                "the real PR is closed by the number the lookup found")
+                self.assertFalse(any(p.rsplit("/", 1)[-1] == str(bad) for p in paths if "/pulls/" in p
+                                     and str(bad) != "99"))
+                self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+                self.assertFalse(canary.cleanup_failed)
+
+    def test_f2_a_lookup_number_that_is_a_bool_is_not_taken(self):
+        self.assertFalse(sc._pr_number_ok(True))
+        self.assertFalse(sc._pr_number_ok("1"))
+        self.assertTrue(sc._pr_number_ok(1))
 
 
 class _Response(io.BytesIO):

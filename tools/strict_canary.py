@@ -213,6 +213,13 @@ def _sha(raw) -> str | None:
     return raw if type(raw) is str and _SHA_RE.fullmatch(raw) else None
 
 
+def _pr_number_ok(raw) -> bool:
+    """A pull request number as GitHub sends it: a positive int (not a bool).
+    It goes into request paths, where anything else (a non-ASCII string, a
+    '/') made http.client raise with no verdict, or named another resource."""
+    return type(raw) is int and raw > 0
+
+
 def _state_text(raw) -> str:
     """A mergeable_state as text. GitHub sends a non-empty string, kept as is.
     A missing value (None) or an empty string reads as "unknown"; anything else
@@ -359,8 +366,9 @@ def _path_ok(path: str) -> bool:
 #: --run-id names the throwaway branch canary/strict-probe-<id> and goes into
 #: request paths unquoted, so it is held to characters that need no quoting in
 #: a URL and are valid in a git ref: ASCII letters, digits, '.', '_' and '-',
-#: not starting with '.' or '-', with no '..' and no trailing '.lock'.
-_RUN_ID_RE = re.compile(r"(?!.*\.\.)(?!.*\.lock$)[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+#: not starting with '.' or '-', with no '..' and not ending in '.' or '.lock'
+#: (git check-ref-format refuses a component that ends in either).
+_RUN_ID_RE = re.compile(r"(?!.*\.\.)(?!.*\.lock$)(?!.*\.$)[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
 
 
 def run_id_error(run_id) -> str | None:
@@ -373,7 +381,7 @@ def run_id_error(run_id) -> str | None:
     if type(run_id) is str and run_id.isascii() and _RUN_ID_RE.fullmatch(run_id):
         return None
     return ("--run-id must be 1 to 64 ASCII letters, digits, '.', '_' or '-', not "
-            "starting with '.' or '-', with no '..' and not ending in '.lock'; "
+            "starting with '.' or '-', with no '..' and not ending in '.' or '.lock'; "
             "the value given is not shown")
 
 
@@ -941,9 +949,14 @@ class StrictCanary:
                 "setting, or point this job at a dedicated token via `CANARY_TOKEN`."
             )
         self._require(200 <= status < 300, f"POST pulls -> HTTP {status}: {payload}")
-        self.pr = _field(payload, "number")
+        number = _field(payload, "number")
         self.pr_url = _field(payload, "html_url")
-        self._require(bool(self.pr), "pull request carried no number")
+        if not _pr_number_ok(number):
+            # Created, but by no number this run can use in a path: find it
+            # in cleanup the way a lost create is found, by head, base and title.
+            self.pr_create_unknown = True
+            raise ProbeError("the pull request create answered with no valid number")
+        self.pr = number
         self._step("pr-opened", f"#{self.pr} {self.pr_url or ''}".strip())
 
     def _attempt_merge(self) -> None:
@@ -1065,7 +1078,7 @@ class StrictCanary:
                 and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
                 and _field(_field(pull, "base", {}) or {}, "ref") == "main"
                 and _field(pull, "title") == pr_title(self.run_id)
-                and isinstance(_field(pull, "number"), int)
+                and _pr_number_ok(_field(pull, "number"))
             ]
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
