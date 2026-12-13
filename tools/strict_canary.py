@@ -68,8 +68,10 @@ Exit status
    A cleanup failure is exit 1 even when the probe itself stopped with exit 3:
    a throwaway head with a green check may be left behind, which needs a person.
 2  misconfiguration — no token at all, a --timeout or --poll-interval that is
-   not finite and positive (it could not bound a wait), or a GITHUB_RUN_ID or
-   GITHUB_RUN_ATTEMPT that is not a positive integer. Nothing is called.
+   not finite and positive (it could not bound a wait), a GITHUB_RUN_ID or
+   GITHUB_RUN_ATTEMPT that is not a positive integer, an --api-root that is not
+   an http(s) URL with a host, or a --repo that is not owner/name. Nothing is
+   called.
 3  the environment refuses a step the probe needs (token scopes, or a repository
    policy such as `can_approve_pull_request_reviews=false`, which blocks
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
@@ -106,6 +108,7 @@ import http.client
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -272,6 +275,27 @@ def polling_error(poll_timeout, poll_interval) -> str | None:
             return f"the {name} must be a number, got {value!r}"
         if not math.isfinite(value) or value <= 0:
             return f"the {name} must be finite and positive, got {value!r}"
+    return None
+
+
+#: owner/name as GitHub allows them: an owner of letters, digits and hyphens;
+#: a name of letters, digits, '.', '_' and '-' (never "." or "..").
+_REPO_RE = re.compile(r"[A-Za-z0-9-]+/(?!\.\.?$)[A-Za-z0-9._-]+")
+
+
+def target_error(repo, api_root) -> str | None:
+    """Why --repo or --api-root cannot name a GitHub API target, or None.
+    Without this, an --api-root with no scheme raised ValueError from urllib
+    (a traceback, no verdict), and a --repo with a space or control character
+    raised http.client.InvalidURL, which as a transport failure was retried four
+    times and reported as GitHub unavailable (exit 3) — a fault of the input,
+    the same on every run."""
+    if not isinstance(repo, str) or not _REPO_RE.fullmatch(repo):
+        return f"--repo must be owner/name, got {repo!r}"
+    parts = urllib.parse.urlsplit(api_root) if isinstance(api_root, str) else None
+    if (parts is None or parts.scheme not in ("http", "https") or not parts.hostname
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in api_root)):
+        return f"--api-root must be an http(s) URL with a host, got {api_root!r}"
     return None
 
 
@@ -1029,7 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
     args = parser.parse_args(argv)
 
-    problem = polling_error(args.timeout, args.poll_interval)
+    problem = polling_error(args.timeout, args.poll_interval) or target_error(args.repo, args.api_root)
     if problem:
         print(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
         return 2

@@ -729,8 +729,9 @@ class ReviewRound1(unittest.TestCase):
         import os
         from unittest import mock
 
-        # 127.0.0.1:9 refuses connections, so a probe that did start would end in
-        # a transport error (exit 1), never touch a real API, and never hang.
+        # 127.0.0.1:9 refuses connections, so a probe that did start would end,
+        # after its read retries, as GitHub unavailable (exit 3), never touch a
+        # real API, and never hang.
         for args in (["--timeout", "inf"], ["--timeout", "nan"], ["--timeout", "0"],
                      ["--poll-interval", "nan"], ["--poll-interval", "-1"]):
             with self.subTest(args=args):
@@ -1913,6 +1914,41 @@ class BreakTestDa022c2(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("merge-refused", " ".join(canary.steps))
         self.assertIn("head never moved", canary.failure)
+
+    def test_h2_h5_a_bad_target_exits_two_before_any_call(self):
+        import contextlib
+        import os
+        from unittest import mock
+
+        cases = (
+            (["--repo", REPO, "--api-root", "api.github.com"], "--api-root"),
+            (["--repo", REPO, "--api-root", "ftp://example.invalid"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://api.github.com/a b"], "--api-root"),
+            (["--repo", "owner/my repo", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "owner", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "owner/name/extra", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "owner/..", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "o\nx/r", "--api-root", "http://127.0.0.1:9"], "--repo"),
+        )
+        for args, flag in cases:
+            with self.subTest(args=args):
+                err = io.StringIO()
+                opened = []
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
+                        mock.patch.object(sc.urllib.request, "urlopen", side_effect=opened.append), \
+                        contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = sc.main(["--run-id", "1", *args])
+                self.assertEqual(code, 2)
+                self.assertIn(flag, err.getvalue())
+                self.assertEqual(opened, [], "nothing is called")
+
+    def test_h2_h5_good_targets_pass(self):
+        for repo, root in (("StepenkoAnatoli/Holdshort", "https://api.github.com"),
+                           ("o-1/r.name_x-y", "http://127.0.0.1:9"),
+                           ("o/r", "https://ghe.example.com/api/v3")):
+            with self.subTest(repo=repo, root=root):
+                self.assertIsNone(sc.target_error(repo, root))
 
 
 class _Response(io.BytesIO):
