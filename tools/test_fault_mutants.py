@@ -4367,8 +4367,10 @@ class Inventory(unittest.TestCase):
         self.assertEqual(host, set(tool.ACCEPTED_FORMS), "every accepted form is one a host suite uses, and only")
 
     def test_the_host_suites_inventory_is_complete(self):
+        # The bound: #187's host files measured 358 s on Python 3.10 and 250 s on 3.13 (2026-12-13, 286 acts), so a
+        # 300 s limit timed out gate-older-toolchain; 1200 s is over 3x the slowest measurement
         p = subprocess.run([sys.executable, str(TOOL), "--inventory"], cwd=TOOLS.parent, capture_output=True,
-                           text=True, timeout=300,
+                           text=True, timeout=1200,
                            env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"})
         self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr)
         self.assertRegex(p.stdout, r"\n\d+ acts; 0 inventory problems\n")
