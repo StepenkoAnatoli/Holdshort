@@ -2700,8 +2700,12 @@ test('sixth break test of #193 (H4): a copy of qualification-stats.json whose lo
   const tmpName = `qualification-stats.json.${process.pid}.tmp`;
   const copy = join(t, tmpName);
   const lock = join(t, 'route.lock');
-  // the copy's lstats: the write's look, then the look before the rename, then the one after a failed rename
-  const nthLook = (n) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === copy && ++seen === n) throw fsError('EIO'); return orig(p, ...rest); }; } });
+  // the copy's lstats: the write's look, then the look before the rename, then the one after a failed rename. The copy's
+  // bytes are read at the look that fails, so it is required unchanged after the refusal, not just standing (seventh break
+  // test of #193: R23-3; before, a regression that cut the copy or the lock before leaving it passed this test)
+  let looked = null;
+  const nthLook = (n) => ({ lstatSync: (orig) => { let seen = 0; return (p, ...rest) => { if (String(p) === copy && ++seen === n) { looked = readFileSync(copy); throw fsError('EIO'); } return orig(p, ...rest); }; } });
+  const left = (file) => existsSync(file) && looked !== null && looked.length > 0 && readFileSync(file).equals(looked);
   const unchecked = `whether ${tmpName} is still the copy this run wrote could not be checked (EIO), so it is left as it is`;
   const before = readFileSync(stats);
   let renamed = 0;
@@ -2709,23 +2713,25 @@ test('sixth break test of #193 (H4): a copy of qualification-stats.json whose lo
   assert.throws(() => withFs({ ...nthLook(2), ...renames }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
     { code: 4, message: `cannot replace qualification-stats.json: ${unchecked}, and qualification-stats.json is as it was` });
   assert.equal(renamed, 0, 'before the rename: not renamed');
-  assert.ok(readFileSync(stats).equals(before) && existsSync(copy) && !existsSync(lock), 'before the rename: the stats as they were, the copy left, the lock released');
+  assert.ok(readFileSync(stats).equals(before) && left(copy) && !existsSync(lock), 'before the rename: the stats as they were, the copy left as it is, the lock released');
   FS.rmSync(copy);
+  looked = null;
   const failedRename = { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) throw fsError('EIO'); return orig(from, ...rest); } };
   let removals = 0;
   const unlinks = { unlinkSync: (orig) => (p, ...rest) => { if (String(p) === copy) removals += 1; return orig(p, ...rest); } };
   assert.throws(() => withFs({ ...nthLook(3), ...failedRename, ...unlinks }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
     { code: 4, message: `cannot replace qualification-stats.json (EIO); it is as it was, and ${unchecked}` });
   assert.equal(removals, 0, 'after a failed rename: not removed');
-  assert.ok(readFileSync(stats).equals(before) && existsSync(copy) && !existsSync(lock), 'after a failed rename: the stats as they were, the copy left, the lock released');
+  assert.ok(readFileSync(stats).equals(before) && left(copy) && !existsSync(lock), 'after a failed rename: the stats as they were, the copy left as it is, the lock released');
   FS.rmSync(copy);
-  // a lock this run created and does not keep (its write failed) whose look fails: named, to be removed only if no run
-  // is in progress, and left
-  const firstWrite = (orig) => { let done = false; return (...args) => { if (!done) { done = true; throw fsError('ENOSPC'); } return orig(...args); }; };
-  const unseen = (orig) => (p, ...rest) => { if (String(p) === lock) throw fsError('EIO'); return orig(p, ...rest); };
+  // a lock this run created and does not keep (its write failed after part of it was written) whose look fails: named,
+  // to be removed only if no run is in progress, and left as it is
+  const firstWrite = (orig) => { let done = false; return (fd, ...args) => { if (!done) { done = true; orig(fd, '{"pid":'); throw fsError('ENOSPC'); } return orig(fd, ...args); }; };
+  looked = null;
+  const unseen = (orig) => (p, ...rest) => { if (String(p) === lock) { looked ??= readFileSync(lock); throw fsError('EIO'); } return orig(p, ...rest); };
   assert.throws(() => withFs({ writeFileSync: firstWrite, lstatSync: unseen }, () => run(req({ taskId: 'b6-7' }), { traceDir: t }), { lockToo: true }),
     { code: 4, message: 'cannot lock the trace: route.lock (ENOSPC); nothing is read or written; route.lock could not be checked (EIO): remove it only if no run is in progress, then run the command again' });
-  assert.ok(existsSync(lock), 'the lock is left');
+  assert.ok(left(lock), 'the lock is left as it is');
   FS.rmSync(lock);
 });
 // sixth break test of #193 (at 7895a9f), H5, reproduced there: the descriptor a written file is held through was checked
