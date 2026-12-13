@@ -1643,6 +1643,9 @@ def record_keeper(he, log):
     os.environ["HOLDSHORT_RECORD"] = json.dumps(plan)
 """
 REAL_KEEPER = os.path.realpath(ROOT / "tools" / "host_keeper.py")  # the keeper production starts, as a real path
+# and as production names it on the keeper's command line (host_execution.KEEPER, from the tools directory this runner
+# gives the case program and the watchdog: ROOT is resolved)
+PRODUCTION_KEEPER = str(ROOT / "tools" / "host_keeper.py")
 # the sitecustomize this runner's Python ran at its start (a real path, or None): a process the recording Python starts
 # must have run the same (RECORD_HOOK runs it first), so that what this runner's Python is given, policies included,
 # reaches the processes it records
@@ -2005,8 +2008,8 @@ elif case == "reuse":  # run as PID 1 of a pid namespace of its own, so that the
     other.kill()
     other.wait()
 elif case == "alive-unreadable":  # this program's alive(), asked of a live process whose /proc/<pid>/stat cannot be
-    # read (EACCES, the test's stand-in, in open() here): it must not answer that the process ended (the class check of
-    # GPT's sixty-ninth review, F3)
+    # read (EACCES), or does not parse (the test's stand-ins, in open() here): it must not answer that the process ended
+    # (the class check of GPT's sixty-ninth review, F3)
     import builtins
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     target, real_open = f"/proc/{sleeper.pid}/stat", builtins.open
@@ -2014,13 +2017,19 @@ elif case == "alive-unreadable":  # this program's alive(), asked of a live proc
         if file == target:
             raise PermissionError(errno.EACCES, "Permission denied (the test's stand-in)", file)
         return real_open(file, *args, **kwargs)
-    builtins.open = unreadable
-    try:
-        out["unreadable"] = f"answered {alive(sleeper.pid)!r}"
-    except OSError as e:
-        out["unreadable"] = type(e).__name__
-    finally:
-        builtins.open = real_open
+    import io
+    def malformed(file, *args, **kwargs):
+        if file == target:
+            return io.StringIO("the test's stand-in: not a stat")
+        return real_open(file, *args, **kwargs)
+    for key, stand_in in (("unreadable", unreadable), ("malformed", malformed)):
+        builtins.open = stand_in
+        try:
+            out[key] = f"answered {alive(sleeper.pid)!r}"
+        except (OSError, ValueError, IndexError) as e:
+            out[key] = type(e).__name__
+        finally:
+            builtins.open = real_open
     out["readable"] = alive(sleeper.pid)
     sleeper.kill()
     sleeper.wait()
@@ -3805,9 +3814,10 @@ def keeper_opened(record: list, child: int, keeper: int, python: str, command: l
     except ValueError:
         lc_ctype = False
     require(head["pid"] == keeper and len(argv) == 8 + len(command) and argv[:3] == [python, "-E", "-s"]
-            and os.path.realpath(argv[3]) == REAL_KEEPER and argv[4].isdigit() and argv[5].isdigit()
+            and argv[3] == PRODUCTION_KEEPER and os.path.realpath(argv[3]) == REAL_KEEPER
+            and argv[4].isdigit() and argv[5].isdigit()
             and (lc_ctype is None or isinstance(lc_ctype, str)) and argv[7:] == ["--", *command],
-            f"the keeper ({keeper}) was not started as production starts it, `{python} -E -s {REAL_KEEPER} REPORT "
+            f"the keeper ({keeper}) was not started as production starts it, `{python} -E -s {PRODUCTION_KEEPER} REPORT "
             f"CONTROL LC_CTYPE -- {command}`: {head}")
     if not record[0]["api"]["pidfd_open"]:
         require(record[1:] == [], f"the keeper's Python has no pidfd_open, yet it made pidfd calls: {record}")
@@ -4242,7 +4252,10 @@ class GroupIdReuse(unittest.TestCase):
         for old, supervisor in rows:
             with self.subTest(old_kernel=old, supervisor=supervisor):
                 r = self.case("keeper-killed", old, prelude=R9_NO_OPEN if supervisor != "as is" else "")
-                if r.get("pidfds_unusable"):  # this Python has no pidfd_send_signal
+                # the case ends before production runs only where its Python has no pidfd_send_signal, the one pidfd call
+                # its supervisor makes; any other such end fails, the strict flag or not (GPT's sixty-ninth review, F4)
+                self.assertIn(r.get("pidfds_unusable"), (None, "this Python has no pidfd_send_signal"), r)
+                if r.get("pidfds_unusable"):
                     self.pidfds_unusable(r["pidfds_unusable"])
                 if supervisor != "as is":  # the supervisor ran without pidfd_open, as its record's API line shows
                     self.assertEqual(r["pidfd_api"]["pidfd_open"], False, r)
@@ -6696,8 +6709,8 @@ class GroupIdReuse(unittest.TestCase):
         """The class check of GPT's sixty-ninth review, F3: whether a process ended is read from /proc by this runner
         (alive(), gone_within()) and by the case program (its alive()), and each took any error reading
         /proc/<pid>/stat for an end, so a test that a process ended could pass while it ran. Asked of a live sleeper
-        whose stat cannot be read (EACCES: this test's stand-in), each now fails or raises with that error; with the
-        real read, each finds it running."""
+        whose stat cannot be read (EACCES: this test's stand-in), or does not parse, each now fails or raises with
+        that observation; with the real read, each finds it running."""
         from unittest import mock
         own_pid_view()
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -6708,19 +6721,24 @@ class GroupIdReuse(unittest.TestCase):
                 if path == target:
                     raise PermissionError(errno.EACCES, "Permission denied (this test's stand-in)", str(path))
                 return real(path, *args, **kwargs)
-            with mock.patch.object(Path, "read_text", unreadable):
-                for name, ask in (("alive", lambda: alive(sleeper.pid)),
-                                  ("gone_within", lambda: gone_within(sleeper.pid, 0.2))):
-                    with self.assertRaises(AssertionError, msg=name) as said:
-                        ask()
-                    self.assertIn("this test's stand-in", str(said.exception), name)
+            def malformed(path, *args, **kwargs):
+                if path == target:
+                    return "this test's stand-in: not a stat"
+                return real(path, *args, **kwargs)
+            for stand_in in (unreadable, malformed):
+                with mock.patch.object(Path, "read_text", stand_in):
+                    for name, ask in (("alive", lambda: alive(sleeper.pid)),
+                                      ("gone_within", lambda: gone_within(sleeper.pid, 0.2))):
+                        with self.assertRaises(AssertionError, msg=(name, stand_in.__name__)) as said:
+                            ask()
+                        self.assertIn("this test's stand-in", str(said.exception), (name, stand_in.__name__))
             self.assertTrue(alive(sleeper.pid))
             self.assertFalse(gone_within(sleeper.pid, 0.2))
         finally:
             sleeper.kill()
             sleeper.wait(timeout=30)
         r = self.case("alive-unreadable")
-        self.assertEqual((r["unreadable"], r["readable"]), ("PermissionError", True), r)
+        self.assertEqual((r["unreadable"], r["malformed"], r["readable"]), ("PermissionError", "ValueError", True), r)
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
@@ -6742,53 +6760,59 @@ class GroupIdReuse(unittest.TestCase):
     def test_b4b_linux_b4_fails_where_the_refused_process_cannot_be_observed(self):
         """B4's refusal path, isolated (GPT's sixty-ninth review, F3): B4's namespace outlives its killed launcher (no
         --kill-child: a cleanup that fails), B4's pidfd_open of the namespace's pid 1 is refused, and that process's
-        /proc/<pid>/stat cannot be read from then on (EACCES). Nothing shows that the namespace ended, so B4 must fail,
-        with that read's error; on the round-69 head it skipped here, as if the namespace had ended. The stand-ins are
-        this test's own, given to B4's run (b4_namespace_ends), and each is shown used: the refused open once, of the
-        process B4's scan identified, and the unreadable read at least once. The namespace left running is then shown
-        running and ended here, through its pid 1, by the identity B4's scan kept (its start time)."""
+        /proc/<pid>/stat cannot be read from then on (EACCES), or does not parse. Nothing shows that the namespace
+        ended, so B4 must fail, with that observation; on the round-69 head it skipped here, as if the namespace had
+        ended. The stand-ins are this test's own, given to B4's run (b4_namespace_ends), and each is shown used: the
+        refused open once, of the process B4's scan identified, and the read after it at least once. The namespace
+        left running is then shown running and ended here, through its pid 1, by the identity B4's scan kept (its start
+        time)."""
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.no_pid_namespace("this Python has no pidfds")
         own_pid_view()  # B4 finds the launcher's children in /proc by this runner's pids
         prefix = ("unshare", "-rpf", "--mount-proc")  # without --kill-child: the namespace outlives its launcher
         self.need_unshare()
         self.need_namespace(prefix, self.no_pid_namespace)
-        refused: list[int] = []
-        unread: list[int] = []
-        identity: dict[int, str] = {}
+        for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse")):
+            with self.subTest(stat=kind):
+                refused: list[int] = []
+                unread: list[int] = []
+                identity: dict[int, str] = {}
 
-        def refuse(pid: int, flags: int = 0) -> int:
-            refused.append(pid)
-            raise PermissionError(errno.EPERM, "pidfd_open refused (B4b's stand-in for a sandbox)")
+                def refuse(pid: int, flags: int = 0, refused=refused) -> int:
+                    refused.append(pid)
+                    raise PermissionError(errno.EPERM, "pidfd_open refused (B4b's stand-in for a sandbox)")
 
-        def read_stat(pid: int) -> str:
-            if pid in refused:
-                unread.append(pid)
-                raise PermissionError(errno.EACCES, "Permission denied (B4b's stand-in)", f"/proc/{pid}/stat")
-            return Path(f"/proc/{pid}/stat").read_text()
+                def read_stat(pid: int, kind=kind, refused=refused, unread=unread) -> str:
+                    if pid in refused:
+                        unread.append(pid)
+                        if kind == "unreadable":
+                            raise PermissionError(errno.EACCES, "Permission denied (B4b's stand-in)",
+                                                  f"/proc/{pid}/stat")
+                        return "B4b's stand-in: not a stat"
+                    return Path(f"/proc/{pid}/stat").read_text()
 
-        left_running = []
-        try:
-            try:
-                self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity)
-                outcome: object = "B4 passed"
-            except unittest.SkipTest as e:
-                outcome = f"B4 skipped: {e}"
-            except AssertionError as e:
-                outcome = e
-            self.assertIsInstance(outcome, AssertionError, f"B4 should have failed: {outcome}")
-            self.assertIn("cannot be established", str(outcome))
-            self.assertIn("Permission denied (B4b's stand-in)", str(outcome))
-            self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
-            self.assertIn(refused[0], identity, f"B4's scan did not identify the process it opened: {identity}")
-            self.assertTrue(unread, "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
-        finally:  # the namespace's pid 1, left running by the killed launcher: shown running, by the start time B4's
-            for pid in set(refused):  # scan kept, then ended (its descendant ends with it)
-                start = identity.get(pid)
-                if start is not None and self.b4b_end(pid, start):
-                    left_running.append(pid)
-        self.assertEqual(left_running, refused, "the namespace B4 could not observe had ended by itself: nothing here "
-                                                "shows that B4's failure was needed")
+                left_running = []
+                try:
+                    try:
+                        self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity)
+                        outcome: object = "B4 passed"
+                    except unittest.SkipTest as e:
+                        outcome = f"B4 skipped: {e}"
+                    except AssertionError as e:
+                        outcome = e
+                    self.assertIsInstance(outcome, AssertionError, f"B4 should have failed: {outcome}")
+                    self.assertIn("cannot be established", str(outcome))
+                    self.assertIn(said, str(outcome))
+                    self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
+                    self.assertIn(refused[0], identity, f"B4's scan did not identify the process it opened: {identity}")
+                    self.assertTrue(unread, "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
+                finally:  # the namespace's pid 1, left running by the killed launcher: shown running, by the start
+                    for pid in set(refused):  # time B4's scan kept, then ended (its descendant ends with it)
+                        start = identity.get(pid)
+                        if start is not None and self.b4b_end(pid, start):
+                            left_running.append(pid)
+                self.assertEqual(left_running, refused, "the namespace B4 could not observe had ended by itself: "
+                                                        "nothing here shows that B4's failure was needed")
 
     def b4b_end(self, pid: int, start: str) -> bool:
         """Whether process PID still ran as the process B4's scan identified (its start time START, not a zombie); if it
