@@ -156,7 +156,8 @@ is removed again, exit 4, and `qualification-stats.json` is written beside itsel
 leaves it as it was. A file this run created is removed after such a failure only while its path names it, looked at
 while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
 and one whose path cannot be looked at is left and named; one put at the path between that look and the removal is
-removed too. The same look decides a write that succeeded: a decision or
+removed too. A removal that fails because nothing stood at the path (`ENOENT`, `ENOTDIR`) says this run's file is gone,
+and a file put there since is another's, left as it is and not named for removal. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats as they were), left as it is or said to be gone. The look is made once, before
@@ -198,7 +199,8 @@ command, start time and an owner id, no credential-shaped line, and git ignores 
 its create to its release, and removes it only while the path names the file it holds, whatever that file holds by then
 (its own lock truncated or rewritten in place is removed). A lock removed by hand and taken by another run is left, and
 so is anything else another process put at the path (a folder, a link, a FIFO, a socket, a file), but `node:fs` has no
-atomic compare-and-remove, and a lock retaken between that check and the removal is removed too. A lock that could not
+atomic compare-and-remove, and a lock retaken between that check and the removal is removed too. A removal that fails
+because nothing stood at the path leaves the lock gone, and one another run took since is left, not named. A lock that could not
 be written or removed is named, for the lead to remove, and one whose path could not be looked at is named, to be
 removed only if no run is in progress. Folders are known as this run's by path, for the same reason: one
 this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. A

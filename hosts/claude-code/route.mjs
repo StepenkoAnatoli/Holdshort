@@ -879,7 +879,10 @@ function dropLock(path, fd) {
     unlinkSync(path);
     return null;
   } catch (e) {
-    return ['ENOENT', 'ENOTDIR'].includes(e?.code) && !stands(path) ? null : { code: e?.code ?? 'error' };
+    // a removal that fails with ENOENT or ENOTDIR found nothing at the path: this run's lock is gone, and one put there
+    // since is another run's, left as it is (seventh break test of #193: H5; before, one that stood after the failure
+    // was named for the lead to remove, with its run in progress)
+    return ['ENOENT', 'ENOTDIR'].includes(e?.code) ? null : { code: e?.code ?? 'error' };
   }
 }
 // a lock this run created and does not keep (its write failed, or it was taken after the wait was over): what the
@@ -1450,7 +1453,9 @@ function writeNew(name, path, text, unchanged) {
   try {
     unlinkSync(path);
   } catch (r) {
-    if (['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(path)) throw new RouterError(4, `${head}; it is gone (another process removed it meanwhile), so ${unchanged}`);
+    // nothing stood at the path: this run's file is gone, and one put there since is another's, left as it is (seventh
+    // break test of #193: H2, as writeRecorded)
+    if (['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `${head}; it is gone (another process removed it meanwhile), so ${unchanged}`);
     throw new RouterError(4, `${head}; the part written could not be removed (${r?.code ?? 'error'}): remove it, then run the command again`);
   }
   throw new RouterError(4, `${head}; the part written was removed again, so ${unchanged}`);
@@ -1501,7 +1506,9 @@ function replaceWhole(path, text) {
       try {
         unlinkSync(tmp);
       } catch (r) {
-        if (!(['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(tmp))) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, but ${copy} could not be removed (${r?.code ?? 'error'}): remove it`);
+        // nothing stood at the copy's path: it is gone, and one put there since is another's (seventh break test of
+        // #193: H2, as writeRecorded)
+        if (!['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was, but ${copy} could not be removed (${r?.code ?? 'error'}): remove it`);
       }
       throw new RouterError(4, `cannot replace ${name} (${e?.code ?? 'error'}); it is as it was`);
     }
@@ -1553,7 +1560,10 @@ function writeRecorded(name, path, text, traceDir, line, read) {
     try {
       unlinkSync(path);
     } catch (r) {
-      if (['ENOENT', 'ENOTDIR'].includes(r?.code) && !stands(path)) throw new RouterError(4, `${failed}; ${name} is gone (another process removed it meanwhile), so nothing is recorded`);
+      // a removal that fails with ENOENT or ENOTDIR found nothing at the path: this run's file is gone, and a file put
+      // there since is another's, left as it is (seventh break test of #193: H2; before, one that stood after the
+      // failure was named as this run's, for the lead to remove)
+      if (['ENOENT', 'ENOTDIR'].includes(r?.code)) throw new RouterError(4, `${failed}; ${name} is gone (another process removed it meanwhile), so nothing is recorded`);
       throw new RouterError(4, `${failed}; ${name} could not be removed (${r?.code ?? 'error'}) and stands without its ledger line: remove it, then run the command again`);
     }
     throw new RouterError(4, `${failed}; ${name} was removed again, so nothing is recorded`);

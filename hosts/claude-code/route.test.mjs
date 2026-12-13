@@ -2741,6 +2741,70 @@ test('seventh break test of #193 (R23-2): after a failed rename, qualification-s
     assert.ok(readFileSync(stats).equals(before) && !existsSync(copy) && !existsSync(join(t, 'route.lock')), 'not done: the stats as they were');
   }
 });
+// seventh break test of #193 (at eb92aee), H2 and H5, reproduced there: a removal that failed because nothing stood at the
+// path (ENOENT) was taken for one that failed while the file stood whenever something stood there by the time it was
+// looked at. A decision file, one whose write failed, the stats copy or route.lock that another process removed, then put
+// its own at the path, was named as this run's, for the lead to remove (the lock: another run's, with that run in progress)
+test('seventh break test of #193 (H2, H5): a removal that finds nothing at the path says this run\'s file is gone, and one put there since is left as another\'s, not named for removal', () => {
+  const other = `${JSON.stringify({ pid: 999998, command: 'dispatch', since: NOW, owner: 'theirs' })}\n`;
+  for (const putBack of [true, false]) {
+    const tag = putBack ? 'another\'s put there since' : 'only removed';
+    let hits = 0;
+    // another process removes the file just before this run's removal, which then fails with ENOENT, and, with putBack,
+    // puts its own at the path just after
+    const goneThen = (want) => ({ unlinkSync: (orig) => (p, ...rest) => {
+      if (String(p) !== want) return orig(p, ...rest);
+      hits += 1;
+      orig(p);
+      try { return orig(p, ...rest); } finally { if (putBack) FS.writeFileSync(p, other); }
+    } });
+    const left = (file) => (putBack ? readFileSync(file, 'utf8') === other : !existsSync(file));
+    {
+      // a decision file whose append failed and was restored
+      const t = tmp();
+      run(req({ taskId: 'b7-4' }), { traceDir: t });
+      const file = join(t, 'decisions', 'b7-5-1.json');
+      hits = 0;
+      assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), ...goneThen(file) }, () => run(req({ taskId: 'b7-5' }), { traceDir: t })),
+        { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); decision file b7-5-1.json is gone (another process removed it meanwhile), so nothing is recorded' }, `append, ${tag}`);
+      assert.ok(hits === 1 && left(file) && !existsSync(join(t, 'route.lock')), `append, ${tag}: the removal was made, what stands is left, the lock released`);
+    }
+    {
+      // a decision file whose own write failed
+      const t = tmp();
+      run(req({ taskId: 'b7-4' }), { traceDir: t });
+      const file = join(t, 'decisions', 'b7-6-1.json');
+      const writeFails = onFds(file, (flags) => flags === 'wx', { writeFileSync: () => () => { throw fsError('ENOSPC'); } });
+      hits = 0;
+      assert.throws(() => withFs({ ...writeFails, ...goneThen(file) }, () => run(req({ taskId: 'b7-6' }), { traceDir: t })),
+        { code: 4, message: 'cannot write decision file b7-6-1.json (ENOSPC); it is gone (another process removed it meanwhile), so nothing is recorded' }, `write, ${tag}`);
+      assert.ok(hits === 1 && left(file) && !existsSync(join(t, 'route.lock')), `write, ${tag}: the removal was made, what stands is left, the lock released`);
+    }
+    {
+      // the stats copy after a failed rename
+      const t = tmp();
+      run(req({ taskId: 'b7-4' }), { traceDir: t });
+      rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+      const stats = join(t, 'qualification-stats.json');
+      const before = readFileSync(stats);
+      const copy = join(t, `qualification-stats.json.${process.pid}.tmp`);
+      const renameFails = { renameSync: (orig) => (from, ...rest) => { if (String(from) === copy) throw fsError('EXDEV'); return orig(from, ...rest); } };
+      hits = 0;
+      assert.throws(() => withFs({ ...renameFails, ...goneThen(copy) }, () => rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW })),
+        { code: 4, message: 'cannot replace qualification-stats.json (EXDEV); it is as it was' }, `copy, ${tag}`);
+      assert.ok(hits === 1 && left(copy) && readFileSync(stats).equals(before) && !existsSync(join(t, 'route.lock')), `copy, ${tag}: the removal was made, what stands is left, the stats as they were, the lock released`);
+    }
+    {
+      // route.lock at its release: one another run took since is left, and the command succeeds
+      const t = tmp();
+      run(req({ taskId: 'b7-7' }), { traceDir: t });
+      const lock = join(t, 'route.lock');
+      hits = 0;
+      withFs(goneThen(lock), () => status('b7-7', { traceDir: t, policyPath: POLICY_PATH }), { lockToo: true });
+      assert.ok(hits === 1 && left(lock), `lock, ${tag}: the removal was made, another run's lock is left`);
+    }
+  }
+});
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed
