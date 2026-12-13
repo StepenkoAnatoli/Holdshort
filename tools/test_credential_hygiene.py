@@ -115,6 +115,7 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        8d198f8, F1) compared as bytes, with UTF-8 characters and bytes that are none. (GPT review
        of bfd0080, F2) git's message is compared as git shows a name; and where the port names a
        file, a file made there is read by git, which names it as it is (-z), control bytes too.
+       (GPT review of d8f143e, F3) all 90 such cases qualify, and off macOS all 90 are read.
   C36. (GPT review of 8d198f8, F1, same class) a config file whose name is no UTF-8 is shown
        escaped where the output is strict UTF-8, not a traceback; a malformed one is refused.
   C37. (GPT review of bfd0080, same class as F1) config_entries() reads git's -z listing: a
@@ -1526,11 +1527,14 @@ class CredentialHygiene(unittest.TestCase):
                                          git.stderr)
                         os.unlink(made + parts[-1])
                         compared += 1
+            # 90 cases name a file in their directory, 78 of them in UTF-8, which every filesystem takes (GPT review
+            # of d8f143e, F3: the count is asserted, so a narrower qualification cannot pass with fewer files read)
+            self.assertEqual(qualified, 90, "the cases that name a file in their directory")
             self.assertEqual(compared + refused, qualified, "each case is compared or refused by the filesystem")
-            # 90 cases name a file in their directory, 78 of them in UTF-8, which every filesystem takes
             self.assertGreaterEqual(compared, 78, "git read the file made, case after case")
             if sys.platform != "darwin":
                 self.assertEqual(refused, 0, "only APFS refuses a name")
+                self.assertEqual(compared, 90, "git read every file made")
 
 
     # C36 ------------------------------------------------------------------
