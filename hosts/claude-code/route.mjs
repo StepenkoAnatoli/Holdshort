@@ -1169,8 +1169,11 @@ function ledgerAt(traceDir, keep = false) {
   const text = read.bytes.toString('utf8');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
   // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
-  // off is not, and a newline added to it makes it unparseable (second break test: H7)
-  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated: written by hand, or part of a line an append failed to finish); refusing to read or append (${path}); the lead adds the missing newline if the last line is a whole record, which changes no record, and removes the line if it is part of one`);
+  // off is not one to keep, even when only its newline is missing (a file size limit or a full disk can stop the write
+  // there): a newline added to it would record the command that failed, so the refusal tells the two apart by whether a
+  // command said it cannot append to the ledger (second break test: H7; eighth break test of #193: H3, where the
+  // refusal said a whole last line gets its newline, which changes no record)
+  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${path}); if a command said it cannot append to ledger.jsonl, the lead removes the last line, even one that reads as a whole record (an append can fail with only its newline unwritten); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one`);
   const lines = text.split('\n');
   lines.pop();
   const lastSeq = new Map();

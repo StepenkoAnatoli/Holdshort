@@ -275,7 +275,8 @@ held lock (a `lockWaitMs` it passes must be a finite number of milliseconds, 0 o
 measured on a monotonic clock, so a step of the wall clock does not stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
 it, and the fix is to add the missing newline, which changes no record; a last line an append failed to finish (its
-message says the file could not be restored) is removed instead.
+command said it cannot append to the file) is removed instead, even one that reads as a whole record, since an append
+can fail with only its newline unwritten.
 
 ## Enforced vs advisory in this host
 
