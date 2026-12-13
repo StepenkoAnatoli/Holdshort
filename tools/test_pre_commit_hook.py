@@ -22,7 +22,9 @@ index, and these tests pin it:
   4. the gate sees what `commit -a`, `--include`, `commit -- <paths>` (`--only`) and
      `commit --amend` commit, not the stale index, and never sees an unstaged change; a refused
      commit leaves the index as it was; symbolic links and line endings are
-     checked out as CI checks them out, whatever the user's config says; a submodule is gated
+     checked out as CI checks them out, whatever the user's config says, with the attributes
+     of the tree being committed, whatever tree GIT_ATTR_SOURCE or attr.tree names (break
+     test of d8f143e), and the gate is given no GIT_ATTR_SOURCE; a submodule is gated
      by the commit it records, and is not checked out even with submodule.recurse set, and
      another one staged during the gate refuses the commit; replacement objects
      (refs/replace) are applied neither to the gate's checkout nor to what the gate reads
@@ -134,6 +136,7 @@ RECORD.write_text(json.dumps({{
     "argv": sys.argv[1:],
     "git_env": sorted(k for k in LOCATION if k in os.environ),
     "no_replace": os.environ.get("GIT_NO_REPLACE_OBJECTS"),
+    "attr_source": os.environ.get("GIT_ATTR_SOURCE"),
     "head": git("rev-parse", "HEAD"),
     # what a check that reads history sees (tools/check_calibration_evidence.py): f.txt as the
     # parent commit records it, read through git, not from the checkout
@@ -775,6 +778,60 @@ class WhatTheGateSees(HookCase):
                                  "a symbolic link is checked out as a link")
                 self.assertEqual(rec["contents"]["lines.txt"], f"a{eol}b{eol}",
                                  "line endings are as committed, or as .gitattributes ask")
+                self.assert_no_leftovers(s)
+
+    def test_an_attribute_source_does_not_change_the_checkout(self):
+        # Break test of d8f143e, H5: a tree named in GIT_ATTR_SOURCE or attr.tree (Git 2.40 and later) stood in for
+        # the repository's .gitattributes in the gate's checkout, and one asking for eol=crlf checked the files out
+        # with CRLF. The checkout reads the attributes of the tree being committed, as CI's does, and the gate is
+        # given no GIT_ATTR_SOURCE.
+        def tree_with(s, attributes):
+            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=s.repo, env=s.env,
+                                  input=attributes, capture_output=True, text=True, check=True,
+                                  timeout=60).stdout.strip()
+            return subprocess.run(["git", "mktree"], cwd=s.repo, env=s.env,
+                                  input=f"100644 blob {blob}\t.gitattributes\n", capture_output=True,
+                                  text=True, check=True, timeout=60).stdout.strip()
+
+        # name: (the repository's .gitattributes, where the source is named, its attributes, line ending)
+        cases = {
+            "GIT_ATTR_SOURCE": (None, "env", "lines.txt text eol=crlf\n", "\n"),
+            "git -c attr.tree": (None, "-c", "lines.txt text eol=crlf\n", "\n"),
+            "attr.tree in the repository's config": (None, "config", "lines.txt text eol=crlf\n", "\n"),
+            "GIT_ATTR_SOURCE without the repository's eol=crlf": ("lines.txt text eol=crlf\n", "env", "", "\r\n"),
+        }
+        for name, (attributes, where, source, eol) in cases.items():
+            with self.subTest(case=name):
+                s = self.scratch()
+                if attributes:
+                    s.write(".gitattributes", attributes)
+                    s.git("add", ".gitattributes")
+                s.write("lines.txt", "a\nb\n")
+                s.git("add", "lines.txt")
+                other = tree_with(s, source)
+                env = dict(s.env)
+                args = ["commit", "-m", name]
+                if where == "env":
+                    env["GIT_ATTR_SOURCE"] = other
+                elif where == "-c":
+                    args = ["-c", f"attr.tree={other}", *args]
+                else:
+                    s.git("config", "attr.tree", other)
+                # the source applies here (Git 2.40 and later): it is what the hook must not let reach the checkout
+                said = subprocess.run(["git", *args[:-3], "check-attr", "eol", "--", "lines.txt"], cwd=s.repo,
+                                      env=env, capture_output=True, text=True, timeout=60)
+                wanted = "lines.txt: eol: unspecified\n" if attributes else "lines.txt: eol: crlf\n"
+                if said.returncode != 0 or said.stdout != wanted:
+                    self.skipTest(f"this git takes no attribute source this way: {said.stdout}{said.stderr}")
+                if s.record.exists():
+                    s.record.unlink()
+                done = subprocess.run(["git", *args], cwd=s.repo, env=env, capture_output=True, text=True,
+                                      timeout=300)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                rec = s.gate_record()
+                self.assertEqual(rec["contents"]["lines.txt"], f"a{eol}b{eol}",
+                                 "line endings are as committed, or as the commit's .gitattributes ask")
+                self.assertIsNone(rec["attr_source"], "the gate is given no GIT_ATTR_SOURCE")
                 self.assert_no_leftovers(s)
 
     def test_a_submodule_is_gated_by_the_commit_it_records(self):

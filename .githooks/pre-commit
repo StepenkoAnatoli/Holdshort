@@ -34,7 +34,10 @@
 # included (GIT_NO_REPLACE_OBJECTS=1). Filter drivers, and attributes from
 # outside the repository (core.attributesFile, .git/info/attributes), still
 # apply, as in the user's own checkout; the repository's .gitattributes name no
-# filter.
+# filter. The repository's own attributes are read from the tree being
+# committed, as CI's checkout reads them: never from a tree named in
+# GIT_ATTR_SOURCE or attr.tree (Git 2.40 and later), which the hook clears or
+# overrides, and which made the checkout's line endings that tree's.
 #
 # Nothing in the user's checkout is touched: not its files (staged, unstaged or
 # untracked), not its index or stash, and not the state of a merge,
@@ -198,6 +201,10 @@ done
 # which reads history (tools/check_calibration_evidence.py). It is what git's
 # --no-replace-objects sets.
 export GIT_NO_REPLACE_OBJECTS=1
+# Nor does a tree the caller names in GIT_ATTR_SOURCE stand in for the
+# repository's .gitattributes, for the hook's git or the gate's (see the top of
+# this file; the gate's checkout reads them from the tree being committed).
+unset GIT_ATTR_SOURCE || refuse "cannot clear GIT_ATTR_SOURCE"
 # From here git finds the repository from the checkout, as the gate does
 # (--local-state-root): the checkout must lead to it by its .git (a directory,
 # or a file as `git worktree add` and `git init --separate-git-dir` make). A
@@ -319,10 +326,13 @@ git_path -C "$WT" rev-parse --show-prefix && WT_PREFIX="$GOT"
 # inherit sparse checkout, which would leave files out of the checkout (and the
 # gate would pass without them); the sparse index and core.ignoreStat would
 # hide them from the checks below. Links and line endings as CI checks them out,
-# and no submodule checked out (see the top of this file).
+# with the repository's attributes as the tree being committed holds them
+# (GIT_ATTR_SOURCE, which overrides an attr.tree in any config; a Git older
+# than 2.40 reads neither), and no submodule checked out (see the top of this
+# file).
 wt_git() {
-  git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false -c core.ignoreStat=false \
-    -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
+  GIT_ATTR_SOURCE="$TREE" git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false \
+    -c core.ignoreStat=false -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
 }
 wt_git read-tree --no-recurse-submodules --no-sparse-checkout --reset -u "$TREE" \
   || refuse "cannot check out the content being committed"
