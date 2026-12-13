@@ -48,14 +48,15 @@ import re
 import tempfile
 
 COMMAND_LINE_CONFIG = re.compile(r"GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)")
-# `git rev-parse --local-env-vars` less GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT;
-# tools/test_run_regression.py checks that the Git it runs with lists no other. The
-# pre-commit hook asks git itself.
+# `git rev-parse --local-env-vars` less GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, for
+# every Git the gate supports; tools/test_run_regression.py checks that the Git it runs
+# with lists no other (CI runs it on Git 2.34 too). The pre-commit hook asks git itself.
 REPOSITORY_LOCATION = frozenset({
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_DIR",
     "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
     "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
     "GIT_WORK_TREE",
+    "GIT_INTERNAL_SUPER_PREFIX",  # listed by Git up to 2.39 (environment.c local_repo_env)
 })
 
 

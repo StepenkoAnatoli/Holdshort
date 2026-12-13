@@ -215,6 +215,12 @@ jobs:
       - name: Pre-commit hook suite on Git 2.34 (root)
         run: |
           set -e
+          # The workspace belongs to the runner's user, and git refuses a repository the
+          # current user does not own ("dubious ownership") unless safe.directory names it.
+          # actions/checkout names it in the global config, which the suites replace with
+          # an empty file (tools/git_env.py), so root takes the checkout over, as the next
+          # step does for its user.
+          chown -R root:root .
           for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
             echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"
           done
