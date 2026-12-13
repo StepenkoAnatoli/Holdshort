@@ -1925,6 +1925,13 @@ class BreakTestDa022c2(unittest.TestCase):
             (["--repo", REPO, "--api-root", "ftp://example.invalid"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://"], "--api-root"),
             (["--repo", REPO, "--api-root", "https://api.github.com/a b"], "--api-root"),
+            # GPT review of 3711471, F1 and F2:
+            (["--repo", REPO, "--api-root", "https://[broken"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host:bad/api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host:65536/api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3?x=1"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3?"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3#fragment"], "--api-root"),
             (["--repo", "owner/my repo", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner", "--api-root", "http://127.0.0.1:9"], "--repo"),
             (["--repo", "owner/name/extra", "--api-root", "http://127.0.0.1:9"], "--repo"),
@@ -1946,7 +1953,11 @@ class BreakTestDa022c2(unittest.TestCase):
     def test_h2_h5_good_targets_pass(self):
         for repo, root in (("StepenkoAnatoli/Holdshort", "https://api.github.com"),
                            ("o-1/r.name_x-y", "http://127.0.0.1:9"),
-                           ("o/r", "https://ghe.example.com/api/v3")):
+                           ("o/r", "https://ghe.example.com/api/v3"),
+                           ("o/r", "https://ghe.example.com:8443/api/v3/"),
+                           ("o/r", "http://[::1]:9"),
+                           # GPT review of 3711471, F3: an Enterprise Managed User owner.
+                           ("alice_contoso/project", "https://api.github.com")):
             with self.subTest(repo=repo, root=root):
                 self.assertIsNone(sc.target_error(repo, root))
 

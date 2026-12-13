@@ -280,9 +280,10 @@ def polling_error(poll_timeout, poll_interval) -> str | None:
     return None
 
 
-#: owner/name as GitHub allows them: an owner of letters, digits and hyphens;
-#: a name of letters, digits, '.', '_' and '-' (never "." or "..").
-_REPO_RE = re.compile(r"[A-Za-z0-9-]+/(?!\.\.?$)[A-Za-z0-9._-]+")
+#: owner/name as GitHub allows them: an owner of letters, digits, hyphens and
+#: underscores (an Enterprise Managed User is `handle_shortcode`); a name of
+#: letters, digits, '.', '_' and '-' (never "." or "..").
+_REPO_RE = re.compile(r"[A-Za-z0-9_-]+/(?!\.\.?$)[A-Za-z0-9._-]+")
 
 
 def target_error(repo, api_root) -> str | None:
@@ -294,10 +295,24 @@ def target_error(repo, api_root) -> str | None:
     the same on every run."""
     if not isinstance(repo, str) or not _REPO_RE.fullmatch(repo):
         return f"--repo must be owner/name, got {repo!r}"
-    parts = urllib.parse.urlsplit(api_root) if isinstance(api_root, str) else None
-    if (parts is None or parts.scheme not in ("http", "https") or not parts.hostname
-            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in api_root)):
-        return f"--api-root must be an http(s) URL with a host, got {api_root!r}"
+    bad_root = (
+        f"--api-root must be an http(s) URL with a host, a valid port if any, and no "
+        f"query or fragment, got {api_root!r}"
+    )
+    if not isinstance(api_root, str):
+        return bad_root
+    # Request paths are appended to the root, so a '?' or '#' anywhere (even an
+    # empty query) would swallow them; a path prefix such as GHES's /api/v3 is fine.
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f or ch in "?#" for ch in api_root):
+        return bad_root
+    try:
+        parts = urllib.parse.urlsplit(api_root)
+        parts.port  # raises ValueError for a port that is not a number in 0-65535
+        host = parts.hostname
+    except ValueError:  # also "Invalid IPv6 URL" for an unclosed '['
+        return bad_root
+    if parts.scheme not in ("http", "https") or not host:
+        return bad_root
     return None
 
 
