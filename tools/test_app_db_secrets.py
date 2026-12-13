@@ -49,6 +49,9 @@ Invariants under test (each one is a real failure mode, not decoration):
   A19. (GPT review of fe30970, F3) a store that is not a regular file (a FIFO, a link to a
        device, a directory) fails CLOSED without waiting: a FIFO with no writer blocked the
        check, and a device was read as a store. A regular store is read, also through a link
+  A20. (GPT review of 8d198f8, F1, same class) a store below a directory whose name is no
+       UTF-8 is reported, its name shown escaped, where the output is strict UTF-8: printing it
+       stopped the check with a traceback
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -620,6 +623,33 @@ class AppDbSecrets(unittest.TestCase):
             self.assertIn("grew past 8 bytes", str(grew.exception))
             self.assertEqual(cads.read_store(store, 64), b"y " + FAKE_ANTHROPIC.encode())
 
+
+    # A20 ------------------------------------------------------------------
+    def test_a20_a_name_that_is_no_text_is_shown_not_fatal(self):
+        """GPT review of 8d198f8, F1 (same class): a name is bytes, and one that is no UTF-8 reaches Python as
+        os.fsdecode()'s surrogates. Where the output is strict UTF-8 (a UTF-8 locale; PYTHONIOENCODING=utf-8 here),
+        printing it stopped the check with a traceback. It is shown escaped, and the hit is reported, on the machine
+        and in the commit."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            name = os.fsdecode(b"p\xff")
+            try:
+                for root in (tmp / "machine", tmp / "tree"):
+                    (root / ".config" / "freebuff-desktop" / "projects" / name).mkdir(parents=True)
+            except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
+                self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                self.skipTest(f"this filesystem refuses a name that is no UTF-8 ({e})")
+            for root in (tmp / "machine", tmp / "tree"):
+                (root / ".config" / "freebuff-desktop" / "projects" / name / "desktop-v2.db").write_bytes(
+                    b"x " + FAKE_ANTHROPIC.encode())
+            env = self._env(PYTHONIOENCODING="utf-8", USERPROFILE=str(tmp / "machine"), HOME=str(tmp / "machine"))
+            for label, extra in (("the machine", ()), ("the commit", ("--committed-tree", str(tmp / "tree")))):
+                with self.subTest(label):
+                    done = self._run(None, tmp / "b.json", *extra, env=env)
+                    self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                    self.assertIn("p\\udcff", done.stdout)
+                    self.assertIn("anthropic-key", done.stdout)
+                    self.assertNotIn("Traceback", done.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

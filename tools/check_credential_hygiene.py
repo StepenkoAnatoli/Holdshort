@@ -425,63 +425,68 @@ def git_config_files(env: dict) -> list[str]:
 def git_normalized(path: str) -> str:
     """`path` as git_system_config() (config.c) leaves GIT_CONFIG_SYSTEM before git opens it: normalized in place by
     normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, the POSIX build's
-    (`/` the only separator; the hook runs only there). Repeated separators and `.` components dropped, `x/..`
-    taken out, lexically; a trailing separator kept, and one left where the last component was `.` or `..` (`x/.`
-    is `x/`, a directory). "" where nothing is left (`.`, `x/..`): git opens no such file. Where the path climbs
-    above its start (`../x`, `a/../../b`, `/..`), git's normalization fails and git ignores that, opening what the
-    copy left in the buffer: the path itself, or a part of it already rewritten in place (`./x/../../b` is left as
-    `x/x/../../b`). That is returned too, for the filesystem to resolve as git's open does."""
-    buf = list(path) + ["\0"]
+    (`/` the only separator; the hook runs only there), on the bytes git is given (os.fsencode(), as the
+    environment and every open() take the string), not on characters. Repeated separators and `.` components
+    dropped, `x/..` taken out, lexically; a trailing separator kept, and one left where the last component was `.`
+    or `..` (`x/.` is `x/`, a directory). "" where nothing is left (`.`, `x/..`): git opens no such file. Where the
+    path climbs above its start (`../x`, `a/../../b`, `/..`), git's normalization fails and git ignores that,
+    opening what the copy left in its buffer: the path itself, or a part of it already rewritten in place, byte by
+    byte (`./x/../../b` is left as `x/x/../../b`, and `./é/../../b` as `é/` and then the last byte of `é`'s
+    two, `/../../b`). That is returned too, for the filesystem to resolve as git's open does; os.fsdecode() keeps
+    a byte that is no character (surrogateescape), so the name opened is the bytes git opens."""
+    raw = os.fsencode(path)
+    buf = bytearray(raw) + b"\0"
+    slash, dot, end = ord("/"), ord("."), 0
     src = dst = 0
-    if buf[0] == "/":                       # offset_1st_component(): the root
+    if buf[0] == slash:                     # offset_1st_component(): the root
         dst = src = 1
     dst0 = dst
-    while buf[src] == "/":
+    while buf[src] == slash:
         src += 1
     while True:
         up = False
-        if buf[src] == ".":
-            if buf[src + 1] == "\0":         # (1) "." and ends: ignore it and end
+        if buf[src] == dot:
+            if buf[src + 1] == end:         # (1) "." and ends: ignore it and end
                 src += 1
-            elif buf[src + 1] == "/":       # (2) "./": ignore it, eat the slashes and go on
+            elif buf[src + 1] == slash:     # (2) "./": ignore it, eat the slashes and go on
                 src += 2
-                while buf[src] == "/":
+                while buf[src] == slash:
                     src += 1
                 continue
-            elif buf[src + 1] == ".":
-                if buf[src + 2] == "\0":     # (3) ".." and ends: strip one and end
+            elif buf[src + 1] == dot:
+                if buf[src + 2] == end:     # (3) ".." and ends: strip one and end
                     src += 2
                     up = True
-                elif buf[src + 2] == "/":   # (4) "../": strip one, eat the slashes and go on
+                elif buf[src + 2] == slash:  # (4) "../": strip one, eat the slashes and go on
                     src += 3
-                    while buf[src] == "/":
+                    while buf[src] == slash:
                         src += 1
                     up = True
         if up:
             dst -= 1                        # to the trailing '/'
             if dst <= dst0:
-                return "".join(buf[:len(path)])     # failed: git opens what is in the buffer
-            while dst0 < dst and buf[dst - 1] != "/":
+                return os.fsdecode(bytes(buf[:len(raw)]))   # failed: git opens what is in the buffer
+            while dst0 < dst and buf[dst - 1] != slash:
                 dst -= 1
             continue
         # copy up to the next '/', and eat all '/'
         c = buf[src]
         src += 1
-        while c != "\0" and c != "/":
+        while c != end and c != slash:
             buf[dst] = c
             dst += 1
             c = buf[src]
             src += 1
-        if c == "/":
-            buf[dst] = "/"
+        if c == slash:
+            buf[dst] = slash
             dst += 1
-            while c == "/":
+            while c == slash:
                 c = buf[src]
                 src += 1
             src -= 1
         else:
             break
-    return "".join(buf[:dst])
+    return os.fsdecode(bytes(buf[:dst]))
 
 
 def builtin_system_config(env: dict) -> str | None:
@@ -1333,6 +1338,11 @@ def run(args) -> int:
 
 
 def main() -> int:
+    # A name from the filesystem or the environment can hold a byte that is no character (os.fsdecode()'s
+    # surrogates); it is shown escaped (`\udcff`), where a strict UTF-8 output would stop the check.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     return run(parse_args())
 
 

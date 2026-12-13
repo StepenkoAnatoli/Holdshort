@@ -102,10 +102,14 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        F1: include names Path takes for one (`plain.txt/`, `plain.txt`) are visited as two, in
        either order; F2: relative GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM values through
        --user-checkout, taken from the checkout as git takes them. Each compared with git's own
-       outcome in a directory holding the commit.
+       outcome in a directory holding the commit. (GPT review of 8d198f8, F1) a GIT_CONFIG_SYSTEM
+       whose failed normalization leaves part of a UTF-8 character: the outcome is git's.
   C35. (GPT review of a0790ed, F2) git_normalized() is git's normalize_path_copy(): for each
        value, relative and absolute, the path git names where it cannot read the system file,
-       climbing paths (which git leaves as its buffer holds them) included.
+       climbing paths (which git leaves as its buffer holds them) included. (GPT review of
+       8d198f8, F1) compared as bytes, with UTF-8 characters and bytes that are none.
+  C36. (GPT review of 8d198f8, F1, same class) a config file whose name is no UTF-8 is shown
+       escaped where the output is strict UTF-8, not a traceback; a malformed one is refused.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -1203,7 +1207,8 @@ class CredentialHygiene(unittest.TestCase):
         plain.txt itself is read, and refused; a link to a directory is refused as before. GPT review of a0790ed:
         F1, an include of `plain.txt/` before one of plain.txt made the second a repeat of the first (the visit's
         identity was the Path), so plain.txt was never read; F2, a relative GIT_CONFIG_GLOBAL lost its suffix when
-        taken from the checkout, and a relative GIT_CONFIG_SYSTEM was taken from it before git's normalization."""
+        taken from the checkout, and a relative GIT_CONFIG_SYSTEM was taken from it before git's normalization.
+        GPT review of 8d198f8, F1: that normalization, where it fails, leaves bytes, not characters."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1249,8 +1254,9 @@ class CredentialHygiene(unittest.TestCase):
                 done = subprocess.run(
                     [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
                      str(checkout), "--committed-tree", str(tree)],
-                    cwd=machine, capture_output=True, text=True, timeout=120, env=given)
-                git = subprocess.run(["git", "config", "--list"], cwd=tree, capture_output=True, text=True, timeout=60,
+                    cwd=machine, capture_output=True, text=True, errors="surrogateescape", timeout=120, env=given)
+                git = subprocess.run(["git", "config", "--list"], cwd=tree, capture_output=True, text=True,
+                                     errors="surrogateescape", timeout=60,
                                      env={**given, "HOME": str(tree)})
                 self.assertIn(git.returncode, (0, 128), git.stderr)
                 self.assertEqual(done.returncode, 2 if git.returncode else 0, done.stdout + done.stderr + git.stderr)
@@ -1294,6 +1300,23 @@ class CredentialHygiene(unittest.TestCase):
                                  [("GIT_CONFIG_GLOBAL", "plain.txt"), ("GIT_CONFIG_GLOBAL", "sub/../plain.txt"),
                                   ("GIT_CONFIG_SYSTEM", "plain.txt"), ("GIT_CONFIG_SYSTEM", "nothere/../plain.txt")])
 
+            # GPT review of 8d198f8, F1: git normalizes GIT_CONFIG_SYSTEM's bytes, and where that fails it opens what
+            # is left in its buffer, a character's last byte included: `./é/../../b` is opened as `é/<é's last
+            # byte>/../../b`. Where the commit holds what characters would name (é/é), git reads nothing; where it
+            # holds what git names, git reads b, malformed
+            for n, (made, expected) in enumerate((("é/é", 0), ("é/\udca9", 2))):
+                with self.subTest(GIT_CONFIG_SYSTEM="./é/../../b", made=made):
+                    tree = tmp / f"tree-bytes-{n}"
+                    try:
+                        (tree / made).mkdir(parents=True)
+                    except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
+                        self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                        continue
+                    (tree / "b").write_text("not config\n[unclosed\n", encoding="utf-8")
+                    got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./é/../../b"})
+                    if sys.platform.startswith("linux"):
+                        self.assertEqual(got, expected)
+
     # C35 ------------------------------------------------------------------
     @unittest.skipIf(sys.platform == "win32", "git for Windows also takes `\\` and drive prefixes")
     def test_c35_git_normalized_is_gits_own_normalization(self):
@@ -1301,12 +1324,20 @@ class CredentialHygiene(unittest.TestCase):
         opened. git_normalized() is checked against git's own answer for each value, relative and absolute: the
         path git names where it cannot read the file (`unable to read config file '<path>'`, or `unable to access
         '<path>'` for a directory). Where the path climbs above its start, git's normalization fails and git
-        opens what is left in its buffer; that is checked too."""
+        opens what is left in its buffer; that is checked too. GPT review of 8d198f8, F1: the buffer holds bytes, so
+        a multibyte character copied there leaves its tail where it stood; values with UTF-8 characters, and bytes
+        that are none (os.fsdecode()'s surrogates), are compared as the bytes git names, where the normalization
+        fails and where such a byte is kept by one that succeeds."""
         corpus = ["x/.", "x/..", ".", "..", "../x", "a/../../b", "./x/../../b", "//x//y", "x//y", "/x/../..", "/..",
                   "/../x", "/", "//", "///x", "a//b/./", "x/./y/../z/", ".x", "..x", "x/...", "./.", "a/./../b",
                   "a/b/c/../../..", "a/b/c/../../../..", "./x/./y/../../..", "x/../../y/./z", "././a/b/../../../c",
                   "a/", "a/./", "a/../", "../", "../../", "a/b/", "..//x", "x/..//y/.", "/./x/", "/x/./",
-                  "/x/y/../../../z", "x/.../..", "...", ".../x"]
+                  "/x/y/../../../z", "x/.../..", "...", ".../x",
+                  "./é/../../b", "./日本/../../b", "ü/x/../../../c", "./é/./ab/../../../z", ".//é//../../b",
+                  "./😀/../../b", "././é/日/../../../b", "é/..", "é/./日本/", "é/../x", "./.é/../../b", "./é./../../b",
+                  "./x/é/../../../b", "/é/../..", "/./é/../../b", "a/./é/../../../ü", "./\udcff/../../b",
+                  "./\udcc3/../../b", "\udcff/..", "./a\udca9b/../../c", "./é\udcff/../../z",
+                  "\udcff/x/../b", "./\udcff/./b/", "a\udca9b/c/..", "./é\udcff/.", "\udcc3/", "é/\udca9/x/.."]
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             for value in corpus:
@@ -1316,12 +1347,48 @@ class CredentialHygiene(unittest.TestCase):
                                              capture_output=True, timeout=60,
                                              env={"PATH": os.environ["PATH"], "HOME": str(tmp), "LC_ALL": "C",
                                                   "GIT_CONFIG_SYSTEM": raw})
-                        named = (cch.UNREAD_CONFIG.match(git.stderr)
-                                 or re.match(rb"warning: unable to access '(.*?)': Is a directory\n", git.stderr))
+                        # git names the path it opened: in its last words, or, for a directory, in its warning
+                        named = (re.search(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", git.stderr, re.S)
+                                 or re.match(rb"warning: unable to access '(.*?)': [^\n]*\n", git.stderr))
                         self.assertEqual(git.returncode, 128, git.stdout)
                         self.assertIsNotNone(named, git.stderr)
-                        self.assertEqual(cch.git_normalized(raw), os.fsdecode(named.group(1)))
+                        self.assertEqual(os.fsencode(cch.git_normalized(raw)), named.group(1))
 
+
+    # C36 ------------------------------------------------------------------
+    def test_c36_a_name_that_is_no_text_is_shown_not_fatal(self):
+        """GPT review of 8d198f8, F1 (same class): a config file's name is bytes, and git_normalized() now keeps the
+        bytes git opens, which can be no UTF-8 (`./é/../../b` leaves part of `é`). Where the output is strict UTF-8 (a
+        UTF-8 locale; PYTHONIOENCODING=utf-8 here), listing such a name among the files read stopped the check with
+        a traceback. It is shown escaped; a malformed one is refused as before."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            env["PYTHONIOENCODING"] = "utf-8"
+            (tmp / "caller-home").mkdir()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            machine.mkdir()
+            name = os.fsdecode(b"\xff.cfg")
+            for n, (body, expected) in enumerate((("[core]\n\tabbrev = 9\n", 0), ("[unclosed\n", 2))):
+                with self.subTest(expected=expected):
+                    tree = tmp / f"tree-{n}"
+                    tree.mkdir()
+                    try:
+                        (tree / name).write_text(body, encoding="utf-8")
+                    except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
+                        self.assertIn(e.errno, (errno.EILSEQ, errno.EINVAL), e)
+                        self.skipTest(f"this filesystem refuses a name that is no UTF-8 ({e})")
+                    (tree / ".gitconfig").write_bytes(b"[include]\n\tpath = \xff.cfg\n")
+                    done = subprocess.run(
+                        [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                         str(checkout), "--committed-tree", str(tree)],
+                        cwd=machine, capture_output=True, text=True, errors="surrogateescape", timeout=120, env=env)
+                    self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+                    self.assertIn("\\udcff.cfg in the commit", done.stdout if expected == 0 else done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -497,6 +497,11 @@ def run(args) -> int:
 
 
 def main() -> int:
+    # A name from the filesystem or the environment can hold a byte that is no character (os.fsdecode()'s
+    # surrogates); it is shown escaped (`\udcff`), where a strict UTF-8 output would stop the check.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     return run(parse_args())
 
 
