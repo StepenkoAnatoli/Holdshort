@@ -3277,6 +3277,34 @@ class Control(unittest.TestCase):
     def test_it(self):
         self.record(Path("known.txt"))
         self.record(Path("other.json"))
+
+
+class Another(unittest.TestCase):
+    def send(self, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_gpt_r35_another_receiver(self):
+        self.send(Path("known.txt"))
+        other = self
+        other.send(Path("unexpected.csv"))
+
+
+class Skipped(unittest.TestCase):
+    @unittest.skipIf(False, "never skipped")
+    def emit_skipped(self, path):
+        path.write_text("fixture")
+
+    def test_r35_a_skip_decorator_control(self):
+        self.emit_skipped(Path("known.txt"))
+
+
+class Decorated(unittest.TestCase):
+    @staticmethod
+    def put_static(name, path):
+        path.write_text("fixture")  # EXPECT
+
+    def test_r35_a_static_method(self):
+        self.put_static(Path("known.txt"), Path("unexpected.csv"))
 '''
 
 

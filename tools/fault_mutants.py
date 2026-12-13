@@ -2024,8 +2024,9 @@ class WrittenNames:
 
     def _plain(self, fn) -> list[str] | None:
         a = fn.args
-        if fn.decorator_list or a.posonlyargs or a.vararg or a.kwonlyargs or a.kwarg or a.defaults:
-            return None
+        if (not all(_keeps_instance(d, self.tree) for d in fn.decorator_list) or a.posonlyargs or a.vararg
+                or a.kwonlyargs or a.kwarg or a.defaults):
+            return None  # decorated but by unittest's skip decorators (the coordinator, from #187's skipIf tests)
         return [x.arg for x in a.args]
 
     def _parameter(self, b: ast.arg, fn: ast.AST, depth: int):
@@ -2068,6 +2069,9 @@ class WrittenNames:
                         isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == method for s in c.body):
                     family.add(name)
                     grew = True
+        if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == method
+               and not all(_keeps_instance(d, self.tree) for d in s.decorator_list) for s in cls.body):
+            return []  # a decorated method: its first parameter need not be the instance (GPT on 5a84be7, F4)
         calls = []
         for name in family:
             for n in ast.walk(self.classes[name]):
@@ -2076,19 +2080,15 @@ class WrittenNames:
                     call = self.parents.get(id(n))
                     if not (isinstance(call, ast.Call) and call.func is n):
                         return []
+                    if _self_method(n.value, lambda x: self.parents.get(id(x))) is None:
+                        return []  # a self that is not its method's instance (GPT on 5a84be7, F3, F4)
                     calls.append(call)
         accepted = {id(c.func) for c in calls}
         bases = {id(b) for c in self.classes.values() for b in c.bases}
         for n in ast.walk(self.tree):  # every other way to reach the method, anywhere in the file
             if isinstance(n, ast.Attribute) and n.attr == method and id(n) not in accepted:
-                receiver = n.value
-                while isinstance(receiver, ast.Attribute):
-                    receiver = receiver.value
-                if (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)
-                        and receiver.func.id in ("super", "type")
-                        or n.value is receiver and isinstance(receiver, ast.Name)
-                        and receiver.id in {"self", "cls"} | family):
-                    return []  # T.<method>(self, ...), a stored self.<method>, super().<method>, type(self) ...
+                if not self._outside(n.value, family, method):  # T.<method>(self, ...), other = self;
+                    return []  # other.<method>, super(), a stored self.<method> ... (GPT on 660c1df, F4; 5a84be7, F3)
             elif isinstance(n, ast.Name) and (n.id == method or n.id in family and id(n) not in bases
                                               and not self._class_read(n, method)):
                 return []  # the bare name; a class of the family used (an instance made, the class passed on)
@@ -2098,6 +2098,54 @@ class WrittenNames:
                 return []  # reached by its name
         return calls
 
+
+    def _outside(self, e: ast.AST, family: set, method: str, depth: int = 0) -> bool:
+        """e, a receiver of <method>, is proven never an instance of the family: a module (os.write); a class of
+        the file outside the family (Broken.write); a name every binding of which is an import, or the value (or
+        a with item's target) of a call of something outside the family (open, io.StringIO, Tee()); or self.<x>
+        (x not method) whose every store in the file is such a value (self.wfile = Tee()), or which the file never
+        stores (set by a library base class). Anything else, self or a name bound to it included, is not."""
+        if depth > 8:
+            return False
+        if isinstance(e, ast.Name):
+            if e.id in ("self", "cls") or e.id in family:
+                return False
+            bound = self.names.chain_bindings(e, e.id)
+            return bool(bound) and all(self._value_outside(b, family, method, depth) for b in bound)
+        if (isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id == "self"
+                and e.attr != method):
+            stores = [n for n in ast.walk(self.tree) if isinstance(n, ast.Attribute) and n.attr == e.attr
+                      and isinstance(n.ctx, (ast.Store, ast.Del))]
+            return all(self._value_outside(s, family, method, depth) for s in stores)
+        return False
+
+    def _value_outside(self, b: ast.AST, family: set, method: str, depth: int) -> bool:
+        """The value binding b (a binding node of a name, or a stored attribute) gets is proven outside the
+        family."""
+        if isinstance(b, (ast.Import, ast.ImportFrom)):
+            return True
+        if isinstance(b, ast.ClassDef):
+            return b.name not in family and not any(isinstance(x, ast.Name) and x.id in family for x in b.bases)
+        p = self.parents.get(id(b))
+        value = None
+        if isinstance(p, ast.withitem) and p.optional_vars is b:
+            value = p.context_expr
+        elif isinstance(p, ast.Assign) and p.targets == [b]:
+            value = p.value
+        elif isinstance(p, ast.Tuple) and isinstance(self.parents.get(id(p)), ast.Assign) and (
+                self.parents[id(p)].targets == [p] and isinstance(self.parents[id(p)].value, ast.Tuple)
+                and len(self.parents[id(p)].value.elts) == len(p.elts)):
+            value = self.parents[id(p)].value.elts[p.elts.index(b)]
+        if isinstance(value, ast.Call):
+            f = value.func
+            made = self.names.chain_bindings(f, f.id) if isinstance(f, ast.Name) else []
+            if len(made) == 1 and isinstance(made[0], ast.ClassDef):  # an instance of a class of the file
+                return self._value_outside(made[0], family, method, depth + 1)
+            meaning = self.names.resolve(f) or ""
+            return meaning == "open" or "." in meaning and meaning.split(".")[0] not in ("self", "cls")
+        if value is not None:
+            return self._outside(value, family, method, depth + 1)
+        return False
 
     def _class_read(self, n: ast.Name, method: str) -> bool:
         """n, a class's name, used in no way that reaches method: <class>.<another attribute>; vars(<class>);
@@ -2834,6 +2882,50 @@ def _copied_tree(node: ast.Call, path: ast.AST, names: Names, parents: dict[int,
     scope = names.scopes(node)[0]
     return any(isinstance(n, ast.Call) and names.resolve(n.func) == "shutil.copytree" and len(n.args) == 2
                and ast.unparse(n.args[1]) == ast.unparse(path.left) for n in ast.walk(scope))
+
+
+def _self_method(node: ast.Name, up) -> ast.FunctionDef | None:
+    """The method whose instance node (a Name self) is, else None: the function holding node that stands directly in
+    a class body, undecorated but by unittest's skip decorators (_keeps_instance: a staticmethod's or classmethod's
+    first parameter is no instance: GPT on 5a84be7, F4),
+    with self its first plain parameter and no other binding of self anywhere in it, nested functions, except and
+    with names included (the whole binding index, not only assignments). up: a node's parent."""
+    fn = up(node)
+    while fn is not None and not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                  and isinstance(up(fn), ast.ClassDef)):
+        if isinstance(fn, ast.ClassDef):
+            return None
+        fn = up(fn)
+    if fn is None:
+        return None
+    module = fn
+    while up(module) is not None:
+        module = up(module)
+    a = fn.args
+    if (not all(_keeps_instance(d, module) for d in fn.decorator_list) or a.posonlyargs or not a.args
+            or a.args[0].arg != "self"):
+        return None
+    return fn if _bindings(fn, "self", whole=True) == [a.args[0]] else None
+
+
+UNITTEST_KEEPERS = frozenset({"skip", "skipIf", "skipUnless", "expectedFailure"})  # decorators that return the
+# method itself, or one calling it with the same arguments (the coordinator, from #187's skipIf tests)
+
+
+def _keeps_instance(d: ast.AST, tree: ast.AST) -> bool:
+    """d, a decorator, is unittest's skip, skipIf, skipUnless or expectedFailure (called or bare), known by its
+    binding: unittest.<it> with unittest bound once, by import unittest; or <it> bound once, by from unittest import
+    <it>. Any other decorator (staticmethod, classmethod, functools.wraps ...) is refused."""
+    f = d.func if isinstance(d, ast.Call) else d
+    if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.attr in UNITTEST_KEEPERS:
+        b = _bindings(tree, f.value.id, whole=True)
+        return (len(b) == 1 and isinstance(b[0], ast.Import)
+                and any(x.name == "unittest" and (x.asname or x.name) == f.value.id for x in b[0].names))
+    if isinstance(f, ast.Name):
+        b = _bindings(tree, f.id, whole=True)
+        return (len(b) == 1 and isinstance(b[0], ast.ImportFrom) and b[0].module == "unittest" and not b[0].level
+                and any(x.name in UNITTEST_KEEPERS and (x.asname or x.name) == f.id for x in b[0].names))
+    return False
 
 
 def _class_attribute(tree: ast.AST, e: ast.Attribute) -> str | None:
