@@ -48,11 +48,27 @@ Surfaces and resolution (each overridable for tests, matching the app_db precede
     %APPDATA%/GitHub CLI, else $XDG_CONFIG_HOME/gh, else <home>/.config/gh.
   * git's plaintext store: <home>/.git-credentials.
   * loose secret files: <home>/.secrets/holdshort (top-level entry names only; contents never read).
-  * user home for git config: USERPROFILE wins over HOME, because the pre-commit hook
-    runs this check with HOME=<the user's checkout> (tools/run_regression.py, as the hook before it
-    did) and a machine config read through that HOME would silently miss the user's real
-    credential config. There git config is read in the user's checkout, so an includeIf
-    "onbranch:" or "gitdir:" and a relative GIT_CONFIG_GLOBAL apply as to the user's own git.
+  * user home for git config: USERPROFILE wins over HOME, because under the pre-commit hook
+    HOME is the user's checkout (--user-checkout below, as the stash-based hook set HOME) and a
+    machine config read through that HOME would silently miss the user's real credential
+    config.
+
+Where it looks (tools/run_regression.py chooses; the pre-commit hook names the user's checkout):
+  * default: this machine, from the working directory and environment the check was started
+    with (CI, and a run by hand).
+  * --user-checkout DIR: the user's checkout, as the stash-based pre-commit hook ran this check
+    there. DIR is the home (HOME; USERPROFILE still wins where it is set), relative paths in
+    USERPROFILE, APPDATA, XDG_CONFIG_HOME, GH_CONFIG_DIR, GIT_CONFIG_GLOBAL and
+    GIT_CONFIG_SYSTEM are taken from DIR, and git config is read as git reads it in DIR
+    (`git -C DIR config`): its local config, and an includeIf "onbranch:" or "gitdir:", apply
+    as to the user's own git. The check itself still runs where it was started: its own files,
+    the programs PATH finds, Python's setup (tools/user_checkout.py).
+  * --committed-tree DIR: only what a commit puts at the home-relative paths above, in DIR, a
+    checkout of the staged tree (the stash-based hook's HOME held the staged tree too): the
+    legacy custody folder (fail-closed), .secrets/holdshort entry names, and every
+    .git-credentials line (a plaintext credential in the repository, whatever helper is
+    configured). No credential store, gh config or git config is read, so nothing about the
+    machine, or about where the tree is checked out, decides the result. Same baseline.
 
 Output discipline: target names, hosts, usernames and helper names only — never a
 secret. hosts.yml `oauth_token` is inspected only as "present or placeholder", the
@@ -68,7 +84,8 @@ Exit codes (stop-the-line, matching check_secrets.py / check_app_db_secrets.py):
      an unreadable hosts.yml could be hiding an orphan, so it is never "clean". Also while
      the pre-rename custody folder <home>/.secrets/smart-router exists (ADR-0003), with or
      without --secrets-dir; <home> is USERPROFILE, else HOME, so under the pre-commit hook
-     (HOME=<the user's checkout>) only Windows still sees the real home
+     (--user-checkout) only Windows still sees the real home; with --committed-tree, while
+     the tree holds it
 """
 from __future__ import annotations
 
@@ -83,6 +100,8 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+import user_checkout  # noqa: E402
 BASELINE_DEFAULT = TOOLS / "credential_hygiene_baseline.json"
 GH_CONFIG_ENV = "GH_CONFIG_DIR"
 CREDENTIALS_FILE_NAME = ".git-credentials"
@@ -90,6 +109,10 @@ SECRETS_DIR_NAME = ".secrets/holdshort"
 # ADR-0003: the custody folder's name before the rename. A machine that still has it has not
 # migrated, and its keys would sit outside this check, so its presence fails closed. Never read.
 LEGACY_SECRETS_DIR_NAME = ".secrets/smart-router"
+# With --user-checkout, relative paths in these are taken from the checkout, as when this
+# check ran there (git itself also runs there, `git -C`).
+RELATIVE_FROM_CHECKOUT = ("USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", GH_CONFIG_ENV,
+                          "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
 
 # Helpers that read from a store this check can see. Matching is by the family name a
 # helper is written as (`manager`, a path to git-credential-manager, `!`-commands, ...).
@@ -274,7 +297,8 @@ class ConfigEntry:
 
 
 def user_home(env: dict | None = None) -> Path | None:
-    """The real user home: USERPROFILE wins over HOME (under the hook HOME is the user's checkout)."""
+    """The real user home: USERPROFILE wins over HOME (under the hook HOME is the user's
+    checkout, --user-checkout)."""
     env = env if env is not None else os.environ
     for var in ("USERPROFILE", "HOME"):
         if env.get(var):
@@ -286,8 +310,9 @@ def user_home(env: dict | None = None) -> Path | None:
 
 
 def git_env() -> dict:
-    """os.environ with HOME pinned to the real user home, so a hook-exported HOME
-    cannot hide the user's credential config from the chain computation."""
+    """os.environ with HOME pinned to the real user home, so the HOME the check runs with
+    (under the pre-commit hook, the user's checkout) cannot hide the user's credential
+    config from the chain computation where USERPROFILE names the real one."""
     env = dict(os.environ)
     home = user_home(env)
     if home is not None:
@@ -295,10 +320,12 @@ def git_env() -> dict:
     return env
 
 
-def config_entries(env: dict) -> list[ConfigEntry]:
-    """All git config entries in file order (`--show-origin`), for chain computation."""
+def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]:
+    """All git config entries in file order (`--show-origin`), for chain computation, as git
+    reads them in `checkout` (default: the working directory)."""
+    where = ["-C", str(checkout)] if checkout is not None else []
     try:
-        proc = subprocess.run(["git", "config", "--list", "--show-origin"], env=env,
+        proc = subprocess.run(["git", *where, "config", "--list", "--show-origin"], env=env,
                               capture_output=True, timeout=60)
     except OSError as e:
         raise FailClosed(f"git config could not run ({e})") from e
@@ -551,6 +578,41 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
     return findings, info, other
 
 
+def committed_findings(tree: Path) -> tuple[list[Finding], str]:
+    """(findings, secrets description) for what a commit puts at the home-relative paths in
+    `tree`, a checkout of it. Fail-closed on the legacy custody folder. No store, gh config or
+    git config is read: a credential in the repository is a finding whatever helper is set."""
+    refuse_legacy_secrets_dir(tree)
+    findings: list[Finding] = []
+    creds_path = tree / CREDENTIALS_FILE_NAME
+    if creds_path.is_file():
+        try:
+            creds, malformed = parse_credentials_file(decode(creds_path.read_bytes()))
+        except OSError as e:
+            raise FailClosed(f"{creds_path} is unreadable ({e})") from e
+        for entry in creds:
+            findings.append(Finding(
+                "stale-plaintext-credential", f"store-file:{entry.host}",
+                f"{CREDENTIALS_FILE_NAME} line {entry.line} in the commit holds a credential "
+                f"for {entry.host}: a plaintext credential in the repository",
+                f"take {CREDENTIALS_FILE_NAME} out of the commit "
+                f"(`git rm --cached {CREDENTIALS_FILE_NAME}`)"))
+        for bad in malformed:
+            findings.append(Finding(
+                "stale-plaintext-credential", f"store-file:line-{bad.line}",
+                f"{CREDENTIALS_FILE_NAME} line {bad.line} in the commit is not a usable entry "
+                f"({bad.reason})",
+                f"take {CREDENTIALS_FILE_NAME} out of the commit"))
+    names, desc = plaintext_names(tree / SECRETS_DIR_NAME)
+    for name in names:
+        findings.append(Finding(
+            "plaintext-credential-file", f"plaintext-file:{name}",
+            f"{SECRETS_DIR_NAME}/{name} is in the commit: key material in the repository "
+            "(flagged by name only — contents were never read)",
+            f"take {SECRETS_DIR_NAME}/{name} out of the commit"))
+    return findings, desc
+
+
 # ---------------------------------------------------------------- baseline
 
 def load_baseline(path: Path) -> dict[str, str]:
@@ -602,17 +664,31 @@ def parse_args(argv: list[str] | None = None):
                     help="record the subjects of all current findings, then exit 0 "
                          "(use after triage)")
     ap.add_argument("--note", default="", help="note to store alongside an --update-baseline run")
-    return ap.parse_args(argv)
+    ap.add_argument("--user-checkout", type=Path, default=None,
+                    help="audit this checkout of the user's as the stash-based pre-commit hook "
+                         "ran this check there: it is the home (USERPROFILE still wins), relative "
+                         "paths in the environment are taken from it, git config is read there; "
+                         "the check itself runs where it was started")
+    ap.add_argument("--committed-tree", type=Path, default=None,
+                    help="audit only what a commit puts at the home-relative paths in this "
+                         "checkout of it (legacy custody folder, .secrets/holdshort names, "
+                         ".git-credentials lines); nothing about the machine is read")
+    args = ap.parse_args(argv)
+    if args.committed_tree is not None and any(
+            v is not None for v in (args.store_listing, args.gh_config_dir, args.credentials_file,
+                                    args.secrets_dir, args.user_checkout)):
+        ap.error("--committed-tree reads only the tree it names; it takes no other surface")
+    return args
 
 
 def inspect(store_path: Path | None = None, gh_config_override: Path | None = None,
             credentials_file: Path | None = None, platform: str | None = None,
             config: list[ConfigEntry] | None = None,
-            secrets_dir: Path | None = None):
+            secrets_dir: Path | None = None, config_checkout: Path | None = None):
     """Gather every surface once, for the CLI and for tests.
     Returns (entries, store_desc, store_available, hosts, hosts_desc, creds, malformed,
     config, secret_names, secrets_desc). Pass secrets_dir=None to use <home>/.secrets/holdshort;
-    tests may pass an explicit dir."""
+    tests may pass an explicit dir. Git config is read in config_checkout, if given."""
     entries, store_desc = store_listing(store_path, platform)
     store_available = (store_path is not None) or (platform or os.name) == "nt"
     config_dir = resolve_gh_config_dir(gh_config_override)
@@ -628,7 +704,7 @@ def inspect(store_path: Path | None = None, gh_config_override: Path | None = No
         except OSError as e:
             raise FailClosed(f"{creds_path} is unreadable ({e})") from e
     if config is None:
-        config = config_entries(git_env())
+        config = config_entries(git_env(), config_checkout)
     secrets_path = secrets_dir if secrets_dir is not None else resolve_secrets_dir(None)
     # with an explicit --secrets-dir too: the old folder's keys sit outside the check either way
     refuse_legacy_secrets_dir(home)
@@ -637,12 +713,48 @@ def inspect(store_path: Path | None = None, gh_config_override: Path | None = No
             config, secret_names, secrets_desc)
 
 
+def run_committed(args) -> int:
+    """--committed-tree: the findings of committed_findings(), judged against the baseline."""
+    tree = args.committed_tree
+    if not tree.is_absolute() or not tree.is_dir():
+        raise FailClosed(f"--committed-tree {str(tree)!r} is not an absolute path to a directory")
+    findings, secrets_desc = committed_findings(tree)
+    baseline = load_baseline(args.baseline)
+    new = [f for f in findings if f.subject not in baseline]
+    known = [f for f in findings if f.subject in baseline]
+    if args.update_baseline:
+        for f in new:
+            baseline[f.subject] = f"class={f.cls}; {args.note}" if args.note else f"class={f.cls}"
+        save_baseline(args.baseline, baseline, args.note)
+        print(f"credential_hygiene: baseline updated — {len(new)} entry(ies) recorded in "
+              f"{args.baseline}")
+        return 0
+    if new:
+        print(f"credential_hygiene: {len(new)} NEW finding(s) in the committed tree {tree} — "
+              "DO NOT COMMIT until triaged:")
+        for f in new:
+            for line in f.render():
+                print(line)
+        return 1
+    print(f"credential_hygiene: committed tree {tree} clean (0 new findings; {len(known)} "
+          f"baselined; secrets: {secrets_desc})")
+    return 0
+
+
 def run(args) -> int:
     try:
+        if args.committed_tree is not None:
+            return run_committed(args)
+        if args.user_checkout is not None:
+            try:
+                user_checkout.adopt(args.user_checkout, RELATIVE_FROM_CHECKOUT)
+            except ValueError as e:
+                raise FailClosed(str(e)) from e
         (entries, store_desc, store_available, hosts, hosts_desc,
          creds, malformed, config, secret_names, secrets_desc) = inspect(
             store_path=args.store_listing, gh_config_override=args.gh_config_dir,
-            credentials_file=args.credentials_file, secrets_dir=args.secrets_dir)
+            credentials_file=args.credentials_file, secrets_dir=args.secrets_dir,
+            config_checkout=args.user_checkout)
         baseline = load_baseline(args.baseline)
         findings, info, other = hygiene_findings(
             entries, store_available, hosts, creds, malformed, config, secret_names)

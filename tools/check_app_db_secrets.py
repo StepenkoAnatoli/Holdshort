@@ -18,15 +18,26 @@ Exit codes (stop-the-line, matching check_secrets.py):
   2  fail-closed — the scan corpus is incomplete: a store is unreadable or
      oversized, or the baseline file is unreadable/malformed
 
-Path resolution — ordering matters: under the pre-commit hook this check runs
-with HOME set to the user's checkout (`tools/run_regression.py`, as the hook
-before it did), so HOME alone would resolve to the checkout and silently SKIP
-on every real hook run. Order:
+Path resolution — ordering matters: under the pre-commit hook HOME is the
+user's checkout (--user-checkout below, as the stash-based hook set HOME), so
+HOME alone would resolve to the checkout and silently SKIP on every real hook
+run. Order:
   1. FREEBUFF_APP_DB_DIR       explicit override (tests / other machines);
                                if set, it must exist or the run fails closed
   2. USERPROFILE, then HOME    -> <root>/.config/freebuff-desktop
   3. Path.home()               -> same suffix
 A machine with no app directory (CI runners, fresh clones) exits 0 with SKIP.
+
+Where it looks (tools/run_regression.py chooses; the pre-commit hook names the
+user's checkout):
+  * default: the order above, from the environment the check was started with.
+  * --user-checkout DIR: the user's checkout, as the stash-based pre-commit hook
+    ran this check there: DIR is HOME, and relative paths in FREEBUFF_APP_DB_DIR
+    and USERPROFILE are taken from DIR. The check itself still runs where it
+    was started (tools/user_checkout.py).
+  * --committed-tree DIR: only DIR/.config/freebuff-desktop, in DIR, a checkout
+    of the staged tree (the stash-based hook's HOME held the staged tree too);
+    SKIP when the tree has none. The environment is not read.
 
 Matching: stores are binary; each file is decoded latin-1 (1 char == 1 byte,
 lossless) so the audited str patterns from tools/check_secrets.py can be
@@ -50,8 +61,12 @@ TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import check_secrets as cs  # noqa: E402  (reuse the audited pattern definitions)
+import user_checkout  # noqa: E402
 
 APP_DIR_ENV = "FREEBUFF_APP_DB_DIR"
+APP_DIR_IN_HOME = Path(".config") / "freebuff-desktop"
+# With --user-checkout, relative paths in these are taken from the checkout.
+RELATIVE_FROM_CHECKOUT = (APP_DIR_ENV, "USERPROFILE")
 STORE_GLOB = "desktop-v2.*"
 BASELINE_DEFAULT = TOOLS / "app_db_secrets_baseline.json"
 MAX_BYTES = 512 * 1024 * 1024  # a store bigger than this is fail-closed, not skipped
@@ -178,14 +193,44 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--update-baseline", action="store_true",
                     help="record the digests of all current hits, then exit 0 (use after triage)")
     ap.add_argument("--note", default="", help="note to store alongside an --update-baseline run")
-    return ap.parse_args(argv)
+    ap.add_argument("--user-checkout", type=Path, default=None,
+                    help="audit this checkout of the user's as the stash-based pre-commit hook "
+                         "ran this check there (HOME, and relative paths in the environment); "
+                         "the check itself runs where it was started")
+    ap.add_argument("--committed-tree", type=Path, default=None,
+                    help="scan only <tree>/.config/freebuff-desktop in this checkout of a "
+                         "commit; the environment is not read")
+    args = ap.parse_args(argv)
+    if args.committed_tree is not None and (args.db_dir is not None or args.user_checkout is not None):
+        ap.error("--committed-tree reads only the tree it names")
+    return args
+
+
+def committed_app_dir(tree: Path) -> Path | None:
+    """<tree>/.config/freebuff-desktop, or None when the committed tree has none."""
+    if not tree.is_absolute() or not tree.is_dir():
+        raise FailClosed(f"--committed-tree {str(tree)!r} is not an absolute path to a directory")
+    app_dir = tree / APP_DIR_IN_HOME
+    return app_dir if app_dir.is_dir() else None
 
 
 def run(args) -> int:
-    if args.db_dir is not None:
-        os.environ[APP_DIR_ENV] = str(args.db_dir)
     try:
-        app_dir = resolve_app_dir()
+        if args.committed_tree is not None:
+            app_dir = committed_app_dir(args.committed_tree)
+            if app_dir is None:
+                print(f"app_db_secrets: SKIP — the committed tree {args.committed_tree} has no "
+                      f"{APP_DIR_IN_HOME.as_posix()}")
+                return 0
+        else:
+            if args.user_checkout is not None:
+                try:
+                    user_checkout.adopt(args.user_checkout, RELATIVE_FROM_CHECKOUT)
+                except ValueError as e:
+                    raise FailClosed(str(e)) from e
+            if args.db_dir is not None:
+                os.environ[APP_DIR_ENV] = str(args.db_dir)
+            app_dir = resolve_app_dir()
         if app_dir is None:
             print("app_db_secrets: SKIP — no Freebuff app dir on this machine "
                   "(expected on CI runners and fresh clones)")

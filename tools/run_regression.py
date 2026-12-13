@@ -82,22 +82,29 @@ feedback.
 Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
 content being committed, with HOME set to that worktree, and passes the user's checkout with
 --local-state-root. The option must name the top of a checkout of the same repository as the
-gate's own, or the gate fails before any check runs. With it:
+gate's own, or the gate fails before any check runs. Every check still runs in the checkout
+the gate runs in, with the gate's environment (its own files, the programs PATH finds,
+Python's setup); the option only adds arguments that name what a check audits. With it:
   * the checks in LOCAL_STATE_ARGS audit local state git does not track (the live-fill sheet,
     the messages store), which that worktree does not hold. Each runs twice: as always, on
     the checkout the gate runs in (where a tracked copy of that state is the committed one),
     and again on the named checkout;
   * the checks in HOME_CHECKS audit the user's machine through a home directory (USERPROFILE,
-    else HOME): credentials and their git config, the custody tree, the app stores. The
-    stash-based hook ran them in the user's checkout with HOME set to it, so on POSIX they
-    read the files there that git does not track (.git-credentials, .secrets/, .config/),
-    and credential_hygiene read the git config that applies to the user's checkout (its
-    branch for includeIf "onbranch:", its paths for "gitdir:" and a relative
-    GIT_CONFIG_GLOBAL). In the worktree, on a detached HEAD at another path, that config can
-    differ either way. So each runs there again, in place of its run in the worktree: the
-    gate's own checker (by absolute path, never the user's unstaged copy), with the named
-    checkout as its working directory and HOME, and no bytecode written there.
-Without the option, every check runs in the checkout the gate runs in, as before.
+    else HOME): credentials and their git config, the app stores. The stash-based hook ran
+    them in the user's checkout with HOME set to it, so on POSIX they read the files at
+    home-relative paths there (.git-credentials, .secrets/, .config/): the staged tree's (the
+    stash had left the index in the working tree) and the ignored ones; and
+    credential_hygiene read the git config that applies to the user's checkout (its branch
+    for includeIf "onbranch:", its paths for "gitdir:" and a relative GIT_CONFIG_GLOBAL).
+    From the worktree, on a detached HEAD at another path, that config can differ either
+    way. So each runs twice, in place of its plain run: with --committed-tree <the gate's
+    checkout>, which audits only what the commit puts at those paths and reads nothing about
+    the machine; and with --user-checkout <the named checkout>, which makes that checkout the
+    home inside the check, after Python has started (and credential_hygiene reads git config
+    as git does there); see tools/user_checkout.py. custody_acl reads USERPROFILE, else HOME,
+    too, but judges only on Windows, where USERPROFILE names the real profile under any
+    HOME, so it runs as without the option.
+Without the option, every check runs as before.
 Of the gate's other checks, none reads a home directory or the working directory's untracked
 files, and tools/check_hook_wiring.py reads only the repository's own config file
 (`git config --local`, no includes), which is the same in every checkout.
@@ -254,45 +261,28 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
 
 # The checks that audit the user's machine through a home directory, and, for
 # credential_hygiene, the git config that applies to the user's checkout. With
-# LOCAL_STATE_OPTION each runs in that checkout with HOME set to it (see the top of this file).
-HOME_CHECKS = ("credential_hygiene", "custody_acl", "app_db_secrets")
+# LOCAL_STATE_OPTION each runs on the committed tree and on that checkout, in place of its
+# plain run (see the top of this file).
+HOME_CHECKS = ("credential_hygiene", "app_db_secrets")
 
 
 def commands(root: Path | None = None) -> list:
-    """(name, command, home) for each check, in order. `home` is None for a check that runs in
-    the checkout the gate runs in; with a local-state checkout, each local-state check also
-    runs on it, right after the same check on the gate's checkout, and each home check runs
-    in it (home = the checkout) in place of its run in the gate's checkout."""
+    """(name, command) for each check, in order; each runs in the checkout the gate runs in.
+    With a local-state checkout, each local-state check also runs on it, right after the same
+    check on the gate's checkout, and each home check runs twice in place of its plain run:
+    on the committed tree (the gate's checkout), then on that checkout."""
     if root is None:
-        return [(name, cmd, None) for name, cmd in CHECKS]
+        return list(CHECKS)
     out = []
     for name, cmd in CHECKS:
         if name in HOME_CHECKS:
-            # the gate's own checker, whatever the working directory
-            out.append((f"{name} (home and git config of {root})",
-                        [cmd[0], str(REPO_ROOT / cmd[1]), *cmd[2:]], root))
+            out.append((f"{name} (committed tree)", cmd + ["--committed-tree", str(REPO_ROOT)]))
+            out.append((f"{name} (user's checkout {root})", cmd + ["--user-checkout", str(root)]))
             continue
-        out.append((name, cmd, None))
+        out.append((name, cmd))
         if name in LOCAL_STATE_ARGS:
-            out.append((f"{name} (local state in {root})", cmd + LOCAL_STATE_ARGS[name](root), None))
+            out.append((f"{name} (local state in {root})", cmd + LOCAL_STATE_ARGS[name](root)))
     return out
-
-
-def placement(home: Path | None, env: dict) -> tuple[Path, dict]:
-    """(working directory, environment) for a check: the gate's checkout and `env`, or, for a
-    home check, the user's checkout as both working directory and HOME. Python then loads
-    nothing from that checkout: no user site directory (HOME/.local/lib/...), and a relative
-    PYTHONPATH entry (an empty one is the working directory) still names a directory of the
-    gate's checkout, as for every other check. Nor does it write there: no bytecode (macOS's
-    own python3 keeps it under ~/Library/Caches)."""
-    if home is None:
-        return REPO_ROOT, env
-    placed = {**env, "HOME": str(home), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    if env.get("PYTHONPATH"):  # an empty value adds nothing; an empty entry is the working directory
-        placed["PYTHONPATH"] = os.pathsep.join(
-            entry if os.path.isabs(entry) else str(REPO_ROOT / entry)
-            for entry in env["PYTHONPATH"].split(os.pathsep))
-    return home, placed
 
 
 # Each check runs without config given on a git command line, and finds its repository
@@ -324,10 +314,9 @@ def main(argv=()) -> int:
             print(f"REGRESSION GATE: {e} — no check run")
             return 1
         print(f"(local state also audited in {root})")
-    for name, cmd, home in commands(root):
+    for name, cmd in commands(root):
         print(f"== {name} ==")
-        cwd, check_environment = placement(home, env)
-        proc = subprocess.run(cmd, cwd=cwd, env=check_environment)
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
             print(f"   PASS (exit 0)")
         else:

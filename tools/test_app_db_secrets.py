@@ -15,6 +15,12 @@ Invariants under test (each one is a real failure mode, not decoration):
       the allowlist
   A9. truncated token prefixes (the harmless `github_pat_` + 11 chars that a
       diagnostic once echoed) do NOT trip the scan — precision matters
+  A10. --committed-tree scans only <tree>/.config/freebuff-desktop (a token there
+       refuses; none there is SKIP), whatever FREEBUFF_APP_DB_DIR, USERPROFILE and
+       HOME name; it takes no --db-dir or --user-checkout, and only an absolute
+       directory
+  A11. --user-checkout DIR: DIR is HOME, and a relative FREEBUFF_APP_DB_DIR is
+       taken from DIR, while the check runs elsewhere; only an absolute directory
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -180,6 +186,56 @@ class AppDbSecrets(unittest.TestCase):
         for expected in ("anthropic-key", "openai-style-key", "generic-sk-key"):
             self.assertIn(expected, names)
         self.assertIn("github-oauth", names)
+
+    # A10 ------------------------------------------------------------------
+    def test_a10_committed_tree_scans_only_the_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            machine = make_app(tmp / "machine", {"desktop-v2.db": b"x " + FAKE.encode()})
+            env = self._env(FREEBUFF_APP_DB_DIR=str(machine), USERPROFILE=str(tmp / "machine"),
+                            HOME=str(tmp / "machine"))
+            tree = tmp / "tree"
+            tree.mkdir()
+            skip = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env)
+            self.assertEqual(skip.returncode, 0, skip.stdout + skip.stderr)
+            self.assertIn("SKIP — the committed tree", skip.stdout)
+            make_app(tree, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            hit = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env)
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn(str(tree), hit.stdout)
+            self.assertIn("anthropic-key", hit.stdout)
+            self.assertNotIn("github-pat", hit.stdout, "the machine's store is not read")
+            for extra in (["--db-dir", str(machine)], ["--user-checkout", str(tmp)]):
+                with self.subTest(extra=extra[0]):
+                    r = self._run(None, tmp / "b.json", "--committed-tree", str(tree), *extra, env=env)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            relative = subprocess.run([sys.executable, str(TOOL), "--committed-tree", "tree"], cwd=tmp,
+                                      capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(relative.returncode, 2, relative.stdout + relative.stderr)
+
+    # A11 ------------------------------------------------------------------
+    def test_a11_user_checkout_is_home_and_relative_paths_come_from_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            checkout, elsewhere = tmp / "checkout", tmp / "elsewhere"
+            elsewhere.mkdir()
+            make_app(checkout, {"desktop-v2.db": b"x " + FAKE.encode()})
+            env = self._env(HOME=str(elsewhere))
+            env.pop("USERPROFILE", None)
+
+            def run(*extra, environ=env):
+                return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), *extra],
+                                      cwd=elsewhere, capture_output=True, text=True, timeout=120, env=environ)
+
+            self.assertEqual(run().returncode, 0, "precondition: HOME alone holds no store")
+            home = run("--user-checkout", str(checkout))
+            self.assertEqual(home.returncode, 1, home.stdout + home.stderr)
+            relative = run("--user-checkout", str(checkout),
+                           environ={**env, "FREEBUFF_APP_DB_DIR": ".config/freebuff-desktop"})
+            self.assertEqual(relative.returncode, 1, relative.stdout + relative.stderr)
+            self.assertIn(str(checkout / ".config" / "freebuff-desktop"), relative.stdout)
+            refused = run("--user-checkout", "checkout")
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
 
 
 if __name__ == "__main__":

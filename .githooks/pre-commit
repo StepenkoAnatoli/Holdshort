@@ -50,14 +50,17 @@
 # and .local/messages.db), which the temporary worktree does not hold. The hook
 # passes the user's checkout to the gate with --local-state-root, and
 # tools/run_regression.py runs those checks on that checkout as well as on the
-# worktree. Three more audit the user's machine through a home directory
-# (credential_hygiene, custody_acl, app_db_secrets); with that option they run
-# in the user's checkout, with HOME set to it, in place of the worktree, as the
-# stash-based hook ran them. There they see what git does not track in it
-# (.git-credentials, .secrets/, .config/), and credential_hygiene reads the git
-# config that applies to the user's checkout: its branch (includeIf
-# "onbranch:"), its paths ("gitdir:", a relative GIT_CONFIG_GLOBAL). The gate's
-# own copy of each checker runs, by absolute path.
+# worktree. Two more audit the user's machine through a home directory
+# (credential_hygiene, app_db_secrets). The stash-based hook's HOME, the user's
+# checkout, showed them both the staged tree (the stash left the index there)
+# and what git does not track in it (.git-credentials, .secrets/, .config/),
+# and credential_hygiene read the git config that applies to the user's
+# checkout: its branch (includeIf "onbranch:"), its paths ("gitdir:", a
+# relative GIT_CONFIG_GLOBAL). With the option each runs twice, in the worktree
+# with the gate's environment like every other check: on the committed tree
+# (--committed-tree), and on the user's checkout (--user-checkout), which the
+# check takes as its home, and credential_hygiene as the place it reads git
+# config, after Python has started (tools/user_checkout.py).
 #
 # The hook used to isolate the staged tree with `git stash push
 # --include-untracked --keep-index` in the user's checkout. The stash's reset
@@ -70,10 +73,10 @@
 # personal git config at all: tools/git_env.py points GIT_CONFIG_GLOBAL, which
 # stands for ~/.gitconfig and $XDG_CONFIG_HOME/git/config alike, at an empty
 # file. Its checks read an XDG_CONFIG_HOME or GIT_CONFIG_GLOBAL the caller set,
-# and the three home checks above read the user's checkout as their home: its
-# .gitconfig as ~/.gitconfig, as under the stash-based hook. Where USERPROFILE
-# is set (Windows), those three take it as the home instead of HOME, so there
-# they read the user's real home, and credential_hygiene, which reads the
+# and the two home checks above, run on the user's checkout, take it as their
+# home: its .gitconfig as ~/.gitconfig, as under the stash-based hook. Where
+# USERPROFILE is set (Windows), they take it as the home instead of HOME, so
+# there they read the user's real home, and credential_hygiene, which reads the
 # user's git config on purpose, the real ~/.gitconfig.
 #
 # Neither the gate nor its checkout inherits any variable that points git at a

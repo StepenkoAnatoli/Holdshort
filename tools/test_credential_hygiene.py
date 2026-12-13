@@ -38,6 +38,14 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C21. git_env() itself: HOME is pinned to USERPROFILE where it is set, and git given that
        environment reads <USERPROFILE>/.gitconfig, not the HOME the hook set; without
        USERPROFILE it keeps HOME (under the hook, the user's checkout).
+  C22. --committed-tree audits only what a commit puts at home-relative paths: a legacy
+       custody folder fails CLOSED (exit 2), a .git-credentials line and a .secrets/holdshort
+       entry are findings (exit 1) whatever helper is configured, and nothing about the
+       machine is read (no git runs; a legacy folder in the real home does not count). It
+       takes no other surface, and only an absolute directory.
+  C23. --user-checkout DIR audits DIR as the home, with git config read as git reads it in
+       DIR (its local config) and relative paths in the environment taken from DIR, while
+       the check runs elsewhere; only an absolute directory is accepted.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture).
@@ -514,6 +522,96 @@ class CredentialHygiene(unittest.TestCase):
                     read = subprocess.run(["git", "config", "--get", "probe.where"], cwd=tmp, env=env,
                                           capture_output=True, text=True, timeout=60)
                     self.assertEqual(read.stdout.strip(), label, read.stderr)
+
+
+    # C22 ------------------------------------------------------------------
+    def test_c22_committed_tree_audits_only_the_commit(self):
+        def committed(tmp, tree, env, *extra):
+            return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                   "--committed-tree", str(tree), *extra],
+                                  capture_output=True, text=True, timeout=120, env=env)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            store = gitconfig(tmp, "[credential]\n\thelper = store\n")
+            env = env_for(tmp, gitconfig_path=store)
+            # the real home holds a legacy folder: machine state, not the commit's
+            (tmp / "userhome" / ".secrets" / "smart-router").mkdir(parents=True)
+            # no git on PATH: reading git config would fail closed
+            env["PATH"] = str(tmp / "no-programs")
+            tree = tmp / "tree"
+            tree.mkdir()
+            clean = committed(tmp, tree, env)
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            self.assertIn("committed tree", clean.stdout)
+
+            (tree / ".git-credentials").write_text(f"https://someone:{FAKE_PAT}@github.com\n",
+                                                   encoding="utf-8")
+            (tree / ".secrets" / "holdshort").mkdir(parents=True)
+            (tree / ".secrets" / "holdshort" / "router-key-file").write_text(FAKE_PAT, encoding="utf-8")
+            found = committed(tmp, tree, env)
+            self.assertEqual(found.returncode, 1, found.stdout + found.stderr)
+            self.assertIn("stale-plaintext-credential: store-file:github.com", found.stdout)
+            self.assertIn("plaintext-credential-file: plaintext-file:router-key-file", found.stdout)
+            self.assertNotIn(FAKE_PAT, found.stdout + found.stderr)
+
+            (tree / ".secrets" / "smart-router").mkdir()
+            legacy = committed(tmp, tree, env)
+            self.assertEqual(legacy.returncode, 2, legacy.stdout + legacy.stderr)
+            self.assertIn(f"legacy custody folder {tree / '.secrets' / 'smart-router'}", legacy.stderr)
+
+            for extra in (["--user-checkout", str(tmp)], ["--secrets-dir", str(tmp)],
+                          ["--store-listing", str(tmp / "x")], ["--credentials-file", str(tmp / "x")],
+                          ["--gh-config-dir", str(tmp)]):
+                with self.subTest(extra=extra[0]):
+                    self.assertEqual(committed(tmp, tree, env, *extra).returncode, 2)
+            relative = subprocess.run([sys.executable, str(TOOL), "--committed-tree", "tree"], cwd=tmp,
+                                      capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(relative.returncode, 2, relative.stdout + relative.stderr)
+
+    # C23 ------------------------------------------------------------------
+    def test_c23_user_checkout_is_the_home_and_the_git_config_context(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = env_for(tmp)
+            env.pop("USERPROFILE")              # POSIX: HOME decides
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, elsewhere = tmp / "checkout", tmp / "elsewhere"
+            elsewhere.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            subprocess.run(["git", "config", "credential.helper", "store"], cwd=checkout, env=env, check=True)
+            (checkout / ".git-credentials").write_text("https://someone:x@example.invalid\n",
+                                                       encoding="utf-8")
+
+            def run(*extra, cwd=elsewhere, home=None):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                     "--store-listing", str(tmp / "listing.txt"), *extra],
+                    cwd=cwd, capture_output=True, text=True, timeout=120,
+                    env={**env, "HOME": str(home)} if home else env)
+
+            (tmp / "listing.txt").write_text(listing(), encoding="utf-8")
+            done = run("--user-checkout", str(checkout))
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(".git-credentials is in use for example.invalid", done.stdout)
+            # the same home with git config read elsewhere: the local helper is not there
+            stale = run(home=checkout)
+            self.assertEqual(stale.returncode, 1, "precondition: the local config decides\n" + stale.stdout)
+
+            (checkout / "rel-gh").mkdir()
+            (checkout / "rel-gh" / "hosts.yml").write_text("- not gh's layout\n", encoding="utf-8")
+            env["GH_CONFIG_DIR"] = "rel-gh"
+            gh = run("--user-checkout", str(checkout))
+            self.assertEqual(gh.returncode, 2, gh.stdout + gh.stderr)
+            self.assertIn("unrecognized hosts.yml structure", gh.stderr)
+            del env["GH_CONFIG_DIR"]
+
+            for bad in ("checkout", str(tmp / "missing")):
+                with self.subTest(user_checkout=bad):
+                    refused = run("--user-checkout", bad, cwd=tmp)
+                    self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                    self.assertIn("not an absolute path to a directory", refused.stderr)
 
 
 if __name__ == "__main__":

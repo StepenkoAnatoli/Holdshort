@@ -14,11 +14,11 @@ Four things would otherwise reach a test's git processes:
   isolated_env() keeps personal config: the gate's other checks may read it
   (tools/check_credential_hygiene.py inspects the user's config on purpose). They read an
   XDG_CONFIG_HOME or GIT_CONFIG_GLOBAL the caller set. Under the hook HOME is the gate's
-  worktree, except for the checks that read the user's home (tools/run_regression.py
-  HOME_CHECKS), which run in the user's checkout with HOME set to it; those take
-  USERPROFILE as the home instead where it is set (Windows), so there
-  tools/check_credential_hygiene.py reads the user's real ~/.gitconfig. System config (/etc/gitconfig, or Git for Windows' own) is read under
-  the hook too, so it is kept.
+  worktree; the checks that read the user's home (tools/run_regression.py HOME_CHECKS),
+  given the user's checkout (--user-checkout), take it as their home inside the check, and
+  USERPROFILE instead where it is set (Windows), so there tools/check_credential_hygiene.py
+  reads the user's real ~/.gitconfig. System config (/etc/gitconfig, or Git for Windows'
+  own) is read under the hook too, so it is kept.
 * The caller's repository: the variables that point git at a repository or a part of one
   (`git rev-parse --local-env-vars`, less the command-line config above): GIT_DIR,
   GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG and the rest. With
