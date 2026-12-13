@@ -2805,6 +2805,29 @@ test('seventh break test of #193 (H2, H5): a removal that finds nothing at the p
     }
   }
 });
+// seventh break test of #193 (at eb92aee), H3, reproduced there: an append that failed, was read back, and whose path
+// could not then be looked at was said to be one that could not be read back
+test('seventh break test of #193 (H3): an append read back whose path cannot then be looked at says the path could not be checked, not that the read-back failed', () => {
+  const unchecked = 'cannot append to ledger.jsonl (ENOSPC); whether ledger.jsonl is still the file this run appended to could not be checked, so what it holds is not known: check it before the next run';
+  for (const [variant, expected] of [['a look that fails (EIO)', unchecked], ['a link to itself at the path (ELOOP)', unchecked], ['control: the look works', 'cannot append to ledger.jsonl (ENOSPC)']]) {
+    const t = tmp();
+    run(req({ taskId: 'b7-8' }), { traceDir: t });
+    const ledger = join(t, 'ledger.jsonl');
+    const before = readFileSync(ledger);
+    let failed = false;
+    let looks = 0;
+    const hooks = { appendFileSync: () => () => {
+      failed = true;
+      if (variant.includes('ELOOP')) { FS.rmSync(ledger); FS.symlinkSync(ledger, ledger); }
+      throw fsError('ENOSPC');
+    } };
+    if (variant.includes('EIO')) hooks.statSync = (orig) => (p, ...rest) => { if (failed && String(p) === ledger) { looks += 1; throw fsError('EIO'); } return orig(p, ...rest); };
+    assert.throws(() => withFs(hooks, () => dispatch('b7-8', 'cc-opus-high', API(t))), { code: 4, message: expected }, variant);
+    assert.ok(failed && !existsSync(join(t, 'route.lock')), `${variant}: the append failed, the lock released`);
+    if (variant.includes('EIO')) assert.ok(looks > 0 && readFileSync(ledger).equals(before), `${variant}: the look was made, the ledger as it was`);
+    if (variant.includes('ELOOP')) assert.ok(FS.lstatSync(ledger).isSymbolicLink(), `${variant}: what stands at the path is left`);
+  }
+});
 // H14, H15: the wait for a held lock is bounded whatever a library caller passes and however the wall clock moves. Before,
 // a wait of NaN or '50' never ended (Atomics.wait reads NaN as forever; Date.now() + '50' is a string), and a wall clock
 // stepped back an hour stretched a 100 ms wait by that hour. Each case runs in a child, so one that never ends is killed

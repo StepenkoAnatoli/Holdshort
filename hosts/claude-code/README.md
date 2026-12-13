@@ -145,7 +145,8 @@ longer names the file appended to (another process removed or replaced it meanwh
 and the message says so. An append that succeeds is checked once its line is written, before the file is closed: if the
 path no longer leads to that file (a link to it still does), or that cannot be read, the command refuses (exit 4), and
 the line stands in the file it was written to, which is left as it is. The check is made once; a change after it comes after the record,
-as any later change to the trace does. When the file could not be restored, read back or closed, the message says so. In
+as any later change to the trace does. When the file could not be restored, read back or closed, or was read back and its path
+could not then be looked at, the message says so. In
 each of these cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
 all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. Whatever the
 append left, the decision or Outcome file is looked at through the descriptor held from its write before the message

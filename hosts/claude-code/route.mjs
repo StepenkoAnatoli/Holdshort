@@ -1227,8 +1227,9 @@ function ledgerLine(policy, rec) {
 // break test: H1). The error's left says what the append left: 'restored'; 'whole', the file as it was with the whole
 // line after it, a line that stands (second break test: H8); 'replaced', the path no longer names the file appended to,
 // and what stands there is left as it is; 'unknown', the file could not be read back, or closed after the line was
-// written; or 'uncertain', anything else: it may end with part of the line, which readLedger and readUsage refuse
-// rather than append to (H7). What comes before the append (its folder, the file's open and read) fails the same way,
+// written; 'unchecked', it was read back, but whether its path still names it could not be looked at (seventh break
+// test of #193: H3); or 'uncertain', anything else: it may end with part of the line, which readLedger and readUsage
+// refuse rather than append to (H7). What comes before the append (its folder, the file's open and read) fails the same way,
 // exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is what the run read before it built the
 // line (its bytes and the file they were read from, or null when none stood): the file opened must still be that, or
 // nothing is appended (fourth break test: H1)
@@ -1290,6 +1291,7 @@ function appendWhole(path, text, read) {
       whole: '; the whole line was written and could not be cut off, so it stands',
       replaced: `; ${name} is no longer the file this run appended to (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`,
       unknown: `; ${name} could not be read back, so what it holds is not known: check it before the next run`,
+      unchecked: `; whether ${name} is still the file this run appended to could not be checked, so what it holds is not known: check it before the next run`,
       uncertain: `; ${name} could not be restored to what it held and may end with part or all of the line: check it before the next run`
     }[left];
     throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})${why}`), { left });
@@ -1391,7 +1393,9 @@ function undoAppend(fd, path, created, original, line) {
     }
     return cur.equals(Buffer.concat([base, line])) ? 'whole' : 'uncertain';
   } catch {
-    return 'unknown';
+    // the file was read back; the look at its path failed (seventh break test of #193: H3; before, this was named as a
+    // read-back that failed)
+    return 'unchecked';
   }
 }
 function appendLine(traceDir, line, read) {
