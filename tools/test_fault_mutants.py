@@ -2933,7 +2933,7 @@ class Writer(unittest.TestCase):
     def test_class_scripts(self):
         script = self.dir / "run.py"
         script.write_text(self.RUNNER)
-        subprocess.run([sys.executable, str(script)])
+        subprocess.run([sys.executable, str(script)])  # EXPECT (r36 F7: Writer, passed to setattr, reaches put)
         (self.dir / "s.py").write_text(self.SHADOWED)  # EXPECT
         (self.dir / "a.py").write_text(self.ASSIGNED)  # EXPECT
         (self.dir / "t.py").write_text(Writer.SET)  # EXPECT
@@ -3499,6 +3499,17 @@ import unittest
 from pathlib import Path
 
 
+class Recorder:
+    def __init__(self, test):
+        self.test = test
+
+    def __call__(self):
+        self.test.record()
+
+
+RECORDER = Recorder(None)
+
+
 class T(unittest.TestCase):
     CHILD = "import sys\\nsys.exit(0)\\n"
 
@@ -3510,6 +3521,25 @@ class T(unittest.TestCase):
         child = Path("child.py")
         child.write_text(self.CHILD)
         self.record()
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def test_gpt_r36_a_callable_instance(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        Recorder(self)()
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def test_r36_an_instance_kept_in_a_module_name(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        RECORDER()
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
+    def test_r36_an_instance_entered(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        with Entered(self):
+            pass
         subprocess.run([sys.executable, str(child)])  # EXPECT
 
     def test_gpt_r35_the_class_receiver(self):
@@ -3531,6 +3561,14 @@ for f in [Path(p) for p in sys.argv[1:]]:
         child = Path("child.py")
         child.write_text(self.CHILD)
         subprocess.run([sys.executable, str(child)])
+
+
+class Entered(Recorder):  # a context manager: entering and leaving it runs __enter__ and __exit__
+    def __enter__(self):  # EXPECT (a dunder no host suite defines: refused on its own, GPT on de1295d, F4)
+        return self
+
+    def __exit__(self, *exc):  # EXPECT
+        self()
 """
 
 BORROWED_PIN = '''

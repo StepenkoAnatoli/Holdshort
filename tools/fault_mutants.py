@@ -2769,9 +2769,29 @@ def _enclosing(node: ast.AST, parents: dict[int, ast.AST]) -> set[int]:
 def _reach(tree: ast.AST, names: Names):
     """reach(scope): the ids of scope and of every function of the file it can call, transitively: a name bound to a
     def (called or passed on), and <anything>.<m> or a getattr of the string "<m>" (every method of that name in the
-    file, whatever the receiver: T.<m>(self), other.<m>, super().<m>: GPT on 5a84be7, F5). More than Python may call,
-    never less (GPT on 660c1df, F6: a helper's unnamed write counts for every test calling it)."""
+    file, whatever the receiver: T.<m>(self), other.<m>, super().<m>: GPT on 5a84be7, F5); a name bound to a class
+    of the file (instantiated, called, entered or used as a value): every method of it and of its bases in the file,
+    the implicit ones (__init__, __call__, __enter__, __exit__, __iter__ ...) included; a name bound by any other
+    statement: what that statement's value refers to (RECORDER = Recorder(), then RECORDER(): GPT on eeed58f, F7).
+    A class read as <Class>.<name> reaches only the methods of that name.
+    More than Python may call, never less (GPT on 660c1df, F6: a helper's unnamed write counts for every test
+    calling it)."""
     defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    parents = _parents(tree)
+    classes: dict[str, list[ast.ClassDef]] = {}
+    for c in ast.walk(tree):
+        if isinstance(c, ast.ClassDef):
+            classes.setdefault(c.name, []).append(c)
+
+    def class_methods(c: ast.ClassDef, seen: set) -> list:
+        if id(c) in seen:
+            return []
+        seen.add(id(c))
+        out = [s for s in c.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        for b in c.bases:
+            for base in classes.get(b.id, []) if isinstance(b, ast.Name) else []:
+                out += class_methods(base, seen)
+        return out
     methods: dict[str, list[ast.AST]] = {}
     for c in ast.walk(tree):
         if isinstance(c, ast.ClassDef):
@@ -2790,7 +2810,23 @@ def _reach(tree: ast.AST, names: Names):
             for n in ast.walk(f):
                 targets = []
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-                    targets = [b for b in names.chain_bindings(n, n.id) if id(b) in ids]
+                    for b in names.chain_bindings(n, n.id):
+                        if id(b) in ids:
+                            targets.append(b)
+                        elif isinstance(b, ast.ClassDef):  # called, entered or passed: every method may run (as
+                            up = parents.get(id(n))  # <Class>.<name>, only the named one: the Attribute's edge)
+                            if not (isinstance(up, ast.Attribute) and up.value is n):
+                                targets += class_methods(b, set())
+                        else:  # a name another statement binds: what its value refers to
+                            stmt = parents.get(id(b))
+                            while stmt is not None and not isinstance(stmt, ast.stmt):
+                                stmt = parents.get(id(stmt))
+                            if stmt is not None and id(stmt) not in found and not isinstance(
+                                    stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                found.add(id(stmt))
+                                value = getattr(stmt, "value", None) or getattr(stmt, "iter", None)
+                                items = [i.context_expr for i in getattr(stmt, "items", [])]
+                                todo += [x for x in [value, *items] if x is not None]
                 elif isinstance(n, ast.Attribute):
                     targets = methods.get(n.attr, [])
                 elif isinstance(n, ast.Constant) and isinstance(n.value, str):
