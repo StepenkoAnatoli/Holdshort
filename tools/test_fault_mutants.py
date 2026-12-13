@@ -3018,6 +3018,12 @@ class T(unittest.TestCase):
         subprocess.Popen([sys.executable, "-c", "pass"], executable="no-such-fixture-program")  # EXPECT
         subprocess.call([sys.executable, "-c", "pass"], executable="no-such-fixture-program")  # EXPECT
 
+    def test_gpt_r36_a_positional_executable(self):
+        subprocess.Popen([sys.executable, "-c", "pass"], -1, "no-such-fixture-program")  # EXPECT
+        subprocess.run([sys.executable, "-c", "pass"], -1)  # EXPECT
+        subprocess.call([sys.executable, "-c", "pass"], -1)  # EXPECT
+        subprocess.run(args=[sys.executable, "-c", "pass"])  # EXPECT
+
     def test_r35_shell_and_an_unknown_keyword(self):
         subprocess.run([sys.executable, "-c", "pass"], shell=True)  # EXPECT
         subprocess.run([sys.executable, "-c", "pass"], preexec_fn=None)  # EXPECT
@@ -3657,6 +3663,11 @@ class F7(unittest.TestCase):
 
     def test_control_import(self):
         real_import("tracemalloc")
+
+
+class R36F1(unittest.TestCase):  # GPT on eeed58f, F1: the program that ran is not the command's
+    def test_a_positional_executable(self):
+        subprocess.Popen([sys.executable, "-c", "pass"], -1, "/bin/true").wait()  # RUNTIME R36F1
 '''
 
 # F5 alone: its reproducer rebinds the class name C, which the inventory's method-parameter form (F4) rightly refuses
@@ -5470,6 +5481,7 @@ class Runtime(unittest.TestCase):
             "F5.test_a_shadowed_receiver": (set() if with_extra else {at(v, "write_text(C.SCRIPT)")}) | child,
             "F6.test_a_marker_truncating_a_carrier": (set() if with_extra else {at(r, "# RUNTIME F6")}) | child,
             "F7.test_a_forwarded_dynamic_import": {at(r, "return real_import(name")},
+            "R36F1.test_a_positional_executable": {at(r, "# RUNTIME R36F1")},
         }
 
     def test_each_reproducer_is_flagged_from_what_ran_and_each_control_passes(self):
@@ -5482,11 +5494,13 @@ class Runtime(unittest.TestCase):
         rel, rel_v = "tools/fx_runtime.py", "tools/fx_receiver.py"
         f2, f4 = at(r, "subprocess.run(cmd, capture_output=True)"), at(r, 'path.write_text("fixture")')
         f5, f6, f7 = at(v, "write_text(C.SCRIPT)"), at(r, "# RUNTIME F6"), at(r, "return real_import(name")
+        r36f1 = at(r, "# RUNTIME R36F1")
         old = [[rel, "launch", f2, f2, ["c-text", "pass"]],  # F2: the list's literal script was judged
                [rel, "write", f4, f4, ["known.txt"]],  # F4: the self call's name was the parameter's only
                [rel_v, "write", f5, f5, ["child.py"]],  # F5: C's own literal was judged the content
                [rel, "write", f6, f6, "*"],  # F6: the marker's write was pinned unnamed
-               [rel, "import", f7, f7, "stdlib"]]  # F7: the same-named function was exempt, resolving nothing
+               [rel, "import", f7, f7, "stdlib"],  # F7: the same-named function was exempt, resolving nothing
+               [rel, "launch", r36f1, r36f1, ["c-text", "pass"]]]  # r36 F1: the positional program went unread
         p, flagged = self.proof(old)  # F1 and F3: the old rules saw no write at all, so added nothing
         self.assertEqual(flagged, self.expected(True), p.stdout[-4000:] + p.stderr[-2000:])
         self.assertEqual(p.returncode, 1)

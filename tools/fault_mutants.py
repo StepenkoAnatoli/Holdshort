@@ -2257,8 +2257,10 @@ PROCESS_RUNNERS = {"subprocess.run", "subprocess.Popen", "subprocess.call"}
 # The keywords a runner call may be given: those the host suites give, and check= (it only raises on a failed exit),
 # none of which selects what runs (GPT on 5a84be7, F1: executable= starts another program than the command names,
 # shell= runs it through a shell). Any other keyword, executable= and shell= included, is an error.
-RUNNER_KEYWORDS = frozenset({"args", "capture_output", "check", "cwd", "encoding", "env", "errors", "stderr", "stdout",
-                             "text", "timeout"})
+RUNNER_KEYWORDS = frozenset({"capture_output", "check", "cwd", "encoding", "env", "errors", "stderr", "stdout", "text",
+                             "timeout"})
+# and exactly one positional argument, the command: Popen's later positional parameters (bufsize, executable, ...)
+# can select another program than the command names (GPT on eeed58f, F1), and args= is refused with them
 RUNNERS_REFUSED = {"os.system", "os.popen", "os.startfile", "pty.spawn"}
 RUNNERS_REFUSED_PREFIXES = ("subprocess.", "os.exec", "os.spawn", "os.posix_spawn", "asyncio.create_subprocess")
 RUNNER_VALUES = ("subprocess.check_", "subprocess.getoutput", "subprocess.getstatusoutput", "os.exec", "os.spawn",
@@ -2328,6 +2330,9 @@ class Commands:
             if meaning in PROCESS_RUNNERS:
                 cmd = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "args"), None)
                 self.launches.append((node, cmd, meaning))
+                if len(node.args) != 1 or isinstance(node.args[0], ast.Starred):
+                    self.errors.append((node.lineno, f"{meaning} given {len(node.args)} positional argument(s): the "
+                                                     "inventory accepts exactly one, the command (GPT on eeed58f, F1)"))
                 odd = sorted(str(k.arg) for k in node.keywords if k.arg not in RUNNER_KEYWORDS)
                 if odd:
                     self.errors.append((node.lineno, f"{meaning} given {odd}: the inventory accepts only "
@@ -4057,6 +4062,9 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str) -> tupl
         argv = r.get("argv") or []
         if d[0] == "forwarded":
             return True
+        exe = r.get("executable")  # the program that actually ran: an executable= or a positional one, if given
+        if exe is not None and argv and exe != argv[0] and os.path.realpath(exe) != os.path.realpath(argv[0]):
+            return False  # another program than the command names (GPT on eeed58f, F1)
         if d[0] == "judged":  # a script's own arguments, as its launch gave them (judged at that launch)
             given = (mains.get((r.get("proc"), r["pid"])) or {}).get("argv") or []
             return bool(argv) and len(argv) < len(given) and given[-len(argv):] == argv
