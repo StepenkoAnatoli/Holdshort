@@ -175,7 +175,12 @@ and it is left to be checked before the next run (for the copy, with the stats).
 for removal (and a decision or Outcome file said to stand without its ledger line) only where it is still this run's at
 its path with no other name. Otherwise the message says what that look found (another file at its path, the path empty
 and the file with no name left or with one elsewhere, a second name, or a look that could not be made), the file is left
-as it is, and the checks are asked for as above: for the copy, the stats as well. The same look decides a write that succeeded: a decision or
+as it is, and the checks are asked for as above: for the copy, the stats as well. Wherever the path of a file this run
+wrote is found to name another file, before a removal or after one that failed, the descriptor's link count says whether
+the file this run wrote still has a name: one it still has, or a count that cannot be read, is said, and the file is
+to be checked, as another process may have given it a second name first (a decision file in `decisions/`, without its
+ledger line). A path that named the file when looked at again, whose count then read is 0, is said to disagree with it,
+and is left to be checked. The same look decides a write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
 another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
 write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. The look is made once, before
