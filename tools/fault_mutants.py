@@ -3852,7 +3852,8 @@ def _tracer(out=None):
 AUDIT_JUDGED = {  # event: (kind, the index of the path it creates or replaces, for a write)
     "open": ("write", 0), "os.rename": ("write", 1), "os.link": ("write", 1), "os.symlink": ("write", 1),
     "shutil.copyfile": ("write", 1), "shutil.copytree": ("write", 1), "shutil.move": ("write", 1),
-    "tempfile.mkstemp": ("write", 0), "subprocess.Popen": ("launch", None), "os.exec": ("launch", None),
+    "tempfile.mkstemp": ("write", 0), "os.truncate": ("write", 0),  # a truncation cuts or extends the content (GPT
+    "subprocess.Popen": ("launch", None), "os.exec": ("launch", None),  # on eeed58f, F10)
     "os.posix_spawn": ("launch", None),
     "os.spawn": ("launch", None), "os.system": ("launch", None), "os.fork": ("launch", None),
     "os.forkpty": ("launch", None), "pty.spawn": ("launch", None), "os.startfile": ("launch", None),
@@ -3862,7 +3863,6 @@ AUDIT_RECORDED = {  # event: why it is counted, never judged
     "os.remove": "removes a name: nothing it leaves can run or be read as a written name",
     "os.rmdir": "removes an empty directory",
     "shutil.rmtree": "removes a tree",
-    "os.truncate": "empties a file it does not name anew; a launched or loaded file is judged by its text when it runs",
     "os.chmod": "changes a mode, never a name or content",
     "os.chown": "changes an owner, never a name or content",
     "shutil.chown": "changes an owner, never a name or content",
@@ -4073,6 +4073,10 @@ def _audit_event(event, args):
                 _audit_record(rec)
                 return
         rec["kind"] = kind
+        if kind == "write" and isinstance(args[k], int):  # os.ftruncate's descriptor, say: judged where it was opened
+            rec.update(kind="recorded", why="a descriptor opened earlier (its own open was judged there)")
+            _audit_record(rec)
+            return
         if kind == "write":
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
             if isinstance(args[k], (str, bytes, os.PathLike)):

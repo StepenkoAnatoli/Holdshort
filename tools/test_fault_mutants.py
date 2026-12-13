@@ -3806,6 +3806,13 @@ class R36F5(unittest.TestCase):  # GPT on eeed58f, F5: a standard function impor
         pickle._loads(b"ctools.fx_helpers.lazy\\nX\\n.")  # RUNTIME R36F5
 
 
+class R36F10(unittest.TestCase):  # GPT on eeed58f, F10: a truncation changes what a file holds
+    def test_a_truncation(self):
+        with tempfile.TemporaryDirectory() as td:
+            open(Path(td) / "probe.json", "w").close()
+            os.truncate(Path(td) / "probe.json", 8)  # RUNTIME TRUNCATION
+
+
 class R36F1(unittest.TestCase):  # GPT on eeed58f, F1: the program that ran is not the command's
     def test_a_positional_executable(self):
         subprocess.Popen([sys.executable, "-c", "pass"], -1, "/bin/true").wait()  # RUNTIME R36F1
@@ -5694,6 +5701,7 @@ class Runtime(unittest.TestCase):
             "F6.test_a_marker_truncating_a_carrier": (set() if with_extra else {at(r, "# RUNTIME F6")}) | child,
             "F7.test_a_forwarded_dynamic_import": {at(r, "return real_import(name")},
             "R36F1.test_a_positional_executable": {at(r, "# RUNTIME R36F1")},
+            "R36F10.test_a_truncation": {at(r, "# RUNTIME TRUNCATION")},
             "R36F5.test_a_standard_call_importing_a_repository_module": {at(r, "# RUNTIME R36F5")},
         }
 
