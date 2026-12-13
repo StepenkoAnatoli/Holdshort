@@ -122,7 +122,8 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        a key whose subsection holds `=` is whole; a valueless key is left out, as before. (GPT
        review of 51ce402, F1) a record git does not write (a key with no section, an empty
        key, a file or blob with no name) fails closed, in both listings, and no refusal shows
-       what git printed, as a key or value can hold a credential.
+       what git printed, as a key or value can hold a credential. (GPT review of d8f143e, F1)
+       so does a command line or standard input with a name, where git writes none.
   C38. (break test of 51ce402) a config file this user may not read is judged as git judges it:
        a global, XDG or GIT_CONFIG_GLOBAL file the commit links to one is skipped, as git skips
        it (it was refused); a system file behind a directory this user may not search, and an
@@ -1611,6 +1612,9 @@ class CredentialHygiene(unittest.TestCase):
                                ("a file with no name", b"file:\0credential.helper\n" + tok + b"\0"),
                                ("a blob with no name", b"blob:\0credential.helper\n" + tok + b"\0"),
                                ("a submodule blob with no name", b"submodule-blob:\0a.b\n" + tok + b"\0"),
+                               # GPT review of d8f143e, F1: git names nothing after a command line or standard input
+                               ("a command line with a name", b"command line:x\0a.b\n" + tok + b"\0"),
+                               ("standard input with a name", b"standard input:x\0a.b\n" + tok + b"\0"),
                                ("a section git would lowercase", b"file:x\0Credential.helper\n" + tok + b"\0"),
                                ("a name that is no name", b"file:x\0credential.1helper\n" + tok + b"\0"),
                                ("a bad record after a good one",

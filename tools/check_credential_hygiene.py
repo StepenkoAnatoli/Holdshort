@@ -651,7 +651,8 @@ def listed_records(out: bytes, what: str) -> list[tuple[bytes, bytes]]:
     """The records of a `git config --list --show-origin -z` answer, as git writes each (config.c
     show_config_origin(), show_all_config(), the same from git 2.34 to now): `<type>:<name>` NUL `<key>`
     [LF `<value>`] NUL, the type one git names (CONFIG_ORIGINS), a name where git always gives one
-    (NAMED_ORIGINS), the key as git prints one (LISTED_KEY). An answer not in that form fails closed, and the
+    (NAMED_ORIGINS) and none where it never does (a command line, standard input), the key as git prints one
+    (LISTED_KEY). An answer not in that form fails closed, and the
     refusal names the record by its place, never what is in it: a config key (`url.<url>.insteadOf`) or value
     can hold a credential, and this message is printed."""
     fields = out.split(b"\0")
@@ -662,7 +663,7 @@ def listed_records(out: bytes, what: str) -> list[tuple[bytes, bytes]]:
                          f"(run `{what} --show-origin -z` to see it)")
     for place, (origin, entry) in enumerate(zip(origins, entries), 1):
         kind, colon, name = origin.partition(b":")
-        if not colon or kind not in CONFIG_ORIGINS or (kind in NAMED_ORIGINS and not name) \
+        if not colon or kind not in CONFIG_ORIGINS or (kind in NAMED_ORIGINS) != bool(name) \
                 or not LISTED_KEY.fullmatch(entry.partition(b"\n")[0]):
             raise FailClosed(f"{what} printed {len(origins)} entries, and entry {place} is not one as git writes "
                              "it (`<origin>:<name>` NUL `<key>` [LF `<value>`] NUL, the origin one git names, the "
