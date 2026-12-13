@@ -1034,6 +1034,16 @@ class StrictCanary:
                 {"merge_method": "merge", "sha": self.head},
             )
         except TransportError as exc:
+            if exc.status is not None and 200 <= exc.status < 300:
+                # The status line said the merge was accepted; only the body
+                # was lost. That is the regression itself, not an unknown.
+                self.merged = True
+                raise ProbeError(
+                    f"PROTECTION REGRESSED: the merge of a stale head was ACCEPTED (HTTP "
+                    f"{exc.status}, pull request #{self.pr}; the response body was then lost). "
+                    f"Strict mode is not being enforced. The marker {MARKER_PATH} may now be on "
+                    "main — revert the canary merge."
+                ) from exc
             self.merge_unknown = True
             raise ProbeError(f"inconclusive: the merge attempt got no answer ({exc}); {may_have_merged}") from exc
         message = str(payload.get("message", "")) if isinstance(payload, dict) else ""

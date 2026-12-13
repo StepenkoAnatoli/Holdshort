@@ -2434,6 +2434,36 @@ class ReviewRound2f2b813(unittest.TestCase):
                 self.assertNotIn("already closed", " ".join(canary.cleanup))
                 self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
 
+    def test_r14_f2_a_merge_accepted_before_its_body_was_lost_is_a_regression(self):
+        # GPT review of bbcac96, F2: a 2xx status line on the merge, then the
+        # body lost, is a known acceptance, never "inconclusive". Not retried.
+        class AcceptedThenCut(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PUT merge: HTTP 200, then IncompleteRead", status=200)
+                return super().call(method, path, body)
+
+        api = AcceptedThenCut()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertFalse(canary.merge_unknown)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+        self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+        # A status that is not 2xx before the loss stays inconclusive.
+        class RefusedThenCut(AcceptedThenCut):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PUT merge: HTTP 502, then IncompleteRead", status=502)
+                return super().call(method, path, body)
+
+        canary, code = run_probe(RefusedThenCut())
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merge_unknown)
+        self.assertFalse(canary.merged)
+
     def test_f3_a_created_pr_found_closed_is_not_a_cleanup_failure(self):
         closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
         api, canary, code = self._created_then_cut([], closed)
