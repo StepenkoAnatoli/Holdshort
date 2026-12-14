@@ -36,12 +36,20 @@ for every other check of the gate, and only what the check itself reads (HOME, a
 paths named) changes. A git the check then starts reads the same environment, so the
 check runs git as `git -C <checkout>` where git config is meant (see
 check_credential_hygiene.py).
+
+On Windows, where the hook runs under Git for Windows' bash, a path is taken as Windows takes it
+(locate()): `..` and `.` by name before any lookup, as GetFullPathNameW() does, and a link's
+relative target joined by name to the directory that holds the link. A form whose lookup this
+module does not model there (a device or verbatim path, a drive-relative or current-drive path, a
+name Windows changes or reserves, a short 8.3 name or a junction in the checkout) is refused as an
+error, never taken for an absent file.
 """
 
 # No `from __future__ import annotations` here: check_calibration_evidence.py loads this file without entering it
 # in sys.modules, and a dataclass cannot resolve string annotations then.
 import errno
 import fnmatch
+import ntpath
 import os
 import re
 import stat
@@ -92,6 +100,74 @@ def anchored(value: str | os.PathLike, checkout: Path) -> Path:
 
 MAX_LINKS = 32 if sys.platform == "darwin" else 40   # MAXSYMLINKS: links one lookup follows before ELOOP
 _MISSING = (errno.ENOENT, errno.ENOTDIR)               # what git, gh and the OS take as "not there"
+WINDOWS = sys.platform == "win32"
+NOT_MODELED = "not modeled on Windows"                 # how a refused Windows lookup's error begins
+_REPARSE_MOUNT_POINT = 0xA0000003                     # a junction (IO_REPARSE_TAG_MOUNT_POINT)
+_REPARSE_NAME_SURROGATE = 0x20000000                  # a reparse point that names another path
+_WINDOWS_SEPS = "\\/"
+_WINDOWS_RESERVED = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])"
+                               r" *(\..*)?")
+_WINDOWS_REFUSED_CHARS = frozenset('<>"|?*:') | frozenset(map(chr, range(32)))
+_WINDOWS_SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
+
+
+class NotModeled(ValueError):
+    """A Windows path whose lookup this module does not model (windows_full())."""
+
+
+def windows_full(raw: str, base: str, verbatim: bool = False) -> str:
+    """`raw` as Windows takes it before any lookup (GetFullPathNameW()): absolute, a relative one joined to `base`
+    (the checkout, or the directory that holds a link), `\\` its separator, `.` and `..` components taken out by
+    name, repeated separators dropped; the root a drive (`C:\\`) or a UNC share (`\\\\server\\share\\`). Pure
+    (ntpath), so it is the same on every platform. Raises NotModeled for a form whose lookup is not modeled: a device
+    or verbatim path (`\\\\?\\`, `\\\\.\\`), which Windows takes without normalizing it, save, with `verbatim` (a
+    link's target as os.readlink() gives it), `\\\\?\\C:\\...` and `\\\\?\\UNC\\...` already normal; a drive-relative
+    path (`C:x`, `C:`) or one rooted on the current drive (`\\x`), which another directory than `base` resolves; a
+    component Windows changes or reserves (one ending in `.` or a space, one holding `:` or a character Windows
+    refuses, a device name such as NUL or COM1, with or without an extension)."""
+    if len(raw) >= 4 and raw[0] in _WINDOWS_SEPS and raw[1] in _WINDOWS_SEPS and raw[2] in "?." \
+            and raw[3] in _WINDOWS_SEPS:
+        rest = raw[4:]
+        if verbatim and raw[2] == "?" and re.match(r"[A-Za-z]:\\", rest):
+            plain = rest
+        elif verbatim and raw[2] == "?" and rest[:4].upper() == "UNC\\":
+            plain = "\\\\" + rest[4:]
+        else:
+            raise NotModeled(f"{NOT_MODELED}: {raw!r} is a device or verbatim path, which Windows takes as it is")
+        if ntpath.normpath(plain) not in (plain, plain.rstrip("\\")):
+            raise NotModeled(f"{NOT_MODELED}: {raw!r} is a verbatim path that is not normal, which Windows takes as "
+                             "it is")
+        raw = plain
+    drive, rest = ntpath.splitdrive(raw)
+    if len(drive) == 2 and (not rest or rest[0] not in _WINDOWS_SEPS):
+        raise NotModeled(f"{NOT_MODELED}: {raw!r} is relative to the current directory of drive {drive}")
+    if not drive and raw[:1] in _WINDOWS_SEPS and raw[:1]:
+        raise NotModeled(f"{NOT_MODELED}: {raw!r} is rooted on the current drive")
+    if len(drive) > 2 and not re.fullmatch(r"[\\/]{2}[^\\/]+[\\/]+[^\\/]+", drive):
+        raise NotModeled(f"{NOT_MODELED}: {raw!r} names no UNC share")
+    for name in re.split(r"[\\/]", rest):
+        if name in ("", ".", ".."):
+            continue
+        if name[-1] in ". " or _WINDOWS_REFUSED_CHARS & set(name) or _WINDOWS_RESERVED.fullmatch(name):
+            raise NotModeled(f"{NOT_MODELED}: {raw!r} holds the name {name!r}, which Windows changes or reserves")
+    return ntpath.normpath(raw if drive else ntpath.join(base, raw))
+
+
+def _reparse(st: os.stat_result) -> str:
+    """What lstat()'s `st` is as a link: "link" for a symbolic link (POSIX's, or Windows'), and on Windows "junction"
+    for a junction (a directory to lstat(), as Python gives it) and "reparse" for any other reparse point that names
+    another path, which Windows follows too; "" for none."""
+    if stat.S_ISLNK(st.st_mode):
+        return "link"
+    tag = getattr(st, "st_reparse_tag", 0)
+    if tag == _REPARSE_MOUNT_POINT:
+        return "junction"
+    return "reparse" if tag & _REPARSE_NAME_SURROGATE else ""
+
+
+def _plain_dir(st: os.stat_result) -> bool:
+    """A directory that is not a link to one (no junction either)."""
+    return stat.S_ISDIR(st.st_mode) and not _reparse(st)
 
 
 @dataclass(frozen=True)
@@ -126,7 +202,7 @@ def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path,
             if e.errno not in _MISSING:
                 raise
     for i in range(1, len(pos) + 1):
-        if not stat.S_ISDIR(os.lstat(checkout.joinpath(*pos[:i])).st_mode):
+        if not _plain_dir(os.lstat(checkout.joinpath(*pos[:i]))):
             raise FileNotFoundError(errno.ENOENT, "not a directory of the checkout's own", str(checkout.joinpath(*pos[:i])))
     where = checkout.joinpath(*pos, name)
     return where, "checkout", os.lstat(where)
@@ -141,15 +217,31 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     name (a link to it, /var for /private/var, another case), and left by `..` above it; anything else is the
     machine's, as it is. A relative `location` is taken from `checkout`. With follow=False a last link is not
     followed: it is "present", of kind "link". A trailing slash or a last `.` component, in `location` given as a
-    string or in a link's target, requires a directory there, as the filesystem requires one (_wants_dir())."""
+    string or in a link's target, requires a directory there, as the filesystem requires one (_wants_dir()).
+    On Windows (WINDOWS), `..` is taken by name, as Windows takes it: `location` is made absolute and normal first
+    (windows_full()), and a link's relative target is joined by name to the directory that holds the link, as the
+    walk reached it, before the walk goes on from the root of what that gives; a junction outside the checkout is
+    followed as a link to its target. Refused as an "error" whose message begins with NOT_MODELED, never taken
+    for nothing there: a form windows_full() does not model, in `location` or in a link's target; a junction, or
+    another reparse point that names a path, in the checkout (the stash-based hook's checkout would hold the
+    commit's entry there); a short 8.3 name in the checkout (the committed tree may give it to another entry);
+    and a trailing separator or `.` after a file."""
     raw = os.fspath(location)
-    location, checkout, tree = Path(raw), Path(checkout), Path(tree)
-    if not location.is_absolute():
-        location = checkout / location
+    checkout, tree = Path(checkout), Path(tree)
+    if WINDOWS:
+        try:
+            location = Path(windows_full(raw, str(checkout)))
+        except NotModeled as e:
+            return Location("error", Path(raw_path(raw, checkout)), "machine", error=str(e))
+    else:
+        location = Path(raw)
+        if not location.is_absolute():
+            location = checkout / location
     home = _key(os.stat(checkout))
     todo = list(location.parts[1:]) + _wants_dir(raw)
     cur = Path(location.anchor)     # outside the checkout: the directory reached, a path without links
     pos: list[str] | None = None    # inside: the components below the checkout
+    entered = cur                   # the checkout's directory as the walk reached it (Windows joins by name from it)
     if _key(os.stat(cur)) == home:
         pos = []
     links, used = 0, False
@@ -164,7 +256,12 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                 continue
             cur = Path(os.path.realpath(checkout)).parent if pos is not None else cur.parent
             pos = [] if _key(os.stat(cur)) == home else None
+            entered = cur
             continue
+        if WINDOWS and pos is not None and _WINDOWS_SHORT_NAME.fullmatch(name):
+            return Location("error", checkout.joinpath(*pos, name), "checkout", used_commit=used,
+                            error=f"{NOT_MODELED}: {name!r} may be a short 8.3 name, which the commit's tree and the "
+                                  "checkout can give to different entries")
         try:
             if pos is None:
                 where, holder, st = cur / name, "machine", os.lstat(cur / name)
@@ -174,7 +271,14 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
             where = (cur if pos is None else checkout.joinpath(*pos)) / name
             return _failed(e, where, final_link, used)
         used = used or holder == "commit"
-        if stat.S_ISLNK(st.st_mode):
+        linked = _reparse(st)
+        if linked == "reparse" or linked == "junction" and pos is not None:
+            return Location("error", where, holder, used_commit=used,
+                            error=f"{NOT_MODELED}: {where} is a {linked if linked == 'junction' else 'reparse point'} "
+                                  + ("in the checkout, where the stash-based hook's checkout held the commit's entry"
+                                     if pos is not None else "that names another path, which this lookup does not "
+                                     "follow"))
+        if linked:
             links += 1
             if links > MAX_LINKS:
                 return Location("error", where, holder, used_commit=used, error=os.strerror(errno.ELOOP))
@@ -183,6 +287,16 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
             if not todo and final_link is None:
                 final_link = (where, holder)
             raw_target = os.readlink(where)
+            if WINDOWS:             # joined by name to the directory that holds the link, then walked from its root
+                try:
+                    full = windows_full(raw_target, str(cur if pos is None else entered.joinpath(*pos)), verbatim=True)
+                except NotModeled as e:
+                    return Location("error", where, holder, used_commit=used, error=f"{e} (the target of {where})")
+                target = Path(full)
+                todo = list(target.parts[1:]) + _wants_dir(raw_target) + todo
+                cur = entered = Path(target.anchor)
+                pos = [] if _key(os.stat(cur)) == home else None
+                continue
             target = Path(raw_target)
             if target.is_absolute():
                 todo = list(target.parts[1:]) + _wants_dir(raw_target) + todo
@@ -195,10 +309,13 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
             if pos is None:
                 cur = where
                 if _key(st) == home:
-                    pos = []
+                    pos, entered = [], where
             else:
                 pos.append(name)
             continue
+        if WINDOWS and todo and all(n == "." for n in todo):
+            return Location("error", where, holder, used_commit=used,
+                            error=f"{NOT_MODELED}: a trailing separator or `.` after the file {where}")
         if todo:
             return _failed(NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR)), where, final_link, used)
         return Location("present", where, holder, "file" if stat.S_ISREG(st.st_mode) else "other", used)
@@ -272,7 +389,7 @@ def same_place(location: str | os.PathLike, loc: Location, checkout: Path, tree:
 def _own_dir(checkout: Path, below: tuple[str, ...]) -> bool:
     """The checkout has this directory itself: every component a directory, none a link."""
     try:
-        return all(stat.S_ISDIR(os.lstat(checkout.joinpath(*below[:i])).st_mode) for i in range(1, len(below) + 1))
+        return all(_plain_dir(os.lstat(checkout.joinpath(*below[:i]))) for i in range(1, len(below) + 1))
     except OSError as e:
         if e.errno in _MISSING:
             return False

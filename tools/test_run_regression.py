@@ -68,11 +68,15 @@ Pins:
       never from the commit, a dangling link or a loop told from a missing entry; git config
       includes (relative from the repository's .git/config, absolute, includeIf, through ~/,
       nested, to a file outside the checkout) are followed into the commit's copies, and
-      GIT_CONFIG_NOSYSTEM is read as git reads a boolean.
+      GIT_CONFIG_NOSYSTEM is read as git reads a boolean;
+    - (GPT review of 7133cc0, R20-F2) on Windows a path is taken as Windows takes it, `..` by name,
+      and what is not modeled there is refused; with nothing committed, a lookup ends where the
+      filesystem's own lookup ends, on every platform (Windows in CI).
 """
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import importlib.util
 import json
@@ -1206,7 +1210,8 @@ class Locate(unittest.TestCase):
 
     def test_dot_dot_follows_the_commit_s_link_before_it(self):
         # GPT's case: `link` -> sub/deep, so `link/../target` is sub/target, not the checkout's target.
-        # The working tree's link leads elsewhere: the commit's target is the one followed.
+        # The working tree's link leads elsewhere: the commit's target is the one followed. Windows takes `..` by
+        # name before the lookup (GPT review of 7133cc0, R20-F2): there `link/../target` is the commit's `target`.
         for root in (self.commit, self.user):
             (root / "sub" / "deep").mkdir(parents=True)
             (root / "elsewhere").mkdir()
@@ -1215,9 +1220,14 @@ class Locate(unittest.TestCase):
         os.symlink(Path("sub") / "deep", self.commit / "link")
         os.symlink("elsewhere", self.user / "link")      # the working tree's link differs
         found = self.at(Path("link") / ".." / "target")
+        self.assertEqual(self.at("target").path, self.commit / "target")
+        if sys.platform == "win32":
+            self.assertEqual((found.state, found.path, found.holder, found.kind),
+                             ("present", self.commit / "target", "commit", "file"))
+            self.assertEqual(self.at(Path("link") / "..").path, self.commit)
+            return
         self.assertEqual((found.state, found.path, found.holder, found.kind),
                          ("present", self.commit / "sub" / "target", "commit", "dir"))
-        self.assertEqual(self.at("target").path, self.commit / "target")
         self.assertEqual(self.at(Path("link") / "..").path, self.commit / "sub")
 
     def test_the_checkout_is_entered_by_any_name_and_left_by_dot_dot(self):
@@ -1357,6 +1367,95 @@ class Locate(unittest.TestCase):
                 self.assertEqual(self.uc.what_is_at(self.user / rel), what)
         if sys.platform != "win32":     # ELOOP: POSIX; Windows reports a loop otherwise
             self.assertTrue(self.uc.what_is_at(self.user / "loop").startswith("not readable ("))
+
+    def test_windows_paths_are_made_absolute_and_normal_by_name(self):
+        """GPT review of 7133cc0, R20-F2: windows_full() takes a path as Windows takes it before the lookup, or refuses
+        a form whose lookup is not modeled. Pure (ntpath), so it is checked on every platform."""
+        full = self.uc.windows_full
+        for raw, want in (("x", "C:\\co\\x"), ("a/../../x", "C:\\x"), ("a\\.\\b\\", "C:\\co\\a\\b"),
+                          ("..\\..\\..", "C:\\"), ("D:\\a\\..\\b", "D:\\b"), ("D:/a//b", "D:\\a\\b"),
+                          ("\\\\srv\\share\\a\\..\\b", "\\\\srv\\share\\b"), ("x\\...x", "C:\\co\\x\\...x"),
+                          ("\u00e9\\..\\y", "C:\\co\\y")):
+            with self.subTest(raw=raw):
+                self.assertEqual(full(raw, "C:\\co"), want)
+        for raw, want in (("\\\\?\\D:\\a\\b", "D:\\a\\b"), ("\\\\?\\UNC\\srv\\sh\\x", "\\\\srv\\sh\\x"),
+                          ("..\\x", "C:\\x")):
+            with self.subTest(target=raw):
+                self.assertEqual(full(raw, "C:\\co", verbatim=True), want)
+        refused = ["C:x", "C:", "\\x", "/x", "\\\\?\\D:\\a", "\\\\.\\pipe\\p", "//?/D:/a", "a\\b.", "a\\b ", "a\\...",
+                   "a\\NUL", "a\\nul.txt", "a\\COM1", "a\\lpt\u00b9", "a\\con .x", "a\\b:c", "a\\b?c", "a\\b<c",
+                   "a\\b\x01", "\\\\srv", "\\\\srv\\"]
+        for raw in refused:
+            with self.subTest(refused=raw), self.assertRaises(self.uc.NotModeled) as said:
+                full(raw, "C:\\co")
+            self.assertTrue(str(said.exception).startswith(self.uc.NOT_MODELED))
+        for raw in ("\\\\?\\D:\\a\\..\\b", "\\\\?\\D:/a", "\\\\?\\Volume{0}\\a", "\\\\.\\D:\\a", "C:x"):
+            with self.subTest(refused_target=raw), self.assertRaises(self.uc.NotModeled):
+                full(raw, "C:\\co", verbatim=True)
+
+    def test_with_nothing_committed_a_lookup_ends_where_the_filesystem_s_own_does(self):
+        """GPT review of 7133cc0, R20-F2: locate() walked a path as POSIX does on every platform, while Windows takes
+        `..` by name before the lookup: there `ln-rel/../g` (ln-rel a link to a/b) is the checkout's g, not a/g, and
+        locate() could end at another entry than Windows opens. With nothing committed (an empty tree), the
+        stash-based hook's checkout is the checkout itself, so a lookup must end where the filesystem's own does, on
+        each platform: at the same entry (device and inode), at nothing (missing, or a link that leads nowhere), or
+        at an error. Where locate() refuses a Windows form it does not model (NOT_MODELED), it is listed, and the
+        list is asserted: none is taken for nothing there. Windows runs this in CI (git-isolation-windows and
+        pre-commit-hook-windows), with junctions."""
+        user, tmp, windows = self.user, self.tmp, sys.platform == "win32"
+        (user / "a" / "b").mkdir(parents=True)
+        (user / "f").write_text("f\n", encoding="utf-8")
+        (user / "a" / "g").write_text("g\n", encoding="utf-8")
+        (tmp / "outside").mkdir()
+        (tmp / "outside" / "o").write_text("o\n", encoding="utf-8")
+        links = {"ln-rel": (os.path.join("a", "b"), True), "ln-up": (os.path.join("..", "outside"), True),
+                 "ln-abs": (str(user / "a"), True), "ln-dot": (os.path.join("a", "..", "f"), False),
+                 "ln-chain": (os.path.join("ln-rel", "..", "f"), False),
+                 "ln-chain2": (os.path.join("ln-rel", "..", "g"), False), "dangling": ("nowhere", False),
+                 "ln-file-sep": ("f" + os.sep, False)}
+        for name, (target, is_dir) in links.items():
+            os.symlink(target, user / name, target_is_directory=is_dir)
+        rels = ["f", "a/../f", "a\\..\\f", "ln-rel/../f", "ln-rel/../g", "ln-rel/g", "ln-chain", "ln-chain2", "ln-dot",
+                "ln-up/o", "ln-abs/g", "ln-abs/../f", "dangling", "dangling/x", "a/", "a/.", "f/", "f/.", "nowhere/..",
+                "f/x", "a/b/../../f", "ln-file-sep", ".", "a/b/..", "ln-rel/..", "ln-up/../user/f"]
+        names = [*rels, *(f"{user}/{rel}" for rel in rels), f"{tmp}/outside/o", f"{tmp}/outside/../user/f"]
+        refusable = {"f/", "f/.", "ln-file-sep"}         # a trailing separator or `.` after a file (Windows)
+        if windows:
+            import _winapi
+            _winapi.CreateJunction(str(user), str(tmp / "junc"))         # outside the checkout, into it
+            _winapi.CreateJunction(str(user / "a"), str(user / "jn"))    # in the checkout
+            names += [f"{tmp}\\junc\\f", f"{tmp}\\junc\\..\\outside\\o", f"{tmp}\\junc\\jn\\g", "jn\\g", "jn"]
+            names += [f"{user}\\{rel.replace('/', chr(92))}" for rel in rels]
+            refusable |= {"jn\\g", "jn", f"{tmp}\\junc\\jn\\g"}
+
+        def outcome(path):
+            try:
+                st = os.stat(path)
+            except OSError as e:
+                return ("absent",) if e.errno in (errno.ENOENT, errno.ENOTDIR) else ("error",)
+            return ("present", st.st_dev, st.st_ino)
+
+        def shown(name):    # a name below the checkout as the relative one, `/` its separator
+            for prefix in (f"{user}/", f"{user}\\"):
+                if name.startswith(prefix):
+                    name = name[len(prefix):]
+            return name.replace("\\", "/")
+
+        refused = set()
+        for name in names:
+            with self.subTest(name=name):
+                found = self.uc.locate(name, user, self.commit)
+                if found.state == "error" and found.error.startswith(self.uc.NOT_MODELED):
+                    refused.add(shown(name))
+                    continue
+                if found.state == "present":
+                    at = user.joinpath(*found.below) if found.below is not None else found.path
+                    st = os.stat(at)
+                    got = ("present", st.st_dev, st.st_ino)
+                else:
+                    got = ("absent",) if found.state in ("missing", "dangling") else ("error",)
+                self.assertEqual(got, outcome(self.uc.raw_path(name, user)), found)
+        self.assertEqual(refused, {shown(n) for n in refusable} if windows else set(), "the lookups refused as not modeled")
 
     def test_a_directory_lists_the_commit_s_entries_and_the_checkout_s_own(self):
         for root, names in ((self.commit, ("tracked", "both")), (self.user, ("both", "untracked"))):
