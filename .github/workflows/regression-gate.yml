@@ -303,8 +303,11 @@ jobs:
         shell: bash
         # The temporary directory on the checkout's drive (D:, where the runner's default is C:): test_live_dispatcher
         # T17, which predates this job, takes a path relative to the checkout to a temporary file, which Windows
-        # cannot give across drives ("path is on mount 'C:', start on mount 'D:'"), the step's only failure on
-        # 8a41240. The suites above keep the default, a checkout and a temporary directory on two drives.
+        # cannot give across drives ("path is on mount 'C:', start on mount 'D:'"), and the gate stops at its first
+        # failure (8a41240). The suites above keep the default, a checkout and a temporary directory on two drives.
+        # The gate then stops at test_calibration_kit (f660467), which also predates this job and which no job ran on
+        # Windows before: its tests start `bash` by name, and Windows finds WSL's System32\bash.exe before Git's
+        # ("Windows Subsystem for Linux has no installed distributions").
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
