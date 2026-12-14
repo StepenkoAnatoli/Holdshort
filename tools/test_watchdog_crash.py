@@ -1595,10 +1595,14 @@ def record_pidfd_calls(log=None):
 # production starts it (GPT's sixty-ninth review, F1: the keeper was started as a file of the test's, which then ran
 # host_keeper.py, so its command line was not production's), with this runner's own interpreter (GPT's seventy-first
 # review, F2: recording_hook(), below). Only in a process whose script (its argv[0], as a real path) is named in
-# HOLDSHORT_RECORD (a JSON map the test sets; -E keeps it, its name not being PYTHON*) does it do anything: it takes that
-# script's entry out of the variable, so nothing this process starts inherits it; runs this interpreter's own
-# sitecustomize (and usercustomize, where this process has the user's site), as site would right after the .pth files,
-# so that the calls they change are recorded as changed; and records into the entry's files, each a JSON line at a time:
+# HOLDSHORT_RECORD (a JSON map the test sets; -E keeps it, its name not being PYTHON*) does it do anything, and only once
+# Python's whole startup is done: its .pth line, read while site reads that directory, only adds an audit hook, and the
+# hook starts recording at the first cpython.run_file event, which Python raises once site has read every site
+# directory's .pth files and imported sitecustomize, and usercustomize where site enables it, just before the script
+# runs (GPT's seventy-second review, F2: the hook ran sitecustomize itself from its .pth, before any later site
+# directory had been read, and a later startup hook could replace its wrappers). So the startup runs exactly as an
+# unrecorded one, in its own order. It takes that script's entry out of the variable, so nothing this process starts
+# inherits it, and records into the entry's files, each a JSON line at a time:
 # - "calls": first {"api", "argv", "pid", "sitecustomize"} (whether this Python has the two pidfd calls; this process's
 #   command line, from /proc/self/cmdline; its pid; the sitecustomize its Python ran, as a real path, or None), then
 #   every pidfd call this process makes, each as it is made (PIDFD_RECORD: each call passed through unchanged);
@@ -1636,7 +1640,7 @@ def acknowledge_report(he, ack):
     he._Reports.next, he._Reports.take_fd = next_report, take_fd
 """
 RECORD_HOOK = PIDFD_RECORD + ACK_REPORT + r"""
-import json, os, signal, site, sys
+import json, os, signal, sys
 def own_argv():
     try:
         with open("/proc/self/cmdline", "rb") as f:
@@ -1646,19 +1650,16 @@ def own_argv():
 def note(path, entry):
     with open(path, "a") as out:
         out.write(json.dumps(entry) + "\n")
-def start():
+def start(script):
     plan = json.loads(os.environ.get("HOLDSHORT_RECORD") or "{}")
-    entry = plan.pop(os.path.realpath(sys.argv[0]), None) if sys.argv and sys.argv[0] else None
+    entry = plan.pop(os.path.realpath(script), None)
     if entry is None:
         return
     if plan:
         os.environ["HOLDSHORT_RECORD"] = json.dumps(plan)
     else:
         del os.environ["HOLDSHORT_RECORD"]
-    site.execsitecustomize()  # as site runs them next, this hook's .pth being the last read; imported once
-    if site.ENABLE_USER_SITE:
-        site.execusercustomize()
-    custom = sys.modules.get("sitecustomize")
+    custom = sys.modules.get("sitecustomize")  # what site imported, as it does unrecorded
     who = {"argv": own_argv(), "pid": os.getpid(),
            "sitecustomize": os.path.realpath(custom.__file__) if getattr(custom, "__file__", None) else None}
     if "calls" in entry:
@@ -1684,7 +1685,12 @@ def start():
                 note(entry["kills"], {"kill": _name, "fd": fd, "calls": calls[before:], "outcome": outcome})
                 return outcome
             setattr(he, name, kill)
-start()
+STARTED = []
+def after_startup(event, args):  # the first script Python runs, once its whole startup is done; once
+    if event == "cpython.run_file" and not STARTED:
+        STARTED.append(args[0])
+        start(args[0])
+sys.addaudithook(after_startup)
 """
 # the cases (REUSE) whose keeper is recorded: case() gives them the recording hook's variable (Linux)
 KEEPER_RECORDED_CASES = ("keeper-killed", "keeper-autoreaped")
@@ -1757,16 +1763,18 @@ def own_start(pid: int) -> int | None:
         return None
 
 
-def recording_site() -> str:
-    """The site-packages directory of this runner's interpreter whose .pth files it reads at every start: its purelib
-    where site lists it, else the first directory site lists that exists."""
-    import site
-    import sysconfig
-    listed = [os.path.realpath(d) for d in site.getsitepackages()]
-    purelib = os.path.realpath(sysconfig.get_path("purelib"))
+def recording_site(python: str) -> str:
+    """The site-packages directory of PYTHON whose .pth files it reads at every start: its purelib where site lists it,
+    else the first directory site lists that exists (asked of PYTHON itself, -I)."""
+    ask = "import json, site, sysconfig; print(json.dumps([site.getsitepackages(), sysconfig.get_path('purelib')]))"
+    done = subprocess.run([python, "-I", "-c", ask], capture_output=True, text=True, timeout=60, check=False)
+    if done.returncode != 0:
+        raise AssertionError(f"{python} could not name its site-packages ({done.returncode}): {done.stderr[-1000:]}")
+    sites, purelib = json.loads(done.stdout.strip().splitlines()[-1])
+    listed, purelib = [os.path.realpath(d) for d in sites], os.path.realpath(purelib)
     found = purelib if purelib in listed else next((d for d in listed if os.path.isdir(d)), None)
     if found is None:
-        raise OSError(errno.ENOENT, f"site lists no site-packages directory of {sys.executable}: {listed}")
+        raise OSError(errno.ENOENT, f"site lists no site-packages directory of {python}: {listed}")
     return found
 
 
@@ -1782,48 +1790,54 @@ def remove_left_hooks(site_dir: str) -> list[str]:
     return removed
 
 
-def remove_recording_hook() -> None:
-    """This run's hook removed: its .pth, then its directory."""
-    if RECORDING.get("pth"):
-        Path(RECORDING["pth"]).unlink(missing_ok=True)
-    if RECORDING.get("where"):
-        shutil.rmtree(RECORDING["where"], ignore_errors=True)
+def remove_recording_hook(hook: dict) -> None:
+    """HOOK removed: its .pth, then its directory."""
+    if hook.get("pth"):
+        Path(hook["pth"]).unlink(missing_ok=True)
+    if hook.get("where"):
+        shutil.rmtree(hook["where"], ignore_errors=True)
+
+
+def install_recording_hook(python: str, hook: dict) -> None:
+    """The recording hook installed for PYTHON into HOOK: {"variable": ..., "value": ...} to add to the environment of a
+    process to record (with HOLDSHORT_RECORD naming its script), and where it is ("pth", "where"; removed by
+    remove_recording_hook, also where this raises). It is shown working first: a script of this run's, started with
+    PYTHON -E -s as production starts its keeper, must be recorded through it, its command line naming PYTHON."""
+    import secrets
+    site_dir = recording_site(python)
+    remove_left_hooks(site_dir)
+    token = f"{os.getpid()}_{own_start(os.getpid())}_{secrets.token_hex(4)}"
+    hook["where"] = where = tempfile.mkdtemp(prefix="holdshort-record-")
+    path = os.path.join(where, "holdshort_record.py")
+    Path(path).write_text(RECORD_HOOK)
+    variable = f"HOLDSHORT_RECORD_HOOK_{token}"
+    pth = os.path.join(site_dir, f"zzzz_holdshort_record_{token}.pth")
+    with open(pth, "x") as out:
+        hook.update(variable=variable, value=path, pth=pth)
+        out.write(f"import os; (_hook := os.environ.get({variable!r})) and "
+                  f"exec(compile(open(_hook).read(), _hook, 'exec'), {{'__name__': 'holdshort_record'}})\n")
+    probe, log = os.path.join(where, "probe.py"), os.path.join(where, "probe.jsonl")
+    Path(probe).write_text("pass\n")
+    env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}), **{variable: path})
+    done = subprocess.run([python, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
+                          timeout=60, env=env, check=False)
+    head = json.loads(Path(log).read_text().splitlines()[0]) if os.path.exists(log) else None
+    if done.returncode != 0 or not head or head["argv"][:1] != [python]:
+        raise OSError(errno.ENOEXEC, f"a process of {python} started -E -s was not recorded through "
+                                     f"{pth}: {done.returncode} {head} {done.stderr[-1000:]!r}")
 
 
 def recording_hook() -> dict[str, str]:
-    """This run's recording hook, installed on first use: {"variable": ..., "value": ...} to add to the environment of a
-    process to record (with HOLDSHORT_RECORD naming its script), or {"unavailable": why}. It is shown working first: a
-    script of this run's, started with this interpreter -E -s as production starts its keeper, must be recorded
-    through it, its command line naming this interpreter."""
+    """This run's recording hook in this runner's own interpreter, installed on first use (install_recording_hook) and
+    removed at this run's exit, or {"unavailable": why}."""
     import atexit
-    import secrets
     if RECORDING:
         return RECORDING
-    atexit.register(remove_recording_hook)
+    atexit.register(remove_recording_hook, RECORDING)
     try:
-        site_dir = recording_site()
-        remove_left_hooks(site_dir)
-        token = f"{os.getpid()}_{own_start(os.getpid())}_{secrets.token_hex(4)}"
-        RECORDING["where"] = where = tempfile.mkdtemp(prefix="holdshort-record-")
-        hook = os.path.join(where, "holdshort_record.py")
-        Path(hook).write_text(RECORD_HOOK)
-        variable = f"HOLDSHORT_RECORD_HOOK_{token}"
-        pth = os.path.join(site_dir, f"zzzz_holdshort_record_{token}.pth")
-        with open(pth, "x") as out:
-            RECORDING.update(variable=variable, value=hook, pth=pth)
-            out.write(f"import os; (_hook := os.environ.get({variable!r})) and "
-                      f"exec(compile(open(_hook).read(), _hook, 'exec'), {{'__name__': 'holdshort_record'}})\n")
-        probe, log = os.path.join(where, "probe.py"), os.path.join(where, "probe.jsonl")
-        Path(probe).write_text("pass\n")
-        env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}), **{variable: hook})
-        done = subprocess.run([sys.executable, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
-                              timeout=60, env=env, check=False)
-        head = json.loads(Path(log).read_text().splitlines()[0]) if os.path.exists(log) else None
-        if done.returncode != 0 or not head or head["argv"][:1] != [sys.executable]:
-            raise OSError(errno.ENOEXEC, f"a process of {sys.executable} started -E -s was not recorded through "
-                                         f"{pth}: {done.returncode} {head} {done.stderr[-1000:]!r}")
+        install_recording_hook(sys.executable, RECORDING)
     except (OSError, ValueError) as e:
-        remove_recording_hook()
+        remove_recording_hook(RECORDING)
         RECORDING.clear()
         RECORDING["unavailable"] = f"the recording hook cannot be used in {sys.executable}'s site-packages here: {e}"
     return RECORDING
@@ -7477,6 +7491,84 @@ class GroupIdReuse(unittest.TestCase):
             (site_dir / name).write_text("")
         self.assertEqual(remove_left_hooks(str(site_dir)), sorted([left["gone"], left["reused"]]))
         self.assertEqual(sorted(os.listdir(site_dir)), sorted([left["running"], left["another"]]))
+
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_the_recording_hook_starts_after_the_whole_startup(self):
+        """GPT's seventy-second review, F2: the recording hook ran sitecustomize itself from its .pth, while site was
+        still reading its site directories, so a sitecustomize deciding once from a later directory decided otherwise
+        when recorded. Here an interpreter of this test's own (a virtual environment of this runner's interpreter, with
+        the system site-packages, so that site reads its own site-packages, then the base's) holds, in its own
+        site-packages, this test's own recording hook (install_recording_hook), a sitecustomize that decides once, at its
+        import, whether a module of a later directory can be imported, and, sorted after the hook's .pth, a .pth naming
+        that later directory. A script of this test's prints the startup state it finds (that decision, the
+        sitecustomize's file, sys.path, whether usercustomize was imported) and then opens a pidfd of itself. Started
+        in each launch role (the keeper's -E -s, the watchdog's no flags), recorded (the hook's variable, and
+        HOLDSHORT_RECORD naming it) and not, both must print the same state, the later module seen, and the recorded
+        one's record must hold the script's own pidfd_open: the recorder is still in place when the script runs."""
+        if not hasattr(os, "pidfd_open"):
+            self.pidfds_unusable("this Python has no pidfd_open, by which the recorder is shown in place")
+        where = self.dir / "startup"
+        later, script = where / "later", where / "script.py"
+        later.mkdir(parents=True)
+        made = subprocess.run([sys.executable, "-m", "venv", "--without-pip", "--system-site-packages",
+                               str(where / "venv")], capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        python = str(where / "venv" / "bin" / "python")
+        site_dir = Path(recording_site(python))
+        self.assertTrue(str(site_dir).startswith(os.path.realpath(where / "venv")), site_dir)
+        (later / "holdshort_later_marker.py").write_text("")
+        (site_dir / "sitecustomize.py").write_text("try:\n"
+                                                   "    import holdshort_later_marker\n"
+                                                   "    DECISION = 'the later module was seen'\n"
+                                                   "except ImportError:\n"
+                                                   "    DECISION = 'the later module was missing'\n")
+        (site_dir / "zzzzzz_later.pth").write_text(f"{later}\n")  # read after the hook's zzzz_ .pth
+        script.write_text("import json, os, sys\n"
+                          "custom = sys.modules.get('sitecustomize')\n"
+                          "state = {'decision': getattr(custom, 'DECISION', None),\n"
+                          "         'sitecustomize': getattr(custom, '__file__', None), 'path': sys.path,\n"
+                          "         'usercustomize': 'usercustomize' in sys.modules}\n"
+                          "print(json.dumps(state), flush=True)\n"
+                          "try:\n"
+                          "    os.close(os.pidfd_open(os.getpid()))\n"
+                          "except OSError:\n"
+                          "    pass\n")
+        base = {k: v for k, v in os.environ.items() if not k.startswith("HOLDSHORT_RECORD")}
+        # where this interpreter's standard library has a sitecustomize of its own, it is found first, and the venv's
+        # is never imported: the order cannot be shown through it here, and the test says so (an identified reason)
+        for role, flags in LAUNCH_ROLES.items():
+            done = subprocess.run([python, *flags, str(script)], capture_output=True, text=True, timeout=60, env=base,
+                                  check=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            found = json.loads(done.stdout.strip().splitlines()[-1])["sitecustomize"]
+            if found is None or os.path.realpath(found) != os.path.realpath(site_dir / "sitecustomize.py"):
+                why = (f"{python} imports another sitecustomize ({found}) ahead of its site-packages' in the {role}'s "
+                       f"launch, so the startup order cannot be shown through it")
+                if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                    self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+                self.skipTest(why)
+        hook: dict = {}
+        self.addCleanup(remove_recording_hook, hook)
+        install_recording_hook(python, hook)
+        self.assertTrue(Path(hook["pth"]).parent == site_dir, hook)
+        for role, flags in LAUNCH_ROLES.items():
+            with self.subTest(role=role):
+                log = where / f"{role}.jsonl"
+                states = {}
+                for how, env in (("unrecorded", base),
+                                 ("recorded", dict(base, HOLDSHORT_RECORD=json.dumps({os.path.realpath(script): {
+                                     "calls": str(log)}}), **{hook["variable"]: hook["value"]}))):
+                    done = subprocess.run([python, *flags, str(script)], capture_output=True, text=True, timeout=60,
+                                          env=env, check=False)
+                    self.assertEqual(done.returncode, 0, (how, done.stderr))
+                    states[how] = json.loads(done.stdout.strip().splitlines()[-1])
+                self.assertEqual(states["recorded"], states["unrecorded"], "the recorded launch's startup differed")
+                self.assertEqual(states["unrecorded"]["decision"], "the later module was seen", states)
+                record = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+                self.assertTrue(record, f"the recorded launch was not recorded: {states}")
+                self.assertEqual(record[0]["sitecustomize"], os.path.realpath(site_dir / "sitecustomize.py"), record)
+                self.assertEqual([e["call"] for e in record[1:]], ["pidfd_open"], record)
+                self.assertEqual(record[1]["pid"], record[0]["pid"], record)
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
     def test_r9_and_r12_fail_where_their_command_saw_no_mark_by_its_deadline(self):
