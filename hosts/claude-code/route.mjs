@@ -1386,7 +1386,7 @@ function bytesOf(fd, limit) {
   }
   return bytes.subarray(0, got);
 }
-// whether the path names the file the descriptor holds: true, false (another file), or null (nothing stands there).
+// whether the path names the file the descriptor holds: true, false (something else), or null (nothing stands there).
 // With entry, the path's own entry is compared (lstat): an undo removes a file this run created only while its entry is
 // that file. Otherwise the file the path leads to is compared (stat), through a link: a file that stood may be reached
 // through one, and the check after a successful append asks what the next run reads
@@ -1468,7 +1468,7 @@ function stillNamed(fd) {
 // taken to hold after it, and the lead was told to remove the file, though it could have a second name, at the stats'
 // path say, which removing its path would leave). kind is own only where the path still names the file and it has no
 // other name: only then is the lead told to remove it. Otherwise it is replaced (another entry at the path), gone (the
-// path empty and no name left), or unsure (a look that failed, or a name left elsewhere). Where another file stands at
+// path empty and no name left), or unsure (a look that failed, or a name left elsewhere). Where another entry is at
 // the path, the link count still says whether the file this run wrote has a name left (stillNamed: GPT review of #193,
 // round 30: R30-1). Where the path named the file when looked at, but the count then read is 0, the two looks disagree
 // (another process removed it between them): neither is taken for the other, and the path is left to be checked (R30-2;
@@ -1586,7 +1586,7 @@ function appendLine(traceDir, line, read) {
 // unchanged says what this run did not change. check says what the lead is to check where the file written was not
 // found at its path as this run's: unsure where its path could not be looked at, or it still has a directory entry (at
 // its path or, once removed from it, elsewhere: R28-1);
-// replaced where another file stands at its path and the file written has no name left (one it still has, or a count
+// replaced where another entry is at its path and the file written has no name left (one it still has, or a count
 // that cannot be read, is unsure: stillNamed, GPT review of #193, round 30: R30-1); gone where it has no name left. A
 // decision or Outcome file asks for
 // itself to be checked where it may stand elsewhere, and for nothing more (KEEP_FILE). rate's copy asks for the stats
