@@ -6107,7 +6107,8 @@ class Matcher(unittest.TestCase):
     def test_r36_f2_a_child_stopped_while_installing_the_hook_ran_none_of_its_code(self):
         preds, w = world()
         starting = {"event": "starting", "pid": 101, "ppid": 100}
-        ended = {"event": "exit", "child": 101, "status": -9, "pid": 100, "proc": "p", "case": w["launch"]["case"]}
+        ended = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p",
+                 "case": w["launch"]["case"]}
         self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], starting, ended]), [])  # killed, reaped
         got = self.problems(preds, [w["launch"], w["spawn"], starting])  # GPT on f8771df, F1: no end recorded
         self.assertTrue(any("with no exit status recorded" in p for p in got), got)
@@ -6121,12 +6122,14 @@ class Matcher(unittest.TestCase):
             keeper = str(Path(td) / "tools" / "keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
             launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
-                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), script=keeper, **{"class": "repo"})
+                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), script=keeper,
+                          tests=[["test", "tools/fx.py", 10]], **{"class": "repo"})  # reached from the judging line
             child = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) ran the command: pid 102
             tool = load_tool()
             got = tool.audit_problems([launch, w["spawn"]], preds, td)[0]
             self.assertTrue(any("whose child shows 0 hooked starts" in p for p in got), got)
-            self.assertEqual(tool.audit_problems([launch, w["spawn"], child], preds, td)[0], [])  # control
+            main = dict(w["main"], pid=102)  # its code (a handshake alone is not a child that ran: GPT on c53d5cc, F1)
+            self.assertEqual(tool.audit_problems([launch, w["spawn"], child, main], preds, td)[0], [])  # control
 
     def test_gpt_r36_f3_a_copy_is_its_original_bytes_not_its_name(self):
         preds, w = world()
@@ -6299,13 +6302,42 @@ class Matcher(unittest.TestCase):
             self.assertTrue(any("the launch that started it is another case's" in p for p in found), found)
             k2 = self.keeper(td, w, [PY, "-c", "pass"])
             start = {"event": "starting", "pid": 102, "ppid": 101}
-            ended = {"event": "exit", "child": 101, "status": -9, "pid": 100, "proc": "p", "case": k2["case"]}
+            ended = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p",
+                     "case": k2["case"]}
             stopped = tool.audit_problems([k2, w["spawn"], start], preds, td)[0]
             self.assertTrue(any("the program's exit was not recorded" in p for p in stopped), stopped)
             self.assertEqual(tool.audit_problems([k2, w["spawn"], start, ended], preds, td)[0], [])  # control
         bad = dict(w["main"], argv=[PY, "-c", "pass", "extra"])  # a direct child: not the command its launch gave
         found = self.problems(preds, [w["launch"], w["spawn"], w["shake"], bad])
         self.assertTrue(any("where its launch gave" in p for p in found), found)
+
+    def test_r39_f1_a_handshake_completes_to_its_main_or_its_launchs_end(self):
+        """GPT on c53d5cc, F1: a child whose handshake is recorded but neither its main code nor its launch's end
+        (direct, and through the keeper); an end recorded under another launch's token for the same pid; two main
+        codes in one process. Controls: the main code, or the end under its own launch's token."""
+        preds, w = world()
+        case = w["launch"]["case"]
+        ended = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p", "case": case}
+        silent = [w["launch"], w["spawn"], w["shake"]]  # hooked, then nothing: no main code, no end
+        got = self.problems(preds, silent)
+        self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+        self.assertEqual(self.problems(preds, [*silent, ended]), [])  # control: its launch's end
+        reused = dict(ended, spawn="s0")  # the same pid, another launch's end (a pid the system reused)
+        got = self.problems(preds, [*silent, reused])
+        self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+        self.assertEqual(self.problems(preds, w.values()), [])  # control: its main code
+        got = self.problems(preds, [*w.values(), dict(w["main"])])  # two main codes in one process
+        self.assertTrue(any("recorded a second main code" in p for p in got), got)
+        with tempfile.TemporaryDirectory() as td:
+            k = self.keeper(td, w, [PY, "-c", "pass"])
+            shake = dict(w["shake"], ppid=101, pid=102)
+            main = dict(w["main"], pid=102)
+            tool = load_tool()
+            self.assertEqual(tool.audit_problems([k, w["spawn"], shake, main], preds, td)[0], [])  # control
+            got = tool.audit_problems([k, w["spawn"], shake], preds, td)[0]  # through the keeper: hooked, nothing
+            self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+            self.assertEqual(tool.audit_problems([k, w["spawn"], shake, dict(ended, case=k["case"])], preds, td)[0],
+                             [])  # control: the keeper's end, its launch's token
 
     def test_r38_f2_a_launch_is_resolved_in_the_childs_directory(self):
         """GPT on f8771df, F2: two directories, each with its own child.py; a relative operand and an explicit cwd.
