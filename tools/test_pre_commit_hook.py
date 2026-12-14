@@ -192,7 +192,11 @@ if mode.startswith("stage-gitlink "):
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
 if mode == "break-gitfile":
-    pathlib.Path(".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+    # Rewritten in place: Git for Windows makes a worktree's .git file hidden (core.hideDotFiles),
+    # and Windows refuses to create a hidden file anew ([Errno 13], the Windows CI job).
+    with open(".git", "r+", encoding="utf-8", newline="") as gitfile:
+        gitfile.truncate()
+        gitfile.write("gitdir: /nonexistent\n")
 if mode == "lock-parent":
     locked = pathlib.Path("..", "locked")
     locked.mkdir()
