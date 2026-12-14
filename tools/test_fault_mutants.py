@@ -6301,6 +6301,16 @@ class Matcher(unittest.TestCase):
             got = self.problems(preds, [r, start])
             self.assertTrue(got and all(f"tools/fx.py:{r['line']}" in p for p in got), got)  # no evidence
             self.assertEqual(self.problems(preds, [dict(r, forwarded=True), start]), [])  # control: forwarded
+        other = dict(launch, forwarded=True, executable="/bin/true", program="/bin/true", named="/bin/echo")
+        got = self.problems(preds, [other, start])  # GPT on f8771df, F4: the arguments forwarded, another program
+        self.assertTrue(any("is not the one its command names" in p for p in got), got)
+        same = dict(other, executable="/usr/bin/echo", program="/usr/bin/echo", named="/usr/bin/echo")
+        self.assertEqual(self.problems(preds, [same, start]), [])  # control: one program under two spellings
+        keeper = dict(other, kind="elsewhere", **{"class": "repo"})  # the code under test's own launch: checked too
+        for k in ("file", "line", "inside", "caller"):
+            keeper.pop(k)
+        got = self.problems(preds, [keeper, start])
+        self.assertTrue(any("is not the one its command names" in p for p in got), got)
 
     def test_gpt_r36_f4_forwarding_evidence_is_what_the_caller_passed_at_entry(self):
         tool = load_tool()

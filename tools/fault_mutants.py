@@ -4511,7 +4511,14 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         path = (env or {}).get("PATH", os.environ.get("PATH")) if env is not None else os.environ.get("PATH")
         found = shutil.which(program, path=path)
         program = os.path.realpath(found) if found else None
-    out = {"cwd": where, "program": program}
+    named = argv[0] if argv else None  # the program the command itself names, resolved the same way (F4)
+    if named is not None and (os.sep in named or (os.altsep and os.altsep in named)):
+        named = os.path.realpath(os.path.join(where, named))
+    elif named is not None:
+        path = (env or {}).get("PATH", os.environ.get("PATH")) if env is not None else os.environ.get("PATH")
+        found = shutil.which(named, path=path)
+        named = os.path.realpath(found) if found else None
+    out = {"cwd": where, "program": program, "named": named}
 
     def script(command):
         operand = _script_operand(command)
@@ -4837,11 +4844,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
 
     def launch_ok(r: dict, rel: str, d) -> bool:
         argv = r.get("argv") or []
-        if d[0] == "forwarded":
+        if d[0] == "forwarded":  # (the program that ran is checked first, for every launch: program_problem())
             return True
-        exe = r.get("executable")  # the program that actually ran: an executable= or a positional one, if given
-        if exe is not None and argv and exe != argv[0] and os.path.realpath(exe) != os.path.realpath(argv[0]):
-            return False  # another program than the command names (GPT on eeed58f, F1)
         if d[0] == "judged":  # a script's own arguments, as its launch gave them (judged at that launch)
             given = (mains.get((r.get("proc"), r["pid"])) or {}).get("argv") or []
             return bool(argv) and len(argv) < len(given) and given[-len(argv):] == argv
@@ -4861,9 +4865,23 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         base = PurePosixPath(str(path).replace("\\", "/")).name
         return any(base == n or n.startswith("*") and base.endswith(n[1:]) for n in names)
 
+    def program_problem(r: dict) -> str | None:
+        """The program that ran is the one the launch's command names (GPT on eeed58f, F1): checked first, for
+        every launch, before any exemption (forwarding, a replacement, the keeper), which none can override (GPT on
+        f8771df, F4). By the identities the hook took as the launch was made (F2), never resolved here."""
+        exe, argv = r.get("executable"), r.get("argv") or []
+        if exe is None or not argv or exe == argv[0]:
+            return None
+        if r.get("program") is not None and r.get("program") == r.get("named"):
+            return None  # two spellings of one program
+        return (f"the program that ran ({str(exe)[:80]}) is not the one its command names ({str(argv[0])[:80]}): "
+                "checked before any exemption (GPT on eeed58f, F1; on f8771df, F4)")
+
     def check(r: dict, kind: str, rel: str, line: int) -> str | None:
         """Why the inventory does not accept this effect at this line; None when it does."""
         place, what = f"{rel}:{line}", f"{r['event']} ({kind})"
+        if kind == "launch" and program_problem(r):
+            return f"{place}: {what} of {str(r.get('argv'))[:120]}: {program_problem(r)}"
         if kind == "unknown":
             return (f"{place}: {r['event']}, an event the hook does not judge and AUDIT_IGNORED does not pin "
                     f"({r.get('args', '')[:80]})")
@@ -4929,6 +4947,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         caller = r.get("caller")
         if why is None or kind not in ("write", "launch") or not caller or not predicted(rel, line, "replacement"):
             return why
+        if kind == "launch" and program_problem(r):  # no forwarding evidence passes another program (F4)
+            return why
         if caller[0] == "repo":
             return None if r.get("forwarded") and not str(r.get("path", "")).endswith(".py") else why
         if caller[0] == "test" and caller[1] in preds:
@@ -4941,6 +4961,9 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         place = (f"{r['file']}:{r['line']}: a launch" if r.get("class") == "test" else
                  f"a launch by {'the code under test' if r.get('kind') == 'elsewhere' else r.get('file')}")
         s = spawns.get((r.get("proc"), r["pid"], r.get("spawn")))
+        if r.get("kind") == "elsewhere" and program_problem(r):  # the code under test's launches too, keeper first
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: "
+                            f"{program_problem(r)}")
         if s is None:
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]} whose start the "
                             "hook did not record (GPT on eeed58f, F2)")
