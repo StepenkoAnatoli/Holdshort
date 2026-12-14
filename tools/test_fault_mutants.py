@@ -6606,6 +6606,47 @@ class Matcher(unittest.TestCase):
         self.assertTrue(any("the installed module harmless_pkg" in p for p in got), got)
         self.assertEqual(tool.audit_problems([dict(rec, line=6)], preds, "/nonexistent-root")[0], [])  # its name
 
+    def test_r39_f6_a_native_load_is_judged_by_its_file_not_its_name(self):
+        """GPT on c53d5cc, F6: an import event carrying a file (an extension module's load) is a load. The same
+        standard name loaded through a standard helper from the standard library (the control: its own) and from an
+        installed directory (judged at the test's line, by the names that line imports); from anywhere else, refused."""
+        tool = load_tool()
+        saved = dict(tool._AUDIT)
+        self.addCleanup(lambda: (tool._AUDIT.clear(), tool._AUDIT.update(saved)))
+        import sysconfig
+        paths = sysconfig.get_paths()
+        with tempfile.TemporaryDirectory() as site:
+            tool._AUDIT.clear()
+            tool._AUDIT.update(classes={}, tools=frozenset(), root="/nonexistent-root", files=frozenset(),
+                               stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
+                               third=(os.path.realpath(site) + os.sep,))
+            helper = [("importlib._bootstrap", "_call_with_frames_removed"), ("importlib._bootstrap", "_load"),
+                      ("pkgutil", "resolve_name")]
+            own = os.path.join(os.path.realpath(paths["platstdlib"]), "lib-dynload", "_json.so")
+            installed = os.path.join(os.path.realpath(site), "_json.so")
+            self.assertTrue(tool._lazy_own("import", ("_json", own, None, None, None), helper))  # control
+            self.assertFalse(tool._lazy_own("import", ("_json", installed, None, None, None), helper))
+            self.assertTrue(tool._lazy_own("import", ("_json", None, [], [], []), helper))  # a statement's event
+            got = tool._import_fields(("_json", installed, None, None, None))
+            self.assertEqual((got["loaded_class"], got["loaded_module"]), ("site", "_json"))
+        preds = {"tools/fx.py": {"lines": [("import", 5, 5, frozenset({"json"})),
+                                           ("import", 6, 6, frozenset({"harmless_ext"})),
+                                           ("import", 7, 7, frozenset({"_json"}))], "templates": []}}
+        rec = {"event": "import", "kind": "import", "class": "test", "file": "tools/fx.py", "line": 6,
+               "module": "harmless_ext", "loaded": "/site/harmless_ext.so", "loaded_class": "site",
+               "loaded_module": "harmless_ext", "pid": 1, "proc": "p", "case": "tools.fx.T.test_a"}
+        self.assertEqual(tool.audit_problems([rec], preds, "/nonexistent-root")[0], [])  # control: its line's name
+        got = tool.audit_problems([dict(rec, line=5)], preds, "/nonexistent-root")[0]
+        self.assertTrue(any("harmless_ext" in p and "resolves to others" in p for p in got), got)  # by its name
+        for name, line in (("json", 5), ("_json", 7)):  # a standard name from an installed directory, at a line
+            got = tool.audit_problems([dict(rec, line=line, module=name, loaded_module=name)], preds,  # naming it
+                                      "/nonexistent-root")[0]
+            self.assertTrue(any(f"the installed module {name} loaded under a standard module's name" in p
+                                for p in got), got)
+        got = tool.audit_problems([dict(rec, loaded="/elsewhere/harmless_ext.so", loaded_class="code")], preds,
+                                  "/nonexistent-root")[0]
+        self.assertTrue(any("a native module harmless_ext loaded from /elsewhere/" in p for p in got), got)
+
     def test_gpt_r36_f5_an_import_event_is_the_module_its_line_names(self):
         preds = {"tools/fx.py": {"lines": [("import", 5, 5, frozenset({"json"})),
                                            ("import", 6, 6, frozenset({"hosts.grok", "hosts.grok.route"}))],
