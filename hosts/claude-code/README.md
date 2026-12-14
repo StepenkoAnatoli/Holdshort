@@ -1907,6 +1907,8 @@ recorded. Exit 2, with nothing appended, when:
 - a utilization is not a number in [0, 1];
 - a `resets-at` is not strictly after `ts`, or is more than one window length (`length-seconds`) after it. A rolling
   window cannot reset later than that, and the check catches epoch milliseconds pasted as seconds;
+- a `resetsAt` in epoch seconds is after 9999-12-31T23:59:59.999Z, the last time `usage.jsonl` can hold (it is written
+  as ISO-8601 with a four-digit year, the form every later read expects);
 - `ts` is not after the previous reading's `ts` (readings are monotonic, like the ledger clock).
 
 `route.mjs usage` with no file prints the latest reading, its age, and each window's headroom:

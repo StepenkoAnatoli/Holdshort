@@ -5633,7 +5633,7 @@ test('usage windows: the policy block is validated whole (exit 2): a missing or 
     [(u) => { u.windows.seven_day['lead-reserve'] = -0.01; }, /seven_day\.lead-reserve must be in \[0, stop-at\)/],
     [(u) => { u.windows.five_hour['stop-at'] = 1.01; }, /^invalid policy: usage-windows\.windows\.five_hour\.stop-at must be in \(0, 1\]$/],
     [(u) => { u.windows.five_hour['stop-at'] = 0; }, /five_hour\.stop-at must be in \(0, 1\]/],
-    [(u) => { u.windows.five_hour['length-seconds'] = 18000.5; }, /^invalid policy: usage-windows\.windows\.five_hour\.length-seconds must be a positive integer$/],
+    [(u) => { u.windows.five_hour['length-seconds'] = 18000.5; }, /^invalid policy: usage-windows\.windows\.five_hour\.length-seconds must be a positive integer \(at most 2\^53 - 1\)$/],
     [(u) => { u['reading-max-age-minutes'] = 0; }, /^invalid policy: usage-windows\.reading-max-age-minutes must be a number > 0$/],
     [(u) => { delete u['coefficient-basis']; }, /^invalid policy: usage-windows\.coefficient-basis missing/],
     [(u) => { u.source = ''; }, /^invalid policy: usage-windows\.source missing/],
@@ -11554,5 +11554,40 @@ test('GPT review of #193, round 44 (R44-3): token counts are safe integers, and 
     `usage tokens past 2^53 - 1: blocked, usage-tokens null; ${OPUS.id}: usage tokens to project, ${MAX - 1 + USAGE_POLICY.economics['delegate-overhead-tokens']}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`,
     'decision usage-tokens 1.5: exit 4 route.mjs: decision seq 1 of r443d records usage-tokens 1.5, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck',
     `decision usage-tokens ${MAX + 3}: exit 4 route.mjs: decision seq 1 of r443d records usage-tokens ${MAX + 3}, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck`
+  ]);
+});
+
+// GPT review of #193, round 44 (R44-4): a reading's resetsAt in epoch seconds was checked as a finite number above 0, then
+// made a time by isoOf, whose toISOString throws a RangeError past a date's range (8.64e12 s): with a window long enough
+// to admit it, `usage` ended in an unexpected error (exit 1). Inside that range but from year 10000, isoOf writes
+// "+275760-...", which usage.jsonl is read back in four digits, so the reading was recorded and every later read of
+// usage.jsonl refused it (exit 4). The time is checked now against the last one usage.jsonl can hold (exit 2)
+test('GPT review of #193, round 44 (R44-4): a resetsAt in epoch seconds past the last time usage.jsonl can hold is refused, never an unexpected error or an unreadable line', () => {
+  const read = [];
+  const MAX = Number.MAX_SAFE_INTEGER;
+  for (const [len, resetsAt] of [[1e16, 1e16], [MAX, 9e15], [MAX, 8.64e12], [MAX, 253402300799]]) {
+    const path = policyWithUsage((u) => { u.windows.five_hour['length-seconds'] = len; });
+    try {
+      loadPolicy(path);
+    } catch (e) {
+      read.push(`length-seconds ${len}: ${e.code} ${e.message}`);
+      continue;
+    }
+    const t = tmp();
+    const r = cli(['usage', writeJson({ windows: { five_hour: { utilization: 0.2, resetsAt }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }), '--trace', t, '--now', NOW, '--policy', path]);
+    const first = (x) => (x.stderr || x.stdout).split('\n')[0].replace(t, '<trace>');
+    if (r.code !== 0) {
+      read.push(`resetsAt ${resetsAt}: exit ${r.code} ${first(r)}${existsSync(join(t, 'usage.jsonl')) ? '; usage.jsonl written' : ''}`);
+      continue;
+    }
+    const recorded = JSON.parse(readFileSync(join(t, 'usage.jsonl'), 'utf8')).windows.five_hour['resets-at'];
+    const again = cli(['usage', '--trace', t, '--now', NOW, '--policy', path]);
+    read.push(`resetsAt ${resetsAt}: recorded ${recorded}; usage then exit ${again.code}${again.code ? ` ${first(again)}` : ''}`);
+  }
+  assert.deepEqual(read, [
+    'length-seconds 10000000000000000: 2 invalid policy: usage-windows.windows.five_hour.length-seconds must be a positive integer (at most 2^53 - 1)',
+    'resetsAt 9000000000000000: exit 2 route.mjs: invalid usage reading: five_hour resetsAt 9000000000000000 (epoch seconds) is after 9999-12-31T23:59:59.999Z, the last time usage.jsonl can hold (ISO-8601 with a four-digit year)',
+    'resetsAt 8640000000000: exit 2 route.mjs: invalid usage reading: five_hour resetsAt 8640000000000 (epoch seconds) is after 9999-12-31T23:59:59.999Z, the last time usage.jsonl can hold (ISO-8601 with a four-digit year)',
+    'resetsAt 253402300799: recorded 9999-12-31T23:59:59Z; usage then exit 0'
   ]);
 });

@@ -142,6 +142,8 @@ function dayMs(v) {
   return isoMs(v);
 }
 const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
+// the last time isoOf writes in the four-digit form isoMs reads back
+const LAST_ISO_MS = Date.parse('9999-12-31T23:59:59.999Z');
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
@@ -717,7 +719,7 @@ function validateUsageWindows(u, fail) {
   for (const [name, w] of Object.entries(ws)) {
     const at = `usage-windows.windows.${name}`;
     if (!w || typeof w !== 'object') fail(`${at} must be an object`);
-    if (!isInt(w['length-seconds'], 1)) fail(`${at}.length-seconds must be a positive integer`);
+    if (!isInt(w['length-seconds'], 1)) fail(`${at}.length-seconds must be a positive integer (at most 2^53 - 1)`);
     if (!(isNum(w['stop-at']) && w['stop-at'] > 0 && w['stop-at'] <= 1)) fail(`${at}.stop-at must be in (0, 1]`);
     if (!(isNum(w['lead-reserve']) && w['lead-reserve'] >= 0 && w['lead-reserve'] < w['stop-at'])) fail(`${at}.lead-reserve must be in [0, stop-at) (lead-reserve ${w['lead-reserve']}, stop-at ${w['stop-at']})`);
     if (!(isNum(w['utilization-per-mtok']) && w['utilization-per-mtok'] > 0)) fail(`${at}.utilization-per-mtok must be a finite number > 0 (a window with no coefficient cannot be projected; declare one with its basis)`);
@@ -2063,13 +2065,21 @@ function normaliseReading(raw, cfg, ts) {
     const u = e.utilization;
     if (!(typeof u === 'number' && Number.isFinite(u) && u >= 0 && u <= 1)) fail(`${name} utilization ${JSON.stringify(u)} is not a number in [0, 1]`);
     let rMs = null;
-    if (typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0) rMs = e.resetsAt * 1000;
+    const seconds = typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0;
+    if (seconds) rMs = e.resetsAt * 1000;
     else if (isoMs(e['resets-at']) !== null) rMs = isoMs(e['resets-at']);
     if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ISO-8601)`);
     const shown = typeof e.resetsAt === 'number' ? `${e.resetsAt} (epoch seconds)` : e['resets-at'];
     if (!(rMs > tsMs)) fail(`${name} resets-at ${rMs > 0 && rMs < 8.64e15 ? isoOf(rMs) : shown} is not strictly after the reading ts ${ts}`);
     // a rolling window resets within one window length of any moment in it (catches milliseconds pasted as seconds)
     if (rMs - tsMs > w['length-seconds'] * 1000) fail(`${name} resets-at ${shown} is more than one window length (${w['length-seconds']} s) after the reading ts ${ts}`);
+    // epoch seconds are written as the time isoOf makes of them, which must be one usage.jsonl can hold and usageAt
+    // reads back (GPT review of #193, round 44: R44-4): past a date's range (8.64e12 s) toISOString threw a RangeError,
+    // an unexpected error (exit 1), and from year 10000 it writes "+010000-...", which the four-digit form usage.jsonl is
+    // read in refuses (exit 4 on every later read). A window of up to 2^53 - 1 s admits such a time, so it is checked
+    // here, after the window length (milliseconds pasted as seconds are still named as that). An ISO-8601 resets-at is
+    // written as given, four digits already
+    if (seconds && rMs > LAST_ISO_MS) fail(`${name} resetsAt ${e.resetsAt} (epoch seconds) is after ${isoOf(LAST_ISO_MS)}, the last time usage.jsonl can hold (ISO-8601 with a four-digit year)`);
     setOwn(windows, name, { utilization: u, 'resets-at': typeof e.resetsAt === 'number' ? isoOf(rMs) : e['resets-at'] });
   }
   return { windows, note };
