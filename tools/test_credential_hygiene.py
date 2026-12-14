@@ -2865,8 +2865,10 @@ class CredentialHygiene(unittest.TestCase):
         """GPT review of bc185f2, R28-F5: _file_system() read f_type on Linux as the C unsigned long at the start
         of struct statfs. On s390x f_type is an unsigned 32-bit int followed by the 32-bit f_bsize, big-endian, so
         that read gave f_bsize. f_type is now read by the machine os.uname() names (_linux_f_type()), and a machine
-        whose layout is not established raises, which _no_other_spelling() refuses (C52). Synthetic buffers: an
-        ext4 magic followed by a block size of 4096."""
+        whose layout is not established raises, which _no_other_spelling() refuses (C52). A 32-bit Python on a
+        64-bit kernel reads by the kernel's name with its own 4-byte long, and 32-bit PowerPC is read as the
+        generic layout (GPT review of 45a286d, R29-F2). Synthetic buffers: an ext4 magic followed by a block size
+        of 4096."""
         uc = cch.user_checkout
         ext4, bsize = 0xEF53, 4096
 
@@ -2875,14 +2877,17 @@ class CredentialHygiene(unittest.TestCase):
             return head + bytes(120 - len(head))
         s390x = statfs(4, "big")
         self.assertEqual(int.from_bytes(s390x[:8], "big") & 0xFFFFFFFF, bsize, "a `long` read gives f_bsize there")
+        # GPT review of 45a286d, R29-F2: a 32-bit Python on a 64-bit kernel, which os.uname() names by the
+        # kernel's machine (4-byte long: x86_64, aarch64, ppc64, s390x), and 32-bit PowerPC (ppc)
         for machine, size, order in (("s390x", 8, "big"), ("s390", 4, "big"), ("x86_64", 8, "little"),
                                      ("i686", 4, "little"), ("x86_64", 4, "little"), ("aarch64", 8, "little"),
-                                     ("armv7l", 4, "little"), ("riscv64", 8, "little"), ("ppc64", 8, "big"),
-                                     ("ppc64le", 8, "little"), ("loongarch64", 8, "little")):
+                                     ("armv7l", 4, "little"), ("aarch64", 4, "little"), ("riscv64", 8, "little"),
+                                     ("ppc64", 8, "big"), ("ppc64", 4, "big"), ("ppc", 4, "big"),
+                                     ("s390x", 4, "big"), ("ppc64le", 8, "little"), ("loongarch64", 8, "little")):
             raw = s390x if machine.startswith("s390") else statfs(size, order)
             with self.subTest(machine=machine, long_size=size):
                 self.assertEqual(uc._linux_f_type(raw, machine, size, order), ext4)
-        for machine in ("mips64", "alpha", "aarch64_be", "sparc64", ""):
+        for machine in ("mips", "mips64", "alpha", "aarch64_be", "armv7b", "armv5tel", "ppcle", "sparc64", ""):
             with self.subTest(machine=machine), self.assertRaises(OSError) as raised:
                 uc._linux_f_type(statfs(8, "little"), machine, 8, "little")
             self.assertIn(f"where statfs() puts f_type on {machine!r} is not modeled", str(raised.exception))

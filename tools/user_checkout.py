@@ -154,11 +154,16 @@ _LINUX_MAGIC = {0xEF53: "ext2/ext3/ext4", 0x58465342: "xfs", 0x9123683E: "btrfs"
                 0x7366746E: "ntfs3", 0x5346544E: "ntfs"}
 
 # Where Linux's struct statfs keeps f_type, by the machine os.uname() names: its first field, a `long` on these (the
-# C unsigned long of the running Python, whose low 32 bits hold the magic, in its byte order; a 32-bit Python on a
-# 64-bit kernel too), and an unsigned 32-bit int, big-endian, on s390 and s390x, where a `long` read gave f_bsize
-# (GPT review of bc185f2, R28-F5). Any other machine's layout is not established (_linux_f_type() raises there).
+# C unsigned long of the running Python, whose low 32 bits hold the magic, in its byte order: glibc's generic struct
+# declares it `__fsword_t`, an int in a 32-bit build and a long in a 64-bit one), and an unsigned 32-bit int,
+# big-endian, on s390 and s390x, where a `long` read gave f_bsize (GPT review of bc185f2, R28-F5). os.uname() names
+# the kernel's machine, so a 32-bit Python on a 64-bit kernel (i686 on x86_64, armv7l on aarch64, ppc on ppc64, s390
+# on s390x) reads by the 64-bit name, with its own 4-byte long: both layouts hold for it. `ppc` is 32-bit PowerPC,
+# whose glibc has no struct statfs of its own (GPT review of 45a286d, R29-F2). musl's headers were not read. Any
+# other machine's layout is not established, and _linux_f_type() raises there: among them ppcle, mips and mips64,
+# sparc and sparc64, alpha, parisc, sh, m68k, big-endian ARM (armv7b, aarch64_be) and ARM names not listed (armv5tel).
 _STATFS_LONG_F_TYPE = frozenset({"x86_64", "i386", "i486", "i586", "i686", "aarch64", "armv6l", "armv7l", "armv8l",
-                                 "riscv64", "ppc64", "ppc64le", "loongarch64"})
+                                 "riscv64", "ppc", "ppc64", "ppc64le", "loongarch64"})
 _STATFS_U32_BE_F_TYPE = frozenset({"s390", "s390x"})
 
 
