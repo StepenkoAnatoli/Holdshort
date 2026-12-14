@@ -15,7 +15,8 @@ Invariants:
   T9. (break test of d8f143e) a store whose path holds `#`, `%` or `?` is the store inspected,
       read-only: a bare table there fails the guard, and nothing is made beside it.
   T10. (break test of d8f143e) a store that is not a regular file (a FIFO, which SQLite waited
-      on, or a directory) fails the guard, unread.
+      on, or a directory) fails the guard, unread; so does (GPT review of 7133cc0, R20-F3) a link
+      that leads nowhere, which read as no store, while nothing at the name is clean (T7).
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -194,6 +195,20 @@ class MessageSchema(unittest.TestCase):
                     r = self._guard(path)
                     self.assertEqual(r.returncode, 1, r.stdout)
                     self.assertIn(f"{path}: not a regular file, so not read", r.stdout)
+            # GPT review of 7133cc0, R20-F3: Path.exists() follows a link, so the guard took one that leads
+            # nowhere for no store and passed; a writer opening the store by name would make it there.
+            nowhere = Path(td) / "nowhere.db"
+            try:
+                os.symlink(Path(td) / "elsewhere.db", nowhere)
+            except OSError as e:
+                if sys.platform != "win32":
+                    raise
+                self.skipTest(f"this Windows account may not make a link: {e}")
+            with self.subTest(kind="a link that leads nowhere"):
+                r = self._guard(nowhere)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{nowhere}: a link that leads nowhere, so not read", r.stdout)
+                self.assertFalse(os.path.lexists(Path(td) / "elsewhere.db"), "nothing is made where it leads")
 
 
 if __name__ == "__main__":

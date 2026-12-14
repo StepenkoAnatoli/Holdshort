@@ -2,8 +2,9 @@
 """Schema-version guard: every repo-owned `messages` table must carry the redaction triggers.
 
 Fails the gate (exit 1) when a `messages` table exists WITHOUT both triggers
-(e.g. the table was recreated bare) or with a wrong schema version. A missing
-store file is clean (exit 0): there is nothing unprotected. Trigger stubs are
+(e.g. the table was recreated bare) or with a wrong schema version. Nothing at
+the store's name is clean (exit 0): there is nothing unprotected. A link there that
+leads nowhere is not nothing, and fails, as does anything but a regular file. Trigger stubs are
 not enough — each trigger's SQL must contain RAISE plus one shape marker per
 audited class, so a neutered trigger still fails.
 
@@ -35,13 +36,22 @@ MARKERS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 
 def check_store(path: Path) -> list[str]:
     findings: list[str] = []
-    if not path.exists():
+    # Clean only where nothing is at the name. Path.exists() follows a link, so a link that leads
+    # nowhere read as no store (GPT review of 7133cc0, R20-F3), though a writer opening the store by
+    # its name follows the link and makes the store where it leads.
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return findings
+    except OSError as e:
+        return [f"{path}: cannot be looked up ({e})"]
     # SQLite opens a store by its name and waits on a FIFO that has no writer, which hung the guard and
     # the gate (break test of d8f143e): anything but a regular file fails here, unread. A FIFO put at
     # the name between this look and SQLite's open still waits, as SQLite opens it by name.
     try:
         regular = stat.S_ISREG(path.stat().st_mode)
+    except FileNotFoundError:
+        return [f"{path}: a link that leads nowhere, so not read"]
     except OSError as e:
         return [f"{path}: cannot be looked up ({e})"]
     if not regular:
