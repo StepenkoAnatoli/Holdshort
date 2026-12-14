@@ -4201,9 +4201,18 @@ class Lifeline:
     Nothing here names a process by its pid, or signals one: no pidfd, no pid number."""
 
     def __init__(self) -> None:
-        self.life_r, self.life_w = os.pipe()
-        self.init_r, self.init_w = os.pipe()
-        self.all_r, self.all_w = os.pipe()
+        import contextlib
+        # each pipe's ends closed again should a later one not be made (EMFILE: GPT's seventy-first review, F5, the
+        # first ones were left open, with no Lifeline to end them); kept only once all three are made
+        with contextlib.ExitStack() as made:
+            pipes = []
+            for _ in range(3):
+                pipe = os.pipe()
+                for fd in pipe:
+                    made.callback(os.close, fd)
+                pipes.append(pipe)
+            made.pop_all()
+        (self.life_r, self.life_w), (self.init_r, self.init_w), (self.all_r, self.all_w) = pipes
         self.given = (self.life_r, self.init_w, self.all_w)  # the namespace's: passed to its launcher (pass_fds)
         self.kept = True  # whether this runner still holds its copies of them
         self.outcome: list[str] | None = None  # end()'s, once it has run
@@ -7157,10 +7166,22 @@ class GroupIdReuse(unittest.TestCase):
                     sends.append((fd, sig))
                     raise PermissionError(errno.EPERM, "pidfd_send_signal refused (B4b's send stand-in)")
 
+                opens: list[tuple] = []  # the send row's real pidfd_open calls: (pid, errno or None)
+
+                def watched_open(pid: int, flags: int = 0, opens=opens, real=os.pidfd_open) -> int:
+                    try:
+                        fd = real(pid, flags)
+                    except OSError as e:
+                        opens.append((pid, e.errno))
+                        raise
+                    opens.append((pid, None))
+                    return fd
+
                 try:
                     try:
-                        if kind == "send refused":  # B4's own pidfd_open and stat reads; every send refused
-                            with mock.patch.object(signal, "pidfd_send_signal", refused_send):
+                        if kind == "send refused":  # B4's own pidfd_open (watched) and stat reads; every send refused
+                            with mock.patch.object(signal, "pidfd_send_signal", refused_send), \
+                                    mock.patch.object(os, "pidfd_open", watched_open):
                                 self.b4_namespace_ends(prefix, seen=identity, lifeline=lifeline)
                         else:
                             self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity,
@@ -7172,6 +7193,14 @@ class GroupIdReuse(unittest.TestCase):
                         outcome = e
                     except PermissionError as e:  # B4's own cleanup's refused SIGKILL, chained to its failure
                         outcome = e if kind == "send refused" else f"B4 raised {e!r}"
+                    refusal = next((number for _, number in opens if number is not None), None)
+                    if kind == "send refused" and refusal is not None and not sends:  # this runner's own pidfd_open of
+                        # the namespace's process refused here, as a sandbox may: no send could be asked, and this row
+                        # alone is an unmet prerequisite, once its teardown is shown (below; GPT's seventy-first
+                        # review, F3: it failed on a missing send). The rows that stand in for the refusal still run
+                        self.assertTrue(lifeline.runs(), "the namespace whose open was refused had ended by itself")
+                        self.no_pid_namespace(f"pidfd_open of a process of the namespace was refused here: "
+                                              f"{os.strerror(refusal)}")
                     if kind == "send refused":
                         self.assertIsInstance(outcome, (AssertionError, PermissionError), f"B4 should have failed: "
                                                                                           f"{outcome}")
@@ -7196,14 +7225,133 @@ class GroupIdReuse(unittest.TestCase):
                                           "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
                         self.assertTrue(lifeline.runs(), "the namespace B4 could not observe had ended by itself: "
                                                          "nothing here shows that B4's failure was needed")
-                finally:  # the namespace, left running by its killed launcher: ended through its lifeline alone
+                finally:  # the namespace, left running by its killed launcher: ended through its lifeline alone.
+                    # Checked here, in the cleanup path: a failure of the teardown is raised, chained to a row's own
+                    # failure already on its way (GPT's seventy-first review, F4: it was checked after this block,
+                    # so a row that failed lost it)
                     with mock.patch.object(os, "kill", refused_call("os.kill")), \
                             mock.patch.object(os, "killpg", refused_call("os.killpg")), \
                             mock.patch.object(os, "pidfd_open", refused_call("os.pidfd_open")), \
                             mock.patch.object(signal, "pidfd_send_signal", refused_call("signal.pidfd_send_signal")):
                         left = lifeline.end(10)
-                self.assertEqual(calls, [], "B4b's teardown named a process by its pid, or asked for a pidfd")
-                self.assertEqual(left, [], "a process of the namespace B4b made outlived its teardown")
+                    self.assertEqual(calls, [], "B4b's teardown named a process by its pid, or asked for a pidfd")
+                    self.assertEqual(left, [], "a process of the namespace B4b made outlived its teardown")
+
+    @unittest.skipUnless(LINUX, "the Lifeline is B4's, which is Linux")
+    def test_a_lifeline_that_cannot_be_made_leaves_no_descriptor_open(self):
+        """GPT's seventy-first review, F5: Lifeline() made its three pipes one after another, and a pipe refused (EMFILE)
+        left the ones before it open, with no Lifeline to end them. Here os.pipe() is refused on its second call, then
+        on its third: Lifeline() must raise that refusal, and every descriptor it was given must be closed."""
+        from unittest import mock
+        real_pipe = os.pipe
+        for refused_at in (2, 3):
+            with self.subTest(refused_at=refused_at):
+                made: list[int] = []
+
+                def pipe(made=made, refused_at=refused_at) -> tuple[int, int]:
+                    if len(made) // 2 + 1 == refused_at:
+                        raise OSError(errno.EMFILE, "Too many open files (this test's stand-in)")
+                    ends = real_pipe()
+                    made.extend(ends)
+                    return ends
+                with mock.patch.object(os, "pipe", pipe), self.assertRaises(OSError) as said:
+                    Lifeline()
+                self.assertEqual(said.exception.errno, errno.EMFILE)
+                self.assertEqual(len(made), 2 * (refused_at - 1), made)
+                still_open = []
+                for fd in made:
+                    try:
+                        os.fstat(fd)
+                    except OSError as e:
+                        self.assertEqual(e.errno, errno.EBADF, fd)
+                    else:
+                        still_open.append(fd)
+                self.assertEqual(still_open, [], f"Lifeline() left these descriptors open: {still_open}")
+
+    @unittest.skipUnless(LINUX, "pid namespaces are Linux")
+    def test_b4_ends_its_launcher_when_its_lifeline_fails_after_the_launch(self):
+        """GPT's seventy-first review, F5: B4 registered its launcher's cleanup only after the Lifeline's launched(), so
+        a failure there left the launcher running and unreaped. Here launched() fails once, right after the launch: B4
+        must raise that failure, and its launcher (this runner's own child, captured as Popen makes it) must have been
+        ended and reaped by then."""
+        from unittest import mock
+
+        import host_execution  # noqa: F401  (imported before Popen is wrapped below: it subclasses Popen)
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            self.no_pid_namespace("this Python has no pidfds")
+        self.need_unshare()
+        self.need_namespace(CASE_NS, self.no_pid_namespace)
+
+        class FailingOnce(Lifeline):
+            failed = False
+
+            def launched(self) -> None:
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("the launched() of this test's stand-in failed")
+                super().launched()
+        lifeline = FailingOnce()
+        launchers: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            launchers.append(p)
+            return p
+        try:
+            with mock.patch.object(subprocess, "Popen", popen), self.assertRaises(RuntimeError):
+                self.b4_namespace_ends(CASE_NS, lifeline=lifeline)
+            self.assertEqual(len(launchers), 1, launchers)
+            self.assertIsNotNone(launchers[0].returncode, "B4's launcher was left running, unreaped")
+        finally:
+            for p in launchers:  # this runner's own children, should B4 have left one
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=30)
+                if p.stdout:
+                    p.stdout.close()
+            self.assertEqual(lifeline.end(10), [], "a process of the namespace outlived its lifeline")
+
+    @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
+    def test_b4b_reports_its_teardowns_failure_with_a_rows_own(self):
+        """GPT's seventy-first review, F4: B4b checked its teardown after its cleanup block, so where a row had failed
+        already, the teardown's own failure (a process of the namespace that outlived it) was not reported. Here B4b
+        runs with two stand-ins: B4 fails every row ("this test's stand-in for B4's own failure"), and the Lifeline it
+        makes launches nothing and reports a process that outlived its end. Each row must fail with the teardown's
+        failure, raised with the row's own failure as its context, and every stand-in Lifeline must have been ended."""
+        from unittest import mock
+        made: list = []
+
+        class StandInLifeline:
+            given = ()
+
+            def __init__(self) -> None:
+                self.ended = 0
+                made.append(self)
+
+            def runs(self) -> bool:
+                return True
+
+            def end(self, seconds: float = 10.0) -> list[str]:
+                self.ended += 1
+                return ["this test's stand-in process"]
+
+        def failing_b4(*args, **kwargs) -> None:
+            raise AssertionError("this test's stand-in for B4's own failure")
+        result = unittest.TestResult()
+        test = type(self)("test_b4b_linux_b4_fails_where_the_refused_process_cannot_be_observed")
+        with mock.patch.dict(globals(), {"Lifeline": StandInLifeline}), \
+                mock.patch.object(type(self), "b4_namespace_ends", failing_b4):
+            test.run(result)
+        if result.skipped and not result.failures:
+            self.no_pid_namespace(f"B4b did not run: {result.skipped[0][1]}")
+        self.assertEqual(result.errors, [], result.errors)
+        self.assertTrue(made and len(result.failures) == len(made), (len(made), result.failures))
+        for row, said in result.failures:
+            self.assertIn("a process of the namespace B4b made outlived its teardown", said, row)
+            self.assertIn("this test's stand-in for B4's own failure", said, row)
+            self.assertIn("During handling of the above exception, another exception occurred", said, row)
+        self.assertTrue(all(lifeline.ended == 1 for lifeline in made), [lifeline.ended for lifeline in made])
 
     @unittest.skipIf(WINDOWS, "the recording Python is a POSIX virtual environment's")
     def test_the_recording_python_fails_where_its_context_differs_from_this_runners(self):
@@ -7525,10 +7673,11 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
                 cleanup.callback(self.end_lifeline, lifeline)
             launcher = subprocess.Popen([*prefix, sys.executable, "-c", code, *map(str, lifeline.given)],
                                         stdout=subprocess.PIPE, pass_fds=lifeline.given)
-            lifeline.launched()
+            # its cleanup registered at once, before anything else can fail (GPT's seventy-first review, F5)
             cleanup.callback(launcher.stdout.close)
             cleanup.callback(launcher.wait, timeout=30)
             cleanup.callback(end_launcher, launcher)
+            lifeline.launched()
             out = launcher.stdout.fileno()  # the marker, read with a deadline: never a blocking read
             os.set_blocking(out, False)
             ready = select.poll()
