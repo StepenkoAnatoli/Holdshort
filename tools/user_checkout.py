@@ -125,12 +125,17 @@ _SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
 # mangles names and maps characters as it is set up to), nor a FUSE driver's, nor one this module does not know.
 # Nor FAT's, on any platform: its short names need not take the _SHORT_NAME form (Linux's `nonumtail` mount option
 # makes `LONGFILE.TXT` for `longfilename.txt`), and how a FAT volume was mounted is not established (GPT review of
-# bc185f2, R28-F1). exFAT makes no short names. Nor an overlay's: it finds a name in its upper layer, then in
-# each lower one, each a file system of its own whose type is not told from inside it (in a container, the layers
-# are the host's), so which names are one there is not established (GPT review of bc185f2, R28-F4).
+# bc185f2, R28-F1). Nor an overlay's: it finds a name in its upper layer, then in each lower one, each a file
+# system of its own whose type is not told from inside it (in a container, the layers are the host's), so which
+# names are one there is not established (GPT review of bc185f2, R28-F4). Nor exFAT's on Linux: the driver turns
+# names into the volume's UTF-16 by the character set its `iocharset` mount option names, which need not be UTF-8,
+# and in a multibyte one (CP932) a byte Python reads as an ASCII character may be part of another character, so
+# the ASCII characters _pattern() keeps are not established as the volume's; how it was mounted is not either
+# (GPT review of 45a286d, R29-F1). macOS names exFAT `exfat` too, and its driver's encoding is not established
+# either, so it is left out with it. Windows' exFAT is modeled: Windows hands it UTF-16 names itself.
 _MODELED_FILE_SYSTEMS = frozenset({
     # Linux, statfs()'s f_type
-    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "zfs", "f2fs", "bcachefs", "exfat",
+    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "zfs", "f2fs", "bcachefs",
     # macOS, statfs()'s f_fstypename
     "apfs", "hfs",
     # Windows, GetVolumeInformationW()'s file system name, on a volume that is not remote
