@@ -10958,3 +10958,20 @@ test('GPT review of #193, round 40 (R40-2): a usage window named like an Object.
   }
 });
 
+// GPT review of #193, round 40 (R40-3): the required reviewer's walkthrough was a plain object keyed by profile id, so a
+// profile named "__proto__" set the object's prototype instead of an entry and was missing from the decision's
+// review-candidates (the reviewer itself was drawn from a separate list). Through the CLI, as R40-1
+test('GPT review of #193, round 40 (R40-3): a profile named like an Object.prototype member is its own entry of the decision\'s review-candidates', () => {
+  for (const name of ['__proto__', 'constructor', 'toString']) {
+    const policy = policyWith((p) => { p.profiles = [...p.profiles, { ...p.profiles.find((x) => x.id === 'cc-opus-high'), id: name }]; });
+    const t = tmp();
+    const r = cli(['decide', writeJson(req({ taskId: 'r40-3', category: 'fix', candidates: ['cc-opus-high', name] })), '--trace', t, '--policy', policy]);
+    assert.equal(r.code, 0, `${name}: ${r.stderr}`);
+    const d = JSON.parse(readFileSync(join(t, 'decisions', 'r40-3-1.json'), 'utf8')).decision;
+    assert.deepEqual(Object.keys(d['review-candidates']).sort(), ['cc-opus-high', name].sort(), `${name}: ${JSON.stringify(d['review-candidates'])}`);
+    assert.ok(Object.hasOwn(d['review-candidates'], name), name);
+    // the copy of cc-opus-high passes the reviewer's walk as cc-opus-high does
+    assert.equal(d['review-candidates']['cc-opus-high'], null, name);
+    assert.equal(d['review-candidates'][name], null, name);
+  }
+});

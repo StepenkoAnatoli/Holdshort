@@ -2553,7 +2553,9 @@ function reviewerFor(ctx, ids, leadId) {
     const g1 = gate1(ctx, pr, id, 'delegate');
     const g2 = g1 || !rev ? null : capabilities(ctx, pr, id, { category: 'review', tokens: rev['median-tokens'], tools: rev['required-tools'], tier: ctx.tier ? 'T1' : null });
     const why = g1 ? `gate 1: ${g1}` : !rev ? 'gate 2: the policy has no review category' : g2 ? `gate 2: ${g2}` : outRate(ctx.policy, pr) === null ? `gate 4: unknown price for ${pr.model}` : null;
-    walk[id] = why;
+    // a profile may be named "__proto__": an entry of its own, never the walk's prototype (GPT review of #193, round 40:
+    // R40-3; before, such a profile was missing from the decision's review-candidates)
+    setOwn(walk, id, why);
     if (!why) pool.push(pr);
   }
   pool.sort((a, b) => outRate(ctx.policy, a) - outRate(ctx.policy, b) || (a.id < b.id ? -1 : 1));
@@ -2832,7 +2834,8 @@ function recheck({ traceDir, policy, records, readings, taskId, dec, route, prof
     assertBriefUnchanged(stored, again, dec);
     return;
   }
-  const c = again.candidates[profileId];
+  // the profile named on the command line is read as an own entry only (R40-3)
+  const c = ownValue(again.candidates, profileId);
   if (!c?.eligible) {
     const why = c ? `gate ${c['first-failing-gate']}: ${c.reason}` : 'not among the request\'s candidates';
     throw refused(`pre-dispatch recheck refused ${profileId} (decision seq ${dec.seq}): ${why}; changed, expired or revoked evidence invalidates the route (gates.md pre-dispatch binding); decide again`);
