@@ -1535,7 +1535,9 @@ class SparseAndSplitIndexes(HookCase):
         # set, from the top of the checkout), not through git commit, which refreshes the
         # index before any hook and may rewrite it itself (it does for racily clean entries,
         # on Apple's git). Times are not compared: every git command that reads a split index
-        # sets its shared index file's modification time to now, `git commit` included.
+        # sets its shared index file's modification time to now, `git commit` included. Windows
+        # runs no script by itself ([WinError 193], the Windows CI job): there the hook is run
+        # through `git hook run` (Git 2.36 and later), as git runs a hook, through its shell.
         s = self.scratch()
         s.git("config", "core.splitIndex", "true")
         s.git("config", "splitIndex.maxPercentChange", "0")
@@ -1576,8 +1578,10 @@ class SparseAndSplitIndexes(HookCase):
                 s.set_gate(gate)
                 if s.record.exists():
                     s.record.unlink()
-                done = subprocess.run([str(s.repo / ".githooks" / "pre-commit")], cwd=s.repo,
-                                      env=env, capture_output=True, text=True, timeout=300)
+                run = (["git", "hook", "run", "pre-commit"] if sys.platform == "win32"
+                       else [str(s.repo / ".githooks" / "pre-commit")])
+                done = subprocess.run(run, cwd=s.repo, env=env, capture_output=True, text=True,
+                                      timeout=300)
                 self.assertEqual(done.returncode != 0, gate == "fail", done.stdout + done.stderr)
                 self.assertEqual((gitdir / "index").read_bytes(), index_before,
                                  "the hook leaves the index as it was")
