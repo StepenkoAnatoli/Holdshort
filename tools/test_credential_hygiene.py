@@ -260,6 +260,16 @@ def run_cli(tmp: Path, env: dict, *args: str):
                           capture_output=True, text=True, timeout=120, env=env)
 
 
+def relative(path) -> str:
+    """`path` relative to the working directory, where a relative path can name it there. On Windows none can where
+    the two are on different drives (the Windows CI job: the checkout on D:, the temporary directory on C:), and a
+    relative path from the path's grandparent stands in: the case refuses a name for being relative alone."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return os.path.relpath(path, Path(path).parent.parent)
+
+
 class CredentialHygiene(unittest.TestCase):
 
     def setUp(self):
@@ -1185,7 +1195,7 @@ class CredentialHygiene(unittest.TestCase):
                        # each names, but for the one thing refused, a file that is there
                        ("no entries, git var ends no line", [nothing, answer(0, os.fsencode(other) + b"x")]),
                        ("no entries, git var names a relative path",
-                        [nothing, answer(0, os.fsencode(os.path.relpath(other)) + b"\n")]),
+                        [nothing, answer(0, os.fsencode(relative(other)) + b"\n")]),
                        ("no entries, git var names nothing", [nothing, answer(0, b"\n")]),
                        # GPT review of bfd0080, F1: a name git's message may not show as it is
                        ("a control byte, an older git", [unread(os.fsdecode(shown), b"No such file"), older]),
