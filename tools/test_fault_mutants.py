@@ -6072,6 +6072,40 @@ class Matcher(unittest.TestCase):
                 got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main], preds, td)[0]
                 self.assertEqual(any(copy in p for p in got), flagged, got)
 
+    def test_r38_f3_an_edited_copy_is_the_last_write_of_its_own_case_and_its_bytes(self):
+        """GPT on f8771df, F3: an edited production copy is accepted only on carrier evidence: the last write of
+        that path before the child ran, in the child's own case, at a pinned copy-edit line, and the bytes the child
+        ran are those that write left. Flagged: an edit in another row, an edit after the child ran, a later edit of
+        other content. An untouched copy is compared with the pre-run digest, not the file at match time."""
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+        edited, other = "EDITED = 1\n", "OTHER = 1\n"
+        sha = {t: hashlib.sha256(t.encode()).hexdigest() for t in (edited, other, "ORIGINAL = 1\n")}
+        case = w["launch"]["case"]
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=edited, t=3)
+        write = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                 "resolved": copy, "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, "t": 1}
+        left = {"event": "written", "resolved": copy, "sha": sha[edited], "pid": 100, "proc": "p", "case": case,
+                "t": 1.5}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("CHANGED = 2\n", encoding="utf-8")
+            head = {os.path.join("hosts", "grok", "brief_route.py"): sha["ORIGINAL = 1\n"]}  # before the run
+
+            def flagged(*records, ran=main):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], ran, *records], preds, td, head)[0]
+                return any(copy in p for p in got)
+            self.assertFalse(flagged(write, left))  # control: its case's last write, at the line, what it left
+            row = "tools.fx.T.test_a @{\"params\":[\"dict\",[[[\"str\",\"k\"],[\"int\",\"2\"]]]]}"
+            self.assertTrue(flagged(dict(write, case=row), dict(left, case=row)))  # another row's edit
+            self.assertTrue(flagged(dict(write, t=4), dict(left, t=4.5)))  # an edit after the child ran
+            self.assertTrue(flagged(write, left, dict(write, t=2), dict(left, sha=sha[other], t=2.5)))  # then other
+            self.assertFalse(flagged(ran=dict(main, text="ORIGINAL = 1\n")))  # untouched: its pre-run bytes
+            self.assertTrue(flagged(ran=dict(main, text="CHANGED = 2\n")))  # the file as it stands now: no copy
+
     def test_gpt_r36_f3_a_carrier_is_the_file_its_test_wrote(self):
         preds, w = world()
         preds["tools/fx.py"]["lines"] += [("write", 12, 12, ("child.py",)), ("carrier", 12, 12, "pass"),

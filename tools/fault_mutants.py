@@ -3993,6 +3993,7 @@ def _marks_for(filename: str):
 
 
 _ENTRY: dict[int, list] = {}  # a running frame of a host suite: the paths and commands it was called with
+_WRITTEN: dict[int, set] = {}  # a frame that opened .py files for writing: their digests, taken once its line is done
 
 
 def _entry_values(frame) -> list:
@@ -4017,6 +4018,9 @@ def _entry_values(frame) -> list:
 
 def _tracer(out=None):
     def local(frame, event, arg):
+        if _WRITTEN and id(frame) in _WRITTEN and event in ("line", "return") and _AUDIT:
+            for path in sorted(_WRITTEN.pop(id(frame))):  # the statement that wrote them is done: what they hold
+                _audit_record({"event": "written", "resolved": path, "sha": _file_sha(path)})  # (GPT on f8771df, F3)
         if event == "return":
             _ENTRY.pop(id(frame), None)
         if event == "line":
@@ -4312,6 +4316,8 @@ def _audit_event(event, args):
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
+                if rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3)
+                    _WRITTEN.setdefault(id(at_frame), set()).add(rec["resolved"])
             if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
                 rec["source"] = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else None
         elif kind == "launch":
@@ -4596,6 +4602,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     kids: dict[int, list] = {}  # a parent's pid: its children's handshakes
     starts: dict[int, set] = {}  # a parent's pid: the pids of its children that began installing the hook
     exits: dict[tuple, dict] = {}  # (the reaping process's token, the child's pid): its exit status (F1)
+    written: dict[str, list] = {}  # a resolved .py destination: its digests once each statement writing it was done
 
     def head_shas() -> dict:  # the repository's .py files as they were before the run (prove()), else read now
         if head is None and not shas:
@@ -4616,6 +4623,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             kids.setdefault(r.get("ppid"), []).append(r)
         elif ev == "exit":
             exits[(r.get("proc"), r.get("child"))] = r
+        elif ev == "written":
+            written.setdefault(r.get("resolved"), []).append(r)
         elif ev == "starting":  # began installing the hook; a handshake follows unless it stopped before its code
             starts.setdefault(r.get("ppid"), set()).add(r["pid"])
         elif ev == "cpython.run_module":
@@ -4676,23 +4685,33 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
 
     def copy_of_repo(path: str, text: str | None, r: dict) -> bool:
         """A .py file outside the tree that is a copy of the code under test: its path ends with a repository file's
-        path of at least two parts, and its text is that file's, byte for byte, or the test that ran it wrote that very
-        path at a pinned PRODUCTION_COPY_WRITES line (an edited copy). A name alone is no copy (GPT on eeed58f, F3)."""
-        if not path.endswith(".py"):
+        path of at least two parts, and its text is that file's bytes as they were before the traced run (its pre-run
+        digest, never the file as it stands now), or the bytes of an edited copy: the last write of that very path
+        before the child ran (as carriers()) is the child's own case's (its full case key), at a pinned
+        PRODUCTION_COPY_WRITES line, and the child ran exactly what that write left (the digest the hook took once
+        its statement was done). A name alone is no copy (GPT on eeed58f, F3; on f8771df, F3)."""
+        if not path.endswith(".py") or text is None:
             return False
+        ran = hashlib.sha256(text.encode("utf-8")).hexdigest()
         parts = PurePosixPath(path.replace("\\", "/")).parts
         for k in range(1, len(parts) - 1):
-            original = os.path.join(root, *parts[k:])
-            if not os.path.isfile(original):
+            rel = os.path.join(*parts[k:])
+            if rel not in head_shas():
                 continue
-            if original not in repo_texts:
-                repo_texts[original] = _audit_text(original)
-            if text is not None and text == repo_texts[original]:
+            if ran == head_shas()[rel]:
                 return True
-            for w in writes.get(os.path.realpath(path), []):
-                where = at(w) if same_test(w, r) else "another test"
-                if not isinstance(where, str) and any(predicted(rel, line, "copy-edit") for rel, line in where):
-                    return True
+            before = [w for w in writes.get(os.path.realpath(path), [])
+                      if w.get("t") is not None and r.get("t") is not None and w["t"] < r["t"]]
+            if not before:
+                continue
+            w = max(before, key=lambda x: x["t"])
+            where = at(w)
+            if w.get("case") != r.get("case") or isinstance(where, str) or not any(
+                    predicted(rel2, line, "copy-edit") for rel2, line in where):
+                continue
+            left = [d for d in written.get(os.path.realpath(path), []) if w["t"] <= d.get("t", -1) < r["t"]]
+            if left and min(left, key=lambda d: d["t"]).get("sha") == ran:
+                return True
         return False
 
     def carriers(path: str, text: str | None, r: dict) -> list:
