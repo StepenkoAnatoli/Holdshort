@@ -822,7 +822,10 @@ class HomeChecks(unittest.TestCase):
         self.assertEqual((committed, user), (0, 1), out)
 
     def test_gh_config_in_the_commit_is_read_where_gh_would_read_it(self):
-        good = "github.com:\n    user: someone\n    oauth_token: !!!\n"
+        # The working tree's copy names no host: one whose token gh keeps in the OS store (`oauth_token: !!!`) is a
+        # stale-hosts-entry on Windows, where the check lists that store and the scratch's holds no gh token (the
+        # Windows CI job, 0941e90); elsewhere the check has no store to list.
+        good = "# gh's hosts.yml with no host signed in\n"
         bad = "- not gh's layout\n"
         inline = "github.com:\n    user: someone\n    oauth_token: " + _piece("plain", "-value") + "\n"
         for label, extra, rel in (("default", {}, Path(".config") / "gh"),
