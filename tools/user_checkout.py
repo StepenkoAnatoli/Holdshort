@@ -133,6 +133,13 @@ _MODELED_FILE_SYSTEMS = frozenset({
     "apfs", "hfs",
     # Windows, GetVolumeInformationW()'s file system name, on a volume that is not remote
     "NTFS", "ReFS", "exFAT"})
+# GetDriveTypeW()'s answers: a remote volume is "remote"; a removable, fixed or RAM disk is the machine's own, and
+# its file system names its type (GetVolumeInformationW()); any other answer (an unknown drive, a path with no
+# volume root, a CD-ROM, one this module does not know) is refused (GPT review of bc185f2, R28-F3).
+_DRIVE_TYPES = {0: "DRIVE_UNKNOWN", 1: "DRIVE_NO_ROOT_DIR", 2: "DRIVE_REMOVABLE", 3: "DRIVE_FIXED",
+                4: "DRIVE_REMOTE", 5: "DRIVE_CDROM", 6: "DRIVE_RAMDISK"}
+_DRIVE_REMOTE = 4
+_OWN_DRIVES = frozenset({2, 3, 6})
 _LINUX_MAGIC = {0xEF53: "ext2/ext3/ext4", 0x58465342: "xfs", 0x9123683E: "btrfs", 0x01021994: "tmpfs",
                 0x858458F6: "ramfs", 0x794C7630: "overlay", 0x2FC12FC1: "zfs", 0xF2F52010: "f2fs",
                 0xCA451A4E: "bcachefs", 0x4D44: "vfat", 0x2011BAB0: "exfat", 0xFE534D42: "smb2",
@@ -321,8 +328,9 @@ def _alike(one: str, other: str) -> bool:
 def _file_system(path: Path) -> str:
     """The type of the file system the directory `path` is on: on Linux statfs()'s f_type, by its name where
     _LINUX_MAGIC has one (`0x...` where not); on macOS statfs()'s f_fstypename; on Windows `remote` for a volume
-    GetDriveTypeW() says is one, else GetVolumeInformationW()'s file system name. Raises OSError where it cannot be
-    told (another platform, a call that fails, a macOS result whose mount point is not on `path`'s device)."""
+    GetDriveTypeW() says is one, else, for a drive of the machine's own (_OWN_DRIVES), GetVolumeInformationW()'s
+    file system name. Raises OSError where it cannot be told (another platform, a call that fails, another drive
+    type, a macOS result whose mount point is not on `path`'s device)."""
     try:
         import ctypes
     except ImportError as e:
@@ -341,8 +349,12 @@ def _file_system(path: Path) -> str:
         root = ctypes.create_unicode_buffer(32768)
         if not k32.GetVolumePathNameW(where, root, len(root)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if k32.GetDriveTypeW(root.value) == 4:          # DRIVE_REMOTE
+        drive = k32.GetDriveTypeW(root.value)
+        if drive == _DRIVE_REMOTE:
             return "remote"
+        if drive not in _OWN_DRIVES:
+            raise OSError(f"GetDriveTypeW() gave {_DRIVE_TYPES.get(drive, drive)} for the volume {root.value!r} "
+                          f"of {where!r}, not a drive of the machine's own whose file system names its type")
         name = ctypes.create_unicode_buffer(261)
         if not k32.GetVolumeInformationW(root.value, None, 0, None, None, None, name, len(name)):
             raise ctypes.WinError(ctypes.get_last_error())

@@ -196,6 +196,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2809,6 +2810,48 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(asked, [], "no file system asked in the directory's place")
             self.assertIn(uc._file_system(tmp), uc._MODELED_FILE_SYSTEMS, "the machine's own file system")
             self.assertEqual(uc.locate(checkout / "a" / "b" / ".config" / "key", checkout, tree).state, "missing")
+
+    def test_c53_a_windows_drive_that_is_neither_remote_nor_the_machines_own_fails_closed(self):
+        """GPT review of bc185f2, R28-F3: on Windows, _file_system() took every answer of GetDriveTypeW() but
+        DRIVE_REMOTE for a volume whose file system names its type, DRIVE_UNKNOWN (0) and DRIVE_NO_ROOT_DIR (1)
+        too, and asked GetVolumeInformationW() for its name. Only a removable, fixed or RAM disk is the machine's
+        own; any other answer raises, which _no_other_spelling() refuses (C52). Run on every platform: kernel32 is
+        given at ctypes.WinDLL, which _file_system() loads, with WINDOWS set."""
+        import ctypes
+        uc = cch.user_checkout
+
+        def kernel32(drive, calls):
+            def volume_path(where, root, size):
+                calls.append("GetVolumePathNameW")
+                root.value = "C:\\"
+                return 1
+
+            def drive_type(root):
+                calls.append("GetDriveTypeW")
+                return drive
+
+            def volume_information(root, label, label_size, serial, length, flags, name, name_size):
+                calls.append("GetVolumeInformationW")
+                name.value = "NTFS"
+                return 1
+            return types.SimpleNamespace(GetVolumePathNameW=volume_path, GetDriveTypeW=drive_type,
+                                         GetVolumeInformationW=volume_information)
+        for drive in range(8):
+            calls: list[str] = []
+            with self.subTest(drive=drive), mock.patch.object(uc, "WINDOWS", True), \
+                    mock.patch.object(ctypes, "WinDLL", lambda *a, **k: kernel32(drive, calls), create=True):
+                if drive == 4:
+                    self.assertEqual(uc._file_system(Path("C:/checkout")), "remote")
+                    self.assertEqual(calls, ["GetVolumePathNameW", "GetDriveTypeW"])
+                elif drive in (2, 3, 6):
+                    self.assertEqual(uc._file_system(Path("C:/checkout")), "NTFS")
+                    self.assertEqual(calls, ["GetVolumePathNameW", "GetDriveTypeW", "GetVolumeInformationW"])
+                else:
+                    with self.assertRaises(OSError) as raised:
+                        uc._file_system(Path("C:/checkout"))
+                    self.assertIn(f"GetDriveTypeW() gave {uc._DRIVE_TYPES.get(drive, drive)} for the volume",
+                                  str(raised.exception))
+                    self.assertEqual(calls, ["GetVolumePathNameW", "GetDriveTypeW"], "no name asked of the volume")
 
 
 if __name__ == "__main__":
