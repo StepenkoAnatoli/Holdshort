@@ -7107,7 +7107,8 @@ class GroupIdReuse(unittest.TestCase):
                    "nonnumeric field", "too few fields", "another pid")
         for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse"),
                            *((kind, "does not parse") for kind in damaged),
-                           ("unreadable from the start", "no child of")):
+                           ("unreadable from the start", "no child of"),
+                           ("send refused", "refused")):  # pidfd_open allowed (GPT's seventieth review, supplement)
             with self.subTest(stat=kind):
                 refused: list[int] = []
                 unread: list[int] = []
@@ -7136,29 +7137,51 @@ class GroupIdReuse(unittest.TestCase):
                         raise PermissionError(errno.EPERM, f"{name} refused (B4b's teardown stand-in)")
                     return call
 
+                sends: list[tuple] = []
+
+                def refused_send(fd: int, sig: int, *args, sends=sends, **kwargs) -> None:
+                    sends.append((fd, sig))
+                    raise PermissionError(errno.EPERM, "pidfd_send_signal refused (B4b's send stand-in)")
+
                 try:
                     try:
-                        self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity,
-                                               lifeline=lifeline)
+                        if kind == "send refused":  # B4's own pidfd_open and stat reads; every send refused
+                            with mock.patch.object(signal, "pidfd_send_signal", refused_send):
+                                self.b4_namespace_ends(prefix, seen=identity, lifeline=lifeline)
+                        else:
+                            self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity,
+                                                   lifeline=lifeline)
                         outcome: object = "B4 passed"
                     except unittest.SkipTest as e:
                         outcome = f"B4 skipped: {e}"
                     except AssertionError as e:
                         outcome = e
-                    self.assertIsInstance(outcome, AssertionError, f"B4 should have failed: {outcome}")
-                    self.assertIn(said, str(outcome))
-                    self.assertTrue(unread, "B4 did not read a /proc/<pid>/stat through this test's stand-in")
-                    if kind == "unreadable from the start":
-                        self.assertEqual(refused, [], f"B4 opened a process it could not have identified: {refused}")
+                    except PermissionError as e:  # B4's own cleanup's refused SIGKILL, chained to its failure
+                        outcome = e if kind == "send refused" else f"B4 raised {e!r}"
+                    if kind == "send refused":
+                        self.assertIsInstance(outcome, (AssertionError, PermissionError), f"B4 should have failed: "
+                                                                                          f"{outcome}")
+                        self.assertIn(said, f"{outcome} {outcome.__context__}")
+                        self.assertTrue(sends, "B4 made no pidfd_send_signal through this test's stand-in")
+                        self.assertEqual(refused, [], f"B4b's open stand-in was used in its send row: {refused}")
+                        self.assertTrue(lifeline.runs(), "the namespace whose signals were refused had ended by "
+                                                         "itself: nothing here shows that its teardown was needed")
                     else:
-                        self.assertIn("cannot be established", str(outcome))
-                        self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
-                        self.assertIn(refused[0], identity,
-                                      f"B4's scan did not identify the process it opened: {identity}")
-                        self.assertIn(refused[0], unread,
-                                      "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
-                    self.assertTrue(lifeline.runs(), "the namespace B4 could not observe had ended by itself: "
-                                                     "nothing here shows that B4's failure was needed")
+                        self.assertIsInstance(outcome, AssertionError, f"B4 should have failed: {outcome}")
+                        self.assertIn(said, str(outcome))
+                        self.assertTrue(unread, "B4 did not read a /proc/<pid>/stat through this test's stand-in")
+                        if kind == "unreadable from the start":
+                            self.assertEqual(refused, [],
+                                             f"B4 opened a process it could not have identified: {refused}")
+                        else:
+                            self.assertIn("cannot be established", str(outcome))
+                            self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
+                            self.assertIn(refused[0], identity,
+                                          f"B4's scan did not identify the process it opened: {identity}")
+                            self.assertIn(refused[0], unread,
+                                          "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
+                        self.assertTrue(lifeline.runs(), "the namespace B4 could not observe had ended by itself: "
+                                                         "nothing here shows that B4's failure was needed")
                 finally:  # the namespace, left running by its killed launcher: ended through its lifeline alone
                     with mock.patch.object(os, "kill", refused_call("os.kill")), \
                             mock.patch.object(os, "killpg", refused_call("os.killpg")), \
