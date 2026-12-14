@@ -77,10 +77,11 @@ def main() -> int:
         return 1
 
     print("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
-          "Every `git commit` now runs the full regression gate on this clone (a clean merge, "
-          "cherry-pick, revert or rebase step, and the step `git rebase --continue` resumes, run "
-          "no pre-commit hook, save a rebase step that writes a new message, such as reword: CI "
-          "gates those).")
+          "Every `git commit` now runs the full regression gate on this clone. A merge git "
+          "completes on its own, a cherry-pick, revert or rebase step that applies cleanly, and "
+          "the step `git rebase --continue` resumes run no pre-commit hook; CI gates those. The "
+          "exception: an interactive rebase's step that applies cleanly and writes a new message "
+          "(a `reword`, or with --rebase-merges a `merge` without -C) runs it.")
     return 0
 
 
