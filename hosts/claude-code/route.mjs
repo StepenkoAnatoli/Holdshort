@@ -2227,6 +2227,11 @@ function categoryMap(traceDir) {
   // break test of #193: H1; before, the first decision of such a task made every later decide and rate on the trace an
   // unexpected error, exit 1, and every policy whose typed references name the trace invalid)
   const map = Object.create(null);
+  // per task and ledger seq, the first decision file read there: a second that agrees with it is the same decision, one
+  // that differs in category or declared tier is refused, not chosen by its file name (GPT review of #193, round 43:
+  // R43-4; before, the file whose name sorted last set the task's category and tier). A hand-walked file, which has no
+  // ledger seq, is compared with the task's other hand-walked files
+  const first = new Map();
   if (!existsSync(dir)) return map;
   for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
     let bytes;
@@ -2244,6 +2249,13 @@ function categoryMap(traceDir) {
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
     // in an earlier decision's category, and a hand-walked file named to sort after the task's own outranked them)
     const seq = isInt(j['ledger-seq'], 1) ? j['ledger-seq'] : 0;
+    const key = `${seq} ${j.request.taskId}`;
+    const was = first.get(key);
+    if (!was) first.set(key, { f, category: j.request.category, declared: t ?? null });
+    else if (was.category !== j.request.category || was.declared !== (t ?? null)) {
+      const said = (c, d) => `${c}, ${d ?? 'no tier'}`;
+      throw new RouterError(4, `decision files ${was.f} and ${f} record task ${JSON.stringify(j.request.taskId)} ${seq ? `at ledger seq ${seq}` : 'without a ledger seq (hand-walked)'} as different decisions (${said(was.category, was.declared)}; ${said(j.request.category, t)}); refusing to choose one by file name`);
+    }
     if (seq >= entry.latestSeq) {
       entry.latestSeq = seq;
       entry.category = j.request.category;

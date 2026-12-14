@@ -11332,3 +11332,44 @@ test('GPT review of #193, round 43 (R43-3): a deadline-per-task-hours that is no
     ...[true, '12', [12], 0, -1, null, 'RAW 1e309', 'ABSENT'].map(refused)
   ]);
 });
+
+// GPT review of #193, round 43 (R43-4): of two decision files at one task's same ledger seq, categoryMap took the one whose
+// name sorted last, so a copy of a decision file in another category or tier (an inconsistent restore) set the task's
+// category or tier by its file name. Two files at one seq that agree are one decision; two that differ are refused (exit 4),
+// for a hand-walked file too, which has no ledger seq
+test('GPT review of #193, round 43 (R43-4): two decision files at one task\'s ledger seq that differ in category or tier are refused, not chosen by file name', () => {
+  const trace = tmp();
+  cycle(trace, 'r434', 'fix', 'cc-opus-high', 'verification-failed'); // seqs 1-3
+  const dec = JSON.parse(readFileSync(join(trace, 'decisions', 'r434-1.json'), 'utf8'));
+  const hand = { request: { taskId: 'r434h', category: 'review' }, decision: { route: 'delegate' }, note: 'hand-walked' };
+  const read = [];
+  for (const [what, files] of [
+    ['a copy, same', { 'a-copy.json': dec }],
+    ['z copy, same', { 'z-copy.json': dec }],
+    ['a copy, review', { 'a-copy.json': { ...dec, request: { ...dec.request, category: 'review' } } }],
+    ['z copy, review', { 'z-copy.json': { ...dec, request: { ...dec.request, category: 'review' } } }],
+    ['z copy, T2', { 'z-copy.json': { ...dec, decision: { ...dec.decision, 'difficulty-tier': 'T2' } } }],
+    ['two hand files, same', { 'hand-r434h.json': hand, 'hand-r434h-2.json': hand }],
+    ['two hand files, fix and review', { 'hand-r434h.json': hand, 'hand-r434h-2.json': { ...hand, request: { ...hand.request, category: 'fix' } } }]
+  ]) {
+    const t = tmp();
+    cpSync(trace, t, { recursive: true });
+    for (const [name, j] of Object.entries(files)) writeFileSync(join(t, 'decisions', name), `${JSON.stringify(j, null, 1)}\n`);
+    try {
+      const r = rate({ traceDir: t, policyPath: POLICY_PATH, now: NOW });
+      read.push(`${what}: ${Object.keys(r.stats.stats['cc-opus-high'] ?? {}).join(',')}`);
+    } catch (e) {
+      const dc = cli(['decide', writeJson(req({ taskId: 'r434-other' })), '--trace', t]);
+      read.push(`${what}: ${e.code} ${e.message}; decide ${dc.code}`);
+    }
+  }
+  const refused = (a, b, task, at, x, y) => `${a} and ${b} record task "${task}" ${at} as different decisions (${x}; ${y}); refusing to choose one by file name`;
+  assert.deepEqual(read, [
+    'a copy, same: fix', 'z copy, same: fix',
+    `a copy, review: 4 decision files ${refused('a-copy.json', 'r434-1.json', 'r434', 'at ledger seq 1', 'review, no tier', 'fix, no tier')}; decide 4`,
+    `z copy, review: 4 decision files ${refused('r434-1.json', 'z-copy.json', 'r434', 'at ledger seq 1', 'fix, no tier', 'review, no tier')}; decide 4`,
+    `z copy, T2: 4 decision files ${refused('r434-1.json', 'z-copy.json', 'r434', 'at ledger seq 1', 'fix, no tier', 'fix, T2')}; decide 4`,
+    'two hand files, same: fix',
+    `two hand files, fix and review: 4 decision files ${refused('hand-r434h-2.json', 'hand-r434h.json', 'r434h', 'without a ledger seq (hand-walked)', 'fix, no tier', 'review, no tier')}; decide 4`
+  ]);
+});
