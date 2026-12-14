@@ -179,7 +179,10 @@ if mode == "personal-config":
 if mode == "stage":
     # Stage content in the user's checkout while the gate runs; the gate never sees it.
     user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
-    (user / "late.txt").write_text(MARKER + "\n", encoding="utf-8", newline="")
+    # open(), not Path.write_text(newline=), which Python 3.10 added: the stub runs on the hook's python3,
+    # macOS's own 3.9 in the macOS CI job
+    with open(user / "late.txt", "w", encoding="utf-8", newline="") as late:
+        late.write(MARKER + "\n")
     subprocess.run(["git", "add", "late.txt"], cwd=user, check=True)
 if mode.startswith("stage-gitlink "):
     # Stage another commit for the submodule at sub, in the user's checkout.
