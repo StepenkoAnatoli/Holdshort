@@ -216,8 +216,10 @@ const pairClassesOf = (k, x) => (isScalar(x) ? secretClassesOf(`${JSON.stringify
 // every credential-shaped string in a JSON value, keys included, and every key with a scalar value whose line is
 // credential-shaped when neither is: [{ path, classes }], each object in its key order (integer-like keys first). A key
 // is named '<key>' in a path when it matches itself, and a path that matches once its keys are joined is redacted, so a
-// path never carries a credential
-export function secretFindings(value) {
+// path never carries a credential. A value nested deeper than this Node's stack lets the walk go is refused (exit 2),
+// `what` named: nothing in it could be checked (tenth break test of #193: H3; before, the walk's RangeError reached main
+// as an unexpected error, exit 1, for a usage reading or a policy the base had recorded or read)
+export function secretFindings(value, what = 'a value') {
   const found = [];
   const add = (path, classes) => found.push({ path: redactText(path), classes });
   const walk = (v, path) => {
@@ -237,7 +239,12 @@ export function secretFindings(value) {
       }
     }
   };
-  walk(value, '');
+  try {
+    walk(value, '');
+  } catch (e) {
+    if (e instanceof RangeError) throw invalid(`${what} is nested too deeply to be checked for credential-shaped values (${e.message}), so nothing is read from it or written`);
+    throw e;
+  }
   return found;
 }
 
@@ -279,7 +286,7 @@ const findingsText = (found) => found.map((f) => `${f.classes.join(', ')} at ${f
 // Gate 1's findings for a request: secretFindings, and the Brief's branch hint, which is built from the unit and can be
 // credential-shaped when the unit is not (lower-cased, each run of other characters a '-': break test of #193: H4)
 export function requestSecretFindings(req) {
-  const found = secretFindings(req);
+  const found = secretFindings(req, 'the request');
   if (isStr(req?.unit) && !secretClassesOf(req.unit).length) {
     const classes = secretClassesOf(branchHint(req.unit));
     if (classes.length) found.push({ path: "unit, as the Brief's branch hint", classes });
@@ -342,7 +349,7 @@ export function loadPolicy(path = DEFAULT_POLICY) {
   const { json: p, bytes } = readJsonBytes(path, 'policy', true);
   // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
   // is refused before anything uses it (GPT review of #193, round 4)
-  const found = secretFindings(p);
+  const found = secretFindings(p, 'the policy');
   if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
   // typed production references resolve against the policy file's directory, never against --trace (E1)
   const root = policyRoot(path);
@@ -1972,7 +1979,7 @@ export function recordUsage(raw, opts = {}) {
 function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
   // the reading's note is written to usage.jsonl as given and its values are printed in messages (GPT review of #193,
   // round 3)
-  const found = secretFindings(raw);
+  const found = secretFindings(raw, 'the usage reading');
   if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
@@ -2877,7 +2884,7 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   validateOutcome(o);
   checkTaskId(o['task-id']);
   // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
-  const found = secretFindings(o);
+  const found = secretFindings(o, 'the Outcome');
   if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);

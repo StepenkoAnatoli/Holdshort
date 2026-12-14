@@ -10455,3 +10455,40 @@ test('tenth break test of #193 (GPT review, round 37: R37-2): an Outcome removed
   assert.ok(error.message.includes(`${ref} cannot be read (ENOENT)`), error.message);
   assert.ok(!error.message.includes('lstat') && !error.message.includes(d), `not Node's message: ${error.message}`);
 });
+
+// tenth break test of #193 (H3), on 1690188: Gate 1's walk recurses through every value, and a value nested 100000 deep
+// overflowed the stack: its RangeError reached main as an unexpected error (exit 1, with a stack trace) for a usage
+// reading and a policy, which the base recorded or read, and for a request and an Outcome. Each is now refused as
+// invalid input (exit 2), named, and nothing is written
+test('tenth break test of #193 (H3): a request, an Outcome, a usage reading or a policy nested too deeply for Gate 1 to check is invalid input (exit 2), and nothing is written', () => {
+  const deep = (obj) => `${JSON.stringify(obj).slice(0, -1)},"x":${'['.repeat(100000)}${']'.repeat(100000)}}`;
+  const text = (s) => { const p = join(tmp(), 'in.json'); writeFileSync(p, s); return p; };
+  const refused = (r, what) => {
+    const out = `${r.stdout}${r.stderr}`;
+    assert.equal(r.code, 2, `${what}: ${out}`);
+    assert.ok(out.startsWith(`route.mjs: ${what} is nested too deeply to be checked for credential-shaped values (`), out);
+    assert.ok(!out.includes('unexpected error'), out);
+  };
+  // a usage reading: the base recorded it
+  const t1 = tmp();
+  refused(cli(['usage', text(deep(READING)), '--trace', t1, '--now', NOW, '--policy', USAGE_POLICY_PATH]), 'the usage reading');
+  assert.ok(!existsSync(join(t1, 'usage.jsonl')) && !existsSync(join(t1, 'route.lock')), 'nothing is written, the lock released');
+  // a request
+  const t2 = tmp();
+  refused(cli(['decide', text(deep(req({ taskId: 'h3-1' }))), '--trace', t2]), 'the request');
+  assert.ok(!existsSync(join(t2, 'ledger.jsonl')) && !existsSync(join(t2, 'decisions', 'h3-1-1.json')) && !existsSync(join(t2, 'route.lock')));
+  // an Outcome of a task decided and dispatched
+  const t3 = tmp();
+  const d = run(req({ taskId: 'h3-2', category: 'fix' }), { traceDir: t3 });
+  dispatch('h3-2', 'cc-opus-high', { projectStop: CLEAR, traceDir: t3, policyPath: POLICY_PATH, now: NOW });
+  const ledger = readFileSync(join(t3, 'ledger.jsonl'), 'utf8');
+  refused(cli(['outcome', text(deep(outcome({ 'task-id': 'h3-2', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': d.briefFingerprint }))), '--trace', t3, '--now', NOW]), 'the Outcome');
+  assert.equal(readFileSync(join(t3, 'ledger.jsonl'), 'utf8'), ledger, 'the ledger is as it was');
+  assert.ok(!existsSync(join(t3, 'outcomes')) || readdirSync(join(t3, 'outcomes')).length === 0, 'no Outcome is written');
+  // a policy: the base read it
+  const t4 = tmp();
+  const policy = archivedPath(tmp());
+  writeFileSync(policy, deep(POLICY));
+  refused(cli(['decide', writeJson(req({ taskId: 'h3-3' })), '--trace', t4, '--policy', policy]), 'the policy');
+  assert.ok(!existsSync(join(t4, 'ledger.jsonl')));
+});
