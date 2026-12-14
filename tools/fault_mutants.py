@@ -4506,9 +4506,12 @@ def _template_pattern(t: dict, root: str):
     return re.compile(pattern, re.S)
 
 
-def _python(argv: list[str], python: str | None) -> int | None:
-    """The index after the interpreter and LAUNCH_FLAGS of a launch of this Python, else None."""
-    if not argv or not python or os.path.realpath(argv[0]) != os.path.realpath(python):
+def _python(r: dict) -> int | None:
+    """The index after the interpreter and LAUNCH_FLAGS of a launch of this Python, else None: its argv[0] by the
+    identity the hook took as the launch was made (named: resolved in the child's directory or on its PATH), never
+    resolved in the matcher's directory (GPT on c53d5cc, F2)."""
+    argv, python, named = r.get("argv") or [], r.get("python"), r.get("named")
+    if not argv or not python or named is None or named != os.path.realpath(python):
         return None
     k = 1
     for flags in LAUNCH_FLAGS:
@@ -4542,21 +4545,30 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     resolves a name in its own directory."""
     import shutil
     where = os.path.realpath(os.fsdecode(cwd) if cwd is not None else os.getcwd())
-    program = os.fsdecode(executable) if executable is not None else (argv[0] if argv else None)
-    if program is not None and (os.sep in program or (os.altsep and os.altsep in program)):
-        program = os.path.realpath(os.path.join(where, program))
-    elif program is not None:
-        path = (env or {}).get("PATH", os.environ.get("PATH")) if env is not None else os.environ.get("PATH")
-        found = shutil.which(program, path=path)
-        program = os.path.realpath(found) if found else None
-    named = argv[0] if argv else None  # the program the command itself names, resolved the same way (F4)
-    if named is not None and (os.sep in named or (os.altsep and os.altsep in named)):
-        named = os.path.realpath(os.path.join(where, named))
-    elif named is not None:
-        path = (env or {}).get("PATH", os.environ.get("PATH")) if env is not None else os.environ.get("PATH")
-        found = shutil.which(named, path=path)
-        named = os.path.realpath(found) if found else None
+    search = None  # why a name's PATH search is not one this function models (GPT on c53d5cc, F2): refused
+
+    def resolve(name):
+        nonlocal search
+        if name is None:
+            return None
+        name = os.fsdecode(name)
+        if os.sep in name or (os.altsep and os.altsep in name):
+            return os.path.realpath(os.path.join(where, name))
+        if env is not None and not any(k in env for k in ("PATH", b"PATH")):
+            search = "the child's environment has no PATH (it would search the platform's default)"
+            return None
+        entries = os.get_exec_path(env)  # the PATH the child is given (env=, else this process's)
+        relative = [e for e in entries if not os.path.isabs(e)]
+        if relative:  # an empty or relative entry is searched in the child's directory, not this one
+            search = f"a PATH entry that is not absolute ({relative[0]!r})"
+            return None
+        found = shutil.which(name, path=os.pathsep.join(entries))
+        return os.path.realpath(found) if found else None
+    program = resolve(executable if executable is not None else (argv[0] if argv else None))
+    named = resolve(argv[0] if argv else None)  # the program the command itself names, resolved the same way (F4)
     out = {"cwd": where, "program": program, "named": named}
+    if search is not None:
+        out["search"] = search
 
     def script(command):
         operand = _script_operand(command)
@@ -4903,7 +4915,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             return bool(argv) and len(argv) < len(given) and given[-len(argv):] == argv
         if d[0] == "unstartable":
             return argv == [d[1]]
-        k = _python(argv, r.get("python"))
+        k = _python(r)
         if k is None or k >= len(argv):
             return False
         if d[0] == "c":
@@ -4920,7 +4932,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     def program_problem(r: dict) -> str | None:
         """The program that ran is the one the launch's command names (GPT on eeed58f, F1): checked first, for
         every launch, before any exemption (forwarding, a replacement, the keeper), which none can override (GPT on
-        f8771df, F4). By the identities the hook took as the launch was made (F2), never resolved here."""
+        f8771df, F4). By the identities the hook took as the launch was made (F2), never resolved here. A program
+        found by a PATH search this does not model (an entry that is not absolute, or no PATH given) is refused
+        (GPT on c53d5cc, F2)."""
+        if r.get("search"):
+            return f"a program found by a PATH search with {r['search']}: refused (GPT on c53d5cc, F2)"
         exe, argv = r.get("executable"), r.get("argv") or []
         if exe is None or not argv or exe == argv[0]:
             return None
@@ -4990,7 +5006,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 return f"{place}: {what} of {r.get('argv')} at a line where the inventory accepts no launch"
             if not any(launch_ok(r, rel, d) for d in ds):
                 return f"{place}: {what} of {str(r.get('argv'))[:160]}, no command the inventory judged at that line"
-            if r.get("unhooked") and _python(r.get("argv") or [], r.get("python")) is not None:
+            if r.get("unhooked") and _python(r) is not None:
                 return f"{place}: a Python child started with an environment that drops the hook: its effects would " \
                        "go unchecked"
             return None

@@ -6023,6 +6023,7 @@ class Runtime(unittest.TestCase):
 
 
 PY = "/usr/bin/python3-fixture"
+NAMED = os.path.realpath(PY)  # argv[0]'s identity as the hook takes it at the launch (GPT on c53d5cc, F2)
 
 
 def world(case="tools.fx.T.test_a"):
@@ -6031,8 +6032,8 @@ def world(case="tools.fx.T.test_a"):
     preds = {"tools/fx.py": {"lines": [("launch", 10, 10, ("c", 0))],
                              "templates": [{"first": 20, "code": "pass", "coarse": True, "sentinels": [], "held": []}]}}
     launch = {"event": "subprocess.Popen", "kind": "launch", "class": "test", "file": "tools/fx.py", "line": 10,
-              "argv": [PY, "-c", "pass"], "executable": None, "python": PY, "unhooked": False, "spawn": "s1",
-              "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None}
+              "argv": [PY, "-c", "pass"], "executable": None, "python": PY, "named": NAMED, "unhooked": False,
+              "spawn": "s1", "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None}
     spawn = {"event": "spawn", "spawn": "s1", "ok": True, "child": 101, "pid": 100, "proc": "p", "case": case}
     shake = {"event": "handshake", "parent": "p", "ppid": 100, "hooked": True, "pid": 101, "proc": "c", "case": case}
     main = {"event": "cpython.run_command", "main": "pass\n", "argv": [PY, "-c", "pass"], "text": "pass\n",
@@ -6372,14 +6373,61 @@ class Matcher(unittest.TestCase):
             got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
             self.assertTrue(any("not the file its launch named" in p for p in got), got)
 
+    def test_r39_f2_a_path_search_the_hook_does_not_model_is_refused(self):
+        """GPT on c53d5cc, F2: the parent in one directory, the child in another, PATH=bin, each directory with its
+        own bin/tool: the parent's file is not the child's. A relative or empty PATH entry, or an environment with
+        no PATH, is recorded as a search the hook does not model and refused, before anything else. The matcher's
+        own directory never decides whether argv[0] is this Python: the identity recorded at the launch does.
+        Controls: an absolute PATH entry; argv[0] recorded as this Python."""
+        tool = load_tool()
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as parent, tempfile.TemporaryDirectory() as child:
+            for d in (parent, child):
+                (Path(d) / "bin").mkdir()
+                exe = Path(d) / "bin" / "tool"
+                exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                exe.chmod(0o755)
+            try:
+                os.chdir(parent)
+                for path, why in (("bin", "'bin'"), (os.pathsep + str(Path(child) / "bin"), "''")):
+                    got = tool._launch_identity(None, ["tool"], child, {"PATH": path})
+                    self.assertIsNone(got["program"], got)  # never the parent's bin/tool
+                    self.assertIn(f"a PATH entry that is not absolute ({why})", got.get("search", ""), got)
+                got = tool._launch_identity(None, ["tool"], child, {"HOME": child})  # no PATH given at all
+                self.assertIn("has no PATH", got.get("search", ""), got)
+                got = tool._launch_identity(None, ["tool"], child, {"PATH": str(Path(child) / "bin")})  # control
+                self.assertEqual((got["program"], got.get("search")),
+                                 (os.path.realpath(Path(child) / "bin" / "tool"), None))
+            finally:
+                os.chdir(here)
+        preds, w = world()
+        got = self.problems(preds, [dict(w["launch"], search="a PATH entry that is not absolute ('bin')"),
+                                    *[r for k, r in w.items() if k != "launch"]])
+        self.assertTrue(any("a program found by a PATH search with a PATH entry that is not absolute" in p
+                            for p in got), got)
+        with tempfile.TemporaryDirectory() as td:  # the matcher's directory holds a link to this Python
+            (Path(td) / "bin").mkdir()
+            os.symlink(sys.executable, Path(td) / "bin" / "python")
+            records = [dict(w["launch"], argv=["bin/python", "-c", "pass"], python=sys.executable,
+                            named="/elsewhere/bin/python"),  # the child's bin/python: another program
+                       w["spawn"], w["shake"], dict(w["main"], argv=["bin/python", "-c", "pass"])]
+            try:
+                os.chdir(td)
+                got = self.problems(preds, records)
+                self.assertTrue(any("no command the inventory judged at that line" in p for p in got), got)
+                records[0] = dict(records[0], named=os.path.realpath(sys.executable))  # control: recorded as it
+                self.assertEqual(self.problems(preds, records), [])
+            finally:
+                os.chdir(here)
+
     def test_r37_f12_a_grandchild_is_judged_by_the_same_rules(self):
         preds, w = world()
         preds["tools/fx.py"]["lines"].append(("launch", 20, 20, ("c", 1)))  # the child's script launches print(4)
         preds["tools/fx.py"]["templates"].append(
             {"first": 32, "code": "print(4)", "coarse": True, "sentinels": [], "held": []})
         launch = {"event": "subprocess.Popen", "kind": "launch", "class": "code", "file": "<string>", "line": 1,
-                  "argv": [PY, "-c", "print(4)"], "executable": None, "python": PY, "unhooked": False, "spawn": "s2",
-                  "pid": 101, "proc": "c", "case": w["launch"]["case"], "inside": [], "caller": None}
+                  "argv": [PY, "-c", "print(4)"], "executable": None, "python": PY, "named": NAMED, "unhooked": False,
+                  "spawn": "s2", "pid": 101, "proc": "c", "case": w["launch"]["case"], "inside": [], "caller": None}
         spawn = dict(w["spawn"], spawn="s2", child=103, pid=101, proc="c")
         shake = dict(w["shake"], parent="c", ppid=101, pid=103, proc="g")
         main = dict(w["main"], pid=103, proc="g", main="print(4)\n", text="print(4)\n", argv=[PY, "-c", "print(4)"])
