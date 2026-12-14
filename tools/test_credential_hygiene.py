@@ -2436,7 +2436,9 @@ class CredentialHygiene(unittest.TestCase):
         checkout, the seam locate() calls. Which file system folds which names is not modeled, so the run fails
         closed with folding and without it, with the working tree's copy and without it; the exact name is flagged
         by name, a name no file system takes for the one looked up is not refused, and a name in another Unicode
-        form (decomposed `é`) is refused as one in another case is."""
+        form (decomposed `é`) is refused as one in another case is. Where the temporary directory's own file system
+        matches names without regard to case (macOS's default APFS), it folds them before the seam does, and the
+        cases without the seam are runs on such a file system."""
         uc = cch.user_checkout
         real_os = uc.os
 
@@ -2504,9 +2506,12 @@ class CredentialHygiene(unittest.TestCase):
                         (root / name).write_text(body, encoding="utf-8")
                     folding = Folding(checkout)
                     if fold and copy:
+                        # Where the file system itself matches names without regard to case (macOS's default
+                        # APFS), the seam finds the exact name there already and folds nothing.
                         self.assertTrue(folding.lstat(checkout / exact), "precondition: the checkout matches the "
                                         "exact name by another case")
-                        self.assertTrue(folding.folded, "precondition: the checkout matched it by another case")
+                        self.assertNotIn(exact.split("/")[0], real_os.listdir(checkout),
+                                         "precondition: the checkout holds it only by another case")
                     with mock.patch.object(uc, "os", folding if fold else real_os):
                         done, said = self._run_committed(tmp, env, checkout, tree)
                     self.assertNotIn(FAKE_PAT, said)
