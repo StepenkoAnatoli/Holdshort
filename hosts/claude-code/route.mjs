@@ -491,7 +491,11 @@ function validatePolicy(p, baseDir, frozen = false) {
   if (!isStrArray(a['project-stop-rules']) || a['project-stop-rules'].length < 3) fail('authorization.project-stop-rules needs the red-suite, gate-off and research-gate rules');
   if (!ISOLATION.includes(p.isolation?.capability)) fail('isolation.capability is not on the lattice');
   const s = p.accounting?.strict;
-  if (!s || !isInt(s['calls-per-task'], 1) || !isInt(s['same-profile-repairs-per-task']) || !(s['deadline-per-task-hours'] > 0)) fail('accounting.strict incomplete');
+  if (!s || !isInt(s['calls-per-task'], 1) || !isInt(s['same-profile-repairs-per-task'])) fail('accounting.strict incomplete');
+  // read as the usage windows' numbers are: `> 0` alone also holds for true, "12", [12] and Infinity (1e309), which the task's
+  // cap then read as 1 hour, 12 hours and no cap (GPT review of #193, round 43: R43-3)
+  const hours = s['deadline-per-task-hours'];
+  if (!(Number.isFinite(hours) && hours > 0)) fail('accounting.strict.deadline-per-task-hours must be a finite number > 0 (hours; a boolean, a string or a list is not read as one)');
   if (!p.prices || typeof p.prices !== 'object') fail('prices missing');
   // JSON reads a number past a double's range (1e309) as Infinity, which a bound then carried as eligible and JSON wrote back
   // as null (GPT review of #193, round 43: R43-2). An absent or non-number price stays an unknown price at Gate 4

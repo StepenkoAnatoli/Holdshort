@@ -11306,3 +11306,29 @@ test('GPT review of #193, round 43 (R43-2): a price, a bound, an actual spend or
     'Brief cash Infinity: 2 refusing to emit an invalid Brief (spec-v2 §10.1, §14): allowance.cash'
   ]);
 });
+
+// GPT review of #193, round 43 (R43-3): accounting.strict's deadline-per-task-hours was checked with `> 0`, which JavaScript
+// also answers true for true, "12" and [12], and for Infinity (1e309 in the file): such a policy loaded, and the task's cap
+// then read true as 1 hour, "12" and [12] as 12 hours, and Infinity as no cap. It is read now as the usage windows' numbers
+// are, a finite number
+test('GPT review of #193, round 43 (R43-3): a deadline-per-task-hours that is not a finite number above 0 is refused at load', () => {
+  const read = [];
+  for (const v of [12, 0.5, true, '12', [12], 0, -1, null, 'RAW 1e309', 'ABSENT']) {
+    const path = policyWith((p) => {
+      const s = p.accounting.strict;
+      if (v === 'ABSENT') delete s['deadline-per-task-hours'];
+      else s['deadline-per-task-hours'] = v === 'RAW 1e309' ? 123456789.5 : v;
+    });
+    if (v === 'RAW 1e309') writeFileSync(path, readFileSync(path, 'utf8').replace('"deadline-per-task-hours": 123456789.5', '"deadline-per-task-hours": 1e309'));
+    try {
+      read.push(`${JSON.stringify(v)}: loads, deadline ${computeDecision(req({ taskId: 'r433', deadline: '2026-10-20T06:00:00Z' }), loadPolicy(path), []).deadline}`);
+    } catch (e) {
+      read.push(`${JSON.stringify(v)}: ${e.code} ${e.message}`);
+    }
+  }
+  const refused = (v) => `${JSON.stringify(v)}: 2 invalid policy: accounting.strict.deadline-per-task-hours must be a finite number > 0 (hours; a boolean, a string or a list is not read as one)`;
+  assert.deepEqual(read, [
+    '12: loads, deadline 2026-10-18T07:00:00Z', '0.5: loads, deadline 2026-10-17T19:30:00Z',
+    ...[true, '12', [12], 0, -1, null, 'RAW 1e309', 'ABSENT'].map(refused)
+  ]);
+});
