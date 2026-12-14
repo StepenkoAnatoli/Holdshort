@@ -10963,13 +10963,21 @@ test('GPT review of #193, round 40 (R40-2): a usage window named like an Object.
     assert.deepEqual(Object.keys(usage.windows).sort(), ['five_hour', 'seven_day', name].sort(), name);
     assert.equal(usage.windows[name].utilization, 0.3, name);
     assert.equal(typeof usage.windows[name].projected, 'number', `${name}: ${JSON.stringify(usage.windows[name])}`);
-    // rate's usage learning has an entry for it
+    // rate's usage learning has an entry for it, with the pair the two readings make: a unit of 200000 tokens closed
+    // between them and in flight at neither, so the window's coefficient is observed, 0.05 / 0.2 Mtok (GPT review of #193,
+    // round 41: R41-3; before, no unit closed between the readings, and only the configured coefficient was asserted)
+    unitAt(t, `r41-3-${name}`, '2026-10-17T19:10:00Z', 200000);
     assert.equal(cli(['usage', writeJson(reading(0.35)), '--trace', t, '--now', '2026-10-17T19:20:00Z', '--policy', policy]).code, 0, name);
     const r = cli(['rate', '--trace', t, '--now', '2026-10-17T19:30:00Z', '--policy', policy]);
     assert.equal(r.code, 0, `${name}: rate: ${r.stderr}`);
     const learned = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).usage;
     assert.deepEqual(Object.keys(learned).sort(), ['five_hour', 'seven_day', name].sort(), name);
-    assert.equal(learned[name].current, 0.24, name);
+    assert.ok(Object.hasOwn(learned, name), name);
+    assert.deepEqual(learned[name], {
+      observed: [{ from: NOW, to: '2026-10-17T19:20:00Z', delta: 0.05, tokens: 200000, coefficient: 0.25 }],
+      considered: 1, 'ratified-at': null, 'max-observed': 0.25, current: 0.24,
+      skipped: { reset: 0, spanning: 0, 'unknown-tokens': 0, 'zero-tokens': 0, 'negative-delta': 0 }
+    }, name);
   }
 });
 
