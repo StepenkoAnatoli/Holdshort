@@ -2366,10 +2366,11 @@ class CredentialHygiene(unittest.TestCase):
         checkout. Where ids are not unique on a file system (GPT review of 4b9b2dc, R23-F1), the checkout's parent
         with the checkout's own non-zero id was taken for the checkout: the walk looked the commit up below it, found
         nothing, and the commit's key file passed. The id is given at user_checkout's `os` (stat() and lstat()),
-        the symbols locate() and _same_entry() call. A directory that has every field stat() gives of the checkout's
-        (a bind mount of it) is still the checkout; two entries with one id and other fields are not one. GPT review
-        of 08f6ac5, R25-F1: the fields compared are named (_SAME_STAT_FIELDS), the change time among them to the
-        nanosecond, and the access time is not compared."""
+        the symbols locate() and _same_entry() call. A directory that has the checkout's _SAME_STAT_FIELDS (a bind
+        mount of it) is still the checkout; two entries with one id and other fields are not one. GPT review of
+        08f6ac5, R25-F1: the fields compared are named (_SAME_STAT_FIELDS), st_ctime_ns among them to the
+        nanosecond (the metadata change time; on Windows the creation time, GPT review of bfbd312, R26-F3), and the
+        access time is not compared."""
         uc = cch.user_checkout
         real_os = uc.os
 
@@ -2441,7 +2442,7 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual((uc.os.stat(other).st_dev, uc.os.stat(other).st_ino),
                                      (first.st_dev, first.st_ino), "precondition")
                     self.assertFalse(uc._same_entry(one, other))
-            with self.subTest(fields="the change time is compared to the nanosecond; the access time is not"):
+            with self.subTest(fields="st_ctime_ns is compared to the nanosecond; the access time is not"):
                 first = real_os.stat(one)
 
                 def but(st, **given):

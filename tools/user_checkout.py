@@ -195,10 +195,12 @@ def _key(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
-# The stat() fields _same_stat() compares: every field each platform gives with one meaning, in nanoseconds where
-# Python gives both. Not the access time, which reading the entry changes, nor the fields one platform alone gives or
-# gives with another meaning (st_blocks, st_blksize, st_rdev, st_flags, st_gen, st_birthtime, st_file_attributes,
-# st_reparse_tag): two stat() results alike in these are one entry as far as this module tells, not proven one.
+# The stat() fields _same_stat() compares: fields every platform gives, each with the meaning its platform gives it,
+# in nanoseconds where Python gives both. st_ctime_ns is the time of the last metadata change on POSIX and the
+# creation time on Windows (Python 3.12 deprecates that meaning there; GPT review of bfbd312, R26-F3). Not the
+# access time, which reading the entry changes, nor the fields only some platforms give (st_blocks, st_blksize,
+# st_rdev, st_flags, st_gen, st_birthtime, st_file_attributes, st_reparse_tag): two stat() results alike in these
+# are one entry as far as this module tells, not proven one.
 _SAME_STAT_FIELDS = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid", "st_size", "st_mtime_ns",
                      "st_ctime_ns")
 
@@ -208,7 +210,8 @@ def _same_stat(one: os.stat_result, other: os.stat_result) -> bool:
     file system (GPT review of 4b9b2dc, R23-F1: ReFS file ids before Python 3.12), so the other _SAME_STAT_FIELDS must
     match as well (break test of 0387eb7). One entry stat()ed twice gives the same fields unless it changed in
     between, which this takes for another entry. Metadata alike is evidence of one entry, not proof (GPT review of
-    08f6ac5, R25-F1: the change time is compared to the nanosecond, as the modification time is)."""
+    08f6ac5, R25-F1: st_ctime_ns, the metadata change time or on Windows the creation time, is compared to the
+    nanosecond, as the modification time is)."""
     return all(getattr(one, f) == getattr(other, f) for f in _SAME_STAT_FIELDS)
 
 
