@@ -1867,6 +1867,16 @@ def fake_run(pidfd, pgid):  # the supervisor's side of a keeper that has ended: 
 #@PROC_STAT_OWNER@
 #@STAT_PARSER@
 #@B3_CONTROL@
+#@KEEPER_KILLER@
+def command_saw(d):  # KEEPER_KILLER's own records: what it saw before the kill, and how it killed (None if missing)
+    def load(name):
+        try:
+            with open(os.path.join(d, name)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+    saw = load("command-saw")
+    return saw if saw is None else dict(saw, kill=load("command-kill"))
 def deny_pidfd_send_signal(err, trap=False):  # B1, B3: a real seccomp filter on this process and its children; why not
     # it could not be installed, or None. With trap, the call raises SIGSYS (SECCOMP_RET_TRAP) instead of failing with err
     import ctypes, platform, struct
@@ -2124,23 +2134,19 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
     command_kills, keeper_kills = recorded_kills("_signal_command_group"), recorded_kills("_kill_keeper_group")
     keeper_log = os.path.join(d, "keeper-calls.jsonl")  # what production's keeper itself opens, as it opens it
     record_keeper(he, keeper_log)
-    # the command kills its keeper once the supervisor has taken the keeper's report of it (ACK_REPORT), within 10 s;
-    # past that it kills it all the same, and the test fails on the missing mark (GPT's sixty-ninth review, F2)
+    # the command kills its keeper once it has seen the supervisor's mark that it took the keeper's report of it
+    # (ACK_REPORT), within its deadline (10 s); past that it kills it all the same, and its own record says it saw no
+    # mark, so the test fails (GPT's sixty-ninth review, F2; its seventieth, F2: the mark was looked for after the run)
     ack = os.path.join(d, "report-taken")
     if os.path.exists(ack):
         os.unlink(ack)
     acknowledge_report(he, ack)
-    code = ("import os, signal, subprocess, sys, time; d = sys.argv[1]\n"
-            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))\n"
-            "open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))\n"
-            "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
-            "deadline = time.monotonic() + 10\n"
-            "while not os.path.exists(os.path.join(d, 'report-taken')) and time.monotonic() < deadline:\n"
-            "    time.sleep(0.01)\n"
-            "os.kill(os.getppid(), signal.SIGKILL)\n"
-            "time.sleep(60)\n")
-    out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d]  # the keeper's launch, its test checks
+    code = KEEPER_KILLER  # the command's own record of the mark it saw, then its keeper's kill (GPT's seventieth, F2)
+    for f in ("command-saw", "command-kill"):
+        if os.path.exists(os.path.join(d, f)):
+            os.unlink(os.path.join(d, f))
+    out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d,  # the keeper's launch, its test
+                                                     os.environ.get("CASE_ACK_DEADLINE", "10")]  # checks
     try:
         he.run(out["command"], 30, grace_s=1.0)
         out["error"] = None
@@ -2148,6 +2154,7 @@ elif case == "keeper-killed":  # end to end: the command kills its keeper, and t
         out["error"] = str(e)
     out["report_taken"] = os.path.exists(ack)
     time.sleep(0.5)
+    out["command_saw"] = command_saw(d)
     if had_open:  # this process's own pidfd_open again (recorded), as before the run
         he.os.pidfd_open = real_open
     out["opened_by_pid"] = [pid for pid in opened if pid != os.getpid()]
@@ -2163,23 +2170,19 @@ elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores
     command_kills = recorded_kills("_signal_command_group")
     keeper_log = os.path.join(d, "keeper-calls.jsonl")  # what production's keeper itself opens, as it opens it
     record_keeper(he, keeper_log)
-    # the command kills its keeper once the supervisor has taken the keeper's report of it (ACK_REPORT), within 10 s;
-    # past that it kills it all the same, and the test fails on the missing mark (GPT's sixty-ninth review, F2)
+    # the command kills its keeper once it has seen the supervisor's mark that it took the keeper's report of it
+    # (ACK_REPORT), within its deadline (10 s); past that it kills it all the same, and its own record says it saw no
+    # mark, so the test fails (GPT's sixty-ninth review, F2; its seventieth, F2: the mark was looked for after the run)
     ack = os.path.join(d, "report-taken")
     if os.path.exists(ack):
         os.unlink(ack)
     acknowledge_report(he, ack)
-    code = ("import os, signal, subprocess, sys, time; d = sys.argv[1]\n"
-            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))\n"
-            "open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))\n"
-            "open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))\n"
-            "deadline = time.monotonic() + 10\n"
-            "while not os.path.exists(os.path.join(d, 'report-taken')) and time.monotonic() < deadline:\n"
-            "    time.sleep(0.01)\n"
-            "os.kill(os.getppid(), signal.SIGKILL)\n"
-            "time.sleep(60)\n")
-    out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d]  # the keeper's launch, its test checks
+    code = KEEPER_KILLER  # the command's own record of the mark it saw, then its keeper's kill (GPT's seventieth, F2)
+    for f in ("command-saw", "command-kill"):
+        if os.path.exists(os.path.join(d, f)):
+            os.unlink(os.path.join(d, f))
+    out["python"], out["command"] = sys.executable, [sys.executable, "-c", code, d,  # the keeper's launch, its test
+                                                     os.environ.get("CASE_ACK_DEADLINE", "10")]  # checks
     try:
         he.run(out["command"], 30, grace_s=1.0)
         out["error"] = None
@@ -2187,6 +2190,7 @@ elif case == "keeper-autoreaped":  # GPT's fourth review: the supervisor ignores
         out["error"] = str(e)
     out["report_taken"] = os.path.exists(ack)
     time.sleep(0.5)
+    out["command_saw"] = command_saw(d)
     out["keeper"], out["child"] = wait_file("keeper.pid"), wait_file("child.pid")
     out["command_alive"], out["member_alive"] = alive(out["child"]), alive(wait_file("grandchild.pid"))
     out["command_kills"] = command_kills  # what its test reads
@@ -3424,6 +3428,61 @@ print(json.dumps(out))
 # attribute before it is used: a build of Python can lack either one, as their syscalls came in different kernels, and
 # that is an unmet prerequisite (GPT's fifty-ninth review: os.pidfd_open was not checked, so its absence ended the child
 # with 1, which is no answer, and failed B3 where 6dbc5f5 skipped). Anything else it raises stays no answer
+# R9's and R12's end-to-end command (KEEPER_KILLER): it starts a grandchild, says its pids, then waits, within its
+# deadline (argv[2], seconds), for the supervisor's mark that it took the keeper's report of this command (ACK_REPORT,
+# which writes the pid that report named). Before it kills its keeper it records what it saw, by rename (command-saw):
+# the pid the mark named (None, if it saw none by its deadline), its own pid, and its pidfd API (GPT's seventieth
+# review, F2: R9 and R12 checked after the run that the mark existed, which a mark written after the command's
+# deadline also passed). Then it kills its keeper, its parent: through a pidfd of getppid(), signalled only while
+# getppid() still names that parent after the open (it is then the keeper: had the keeper ended, this command would
+# have another parent), so no pid number is signalled; only where its own Python lacks or refuses a pidfd call, by
+# os.kill of the getppid() it read just before, the reason recorded (command-kill). Then it sleeps, as a stuck
+# command would.
+KEEPER_KILLER = '''import json, os, signal, subprocess, sys, time
+d, deadline = sys.argv[1], time.monotonic() + float(sys.argv[2])
+g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))
+open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))
+open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))
+seen = None
+while seen is None and time.monotonic() < deadline:
+    try:
+        with open(os.path.join(d, 'report-taken')) as f:
+            seen = int(f.read())
+    except FileNotFoundError:
+        time.sleep(0.01)
+def note(name, value):
+    with open(os.path.join(d, name + '.part'), 'w') as f:
+        json.dump(value, f)
+    os.rename(os.path.join(d, name + '.part'), os.path.join(d, name))
+api = {'pidfd_open': hasattr(os, 'pidfd_open'), 'pidfd_send_signal': hasattr(signal, 'pidfd_send_signal')}
+note('command-saw', {'seen': seen, 'own': os.getpid(), 'api': api})
+keeper, kill = os.getppid(), None
+if all(api.values()):
+    try:
+        fd = os.pidfd_open(keeper)
+    except OSError as e:
+        kill = f'pid: os.pidfd_open refused ({e.errno})'
+    else:
+        try:
+            if os.getppid() == keeper:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                kill = 'pidfd'
+            else:
+                kill = 'none: its parent changed before the kill'
+        except OSError as e:
+            kill = f'pid: signal.pidfd_send_signal refused ({e.errno})'
+        finally:
+            os.close(fd)
+else:
+    kill = 'pid: this Python lacks ' + ' and '.join(name for name, has in api.items() if not has)
+if kill.startswith('pid: '):
+    os.kill(keeper, signal.SIGKILL)
+note('command-kill', kill)
+time.sleep(60)
+'''
+
+
 B3_CONTROL = r'''
 import os, signal, sys
 for module, name in ((signal, "pidfd_send_signal"), (os, "pidfd_open")):
@@ -3443,6 +3502,7 @@ REUSE = REUSE.replace("#@PIDFD_RECORD@\n", PIDFD_RECORD.lstrip("\n"))
 REUSE = REUSE.replace("#@RECORD_KEEPER@\n", RECORD_KEEPER)
 REUSE = REUSE.replace("#@ACK_REPORT@\n", ACK_REPORT.lstrip("\n"))
 REUSE = REUSE.replace("#@B3_CONTROL@\n", f"B3_CONTROL = {B3_CONTROL!r}\n")
+REUSE = REUSE.replace("#@KEEPER_KILLER@\n", f"KEEPER_KILLER = {KEEPER_KILLER!r}\n")
 
 
 # Run as PID 1 of a new pid namespace: whether the next pid can be chosen there (/proc/sys/kernel/ns_last_pid), as R7
@@ -4387,9 +4447,11 @@ class GroupIdReuse(unittest.TestCase):
                 # of its opens is installed only over a call that exists (GPT's sixty-ninth review, F4)
                 self.assertEqual(r["supervisor_open"], r["pidfd_api"]["pidfd_open"], r)
                 # the command killed its keeper after the supervisor took the keeper's report of it (GPT's sixty-ninth
-                # review, F2): the path this test checks, not the keeper's end before it reported
+                # review, F2): the path this test checks, not the keeper's end before it reported; seen by the command
+                # itself before the kill, not only shown to exist after the run (its seventieth, F2)
                 self.assertTrue(r["report_taken"], f"the supervisor did not take the keeper's report of the command "
                                                    f"within 10 s: {r}")
+                self.assert_command_saw_the_mark(r)
                 self.assertEqual(r["opened_by_pid"], [], f"the supervisor opened a pidfd by pid for another process: {r}")
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["child"]], [], f"the command's group id was signalled: {r}")
@@ -4462,9 +4524,11 @@ class GroupIdReuse(unittest.TestCase):
             with self.subTest("SIGCHLD ignored, end to end", old_kernel=old):
                 r = self.case("keeper-autoreaped", old)
                 # the command killed its keeper after the supervisor took the keeper's report of it (GPT's sixty-ninth
-                # review, F2): the path this test checks, not the keeper's end before it reported
+                # review, F2): the path this test checks, not the keeper's end before it reported; seen by the command
+                # itself before the kill, not only shown to exist after the run (its seventieth, F2)
                 self.assertTrue(r["report_taken"], f"the supervisor did not take the keeper's report of the command "
                                                    f"within 10 s: {r}")
+                self.assert_command_saw_the_mark(r)
                 self.assertIn("the keeper ended while the command ran", r["error"] or "", r)
                 self.assertEqual([c for c in r["killpg"] if c[0] == r["keeper"]], [],
                                  f"the keeper's group id was signalled after the kernel reaped the keeper: {r}")
@@ -6992,6 +7056,46 @@ class GroupIdReuse(unittest.TestCase):
                         left = lifeline.end(10)
                 self.assertEqual(calls, [], "B4b's teardown named a process by its pid, or asked for a pidfd")
                 self.assertEqual(left, [], "a process of the namespace B4b made outlived its teardown")
+
+    @unittest.skipIf(WINDOWS, "the keeper is POSIX")
+    def test_r9_and_r12_fail_where_their_command_saw_no_mark_by_its_deadline(self):
+        """GPT's seventieth review, F2: R9 and R12 showed only that the supervisor's mark existed after the run, so a
+        mark written after the command had given up waiting (its deadline) and killed its keeper passed as one it had
+        seen. Here the mark is late: this test's stand-in in the case's own process (a prelude) holds the mark's rename
+        for 2 s, past the command's deadline of 1 s (CASE_ACK_DEADLINE). The supervisor has taken the report then, and
+        the mark is written all the same: it exists after the run, but the command's own record says it saw none, and
+        R9's and R12's check of that record (assert_command_saw_the_mark) must fail."""
+        prelude = ("import os, time\n"
+                   "os.environ['CASE_ACK_DEADLINE'] = '1'\n"
+                   "_rename = os.rename\n"
+                   "def rename(src, dst, *args, **kwargs):\n"
+                   "    if str(dst).endswith('report-taken'):\n"
+                   "        time.sleep(2)\n"
+                   "    return _rename(src, dst, *args, **kwargs)\n"
+                   "os.rename = rename\n")
+        for name in ("keeper-killed", "keeper-autoreaped"):
+            with self.subTest(case=name):
+                r = self.case(name, prelude=prelude)
+                if r.get("pidfds_unusable"):  # R9's case ended before its command ran: nothing here to check
+                    self.pidfds_unusable(r["pidfds_unusable"])
+                self.assertTrue(r["report_taken"], f"the supervisor's mark was not written at all: {r}")
+                self.assertIsNotNone(r["command_saw"], f"the command left no record: {r}")
+                self.assertIsNone(r["command_saw"]["seen"], f"the command saw a mark written after its deadline: {r}")
+                with self.assertRaises(AssertionError, msg=r):
+                    self.assert_command_saw_the_mark(r)
+
+    def assert_command_saw_the_mark(self, r: dict) -> None:
+        """R9's and R12's end-to-end case: its command (KEEPER_KILLER) saw, before it killed its keeper, the supervisor's
+        mark that it took the keeper's report of this command, naming this command's own pid; and it killed its keeper
+        through a pidfd it held, unless its own Python lacks or refuses a pidfd call (GPT's seventieth review, F2: the
+        mark was shown to exist after the run, which a mark written after the command's deadline passed too)."""
+        saw = r.get("command_saw")
+        self.assertIsNotNone(saw, f"the command left no record of what it saw before it killed its keeper: {r}")
+        self.assertEqual((saw["seen"], saw["own"]), (r["child"], r["child"]),
+                         f"the command did not see the supervisor's mark of its own report before it killed its keeper "
+                         f"(seen: the pid the mark named, or None by its deadline): {r}")
+        self.assertTrue(saw["kill"] == "pidfd" or not all(saw["api"].values()) or "refused" in (saw["kill"] or ""),
+                        f"the command killed its keeper otherwise than through a pidfd, with both calls here: {r}")
 
     def end_lifeline(self, lifeline: Lifeline) -> None:
         """A namespace's Lifeline ended (its pid 1's pipe closed), and every process of it shown ended within 10 s."""
