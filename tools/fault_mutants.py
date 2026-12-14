@@ -3911,6 +3911,7 @@ _CASE = ["-"]
 _THREAD = threading.local()  # a thread's own case: the one open at its Thread.start (GPT on eeed58f, F11)
 _ENDED: set = set()  # the cases (rows, tests) that have ended
 _LATE: dict[str, list] = {}  # a case: what its threads did after it ended
+_ENDS: dict[str, int] = {}  # a case: when it ended (time.monotonic_ns(), one clock for every process: F5)
 
 
 def _case() -> str:
@@ -3934,7 +3935,7 @@ def _thread_cases():
     start, inner = threading.Thread.start, threading.Thread._bootstrap_inner
 
     def started(self):
-        self._holdshort_case = _CASE[0]
+        self._holdshort_case = _case()  # the starting thread's own case, never the one open now (GPT on f8771df, F5)
         return start(self)
 
     def bootstrap(self):
@@ -4026,13 +4027,13 @@ def _tracer(out=None):
         if event == "line":
             ids = _marks_for(frame.f_code.co_filename).get(frame.f_lineno)
             if ids:
-                case = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if out else _case()
+                case = _case()  # a child's: the case its launch carried in (F5), or its own thread's
                 new = [i for i in ids if i not in _HITS.setdefault(case, set())]
                 if new:
                     _HITS[case].update(new)
-                    if out:
+                    if out:  # with the time: a child's act after its case ended is late (F5)
                         with open(out, "a", encoding="utf-8") as f:
-                            f.write("".join(f"{case}\t{i}\n" for i in new))
+                            f.write("".join(f"{case}\t{i}\t{time.monotonic_ns()}\n" for i in new))
         return local
 
     def glob(frame, event, arg):
@@ -4211,7 +4212,7 @@ def _audit_frames(frame) -> list:
 def _audit_record(rec: dict):
     rec["t"] = time.monotonic_ns()  # one clock for every process: writes ordered before a child's start (F3)
     rec["pid"], rec["proc"] = os.getpid(), _AUDIT["proc"]  # a process: its pid and its hook's own token (a pid
-    rec["case"] = os.environ.get("HOLDSHORT_ACT_CASE", _CASE[0]) if _AUDIT["child"] else _case()  # can be reused)
+    rec["case"] = _case()  # can be reused) and the case of this thread, a child's from its launch (F5)
     os.write(_AUDIT["fd"], (json.dumps(rec, default=repr) + "\n").encode("utf-8"))
 
 
@@ -4390,6 +4391,18 @@ def _site_dirs() -> list[str]:
         return []
 
 
+def _child_env(env, case: str):
+    """The environment a hooked child is given, carrying the case of the thread that launches it: the child's
+    events and acts are that case's, never the row open when it runs (GPT on f8771df, F5). Unchanged for a child
+    that does not keep the trace, or an environment of bytes."""
+    base = os.environ if env is None else env
+    if "HOLDSHORT_ACT_TRACE" not in base or not all(isinstance(k, str) for k in base):
+        return env
+    out = dict(base)
+    out["HOLDSHORT_ACT_CASE"] = case
+    return out
+
+
 def _audit_execute_child(self, *args, **kwargs):
     """subprocess.Popen._execute_child as the hook installs it: every child's start is recorded under the token its
     subprocess.Popen record carries, with the child's pid once it started, or that it did not start (an attempted
@@ -4397,6 +4410,10 @@ def _audit_execute_child(self, *args, **kwargs):
     me = threading.get_ident()
     token = os.urandom(6).hex()
     _AUDIT["spawning"][me] = token
+    if len(args) > 6:  # (args, executable, preexec_fn, close_fds, pass_fds, cwd, env, ...): its initiating case
+        args = (*args[:6], _child_env(args[6], _case()), *args[7:])
+    elif "env" in kwargs:
+        kwargs["env"] = _child_env(kwargs["env"], _case())
     try:
         _AUDIT["execute_child"](self, *args, **kwargs)
     except BaseException as e:
@@ -5089,12 +5106,14 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
             "_holdshort_fault_trace", os.path.join(os.environ["HOLDSHORT_ACT_ROOT"], "tools", "fault_mutants.py"))
         _fm = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_fm)
+        _fm._CASE[0] = os.environ.get("HOLDSHORT_ACT_CASE", "-")  # the case its launch carried in (F5)
         _t = _fm._tracer(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "child-%d.tsv" % os.getpid()))
         sys.settrace(_t)
         import threading
         threading.settrace(_t)
         _fm.audit_install(os.environ["HOLDSHORT_ACT_TRACE"], os.environ["HOLDSHORT_ACT_ROOT"],
                           os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True)
+        _fm._thread_cases()  # its threads keep the case of the thread that started them, as the parent's do (F5)
     except BaseException:  # a child whose hook is not in place runs none of its own code (GPT on eeed58f, F2)
         os._exit(97)
 """
@@ -5319,6 +5338,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
                 yield
             finally:
                 _ENDED.add(key)
+                _ENDS[key] = time.monotonic_ns()
                 set_case(previous)
     unittest.TestCase.subTest = subTest
 
@@ -5336,6 +5356,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
 
         def stopTest(self, test):
             _ENDED.add(test.id())
+            _ENDS[test.id()] = time.monotonic_ns()
             super().stopTest(test)
 
         def addSuccess(self, test):
@@ -5392,13 +5413,15 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     for key, why in broken.items():
         results[key] = {"outcome": "error", "detail": why}
     hits = {case: sorted(ids) for case, ids in _HITS.items()}
+    child_acts = []  # (case, act, when, child pid): to tell a child's act after its case ended (F5)
     if trace_dir is not None:
         for f in trace_dir.glob("child-*.tsv"):
             for line in f.read_text(encoding="utf-8").splitlines():
-                case, ident = line.split("\t")
+                case, ident, when = line.split("\t")
                 hits.setdefault(case, [])
                 if ident not in hits[case]:
                     hits[case].append(ident)
+                child_acts.append((case, ident, int(when), f.stem.split("-", 1)[1]))
     audit = []
     if trace_dir is not None:
         for f in sorted(trace_dir.glob("audit-*.jsonl")):
@@ -5407,7 +5430,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
                     audit.append(json.loads(line))
                 except ValueError:  # a record cut short (a killed child): an error of its own
                     audit.append({"event": "?", "error": f"a record that does not parse in {f.name}"})
-    out.write_text(json.dumps({"results": results, "hits": hits, "audit": audit, "late": _LATE}), encoding="utf-8")
+    out.write_text(json.dumps({"results": results, "hits": hits, "audit": audit, "late": _LATE, "ends": _ENDS,
+                               "child_acts": child_acts, "pid": os.getpid()}), encoding="utf-8")
     return 0
 
 
@@ -5982,6 +6006,27 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
     return problems
 
 
+LATE_EXEMPT_EVENTS = frozenset({"exit"})  # a parent's record of a child's end: bookkeeping, not an act of its case
+
+
+def late_descendants(audit: list[dict], child_acts: list, ends: dict[str, int], harness: int | None) -> list[str]:
+    """THREAD problems: a child process's act, or any record it made (but LATE_EXEMPT_EVENTS), after the case it
+    carries ended (its launch's case: _child_env), by one clock for every process (GPT on f8771df, F5). The traced
+    run's own process is judged by thread (_case(), _LATE)."""
+    late: dict[str, set] = {}
+    for r in audit:
+        end = ends.get(r.get("case"))
+        if (r.get("pid") != harness and r.get("t") is not None and end is not None and r["t"] > end
+                and r.get("event") not in LATE_EXEMPT_EVENTS):
+            late.setdefault(r["case"], set()).add(f"pid {r.get('pid')} {r.get('event')}")
+    for case, ident, when, pid in child_acts:
+        end = ends.get(case)
+        if end is not None and when > end:
+            late.setdefault(case, set()).add(f"pid {pid} act {ident}")
+    return [f"THREAD\t{case}\ta child process of this case acted after it ended ({', '.join(sorted(seen))[:160]}): "
+            "what it did has no case of its own (GPT on f8771df, F5)" for case, seen in sorted(late.items())]
+
+
 def extra_predictions(preds: dict[str, dict], extra: list) -> dict[str, dict]:
     """preds with extra lines added: [rel, kind, first, last, detail], detail as JSON gives it ("c-text" and a code
     names the script template with that code). Development only: the static rules as they stood before a fix
@@ -6024,6 +6069,8 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
     uncovered += [f"THREAD\t{case}\ta thread started in this case acted after it ended ({', '.join(names)[:120]}): "
                   "what it did has no case of its own (GPT on eeed58f, F11)"
                   for case, names in sorted(traced.get("late", {}).items())]
+    uncovered += late_descendants(traced.get("audit", []), traced.get("child_acts", []), traced.get("ends", {}),
+                                  traced.get("pid"))
     for test, n in sorted(counts.items()):  # deletes, chmods and the like: counted, never judged (AUDIT_RECORDED)
         print(f"RECORDED\t{test}\t" + ", ".join(f"{e} {k}" for e, k in sorted(n.items())), flush=True)
     for line in uncovered:

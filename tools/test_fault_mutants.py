@@ -5690,6 +5690,11 @@ class Inventory(unittest.TestCase):
         def worker(name):
             go.wait(10)
             got[name] = FM._case()
+            if name == "a":  # GPT on f8771df, F5: A's worker starts a worker while B is open: it is A's too
+                nested = threading.Thread(target=lambda: got.__setitem__("nested", FM._case()))
+                got["nested name"] = nested.name
+                nested.start()
+                nested.join(10)
         FM._CASE[0] = "m.T.t"
         server = threading.Thread(target=worker, args=("server",))
         server.start()  # started by the test, before its rows
@@ -5701,8 +5706,30 @@ class Inventory(unittest.TestCase):
         go.set()
         row_a.join(10)
         server.join(10)
-        self.assertEqual(got, {"a": "m.T.t @A", "server": "m.T.t"})
-        self.assertEqual(FM._LATE, {"m.T.t @A": [row_a.name]})  # the server's test is still open: not late
+        self.assertEqual(got, {"a": "m.T.t @A", "server": "m.T.t", "nested": "m.T.t @A",
+                               "nested name": got["nested name"]})
+        self.assertEqual({k: set(v) for k, v in FM._LATE.items()},  # the server's test is still open: not late
+                         {"m.T.t @A": {row_a.name, got["nested name"]}})
+
+    def test_r38_f5_a_child_carries_its_launchs_case_and_acts_within_it(self):
+        """GPT on f8771df, F5: a hooked child is given the case of the thread that launches it (not the row open
+        when it runs); a child process's record or act after that case ended is late. Controls: before the end; the
+        traced run's own process (judged by thread); a parent's record of the child's exit."""
+        FM = load_tool()
+        traced = {"HOLDSHORT_ACT_TRACE": "/t", "PATH": "/bin"}
+        given = FM._child_env(dict(traced), "m.T.t @A")
+        self.assertEqual(given["HOLDSHORT_ACT_CASE"], "m.T.t @A")
+        self.assertNotIn("HOLDSHORT_ACT_CASE", traced)  # a copy
+        self.assertEqual(FM._child_env({"PATH": "/bin"}, "m.T.t @A"), {"PATH": "/bin"})  # no trace: as given
+        ends = {"m.T.t @A": 100}
+        late = {"event": "open", "kind": "write", "pid": 7, "case": "m.T.t @A", "t": 150}
+        got = FM.late_descendants([late], [], ends, 1)
+        self.assertTrue(got and "a child process of this case acted after it ended" in got[0], got)
+        self.assertEqual(FM.late_descendants([dict(late, t=50)], [], ends, 1), [])  # within its case
+        self.assertEqual(FM.late_descendants([dict(late, pid=1)], [], ends, 1), [])  # the run's own: by thread
+        self.assertEqual(FM.late_descendants([dict(late, event="exit")], [], ends, 1), [])  # its parent's record
+        got = FM.late_descendants([], [("m.T.t @A", "fx/act", 150, "7")], ends, 1)
+        self.assertTrue(got and "pid 7 act fx/act" in got[0], got)
 
     def test_a_pin_names_exactly_one_full_case(self):
         """A B_ROWS or CONTROL_CASES pin names exactly one case: a label two cases share (one message at two call
