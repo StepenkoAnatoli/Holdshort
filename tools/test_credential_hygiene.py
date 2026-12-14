@@ -2571,6 +2571,12 @@ class CredentialHygiene(unittest.TestCase):
             ("\u00ad.config", ".config", True),                 # a default-ignorable character (soft hyphen)
             ("\u30e1\u30e2", ".config", True),                    # a name of other characters alone
             (".config.", ".config", True),                      # a trailing dot, which Windows drops
+            # GPT review of 162c1b6, R27-F1: a trailing dot before a character a file system ignores. HFS+ keeps
+            # the dot and ignores the zero width non-joiner, so the first two are one name there; the last two are
+            # one where the joiner is ignored and then the trailing dot dropped. The dots were dropped before the
+            # joiner was looked at, and neither was refused.
+            (".config.", ".config.\u200c", True),
+            (".config.\u200c", ".config", True),
             ("CONFIG~1", ".config", sys.platform == "win32"),     # a possible short 8.3 name, on Windows
         )
         for held, looked_up, refused in held_names:

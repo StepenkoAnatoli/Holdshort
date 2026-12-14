@@ -235,17 +235,26 @@ def _refusals_returned(walk):
 
 def _pattern(name: str) -> tuple[str | None, ...]:
     """`name` as _alike() compares it: each ASCII character lower-cased, and each run of other characters one
-    wildcard (None), which stands for any string, the empty one too. On every platform without a trailing dot or
-    space (Windows drops them); on Windows, a name that may be a short 8.3 name is one wildcard alone (it may be
-    another name of any entry)."""
+    wildcard (None), which stands for any string, the empty one too. The name's last run of dots, spaces and other
+    characters is dropped where it holds dots and spaces alone (Windows drops them), and is one wildcard where it
+    holds another character too: a file system that ignores that character keeps the dots before it (HFS+), and
+    one that drops trailing dots may drop them once it is gone, and the wildcard stands for both (GPT review of
+    162c1b6, R27-F1: the dots were dropped before the character was looked at, so `a.` and `a.` with a zero width
+    non-joiner after it, one name to HFS+, were not alike). On Windows, a name that may be a short 8.3 name is one
+    wildcard alone (it may be another name of any entry)."""
     if WINDOWS and _WINDOWS_SHORT_NAME.fullmatch(name):
         return (None,)
+    end = len(name)
+    while end and (name[end - 1] in " ." or not name[end - 1].isascii()):
+        end -= 1
     out: list[str | None] = []
-    for c in name.rstrip(" ."):
+    for c in name[:end]:
         if c.isascii():
             out.append(c.lower())
         elif not out or out[-1] is not None:
             out.append(None)
+    if not name[end:].isascii():
+        out.append(None)                    # name[:end] ends with an ASCII character other than a dot or space
     return tuple(out)
 
 
