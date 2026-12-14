@@ -5761,6 +5761,46 @@ class Inventory(unittest.TestCase):
         got = FM.late_descendants([], [("m.T.t @A", "fx/act", 150, "7")], ends, 1)
         self.assertTrue(got and "pid 7 act fx/act" in got[0], got)
 
+    def test_r39_f5_a_childs_act_repeated_after_its_case_ended_is_late(self):
+        """GPT on c53d5cc, F5: a hooked child runs one marked line while its case is open and again after it ended.
+        Every occurrence is in its trace with its time (coverage stays once per case), so the second is late.
+        Control: the first occurrence alone, within its case."""
+        import time
+        import types
+        FM = load_tool()
+        case = "m.T.t @A"
+        with tempfile.TemporaryDirectory() as td:
+            name, out = os.path.join(td, "fx.py"), os.path.join(td, "child-7.tsv")
+            FM._MARKS[name] = {5: ["fx/act"]}
+            FM._CASE[0] = case
+            try:
+                frame = types.SimpleNamespace(f_code=types.SimpleNamespace(co_filename=name, co_argcount=0,
+                                                                            co_kwonlyargcount=0, co_varnames=(),
+                                                                            co_flags=0),
+                                              f_lineno=5, f_locals={})
+                local = FM._tracer(out)(frame, "call", None)
+                local(frame, "line", None)  # within its case
+                first = time.monotonic_ns()
+                time.sleep(0.01)
+                local(frame, "line", None)  # the same act, again, after its case ended
+            finally:
+                FM._CASE[0] = "-"
+                FM._MARKS.pop(name, None)
+                FM._HITS.pop(case, None)
+                for fd in getattr(FM, "_OUT", {}).values():
+                    os.close(fd)
+            lines = Path(out).read_text(encoding="utf-8").splitlines()
+            acts = [(c, i, int(when), "7") for c, i, when in (x.split("\t") for x in lines)]
+            ends = {case: first}
+            got = FM.late_descendants([], acts, ends, 1)
+            self.assertTrue(got and "pid 7 act fx/act" in got[0], (lines, got))
+            self.assertEqual(FM.late_descendants([], acts[:1], ends, 1), [])  # control: within its case
+            hits: dict = {}
+            merged = FM._child_acts(Path(td), hits)  # coverage once; the latest time for the lifetime check
+            self.assertEqual((hits, [(c, i, p) for c, i, _, p in merged]),
+                             ({case: ["fx/act"]}, [(case, "fx/act", "7")]))
+            self.assertTrue(FM.late_descendants([], merged, ends, 1))
+
     def test_a_pin_names_exactly_one_full_case(self):
         """A B_ROWS or CONTROL_CASES pin names exactly one case: a label two cases share (one message at two call
         sites) is an error, a full pin (the levels with their call chains) names its own case, every row is checked

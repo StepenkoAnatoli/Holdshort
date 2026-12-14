@@ -3994,6 +3994,7 @@ def _marks_for(filename: str):
 
 
 _ENTRY: dict[int, list] = {}  # a running frame of a host suite: the paths and commands it was called with
+_OUT: dict[str, int] = {}  # a child's act trace: its descriptor, opened once (every occurrence is written: F5)
 _WRITTEN: dict[int, set] = {}  # a frame that opened .py files for writing: (path, the write's token) for each; their
 # digests are taken once its line is done, under that write's token (GPT on c53d5cc, F3)
 
@@ -4030,12 +4031,11 @@ def _tracer(out=None):
             ids = _marks_for(frame.f_code.co_filename).get(frame.f_lineno)
             if ids:
                 case = _case()  # a child's: the case its launch carried in (F5), or its own thread's
-                new = [i for i in ids if i not in _HITS.setdefault(case, set())]
-                if new:
-                    _HITS[case].update(new)
-                    if out:  # with the time: a child's act after its case ended is late (F5)
-                        with open(out, "a", encoding="utf-8") as f:
-                            f.write("".join(f"{case}\t{i}\t{time.monotonic_ns()}\n" for i in new))
+                _HITS.setdefault(case, set()).update(ids)  # coverage: once per case
+                if out:  # a child's every occurrence, with its time: an act repeated after its case ended is late
+                    if out not in _OUT:  # (F5; each one, not the first only: GPT on c53d5cc, F5)
+                        _OUT[out] = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    os.write(_OUT[out], "".join(f"{case}\t{i}\t{time.monotonic_ns()}\n" for i in ids).encode())
         return local
 
     def glob(frame, event, arg):
@@ -5498,15 +5498,7 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     for key, why in broken.items():
         results[key] = {"outcome": "error", "detail": why}
     hits = {case: sorted(ids) for case, ids in _HITS.items()}
-    child_acts = []  # (case, act, when, child pid): to tell a child's act after its case ended (F5)
-    if trace_dir is not None:
-        for f in trace_dir.glob("child-*.tsv"):
-            for line in f.read_text(encoding="utf-8").splitlines():
-                case, ident, when = line.split("\t")
-                hits.setdefault(case, [])
-                if ident not in hits[case]:
-                    hits[case].append(ident)
-                child_acts.append((case, ident, int(when), f.stem.split("-", 1)[1]))
+    child_acts = _child_acts(trace_dir, hits) if trace_dir is not None else []
     audit = []
     if trace_dir is not None:
         for f in sorted(trace_dir.glob("audit-*.jsonl")):
@@ -6159,6 +6151,23 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
 
 
 LATE_EXEMPT_EVENTS = frozenset({"exit"})  # a parent's record of a child's end: bookkeeping, not an act of its case
+
+
+def _child_acts(trace_dir: Path, hits: dict) -> list:
+    """The children's act traces (child-<pid>.tsv: one line per occurrence, with its time): each act added to its
+    case's hits (coverage: once), and (case, act, the latest time it ran, child pid) for the lifetime check: an act
+    a child repeated after its case ended is late even if it first ran within it (GPT on c53d5cc, F5)."""
+    latest: dict[tuple, int] = {}
+    for f in sorted(trace_dir.glob("child-*.tsv")):
+        pid = f.stem.split("-", 1)[1]
+        for line in f.read_text(encoding="utf-8").splitlines():
+            case, ident, when = line.split("\t")
+            hits.setdefault(case, [])
+            if ident not in hits[case]:
+                hits[case].append(ident)
+            key = (case, ident, pid)
+            latest[key] = max(latest.get(key, 0), int(when))
+    return [(case, ident, when, pid) for (case, ident, pid), when in sorted(latest.items())]
 
 
 def late_descendants(audit: list[dict], child_acts: list, ends: dict[str, int], harness: int | None) -> list[str]:
