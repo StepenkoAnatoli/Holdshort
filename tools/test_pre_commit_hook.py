@@ -179,7 +179,7 @@ if mode == "personal-config":
 if mode == "stage":
     # Stage content in the user's checkout while the gate runs; the gate never sees it.
     user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
-    (user / "late.txt").write_text(MARKER + "\n", encoding="utf-8")
+    (user / "late.txt").write_text(MARKER + "\n", encoding="utf-8", newline="")
     subprocess.run(["git", "add", "late.txt"], cwd=user, check=True)
 if mode.startswith("stage-gitlink "):
     # Stage another commit for the submodule at sub, in the user's checkout.
@@ -288,12 +288,22 @@ class Scratch:
             self.git("commit", "-q", "--no-verify", "-m", "base")
 
     # --- plumbing -------------------------------------------------------------------
-    def git(self, *args, check=True, env=None, cwd=None, input_text=None):
+    def git(self, *args, check=True, env=None, cwd=None):
         done = subprocess.run(["git", *args], cwd=cwd or self.repo, env=env or self.env,
-                              capture_output=True, text=True, timeout=120, input=input_text)
+                              capture_output=True, text=True, timeout=120)
         if check and done.returncode != 0:
             raise AssertionError(f"git {' '.join(args)} failed:\n{done.stdout}{done.stderr}")
         return done
+
+    def git_input(self, data: str, *args, cwd=None) -> str:
+        """The output of `git <args>`, stripped, with `data` on its stdin as UTF-8 bytes: in text
+        mode Python on Windows would write each "\n" in it as "\r\n"."""
+        done = subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env,
+                              input=data.encode("utf-8"), capture_output=True, timeout=120)
+        if done.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed:\n"
+                                 f"{done.stdout.decode('utf-8', 'replace')}{done.stderr.decode('utf-8', 'replace')}")
+        return done.stdout.decode("utf-8").strip()
 
     def out(self, *args, cwd=None) -> str:
         return self.git(*args, cwd=cwd).stdout.strip()
@@ -303,9 +313,10 @@ class Scratch:
         return self.git("status", "--porcelain", "--untracked-files=all", cwd=cwd).stdout.splitlines()
 
     def write(self, name: str, text: str, base: Path | None = None) -> None:
+        """Write `text` as it is: newline="" keeps Windows' Python from writing "\n" as "\r\n"."""
         path = (base or self.repo) / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="")
 
     def set_gate(self, mode: str) -> None:
         self.control.write_text(mode, encoding="utf-8")
@@ -485,7 +496,7 @@ class HookCase(unittest.TestCase):
             "  i=0\n"
             f'  while [ ! -e {shlex.quote(str(go))} ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done ;;\n'
             "esac\n"
-            f'exec {shlex.quote(real_rm)} "$@"\n', encoding="utf-8")
+            f'exec {shlex.quote(real_rm)} "$@"\n', encoding="utf-8", newline="")
         (bin_dir / "rm").chmod(0o755)
         env = dict(s.env, PATH=str(bin_dir) + os.pathsep + s.env["PATH"])
         if s.record.exists():
@@ -770,9 +781,7 @@ class WhatTheGateSees(HookCase):
                     s.git("add", ".gitattributes")
                 s.write("lines.txt", "a\nb\n")
                 s.git("add", "lines.txt")
-                target = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=s.repo,
-                                        env=s.env, input="g.txt", capture_output=True,
-                                        text=True, check=True, timeout=60).stdout.strip()
+                target = s.git_input("g.txt", "hash-object", "-w", "--stdin")
                 s.git("update-index", "--add", "--cacheinfo", f"120000,{target},link")
                 done = s.through_hook("commit", "-m", name)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -790,12 +799,8 @@ class WhatTheGateSees(HookCase):
         # with CRLF. The checkout reads the attributes of the tree being committed, as CI's does, and the gate is
         # given no GIT_ATTR_SOURCE.
         def tree_with(s, attributes):
-            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=s.repo, env=s.env,
-                                  input=attributes, capture_output=True, text=True, check=True,
-                                  timeout=60).stdout.strip()
-            return subprocess.run(["git", "mktree"], cwd=s.repo, env=s.env,
-                                  input=f"100644 blob {blob}\t.gitattributes\n", capture_output=True,
-                                  text=True, check=True, timeout=60).stdout.strip()
+            blob = s.git_input(attributes, "hash-object", "-w", "--stdin")
+            return s.git_input(f"100644 blob {blob}\t.gitattributes\n", "mktree")
 
         # name: (the repository's .gitattributes, where the source is named, its attributes, line ending)
         cases = {
@@ -912,7 +917,7 @@ class WhatTheGateSees(HookCase):
         s = self.scratch()
         self.assertNotIn("GIT_NO_REPLACE_OBJECTS", s.env)
         recorded = s.out("rev-parse", "HEAD:f.txt")
-        replacement = s.git("hash-object", "-w", "--stdin", input_text=f"{MARKER}\n").stdout.strip()
+        replacement = s.git_input(f"{MARKER}\n", "hash-object", "-w", "--stdin")
         s.git("replace", recorded, replacement)
         self.assertIn(MARKER, s.out("cat-file", "-p", recorded), "precondition: the replacement applies")
         self.assertIn(MARKER, s.out("cat-file", "-p", "HEAD:f.txt"),
@@ -938,9 +943,9 @@ class WhatTheGateSees(HookCase):
         s = self.scratch()
         home, xdg = s.root / "home", s.root / "xdg"
         home.mkdir(exist_ok=True)
-        (home / ".gitconfig").write_text("[probe]\n\thome = personal\n", encoding="utf-8")
+        (home / ".gitconfig").write_text("[probe]\n\thome = personal\n", encoding="utf-8", newline="")
         (xdg / "git").mkdir(parents=True)
-        (xdg / "git" / "config").write_text("[probe]\n\txdg = personal\n", encoding="utf-8")
+        (xdg / "git" / "config").write_text("[probe]\n\txdg = personal\n", encoding="utf-8", newline="")
         del s.env["GIT_CONFIG_GLOBAL"]
         s.env["XDG_CONFIG_HOME"] = str(xdg)
         self.assertEqual((s.out("config", "--get", "probe.home"), s.out("config", "--get", "probe.xdg")),
@@ -1391,7 +1396,7 @@ class RepositoryEnvironment(HookCase):
         s.write("f.txt", "1\n2-x\n3\n")
         s.git("add", "f.txt")
         # git builds the commit's tree before its hooks run, from objects in the common directory
-        s.git("hash-object", "-w", "--stdin", cwd=other, input_text="1\n2-x\n3\n")
+        s.git_input("1\n2-x\n3\n", "hash-object", "-w", "--stdin", cwd=other)
         head, staged, before = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s"), self.snapshot(s)
         other_config = (other / ".git" / "config").read_bytes()
         other_refs = s.out("for-each-ref", cwd=other)
