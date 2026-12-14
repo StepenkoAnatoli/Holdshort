@@ -1228,7 +1228,8 @@ function ledgerLine(policy, rec) {
   return { marked, line: { name: 'ledger.jsonl', text: `${JSON.stringify(marked)}\n` } };
 }
 // an append that fails is undone where this run can undo it (GPT review of #193, round 5): the part of the line it
-// wrote is cut off, and a file it created is removed, even when nothing reached it (second break test: H9). What the
+// wrote is cut off, and the removal of a file it created is tried, even when nothing reached it (second break test: H9;
+// a removal that fails leaves it standing, 'stands' below: GPT review of #193, round 36: R36-2). What the
 // read-back and the look at the path then showed is what the error says (its left, below): the file is not said to be
 // as it was, as another process may change it after them (eighth break test of #193: GPT review, round 34: R34-2;
 // before, this comment said a failed append left the file as it was). Only this run's own part
@@ -1537,8 +1538,10 @@ function undoAppend(fd, path, created, original, line) {
     if (at !== true) return created && at === null ? 'undone' : 'replaced';
     if (cur.equals(base)) {
       if (!created) return 'undone';
-      // this run's new file, empty again: removed while the path still names it. node:fs has no remove-only-if-it-is-
-      // this-one, so a file put at the path between that check and the removal is removed too (the lock's limit)
+      // this run's new file, empty again: its removal is tried while the path still names it, and the path is looked at
+      // again after it: a removal that fails leaves the file standing, 'stands' (ninth break test of #193: GPT review,
+      // round 36: R36-2; before, this comment said it was removed). node:fs has no remove-only-if-it-is-this-one, so a
+      // file put at the path between that check and the removal is removed too (the lock's limit)
       try { unlinkSync(path); } catch { /* read back below */ }
       const after = names(path, fd, true);
       return after === null ? 'undone' : after === true ? 'stands' : 'replaced';

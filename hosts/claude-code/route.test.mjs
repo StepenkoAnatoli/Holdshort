@@ -1285,6 +1285,9 @@ test('GPT review of #193, a second review of round 10 (F1-R10, F2-R10, F3-R10): 
   const noRemoval = (orig) => (p) => { if (String(p) === join(stuck, 'ledger.jsonl')) throw fsError('EBUSY'); return orig(p); };
   assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: noRemoval }, () => run(req({ taskId: 'rr-7' }), { traceDir: stuck })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl, which this run created, was read back empty, and its path named it when it was looked at after this run tried to remove it: check it before the next run; decision file rr-7-1.json is kept: if its path still names the file this run wrote, with no other name, remove it only if no whole line of ledger.jsonl records it; otherwise check it before the next run' });
   assert.equal(readFileSync(join(stuck, 'ledger.jsonl'), 'utf8'), '', "this run's empty ledger stands");
+  // it held no part of the line when it was read back, and the next run reads it as a ledger with no lines, as the
+  // README says (ninth break test of #193: GPT review, round 36: R36-2)
+  assert.deepEqual(readLedger(stuck), [], 'the next run reads it');
   assert.ok(existsSync(join(stuck, 'decisions', 'rr-7-1.json')));
   // a ledger that stood: the append writes part of its line, and another process puts a copy at the path, holding the old
   // bytes and that part. Before, the copy was cut back and called restored, and the decision file removed

@@ -112,9 +112,10 @@ and keeps it open: what the file held, the append, its read-back and its undo al
 acts only on the file this run appended to. This run tries to cut a part-written line off only when the file still
 begins with all it held and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
 process appends between that read-back and the cut is cut with it, as `node:fs` has no truncate-only-if-unchanged). A
-file is created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even
-when nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
-rather than begin a file where it points. The descriptor must hold a regular file, the one the run read (a link put at
+file is created, by an exclusive create, only when the run read none, and is then this run's new one, which this run
+tries to remove again even when nothing reached it (a removal that fails leaves it standing, and the message says so);
+one the run read is opened without creating one, so a link that leads nowhere fails the append rather than begin a file
+where it points. The descriptor must hold a regular file, the one the run read (a link put at
 the path to that same file still is; a store the command appends to stays open from its read until the command ends, so a
 file made at the path after it was removed cannot take its inode number, and one read for anything else is closed at
 once), and what it holds, read through the descriptor as far as one byte
@@ -161,8 +162,10 @@ it (the message says what the read-back showed, and that the undo is not confirm
 worked, followed by another process changing the file before the read-back, reads the same), when a file this run
 created was read back empty and its path named it after this run tried to remove it, or when the file could not be read
 back or closed, or was read back and its path could not then be looked at, the message says so. In
-each of these cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
-all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. Whatever the
+each of these cases the decision or Outcome file is kept, and the lead removes it only if no whole ledger line records
+it. The file may end with part of the line, which the next run refuses, or with all of it, except a file this run
+created that was read back empty: it held no part of the line then, and the next run reads it as a file with no
+lines. Whatever the
 append left, the decision or Outcome file is looked at through the descriptor held from its write before the message
 speaks of it: one another process removed meanwhile is said to be gone, one it put at the path is left as it is and not
 named for removal, and one whose path cannot be looked at is left, to be checked before the next run. A file is
