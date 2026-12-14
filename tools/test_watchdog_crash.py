@@ -983,13 +983,16 @@ def parse_stat(text: str, pid: int | None = None) -> tuple[str, int, int]:
     """One /proc/<pid>/stat record (or a task's), read strictly, as (state, parent, start time) (GPT's seventieth
     review, F5: each reader took the field it needed from a record it did not check, so a record cut right after a
     zombie's state read as an end, a start time that is not a number as another process, and a record cut short as a
-    running one): the pid (PID, if given), " (", the name up to the last ")", then at least the 50 fields Linux has
-    given since 3.5, the first one state letter proc(5) lists and every other an integer. Anything else raises
-    ValueError: a damaged record is never read as an end, nor as another process."""
+    running one): a positive pid (PID, if given), " (", the name up to the last ")", exactly one space, then at least
+    the 50 fields Linux has given since 3.5, the first one state letter proc(5) lists and every other an integer, the
+    parent and the start time not negative (GPT's seventy-first review, F6: a negative start time, or a record without
+    the space after the name, was accepted). Anything else raises ValueError: a damaged record is never read as an
+    end, nor as another process. A record well formed but false cannot be told from a true one here."""
     head, close, rest = text.rpartition(")")
     opened = head.find(" (")
     number = head[:opened] if opened > 0 else ""
-    if not close or not (number.isascii() and number.isdigit()) or (pid is not None and int(number) != pid):
+    if (not close or not (number.isascii() and number.isdigit()) or int(number) <= 0
+            or (pid is not None and int(number) != pid) or rest[:1] != " " or rest[1:2].isspace()):
         raise ValueError(f"not a /proc/<pid>/stat record: {text!r}")
     fields = rest.split()
     if len(fields) < 50 or len(fields[0]) != 1 or fields[0] not in STAT_STATES:
@@ -998,6 +1001,8 @@ def parse_stat(text: str, pid: int | None = None) -> tuple[str, int, int]:
         digits = field[1:] if field[:1] == "-" else field
         if not (digits.isascii() and digits.isdigit()):
             raise ValueError(f"not a /proc/<pid>/stat record: {text!r}")
+    if int(fields[1]) < 0 or int(fields[19]) < 0:
+        raise ValueError(f"not a /proc/<pid>/stat record: {text!r}")
     return fields[0], int(fields[1]), int(fields[19])
 
 
@@ -1016,7 +1021,12 @@ def stat_malformations(text: str) -> dict[str, str]:
             "nonnumeric start time": changed(19, "x"),
             "nonnumeric field": changed(11, "x"),  # utime: neither the parent nor the start time
             "too few fields": f"{head}) {' '.join(fields[:30])}\n",  # the start time there: only the count refuses it
-            "another pid": f"{int(number) + 1} ({name}) {' '.join(fields)}\n"}
+            "another pid": f"{int(number) + 1} ({name}) {' '.join(fields)}\n",
+            # GPT's seventy-first review, F6: well formed but for a negative start time or parent, or the space after
+            # the name
+            "negative start time": changed(19, "-" + fields[19]),
+            "negative parent": changed(1, "-" + fields[1]),
+            "no space after the name": f"{head}){' '.join(fields)}\n"}
 
 
 # the same source for the case program and B3's reaper: these definitions' own text (one parser, not a copy of it)
@@ -7036,7 +7046,8 @@ class GroupIdReuse(unittest.TestCase):
             record = real(target)
             self.assertEqual(parse_stat(record, sleeper.pid)[1], os.getpid(), record)
             damage = stat_malformations(record)
-            self.assertEqual(sorted(damage), ["another pid", "nonnumeric field", "nonnumeric start time",
+            self.assertEqual(sorted(damage), ["another pid", "negative parent", "negative start time",
+                                              "no space after the name", "nonnumeric field", "nonnumeric start time",
                                               "too few fields", "truncated after Z", "truncated state",
                                               "unknown state"])
             stand_ins = [(unreadable.__name__, unreadable, "this test's stand-in"),
@@ -7106,7 +7117,8 @@ class GroupIdReuse(unittest.TestCase):
         self.need_unshare()
         self.need_namespace(prefix, self.no_pid_namespace)
         damaged = ("truncated after Z", "truncated state", "unknown state", "nonnumeric start time",  # F5
-                   "nonnumeric field", "too few fields", "another pid")
+                   "nonnumeric field", "too few fields", "another pid",
+                   "negative start time", "negative parent", "no space after the name")  # GPT's seventy-first, F6
         for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse"),
                            *((kind, "does not parse") for kind in damaged),
                            ("unreadable from the start", "no child of"),
