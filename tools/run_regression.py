@@ -325,16 +325,17 @@ def commands(root: Path | None = None) -> list:
     return out
 
 
-# Each check runs without config given on a git command line, and finds its repository
-# itself; see tools/git_env.py.
+# Each check runs without the caller's config from a git command line, with no file system
+# monitor, and finds its repository itself; see tools/git_env.py.
 _spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
 git_env = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(git_env)
 
 
 def check_env(environ=None) -> dict:
-    """The environment each check runs in: the caller's, minus command-line git config, the
-    variables that point git at a repository and an attribute source (see tools/git_env.py)."""
+    """The environment each check runs in: the caller's, minus its command-line git config (in
+    its place, core.fsmonitor off), the variables that point git at a repository and an
+    attribute source (see tools/git_env.py)."""
     return git_env.isolated_env(environ)
 
 

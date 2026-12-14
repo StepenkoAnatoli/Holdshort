@@ -119,6 +119,16 @@
 # git commands and the gate's alike, as tools/git_env.py sets it for every check
 # and test.
 #
+# No file system monitor runs for the hook's git or the gate's. core.fsmonitor,
+# from any config file or git's command line, names a program git runs, or
+# (true, on macOS and Windows) a daemon git starts and leaves running, for the
+# worktree of every git that reads an index: the user's setting ran from the
+# hook's own commands in its temporary worktree and from every git the gate ran
+# there. The hook adds the setting `git -c core.fsmonitor=` gives (an empty
+# value, which turns it off) after the caller's command-line config, for its
+# git and the gate's, and tools/git_env.py gives it to every check and test in
+# place of the caller's.
+#
 # A checkout must lead git to its repository by its .git (a directory, or a
 # file such as `git worktree add` and `git init --separate-git-dir` make): git
 # must find, from the checkout, the git directory and the common directory the
@@ -213,6 +223,12 @@ export GIT_NO_REPLACE_OBJECTS=1
 # repository's .gitattributes, for the hook's git or the gate's (see the top of
 # this file; the gate's checkout reads them from the tree being committed).
 unset GIT_ATTR_SOURCE || refuse "cannot clear GIT_ATTR_SOURCE"
+# Nor does a file system monitor run, for the hook's git from here on or the
+# gate's (see the top of this file). Git reads this variable after every config
+# file, and the caller's command-line config in it comes first: the hook's
+# setting is read last.
+GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'core.fsmonitor='"
+export GIT_CONFIG_PARAMETERS
 # From here git finds the repository from the checkout, as the gate does
 # (--local-state-root): the checkout must lead to it by its .git (a directory,
 # or a file as `git worktree add` and `git init --separate-git-dir` make). A

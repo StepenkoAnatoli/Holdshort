@@ -68,7 +68,11 @@ index, and these tests pin it:
      real gate runs its two home checks on the committed tree and on the user's checkout,
      which they take as their home (tools/test_run_regression.py HomeChecks), and they take
      USERPROFILE as the home where it is set (tools/test_credential_hygiene.py C12, C21); the
-     stub gate here records only the environment the hook gives the gate.
+     stub gate here records only the environment the hook gives the gate;
+ 12. a file system monitor that core.fsmonitor in the user's config names (a program, or git's
+     own daemon on macOS and Windows) runs for nothing in the gate's checkout: not for the
+     hook's git there, and not for the gate's, as a check or a test runs it (break test of
+     08f6ac5, H5).
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -190,6 +194,19 @@ if mode.startswith("stage-gitlink "):
     user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
     subprocess.run(["git", "update-index", "--cacheinfo", "160000," + mode.split()[1] + ",sub"],
                    cwd=user, check=True)
+if mode == "fsmonitor":
+    # Git that reads the index in the gate's checkout, as a check runs it (tools/git_env.py
+    # isolated_env(), the environment tools/run_regression.py gives each check) and as a test
+    # runs it (isolate_git_config(), which each test calls when it loads).
+    probe = ("import importlib.util, subprocess, sys\n"
+             "spec = importlib.util.spec_from_file_location('git_env', sys.argv[1])\n"
+             "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+             "env = m.isolated_env() if sys.argv[2] == 'check' else None\n"
+             "if sys.argv[2] == 'test': m.isolate_git_config()\n"
+             "subprocess.run(['git', 'status', '--porcelain'], env=env, check=True, capture_output=True)\n")
+    for who in ("check", "test"):
+        subprocess.run([sys.executable, "-c", probe, {git_env!r}, who], check=True, capture_output=True)
+    (RECORD.parent / "fsmonitor-probe").write_text("ran", encoding="utf-8")
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
 if mode == "break-gitfile":
@@ -1221,6 +1238,71 @@ class WhatTheGateSees(HookCase):
         self.assertEqual(rec["history"], "1\n2\n3\n", "the gate's history read sees the recorded blob")
         self.assertEqual(rec["no_replace"], "1")
         self.assertEqual(rec["tree"], s.out("rev-parse", "HEAD^{tree}"))
+        self.assert_no_leftovers(s)
+
+    def test_a_file_system_monitor_runs_nowhere_in_the_gates_checkout(self):
+        # Break test of 08f6ac5, H5: core.fsmonitor in the user's config (a program, or `true`
+        # for git's own daemon) applies to every worktree of the repository, the hook's
+        # included. Git ran the program from the hook's own commands in its worktree (12 times
+        # for one commit) and from every git the gate ran there that reads the index. The hook
+        # gives its git and the gate core.fsmonitor empty, which turns it off, and so does
+        # tools/git_env.py for every check and test: a program that records where it runs runs
+        # for the commit in the user's checkout and nowhere in the gate's (for the daemon, see
+        # the next test).
+        s = self.scratch()
+        log = s.root / "fsmonitor-log"
+        s.write("fsmonitor.sh", f'#!/bin/sh\nprintf "%s\\n" "$PWD" >> "{log.as_posix()}"\nexit 1\n',
+                base=s.root)
+        os.chmod(s.root / "fsmonitor.sh", 0o755)
+        s.git("config", "core.fsmonitor", (s.root / "fsmonitor.sh").as_posix())
+        s.set_gate("fsmonitor")
+        s.write("g.txt", "g2\n")
+        s.git("add", "g.txt")
+        if log.exists():
+            log.unlink()
+        done = s.through_hook("commit", "-m", "x")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue((s.root / "fsmonitor-probe").exists(), "the gate's check and test git ran")
+        ran = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        self.assertTrue([w for w in ran if w.rstrip("/").endswith("/" + s.repo.name)],
+                        f"precondition: the commit ran the monitor for the user's checkout: {ran}")
+        self.assertEqual([w for w in ran if "holdshort-pre-commit." in w], [])
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
+
+    def test_gits_own_file_system_monitor_serves_nothing_in_the_gates_checkout(self):
+        # H5's daemon form, where git has one (macOS, Windows): with core.fsmonitor=true the
+        # first git that reads an index starts `git fsmonitor--daemon` for its worktree, and the
+        # daemon outlives it, watching a worktree the hook then removes. Every git writes trace2
+        # events here (GIT_TRACE2_EVENT): none that runs in the gate's checkout asks a monitor
+        # or starts one, while the commit's own git asks the daemon for the user's checkout.
+        s = self.scratch()
+        if "not watching" not in s.git("fsmonitor--daemon", "status", check=False).stdout:
+            self.skipTest("this git has no file system monitor daemon on this platform")
+        trace = s.root / "trace2.json"
+        s.git("config", "core.fsmonitor", "true")
+        s.set_gate("fsmonitor")
+        s.write("g.txt", "g2\n")
+        try:
+            s.git("add", "g.txt")
+            s.env["GIT_TRACE2_EVENT"] = str(trace)
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            s.env.pop("GIT_TRACE2_EVENT", None)
+            s.git("fsmonitor--daemon", "stop", check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        worktree = {e["sid"]: e.get("worktree", "") for e in events if e.get("event") == "def_repo"}
+        gate = {sid for sid, w in worktree.items() if "holdshort-pre-commit." in w}
+
+        def monitor(e: dict) -> bool:
+            return (e.get("category", "").startswith("fsm") or e.get("child_class") == "fsmonitor"
+                    or (e.get("event") == "cmd_name" and "fsmonitor" in e.get("name", "")))
+        self.assertTrue(gate, "precondition: git in the gate's checkout wrote trace2 events")
+        self.assertTrue([e for e in events if monitor(e) and e["sid"] not in gate],
+                        "precondition: the commit asked the daemon for the user's checkout")
+        self.assertEqual([e for e in events if monitor(e) and e["sid"] in gate], [])
+        self.assert_gate_saw_commit(s)
         self.assert_no_leftovers(s)
 
     def test_personal_config_reaches_the_gates_checks_but_not_its_tests(self):

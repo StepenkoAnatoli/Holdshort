@@ -14,7 +14,8 @@ other jobs did not catch it.
 Pins:
   * check_env() drops GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and every
     GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n>, and keeps everything else, including
-    GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM (the tests' own isolation);
+    GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM (the tests' own isolation); in place of the
+    caller's command-line config it gives git one setting, core.fsmonitor empty (below);
   * a real git process given check_env() reads the repository's config, while the same
     git given the unscrubbed environment reads the injected value (so this test can fail);
   * check_env() also drops every variable that points git at a repository or a part of one
@@ -33,6 +34,10 @@ Pins:
   * check_env() keeps XDG_CONFIG_HOME and GIT_CONFIG_GLOBAL: the gate's checks may read
     personal config (tools/check_credential_hygiene.py), while a test reads none, from
     ~/.gitconfig, ~/.config/git/config or $XDG_CONFIG_HOME/git/config;
+  * a file system monitor (core.fsmonitor) from the repository's config, personal config or a
+    command line runs for no git given check_env() or after isolate_git_config(), while the
+    same git given the caller's environment runs it (break test of 08f6ac5, H5: under the
+    pre-commit hook every check and test runs in the hook's worktree of the user's repository);
   * main() passes that environment to every check;
   * every test file that starts git drops that config itself when it loads (tools/git_env.py),
     so it is isolated when run on its own too: checked over the source of each test file, and
@@ -128,8 +133,11 @@ class CheckEnv(unittest.TestCase):
             "HOME": "/repo",
         }
         env = gate.check_env(parent)
-        for name in (*INJECTED, "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"):
+        for name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1",
+                     "GIT_CONFIG_VALUE_1"):
             self.assertNotIn(name, env)
+        # in place of the caller's command-line config, the gate's one setting (FileSystemMonitor)
+        self.assertEqual(env["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='")
         for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_NAME", "PATH", "HOME"):
             self.assertEqual(env[name], parent[name])
         self.assertIn("GIT_CONFIG_PARAMETERS", parent, "the caller's mapping must not be changed")
@@ -155,6 +163,61 @@ class CheckEnv(unittest.TestCase):
             self.assertEqual(user_name(leaked), "setup-gate-proof",
                              "precondition: git reads the injected value when it is not dropped")
             self.assertEqual(user_name(gate.check_env(leaked)), "Original Developer")
+
+
+class FileSystemMonitor(unittest.TestCase):
+    """Break test of 08f6ac5, H5: core.fsmonitor names a program git runs, or (`true`) a daemon git starts, for the
+    worktree of each git that reads an index. Under the pre-commit hook every check and test runs in the hook's
+    temporary worktree of the user's repository, so the user's setting, in the repository's config, personal config
+    or a `git -c`, ran there. check_env() and isolate_git_config() give git core.fsmonitor empty, which turns it
+    off, in place of the caller's command-line config."""
+
+    def test_no_git_of_a_check_or_a_test_runs_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            log = tmp / "monitor-log"
+            monitor = tmp / "monitor.sh"
+            monitor.write_text(f'#!/bin/sh\necho ran >> "{log.as_posix()}"\nexit 1\n', encoding="utf-8",
+                               newline="")
+            monitor.chmod(0o755)
+            empty, personal = tmp / "empty-config", tmp / "personal-config"
+            empty.write_text("", encoding="utf-8")
+            personal.write_text(f"[core]\n\tfsmonitor = {monitor.as_posix()}\n", encoding="utf-8", newline="")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty))
+            repo, plain = tmp / "repo", tmp / "plain"
+            for r in (repo, plain):
+                r.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=r, env=base, check=True)
+                (r / "f.txt").write_text("f\n", encoding="utf-8")
+                subprocess.run(["git", "add", "f.txt"], cwd=r, env=base, check=True)
+            subprocess.run(["git", "config", "core.fsmonitor", monitor.as_posix()], cwd=repo, env=base, check=True)
+            in_a_test = ("import importlib.util, subprocess, sys\n"
+                         "spec = importlib.util.spec_from_file_location('git_env', sys.argv[1])\n"
+                         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                         "m.isolate_git_config()\n"
+                         "subprocess.run(['git', 'status', '--porcelain'], check=True, capture_output=True)\n")
+
+            def runs(where: Path, env: dict, test: bool = False) -> int:
+                if log.exists():
+                    log.unlink()
+                if test:
+                    subprocess.run([sys.executable, "-c", in_a_test, str(TOOLS / "git_env.py")], cwd=where,
+                                   env=env, check=True, capture_output=True)
+                else:
+                    subprocess.run(["git", "status", "--porcelain"], cwd=where, env=env, check=True,
+                                   capture_output=True)
+                return len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+
+            for source, where, env in (
+                    ("the repository's config", repo, base),
+                    ("personal config", plain, {**base, "GIT_CONFIG_GLOBAL": str(personal)}),
+                    ("a command line", plain, {**base, "GIT_CONFIG_PARAMETERS": f"'core.fsmonitor'='{monitor.as_posix()}'"})):
+                with self.subTest(source=source):
+                    self.assertGreater(runs(where, env), 0, "precondition: git runs the monitor")
+                    self.assertEqual(runs(where, gate.check_env(env)), 0, "a check's git runs it")
+                    if source != "personal config":  # a test reads no personal config (GIT_CONFIG_GLOBAL)
+                        self.assertEqual(runs(where, env, test=True), 0, "a test's git runs it")
 
 
 class RepositoryVariables(unittest.TestCase):
@@ -322,7 +385,9 @@ class MainUsesCheckEnv(unittest.TestCase):
         self.assertEqual(len(calls), len(checks))
         for kwargs in calls:
             self.assertIn("env", kwargs)
-            for name in INJECTED:
+            # the caller's command-line config is gone; in its place, the gate's one setting
+            self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='")
+            for name in set(INJECTED) - {"GIT_CONFIG_PARAMETERS"}:
                 self.assertNotIn(name, kwargs["env"])
 
 
@@ -554,7 +619,9 @@ class LocalState(unittest.TestCase):
             # arguments name what a home check audits
             self.assertEqual((kwargs["cwd"], kwargs["env"]), (gate.REPO_ROOT, expected_env))
             self.assertEqual(kwargs["env"]["HOME"], "/caller-home")
-            for name in INJECTED:
+            self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='",
+                             "every check runs with check_env()")
+            for name in set(INJECTED) - {"GIT_CONFIG_PARAMETERS"}:
                 self.assertNotIn(name, kwargs["env"], "every check runs with check_env()")
 
     def test_the_redirected_checkers_audit_the_named_checkout(self):
