@@ -432,7 +432,7 @@ function storeOf(stores, dir) {
 // recorded on the date (its own ts, else its outcome record's), and the task decided in the reference's category; the
 // tier must be the decision's when the decision carries one, and a tier declared on a pre-tier decision must be the
 // host's stated reading ('would be T<k> by the table')
-function resolveReference(ref, pr, baseDir, stores) {
+function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   const file = resolve(baseDir, ref.path);
   // inside() follows the links of a file it found, which can be removed before it does: that is named with the error's
   // code, as a file that cannot be read is (tenth break test of #193: GPT review, round 37: R37-2; before, Node's error,
@@ -449,7 +449,10 @@ function resolveReference(ref, pr, baseDir, stores) {
   try { validateOutcome(o); } catch (e) { return `${ref.path} is not an Outcome (${e.message})`; }
   if (o['task-id'] !== ref.task) return `${ref.path} is the outcome of ${o['task-id']}, not ${ref.task}`;
   if (o.outcome !== 'accepted') return `${ref.path} records outcome ${o.outcome}, not accepted`;
-  if (tupleId(o['owner-profile']) !== pr.id) return `${ref.path} is an outcome of ${tupleId(o['owner-profile'])}, not ${pr.id}`;
+  // the owner read as outcome and the request check read it (R44-2)
+  const owner = ownerIdOf(o['owner-profile'], isProfileId);
+  if (owner === null) return `${ref.path} names its owner-profile as ${JSON.stringify(o['owner-profile'])}, which is neither a policy profile id nor an identity tuple`;
+  if (owner !== pr.id) return `${ref.path} is an outcome of ${owner}, not ${pr.id}`;
   const dir = dirname(dirname(file));
   const store = storeOf(stores, dir);
   if (store.error) return `the outcome store ${dir} is unreadable (${store.error})`;
@@ -551,7 +554,7 @@ function validatePolicy(p, baseDir, frozen = false) {
       if (e.startsWith('outcome:')) {
         const { ref, why } = referenceForm(e, p.categories);
         if (why) fail(`profile ${pr.id} evidence '${e}' ${why}`);
-        const unresolved = resolveReference(ref, pr, baseDir, stores);
+        const unresolved = resolveReference(ref, pr, baseDir, stores, (id) => p.profiles.some((x) => x?.id === id));
         if (unresolved) fail(`profile ${pr.id} evidence '${e}' cannot be resolved: ${unresolved}`);
         typedSupport.push({ category: ref.category, tier: tierRank(ref.tier ?? 'T1') });
         continue;
@@ -742,6 +745,16 @@ function tupleId(tuple) {
   const m = /^\(([^,]+),/.exec(tuple);
   return m ? m[1].trim() : tuple;
 }
+// the profile id an Outcome's owner-profile names, read one way wherever it is read (GPT review of #193, round 44: R44-2):
+// a policy profile id as given, or the id of a whole identity tuple (TUPLE, which a tuple of an earlier model or effort
+// also is); null for anything else. outcome read it with tupleId alone, which reads a truncated tuple,
+// "(cc-opus-high, claude-code-workflow-subagent", as cc-opus-high: such an Outcome was stored, and the task's next request
+// then refused it as its previous result, whose owner the request check reads as a profile id or a whole tuple
+function ownerIdOf(owner, isProfileId) {
+  if (typeof owner !== 'string') return null;
+  if (isProfileId(owner)) return owner;
+  return TUPLE.test(owner) ? tupleId(owner) : null;
+}
 // a price is a finite number, 0 or more: Infinity is no price (R43-2)
 const outRate = (policy, pr) => {
   const r = policy.prices[pr.model]?.output_rate_per_mtok;
@@ -864,8 +877,7 @@ function validateRequest(r, policy) {
   if (r.previousResult !== null && r.previousResult !== undefined) {
     validateOutcome(r.previousResult);
     if (r.previousResult['task-id'] !== r.taskId) fail('previousResult.task-id differs from taskId');
-    const owner = r.previousResult['owner-profile'];
-    if (!TUPLE.test(owner) && !policy.profiles.some((p) => p.id === owner)) fail('previousResult.owner-profile is neither a policy profile id nor an identity tuple');
+    if (ownerIdOf(r.previousResult['owner-profile'], (id) => policy.profiles.some((p) => p.id === id)) === null) fail('previousResult.owner-profile is neither a policy profile id nor an identity tuple');
   }
   if (isoMs(r.deadline) === null) fail('deadline must be ISO-8601');
   if (isoMs(r.now) === null) fail('now must be ISO-8601');
@@ -3042,7 +3054,9 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
-  const ownerId = tupleId(o['owner-profile']);
+  // read as the request check reads a previous result's owner (R44-2), so an Outcome stored here can be one
+  const ownerId = ownerIdOf(o['owner-profile'], (id) => policy.profiles.some((p) => p.id === id));
+  if (ownerId === null) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is neither a policy profile id nor an identity tuple (the forms the task's next request reads a previous result's owner in)`);
   const pr = policy.profiles.find((p) => p.id === ownerId);
   if (!pr) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is not a policy profile`);
   const { records, read } = ledgerAt(traceDir, true);

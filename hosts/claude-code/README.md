@@ -79,7 +79,8 @@ Run every command from the repository root. Node 24 must be on `PATH`.
 5. **Record the outcome** when the unit ends, from observed evidence, never from the agent's self-report:
    `node docs/orchestration/smartrouter/route.mjs outcome <outcome.json>`. This takes a §10.3 Outcome. Its
    `original-brief-fingerprint` must be the decision's, `actual-spend` is `null` in this host, and `owner-profile`
-   is the profile id or its exact identity tuple. The adapter adds `actual-spend-basis: "estimate-only"` to the
+   is the profile id or its exact identity tuple: anything else, a truncated tuple say, is refused (exit 2), as the
+   task's next request would refuse it as its previous result, and a typed reference reads it the same way. The adapter adds `actual-spend-basis: "estimate-only"` to the
    stored copy when the Outcome has none or a `null` one (Holdshort Item 4). A supplied `"estimate-only"` is kept, and
    any other basis is refused (exit 2), because upstream `conform_spec.py` refuses it. Put the unit's total tokens in the additive
    `evidence.actual-tokens` (an integer, or `null` when unknown). The outcome record carries it as `tokens`, and

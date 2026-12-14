@@ -11425,3 +11425,66 @@ test('GPT review of #193, round 44 (R44-1): a coefficient or a recorded utilizat
     'computeDecision with 1e-310: 2 usage window five_hour: the headroom (0.9 - 0.05 - 0.2) / 1e-310 - 0 / 1e6 Mtok is not a finite number at 4 decimals; it is not written (JSON writes Infinity as null)'
   ]);
 });
+
+// GPT review of #193, round 44 (R44-2): outcome read an Outcome's owner-profile with tupleId alone, the text before the first
+// comma, while the task's next request reads a previous result's owner as a policy profile id or a whole identity tuple
+// (TUPLE). An Outcome whose owner was a truncated tuple, a tuple of seven fields or a tuple with text after it was stored,
+// then refused as the next request's previous result (exit 2). Every reader now reads it one way: a policy id, or a whole
+// tuple (one of an earlier model is one too), and outcome refuses anything else before writing it; so does a typed reference
+test('GPT review of #193, round 44 (R44-2): an Outcome\'s owner-profile is read one way by outcome, the request check and a typed reference', () => {
+  // the identity tuple as route.mjs writes it (profileTuple)
+  const profileTuple = (p, pr) => `(${pr.id}, ${p.harness.id}, anthropic, ${pr.model}, ${pr.effort}, ${pr.config})`;
+  const tuple = profileTuple(POLICY, OPUS);
+  const fields = tuple.slice(1, -1).split(', ');
+  const read = [];
+  for (const [what, owner] of [
+    ['the tuple', tuple],
+    ['the id', OPUS.id],
+    ['a tuple of an earlier model', `(${[fields[0], fields[1], fields[2], 'claude-opus-4-1', ...fields.slice(4)].join(', ')})`],
+    ['a truncated tuple', `(${fields.slice(0, 2).join(', ')}`],
+    ['a tuple of seven fields', `(${[...fields, 'extra'].join(', ')})`],
+    ['a tuple with text after it', `${tuple} (copied)`]
+  ]) {
+    const trace = tmp();
+    const taskId = `r442-${read.length}`;
+    const d = run(req({ taskId, category: 'fix', candidates: [OPUS.id] }), { traceDir: trace });
+    dispatch(taskId, OPUS.id, { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    const o = outcome({ 'task-id': taskId, 'owner-profile': owner, 'original-brief-fingerprint': d.briefFingerprint });
+    try {
+      recordOutcome(o, { traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    } catch (e) {
+      read.push(`${what}: outcome ${e.code} ${e.message}; stored ${existsSync(join(trace, 'outcomes')) ? readdirSync(join(trace, 'outcomes')).length : 0}`);
+      continue;
+    }
+    try {
+      read.push(`${what}: stored, then ${run(req({ taskId, category: 'fix', previousResult: o, now: '2026-10-17T19:30:00Z' }), { traceDir: trace }).decision.route} with it as the previous result`);
+    } catch (e) {
+      read.push(`${what}: stored, then ${e.code} ${e.message}`);
+    }
+  }
+  // a typed reference to an accepted Outcome whose owner-profile is a truncated tuple (a copy of the store, edited)
+  const store = tmp();
+  refStore();
+  cpSync(REF_STORE, store, { recursive: true });
+  const file = join(store, 'trace', 'outcomes', 'ref-t2-3.json');
+  const ref = JSON.parse(readFileSync(file, 'utf8'));
+  for (const owner of [profileTuple(POLICY, OPUS), `(${fields.slice(0, 2).join(', ')}`]) {
+    writeFileSync(file, `${JSON.stringify({ ...ref, 'owner-profile': owner }, null, 1)}\n`);
+    try {
+      read.push(`reference, owner ${owner}: loads ${loadPolicy(withLine('cc-opus-high', REF_T2, store))['policy-revision']}`);
+    } catch (e) {
+      read.push(`reference, owner ${owner}: ${e.code} ${e.message}`);
+    }
+  }
+  const neither = (what, owner) => `${what}: outcome 2 owner-profile ${owner} is neither a policy profile id nor an identity tuple (the forms the task's next request reads a previous result's owner in); stored 0`;
+  assert.deepEqual(read, [
+    'the tuple: stored, then delegate with it as the previous result',
+    'the id: stored, then delegate with it as the previous result',
+    'a tuple of an earlier model: stored, then delegate with it as the previous result',
+    neither('a truncated tuple', `(${fields.slice(0, 2).join(', ')}`),
+    neither('a tuple of seven fields', `(${[...fields, 'extra'].join(', ')})`),
+    neither('a tuple with text after it', `${tuple} (copied)`),
+    `reference, owner ${profileTuple(POLICY, OPUS)}: loads host-policy-5`,
+    `reference, owner (${fields.slice(0, 2).join(', ')}: 2 invalid policy: profile cc-opus-high evidence '${REF_T2}' cannot be resolved: trace/outcomes/ref-t2-3.json names its owner-profile as ${JSON.stringify(`(${fields.slice(0, 2).join(', ')}`)}, which is neither a policy profile id nor an identity tuple`
+  ]);
+});
