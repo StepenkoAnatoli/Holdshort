@@ -799,6 +799,11 @@ function validateLedgerRecord(r) {
   // have none): a positive integer, as route.mjs writes it, so it is never read as a key a map inherits (GPT review of
   // #193, round 41: R41-1; before, a dispatch whose decision-seq was "__proto__" counted its outcome at "fix@[object Object]")
   for (const k of ['decision-seq', 'dispatch-seq']) if (Object.hasOwn(r, k) && !isInt(r[k], 1)) return k;
+  // a speculative decision's set, where a record gives one: a non-empty list of profile ids, as route.mjs writes it, since
+  // dispatch reads it as a list (twelfth break test of #193: H7; before, a string made a dispatch outside the set an
+  // unexpected error, exit 1, and admitted as inside it any id the string contains)
+  const sp = r['speculative-profiles'];
+  if (Object.hasOwn(r, 'speculative-profiles') && !(Array.isArray(sp) && sp.length > 0 && sp.every(isStr))) return 'speculative-profiles';
   return null;
 }
 

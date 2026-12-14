@@ -11145,3 +11145,34 @@ test('twelfth break test of #193 (H4): a profile id its identity tuple cannot ca
   const refused = (id) => `${JSON.stringify(id)}: 2 invalid policy: profile id ${JSON.stringify(id)} cannot be read back from its identity tuple (an id holds no comma and no leading or trailing space)`;
   assert.deepEqual(read, ['"opus-x": delegate; decision "opus-x"; dispatch "opus-x"; outcome "opus-x"', refused('opus,x'), refused('opus-x '), refused(' opus-x'), refused(' ')]);
 });
+
+// twelfth break test of #193 (H7): a speculative decision's set, speculative-profiles, was read from the ledger unchecked;
+// every route.mjs writes it as a list of profile ids, but a record that held a string made dispatch outside the set an
+// unexpected error ("decided.join is not a function", exit 1) and admitted, as inside the set, any id the string contains
+test('twelfth break test of #193 (H7): a ledger record\'s speculative-profiles is a non-empty list of profile ids where given', () => {
+  const trace = tmp();
+  run(req({ taskId: 'h7', category: 'fix' }), { traceDir: trace });
+  const dec = JSON.parse(readFileSync(join(trace, 'ledger.jsonl'), 'utf8').split('\n')[0]);
+  assert.match(dec.detail, /^route delegate/, 'a delegate decision, made speculative below');
+  const read = [];
+  for (const sp of [['cc-opus-high', 'cc-fable-high'], 'cc-opus-high', [], ['cc-opus-high', ''], ['cc-opus-high', 1], null, { 0: 'cc-opus-high' }]) {
+    const t = tmp();
+    cpSync(trace, t, { recursive: true });
+    writeFileSync(join(t, 'ledger.jsonl'), `${JSON.stringify({ ...dec, detail: 'route speculative', 'speculative-profiles': sp })}\n`);
+    const st = cli(['status', 'h7', '--trace', t]);
+    const out = cli(['dispatch', 'h7', 'cc-sonnet-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]);
+    read.push(`${JSON.stringify(sp)}: status ${st.code}, dispatch outside ${out.code} ${out.stderr.split('\n')[0]}`);
+  }
+  const refused = (sp) => `${JSON.stringify(sp)}: status 4, dispatch outside 4 route.mjs: ledger line 1 is not a §10.5 LedgerRecord (speculative-profiles); refusing to read or append`;
+  assert.deepEqual(read, [
+    `["cc-opus-high","cc-fable-high"]: status 0, dispatch outside 3 route.mjs: decision seq 1 is speculative: dispatching cc-sonnet-high outside its set (cc-opus-high, cc-fable-high) is refused; a speculative route admits no host deviation (its shared budget is a hard ceiling, spec-v2 §8.4); decide again`,
+    ...['cc-opus-high', [], ['cc-opus-high', ''], ['cc-opus-high', 1], null, { 0: 'cc-opus-high' }].map(refused)
+  ]);
+  // a string set admitted as decided any profile its text contains: refused now, and no dispatch is recorded
+  const t = tmp();
+  cpSync(trace, t, { recursive: true });
+  writeFileSync(join(t, 'ledger.jsonl'), `${JSON.stringify({ ...dec, detail: 'route speculative', 'speculative-profiles': 'cc-opus-high and cc-fable-high' })}\n`);
+  const inside = cli(['dispatch', 'h7', 'cc-fable-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]);
+  assert.deepEqual([inside.code, inside.stderr.split('\n')[0]], [4, 'route.mjs: ledger line 1 is not a §10.5 LedgerRecord (speculative-profiles); refusing to read or append']);
+  assert.equal(readFileSync(join(t, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).length, 1, 'no dispatch recorded');
+});
