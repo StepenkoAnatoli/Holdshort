@@ -6237,6 +6237,8 @@ class Runtime(unittest.TestCase):
 
 PY = "/usr/bin/python3-fixture"
 NAMED = os.path.realpath(PY)  # argv[0]'s identity as the hook takes it at the launch (GPT on c53d5cc, F2)
+PYID = [1, 4242]  # the fixture interpreter's identity (st_dev, st_ino), as the hook records it (GPT on dd618a0, F2)
+IDS = {"program_id": PYID, "named_id": PYID, "python_id": PYID}
 
 
 def world(case="tools.fx.T.test_a"):
@@ -6246,7 +6248,7 @@ def world(case="tools.fx.T.test_a"):
                              "templates": [{"first": 20, "code": "pass", "coarse": True, "sentinels": [], "held": []}]}}
     launch = {"event": "subprocess.Popen", "kind": "launch", "class": "test", "file": "tools/fx.py", "line": 10,
               "argv": [PY, "-c", "pass"], "executable": None, "python": PY, "named": NAMED, "unhooked": False,
-              "spawn": "s1", "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None}
+              "spawn": "s1", "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, **IDS}
     spawn = {"event": "spawn", "spawn": "s1", "ok": True, "child": 101, "pid": 100, "proc": "p", "case": case}
     shake = {"event": "handshake", "parent": "p", "spawn": "s1", "ppid": 100, "hooked": True, "pid": 101, "proc": "c",
              "case": case}
@@ -6301,7 +6303,8 @@ class Matcher(unittest.TestCase):
         got = self.problems(preds, [forwarded, w["spawn"]])
         self.assertTrue(any("by the code under test" in p and "0 startup handshakes" in p for p in got), got)
         preds["tools/fx.py"]["lines"].append(("launch", 10, 10, ("unstartable", "/bin/true")))
-        other = dict(forwarded, argv=["/bin/true"], tests=[["test", "tools/fx.py", 10]])
+        other = dict(forwarded, argv=["/bin/true"], tests=[["test", "tools/fx.py", 10]], program_id=[1, 7],
+                     named_id=[1, 7])  # another file than the interpreter
         self.assertEqual(self.problems(preds, [other, w["spawn"]]), [])  # control: no Python, no handshake, judged
 
     def test_r36_f2_a_repository_program_started_without_the_hook_is_counted(self):
@@ -6337,7 +6340,7 @@ class Matcher(unittest.TestCase):
             keeper = str(Path(td) / "tools" / "keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
             launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
-                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), script=keeper,
+                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), script=keeper, forward_program_id=PYID,
                           tests=[["test", "tools/fx.py", 10]], **{"class": "repo"})  # reached from the judging line
             child = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) ran the command: pid 102
             tool = load_tool()
@@ -6442,7 +6445,8 @@ class Matcher(unittest.TestCase):
             inner = {"event": "subprocess.Popen", "kind": "launch", "class": "code", "file": copy, "line": 1,
                      "argv": ["/bin/echo", "x"], "executable": "/bin/sh", "program": "/bin/sh", "named": "/bin/echo",
                      "python": PY, "unhooked": False, "spawn": "s9", "pid": 101, "proc": "c",
-                     "case": w["launch"]["case"], "inside": [], "caller": None}
+                     "case": w["launch"]["case"], "inside": [], "caller": None, "program_id": [1, 7],
+                     "named_id": [1, 8], "python_id": PYID}
             started = dict(w["spawn"], spawn="s9", child=103, pid=101, proc="c")
             base = [launch, w["spawn"], w["shake"], main, started]
             got = load_tool().audit_problems([*base, inner], preds, td)[0]
@@ -6493,7 +6497,7 @@ class Matcher(unittest.TestCase):
             Path(keeper).write_text("pass\n", encoding="utf-8")
             launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
                           script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", 10]],
-                          script=keeper, **{"class": "repo"})
+                          script=keeper, forward_program_id=PYID, **{"class": "repo"})
             shake = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) kept the parent's token, not its own
             main = dict(w["main"], pid=102)
             got = load_tool().audit_problems([launch, w["spawn"], shake, main], preds, td)[0]
@@ -6511,7 +6515,8 @@ class Matcher(unittest.TestCase):
         operand = tool_operand(given)
         return dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", path, "--", *given],
                     script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", line]],
-                    script=path, forward_script=operand, **{"class": "repo"})
+                    script=path, forward_script=operand, forward_program_id=PYID if given[:1] == [PY] else None,
+                    **{"class": "repo"})
 
     def test_r37_f12_a_forwarded_command_of_no_python_program_is_one_its_origin_judged(self):
         preds, w = world()
@@ -6709,16 +6714,55 @@ class Matcher(unittest.TestCase):
             (Path(td) / "bin").mkdir()
             os.symlink(sys.executable, Path(td) / "bin" / "python")
             records = [dict(w["launch"], argv=["bin/python", "-c", "pass"], python=sys.executable,
-                            named="/elsewhere/bin/python"),  # the child's bin/python: another program
+                            named="/elsewhere/bin/python", named_id=[1, 9]),  # the child's bin/python: another
+                       # program, by the identity recorded at the launch
                        w["spawn"], w["shake"], dict(w["main"], argv=["bin/python", "-c", "pass"])]
             try:
                 os.chdir(td)
                 got = self.problems(preds, records)
                 self.assertTrue(any("no command the inventory judged at that line" in p for p in got), got)
-                records[0] = dict(records[0], named=os.path.realpath(sys.executable))  # control: recorded as it
+                records[0] = dict(records[0], named_id=PYID)  # control: recorded as the interpreter
                 self.assertEqual(self.problems(preds, records), [])
             finally:
                 os.chdir(here)
+
+    def test_r40_f2_a_program_is_python_by_the_identity_recorded_at_its_launch(self):
+        """GPT on dd618a0, F2: this interpreter launched through a relative alias (./interpreter, in an explicit
+        cwd). The hook records, as the launch is made, the identity (st_dev, st_ino) of the file that runs and of
+        the tracing interpreter; the matcher decides "is it Python" from those alone, with the alias removed and
+        another directory current, and the same for a command the keeper is handed. A started program whose
+        identity was not recorded is refused. Controls: the identities recorded; another file's identity."""
+        tool = load_tool()
+        here, real = os.getcwd(), os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as elsewhere:
+            os.symlink(sys.executable, Path(td) / "interpreter")
+            got = tool._launch_identity(None, ["./interpreter", "-c", "pass"], td, None)
+            fwd = tool._launch_identity(None, [real, "-E", "-s", "k.py", "--", "./interpreter", "-c", "pass"], td,
+                                        None)
+            os.remove(Path(td) / "interpreter")  # gone before matching; the matcher in another directory
+            try:
+                os.chdir(elsewhere)
+                rec = {"argv": ["./interpreter", "-c", "pass"], "executable": None, "python": sys.executable,
+                       **got, "python_id": [os.stat(real).st_dev, os.stat(real).st_ino]}
+                self.assertTrue(tool._python_program(rec), rec)
+                self.assertEqual(tool._python(rec), 1)
+                self.assertEqual(fwd["forward_program_id"], rec["python_id"])
+                other = dict(rec, program_id=[rec["program_id"][0], rec["program_id"][1] + 1])
+                self.assertFalse(tool._python_program(other))  # control: another file
+            finally:
+                os.chdir(here)
+        preds, w = world()
+        alias = dict(w["launch"], kind="elsewhere", argv=["./interpreter", "-c", "pass"],
+                     tests=[["test", "tools/fx.py", 10]], **{"class": "repo"})  # reached from the judging line
+        for k in ("file", "line", "inside", "caller"):
+            alias.pop(k)
+        got = self.problems(preds, [alias, w["spawn"]])  # Python by identity: its child must show a handshake
+        self.assertTrue(any("0 startup handshakes" in p for p in got), got)
+        self.assertEqual(self.problems(preds, [alias, w["spawn"], w["shake"], dict(w["main"], argv=alias["argv"])]),
+                         [])  # control: its child, hooked
+        unknown = dict(alias, program_id=None)
+        got = self.problems(preds, [unknown, w["spawn"], w["shake"], dict(w["main"], argv=alias["argv"])])
+        self.assertTrue(any("whose identity the hook did not record at the launch" in p for p in got), got)
 
     def test_r37_f12_a_grandchild_is_judged_by_the_same_rules(self):
         preds, w = world()
@@ -6727,7 +6771,8 @@ class Matcher(unittest.TestCase):
             {"first": 32, "code": "print(4)", "coarse": True, "sentinels": [], "held": []})
         launch = {"event": "subprocess.Popen", "kind": "launch", "class": "code", "file": "<string>", "line": 1,
                   "argv": [PY, "-c", "print(4)"], "executable": None, "python": PY, "named": NAMED, "unhooked": False,
-                  "spawn": "s2", "pid": 101, "proc": "c", "case": w["launch"]["case"], "inside": [], "caller": None}
+                  "spawn": "s2", "pid": 101, "proc": "c", "case": w["launch"]["case"], "inside": [], "caller": None,
+                  **IDS}
         spawn = dict(w["spawn"], spawn="s2", child=103, pid=101, proc="c")
         shake = dict(w["shake"], parent="c", spawn="s2", ppid=101, pid=103, proc="g")
         main = dict(w["main"], pid=103, proc="g", main="print(4)\n", text="print(4)\n", argv=[PY, "-c", "print(4)"])
@@ -6744,7 +6789,8 @@ class Matcher(unittest.TestCase):
                 "inside": [], "caller": ["repo", "/tree/hosts/grok/route.py", 5]}
         write = dict(base, event="open", kind="write", line=42, path="/t/unexpected.csv", resolved="/t/unexpected.csv")
         launch = dict(base, event="subprocess.Popen", kind="launch", line=43, argv=["/bin/echo", "hi"],
-                      executable=None, python=PY, unhooked=False, spawn="s9")
+                      executable=None, python=PY, unhooked=False, spawn="s9", program_id=[1, 7], named_id=[1, 7],
+                      python_id=PYID)  # another file than the interpreter, by identity (GPT on dd618a0, F2)
         start = dict(w["spawn"], spawn="s9", child=200)
         for r in (write, launch):
             got = self.problems(preds, [r, start])

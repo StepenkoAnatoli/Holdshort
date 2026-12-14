@@ -4414,6 +4414,7 @@ def _audit_event(event, args):
     if event == "subprocess.Popen" and c not in ("test", "code"):
         _audit_record({"event": event, "kind": "elsewhere", "class": c, "argv": _audit_argv(args[1]),
                        "executable": os.fsdecode(args[0]) if args[0] is not None else None, "python": sys.executable,
+                       "python_id": _AUDIT.get("python_id"),
                        "unhooked": _audit_unhooked(args[3]), "spawn": _AUDIT["spawning"].get(threading.get_ident()),
                        "tests": _audit_frames(frame), **_launch_identity(args[0], _audit_argv(args[1]), args[2],
                                                                           args[3])})
@@ -4483,6 +4484,7 @@ def _audit_event(event, args):
                 rec["executable"] = os.fsdecode(args[0]) if args[0] is not None else None
                 rec["unhooked"] = _audit_unhooked(args[3])
                 rec["python"] = sys.executable
+                rec["python_id"] = _AUDIT.get("python_id")
                 rec["spawn"] = _AUDIT["spawning"].get(threading.get_ident())
                 rec["tests"] = _audit_frames(frame)
                 rec.update(_launch_identity(args[0], rec["argv"], args[2], args[3]))
@@ -4665,6 +4667,7 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
         fd=os.open(os.path.join(out_dir, f"audit-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                    0o600),
         root=os.path.realpath(root), files=frozenset(files), child=child, busy=set(), classes={}, seen=set(),
+        python_id=_file_id(os.path.realpath(sys.executable)),  # the tracing interpreter, by identity (F2)
         proc=proc or os.urandom(8).hex(),
         main=None, site=os.path.join(out_dir, "site"),
         stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
@@ -4700,10 +4703,11 @@ def _template_pattern(t: dict, root: str):
 
 def _python(r: dict) -> int | None:
     """The index after the interpreter and LAUNCH_FLAGS of a launch of this Python, else None: its argv[0] by the
-    identity the hook took as the launch was made (named: resolved in the child's directory or on its PATH), never
-    resolved in the matcher's directory (GPT on c53d5cc, F2)."""
-    argv, python, named = r.get("argv") or [], r.get("python"), r.get("named")
-    if not argv or not python or named is None or named != os.path.realpath(python):
+    identity the hook took as the launch was made (named_id: the file argv[0] names, resolved in the child's
+    directory or on its PATH), equal to the tracing interpreter's (python_id, taken as the hook was installed); never
+    a path resolved in the matcher's directory (GPT on c53d5cc, F2; on dd618a0, F2)."""
+    argv, named, python = r.get("argv") or [], r.get("named_id"), r.get("python_id")
+    if not argv or named is None or python is None or list(named) != list(python):
         return None
     k = 1
     for flags in LAUNCH_FLAGS:
@@ -4718,6 +4722,16 @@ def _script_operand(argv: list) -> str | None:
     while k < len(argv) and argv[k].startswith("-") and argv[k] != "-c":
         k += 2 if argv[k] in ("-X", "-W") else 1
     return None if k >= len(argv) or argv[k] in ("-c", "-m", "-") else argv[k]
+
+
+def _file_id(path: str | None) -> list | None:
+    """A file's identity (st_dev, st_ino), taken now: what a launch's program is, whatever spelling named it and
+    wherever the matcher runs (GPT on dd618a0, F2). None when there is no such file."""
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return [st.st_dev, st.st_ino]
 
 
 def _file_sha(path: str | None) -> str | None:
@@ -4758,7 +4772,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         return os.path.realpath(found) if found else None
     program = resolve(executable if executable is not None else (argv[0] if argv else None))
     named = resolve(argv[0] if argv else None)  # the program the command itself names, resolved the same way (F4)
-    out = {"cwd": where, "program": program, "named": named}
+    out = {"cwd": where, "program": program, "named": named, "program_id": _file_id(program),
+           "named_id": _file_id(named)}  # what each is, by identity, as the launch was made (GPT on dd618a0, F2)
     if search is not None:
         out["search"] = search
 
@@ -4768,8 +4783,13 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     out["script"] = script(argv)
     out["script_sha"] = _file_sha(out["script"])
     if "--" in argv:
-        out["forward_script"] = script(argv[argv.index("--") + 1:])
+        given = argv[argv.index("--") + 1:]
+        out["forward_script"] = script(given)
         out["forward_sha"] = _file_sha(out["forward_script"])
+        out["forward_program"] = resolve(given[0] if given else None)  # the forwarded command's program, as the
+        out["forward_program_id"] = _file_id(out["forward_program"])  # child that runs it finds it (F2)
+        if search is not None:
+            out["search"] = search
     return out
 
 
@@ -4808,13 +4828,15 @@ def _import_shown(ds) -> list:
 
 
 def _python_program(r: dict) -> bool:
-    """A launch record whose program is a Python interpreter: this one (by its real path), or any named python*."""
+    """A launch record whose program is a Python interpreter: this one, by the identity the hook recorded as the launch
+    was made (program_id, the file that runs, against python_id, the tracing interpreter's, taken as the hook was
+    installed: never a spelling resolved in the matcher's filesystem, GPT on dd618a0, F2), or any named python*."""
     argv = r.get("argv") or []
     program = r.get("executable") or (argv[0] if argv else "")
     if re.fullmatch(r"python[0-9.]*(?:\.exe)?", PurePosixPath(str(program).replace("\\", "/")).name or ""):
         return True
-    python = r.get("python")
-    return bool(python and os.path.isabs(program) and os.path.realpath(program) == os.path.realpath(python))
+    ident, python = r.get("program_id"), r.get("python_id")
+    return ident is not None and python is not None and list(ident) == list(python)
 
 
 def _given(command: str | None) -> str | None:
@@ -5262,6 +5284,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]} that did not "
                                 f"start ({s.get('raised')}): a failure no line judged (an UNSTARTABLE command "
                                 "raising one of SPAWN_FAILURES): GPT on f8771df, F6")
+        elif r.get("program_id") is None or r.get("python_id") is None:  # what started is not known (F2)
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a started program "
+                            "whose identity the hook did not record at the launch: whether it is Python cannot be "
+                            "decided: refused (GPT on dd618a0, F2)")
         elif not _python_program(r) and r.get("kind") == "elsewhere" and not judged_plain(r.get("argv") or [], r):
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program no hook "
                             "can start in, that no line it was reached from judges: what it ran would go unchecked "
@@ -5284,7 +5310,9 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 counts[test]["repository program started without the hook"] += 1
                 argv = r.get("argv") or []
                 given = argv[argv.index("--") + 1:] if "--" in argv else []
-                if given and _python_program({"argv": given, "python": r.get("python")}):  # a Python command it was
+                if given and _python_program({"argv": given, "program_id": r.get("forward_program_id"),  # by the
+                                              "python_id": r.get("python_id")}):  # identities recorded at its launch
+                    # (GPT on dd618a0, F2): a Python command it was
                     # handed must show its child:
                     hooked = {x.get("proc") for x in mine  # one child: its handshake naming this launch, the
                               if launch_of(x)[1] == "keeper"}  # program its parent, or its start (each child
