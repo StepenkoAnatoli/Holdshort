@@ -572,16 +572,30 @@ def _snapshot(root: Path) -> dict:
     return out
 
 
-@unittest.skipIf(sys.platform == "win32", "on Windows these checkers read USERPROFILE, which the hook "
-                 "leaves as it is, and the credential store they list is the machine's own")
 class HomeChecks(unittest.TestCase):
     """With a local-state checkout, each check that reads a home directory runs twice in the
     gate's checkout, with the gate's environment: on the committed tree and on the user's
     checkout, the two things the stash-based hook's HOME showed it. The real checkers, on a
     user's checkout (branch main) and a detached worktree of the same repository standing in
-    for the gate's checkout, whose committed tree a test fills."""
+    for the gate's checkout, whose committed tree a test fills.
+
+    On Windows too (GPT review of 7133cc0: the committed-tree checks there are required): the
+    checkers take the scratch HOME, USERPROFILE being dropped, but the credential check also
+    lists the machine's own Windows Credential Manager (`cmdkey /list`), which no scratch home
+    can account for. Where that store holds a gh entry the cases skip, and with
+    HOLDSHORT_REQUIRE_HOME_CHECKS set (the Windows CI job, whose store holds none) they fail
+    instead."""
 
     def setUp(self):
+        if sys.platform == "win32":
+            listing = subprocess.run(["cmdkey", "/list"], capture_output=True, timeout=60)
+            self.assertEqual(listing.returncode, 0, listing.stdout + listing.stderr)
+            if b"gh:" in listing.stdout:
+                why = ("this machine's Windows Credential Manager holds a gh entry, which the credential check "
+                       "lists beside the scratch home")
+                if os.environ.get("HOLDSHORT_REQUIRE_HOME_CHECKS"):
+                    self.fail(why)
+                self.skipTest(why)
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
         empty = self.tmp / "empty-config"

@@ -263,6 +263,10 @@ jobs:
     timeout-minutes: 60
     env:
       PYTHONUTF8: "1"
+      # test_run_regression's HomeChecks skip on a machine whose Windows Credential Manager holds a gh entry, which the
+      # credential check lists beside their scratch home; the runner's should hold none, and this makes them fail
+      # instead of skipping if it does.
+      HOLDSHORT_REQUIRE_HOME_CHECKS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
