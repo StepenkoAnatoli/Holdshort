@@ -10427,3 +10427,31 @@ test('ninth break test of #193 (H3): a decisions that is a file in the store the
     assert.ok(!out.includes('scandir'), `${args[0]}: not Node's message`);
   }
 });
+
+// tenth break test of #193 (GPT review, round 37: R37-2), on 1690188: inside() asks existsSync of a referenced Outcome,
+// then follows its links with realpathSync. An Outcome removed between the two threw Node's error, which repeats the
+// path, out of the policy's validation: rate exited 1 with an unexpected error, where an Outcome removed before the run
+// makes the policy invalid (exit 2). It is now named with the error's code, as a file that cannot be read is
+test('tenth break test of #193 (GPT review, round 37: R37-2): an Outcome removed as its reference is resolved makes the policy invalid, named with the error\'s code', () => {
+  const d = tmp();
+  for (const sub of ['decisions', 'outcomes']) cpSync(join(HERE, 'trace', sub), join(d, 'trace', sub), { recursive: true });
+  cpSync(join(HERE, 'trace', 'ledger.jsonl'), join(d, 'trace', 'ledger.jsonl'));
+  const policy = join(d, 'host-policy-live-off.json');
+  writeFileSync(policy, featureOff(COMMITTED_POLICY));
+  const trace = join(d, 'trace');
+  // another process removes the first Outcome realpathSync is asked to follow, just before it does
+  let removed = null;
+  const removing = (orig) => (p, ...rest) => {
+    if (removed === null && /[/\\]outcomes[/\\][^/\\]+\.json$/.test(String(p))) { removed = String(p); rmSync(p); }
+    return orig(p, ...rest);
+  };
+  let error = null;
+  try { withFs({ realpathSync: removing }, () => rate({ traceDir: trace, policyPath: policy, now: NOW })); } catch (e) { error = e; }
+  assert.ok(removed, 'an Outcome was removed as its reference was resolved');
+  const ref = removed.slice(d.length + 1).replaceAll('\\', '/');
+  assert.ok(error instanceof RouterError, `a RouterError, not Node's: ${error?.stack ?? error}`);
+  assert.equal(error.code, 2);
+  assert.match(error.message, /^invalid policy: /);
+  assert.ok(error.message.includes(`${ref} cannot be read (ENOENT)`), error.message);
+  assert.ok(!error.message.includes('lstat') && !error.message.includes(d), `not Node's message: ${error.message}`);
+});

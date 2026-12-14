@@ -403,7 +403,12 @@ function storeOf(stores, dir) {
 // host's stated reading ('would be T<k> by the table')
 function resolveReference(ref, pr, baseDir, stores) {
   const file = resolve(baseDir, ref.path);
-  if (!inside(baseDir, file)) return `${ref.path} leaves the policy file's directory ${baseDir}: a reference names an outcome file under it`;
+  // inside() follows the links of a file it found, which can be removed before it does: that is named with the error's
+  // code, as a file that cannot be read is (tenth break test of #193: GPT review, round 37: R37-2; before, Node's error,
+  // which repeats the path, reached main as an unexpected error, exit 1)
+  let within;
+  try { within = inside(baseDir, file); } catch (e) { return `${ref.path} cannot be read (${e?.code ?? 'error'})`; }
+  if (!within) return `${ref.path} leaves the policy file's directory ${baseDir}: a reference names an outcome file under it`;
   if (!existsSync(file)) return `${ref.path} does not exist (resolved against the policy file's directory ${baseDir})`;
   let bytes;
   try { bytes = readRegular(file).bytes; } catch (e) { return `${ref.path} cannot be read (${e?.code ?? 'error'})`; }
