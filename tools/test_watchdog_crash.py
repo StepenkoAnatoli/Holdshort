@@ -3946,6 +3946,69 @@ class DrivenRows(unittest.TestResult):
             self.rows.append((self.where(subtest), "error", repr(err[1])))
 
 
+class Lifeline:
+    """B4's namespace's ownership, made before the namespace is launched and released only once every process of it is
+    shown ended (GPT's seventieth review, F3 and F4: B4b's namespace, made to outlive its launcher, was owned only
+    through the pids B4's refused open recorded, so a failure before that open left it running, as did a refused
+    cleanup signal, and that cleanup fell back to a SIGKILL by pid number). Three pipes this runner makes:
+    - LIFE: the namespace's pid 1 blocks reading it, and ends at its end of file, when this runner's write end is closed
+      (end(), or the kernel's own close if this runner ends first); the namespace ends with its pid 1, the kernel killing
+      every other process of it;
+    - INIT, whose write end only the namespace's pid 1 holds (and its launcher, until the launcher is reaped), and ALL,
+      whose write end pid 1 and its descendant hold: an end of file on a read end shows that every process that held
+      its write end has ended.
+    Nothing here names a process by its pid, or signals one: no pidfd, no pid number."""
+
+    def __init__(self) -> None:
+        self.life_r, self.life_w = os.pipe()
+        self.init_r, self.init_w = os.pipe()
+        self.all_r, self.all_w = os.pipe()
+        self.given = (self.life_r, self.init_w, self.all_w)  # the namespace's: passed to its launcher (pass_fds)
+        self.kept = True  # whether this runner still holds its copies of them
+        self.outcome: list[str] | None = None  # end()'s, once it has run
+
+    def launched(self) -> None:
+        """This runner's copies of the namespace's ends closed (after its launch, or before an end that had none)."""
+        if self.kept:
+            self.kept = False
+            for fd in self.given:
+                os.close(fd)
+
+    @staticmethod
+    def held(fd: int) -> bool:
+        """Whether a process still holds the write end of the pipe FD reads: no end of file yet (nothing is written)."""
+        import select
+        ready = select.poll()
+        ready.register(fd, select.POLLIN)
+        return not ready.poll(0)
+
+    def runs(self) -> bool:
+        """Whether the namespace's pid 1 still runs (INIT's write end still held), once its launcher is reaped."""
+        return self.held(self.init_r)
+
+    def end(self, seconds: float = 10.0) -> list[str]:
+        """LIFE's write end closed; then, within SECONDS, an end of file on INIT and ALL: those still held then (a
+        process of the namespace that outlived its lifeline), or []. Then this runner's ends are closed; a second
+        call answers as the first did."""
+        if self.outcome is not None:
+            return self.outcome
+        self.launched()
+        if self.life_w is not None:
+            os.close(self.life_w)
+            self.life_w = None
+        left = {"the namespace's pid 1": self.init_r, "the namespace's pid 1 or its descendant": self.all_r}
+        deadline = time.monotonic() + seconds
+        while True:
+            left = {what: fd for what, fd in left.items() if self.held(fd)}
+            if not left or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        for fd in (self.init_r, self.all_r):
+            os.close(fd)
+        self.outcome = sorted(left)
+        return self.outcome
+
+
 class Constants(unittest.TestCase):
     """Checks that need no process: they run on every platform, and whatever this runner's /proc shows (GPT's sixty-
     fifth review: a skip meant for the tests that read pids in /proc also skipped this one)."""
@@ -6767,16 +6830,24 @@ class GroupIdReuse(unittest.TestCase):
         /proc/<pid>/stat cannot be read from then on (EACCES), or does not parse. Nothing shows that the namespace
         ended, so B4 must fail, with that observation; on the round-69 head it skipped here, as if the namespace had
         ended. The stand-ins are this test's own, given to B4's run (b4_namespace_ends), and each is shown used: the
-        refused open once, of the process B4's scan identified, and the read after it at least once. The namespace
-        left running is then shown running and ended here, through its pid 1, by the identity B4's scan kept (its start
-        time)."""
+        refused open once, of the process B4's scan identified, and the read after it at least once. A third row has
+        every /proc/<pid>/stat unreadable from the start, so B4's scan finds nothing and B4 fails before any open.
+        In each row the namespace is shown still running after B4's failure (nothing else shows that the failure was
+        needed), and then ended through its Lifeline, which this test made before B4 launched it (GPT's seventieth
+        review, F3 and F4: the namespace was owned only through the pids the refused open recorded, which a failure
+        before that open left empty, and its cleanup signal, by pidfd or else by pid number, could be refused or reach
+        another process). That teardown runs with this runner's os.kill, os.killpg, os.pidfd_open and
+        signal.pidfd_send_signal refused, as stand-ins: it must make none of those calls, and every process of the
+        namespace must be shown ended within 10 s."""
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.no_pid_namespace("this Python has no pidfds")
+        from unittest import mock
         own_pid_view()  # B4 finds the launcher's children in /proc by this runner's pids
         prefix = ("unshare", "-rpf", "--mount-proc")  # without --kill-child: the namespace outlives its launcher
         self.need_unshare()
         self.need_namespace(prefix, self.no_pid_namespace)
-        for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse")):
+        for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse"),
+                           ("unreadable from the start", "no child of")):
             with self.subTest(stat=kind):
                 refused: list[int] = []
                 unread: list[int] = []
@@ -6787,87 +6858,82 @@ class GroupIdReuse(unittest.TestCase):
                     raise PermissionError(errno.EPERM, "pidfd_open refused (B4b's stand-in for a sandbox)")
 
                 def read_stat(pid: int, kind=kind, refused=refused, unread=unread) -> str:
-                    if pid in refused:
+                    if kind == "unreadable from the start" or pid in refused:
                         unread.append(pid)
-                        if kind == "unreadable":
+                        if kind != "malformed":
                             raise PermissionError(errno.EACCES, "Permission denied (B4b's stand-in)",
                                                   f"/proc/{pid}/stat")
                         return "B4b's stand-in: not a stat"
                     return Path(f"/proc/{pid}/stat").read_text()
 
-                left_running = []
+                lifeline = Lifeline()
+                calls: list[tuple] = []
+
+                def refused_call(name: str, calls=calls):
+                    def call(*args, **kwargs):
+                        calls.append((name, args))
+                        raise PermissionError(errno.EPERM, f"{name} refused (B4b's teardown stand-in)")
+                    return call
+
                 try:
                     try:
-                        self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity)
+                        self.b4_namespace_ends(prefix, pidfd_open=refuse, read_stat=read_stat, seen=identity,
+                                               lifeline=lifeline)
                         outcome: object = "B4 passed"
                     except unittest.SkipTest as e:
                         outcome = f"B4 skipped: {e}"
                     except AssertionError as e:
                         outcome = e
                     self.assertIsInstance(outcome, AssertionError, f"B4 should have failed: {outcome}")
-                    self.assertIn("cannot be established", str(outcome))
                     self.assertIn(said, str(outcome))
-                    self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
-                    self.assertIn(refused[0], identity, f"B4's scan did not identify the process it opened: {identity}")
-                    self.assertTrue(unread, "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
-                finally:  # the namespace's pid 1, left running by the killed launcher: shown running, by the start
-                    for pid in set(refused):  # time B4's scan kept, then ended (its descendant ends with it)
-                        start = identity.get(pid)
-                        if start is not None and self.b4b_end(pid, start):
-                            left_running.append(pid)
-                self.assertEqual(left_running, refused, "the namespace B4 could not observe had ended by itself: "
-                                                        "nothing here shows that B4's failure was needed")
+                    self.assertTrue(unread, "B4 did not read a /proc/<pid>/stat through this test's stand-in")
+                    if kind == "unreadable from the start":
+                        self.assertEqual(refused, [], f"B4 opened a process it could not have identified: {refused}")
+                    else:
+                        self.assertIn("cannot be established", str(outcome))
+                        self.assertEqual(len(refused), 1, f"B4's refused open was not made once: {refused}")
+                        self.assertIn(refused[0], identity,
+                                      f"B4's scan did not identify the process it opened: {identity}")
+                        self.assertIn(refused[0], unread,
+                                      "B4 did not read the refused process's /proc/<pid>/stat after the refusal")
+                    self.assertTrue(lifeline.runs(), "the namespace B4 could not observe had ended by itself: "
+                                                     "nothing here shows that B4's failure was needed")
+                finally:  # the namespace, left running by its killed launcher: ended through its lifeline alone
+                    with mock.patch.object(os, "kill", refused_call("os.kill")), \
+                            mock.patch.object(os, "killpg", refused_call("os.killpg")), \
+                            mock.patch.object(os, "pidfd_open", refused_call("os.pidfd_open")), \
+                            mock.patch.object(signal, "pidfd_send_signal", refused_call("signal.pidfd_send_signal")):
+                        left = lifeline.end(10)
+                self.assertEqual(calls, [], "B4b's teardown named a process by its pid, or asked for a pidfd")
+                self.assertEqual(left, [], "a process of the namespace B4b made outlived its teardown")
 
-    def b4b_end(self, pid: int, start: str) -> bool:
-        """Whether process PID still ran as the process B4's scan identified (its start time START, not a zombie); if it
-        did, it is killed (through its pidfd, or, where this runner's pidfd_open is refused, by its pid right after the
-        same check: it is the namespace's pid 1, which sleeps until killed) and shown gone within 10 s."""
-        def now() -> list[str] | None:
-            try:
-                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            except (FileNotFoundError, ProcessLookupError):
-                return None
-
-        def same(fields: list[str] | None) -> bool:
-            return fields is not None and fields[0] != "Z" and fields[19] == start
-
-        try:
-            fd = os.pidfd_open(pid)
-        except ProcessLookupError:
-            return False
-        except OSError:
-            fd = None
-        try:
-            if not same(now()):
-                return False
-            if fd is not None:
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-            else:
-                os.kill(pid, signal.SIGKILL)
-        finally:
-            if fd is not None:
-                os.close(fd)
-        deadline = time.monotonic() + 10
-        while same(now()):
-            if time.monotonic() > deadline:
-                self.fail(f"the namespace's pid 1 ({pid}) left running here outlived its SIGKILL")
-            time.sleep(0.05)
-        return True
+    def end_lifeline(self, lifeline: Lifeline) -> None:
+        """A namespace's Lifeline ended (its pid 1's pipe closed), and every process of it shown ended within 10 s."""
+        left = lifeline.end(10)
+        if left:
+            self.fail(f"{' and '.join(left)} outlived the namespace's lifeline by 10 s")
 
     def b4_namespace_ends(self, prefix: tuple[str, ...], pidfd_open=None, read_stat=None,
-                          seen: dict | None = None) -> None:
+                          seen: dict | None = None, lifeline: Lifeline | None = None) -> None:
         """B4's run: a namespace made with PREFIX, whose pid 1 starts a descendant and hangs, as a stuck case would; its
         launcher is killed, and the namespace must end with it. PIDFD_OPEN and READ_STAT (os.pidfd_open, and a read of
         /proc/<pid>/stat) are this test's calls, given here by B4b; SEEN, if given, receives what the scan identified
-        (pid: start time)."""
+        (pid: start time). The namespace is owned from before its launch by a Lifeline: LIFELINE, B4b's, which B4b
+        ends itself, or else one of this run's own, ended last here, every process of the namespace shown ended then
+        (by the pipes they held, not by a pid), or the test fails."""
         import contextlib
         import select
         import host_execution as he
         pidfd_open = pidfd_open or os.pidfd_open
         read_stat = read_stat or (lambda pid: Path(f"/proc/{pid}/stat").read_text())
         identity: dict[int, str] = seen if seen is not None else {}  # each process the scan identified: its start time
-        # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would
-        code = "import subprocess, time\nsubprocess.Popen(['sleep', '300'])\nprint('ready', flush=True)\ntime.sleep(300)\n"
+        # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would: until its lifeline ends
+        # (its pipe's end of file: the runner's write end closed, by the runner or by the kernel as the runner ends)
+        code = ("import os, subprocess, sys\n"
+                "life, init, every = (int(fd) for fd in sys.argv[1:4])\n"
+                "subprocess.Popen(['sleep', '300'], pass_fds=[every])\n"
+                "print('ready', flush=True)\n"
+                "os.read(life, 1)\n")
 
         class Refused(Exception):
             """A pidfd call of this test's, on the namespace's own processes, refused here: (why, the pid it named)."""
@@ -6911,9 +6977,15 @@ class GroupIdReuse(unittest.TestCase):
         held: list[int] = []  # pidfds: the namespace's pid 1, then its descendant
         # Every cleanup step is an ExitStack callback, registered as soon as its resource exists; the steps run in
         # reverse order, each one even if a step after it raised, and every error raised stays visible (chained):
-        # each pidfd is signalled, then closed; then the launcher is killed, waited for (bounded) and its pipe closed.
+        # each pidfd is signalled, then closed; then the launcher is killed, waited for (bounded) and its pipe closed;
+        # last, the namespace's own lifeline ends, here where it is this run's own
         with contextlib.ExitStack() as cleanup:
-            launcher = subprocess.Popen([*prefix, sys.executable, "-c", code], stdout=subprocess.PIPE)
+            if lifeline is None:
+                lifeline = Lifeline()
+                cleanup.callback(self.end_lifeline, lifeline)
+            launcher = subprocess.Popen([*prefix, sys.executable, "-c", code, *map(str, lifeline.given)],
+                                        stdout=subprocess.PIPE, pass_fds=lifeline.given)
+            lifeline.launched()
             cleanup.callback(launcher.stdout.close)
             cleanup.callback(launcher.wait, timeout=30)
             cleanup.callback(end_launcher, launcher)
