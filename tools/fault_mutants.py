@@ -4170,7 +4170,7 @@ def _audit_sync(real, how: str):
             return real(self, *args, **kwargs)
         me = threading.get_ident()
         outer, token = _SYNC.get(me), os.urandom(6).hex()
-        _SYNC[me] = (token, how)
+        slot = _SYNC[me] = [token, how, None]  # the file the call opened, by fstat of that open file (F4)
         try:
             out = real(self, *args, **kwargs)
         finally:
@@ -4182,12 +4182,34 @@ def _audit_sync(real, how: str):
         if path.endswith(".py"):
             _AUDIT["busy"].add(me)  # its own read of the file: no event
             try:
+                st = os.stat(path)
+                same = slot[2] is not None and [st.st_dev, st.st_ino] == slot[2]  # the path still names that file
                 _audit_record({"event": "written", "resolved": path, "write": token, "sync": how,
-                               "sha": _file_sha(path)})
+                               "sha": _file_sha(path), "file_id": slot[2] if same else None,
+                               "nlink": st.st_nlink})  # its other names, if any, at completion (GPT on ebcdba2, F4)
+            except OSError:
+                pass
             finally:
                 _AUDIT["busy"].discard(me)
         return out
     return write
+
+
+def _audit_sync_open(real):
+    """pathlib.Path.open as the hook installs it: inside a synchronous write (SYNC_WRITES), the identity (st_dev,
+    st_ino) of the file it opened, by fstat of the open file itself, bound to that write's token: the object the
+    bytes went to, whatever name reached it (GPT on ebcdba2, F4). Elsewhere, the open as it is."""
+    def open_(self, *args, **kwargs):
+        f = real(self, *args, **kwargs)
+        slot = _SYNC.get(threading.get_ident()) if _AUDIT else None
+        if slot is not None and slot[2] is None:
+            try:
+                st = os.fstat(f.fileno())
+                slot[2] = [st.st_dev, st.st_ino]
+            except (OSError, AttributeError, ValueError):
+                pass
+        return f
+    return open_
 
 
 def _entry_values(frame) -> list:
@@ -4507,8 +4529,10 @@ def _audit_event(event, args):
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
                 sync = _SYNC.get(threading.get_ident())
+                if rec["resolved"].endswith(".py"):  # the file its path names as it opens, if any (F4)
+                    rec["file_id"] = _file_id(rec["resolved"])
                 if rec["resolved"].endswith(".py") and sync is not None and event == "open":  # inside a synchronous
-                    rec["write"], rec["sync"] = sync  # write: its call's token; completed at its return (F3)
+                    rec["write"], rec["sync"] = sync[0], sync[1]  # write: its call's token; completed at its return
                 elif rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
                     rec["write"] = os.urandom(6).hex()  # bound to this write: its token (GPT on c53d5cc, F3)
                     _WRITTEN.setdefault(id(at_frame), set()).add((rec["resolved"], rec["write"]))
@@ -4685,7 +4709,8 @@ def _audit_reaped(real):
     return reaped
 
 
-_AUDIT_WRAPPERS = {_audit_execute_child.__code__, _audit_sync(None, "").__code__}  # the hook's own frames
+_AUDIT_WRAPPERS = {_audit_execute_child.__code__, _audit_sync(None, "").__code__,
+                   _audit_sync_open(None).__code__}  # the hook's own frames
 
 
 def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None = None):
@@ -4720,6 +4745,7 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     import pathlib
     for name in SYNC_WRITES:  # the synchronous writes: their completion is their own (GPT on dd618a0, F3)
         setattr(pathlib.Path, name, _audit_sync(getattr(pathlib.Path, name), "Path." + name))
+    pathlib.Path.open = _audit_sync_open(pathlib.Path.open)  # their file, by identity (GPT on ebcdba2, F4)
     sys.addaudithook(_audit_hook)
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
@@ -4975,6 +5001,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         if r.get("kind") == "write" and r.get("resolved"):
             writes.setdefault(r["resolved"], []).append(r)
     launches = {(s.get("proc"), s.get("spawn")): s for s in spawns.values() if s.get("ok")}
+    by_file: dict[tuple, list] = {}  # a file's identity: the writes that reached it, by any name (GPT on ebcdba2, F4)
+    for found in writes.values():
+        for x in found:
+            done = written.get((x.get("proc"), x.get("write"))) if x.get("write") else None
+            for ident in {tuple(i) for i in (x.get("file_id"), (done or {}).get("file_id")) if i}:
+                by_file.setdefault(ident, []).append(x)
 
     def launch_of(h: dict) -> tuple:
         """(the spawn record of the launch that started the process whose startup record h is, "direct" or
@@ -5081,14 +5113,18 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if (done is not None and done.get("resolved") == os.path.realpath(path)  # completion, never another
                     and w.get("sync") and done.get("sync") == w.get("sync")  # writer's digest, at the return of a
                     and w["t"] <= done.get("t", -1) < r["t"] and done.get("sha") == ran  # synchronous write (F3)
+                    and done.get("file_id") is not None and done.get("nlink") == 1  # one verified file, one
+                    and w.get("file_id") in (None, done["file_id"])  # name, at completion (GPT on ebcdba2, F4)
                     and not overlapping(w, done, os.path.realpath(path))):
                 return True
         return False
 
     def overlapping(w: dict, done: dict, path: str) -> bool:
-        """Another write of path whose interval meets w's (its open to its completion): opened no later than w's
-        completion, and not completed, synchronously, before w's open (GPT on dd618a0, F3)."""
-        for x in writes.get(path, []):
+        """Another write of path, or of the file w wrote by any name (its identity, from the open file: GPT on
+        ebcdba2, F4), whose interval meets w's (its open to its completion): opened no later than w's completion,
+        and not completed, synchronously, before w's open (GPT on dd618a0, F3)."""
+        same = by_file.get(tuple(done["file_id"]), []) if done.get("file_id") else []
+        for x in writes.get(path, []) + [x for x in same if x.get("resolved") != path]:
             if x is w or x.get("t") is None or x["t"] > done["t"]:
                 continue
             end = written.get((x.get("proc"), x.get("write"))) if x.get("write") and x.get("sync") else None

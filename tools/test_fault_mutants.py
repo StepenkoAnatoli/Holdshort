@@ -6384,7 +6384,7 @@ class Matcher(unittest.TestCase):
                  "resolved": copy, "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, "t": 1,
                  "write": "w1", "sync": "Path.write_text"}  # a synchronous write (GPT on dd618a0, F3)
         left = {"event": "written", "resolved": copy, "sha": sha[edited], "pid": 100, "proc": "p", "case": case,
-                "t": 1.5, "write": "w1", "sync": "Path.write_text"}
+                "t": 1.5, "write": "w1", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
             (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("CHANGED = 2\n", encoding="utf-8")
@@ -6421,7 +6421,8 @@ class Matcher(unittest.TestCase):
                   "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "sync": "Path.write_text"}
         b_open = dict(opened, case=b, t=10, write="wb")
         a_open = dict(opened, case=a, t=20, write="wa")
-        done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "sync": "Path.write_text"}
+        done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "sync": "Path.write_text",
+                "file_id": [5, 55], "nlink": 1}
         b_done = dict(done, case=b, t=21, write="wb")
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
@@ -6455,7 +6456,7 @@ class Matcher(unittest.TestCase):
                   "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "case": case, "t": 20,
                   "write": "wa", "sync": "Path.write_text"}
         a_done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "case": case, "t": 21,
-                  "write": "wa", "sync": "Path.write_text"}
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
         b_open = dict(a_open, t=5, write="wb")
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
@@ -6779,6 +6780,61 @@ class Matcher(unittest.TestCase):
         got = self.problems(preds, [wrote, dict(w["launch"], program="/usr/bin/python3-fixture"),
                                     *[r for k, r in w.items() if k != "launch"]])
         self.assertTrue(any("a program in a directory the run writes" in p for p in got), got)
+
+    def test_r41_f4_overlapping_writes_are_grouped_by_the_files_identity(self):
+        """GPT on ebcdba2, F4: two judged synchronous writes reaching one file by two names (a hard link), their
+        intervals overlapping, then the child runs the edited copy: the attribution is refused. Refused too: the
+        file with a second name at completion (st_nlink 2), and a completion whose file identity is unverified.
+        Control: the other name's write completed before the edit opened, one name at completion. The real hook
+        records the identity of the file the call opened and its link count at completion."""
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy, alias = "/elsewhere/copy/hosts/grok/brief_route.py", "/elsewhere/alias.py"
+        x = "EDITED = 1\n"
+        sha = hashlib.sha256(x.encode()).hexdigest()
+        case = w["launch"]["case"]
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=x, t=22)
+        a_open = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "case": case, "t": 20,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55]}
+        a_done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "case": case, "t": 21,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
+        b_open = dict(a_open, path=alias, resolved=alias, t=19.5, write="wb")
+        b_done = dict(a_done, resolved=alias, t=20.5, write="wb", sha="b")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
+
+            def flagged(*records):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                return any(copy in p for p in got)
+            self.assertTrue(flagged(b_open, a_open, b_done, a_done))  # one file by two names, overlapping
+            self.assertFalse(flagged(b_open, a_open, dict(b_done, t=19.8), a_done))  # control: B done before A
+            self.assertTrue(flagged(a_open, dict(a_done, nlink=2)))  # a second name at completion
+            self.assertTrue(flagged(a_open, dict(a_done, file_id=None)))  # its file unverified
+        with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("from pathlib import Path\\n"
+                             "Path({td!r}, 'one.py').write_text('A = 1\\\\n')\\n"
+                             "import os\\n"
+                             "os.link({td!r} + '/one.py', {td!r} + '/two.py')\\n"
+                             "Path({td!r}, 'one.py').write_text('B = 1\\\\n')\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            done = [r for r in records if r.get("event") == "written"]
+            st = os.stat(Path(td, "one.py"))
+            self.assertEqual([(r["file_id"], r["nlink"]) for r in done],
+                             [([st.st_dev, st.st_ino], 1), ([st.st_dev, st.st_ino], 2)], done)
 
     def test_r41_a_child_writes_its_starting_record_before_any_import(self):
         """#187's trial merge of ebcdba2 (the coordinator): a keeper's child killed 0.1 s after its start showed no
