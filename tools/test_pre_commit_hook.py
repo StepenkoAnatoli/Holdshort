@@ -702,10 +702,10 @@ class OperationsInProgress(HookCase):
     @staticmethod
     def _sequence_editor(s: "Scratch") -> str:
         """A command for GIT_SEQUENCE_EDITOR and GIT_EDITOR: `<cmd> <mode>`. Mode `msg` adds "-reworded" to a
-        message's first line; the others change the rebase's todo list."""
+        message's first line; the others change the rebase's todo list (`merge` drops a merge step's `-C <commit>`)."""
         edit = s.root / "edit.py"
         edit.write_text(
-            "import sys\n"
+            "import re, sys\n"
             "path = sys.argv[2]\n"
             "text = open(path, encoding='utf-8').read()\n"
             "mode = sys.argv[1]\n"
@@ -715,10 +715,15 @@ class OperationsInProgress(HookCase):
             "    text = text.replace('pick', 'reword', 1)\n"
             "elif mode == 'merge-c':\n"
             "    text = text.replace('merge -C', 'merge -c', 1)\n"
+            "elif mode == 'merge':\n"
+            "    text = re.sub(r'^merge -C \\S+ ', 'merge ', text, count=1, flags=re.M)\n"
             "elif mode == 'msg':\n"
             "    first, _, rest = text.partition('\\n')\n"
             "    text = first + '-reworded\\n' + rest\n"
-            "open(path, 'w', encoding='utf-8', newline='').write(text)\n", encoding="utf-8")
+            "open(path, 'w', encoding='utf-8', newline='').write(text)\n"
+            "if mode != 'msg':\n"
+            "    open(__file__[:-len('edit.py')] + 'todo-seen', 'w', encoding='utf-8').write(text)\n",
+            encoding="utf-8")
         return f'"{Path(sys.executable).as_posix()}" "{edit.as_posix()}"'
 
     def test_rebase_continue_runs_no_hook_for_the_step_it_resumes(self):
@@ -798,8 +803,10 @@ class OperationsInProgress(HookCase):
 
     def test_a_rebase_merges_step_that_writes_its_message_is_gated(self):
         # Break test of 0387eb7 (its reviewer's H3): with --rebase-merges, git runs pre-commit for a `merge -c` step
-        # (and a `merge` without -C), as an amend of the merge commit the step has made, and none for `merge -C`.
-        for form in ("merge -c", "merge -C"):
+        # and a `merge` without -C, as an amend of the merge commit the step has made, and none for `merge -C`. A
+        # merge step the hook refused is kept, with its message, by the `git rebase --continue` that follows, which
+        # runs no hook for it (GPT review of 08f6ac5, R25-F2: the bare `merge` and the --continue were not tested).
+        for form in ("merge -c", "merge", "merge -C"):
             for gate in ("pass", "fail"):
                 with self.subTest(step=form, gate=gate):
                     s = self.scratch()
@@ -811,7 +818,7 @@ class OperationsInProgress(HookCase):
                     s.git("checkout", "-q", "main")
                     s.git("merge", "-q", "--no-ff", "--no-edit", "--no-verify", "side")
                     onto = s.out("rev-parse", "HEAD~1")
-                    todo = "merge-c" if form == "merge -c" else "msg-none"
+                    todo = {"merge -c": "merge-c", "merge": "merge", "merge -C": "msg-none"}[form]
                     env = dict(s.env, GIT_SEQUENCE_EDITOR=f"{run} {todo}", GIT_EDITOR=f"{run} msg")
                     s.add_dirt("untracked")
                     s.set_gate(gate)
@@ -819,6 +826,9 @@ class OperationsInProgress(HookCase):
                         s.record.unlink()
                     done = subprocess.run(["git", "rebase", "-i", "-r", "--force-rebase", "HEAD~1"], cwd=s.repo,
                                           env=env, capture_output=True, text=True, timeout=300)
+                    if form == "merge":
+                        self.assertIn("merge side", s.root.joinpath("todo-seen").read_text(encoding="utf-8"),
+                                      "precondition: the step is a bare merge")
                     if form == "merge -C":
                         self.assertFalse(s.record.exists(), "no hook runs for a merge that keeps its message")
                         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -838,6 +848,15 @@ class OperationsInProgress(HookCase):
                             self.assertNotEqual(done.returncode, 0, "a failing gate must stop the rebase")
                             self.assertIn("rebase-merge", s.state(), "the rebase stops there, its state kept")
                             self.assertEqual(s.out("rev-parse", "HEAD"), merged, "HEAD is the merge the step made")
+                            message = s.out("log", "-1", "--format=%s")
+                            s.record.unlink()
+                            resumed = subprocess.run(["git", "rebase", "--continue"], cwd=s.repo, env=env,
+                                                     capture_output=True, text=True, timeout=300)
+                            self.assertFalse(s.record.exists(), "git runs no hook for the step --continue resumes")
+                            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+                            self.assertNotIn("rebase-merge", s.state(), "the rebase is finished")
+                            self.assertEqual(s.out("rev-parse", "HEAD"), merged, "kept as it was, its message too")
+                            self.assertEqual(s.out("log", "-1", "--format=%s"), message)
                     self.assert_dirt_untouched(s, "untracked")
                     self.assert_no_leftovers(s)
 
