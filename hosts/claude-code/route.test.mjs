@@ -10975,3 +10975,28 @@ test('GPT review of #193, round 40 (R40-3): a profile named like an Object.proto
     assert.equal(d['review-candidates'][name], null, name);
   }
 });
+
+// GPT review of #193, round 40 (test note): the H1c test names a category like a member of Object.prototype; a profile so
+// named is the other key of learn()'s counts, and dispatch and outcome name it too. Through the CLI, as H1c
+test('GPT review of #193, round 40: a profile named like an Object.prototype member is decided, dispatched, closed and counted under its own name', () => {
+  for (const name of ['constructor', 'toString', '__proto__']) {
+    const policy = policyWith((p) => { p.profiles = [...p.profiles, { ...p.profiles.find((x) => x.id === 'cc-opus-high'), id: name }]; });
+    const t = tmp();
+    const d = cli(['decide', writeJson(req({ taskId: 'r40-p', category: 'fix', candidates: [name] })), '--trace', t, '--policy', policy]);
+    assert.equal(d.code, 0, `${name}: decide: ${d.stderr}`);
+    const file = JSON.parse(readFileSync(join(t, 'decisions', 'r40-p-1.json'), 'utf8'));
+    assert.equal(file.decision.profile, name, name);
+    assert.ok(Object.hasOwn(file.decision.candidates, name), name);
+    const ds = cli(['dispatch', 'r40-p', name, '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW, '--policy', policy]);
+    assert.equal(ds.code, 0, `${name}: dispatch: ${ds.stderr}`);
+    const o = cli(['outcome', writeJson(outcome({ 'task-id': 'r40-p', outcome: 'accepted', 'original-brief-fingerprint': file['brief-fingerprint'], 'owner-profile': name })), '--trace', t, '--now', NOW, '--policy', policy]);
+    assert.equal(o.code, 0, `${name}: outcome: ${o.stderr}`);
+    const r = cli(['rate', '--trace', t, '--now', NOW, '--policy', policy]);
+    assert.equal(r.code, 0, `${name}: rate: ${r.stderr}`);
+    const stats = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).stats;
+    assert.deepEqual(Object.keys(stats), [name], `${name}: ${JSON.stringify(stats)}`);
+    assert.equal(stats[name].fix.accepted, 1, name);
+    const d2 = cli(['decide', writeJson(req({ taskId: 'r40-p-next', category: 'fix', candidates: [name] })), '--trace', t, '--policy', policy]);
+    assert.equal(d2.code, 0, `${name}: a later decide on the trace: ${d2.stderr}`);
+  }
+});
