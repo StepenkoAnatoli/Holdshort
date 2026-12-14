@@ -1051,13 +1051,33 @@ class AppDbSecrets(unittest.TestCase):
                 def __getattr__(self, name):
                     return getattr(self._entry, name)
 
-            @contextlib.contextmanager
+            class Listing:
+                """os.scandir()'s iterator, counted: a context manager and an iterator, as the real one is (Path.walk()
+                on Python 3.12, which Path.rglob() calls on Windows, iterates it as well as entering it)."""
+                def __init__(self, entries):
+                    self._entries = entries
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self._entries.close()
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    entry = next(self._entries)
+                    return entry if windows else Entry(entry)
+
+                def close(self):
+                    self._entries.close()
+
             def counted_scandir(path):
                 listings["machine"] += 1
                 if listings["machine"] > limit:
                     raise AssertionError(f"the machine's walk did not stop: {limit} listings")
-                with real_scandir(path) as entries:
-                    yield entries if windows else (Entry(e) for e in entries)
+                return Listing(real_scandir(path))
 
             def counted_listing(location, checkout, tree):
                 listings["commit"] += 1
