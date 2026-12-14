@@ -11373,3 +11373,55 @@ test('GPT review of #193, round 43 (R43-4): two decision files at one task\'s le
     `two hand files, fix and review: 4 decision files ${refused('hand-r434h-2.json', 'hand-r434h.json', 'r434h', 'without a ledger seq (hand-walked)', 'fix, no tier', 'review, no tier')}; decide 4`
   ]);
 });
+
+// GPT review of #193, round 44 (R44-1): validateUsageWindows admitted any finite coefficient above 0, and a finite coefficient
+// can still give a headroom, (stop-at - lead-reserve - utilization) / coefficient, that is not finite: 1e-310 gave Infinity
+// and 1e-305 overflowed round4, and the decision file wrote either as null. usage.jsonl's utilization was read as any
+// number, so 1e309 there (JSON's Infinity) did the same. Each is refused where it is read now; a coefficient above 1e6 (one
+// token using more than the whole window) is refused too, and the headroom is checked again where it is computed, for a
+// policy given to computeDecision as an object
+test('GPT review of #193, round 44 (R44-1): a coefficient or a recorded utilization that makes the usage headroom not a finite number is refused, never written as null', () => {
+  const read = [];
+  const headroomOf = (trace, taskId) => JSON.parse(readFileSync(join(trace, 'decisions', `${taskId}-1.json`), 'utf8')).decision.usage.windows.five_hour['headroom-mtok'];
+  for (const c of [1e-310, 1e-305, 1e-300, 1e6, 1e7]) {
+    const path = policyWithUsage((u) => { u.windows.five_hour['utilization-per-mtok'] = c; });
+    try {
+      loadPolicy(path);
+    } catch (e) {
+      read.push(`${c}: ${e.code} ${e.message}`);
+      continue;
+    }
+    const trace = tmp();
+    usageCli(trace, rateLimitInfo(NOW), NOW, path);
+    const d = decideOn(req({ taskId: 'r441' }), trace, path);
+    const h = headroomOf(trace, 'r441');
+    read.push(`${c}: loads; ${d.decision.route}, five_hour headroom-mtok ${h === null ? 'null' : h > 6.4e299 ? 'about 6.5e299' : h}`);
+  }
+  // usage.jsonl as a hand edit or a damaged copy may hold it: the utilization is not a number in [0, 1]
+  for (const u of ['1e309', '1.5', '-0.1']) {
+    const trace = tmp();
+    writeFileSync(join(trace, 'usage.jsonl'), `{"ts":"${NOW}","windows":{"five_hour":{"utilization":${u},"resets-at":"${FIVE_RESET}"},"seven_day":{"utilization":0.05,"resets-at":"${SEVEN_RESET}"}},"source":"rate_limit_event","note":null}\n`);
+    const r = cli(['decide', writeJson(req({ taskId: 'r441u' })), '--trace', trace, '--policy', USAGE_POLICY_PATH]);
+    read.push(`usage.jsonl utilization ${u}: exit ${r.code} ${r.code === 0 ? `headroom-mtok ${JSON.stringify(headroomOf(trace, 'r441u'))}` : (r.stderr || r.stdout).split('\n')[0].replace(trace, '<trace>')}`);
+  }
+  // a policy object computeDecision is given as it is, not loaded: the headroom is checked where it is computed
+  const policy = loadPolicy(USAGE_POLICY_PATH);
+  policy['usage-windows'].windows.five_hour['utilization-per-mtok'] = 1e-310;
+  const readings = [{ ts: NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': FIVE_RESET }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }];
+  try {
+    const h = computeDecision(req({ taskId: 'r441c' }), policy, [], {}, { readings }).usage.windows.five_hour['headroom-mtok'];
+    read.push(`computeDecision with 1e-310: headroom-mtok ${h}`);
+  } catch (e) {
+    read.push(`computeDecision with 1e-310: ${e.code} ${e.message}`);
+  }
+  const small = (c) => `${c}: 2 invalid policy: usage-windows.windows.five_hour.utilization-per-mtok ${c} is too small: the headroom it gives, (stop-at - lead-reserve - utilization) / ${c} Mtok, is not a finite number at 4 decimals (JSON writes Infinity as null)`;
+  const notReading = (u) => `usage.jsonl utilization ${u}: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (<trace>/usage.jsonl)`;
+  assert.deepEqual(read, [
+    small(1e-310), small(1e-305),
+    '1e-300: loads; delegate, five_hour headroom-mtok about 6.5e299',
+    '1000000: loads; blocked, five_hour headroom-mtok 0',
+    '10000000: 2 invalid policy: usage-windows.windows.five_hour.utilization-per-mtok 10000000 is more than 1e6: it says one token uses more than the whole window, which no pair of readings can show',
+    notReading('1e309'), notReading('1.5'), notReading('-0.1'),
+    'computeDecision with 1e-310: 2 usage window five_hour: the headroom (0.9 - 0.05 - 0.2) / 1e-310 - 0 / 1e6 Mtok is not a finite number at 4 decimals; it is not written (JSON writes Infinity as null)'
+  ]);
+});

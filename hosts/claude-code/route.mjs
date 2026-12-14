@@ -716,6 +716,15 @@ function validateUsageWindows(u, fail) {
     if (!(isNum(w['stop-at']) && w['stop-at'] > 0 && w['stop-at'] <= 1)) fail(`${at}.stop-at must be in (0, 1]`);
     if (!(isNum(w['lead-reserve']) && w['lead-reserve'] >= 0 && w['lead-reserve'] < w['stop-at'])) fail(`${at}.lead-reserve must be in [0, stop-at) (lead-reserve ${w['lead-reserve']}, stop-at ${w['stop-at']})`);
     if (!(isNum(w['utilization-per-mtok']) && w['utilization-per-mtok'] > 0)) fail(`${at}.utilization-per-mtok must be a finite number > 0 (a window with no coefficient cannot be projected; declare one with its basis)`);
+    // the numbers derived from it are finite too (GPT review of #193, round 44: R44-1). The headroom, (stop-at - lead-reserve
+    // - utilization) / coefficient, is at most 1 / coefficient either way for a utilization in [0, 1]: a coefficient so
+    // small that this is not a finite number at 4 decimals (1e-310 gave Infinity, 1e-305 overflowed the rounding) was
+    // written to the decision as null. Above 1e6 a coefficient says one token uses more than the whole window, which no
+    // pair of readings can show (an observed coefficient is a utilization change of at most 1 over at least one token); it
+    // is refused too, which keeps the projection, utilization + Mtok x coefficient, finite for any total under 1e302 Mtok
+    const c = w['utilization-per-mtok'];
+    if (!Number.isFinite(round4(1 / c))) fail(`${at}.utilization-per-mtok ${c} is too small: the headroom it gives, (stop-at - lead-reserve - utilization) / ${c} Mtok, is not a finite number at 4 decimals (JSON writes Infinity as null)`);
+    if (c > 1e6) fail(`${at}.utilization-per-mtok ${c} is more than 1e6: it says one token uses more than the whole window, which no pair of readings can show`);
     if (w['ratified-at'] !== undefined && w['ratified-at'] !== null && isoMs(w['ratified-at']) === null) fail(`${at}.ratified-at must be ISO-8601 when present (the time the current coefficient was ratified; rate considers only observations after it)`);
   }
 }
@@ -2010,8 +2019,10 @@ function usageAt(traceDir, keep = false) {
     let rec;
     try { rec = JSON.parse(line); } catch { throw new RouterError(4, `usage.jsonl line ${i + 1} is unparseable; refusing to read or append (${path})`); }
     if (nestsDeeper(rec, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `usage.jsonl line ${i + 1} ${nestedMore(MAX_TRACE_JSON_DEPTH)}; refusing to read or append (${path})`);
+    // a utilization as recordUsage writes it, a finite number in [0, 1]: JSON reads 1e309 as Infinity, and the headroom
+    // derived from it was written as null (R44-1)
     const ok = rec && isoMs(rec.ts) !== null && rec.windows && typeof rec.windows === 'object'
-      && Object.values(rec.windows).every((w) => w && typeof w.utilization === 'number' && isoMs(w['resets-at']) !== null);
+      && Object.values(rec.windows).every((w) => w && Number.isFinite(w.utilization) && w.utilization >= 0 && w.utilization <= 1 && isoMs(w['resets-at']) !== null);
     if (!ok) throw new RouterError(4, `usage.jsonl line ${i + 1} is not a usage reading; refusing to read or append (${path})`);
     return rec;
   });
@@ -2081,7 +2092,13 @@ function latestReading(readings, nowMs) {
 }
 
 const usageLimit = (w) => w['stop-at'] - w['lead-reserve'];
-const headroomMtok = (w, u, since = 0) => round4((usageLimit(w) - u) / w['utilization-per-mtok'] - since / 1e6);
+// checked before it is written (R44-1): the policy's coefficients and the readings are checked where they are read, but a
+// policy given to computeDecision as an object is not loaded, and JSON writes a non-finite headroom as null
+function headroomMtok(name, w, u, since = 0) {
+  const h = round4((usageLimit(w) - u) / w['utilization-per-mtok'] - since / 1e6);
+  if (!Number.isFinite(h)) throw invalid(`usage window ${name}: the headroom (${w['stop-at']} - ${w['lead-reserve']} - ${u}) / ${w['utilization-per-mtok']} - ${since} / 1e6 Mtok is not a finite number at 4 decimals; it is not written (JSON writes Infinity as null)`);
+  return h;
+}
 
 // the tokens committed and not in the reading (SW-2, SW-7): every dispatch, of any task, recorded at or before `now`
 // that the reading cannot hold in full. That is (a) a dispatch recorded after the reading's ts, finished or not, and
@@ -2151,7 +2168,7 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   for (const [name, w] of Object.entries(cfg.windows)) {
     const r = ownValue(reading.windows, name);
     if (!r) continue;
-    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(ownValue(chosenProjected, name)) : null, 'headroom-mtok': headroomMtok(w, r.utilization, since.tokens) });
+    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(ownValue(chosenProjected, name)) : null, 'headroom-mtok': headroomMtok(name, w, r.utilization, since.tokens) });
   }
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown ? null : since.tokens, windows };
 }
@@ -2177,7 +2194,7 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     const x = ownValue(r.windows, name);
     if (!x) { lines.push(`  ${name}: not in the reading; ${USAGE_REFRESH}`); continue; }
     if (!(nowMs < isoMs(x['resets-at']))) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}: reset since the reading; ${USAGE_REFRESH}`); continue; }
-    lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom ${headroomMtok(w, x.utilization, since.tokens)} Mtok ((${w['stop-at']} - ${w['lead-reserve']} - ${x.utilization}) / ${w['utilization-per-mtok']}${minus})`);
+    lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom ${headroomMtok(name, w, x.utilization, since.tokens)} Mtok ((${w['stop-at']} - ${w['lead-reserve']} - ${x.utilization}) / ${w['utilization-per-mtok']}${minus})`);
   }
   return { reading: r, text: `${lines.join('\n')}\n` };
 }

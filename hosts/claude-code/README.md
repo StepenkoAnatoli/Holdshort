@@ -100,7 +100,7 @@ also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
-a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`; a line of either, a decision
+a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`, or a line of it that is not a reading as `usage` writes one, a utilization outside [0, 1] included; a line of either, a decision
 file or a calibration run's `observations.json` that nests objects and arrays more than 128 deep (`MAX_TRACE_JSON_DEPTH`, which
 leaves room for an input 64 deep that `route.mjs` wrote into it; an Outcome a policy's typed reference names that is nested that
 deeply makes the policy invalid, exit 2, instead); either file
@@ -2038,7 +2038,9 @@ coarse observations:
 The first observation divides by recorded sub-agent tokens only, while the lead's own unrecorded tokens moved the
 window too, so it overstates the coefficient, which is the safe direction. The second fixes only the ratio between
 the windows. A coefficient must be a finite number > 0: unknown is not allowed, because a window with no coefficient
-cannot be projected.
+cannot be projected. It must also keep the headroom (below) a finite number at 4 decimals, which `1 / coefficient`
+bounds, so a coefficient below about `5.6e-305` is refused, and be at most `1e6`: a larger one says one token uses
+more than the whole window, which no pair of readings can show.
 
 **Learning the coefficients.** `rate` pairs consecutive readings. For each pair with no reset of the window between
 them (same `resets-at`, not passed by the later reading), it computes
