@@ -620,6 +620,7 @@
       "observed": [],
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
+        "inexact-tokens": 0,
         "negative-delta": 0,
         "reset": 14,
         "spanning": 10,
@@ -642,6 +643,7 @@
       ],
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
+        "inexact-tokens": 0,
         "negative-delta": 0,
         "reset": 7,
         "spanning": 11,

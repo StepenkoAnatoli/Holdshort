@@ -83,7 +83,7 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    task's next request would refuse it as its previous result, and a typed reference reads it the same way. The adapter adds `actual-spend-basis: "estimate-only"` to the
    stored copy when the Outcome has none or a `null` one (Holdshort Item 4). A supplied `"estimate-only"` is kept, and
    any other basis is refused (exit 2), because upstream `conform_spec.py` refuses it. Put the unit's total tokens in the additive
-   `evidence.actual-tokens` (an integer, or `null` when unknown). The outcome record carries it as `tokens`, and
+   `evidence.actual-tokens` (an integer from 0 to 2^53 - 1, the largest a double holds exactly, or `null` when unknown). The outcome record carries it as `tokens`, and
    `rate` uses it to check the usage coefficients.
 6. **Re-route on failure.** Decide again with `previousResult` set to that Outcome. One same-profile repair is
    allowed per task. After that, the same profile is refused at Gate 4 and the decision falls to another
@@ -2047,7 +2047,8 @@ more than the whole window, which no pair of readings can show.
 them (same `resets-at`, not passed by the later reading), it computes
 `observed = (u2 - u1) / (T / 1e6)`, where `T` sums the `tokens` of the outcome records with `ts` in `(ts1, ts2]`
 (one outcome per dispatch). A pair is skipped and counted under `skipped` when any outcome in it has unknown tokens,
-when `T` = 0 (only unrecorded tokens moved the window), or when utilization fell under one `resets-at`
+when `T` is past 2^53 - 1 (`inexact-tokens`: each count is at most that, their sum need not be, and a double does not
+hold it exactly), when `T` = 0 (only unrecorded tokens moved the window), or when utilization fell under one `resets-at`
 (`negative-delta`: a rolling window shedding old usage, or a mistaken paste, says nothing about what the tokens
 cost). `qualification-stats.json` gets
 `usage: { <w>: { observed: [{ from, to, delta, tokens, coefficient }], max-observed, current, skipped } }`. `rate`

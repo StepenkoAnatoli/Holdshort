@@ -123,7 +123,9 @@ const round6 = (x) => Math.round(x * 1e6) / 1e6;
 const usd = (x) => `$${x.toFixed(2)}`;
 const isStr = (v) => typeof v === 'string' && v.length > 0;
 const isStrArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
-const isInt = (v, min = 0) => Number.isInteger(v) && v >= min;
+// a count: a safe integer, one a double holds exactly (GPT review of #193, round 44: R44-3). Number.isInteger also admits
+// 1e308, and two such actual-tokens summed to Infinity in rate's usage learning, which wrote the total as null
+const isInt = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
 // the project stop rules' state, from the request at decide and from the lead at dispatch (Gate 1)
 const isProjectStop = (ps) => Boolean(ps) && typeof ps === 'object' && !Array.isArray(ps)
   && ['redSuite', 'gateOff', 'researchGateFailing'].every((k) => typeof ps[k] === 'boolean');
@@ -785,7 +787,7 @@ export function validateOutcome(o) {
   // beside one (GPT review of #193, round 43: R43-2)
   if (!(ev['actual-spend'] === null || (Number.isFinite(ev['actual-spend']) && ev['actual-spend'] >= 0))) fail('evidence.actual-spend');
   // additive (spec-v2 §13): the tokens the unit actually used, for the usage-window learning in rate
-  if (!(ev['actual-tokens'] === undefined || ev['actual-tokens'] === null || isInt(ev['actual-tokens']))) fail('evidence.actual-tokens (an integer >= 0, or null = unknown)');
+  if (!(ev['actual-tokens'] === undefined || ev['actual-tokens'] === null || isInt(ev['actual-tokens']))) fail('evidence.actual-tokens (an integer from 0 to 2^53 - 1, or null = unknown)');
   // Holdshort Item 4: a basis other than "estimate-only" is a violation upstream (conform_spec.py); null = no basis
   if (!(ev['actual-spend-basis'] == null || ev['actual-spend-basis'] === ESTIMATE_ONLY)) fail(`evidence.actual-spend-basis must be "${ESTIMATE_ONLY}" when present (Holdshort Item 4)`);
   if (!isStrArray(ev['files-touched'])) fail('evidence.files-touched');
@@ -2156,6 +2158,9 @@ function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0,
     if (!(nowMs < isoMs(r['resets-at']))) return { reason: `usage window ${name} reset at ${r['resets-at']} after the reading; ${USAGE_REFRESH}` };
   }
   if (since.unknown) return { reason: unknownReason(reading, since.unknown) };
+  // each count is a safe integer, their sum need not be (R44-3): a total past 2^53 - 1 is not held exactly, so it is not
+  // projected, and a decision never records it as its usage-tokens
+  if (!Number.isSafeInteger(since.tokens + tokens)) return { reason: `usage tokens to project, ${tokens}${since.tokens ? ` with ${since.tokens} dispatched and not in the reading` : ''}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected` };
   const projected = {};
   let binding = null;
   for (const [name, w] of Object.entries(cfg.windows)) {
@@ -3019,6 +3024,11 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
   // the usage windows at dispatch time, against the token count the decision projected: a decision taken minutes
   // earlier can be stale by now, or the window can have filled since (the recheck below walks Gate 4 again too)
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
+  // a decision records its usage-tokens as a count, or none (decided with the feature off): any other value was skipped
+  // below, so the dispatch went without the usage recheck (R44-3, since a count is a safe integer now)
+  if (policy['usage-windows'] && dec['usage-tokens'] != null && !isInt(dec['usage-tokens'])) {
+    throw new RouterError(4, `decision seq ${dec.seq} of ${taskId} records usage-tokens ${JSON.stringify(dec['usage-tokens'])}, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck`);
+  }
   let usageFields = {};
   if (policy['usage-windows']) {
     // each dispatch records the tokens it commits, so later decisions and dispatches count it until a reading taken
@@ -3112,7 +3122,8 @@ function statusLocked(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_
 
 // observed coefficients: for consecutive readings with no reset of the window between them (same resets-at, not
 // passed by the later reading), (u2 - u1) / (T / 1e6) where T sums the outcome tokens recorded in (ts1, ts2] - one
-// outcome per dispatch, as the qualification streams count. Pairs with unknown tokens or T = 0 are skipped and counted.
+// outcome per dispatch, as the qualification streams count. Pairs with unknown tokens, T past 2^53 - 1 or T = 0 are skipped
+// and counted.
 // Proposals: upward at once when the max observed exceeds the current by more than 10 % (the conservative direction);
 // downward only when the last three observations are all below 90 % of the current, to the highest of the three.
 function usageLearning(cfg, readings, records) {
@@ -3127,7 +3138,7 @@ function usageLearning(cfg, readings, records) {
   const proposals = [];
   for (const [name, w] of Object.entries(cfg.windows)) {
     const observed = [];
-    const skipped = { reset: 0, spanning: 0, 'unknown-tokens': 0, 'zero-tokens': 0, 'negative-delta': 0 };
+    const skipped = { reset: 0, spanning: 0, 'unknown-tokens': 0, 'inexact-tokens': 0, 'zero-tokens': 0, 'negative-delta': 0 };
     for (let i = 1; i < readings.length; i += 1) {
       const a = readings[i - 1];
       const b = readings[i];
@@ -3138,6 +3149,9 @@ function usageLearning(cfg, readings, records) {
       const inside = outs.filter((o) => o.ms > isoMs(a.ts) && o.ms <= isoMs(b.ts));
       if (inside.some((o) => o.tokens === null)) { skipped['unknown-tokens'] += 1; continue; }
       const tokens = inside.reduce((sum, o) => sum + o.tokens, 0);
+      // each count is a safe integer, their sum need not be (R44-3): a total past 2^53 - 1 is not held exactly, so the pair
+      // is skipped and counted, never learnt from
+      if (!Number.isSafeInteger(tokens)) { skipped['inexact-tokens'] += 1; continue; }
       if (tokens === 0) { skipped['zero-tokens'] += 1; continue; }
       const delta = rb.utilization - ra.utilization;
       // utilization that fell under one resets-at (a rolling window shedding old usage, or a mistaken paste) says

@@ -5972,7 +5972,7 @@ test('outcome: evidence.actual-tokens is recorded as the additive field tokens (
   for (const bad of [-1, 1.5, '1000', true, {}]) {
     const out = cli(['outcome', writeJson(withTokens({ 'task-id': 'ot-5', outcome: 'accepted', 'original-brief-fingerprint': d.briefFingerprint }, bad)), '--trace', trace, '--now', NOW]);
     assert.equal(out.code, 2, `${JSON.stringify(bad)}: ${out.stdout}`);
-    assert.match(out.stderr, /invalid Outcome \(spec-v2 §10\.3\): evidence\.actual-tokens \(an integer >= 0, or null = unknown\)/);
+    assert.match(out.stderr, /invalid Outcome \(spec-v2 §10\.3\): evidence\.actual-tokens \(an integer from 0 to 2\^53 - 1, or null = unknown\)/);
   }
   assert.equal(readLedger(trace).filter((r) => r['task-id'] === 'ot-5' && r.kind === 'outcome').length, 0);
 });
@@ -6011,12 +6011,12 @@ test('rate: observed coefficients from consecutive readings and the outcome toke
     five_hour: {
       observed: [{ from: at(0), to: at(60), delta: 0.12, tokens: 400000, coefficient: 0.3 }],
       considered: 1, 'ratified-at': null,
-      'max-observed': 0.3, current: 0.24, skipped: { reset: 1, spanning: 0, 'unknown-tokens': 1, 'zero-tokens': 1, 'negative-delta': 0 }
+      'max-observed': 0.3, current: 0.24, skipped: { reset: 1, spanning: 0, 'unknown-tokens': 1, 'inexact-tokens': 0, 'zero-tokens': 1, 'negative-delta': 0 }
     },
     seven_day: {
       observed: [{ from: at(0), to: at(60), delta: 0.03, tokens: 400000, coefficient: 0.075 }, { from: at(120), to: at(150), delta: 0.0015, tokens: 100000, coefficient: 0.015 }],
       considered: 2, 'ratified-at': null,
-      'max-observed': 0.075, current: 0.06, skipped: { reset: 0, spanning: 0, 'unknown-tokens': 1, 'zero-tokens': 1, 'negative-delta': 0 }
+      'max-observed': 0.075, current: 0.06, skipped: { reset: 0, spanning: 0, 'unknown-tokens': 1, 'inexact-tokens': 0, 'zero-tokens': 1, 'negative-delta': 0 }
     }
   });
   assert.match(r.text, /^PROPOSAL usage-windows\.windows\.five_hour\.utilization-per-mtok: 0\.24 -> 0\.3 \(max observed exceeds the current by more than 10 %; upward at once\); not applied — the lead ratifies by editing host-policy\.json$/m);
@@ -6240,7 +6240,7 @@ test('SW-3: rate skips a pair whose utilization fell (counted as negative-delta)
     readingAt(trace, at(30 * n), five[n], seven[n]);
   }
   const r = rateOn(trace);
-  assert.deepEqual(r.stats.usage.five_hour, { observed: [], considered: 0, 'ratified-at': null, 'max-observed': null, current: 0.24, skipped: { reset: 0, spanning: 0, 'unknown-tokens': 0, 'zero-tokens': 0, 'negative-delta': 3 } });
+  assert.deepEqual(r.stats.usage.five_hour, { observed: [], considered: 0, 'ratified-at': null, 'max-observed': null, current: 0.24, skipped: { reset: 0, spanning: 0, 'unknown-tokens': 0, 'inexact-tokens': 0, 'zero-tokens': 0, 'negative-delta': 3 } });
   assert.deepEqual(r.stats.usage.seven_day.observed.map((o) => o.coefficient), [0.06, 0.06, 0.06]);
   assert.deepEqual(r.usageProposals, []);
   // an unchanged utilization is an observation of 0, and three of them never propose 0
@@ -10976,7 +10976,7 @@ test('GPT review of #193, round 40 (R40-2): a usage window named like an Object.
     assert.deepEqual(learned[name], {
       observed: [{ from: NOW, to: '2026-10-17T19:20:00Z', delta: 0.05, tokens: 200000, coefficient: 0.25 }],
       considered: 1, 'ratified-at': null, 'max-observed': 0.25, current: 0.24,
-      skipped: { reset: 0, spanning: 0, 'unknown-tokens': 0, 'zero-tokens': 0, 'negative-delta': 0 }
+      skipped: { reset: 0, spanning: 0, 'unknown-tokens': 0, 'inexact-tokens': 0, 'zero-tokens': 0, 'negative-delta': 0 }
     }, name);
   }
 });
@@ -11486,5 +11486,73 @@ test('GPT review of #193, round 44 (R44-2): an Outcome\'s owner-profile is read 
     neither('a tuple with text after it', `${tuple} (copied)`),
     `reference, owner ${profileTuple(POLICY, OPUS)}: loads host-policy-5`,
     `reference, owner (${fields.slice(0, 2).join(', ')}: 2 invalid policy: profile cc-opus-high evidence '${REF_T2}' cannot be resolved: trace/outcomes/ref-t2-3.json names its owner-profile as ${JSON.stringify(`(${fields.slice(0, 2).join(', ')}`)}, which is neither a policy profile id nor an identity tuple`
+  ]);
+});
+
+// GPT review of #193, round 44 (R44-3): a count was checked with Number.isInteger, which also admits 1e308 and 2^53 + 2, which
+// a double does not hold exactly. Two accepted Outcomes of actual-tokens 1e308 between two readings summed to Infinity in
+// rate's usage learning: the observation's tokens were written as null and its coefficient as 0. A count is a safe integer
+// now; a sum of counts that is not one is skipped (learning) or not projected (Gate 4), and a decision record whose
+// usage-tokens is not a count is refused at dispatch, never dispatched without the usage recheck
+test('GPT review of #193, round 44 (R44-3): token counts are safe integers, and a sum of them past 2^53 - 1 is never learnt from, projected or written', () => {
+  const read = [];
+  const MAX = Number.MAX_SAFE_INTEGER;
+  // an Outcome's actual-tokens
+  for (const t of [1e308, MAX + 3, MAX]) {
+    try {
+      route.validateOutcome(withTokens({ 'task-id': 'r443' }, t));
+      read.push(`actual-tokens ${t}: valid`);
+    } catch (e) {
+      read.push(`actual-tokens ${t}: ${e.code} ${e.message}`);
+    }
+  }
+  // two accepted Outcomes of 2^53 - 1 tokens each between two readings: each is a count, their sum is not
+  const trace = tmp();
+  readingAt(trace, at(0), 0.2, 0.05);
+  unitAt(trace, 'r443-a', at(10), MAX);
+  unitAt(trace, 'r443-b', at(20), MAX);
+  readingAt(trace, at(30), 0.3, 0.06);
+  const u = rateOn(trace).stats.usage.five_hour;
+  read.push(`learning: observed ${JSON.stringify(u.observed.map((o) => [o.tokens, o.coefficient]))}, skipped ${JSON.stringify(u.skipped)}`);
+  // a request's estimatedTokens
+  try {
+    read.push(`estimatedTokens ${MAX + 3}: route ${computeDecision(req({ taskId: 'r443r', estimatedTokens: MAX + 3 }), POLICY, []).route}`);
+  } catch (e) {
+    read.push(`estimatedTokens ${MAX + 3}: ${e.code} ${e.message}`);
+  }
+  // Gate 4's usage tokens: work + overhead (no required reviewer here: the edited policy is not the archived text, so the
+  // text rule names none), each a count, past 2^53 - 1 together (a coefficient small enough that the projection fits and
+  // a headroom-tested large enough that Gate 2 admits the work)
+  const p = JSON.parse(JSON.stringify(USAGE_POLICY));
+  for (const w of Object.values(p['usage-windows'].windows)) w['utilization-per-mtok'] = 1e-20;
+  for (const pr of p.profiles) pr['headroom-tested'] = MAX;
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
+  const t2 = tmp();
+  usageCli(t2, rateLimitInfo(NOW), NOW, path);
+  const d = decideOn(req({ taskId: 'r443g', candidates: [OPUS.id], estimatedTokens: MAX - 1 }), t2, path);
+  read.push(`usage tokens past 2^53 - 1: ${d.decision.route}, usage-tokens ${d.decision['usage-tokens']}; ${OPUS.id}: ${d.decision.candidates[OPUS.id].reason}`);
+  // a decision record whose usage-tokens is not a count (a hand edit): dispatch refuses it rather than skip the recheck
+  for (const v of [1.5, MAX + 3]) {
+    const t3 = tmp();
+    usageCli(t3, rateLimitInfo(NOW), NOW);
+    decideOn(req({ taskId: 'r443d', candidates: [OPUS.id] }), t3);
+    const ledger = join(t3, 'ledger.jsonl');
+    const lines = readFileSync(ledger, 'utf8').split('\n');
+    const rec = JSON.parse(lines[0]);
+    lines[0] = JSON.stringify({ ...rec, 'usage-tokens': 123456789 }).replace('123456789', String(v));
+    writeFileSync(ledger, lines.join('\n'));
+    const r = cli(['dispatch', 'r443d', OPUS.id, '--trace', t3, '--now', NOW, '--policy', USAGE_POLICY_PATH, '--project-stop', JSON.stringify(CLEAR)]);
+    const disp = readFileSync(ledger, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((x) => x.kind === 'dispatch');
+    read.push(`decision usage-tokens ${v}: exit ${r.code} ${r.code ? (r.stderr || r.stdout).split('\n')[0] : `dispatched, usage-tokens ${disp['usage-tokens']}`}`);
+  }
+  const notCount = (t) => `actual-tokens ${t}: 2 invalid Outcome (spec-v2 §10.3): evidence.actual-tokens (an integer from 0 to 2^53 - 1, or null = unknown)`;
+  assert.deepEqual(read, [
+    notCount(1e308), notCount(MAX + 3), `actual-tokens ${MAX}: valid`,
+    'learning: observed [], skipped {"reset":0,"spanning":0,"unknown-tokens":0,"inexact-tokens":1,"zero-tokens":0,"negative-delta":0}',
+    `estimatedTokens ${MAX + 3}: 2 invalid request: estimatedTokens`,
+    `usage tokens past 2^53 - 1: blocked, usage-tokens null; ${OPUS.id}: usage tokens to project, ${MAX - 1 + USAGE_POLICY.economics['delegate-overhead-tokens']}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`,
+    'decision usage-tokens 1.5: exit 4 route.mjs: decision seq 1 of r443d records usage-tokens 1.5, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck',
+    `decision usage-tokens ${MAX + 3}: exit 4 route.mjs: decision seq 1 of r443d records usage-tokens ${MAX + 3}, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck`
   ]);
 });
