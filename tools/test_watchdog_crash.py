@@ -3531,21 +3531,41 @@ print(json.dumps(out))
 # attribute before it is used: a build of Python can lack either one, as their syscalls came in different kernels, and
 # that is an unmet prerequisite (GPT's fifty-ninth review: os.pidfd_open was not checked, so its absence ended the child
 # with 1, which is no answer, and failed B3 where 6dbc5f5 skipped). Anything else it raises stays no answer
-# R9's and R12's end-to-end command (KEEPER_KILLER): it starts a grandchild, says its pids, then waits, within its
-# deadline (argv[2], seconds), for the supervisor's mark that it took the keeper's report of this command (ACK_REPORT,
-# which writes the pid that report named). Before it kills its keeper it records what it saw, by rename (command-saw):
-# the pid the mark named (None, if it saw none by its deadline), its own pid, and its pidfd API (GPT's seventieth
-# review, F2: R9 and R12 checked after the run that the mark existed, which a mark written after the command's
-# deadline also passed). Then it kills its keeper, its parent: through a pidfd of getppid(), signalled only while
-# getppid() still names that parent after the open (it is then the keeper: had the keeper ended, this command would
-# have another parent), so no pid number is signalled; only where its own Python lacks or refuses a pidfd call, by
-# os.kill of the getppid() it read just before. How it kills is recorded (command-kill) before the kill: production may
-# end this command as soon as its keeper has ended. Then it sleeps, as a stuck command would.
-KEEPER_KILLER = '''import json, os, signal, subprocess, sys, time
+# R9's and R12's end-to-end command (KEEPER_KILLER). First of all, before it starts anything or waits, it pins its
+# keeper, its parent: a pidfd of getppid(), kept only where getppid() still names the same parent after the open (had
+# the keeper ended before the open, this command would have another parent, and the pidfd would be another process's).
+# Then it starts a grandchild, says its pids, and waits, within its deadline (argv[2], seconds), for the supervisor's
+# mark that it took the keeper's report of this command (ACK_REPORT, which writes the pid that report named). Before
+# it kills its keeper it records what it saw, by rename (command-saw): the pid the mark named (None, if it saw none by
+# its deadline), its own pid, and its pidfd API (GPT's seventieth review, F2). It kills its keeper only through the
+# pidfd it pinned, and never by a pid number (GPT's seventy-first review, F1: it re-read getppid() after its wait and
+# fell back to os.kill of a number, which an adopter, or another process, could hold by then). How it kills is
+# recorded (command-kill) before the kill: production may end this command as soon as its keeper has ended. Where no
+# pidfd of its keeper can be had or used (its Python lacks a call, the open or the send is refused, or its parent
+# changed before the pin), it kills nothing, records why ("none: ..."), kills its own unreaped grandchild (Popen.kill),
+# and ends. Otherwise it sleeps, as a stuck command would.
+KEEPER_KILLER = '''import errno, json, os, signal, subprocess, sys, time
 d, deadline = sys.argv[1], time.monotonic() + float(sys.argv[2])
+def note(name, value):
+    with open(os.path.join(d, name + '.part'), 'w') as f:
+        json.dump(value, f)
+    os.rename(os.path.join(d, name + '.part'), os.path.join(d, name))
+api = {'pidfd_open': hasattr(os, 'pidfd_open'), 'pidfd_send_signal': hasattr(signal, 'pidfd_send_signal')}
+keeper, fd, why = os.getppid(), None, None
+if not all(api.values()):
+    why = 'this Python lacks ' + ' and '.join(name for name, has in api.items() if not has)
+else:
+    try:
+        fd = os.pidfd_open(keeper)
+    except OSError as e:
+        why = f'os.pidfd_open of its parent refused ({errno.errorcode.get(e.errno, e.errno)})'
+    else:
+        if os.getppid() != keeper:
+            os.close(fd)
+            fd, why = None, 'its parent changed before its pidfd was pinned'
 g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
 open(os.path.join(d, 'grandchild.pid'), 'w').write(str(g.pid))
-open(os.path.join(d, 'keeper.pid'), 'w').write(str(os.getppid()))
+open(os.path.join(d, 'keeper.pid'), 'w').write(str(keeper))
 open(os.path.join(d, 'child.pid'), 'w').write(str(os.getpid()))
 seen = None
 while seen is None and time.monotonic() < deadline:
@@ -3554,36 +3574,20 @@ while seen is None and time.monotonic() < deadline:
             seen = int(f.read())
     except FileNotFoundError:
         time.sleep(0.01)
-def note(name, value):
-    with open(os.path.join(d, name + '.part'), 'w') as f:
-        json.dump(value, f)
-    os.rename(os.path.join(d, name + '.part'), os.path.join(d, name))
-api = {'pidfd_open': hasattr(os, 'pidfd_open'), 'pidfd_send_signal': hasattr(signal, 'pidfd_send_signal')}
 note('command-saw', {'seen': seen, 'own': os.getpid(), 'api': api})
-keeper, kill = os.getppid(), None
-if all(api.values()):
+if fd is not None:
+    note('command-kill', 'pidfd')  # before the kill: production may end this command at once after it
     try:
-        fd = os.pidfd_open(keeper)
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
     except OSError as e:
-        kill = f'pid: os.pidfd_open refused ({e.errno})'
-    else:
-        try:
-            if os.getppid() == keeper:
-                note('command-kill', 'pidfd')  # before the kill: production may end this command at once after it
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-                kill = 'pidfd'
-            else:
-                kill = 'none: its parent changed before the kill'
-        except OSError as e:
-            kill = f'pid: signal.pidfd_send_signal refused ({e.errno})'
-        finally:
-            os.close(fd)
-else:
-    kill = 'pid: this Python lacks ' + ' and '.join(name for name, has in api.items() if not has)
-if kill != 'pidfd':
-    note('command-kill', kill)  # before the kill, as above
-if kill.startswith('pid: '):
-    os.kill(keeper, signal.SIGKILL)
+        why = f'signal.pidfd_send_signal to its parent refused ({errno.errorcode.get(e.errno, e.errno)})'
+    finally:
+        os.close(fd)
+if why is not None:
+    note('command-kill', 'none: ' + why)
+    g.kill()  # its own unreaped child
+    g.wait()
+    sys.exit(0)
 time.sleep(60)
 '''
 
@@ -7285,18 +7289,151 @@ class GroupIdReuse(unittest.TestCase):
                 with self.assertRaises(AssertionError, msg=other):
                     self.assert_command_saw_the_mark(other)
 
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_the_keeper_killer_signals_no_pid_number(self):
+        """GPT's seventy-first review, F1: R9's and R12's command (KEEPER_KILLER) re-read getppid() after its wait and,
+        where its Python lacked or refused a pidfd call, killed that number with os.kill; by then the keeper could have
+        ended, and the number be another process's. Here the command runs as it is, but under a stand-in parent (a
+        disposable process of this test's, never this runner) and with a recorder installed before it (its prelude):
+        every os.kill and os.killpg, and every pidfd_send_signal with the pid its pidfd names (/proc/self/fdinfo), is
+        written down; a pidfd send to anything but the command's own children is recorded and not sent (or refused,
+        EPERM, in the send-refused row), and os.kill reaches only its own unreaped children. Its stuck sleep ends it,
+        once its own children are ended. In each row the command must never signal a pid number but its own children's,
+        and its only pidfd send must go to the parent it pinned at its start:
+        - as it is: one SIGKILL through the pidfd of that parent; its record says "pidfd";
+        - its parent lost before the pin (getppid() names another process when the open is checked): nothing is sent;
+        - its parent lost during its wait (getppid() names another process after the pin): the SIGKILL still goes to
+          the parent it pinned, never to the one getppid() names then;
+        - the open refused (EPERM), the send refused (EPERM), and a Python without pidfd_open: nothing reaches any pid
+          but its own children, and its record says why ("none: ...")."""
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            self.pidfds_unusable("this Python lacks a pidfd call the command's pin needs")
+        recorder = r"""
+import errno, json, os, signal, subprocess, sys, time
+_row, _log = ROW, os.path.join(sys.argv[1], 'signals.jsonl')
+_parent, _children, _popens = os.getppid(), set(), []
+def _note(**entry):
+    with open(_log, 'a') as out:
+        out.write(json.dumps(entry) + '\n')
+_init = subprocess.Popen.__init__
+def _popen_init(self, *args, **kwargs):
+    _init(self, *args, **kwargs)
+    _children.add(self.pid)
+    _popens.append(self)
+subprocess.Popen.__init__ = _popen_init
+_kill = os.kill
+def _os_kill(pid, sig):
+    _note(call='kill', pid=pid, sig=int(sig), own_child=pid in _children)
+    if pid in _children:
+        _kill(pid, sig)
+def _os_killpg(pgid, sig):
+    _note(call='killpg', pid=pgid, sig=int(sig), own_child=False)
+os.kill, os.killpg = _os_kill, _os_killpg
+def _target(fd):
+    with open(f'/proc/self/fdinfo/{fd}') as f:
+        return next(int(line.split()[1]) for line in f if line.startswith('Pid:'))
+_send = signal.pidfd_send_signal
+def _pidfd_send_signal(fd, sig, *args, **kwargs):
+    pid = _target(fd)
+    _note(call='pidfd_send_signal', pid=pid, sig=int(sig), own_child=pid in _children)
+    if pid in _children:
+        return _send(fd, sig, *args, **kwargs)
+    if _row == 'send refused':
+        raise PermissionError(errno.EPERM, 'refused (a stand-in)')
+signal.pidfd_send_signal = _pidfd_send_signal
+if _row == 'open refused':
+    def _refused_open(pid, flags=0):
+        raise PermissionError(errno.EPERM, 'refused (a stand-in)')
+    os.pidfd_open = _refused_open
+if _row == 'no pidfd_open':
+    del os.pidfd_open
+_ppids = {'parent lost before the pin': [_parent], 'parent lost during the wait': [_parent, _parent]}.get(_row)
+if _ppids is not None:
+    os.getppid = lambda: _ppids.pop(0) if _ppids else 1
+def _end(*_):  # its own children ended, then it ends
+    for p in _popens:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, _end)
+_sleep = time.sleep
+time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
+"""
+        # the command's parent: on SIGTERM it ends its own unreaped child (SIGTERM, which the command answers by
+        # ending its own children, then SIGKILL), so a run that outlasts its bound is ended by signals to this test's
+        # own child and that child's own, never by a pid read from a file
+        stand_in_parent = ("import signal, subprocess, sys\n"
+                           "p = subprocess.Popen(sys.argv[1:])\n"
+                           "def end(*_):\n"
+                           "    if p.poll() is None:\n"
+                           "        p.terminate()\n"
+                           "        try:\n"
+                           "            p.wait(timeout=20)\n"
+                           "        except subprocess.TimeoutExpired:\n"
+                           "            p.kill()\n"
+                           "            p.wait()\n"
+                           "    sys.exit(1)\n"
+                           "signal.signal(signal.SIGTERM, end)\n"
+                           "sys.exit(p.wait())\n")
+        rows = {"as it is": "pidfd", "parent lost before the pin": "none: its parent changed before its pidfd was pinned",
+                "parent lost during the wait": "pidfd",
+                "open refused": "none: os.pidfd_open of its parent refused (EPERM)",
+                "send refused": "none: signal.pidfd_send_signal to its parent refused (EPERM)",
+                "no pidfd_open": "none: this Python lacks pidfd_open"}
+        for row, said in rows.items():
+            with self.subTest(row=row):
+                d = self.dir / ("killer-" + row.replace(" ", "-"))
+                d.mkdir()
+                code = recorder.replace("ROW", repr(row)) + KEEPER_KILLER
+                parent = subprocess.Popen([sys.executable, "-c", stand_in_parent, sys.executable, "-c", code, str(d),
+                                           "1"])
+                try:
+                    parent.wait(timeout=60)
+                finally:
+                    if parent.poll() is None:  # this test's own unreaped child, which ends its own (above)
+                        parent.terminate()
+                        parent.wait(timeout=60)
+                self.assertEqual(parent.returncode, 0, row)
+                signals = [json.loads(line) for line in (d / "signals.jsonl").read_text().splitlines()] \
+                    if (d / "signals.jsonl").exists() else []
+                keeper = int((d / "keeper.pid").read_text())
+                self.assertEqual(keeper, parent.pid, f"the command did not pin its parent: {signals}")
+                numbers = [e for e in signals if e["call"] in ("kill", "killpg") and not e["own_child"]]
+                self.assertEqual(numbers, [], f"the command signalled a pid number but its own children's: {signals}")
+                sends = [e for e in signals if e["call"] == "pidfd_send_signal" and not e["own_child"]]
+                self.assertEqual(json.loads((d / "command-kill").read_text()), said, signals)
+                expected = ([] if said.startswith("none: ") and row != "send refused" else
+                            [{"call": "pidfd_send_signal", "pid": parent.pid, "sig": int(signal.SIGKILL),
+                              "own_child": False}])
+                self.assertEqual(sends, expected, f"the command's pidfd sends did not go to the parent it pinned, "
+                                                  f"once: {signals}")
+
     def assert_command_saw_the_mark(self, r: dict) -> None:
         """R9's and R12's end-to-end case: its command (KEEPER_KILLER) saw, before it killed its keeper, the supervisor's
-        mark that it took the keeper's report of this command, naming this command's own pid; and it killed its keeper
-        through a pidfd it held, unless its own Python lacks or refuses a pidfd call (GPT's seventieth review, F2: the
-        mark was shown to exist after the run, which a mark written after the command's deadline passed too)."""
+        mark that it took the keeper's report of this command, naming this command's own pid (GPT's seventieth review,
+        F2: the mark was shown to exist after the run, which a mark written after the command's deadline passed too);
+        and it killed its keeper through the pidfd it pinned at its start. Where it could not, its Python lacking a
+        pidfd call or refusing one, it killed nothing, and the test skips with that refusal (fails with
+        HOLDSHORT_REQUIRE_SECCOMP=1); no kill by a pid number stands in (GPT's seventy-first review, F1)."""
         saw = r.get("command_saw")
         self.assertIsNotNone(saw, f"the command left no record of what it saw before it killed its keeper: {r}")
         self.assertEqual((saw["seen"], saw["own"]), (r["child"], r["child"]),
                          f"the command did not see the supervisor's mark of its own report before it killed its keeper "
                          f"(seen: the pid the mark named, or None by its deadline): {r}")
-        self.assertTrue(saw["kill"] == "pidfd" or not all(saw["api"].values()) or "refused" in (saw["kill"] or ""),
-                        f"the command killed its keeper otherwise than through a pidfd, with both calls here: {r}")
+        kill = saw["kill"] or ""
+        if kill == "pidfd":
+            return
+        # it killed nothing: an identified refusal where its Python lacks a pidfd call, or refuses the open or the send
+        # of its parent, other than ESRCH (the keeper already gone), skips as R9 and R12 do (GPT's seventy-first
+        # review, F1: no kill by a pid number instead); anything else, a parent changed before the pin included, fails
+        refused = ("none: this Python lacks ", "none: os.pidfd_open of its parent refused (",
+                   "none: signal.pidfd_send_signal to its parent refused (")
+        if kill.startswith(refused) and not kill.endswith("(ESRCH)"):
+            self.assertEqual(all(saw["api"].values()), kill.startswith(refused[1:]),  # a refusal where it has both calls,
+                             f"the command's reason does not match its own pidfd API: {r}")  # a lack where it has not
+            self.pidfds_unusable(f"the command could not kill its keeper through a pidfd: {kill[len('none: '):]}")
+        self.fail(f"the command did not kill its keeper through the pidfd it pinned: {r}")
 
     def end_lifeline(self, lifeline: Lifeline) -> None:
         """A namespace's Lifeline ended (its pid 1's pipe closed), and every process of it shown ended within 10 s."""
