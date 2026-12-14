@@ -509,13 +509,15 @@ def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
     commit for an entry "staged differently" that was not (break test of 08f6ac5, H3).
     A lookup that fails (not there, ENOTDIR on the way, a loop, no permission) is the same as nothing: a
     lexical or non-strict comparison of the names (os.path.realpath()) would take `file/../x` for `x`, where
-    the lookup fails at `file`. An entry the file system gives no inode (0, as some Windows file systems do) is the
-    same as no other: its identity cannot be told from another's (break test of 4b9b2dc)."""
+    the lookup fails at `file`. Where the file system gives either lookup no inode (0, as some Windows file systems
+    do), the entries are not the same: an identity it does not give cannot be told from another's (break test of
+    4b9b2dc; GPT review of bfbd312, R26-F2: only the first lookup's inode was asked for)."""
     try:
         first, second = os.stat(one), os.stat(other)
     except OSError:
         return False
-    return first.st_ino != 0 and (os.path.realpath(one) == os.path.realpath(other) or _same_stat(first, second))
+    return first.st_ino != 0 and second.st_ino != 0 and (os.path.realpath(one) == os.path.realpath(other)
+                                                          or _same_stat(first, second))
 
 
 def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:

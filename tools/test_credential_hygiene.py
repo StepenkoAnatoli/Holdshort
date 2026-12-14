@@ -2304,6 +2304,27 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("FAIL-CLOSED", said)
             self.assertIn("no inode (0)", said)
             self.assertNotIn(FAKE_PAT, said)
+        # GPT review of bfbd312, R26-F2: _same_entry() asked an inode of its first lookup alone, so one name whose
+        # second lookup gave none was one entry by its resolved name. Either lookup without an inode is no entry.
+        with tempfile.TemporaryDirectory() as td:
+            one = Path(td).resolve() / "f"
+            one.write_text("x", encoding="utf-8")
+            for which, zero in (("first", 0), ("second", 1)):
+                calls = []
+
+                class OneWithout:
+                    def __getattr__(self, name):
+                        return getattr(real_os, name)
+
+                    def stat(self, path, *args, **kwargs):
+                        st = real_os.stat(path, *args, **kwargs)
+                        calls.append(path)
+                        return NoInodes._zero(st) if len(calls) - 1 == zero else st
+
+                with self.subTest(no_inode=which), mock.patch.object(uc, "os", OneWithout()):
+                    self.assertFalse(uc._same_entry(one, one), "a lookup without an inode is one of no entry")
+                    self.assertEqual(len(calls), 2, "precondition: two lookups, one of them without an inode")
+            self.assertTrue(uc._same_entry(one, one), "control: one name, both inodes, one entry")
 
     # C47 ------------------------------------------------------------------
     def test_c47_an_include_that_begins_with_a_separator_is_kept_on_every_python(self):
