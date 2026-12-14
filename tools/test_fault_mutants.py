@@ -6248,7 +6248,8 @@ def world(case="tools.fx.T.test_a"):
               "argv": [PY, "-c", "pass"], "executable": None, "python": PY, "named": NAMED, "unhooked": False,
               "spawn": "s1", "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None}
     spawn = {"event": "spawn", "spawn": "s1", "ok": True, "child": 101, "pid": 100, "proc": "p", "case": case}
-    shake = {"event": "handshake", "parent": "p", "ppid": 100, "hooked": True, "pid": 101, "proc": "c", "case": case}
+    shake = {"event": "handshake", "parent": "p", "spawn": "s1", "ppid": 100, "hooked": True, "pid": 101, "proc": "c",
+             "case": case}
     main = {"event": "cpython.run_command", "main": "pass\n", "argv": [PY, "-c", "pass"], "text": "pass\n",
             "pid": 101, "proc": "c", "case": case}
     return preds, {"launch": launch, "spawn": spawn, "shake": shake, "main": main}
@@ -6320,7 +6321,7 @@ class Matcher(unittest.TestCase):
 
     def test_r36_f2_a_child_stopped_while_installing_the_hook_ran_none_of_its_code(self):
         preds, w = world()
-        starting = {"event": "starting", "pid": 101, "ppid": 100}
+        starting = {"event": "starting", "pid": 101, "ppid": 100, "proc": "c", "parent": "p", "spawn": "s1"}
         ended = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p",
                  "case": w["launch"]["case"]}
         self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], starting, ended]), [])  # killed, reaped
@@ -6572,7 +6573,7 @@ class Matcher(unittest.TestCase):
             found = tool.audit_problems(late, preds, td)[0]
             self.assertTrue(any("the launch that started it is another case's" in p for p in found), found)
             k2 = self.keeper(td, w, [PY, "-c", "pass"])
-            start = {"event": "starting", "pid": 102, "ppid": 101}
+            start = {"event": "starting", "pid": 102, "ppid": 101, "proc": "g", "parent": "p", "spawn": "s1"}
             ended = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p",
                      "case": k2["case"]}
             stopped = tool.audit_problems([k2, w["spawn"], start], preds, td)[0]
@@ -6609,6 +6610,35 @@ class Matcher(unittest.TestCase):
             self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
             self.assertEqual(tool.audit_problems([k, w["spawn"], shake, dict(ended, case=k["case"])], preds, td)[0],
                              [])  # control: the keeper's end, its launch's token
+
+    def test_r40_f1_two_launches_reusing_one_pid_are_two_children(self):
+        """GPT on dd618a0, F1: one long-lived parent launches two children in turn; the system gives both pid 101.
+        Each launch has its own token, each child its own process token, its own startup and its own end: both
+        pass, with their main code or without it. A child with no main code whose launch's end is missing is
+        flagged even though the other launch's end (same pid) is recorded; and one whose launch is another case's
+        is flagged, as for a main code. The hook hands each child its launch's token and takes it out of the
+        child's environment."""
+        import inspect
+        preds, w = world()
+        case = w["launch"]["case"]
+        second = {"launch": dict(w["launch"], spawn="s2"), "spawn": dict(w["spawn"], spawn="s2"),
+                  "shake": dict(w["shake"], spawn="s2", proc="d"), "main": dict(w["main"], proc="d")}
+        end1 = {"event": "exit", "child": 101, "status": 0, "spawn": "s1", "pid": 100, "proc": "p", "case": case}
+        end2 = dict(end1, spawn="s2")
+        self.assertEqual(self.problems(preds, [*w.values(), end1, *second.values(), end2]), [])  # both ran
+        quiet = [w["launch"], w["spawn"], w["shake"], second["launch"], second["spawn"], second["shake"]]
+        self.assertEqual(self.problems(preds, [*quiet, end1, end2]), [])  # both stopped before their code, ended
+        got = self.problems(preds, [*quiet, end1])  # the second's end missing; the first's (same pid) is no evidence
+        self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+        other = dict(second["shake"], case="tools.fx.T.test_b")  # its launch is another case's
+        got = self.problems(preds, [w["launch"], w["spawn"], w["shake"], second["launch"], second["spawn"], other,
+                                    end1, end2])
+        self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+        tool = load_tool()
+        traced = {"HOLDSHORT_ACT_TRACE": "/t", "PATH": "/bin"}
+        self.assertEqual(tool._child_env(dict(traced), "m.T.t @A", "tok")["HOLDSHORT_ACT_SPAWN"], "tok")
+        self.assertIn('os.environ.pop("HOLDSHORT_ACT_SPAWN", None)', inspect.getsource(tool.audit_install))
+        self.assertIn('"spawn": launch if child else None', inspect.getsource(tool.audit_install))
 
     def test_r38_f2_a_launch_is_resolved_in_the_childs_directory(self):
         """GPT on f8771df, F2: two directories, each with its own child.py; a relative operand and an explicit cwd.
@@ -6699,7 +6729,7 @@ class Matcher(unittest.TestCase):
                   "argv": [PY, "-c", "print(4)"], "executable": None, "python": PY, "named": NAMED, "unhooked": False,
                   "spawn": "s2", "pid": 101, "proc": "c", "case": w["launch"]["case"], "inside": [], "caller": None}
         spawn = dict(w["spawn"], spawn="s2", child=103, pid=101, proc="c")
-        shake = dict(w["shake"], parent="c", ppid=101, pid=103, proc="g")
+        shake = dict(w["shake"], parent="c", spawn="s2", ppid=101, pid=103, proc="g")
         main = dict(w["main"], pid=103, proc="g", main="print(4)\n", text="print(4)\n", argv=[PY, "-c", "print(4)"])
         base = [*w.values(), launch, spawn]
         self.assertEqual(self.problems(preds, [*base, shake, main]), [])  # control: hooked, judged at its line

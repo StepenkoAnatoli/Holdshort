@@ -4592,15 +4592,18 @@ SPAWN_FAILURES = {  # what a start that fails may raise, for a command judged UN
 }
 
 
-def _child_env(env, case: str):
+def _child_env(env, case: str, spawn: str | None = None):
     """The environment a hooked child is given, carrying the case of the thread that launches it: the child's
-    events and acts are that case's, never the row open when it runs (GPT on f8771df, F5). Unchanged for a child
-    that does not keep the trace, or an environment of bytes."""
+    events and acts are that case's, never the row open when it runs (GPT on f8771df, F5); and the token of the
+    launch that starts it, which its startup records name (never a pid the system may reuse: GPT on dd618a0, F1).
+    Unchanged for a child that does not keep the trace, or an environment of bytes."""
     base = os.environ if env is None else env
     if "HOLDSHORT_ACT_TRACE" not in base or not all(isinstance(k, str) for k in base):
         return env
     out = dict(base)
     out["HOLDSHORT_ACT_CASE"] = case
+    if spawn is not None:
+        out["HOLDSHORT_ACT_SPAWN"] = spawn
     return out
 
 
@@ -4612,9 +4615,9 @@ def _audit_execute_child(self, *args, **kwargs):
     token = os.urandom(6).hex()
     _AUDIT["spawning"][me] = token
     if len(args) > 6:  # (args, executable, preexec_fn, close_fds, pass_fds, cwd, env, ...): its initiating case
-        args = (*args[:6], _child_env(args[6], _case()), *args[7:])
+        args = (*args[:6], _child_env(args[6], _case(), token), *args[7:])
     elif "env" in kwargs:
-        kwargs["env"] = _child_env(kwargs["env"], _case())
+        kwargs["env"] = _child_env(kwargs["env"], _case(), token)
     try:
         _AUDIT["execute_child"](self, *args, **kwargs)
     except BaseException as e:  # a start that failed: what it raised, never "error" (a record the hook could not
@@ -4644,20 +4647,25 @@ def _audit_reaped(real):
     return reaped
 
 
-def audit_install(out_dir: str, root: str, files, child: bool):
+def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None = None):
     """Install the hook: records to out_dir/audit-<pid>.jsonl (a forked child keeps the parent's file: each record
     carries its pid). Every child this process starts names it (HOLDSHORT_ACT_PROC, its token) and is recorded with
     its pid (_audit_execute_child); a child that installs the hook records a handshake naming its parent's token and
-    pid, after the hook is in place: a started Python child with no handshake ran unchecked (GPT on eeed58f, F2)."""
+    pid, after the hook is in place: a started Python child with no handshake ran unchecked (GPT on eeed58f, F2).
+    The handshake also names the token of the launch that started it (HOLDSHORT_ACT_SPAWN, taken out of the
+    environment so no process it starts inherits it), and every record carries this process's own token (proc,
+    the one its startup record already gave): startup, main code and end are matched by those tokens, never by a
+    pid (GPT on dd618a0, F1)."""
     import subprocess
     import sysconfig
     paths = sysconfig.get_paths()
     parent = os.environ.get("HOLDSHORT_ACT_PROC") if child else None
+    launch = os.environ.pop("HOLDSHORT_ACT_SPAWN", None)
     _AUDIT.update(
         fd=os.open(os.path.join(out_dir, f"audit-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                    0o600),
         root=os.path.realpath(root), files=frozenset(files), child=child, busy=set(), classes={}, seen=set(),
-        proc=os.urandom(8).hex(),
+        proc=proc or os.urandom(8).hex(),
         main=None, site=os.path.join(out_dir, "site"),
         stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
         third=tuple({os.path.realpath(p) + os.sep for p in [paths["purelib"], paths["platlib"], *_site_dirs()]}),
@@ -4669,7 +4677,8 @@ def audit_install(out_dir: str, root: str, files, child: bool):
     subprocess.Popen.poll = _audit_reaped(subprocess.Popen.poll)
     sys.addaudithook(_audit_hook)
     if child:
-        _audit_record({"event": "handshake", "parent": parent, "ppid": os.getppid(), "hooked": True})
+        _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
+                       "ppid": os.getppid(), "hooked": True})
 
 
 AUDIT_STDLIB_CODEGEN: dict[str, str] = {}  # pinned: a standard module whose own exec/compile a test call may cause
@@ -4839,8 +4848,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     writes: dict[str, list] = {}  # a resolved destination: the write records landing there
     spawns: dict[tuple, dict] = {}  # (proc, pid, token): a child's start, or its failure
     shas: dict[str, str] = dict(head or {})
-    kids: dict[int, list] = {}  # a parent's pid: its children's handshakes
-    starts: dict[int, set] = {}  # a parent's pid: the pids of its children that began installing the hook
+    starts: dict[tuple, list] = {}  # (the launching process's token, the launch's token): its children's starts
     exits: dict[tuple, dict] = {}  # (the reaping process's token, the launch's token): its exit status (F1)
     written: dict[tuple, dict] = {}  # (process token, write token): that write's digest once its statement was done
 
@@ -4853,20 +4861,21 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                         with open(full, "rb") as f:
                             shas[os.path.relpath(full, root)] = hashlib.sha256(f.read()).hexdigest()
         return shas
-    shakes: dict[tuple, list] = {}  # (the parent's pid, the child's pid): the child's hook installed, the parent named
+    shakes: dict[str, list] = {}  # a child process's own token: its handshakes (its hook installed)
+    by_launch: dict[tuple, list] = {}  # (the launching process's token, the launch's token): the handshakes naming it
     for r in audit:
         ev = r.get("event")
         if ev == "spawn":
             spawns[(r.get("proc"), r["pid"], r.get("spawn"))] = r
-        elif ev == "handshake":
-            shakes.setdefault((r.get("ppid"), r["pid"]), []).append(r)
-            kids.setdefault(r.get("ppid"), []).append(r)
+        elif ev == "handshake":  # by tokens, never by pids the system may reuse (GPT on dd618a0, F1)
+            shakes.setdefault(r.get("proc"), []).append(r)
+            by_launch.setdefault((r.get("parent"), r.get("spawn")), []).append(r)
         elif ev == "exit":  # a launch's end, by its token (GPT on c53d5cc, F1)
             exits[(r.get("proc"), r.get("spawn"))] = r
         elif ev == "written":  # one write's completion, by its process and its token (GPT on c53d5cc, F3)
             written.setdefault((r.get("proc"), r.get("write")), r)
         elif ev == "starting":  # began installing the hook; a handshake follows unless it stopped before its code
-            starts.setdefault(r.get("ppid"), set()).add(r["pid"])
+            starts.setdefault((r.get("parent"), r.get("spawn")), []).append(r)
         elif ev == "cpython.run_module":
             problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran -m {r.get('main')}: an entry mode the matcher "
                             "does not model (GPT on eeed58f, F2)")
@@ -4886,29 +4895,41 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             popens[(r.get("proc"), r["pid"], r.get("spawn"))] = r
         if r.get("kind") == "write" and r.get("resolved"):
             writes.setdefault(r["resolved"], []).append(r)
-    by_child = {(s["pid"], s.get("child")): s for s in spawns.values() if s.get("ok")}
-    by_proc_child = {(s.get("proc"), s.get("child")): s for s in spawns.values() if s.get("ok")}
-    for (ppid, pid), found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake
+    launches = {(s.get("proc"), s.get("spawn")): s for s in spawns.values() if s.get("ok")}
+
+    def launch_of(h: dict) -> tuple:
+        """(the spawn record of the launch that started the process whose startup record h is, "direct" or
+        "keeper"), or (None, None): the launch h names by its launching process's token and the launch's own token
+        (GPT on dd618a0, F1). Direct: that launch's child is h's process. Through the keeper: that launch started
+        the repository program (unhooked) whose child h's process is; the child inherited the launch's token."""
+        s = launches.get((h.get("parent"), h.get("spawn"))) if h.get("spawn") else None
+        if s is None:
+            return None, None
+        if s.get("child") == h.get("pid") and s.get("pid") == h.get("ppid"):
+            return s, "direct"
+        if s.get("child") == h.get("ppid"):
+            return s, "keeper"
+        return None, None
+
+    def popen_of(s: dict | None) -> dict | None:
+        return popens.get((s.get("proc"), s["pid"], s.get("spawn"))) if s else None
+    for proc, found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake
         if len(found) > 1:
-            problems.append(f"AUDIT\t{found[0].get('case', '-')}\ta child (pid {pid}) that recorded {len(found)} "
-                            "startup handshakes, not one (GPT on f8771df, F1)")
+            problems.append(f"AUDIT\t{found[0].get('case', '-')}\ta child (pid {found[0].get('pid')}) that recorded "
+                            f"{len(found)} startup handshakes, not one (GPT on f8771df, F1)")
 
     def chain(main: dict) -> tuple:
         """(the launch that started this child, the command it gave, None), or (None, None, why not): one chain per
         child (GPT on f8771df, F1): its own process's one handshake; the spawn record of its parent naming its pid
         (or, through the keeper, the keeper's pid and the launch that started the keeper: the command after "--");
         that launch's subprocess.Popen record."""
-        found = [h for h in shakes.get(next((k for k in shakes if k[1] == main["pid"]), (None, None)), [])
-                 if h.get("proc") == main.get("proc")]
+        found = [h for h in shakes.get(main.get("proc"), []) if h.get("pid") == main["pid"]]
         if len(found) != 1:
             return None, None, f"{len(found)} startup handshakes in its own process, not one"
-        h = found[0]
-        s = by_child.get((h.get("ppid"), main["pid"]))
-        if s is not None and h.get("parent") in (None, s.get("proc")):
-            x = popens.get((s.get("proc"), s["pid"], s.get("spawn")))
+        s, how = launch_of(found[0])  # by tokens: the launch the handshake names (GPT on dd618a0, F1)
+        x = popen_of(s)
+        if how == "direct":
             return (x, x.get("argv"), None) if x is not None else (None, None, "no launch record of its start")
-        s = by_proc_child.get((h.get("parent"), h.get("ppid")))
-        x = popens.get((s.get("proc"), s["pid"], s.get("spawn"))) if s else None
         if x is not None and x.get("kind") == "elsewhere" and _repo_program(x, root, head_shas()):
             argv = x.get("argv") or []
             return x, (argv[argv.index("--") + 1:] if "--" in argv else None), None
@@ -4980,23 +5001,19 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         return sorted(set(out))
 
     def launcher(main: dict) -> dict | None:
-        """The subprocess.Popen record that started this child, by process identity: the child's handshake names its
-        parent, whose spawn record names the child's pid and the launch's token. None when no launch did."""
-        for (ppid, pid), found in shakes.items():
-            if pid != main["pid"]:
+        """The subprocess.Popen record that started this child, by its tokens: the child's handshake names the launch
+        (its launching process's token and the launch's own), never a pid (GPT on dd618a0, F1). Through the keeper
+        (a repository program the code under test started without the hook): the launch that started that program,
+        whose token the child inherited. None when no launch did."""
+        for h in shakes.get(main.get("proc"), []):
+            if h.get("pid") != main["pid"]:
                 continue
-            for x in found:
-                if x.get("proc") != main.get("proc"):
-                    continue
-                s = by_child.get((ppid, pid))
-                if s is not None and x.get("parent") in (None, s.get("proc")):
-                    return popens.get((s.get("proc"), s["pid"], s.get("spawn")))
-                # started by a repository program the code under test started without the hook (the keeper): the
-                # launch that started that program, whose token the child inherited
-                s = by_proc_child.get((x.get("parent"), ppid))
-                p = popens.get((s.get("proc"), s["pid"], s.get("spawn"))) if s else None
-                if p is not None and p.get("kind") == "elsewhere" and _repo_program(p, root, head_shas()):
-                    return p
+            s, how = launch_of(h)
+            p = popen_of(s)
+            if how == "direct":
+                return p
+            if p is not None and p.get("kind") == "elsewhere" and _repo_program(p, root, head_shas()):
+                return p
         return None
 
     def predicted(rel: str, line: int, kind: str) -> list:
@@ -5250,10 +5267,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                             "can start in, that no line it was reached from judges: what it ran would go unchecked "
                             "(the coordinator on F2/F3, F12)")
         elif _python_program(r):
-            n = len([x for x in shakes.get((r["pid"], s.get("child")), [])  # a parent token, if the child got
-                     if x.get("parent") in (None, r.get("proc"))])  # one, is the launching process's
+            mine = by_launch.get((r.get("proc"), s.get("spawn")), [])  # the handshakes naming this launch (F1)
+            n = len([x for x in mine if launch_of(x)[1] == "direct"])
             test = r.get("case", "-").split(" ")[0]
-            if n == 0 and s.get("child") in starts.get(r["pid"], set()):  # stopped while installing the hook (a
+            began = [x for x in starts.get((r.get("proc"), s.get("spawn")), [])
+                     if x.get("pid") == s.get("child") and x.get("ppid") == r["pid"]]
+            if n == 0 and began:  # stopped while installing the hook (a
                 counts.setdefault(test, {}).setdefault("Python child stopped before its code ran", 0)  # kill, or an
                 counts[test]["Python child stopped before its code ran"] += 1  # install failure: it exits 97)
                 if (s.get("proc"), s.get("spawn")) not in exits:  # its end, as the process that started it saw it
@@ -5267,9 +5286,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 given = argv[argv.index("--") + 1:] if "--" in argv else []
                 if given and _python_program({"argv": given, "python": r.get("python")}):  # a Python command it was
                     # handed must show its child:
-                    hooked = {x["pid"] for x in kids.get(s.get("child"), [])  # one child: its handshake naming
-                              if x.get("parent") in (None, r.get("proc"))}  # the program as its parent, or
-                    started = starts.get(s.get("child"), set())  # its start (each child writes both)
+                    hooked = {x.get("proc") for x in mine  # one child: its handshake naming this launch, the
+                              if launch_of(x)[1] == "keeper"}  # program its parent, or its start (each child
+                    started = {x.get("proc") for x in starts.get((r.get("proc"), s.get("spawn")), [])  # writes both,
+                               if x.get("ppid") == s.get("child")}  # under its own token: F1)
                     shown = len(hooked | started)
                     if shown == 1 and not hooked and (s.get("proc"), s.get("spawn")) not in exits:
                         problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(argv)[:120]}: its Python "
@@ -5288,19 +5308,19 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a Python child "
                                 f"(pid {s.get('child')}) that recorded {n} startup handshakes, not one: its effects "
                                 "would go unchecked (GPT on eeed58f, F2)")
-    for (ppid, pid), found in sorted(shakes.items(), key=str):  # a handshake completes to its own main code, or to
-        h = found[0]  # its launch's recorded end (GPT on c53d5cc, F1): a child whose hook is in place but whose
-        if len(found) != 1 or (h.get("proc"), pid) in mains:  # code was never reported ran unchecked
+    for proc, found in sorted(shakes.items(), key=str):  # a handshake completes to its own main code, or to its
+        h = found[0]  # launch's recorded end (GPT on c53d5cc, F1): a child whose hook is in place but whose code was
+        if len(found) != 1 or (proc, h.get("pid")) in mains:  # never reported ran unchecked
             continue
-        s = by_child.get((ppid, pid))
-        if s is None or h.get("parent") not in (None, s.get("proc")):  # through the keeper: the keeper's launch
-            s = by_proc_child.get((h.get("parent"), ppid))  # (it reaps its child unhooked; its own end is the evidence)
-        test = h.get("case", "-").split(" ")[0]
-        if s is not None and (s.get("proc"), s.get("spawn")) in exits:
+        s, how = launch_of(h)  # by tokens; through the keeper, the keeper's launch (it reaps its child unhooked;
+        x = popen_of(s)  # its own end is the evidence), and the launch of the handshake's own full case, as for a
+        test = h.get("case", "-").split(" ")[0]  # main code (GPT on dd618a0, F1)
+        if (s is not None and x is not None and x.get("case") == h.get("case")
+                and (s.get("proc"), s.get("spawn")) in exits):
             counts.setdefault(test, {}).setdefault("Python child stopped after its handshake, before its code", 0)
             counts[test]["Python child stopped after its handshake, before its code"] += 1
             continue
-        problems.append(f"AUDIT\t{h.get('case', '-')}\ta Python child (pid {pid}) that completed its startup "
+        problems.append(f"AUDIT\t{h.get('case', '-')}\ta Python child (pid {h.get('pid')}) that completed its startup "
                         "handshake but recorded no main code, and whose launch's end was not recorded: what it ran "
                         "would go unchecked (GPT on c53d5cc, F1)")
     for r in mains.values():  # every child's main code, as it ran: a repository file, or a script the inventory judges
@@ -5370,7 +5390,11 @@ SITECUSTOMIZE = """import os, sys
 if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of tools/fault_mutants.py
     _fd = os.open(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "audit-%d.jsonl" % os.getpid()),
                   os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.write(_fd, ('{"event": "starting", "pid": %d, "ppid": %d}\\n' % (os.getpid(), os.getppid())).encode())
+    import json
+    _proc = os.urandom(8).hex()  # this process's own token: its startup, handshake and main code carry it (F1)
+    os.write(_fd, (json.dumps({"event": "starting", "pid": os.getpid(), "ppid": os.getppid(), "proc": _proc,
+                               "parent": os.environ.get("HOLDSHORT_ACT_PROC"),
+                               "spawn": os.environ.get("HOLDSHORT_ACT_SPAWN")}) + "\\n").encode())
     os.close(_fd)  # the child began installing the hook: its own code runs only once this file has returned
     try:
         import importlib.util
@@ -5384,7 +5408,7 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
         import threading
         threading.settrace(_t)
         _fm.audit_install(os.environ["HOLDSHORT_ACT_TRACE"], os.environ["HOLDSHORT_ACT_ROOT"],
-                          os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True)
+                          os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True, _proc)
         _fm._thread_cases()  # its threads keep the case of the thread that started them, as the parent's do (F5)
     except BaseException:  # a child whose hook is not in place runs none of its own code (GPT on eeed58f, F2)
         os._exit(97)
