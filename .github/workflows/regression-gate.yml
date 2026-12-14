@@ -232,6 +232,10 @@ jobs:
           # commit holds.
           export TMPDIR="$RUNNER_TEMP/tmp-root"
           mkdir -p "$TMPDIR"
+          # Python takes TMPDIR only where it can make a file there, and else takes the
+          # next candidate (/tmp): the step fails unless it took this one (GPT review of
+          # 45a286d, R29-F3; C52 checks the file system, not which directory it is).
+          python3 -c 'import os, sys, tempfile; t = tempfile.gettempdir(); print(t); sys.exit(t != os.path.abspath(sys.argv[1]))' "$TMPDIR"
           for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
             echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"
           done
@@ -240,9 +244,10 @@ jobs:
         run: |
           useradd -m tester
           chown -R tester .
-          # TMPDIR in the runner's temporary directory, as in the step above: the tester's own.
+          # TMPDIR in the runner's temporary directory, as in the step above: the tester's own,
+          # checked as there to be the one Python takes.
           install -d -o tester -m 700 "$RUNNER_TEMP/tmp-tester"
-          su tester -c 'set -e; export TMPDIR="$1"; for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"; done' sh "$RUNNER_TEMP/tmp-tester"
+          su tester -c 'set -e; export TMPDIR="$1"; python3 -c "import os, sys, tempfile; t = tempfile.gettempdir(); print(t); sys.exit(t != os.path.abspath(sys.argv[1]))" "$1"; for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"; done' sh "$RUNNER_TEMP/tmp-tester"
 
   # Windows check of the git isolation the gate's tests rely on (tools/git_env.py):
   # caller and personal git config kept out, the empty stand-in config file, and a
