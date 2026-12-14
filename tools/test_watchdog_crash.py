@@ -1768,6 +1768,9 @@ RECORDING: dict = RECORDINGS.setdefault(sys.executable, {})  # this runner's own
 HOOK_REFUSALS = (errno.EROFS, errno.EACCES, errno.EPERM)
 
 
+MAC_FRAMEWORK_APP = "/Python.app/Contents/MacOS/Python"  # what a macOS framework build's python execs into
+
+
 class HookUnavailable(Exception):
     """A recording hook's file could not be made: an errno of HOOK_REFUSALS."""
 
@@ -1874,8 +1877,9 @@ def install_recording_hook(python: str, hook: dict) -> None:
     process to record (with HOLDSHORT_RECORD naming its script), and its files and lock ("pth", "hook", "lock_path",
     "lock"; removed by remove_recording_hook, also where this raises). A sweep of the files left by runs that have ended
     comes first (remove_left_hooks; what it could not remove is said on stderr). The hook is shown working first: a
-    script of this run's, started with PYTHON -E -s as production starts its keeper, must be recorded through it, its
-    command line naming PYTHON."""
+    script of this run's, started with PYTHON -E -s as production starts its keeper, must be recorded through it, as
+    the very process launched (its pid), with the launch's arguments, its command line naming PYTHON (on macOS, or the
+    framework's Python.app that PYTHON execs into)."""
     site_dir = recording_site(python)
     _, failed = remove_left_hooks(site_dir)
     if failed:
@@ -1894,8 +1898,14 @@ def install_recording_hook(python: str, hook: dict) -> None:
         Path(probe).write_text("pass\n")
         env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}),
                    **{variable: files["hook"]})
-        done = subprocess.run([python, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
-                              timeout=60, env=env, check=False)
+        launched = [*LAUNCH_ROLES["keeper"], probe]
+        proc = subprocess.Popen([python, *launched], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            _, err = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # this run's own unreaped child
+            proc.communicate()
+            raise
         lines = Path(log).read_text().splitlines() if os.path.exists(log) else []
     finally:
         shutil.rmtree(where)
@@ -1903,9 +1913,15 @@ def install_recording_hook(python: str, hook: dict) -> None:
         head = json.loads(lines[0]) if lines else None
     except ValueError:
         head = lines[0]
-    if done.returncode != 0 or not isinstance(head, dict) or head.get("argv", [])[:1] != [python]:
-        raise AssertionError(f"a process of {python} started -E -s was not recorded through {files['pth']}: "
-                             f"{done.returncode} {head!r} {done.stderr[-1000:]!r}")
+    # the probe's own record: its pid the one launched (exec keeps it), its arguments the launch's, and its command line
+    # naming PYTHON, or, on macOS, the framework's Python.app, which a framework build's python execs into (its
+    # sys.orig_argv, without /proc: C8 skipped there on fb214b4 for it, which F4 made a failure)
+    argv = head.get("argv") if isinstance(head, dict) else None
+    named = (isinstance(argv, list) and argv[1:] == launched and argv[:1] != []
+             and (argv[0] == python or (sys.platform == "darwin" and str(argv[0]).endswith(MAC_FRAMEWORK_APP))))
+    if proc.returncode != 0 or not named or head.get("pid") != proc.pid:
+        raise AssertionError(f"a process of {python} started -E -s (pid {proc.pid}) was not recorded through "
+                             f"{files['pth']}: {proc.returncode} {head!r} {err[-1000:]!r}")
 
 
 def recording_hook(python: str = sys.executable) -> dict:
@@ -7617,8 +7633,10 @@ class GroupIdReuse(unittest.TestCase):
         the hook's files here (EROFS, EACCES or EPERM) is that prerequisite now. Here, in an interpreter of this test's own
         (a virtual environment of this runner's, its site-packages writable), the hook is installed as it is but for
         what it does in the probe (RECORD_HOOK stood in for): it records nothing, a line that is not JSON, another
-        command line, or fails the probe. A test of this test's own that records under that interpreter (record_env)
-        must then fail, with HOLDSHORT_REQUIRE_SECCOMP=1 and without it. And where the hook's lock cannot be made
+        command line, another process's pid, or fails the probe. A test of this test's own that records under that
+        interpreter (record_env) must then fail, with HOLDSHORT_REQUIRE_SECCOMP=1 and without it. A record naming the
+        Python.app a macOS framework build's python execs into, with this runner's platform answered as macOS, is
+        accepted (the probe's own pid and arguments: C8 had skipped on macOS since fb214b4 on the command line alone). And where the hook's lock cannot be made
         (claim_hook stood in for, refused with EROFS), it skips, or fails with the flag: the one unmet prerequisite."""
         from unittest import mock
         where = self.dir / "probe-defects"
@@ -7638,7 +7656,15 @@ class GroupIdReuse(unittest.TestCase):
                 "a line that is not JSON": at_run.replace("ACT", write.replace("LINE", repr("{not json"))),
                 "another command line": at_run.replace("ACT", write.replace("LINE", repr(json.dumps(
                     {"argv": ["another"], "pid": 0, "sitecustomize": None})))),
-                "the probe fails": at_run.replace("ACT", "raise RuntimeError('a defect of the recorder')")}
+                "the probe fails": at_run.replace("ACT", "raise RuntimeError('a defect of the recorder')"),
+                "another process's pid": at_run.replace("ACT", write.replace("LINE", (
+                    "json.dumps({'argv': [sys.executable, *sys.orig_argv[1:]], 'pid': os.getpid() + 1, "
+                    "'sitecustomize': None})")))}
+        # and, accepted: a macOS framework build's record, its command line naming the Python.app its python execs into,
+        # with this runner's platform answered as macOS (the record otherwise the probe's own: its pid and arguments)
+        mac_head = at_run.replace("ACT", write.replace("LINE", (
+            f"json.dumps({{'argv': ['/Library/Frameworks/Python.framework/Versions/3.12/Resources{MAC_FRAMEWORK_APP}', "
+            f"*sys.orig_argv[1:]], 'pid': os.getpid(), 'sitecustomize': None, 'api': {{}}}})")))
 
         class Records(unittest.TestCase):
             def runTest(inner):
@@ -7646,6 +7672,14 @@ class GroupIdReuse(unittest.TestCase):
 
         def refused_lock(site: str):
             raise OSError(errno.EROFS, "Read-only file system (a stand-in)")
+        with self.subTest(row="a macOS framework build's command line"):
+            RECORDINGS.pop(python, None)
+            with mock.patch.dict(globals(), {"RECORD_HOOK": mac_head}), mock.patch.object(sys, "platform", "darwin"):
+                hook = recording_hook(python)
+            remove_recording_hook(hook)
+            RECORDINGS.pop(python, None)
+            self.assertNotIn("failed", hook, hook)
+            self.assertNotIn("unavailable", hook, hook)
         for strict in (False, True):
             env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_SECCOMP"}
             if strict:
@@ -7658,6 +7692,7 @@ class GroupIdReuse(unittest.TestCase):
                     with mock.patch.dict(globals(), patches), mock.patch.dict(os.environ, env, clear=True):
                         Records().run(result)
                     hook = RECORDINGS.pop(python, {})
+                    remove_recording_hook(hook)  # where it was installed after all: each row on its own
                     self.assertEqual(result.errors, [], result.errors)
                     if stand_in is None and not strict:
                         self.assertEqual((len(result.skipped), result.failures), (1, []), hook)
