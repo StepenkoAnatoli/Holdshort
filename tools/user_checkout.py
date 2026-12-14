@@ -55,6 +55,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -230,13 +231,50 @@ def _refusals_returned(walk):
     return returning
 
 
+def _folds(name: str) -> tuple[str, ...]:
+    """`name` as a file system that matches names without regard to case or Unicode form may take it: decomposed
+    (NFD), then case-folded, upper-cased or lower-cased, then decomposed again (the first is Unicode's canonical
+    caseless match). Each such file system folds names its own way (APFS and HFS+, NTFS's upcase table, ext4 and
+    tmpfs casefold directories); two names alike in any of these forms are taken for names it may match as one."""
+    nfd = unicodedata.normalize("NFD", name)
+    return tuple(unicodedata.normalize("NFD", fold(nfd)) for fold in (str.casefold, str.upper, str.lower))
+
+
+def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) -> None:
+    """Refuses (_Refused) the lookup of `name` in the directory `pos` where the commit's tree holds an entry
+    there under another name that a file system matching names without regard to case or Unicode form may take
+    for `name` (_folds(): `.Config` for `.config`). The committed tree is looked up by exact name: with the
+    checkout on such a file system and the gate's worktree (TMPDIR) on one that matches names exactly, the
+    stash-based hook's checkout held the commit's `.Config/gh/hosts.yml` where gh reads `.config/gh/hosts.yml`,
+    the lookup found none in the commit, took the checkout's own entry (the commit's file, folded) for the
+    working tree's or found nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file
+    system folds which names is not modeled, so the lookup is refused wherever the commit holds such a name, and
+    the caller fails closed."""
+    try:
+        held = os.listdir(tree.joinpath(*pos))
+    except OSError as e:
+        if e.errno in _MISSING:
+            return
+        raise
+    mine = _folds(name)
+    for other in sorted(held):
+        if other != name and any(a == b for a, b in zip(_folds(other), mine)):
+            raise _Refused(Location("error", tree.joinpath(*pos, other), "commit", used_commit=True,
+                                    error=f"{NOT_MODELED}: the commit holds {other!r} in {checkout.joinpath(*pos)}, "
+                                          "a name a file system that matches names without regard to case or "
+                                          f"Unicode form may take for {name!r}, so which entry a lookup of "
+                                          f"{name!r} there finds cannot be told"))
+
+
 def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path, str, os.stat_result]:
     """The entry `name` in the directory `pos` (components below the checkout) as the stash-based hook's
     checkout held it: the commit's (the committed tree), else the checkout's own untracked or ignored one,
     where the checkout has that directory itself (not through a link of its own, which the commit replaced).
     .git and all below it are always the checkout's: no commit holds one, and the committed tree's is its own
-    worktree file. Raises OSError as lstat() does."""
+    worktree file. Raises OSError as lstat() does, and _Refused where the commit holds the name under another
+    spelling (_no_other_spelling())."""
     if all(c.lower() != ".git" for c in (*pos, name)):
+        _no_other_spelling(name, pos, checkout, tree)
         where = tree.joinpath(*pos, name)
         try:
             return where, "commit", os.lstat(where)
@@ -269,8 +307,10 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     another reparse point that names a path, in the checkout (the stash-based hook's checkout would hold the
     commit's entry there); a short 8.3 name in the checkout (the committed tree may give it to another entry);
     and a trailing separator or `.` after a file. On every platform, every lookup in a checkout the file system
-    gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another; and so
-    is a lookup that meets a directory with the checkout's identity that is not the checkout (at_home())."""
+    gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another; so
+    is a lookup that meets a directory with the checkout's identity that is not the checkout (at_home()); and so is
+    a lookup of a name below the checkout that the commit holds under another spelling a file system may take for it
+    (`.Config` for `.config`, _no_other_spelling())."""
     raw = os.fspath(location)
     checkout, tree = Path(checkout), Path(tree)
     if WINDOWS:

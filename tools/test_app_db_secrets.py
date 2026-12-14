@@ -77,6 +77,9 @@ Invariants under test (each one is a real failure mode, not decoration):
        there with a message that named neither; two junctions to one directory that is not above them are each
        walked (no directory is skipped for having been seen elsewhere). Real junctions on Windows, with
        Path.rglob() as the oracle for the aliases; elsewhere simulated, as in A25
+  A27. (break test of 08f6ac5, H1) an app root the commit holds under another case (`Data/app` where
+       FREEBUFF_APP_DB_DIR names `data/app`) fails CLOSED: the commit is looked up by exact name, and with the checkout
+       on a file system that matches names without regard to case the run read SKIP over a store the commit holds
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -1137,6 +1140,40 @@ class AppDbSecrets(unittest.TestCase):
                 self.assertEqual(done, 2, said.getvalue())
                 self.assertIn("FAIL-CLOSED", said.getvalue())
                 self.assertIn("leads back to", said.getvalue())
+
+    # A27 ------------------------------------------------------------------
+    def test_a27_an_app_root_the_commit_holds_under_another_case_fails_closed(self):
+        """Break test of 08f6ac5, H1: user_checkout looks the commit up by exact name. Where the checkout's file
+        system matches names without regard to case, `data/app` there is the commit's `Data/app`, and the commit's
+        run read SKIP ("no app root") over the store it holds. Which file system folds which names is not modeled,
+        so the lookup is refused and the run fails closed; the exact name is scanned (control)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            env = self._env(HOME=str(machine), FREEBUFF_APP_DB_DIR="data/app")
+            env.pop("USERPROFILE", None)
+
+            def committed(held: str) -> subprocess.CompletedProcess:
+                tree = tmp / f"tree-{held}"
+                store = tree / held / "app" / "projects" / "p1"
+                store.mkdir(parents=True)
+                (store / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            hit = committed("data")
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)        # control: the store is scanned
+            self.assertNotIn(FAKE_ANTHROPIC, hit.stdout + hit.stderr)
+            refused = committed("Data")
+            said = refused.stdout + refused.stderr
+            self.assertEqual(refused.returncode, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("not modeled: the commit holds 'Data' in", said)
+            self.assertNotIn(FAKE_ANTHROPIC, said)
 
 
 if __name__ == "__main__":

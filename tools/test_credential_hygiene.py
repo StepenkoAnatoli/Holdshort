@@ -2424,5 +2424,115 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(set(uc._SAME_STAT_FIELDS), {"st_dev", "st_ino", "st_mode", "st_nlink", "st_uid",
                                                              "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns"})
 
+    # C49 ------------------------------------------------------------------
+    def test_c49_an_entry_the_commit_holds_under_another_case_fails_closed(self):
+        """Break test of 08f6ac5, H1: the committed tree is looked up by exact name. With the checkout on a file
+        system that matches names without regard to case and the gate's worktree (TMPDIR) on one that matches them
+        exactly, a commit holding `.Config/gh/hosts.yml`, `.Git-credentials` or `.Secrets/holdshort/...` holds a
+        credential where gh, git and the router read `.config/...`, `.git-credentials` and `.secrets/...`: the
+        lookup found nothing in the commit, took the checkout's own entry (the commit's file, folded) for the
+        working tree's, or found nothing where the working tree's copy was gone, and the commit's run passed clean.
+        Case folding is given to user_checkout's `os` (stat, lstat, readlink, listdir, scandir) for paths under the
+        checkout, the seam locate() calls. Which file system folds which names is not modeled, so the run fails
+        closed with folding and without it, with the working tree's copy and without it; the exact name is flagged
+        by name, a name no file system takes for the one looked up is not refused, and a name in another Unicode
+        form (decomposed `é`) is refused as one in another case is."""
+        uc = cch.user_checkout
+        real_os = uc.os
+
+        class Folding:
+            """os, with each path under `root` looked up component by component as a file system that matches
+            names without regard to case would look it up."""
+            def __init__(self, root: Path):
+                self.root, self.folded = str(root), []
+
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            def _map(self, p):
+                s = os.fspath(p)
+                if isinstance(s, bytes) or not (s == self.root or s.startswith(self.root + os.sep)):
+                    return p
+                cur = self.root
+                for comp in [c for c in s[len(self.root):].split(os.sep) if c]:
+                    cand = os.path.join(cur, comp)
+                    if comp not in (".", "..") and not real_os.path.lexists(cand) and real_os.path.isdir(cur):
+                        hits = [n for n in real_os.listdir(cur) if n.lower() == comp.lower()]
+                        if hits:
+                            self.folded.append(cand)
+                            cand = os.path.join(cur, hits[0])
+                    cur = cand
+                return cur
+
+            def stat(self, p, *a, **k):
+                return real_os.stat(self._map(p), *a, **k)
+
+            def lstat(self, p, *a, **k):
+                return real_os.lstat(self._map(p), *a, **k)
+
+            def readlink(self, p, *a, **k):
+                return real_os.readlink(self._map(p), *a, **k)
+
+            def listdir(self, p="."):
+                return real_os.listdir(self._map(p))
+
+            def scandir(self, p="."):
+                return real_os.scandir(self._map(p))
+
+        cases = (
+            (".config/gh/hosts.yml", ".Config/gh/hosts.yml", f"github.com:\n    oauth_token: {FAKE_PAT}\n",
+             "committed-credential: commit:hosts-token:github.com"),
+            (".git-credentials", ".Git-credentials", f"https://someone:{FAKE_PAT}@github.com\n",
+             "committed-credential: commit:store-file:github.com"),
+            (".secrets/holdshort/router-key-file", ".Secrets/holdshort/router-key-file", FAKE_PAT,
+             "committed-credential: commit:plaintext-file:router-key-file"),
+        )
+        for exact, other, body, says in cases:
+            for name, fold, copy in ((exact, False, True), (other, False, True), (other, True, True),
+                                     (other, True, False)):
+                with self.subTest(name=name, folding=fold, working_tree_copy=copy), \
+                        tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td).resolve()
+                    env = env_for(tmp)
+                    env.pop("USERPROFILE")
+                    env["HOME"] = str(tmp / "caller-home")
+                    (tmp / "caller-home").mkdir()
+                    checkout, tree = tmp / "checkout", tmp / "tree"
+                    subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                    for root in (tree, checkout) if copy else (tree,):
+                        (root / name).parent.mkdir(parents=True, exist_ok=True)
+                        (root / name).write_text(body, encoding="utf-8")
+                    folding = Folding(checkout)
+                    if fold and copy:
+                        self.assertTrue(folding.lstat(checkout / exact), "precondition: the checkout matches the "
+                                        "exact name by another case")
+                        self.assertTrue(folding.folded, "precondition: the checkout matched it by another case")
+                    with mock.patch.object(uc, "os", folding if fold else real_os):
+                        done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertNotIn(FAKE_PAT, said)
+                    if name == exact:                           # control: the exact name is flagged by name
+                        self.assertEqual(done, 1, said)
+                        self.assertIn(says, said)
+                        continue
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn(f"{uc.NOT_MODELED}: the commit holds {other.split('/')[0]!r} in {checkout}", said)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            checkout.mkdir()
+            for held in (".config2", "cafe\u0301"):
+                (tree / held).mkdir(parents=True)
+            with self.subTest(name="a name no file system takes for the one looked up"):
+                loc = uc.locate(checkout / ".config" / "gh" / "hosts.yml", checkout, tree)
+                self.assertEqual(loc.state, "missing", loc)
+            with self.subTest(name="another Unicode form"):
+                loc = uc.locate(checkout / "caf\u00e9" / "key", checkout, tree)
+                self.assertEqual(loc.state, "error", loc)
+                self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: the commit holds 'cafe\u0301' in {checkout}"),
+                                loc)
+                self.assertTrue(uc.changes(checkout / "caf\u00e9" / "key", loc, checkout),
+                                "a refused lookup counts as a change")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
