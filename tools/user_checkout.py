@@ -55,7 +55,6 @@ import os
 import re
 import stat
 import sys
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -231,39 +230,72 @@ def _refusals_returned(walk):
     return returning
 
 
-def _folds(name: str) -> tuple[str, ...]:
-    """`name` as a file system that matches names without regard to case or Unicode form may take it: decomposed
-    (NFD), then case-folded, upper-cased or lower-cased, then decomposed again (the first is Unicode's canonical
-    caseless match). Each such file system folds names its own way (APFS and HFS+, NTFS's upcase table, ext4 and
-    tmpfs casefold directories); two names alike in any of these forms are taken for names it may match as one."""
-    nfd = unicodedata.normalize("NFD", name)
-    return tuple(unicodedata.normalize("NFD", fold(nfd)) for fold in (str.casefold, str.upper, str.lower))
+def _pattern(name: str) -> tuple[str | None, ...]:
+    """`name` as _alike() compares it: each ASCII character lower-cased, and each run of other characters one
+    wildcard (None), which stands for any string, the empty one too. On every platform without a trailing dot or
+    space (Windows drops them); on Windows, a name that may be a short 8.3 name is one wildcard alone (it may be
+    another name of any entry)."""
+    if WINDOWS and _WINDOWS_SHORT_NAME.fullmatch(name):
+        return (None,)
+    out: list[str | None] = []
+    for c in name.rstrip(" ."):
+        if c.isascii():
+            out.append(c.lower())
+        elif not out or out[-1] is not None:
+            out.append(None)
+    return tuple(out)
+
+
+def _alike(one: str, other: str) -> bool:
+    """Whether a file system may take the names `one` and `other` for one: whether some string matches both
+    _pattern()s. A file system that takes two names for one only where they are one after each ASCII letter is put
+    in one case and each run of other characters is replaced by some string (none too) is covered: matching by
+    case, folded or upper-cased by a table of any Unicode version (APFS, HFS+, an NTFS volume's own table, ext4 and
+    tmpfs casefold directories, ZFS), by Unicode form, decomposed or composed, and without characters it ignores
+    (HFS+ ignores some; Linux's casefolding has ignored the default-ignorable ones). Which characters each file
+    system folds, decomposes or ignores is not modeled (GPT review of bfbd312, R26-F1: three folds of the name
+    missed the ignored characters and any volume's own table), so names alike here but distinct on every file
+    system are refused all the same: a name of other characters alone is alike any name."""
+    a, b = _pattern(one), _pattern(other)
+    if None not in a and None not in b:
+        return a == b
+    # done[i][j]: some string matches both a[i:] and b[j:]; a wildcard takes the next item of the other, or none.
+    done = [[False] * (len(b) + 1) for _ in range(len(a) + 1)]
+    done[len(a)][len(b)] = True
+    for i in range(len(a), -1, -1):
+        for j in range(len(b), -1, -1):
+            if i < len(a) and a[i] is None:
+                done[i][j] = done[i + 1][j] or (j < len(b) and done[i][j + 1])
+            elif j < len(b) and b[j] is None:
+                done[i][j] = done[i][j + 1] or (i < len(a) and done[i + 1][j])
+            elif i < len(a) and j < len(b):
+                done[i][j] = a[i] == b[j] and done[i + 1][j + 1]
+    return done[0][0]
 
 
 def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) -> None:
     """Refuses (_Refused) the lookup of `name` in the directory `pos` where the commit's tree holds an entry
-    there under another name that a file system matching names without regard to case or Unicode form may take
-    for `name` (_folds(): `.Config` for `.config`). The committed tree is looked up by exact name: with the
-    checkout on such a file system and the gate's worktree (TMPDIR) on one that matches names exactly, the
-    stash-based hook's checkout held the commit's `.Config/gh/hosts.yml` where gh reads `.config/gh/hosts.yml`,
-    the lookup found none in the commit, took the checkout's own entry (the commit's file, folded) for the
-    working tree's or found nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file
-    system folds which names is not modeled, so the lookup is refused wherever the commit holds such a name, and
-    the caller fails closed."""
+    there under another name that a file system may take for `name` (_alike(): `.Config` for `.config`). The
+    committed tree is looked up by exact name: with the checkout on a file system that matches names without
+    regard to case and the gate's worktree (TMPDIR) on one that matches them exactly, the stash-based hook's
+    checkout held the commit's `.Config/gh/hosts.yml` where gh reads `.config/gh/hosts.yml`, the lookup found
+    none in the commit, took the checkout's own entry (the commit's file, folded) for the working tree's or found
+    nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file system takes which names
+    for one is not modeled, so the lookup is refused wherever the commit holds such a name, and the caller fails
+    closed."""
     try:
         held = os.listdir(tree.joinpath(*pos))
     except OSError as e:
         if e.errno in _MISSING:
             return
         raise
-    mine = _folds(name)
     for other in sorted(held):
-        if other != name and any(a == b for a, b in zip(_folds(other), mine)):
+        if other != name and _alike(other, name):
             raise _Refused(Location("error", tree.joinpath(*pos, other), "commit", used_commit=True,
                                     error=f"{NOT_MODELED}: the commit holds {other!r} in {checkout.joinpath(*pos)}, "
-                                          "a name a file system that matches names without regard to case or "
-                                          f"Unicode form may take for {name!r}, so which entry a lookup of "
-                                          f"{name!r} there finds cannot be told"))
+                                          f"a name a file system may take for {name!r} (one that matches names "
+                                          "without regard to case or Unicode form, or ignores some characters), "
+                                          f"so which entry a lookup of {name!r} there finds cannot be told"))
 
 
 def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path, str, os.stat_result]:

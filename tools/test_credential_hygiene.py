@@ -1503,10 +1503,11 @@ class CredentialHygiene(unittest.TestCase):
                         env={**env, "GIT_CONFIG_GLOBAL": name})
                     self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
 
-            def as_git(tree, extra):
+            def as_git(tree, extra, refused=None):
                 """The check on `tree` as the commit, and git's own outcome where the checkout holds the commit: git
                 run in a directory holding it, as its home and working directory (the system file the one
-                GIT_CONFIG_SYSTEM names). The check refuses exactly where git cannot read its config."""
+                GIT_CONFIG_SYSTEM names). The check refuses exactly where git cannot read its config, or, where
+                `refused` is given, refuses for that reason whatever git does."""
                 given = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, **extra}
                 done = subprocess.run(
                     [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
@@ -1516,6 +1517,10 @@ class CredentialHygiene(unittest.TestCase):
                                      errors="surrogateescape", timeout=60,
                                      env={**given, "HOME": str(tree)})
                 self.assertIn(git.returncode, (0, 128), git.stderr)
+                if refused is not None:
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(refused, done.stdout + done.stderr)
+                    return git.returncode
                 self.assertEqual(done.returncode, 2 if git.returncode else 0, done.stdout + done.stderr + git.stderr)
                 return done.returncode
 
@@ -1558,11 +1563,14 @@ class CredentialHygiene(unittest.TestCase):
                                   ("GIT_CONFIG_SYSTEM", "plain.txt"), ("GIT_CONFIG_SYSTEM", "nothere/../plain.txt")])
 
             # GPT review of 8d198f8, F1: git normalizes GIT_CONFIG_SYSTEM's bytes, and where that fails it opens what
-            # is left in its buffer, a character's last byte included: `./é/../../b` is opened as `é/<é's last
-            # byte>/../../b`. Where the commit holds what characters would name (é/é), git reads nothing; where it
-            # holds what git names, git reads b, malformed
-            for n, (made, expected) in enumerate((("é/é", 0), ("é/\udca9", 2))):
-                with self.subTest(GIT_CONFIG_SYSTEM="./é/../../b", made=made):
+            # is left in its buffer, a character's last byte included: `./xé/../../b` is opened as `xé/<é's last
+            # byte>/../../b`. Where the commit holds what git names, git reads b, malformed, and so does the check.
+            # Where it holds what characters would name (xé/é), git reads nothing; the check looks up é's last byte
+            # beside `é`, which a file system may take for it (GPT review of bfbd312, R26-F1: a name of characters
+            # other than ASCII alone may be any name), and fails closed for that reason, not for b. The `x` keeps
+            # the name unlike the names the check looks up beside it at the top of the checkout.
+            for n, made in enumerate(("xé/é", "xé/\udca9")):
+                with self.subTest(GIT_CONFIG_SYSTEM="./xé/../../b", made=made):
                     tree = tmp / f"tree-bytes-{n}"
                     try:
                         (tree / made).mkdir(parents=True)
@@ -1571,9 +1579,16 @@ class CredentialHygiene(unittest.TestCase):
                             raise
                         continue
                     (tree / "b").write_text("not config\n[unclosed\n", encoding="utf-8")
-                    got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./é/../../b"})
+                    if made == "xé/é":
+                        got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./xé/../../b"},
+                                     refused=f"the commit holds 'é' in {checkout / 'xé'}, a name a file system may "
+                                             "take for '\\udca9'")
+                        if sys.platform.startswith("linux"):
+                            self.assertEqual(got, 0, "git reads nothing there")
+                        continue
+                    got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./xé/../../b"})
                     if sys.platform.startswith("linux"):
-                        self.assertEqual(got, expected)
+                        self.assertEqual(got, 2)
 
     # C35 ------------------------------------------------------------------
     @unittest.skipIf(sys.platform == "win32", "git for Windows also takes `\\` and drive prefixes")
@@ -2522,21 +2537,34 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(done, 2, said)
                     self.assertIn("FAIL-CLOSED", said)
                     self.assertIn(f"{uc.NOT_MODELED}: the commit holds {other.split('/')[0]!r} in {checkout}", said)
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td).resolve()
-            checkout, tree = tmp / "checkout", tmp / "tree"
-            checkout.mkdir()
-            for held in (".config2", "cafe\u0301"):
+        # One name the commit holds beside the one looked up, and whether the lookup is refused. GPT review of
+        # bfbd312, R26-F1: which characters a file system ignores, decomposes or folds is not modeled, so a name
+        # that may be the looked-up one under any such rule is refused (an ignored character, a name of other
+        # characters alone), and one that is not under any (another ASCII letter, ASCII that cannot line up) is not.
+        held_names = (
+            (".config2", ".config", False),                     # another ASCII name
+            ("\u65e5\u672c\u8a9e.md", ".config", False),          # other characters, but `.md` cannot be `.config`
+            ("cafe\u0301", "caf\u00e9", True),                    # another Unicode form
+            (".con\u200cfig", ".config", True),                 # a character HFS+ ignores (zero width non-joiner)
+            ("\u00ad.config", ".config", True),                 # a default-ignorable character (soft hyphen)
+            ("\u30e1\u30e2", ".config", True),                    # a name of other characters alone
+            (".config.", ".config", True),                      # a trailing dot, which Windows drops
+            ("CONFIG~1", ".config", sys.platform == "win32"),     # a possible short 8.3 name, on Windows
+        )
+        for held, looked_up, refused in held_names:
+            with self.subTest(held=held, looked_up=looked_up), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                checkout, tree = tmp / "checkout", tmp / "tree"
+                checkout.mkdir()
                 (tree / held).mkdir(parents=True)
-            with self.subTest(name="a name no file system takes for the one looked up"):
-                loc = uc.locate(checkout / ".config" / "gh" / "hosts.yml", checkout, tree)
-                self.assertEqual(loc.state, "missing", loc)
-            with self.subTest(name="another Unicode form"):
-                loc = uc.locate(checkout / "caf\u00e9" / "key", checkout, tree)
+                loc = uc.locate(checkout / looked_up / "key", checkout, tree)
+                if not refused:
+                    self.assertEqual(loc.state, "missing", loc)
+                    continue
                 self.assertEqual(loc.state, "error", loc)
-                self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: the commit holds 'cafe\u0301' in {checkout}"),
+                self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: the commit holds {held!r} in {checkout}"),
                                 loc)
-                self.assertTrue(uc.changes(checkout / "caf\u00e9" / "key", loc, checkout),
+                self.assertTrue(uc.changes(checkout / looked_up / "key", loc, checkout),
                                 "a refused lookup counts as a change")
 
     # C50 ------------------------------------------------------------------
