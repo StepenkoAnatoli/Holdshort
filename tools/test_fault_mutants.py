@@ -5525,6 +5525,62 @@ class Inventory(unittest.TestCase):
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
 
+    def test_r39_f7_a_name_is_owned_by_the_scope_cpythons_analysis_gives(self):
+        """GPT on c53d5cc, F7: a chained nonlocal (outer binds handler; middle and inner each declare it nonlocal;
+        inner reads it): Python uses outer's binding, and inner's own assignment rebinds it too. An intervening
+        local (middle binds its own handler; inner's nonlocal reaches middle's, never outer's): outer's read sees
+        only outer's binding. Bindings are taken only from the owner CPython's symtable gives, never a
+        declaration taken for one."""
+        import ast
+        tool = load_tool()
+        chained = (
+            "import helper\n"
+            "def outer():\n"
+            "    handler = helper\n"
+            "    def middle():\n"
+            "        nonlocal handler\n"
+            "        def inner():\n"
+            "            nonlocal handler\n"
+            "            return handler()\n"
+            "        return inner\n"
+            "    return middle\n")
+        tree = ast.parse(chained)
+        names = tool.Names(tree)
+        read = next(n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "handler" and n.lineno == 8)
+        got = names.py_bindings(read, "handler")
+        self.assertEqual([(type(b).__name__, b.lineno) for b in got], [("Name", 3)], got)  # outer's binding
+        self.assertEqual(names.scope_disagreements(), [])
+        intervening = (
+            "import helper, other, third\n"
+            "def outer():\n"
+            "    handler = helper\n"
+            "    def middle():\n"
+            "        handler = other\n"
+            "        def inner():\n"
+            "            nonlocal handler\n"
+            "            handler = third\n"
+            "            return handler()\n"
+            "        return inner\n"
+            "    return handler()\n")
+        tree = ast.parse(intervening)
+        names = tool.Names(tree)
+        reads = {n.lineno: n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "handler"
+                 and isinstance(n.ctx, ast.Load)}
+        self.assertEqual(sorted(b.lineno for b in names.py_bindings(reads[11], "handler")), [3])  # outer's own
+        self.assertEqual(sorted(b.lineno for b in names.py_bindings(reads[9], "handler")), [5, 8])  # middle's
+        self.assertEqual(names.scope_disagreements(), [])
+
+    def test_r39_f7_cpythons_scope_analysis_agrees_with_the_ast_on_the_host_suites(self):
+        """GPT on c53d5cc, F7 (the coordinator's cross-check): on both host suites and every script they hold,
+        CPython's symtable and the inventory's AST index agree on what each scope binds and who owns it, and every
+        binding has an owner; a disagreement would be an inventory error."""
+        tool = load_tool()
+        for rel in tool.FILES:
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            for first, _, names, _, _ in tool._analysis(text):  # the file, and each script it holds
+                self.assertEqual(names.scope_disagreements(), [], (rel, first))
+                self.assertFalse([e for e in names.errors if "GPT on c53d5cc, F7" in e[1]], (rel, first))
+
     def test_r38_a_name_resolves_to_the_binding_python_uses(self):
         """Names.py_bindings and resolve() follow Python's scopes: a comprehension's target is its own, a function's
         binding hides the module's, a class body is not seen from a comprehension in it, a global declaration stands

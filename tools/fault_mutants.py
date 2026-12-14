@@ -719,6 +719,8 @@ class Names:
         for (scope, name), meanings in self.bound.items():
             if len(meanings) > 1:
                 self.errors.append((max(self.lines[scope, name]), f"the name {name} is bound to {sorted(meanings)}"))
+        self.errors += self.scope_disagreements()  # the AST's scopes and CPython's must agree (GPT on c53d5cc, F7)
+        self.owned()  # every binding has an owner by symtable, or an error
         self.wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                             for n in ast.walk(tree))
 
@@ -754,37 +756,174 @@ class Names:
         return out + [self.tree]
 
     def py_bindings(self, node: ast.AST, name: str) -> list[ast.AST]:
-        """The bindings Python would use for name where node is: those of the innermost scope (py_scopes) that binds
-        it, every one of them (which runs last is not known); a global or nonlocal declaration there stands for the
-        bindings of the scope it names, and a nested scope's declaration for the bindings it makes there. Never a
-        binding of another scope that Python would not reach (the coordinator on #187's trial merge of f8771df)."""
-        chain = self.py_scopes(node)
-        for k, scope in enumerate(chain):
-            found = self.exact_map(scope).get(name, [])
-            if not found:
+        """The bindings Python would use for name where node is: those of the scope that owns it there, as CPython's
+        own analysis (symtable) decides, every one of them (which runs last is not known), including those a nested
+        scope makes through a nonlocal or global declaration resolving to that owner. A comprehension's target is
+        its own (the AST's: symtable inlines list, set and dict comprehensions on Python 3.12+). Never a binding of
+        another scope that Python would not reach, never a declaration taken for a binding (GPT on c53d5cc, F7)."""
+        for scope in self.py_scopes(node):
+            if isinstance(scope, COMPREHENSIONS):
+                if self.own_bindings(scope, name):
+                    return self.owned().get((id(scope), name), [])
                 continue
-            own = [b for b in found if isinstance(b, (ast.Global, ast.Nonlocal)) and self.py_scopes(b)[0] is scope]
-            if any(isinstance(b, ast.Global) for b in own):
-                return self._declared_bindings(self.tree, name)
-            if own:  # nonlocal: the nearest enclosing function that binds it
-                for outer in chain[k + 1:]:
-                    if isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and \
-                            self.exact_map(outer).get(name):
-                        return self._declared_bindings(outer, name)
-                return []
-            return self._declared_bindings(scope, name)
+            owner = self.owner(scope, name)
+            return [] if owner is None else self.owned().get((id(owner), name), [])
         return []
 
-    def _declared_bindings(self, scope: ast.AST, name: str) -> list[ast.AST]:
-        """scope's bindings of name, each declaration of a nested scope replaced by what that scope binds."""
+    def scope_disagreements(self) -> list[tuple[int, str]]:
+        """Where the AST's binding index and CPython's symtable disagree (GPT on c53d5cc, F7): a function, class,
+        lambda or the module whose own code binds a name by one and not by the other (a list, set or dict
+        comprehension's target, which symtable files under the enclosing scope on Python 3.12+, excepted), or binds
+        it with no declaration while symtable gives the name another owner. The inventory resolves names by the
+        AST only where the two agree: anything else is refused."""
         out = []
-        for b in self.exact_map(scope).get(name, []):
-            if isinstance(b, (ast.Global, ast.Nonlocal)) and self.py_scopes(b)[0] is not scope:
-                inner = self.py_scopes(b)[0]
-                out += [x for x in self.exact_map(inner).get(name, []) if not isinstance(x, (ast.Global, ast.Nonlocal))]
-            else:
-                out.append(b)
+        inlined = sys.version_info >= (3, 12)
+        kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        for scope in [self.tree] + [x for x in ast.walk(self.tree) if isinstance(x, kinds)]:
+            table = self.tables().get(id(scope))
+            if table is None:
+                continue
+            line = getattr(scope, "lineno", 1)
+            comp = set()
+            if inlined:
+                for x in ast.walk(scope):
+                    if isinstance(x, (ast.ListComp, ast.SetComp, ast.DictComp)) and next(
+                            s for s in self.py_scopes(x) if not isinstance(s, COMPREHENSIONS)) is scope:
+                        comp |= set(self.exact_map(x))  # inlined into scope (nested ones too) on 3.12+
+            for sym in table.get_symbols():
+                n = sym.get_name()
+                if n.startswith(".") or n == "__class__":
+                    continue  # the compiler's own (a comprehension's iterator, a method's class cell)
+                ast_binds = bool(self.own_bindings(scope, n))
+                st_binds = sym.is_assigned() or sym.is_parameter() or sym.is_imported()
+                if ast_binds != st_binds and not (st_binds and n in comp):
+                    out.append((line, f"the name {n} in {getattr(scope, 'name', 'the module')}: the AST says its code "
+                                      f"{'binds' if ast_binds else 'does not bind'} it, CPython's scope analysis the "
+                                      "opposite (GPT on c53d5cc, F7)"))
+                    continue
+                declared = any(isinstance(b, (ast.Global, ast.Nonlocal)) and self.py_scopes(b)[0] is scope
+                               for b in self.exact_map(scope).get(n, []))
+                if ast_binds and not declared and n not in comp and self.owner(scope, n) is not scope:
+                    out.append((line, f"the name {n} in {getattr(scope, 'name', 'the module')}: bound there with no "
+                                      "declaration, but CPython's scope analysis gives it another owner (GPT on "
+                                      "c53d5cc, F7)"))
         return out
+
+    def own_bindings(self, scope: ast.AST, name: str) -> list[ast.AST]:
+        """What scope's own code binds to name: never a global or nonlocal declaration (its own or a nested
+        scope's), which binds nothing."""
+        return [b for b in self.exact_map(scope).get(name, []) if not isinstance(b, (ast.Global, ast.Nonlocal))]
+
+    def tables(self) -> dict[int, object]:
+        """id of each function, class and lambda scope (and the module) -> its symtable table, CPython's own scope
+        analysis of the tree's code (its text as ast.unparse gives it, matched to the tree by scope order; a scope
+        it cannot match is an error). Comprehension tables are not used (they are inlined on Python 3.12+)."""
+        if hasattr(self, "_tables"):
+            return self._tables
+        import symtable
+        self._tables = {}
+        kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+        def order(tree):  # scope nodes in the order CPython's symtable visits them
+            out, todo = [], [tree]
+            while todo:
+                x = todo.pop()
+                if isinstance(x, kinds):
+                    out.append(x)
+                todo += reversed(list(ast.iter_child_nodes(x)))
+            return out
+        try:
+            text = ast.unparse(self.tree)
+            table = symtable.symtable(text, "<inventory>", "exec")
+        except (SyntaxError, ValueError) as e:
+            self.errors.append((1, f"CPython's scope analysis failed on this code ({e}): the inventory cannot tell "
+                                   "which scope owns a name (GPT on c53d5cc, F7)"))
+            return self._tables
+        mine, again = order(self.tree), order(ast.parse(text))
+        if [(type(a).__name__, getattr(a, "name", "")) for a in mine] != \
+                [(type(b).__name__, getattr(b, "name", "")) for b in again]:
+            self.errors.append((1, "the tree's scopes do not survive its own text: the inventory cannot match "
+                                   "CPython's scope analysis to them (GPT on c53d5cc, F7)"))
+            return self._tables
+        by_key: dict[tuple, list] = {}
+        for a, b in zip(mine, again):
+            key = ("class" if isinstance(a, ast.ClassDef) else "function",
+                   "lambda" if isinstance(a, ast.Lambda) else a.name, b.lineno)
+            by_key.setdefault(key, []).append(a)
+        found: dict[tuple, list] = {}
+        todo = list(table.get_children())
+        while todo:
+            x = todo.pop(0)
+            todo[:0] = list(x.get_children())
+            if x.get_type() in ("function", "class") and x.get_name() not in ("listcomp", "setcomp", "dictcomp",
+                                                                                "genexpr"):
+                found.setdefault((x.get_type(), x.get_name(), x.get_lineno()), []).append(x)
+        for key, nodes in by_key.items():
+            if len(found.get(key, [])) != len(nodes):
+                self.errors.append((nodes[0].lineno, f"the scope {key[1]} at line {nodes[0].lineno}: CPython's scope "
+                                                     "analysis does not show it once: the inventory cannot tell "
+                                                     "which scope owns its names (GPT on c53d5cc, F7)"))
+                continue
+            for a, x in zip(nodes, found[key]):
+                self._tables[id(a)] = x
+        self._tables[id(self.tree)] = table
+        return self._tables
+
+    def owner(self, scope: ast.AST, name: str) -> ast.AST | None:
+        """The scope whose binding of name Python uses for code in scope (a function, class, lambda or the module),
+        by CPython's symtable: a local of scope; a global (declared, or implicit: the module, else a builtin); a
+        free or nonlocal name, the nearest enclosing function that holds it as its own local (class bodies are not
+        enclosing scopes for it). None when the analysis gives no owner (an error: GPT on c53d5cc, F7)."""
+        table = self.tables().get(id(scope))
+        if table is None:
+            return None
+        try:
+            sym = table.lookup(name)
+        except KeyError:
+            return self.tree  # not named in that scope at all: a global or a builtin
+        if sym.is_nonlocal() or sym.is_free():
+            outer = self.parents.get(id(scope))
+            while outer is not None:
+                if isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    t = self.tables().get(id(outer))
+                    try:
+                        s = t.lookup(name) if t is not None else None
+                    except KeyError:
+                        s = None
+                    if s is not None and s.is_local() and not s.is_nonlocal():
+                        return outer
+                outer = self.parents.get(id(outer))
+            return None
+        if sym.is_declared_global() or sym.is_global():
+            return self.tree
+        return scope if sym.is_local() else self.tree
+
+    def owned(self) -> dict[tuple[int, str], list[ast.AST]]:
+        """(id of the owning scope, name) -> every binding of that variable: each scope's own bindings, filed under
+        the scope that owns them by symtable (its own, or the scope a nonlocal or global declaration resolves to);
+        a comprehension's targets under the comprehension. A scope that binds a name it does not own by the AST but
+        does by symtable, or the reverse, is an error (the two analyses must agree: GPT on c53d5cc, F7)."""
+        if hasattr(self, "_owned"):
+            return self._owned
+        self._owned: dict[tuple[int, str], list[ast.AST]] = {}
+        scopes = [self.tree] + [x for x in ast.walk(self.tree) if isinstance(
+            x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *COMPREHENSIONS))]
+        for scope in scopes:
+            for name in self.exact_map(scope):
+                found = self.own_bindings(scope, name)
+                if not found:
+                    continue
+                if isinstance(scope, COMPREHENSIONS):
+                    self._owned.setdefault((id(scope), name), []).extend(found)
+                    continue
+                owner = self.owner(scope, name)
+                if owner is None:
+                    self.errors.append((found[0].lineno if hasattr(found[0], "lineno") else 1,
+                                        f"the name {name}: CPython's scope analysis gives no scope that owns it "
+                                        "(GPT on c53d5cc, F7)"))
+                    continue
+                self._owned.setdefault((id(owner), name), []).extend(found)
+        return self._owned
 
     def exact_map(self, scope: ast.AST) -> dict[str, list[ast.AST]]:
         """binding_map() as Python scopes it: a comprehension is its own scope (its targets bind there; a walrus in
