@@ -2916,6 +2916,7 @@ def _reach(tree: ast.AST, names: Names):
     calling it)."""
     defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     parents = _parents(tree)
+    inert = {id(x) for a in _annotations(tree) if _inert_annotation(a) for x in ast.walk(a)}  # names no code runs
     classes: dict[str, list[ast.ClassDef]] = {}
     for c in ast.walk(tree):
         if isinstance(c, ast.ClassDef):
@@ -2947,6 +2948,8 @@ def _reach(tree: ast.AST, names: Names):
             f = todo.pop()
             for n in ast.walk(f):
                 targets = []
+                if id(n) in inert:
+                    continue
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
                     for b in names.py_bindings(n, n.id):  # the binding Python uses: a comprehension's target or
                         if id(b) in ids:  # a shadowed outer name is none (the coordinator on #187's merge of f8771df)
@@ -2976,6 +2979,30 @@ def _reach(tree: ast.AST, names: Names):
         memo[id(scope)] = frozenset(found)
         return memo[id(scope)]
     return reach
+
+
+def _annotations(tree: ast.AST) -> list[ast.AST]:
+    """Every annotation: of a parameter (any kind), a function's return, an annotated assignment."""
+    out = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.arg) and n.annotation is not None:
+            out.append(n.annotation)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.returns is not None:
+            out.append(n.returns)
+        elif isinstance(n, ast.AnnAssign):
+            out.append(n.annotation)
+    return out
+
+
+def _inert_annotation(a: ast.AST) -> bool:
+    """An annotation the inventory accepts (ANNOTATION_SYNTAX: names, attributes, subscripts, constants, tuples of
+    them, X | Y): evaluating it runs no code, so reach does not follow its names (a class named there runs none of its
+    methods: the coordinator on #187's trial merge of f8771df). Any other annotation (a call, a lambda ...) is
+    refused by the inventory, and reach follows it as code all the same, with or without from __future__ import
+    annotations: without it, it runs when the def or assignment runs; with it, when something evaluates it
+    (typing.get_type_hints), which the inventory does not model. More than Python may call, never less."""
+    return all(type(x).__name__ in ANNOTATION_SYNTAX and (not isinstance(x, ast.BinOp) or isinstance(x.op, ast.BitOr))
+               for x in ast.walk(a))
 
 
 def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, parents: dict[int, ast.AST]) -> bool:

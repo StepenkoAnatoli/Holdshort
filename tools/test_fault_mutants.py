@@ -3576,10 +3576,35 @@ for f in [Path(p) for p in sys.argv[1:]]:
         reads_kept()
         subprocess.run([sys.executable, str(child)])  # EXPECT
 
+    def test_r38_a_class_named_in_annotations_only(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        annotated(None)
+        subprocess.run([sys.executable, str(child)])
+
+    def test_r38_an_annotation_that_calls(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        computed(None)
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
     def test_control(self):
         child = Path("child.py")
         child.write_text(self.CHILD)
         subprocess.run([sys.executable, str(child)])
+
+
+def annotated(server: Holder, *rest: Holder | None, **kw: list[Holder]) -> Holder:
+    kept: Holder = server
+    return kept
+
+
+def kind_of():
+    return Holder()
+
+
+def computed(server: kind_of()) -> None:  # EXPECT (a Call in an annotation: refused; reach follows it)
+    return None
 
 
 class Log:  # #187's ServerLog shape: n is this function's own; Python never reads the module's comprehension's n
@@ -5560,9 +5585,12 @@ class Inventory(unittest.TestCase):
     def test_a_written_carrier_is_launched_only_where_no_unnamed_write_is_reached(self):
         """An unnamed write, pinned or refused, in the test, in a function it calls or in a script it runs, means the
         test may launch no written carrier; a host pin's text in any other file is no pin (GPT on 660c1df, F6)."""
-        for name, text in (("fx_propagated.py", PROPAGATED), ("fx_borrowed_pin.py", BORROWED_PIN),
-                           ("test_grok_host.py", PINNED_PROPAGATED)):
-            with self.subTest(name):
+        for label, name, text in (("fx_propagated.py", "fx_propagated.py", PROPAGATED),
+                                  ("fx_borrowed_pin.py", "fx_borrowed_pin.py", BORROWED_PIN),
+                                  ("test_grok_host.py", "test_grok_host.py", PINNED_PROPAGATED),
+                                  ("test_grok_host.py, annotations postponed", "test_grok_host.py",
+                                   "from __future__ import annotations\n" + PINNED_PROPAGATED)):
+            with self.subTest(label):  # annotations postponed: the same reach (_inert_annotation)
                 tree = Tree({name: text})
                 self.addCleanup(tree.close)
                 p = tree.run("--inventory")
