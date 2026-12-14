@@ -10721,3 +10721,31 @@ test('eleventh break test of #193 (H1): a task id named like an Object.prototype
   assert.equal(r.code, 0, `rate under the policy whose references name the store: ${r.stderr}`);
   assert.equal(cli(['decide', writeJson(req({ taskId: 'h1-ref', category: 'fix' })), '--trace', tmp(), '--policy', policy]).code, 0, 'the policy is valid');
 });
+
+// eleventh break test of #193 (H3): ledgerAt and usageAt read the store whole and decoded it outside readStore's refusal,
+// so one longer than this Node's longest string (buffer.constants.MAX_STRING_LENGTH; a sparse file here) was Node's
+// ERR_STRING_TOO_LONG as an unexpected error, exit 1. It is refused as a store that cannot be read, exit 4, nothing written
+test('eleventh break test of #193 (H3): a ledger.jsonl or usage.jsonl longer than this Node\'s longest string is refused as one that cannot be read (exit 4), and nothing is written', () => {
+  const size = createRequire(import.meta.url)('node:buffer').constants.MAX_STRING_LENGTH + 1;
+  const sparse = (path) => { const fd = FS.openSync(path, 'w'); FS.ftruncateSync(fd, size); FS.closeSync(fd); };
+  const failsWith = (r, message, where) => {
+    assert.equal(r.code, 4, `${where}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stderr, `route.mjs: ${message}\n`, where);
+  };
+  const t = tmp();
+  const ledger = join(t, 'ledger.jsonl');
+  sparse(ledger);
+  const message = `cannot read ledger.jsonl (ERR_STRING_TOO_LONG); refusing to read or append (${ledger})`;
+  failsWith(cli(['status', 'h3', '--trace', t]), message, 'status');
+  failsWith(cli(['decide', writeJson(req({ taskId: 'h3', category: 'fix' })), '--trace', t]), message, 'decide');
+  assert.deepEqual(readdirSync(t), ['ledger.jsonl'], 'nothing written');
+  assert.equal(FS.statSync(ledger).size, size, 'the ledger as it was');
+  rmSync(t, { recursive: true });
+  const u = tmp();
+  const usage = join(u, 'usage.jsonl');
+  sparse(usage);
+  failsWith(cli(['usage', '--trace', u, '--now', NOW, '--policy', USAGE_POLICY_PATH]), `cannot read usage.jsonl (ERR_STRING_TOO_LONG); refusing to read or append (${usage})`, 'usage summary');
+  failsWith(cli(['usage', writeJson(READING), '--trace', u, '--now', NOW, '--policy', USAGE_POLICY_PATH]), `cannot read usage.jsonl (ERR_STRING_TOO_LONG); refusing to read or append (${usage})`, 'usage reading');
+  assert.deepEqual(readdirSync(u), ['usage.jsonl'], 'nothing written');
+  rmSync(u, { recursive: true });
+});

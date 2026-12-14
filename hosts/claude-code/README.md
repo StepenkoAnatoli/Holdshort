@@ -104,7 +104,8 @@ a seq gap, or a last line with no trailing newline; the same for an unparseable 
 file or a calibration run's `observations.json` that nests objects and arrays more than 128 deep (`MAX_TRACE_JSON_DEPTH`, which
 leaves room for an input 64 deep that `route.mjs` wrote into it; an Outcome a policy's typed reference names that is nested that
 deeply makes the policy invalid, exit 2, instead); either file
-standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file, or
+standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file, or one
+longer than the longest string this Node can make (`buffer.constants.MAX_STRING_LENGTH`), which cannot be read as text, or
 neither a file nor a folder, such as a FIFO or a socket, which is not read), a write or append that failed, and a trace lock that
 could not be taken, or released after a command that otherwise succeeded (below; a command that failed keeps its own
 exit code, and its message names the lock or folder left).

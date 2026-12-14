@@ -1201,6 +1201,16 @@ function readStore(path, name, keep) {
     throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
   }
 }
+// a store's bytes as text: one longer than this Node's longest string cannot be read as text, and is refused as a read
+// that failed (eleventh break test of #193: H3; before, Node's ERR_STRING_TOO_LONG reached main as an unexpected error,
+// exit 1)
+function storeText(read, path, name) {
+  try {
+    return read.bytes.toString('utf8');
+  } catch (e) {
+    throw new RouterError(4, `cannot read ${name} (${e?.code ?? 'error'}); refusing to read or append (${path})`);
+  }
+}
 export function readLedger(traceDir = DEFAULT_TRACE) {
   return ledgerAt(traceDir).records;
 }
@@ -1213,7 +1223,7 @@ function ledgerAt(traceDir, keep = false) {
   const path = ledgerPath(traceDir);
   if (!stands(path)) return { records: [], read: null };
   const read = readStore(path, 'ledger.jsonl', keep);
-  const text = read.bytes.toString('utf8');
+  const text = storeText(read, path, 'ledger.jsonl');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
   // a line written by hand without its newline is a whole record; a line an append failed to finish, left after this run
   // tried to cut it off, is not one to keep, even when only its newline is missing (a file size limit or a full disk can
@@ -1954,7 +1964,7 @@ function usageAt(traceDir, keep = false) {
   const path = usagePath(traceDir);
   if (!stands(path)) return { readings: [], read: null };
   const read = readStore(path, 'usage.jsonl', keep);
-  const text = read.bytes.toString('utf8');
+  const text = storeText(read, path, 'usage.jsonl');
   if (text.length && !text.endsWith('\n')) throw new RouterError(4, `usage.jsonl does not end with a newline (last line unterminated); refusing to read or append (${path})`);
   const lines = text.split('\n');
   lines.pop();
