@@ -1048,6 +1048,10 @@ class HomeChecks(unittest.TestCase):
     # The gate's toolchain, and nothing changed in the user's checkout --------------------
 
     def test_programs_are_found_as_for_every_other_check(self):
+        # The shim is a POSIX script named `git`. Windows starts only an executable by that name (git.exe), which a
+        # test cannot write: there the precondition below fails (the Windows CI job, 0941e90).
+        if sys.platform == "win32":
+            self.skipTest("a shell script named git: Windows starts only git.exe by that name")
         marker = self.tmp / "ran-the-checkouts-git"
         shim = self.user / f"{_REL}bin" / "git"
         shim.parent.mkdir()
