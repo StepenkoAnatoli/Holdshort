@@ -1249,8 +1249,13 @@ function ledgerLine(policy, rec) {
 // put there may lead from to that file; otherwise the file it leads to), and what stood there is left as it is, said as
 // what the look showed (round 32: R32-1 and R32-2's class); 'unknown', the file could not be read back, or closed after
 // the line was written; 'unchecked', it was read back, but whether its path still names it could not be looked at
-// (seventh break test of #193: H3); or 'uncertain', anything else: it may end with part of the line, which readLedger
-// and readUsage refuse rather than append to (H7). What comes before the append (its folder, the file's open and read)
+// (seventh break test of #193: H3); 'stands', a file this run created, read back empty, whose path named it when it was
+// looked at after this run tried to remove it (GPT review of #193, round 35: R35-2; before, it was 'uncertain'); or
+// 'uncertain', anything else: read back, it held neither what it held before the append nor that with the whole line,
+// said as what the read-back showed, not as a cut that failed (R35-2: a cut that worked, followed by another process
+// changing the file before the read-back, reads the same; before, the file was said not to have been restored), and it
+// may end with part of the line, which readLedger and readUsage refuse rather than append to (H7). What comes before the
+// append (its folder, the file's open and read)
 // fails the same way, exit 4 (GPT review of #193, round 6), and leaves the file as it was. read is what the run read
 // before it built the line (its bytes and the file they were read from, or null when none stood): the file opened must
 // still be that, or nothing is appended (fourth break test: H1)
@@ -1326,7 +1331,13 @@ function appendWhole(path, text, read) {
         : `; the path of ${name} did not lead to the file this run appended to when it was looked at (another process removed or replaced it meanwhile), and was left as it is: check it before the next run`,
       unknown: `; ${name} could not be read back, so what it holds is not known: check it before the next run`,
       unchecked: `; whether ${name} is still the file this run appended to could not be checked, so what it holds is not known: check it before the next run`,
-      uncertain: `; ${name} could not be restored to what it held and may end with part or all of the line: check it before the next run`
+      // what the read-back and the look showed: a cut that worked, followed by another process changing the file before
+      // the read-back, reads the same as a cut that failed, so the undo is said not to be confirmed (GPT review of #193,
+      // round 35: R35-2; before, the file was said to be one that could not be restored to what it held)
+      uncertain: `; ${name} held neither what it held before the append nor that with the whole line after it when it was read back after the append failed, and its path named the file this run appended to when it was looked at, so the undo is not confirmed and it may end with part or all of the line: check it before the next run`,
+      // a new file read back empty, which may end with no part of the line (R35-2; before, this was 'uncertain', said as one
+      // that may end with part or all of it)
+      stands: `; ${name}, which this run created, was read back empty, and its path named it when it was looked at after this run tried to remove it: check it before the next run`
     }[left];
     throw Object.assign(new RouterError(4, `cannot append to ${name} (${e?.code ?? 'error'})${why}`), { left });
   }
@@ -1527,7 +1538,7 @@ function undoAppend(fd, path, created, original, line) {
       // this-one, so a file put at the path between that check and the removal is removed too (the lock's limit)
       try { unlinkSync(path); } catch { /* read back below */ }
       const after = names(path, fd, true);
-      return after === null ? 'undone' : after === true ? 'uncertain' : 'replaced';
+      return after === null ? 'undone' : after === true ? 'stands' : 'replaced';
     }
     return cur.equals(Buffer.concat([base, line])) ? 'whole' : 'uncertain';
   } catch {
@@ -1766,8 +1777,9 @@ function replaceWhole(path, text) {
 // that could not be cut off left a record whose file was removed, or which the lead was told to remove). When the
 // ledger held the whole line when it was read back, the file is kept for that line, and both are to be checked: the
 // message says what the read-back and the look at the file's path showed, not that the record stands, as another
-// process may cut the line off after the read-back (GPT review of #193, round 32: R32-1). When the ledger could not be
-// restored or read back, the file is kept for the lead, who removes it only if its path still names the file this run
+// process may cut the line off after the read-back (GPT review of #193, round 32: R32-1). When the ledger held neither
+// what it held nor that with the whole line when it was read back, or could not be read back, or a new ledger stood
+// after this run tried to remove it (GPT review of #193, round 35: R35-2), the file is kept for the lead, who removes it only if its path still names the file this run
 // wrote, with no other name, and no whole line of the ledger records it, and otherwise checks it (IF_OURS: R31-1's
 // class; before, the look made by this run was taken to hold, and a second name was not spoken of). Whatever the append
 // left, the file is looked at first: one another process removed is said to be gone, one it put at the path is left as

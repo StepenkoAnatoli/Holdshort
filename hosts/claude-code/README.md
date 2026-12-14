@@ -109,8 +109,8 @@ The adapter refuses to append to a ledger it cannot read; it never skips a line.
 a ledger it cannot write) is exit 4, and this run tries to leave `ledger.jsonl` or `usage.jsonl` as it was: the
 message says what it found when it read the file back and looked at its path, and what to check (below). The append opens the file once
 and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
-acts only on the file this run appended to. A part-written line is cut off when the file still begins with all it held
-and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
+acts only on the file this run appended to. This run tries to cut a part-written line off only when the file still
+begins with all it held and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
 process appends between that read-back and the cut is cut with it, as `node:fs` has no truncate-only-if-unchanged). A
 file is created, by an exclusive create, only when the run read none, and is then this run's new one, removed again even
 when nothing reached it; one the run read is opened without creating one, so a link that leads nowhere fails the append
@@ -156,8 +156,11 @@ may lead to it); for one it read, that the path did not lead to it. An append th
 written, before the file is closed: if the path did not lead to that file when it was looked at (a link to it still
 does), or that cannot be read, the command refuses (exit 4), and the message says so; the line was written to that file,
 which is left as it is. The check is made once; a change after it comes after the record, as any later change to the
-trace does. When the file could not be restored, read back or closed, or was read back and its path
-could not then be looked at, the message says so. In
+trace does. When the file, read back, held neither what it held before the append nor that with the whole line after
+it (the message says what the read-back showed, and that the undo is not confirmed, not that a cut failed: one that
+worked, followed by another process changing the file before the read-back, reads the same), when a file this run
+created was read back empty and its path named it after this run tried to remove it, or when the file could not be read
+back or closed, or was read back and its path could not then be looked at, the message says so. In
 each of these cases the decision or Outcome file is kept: the file may end with part of the line, which the next run refuses, or with
 all of it, and the lead removes the decision or Outcome file only if no whole ledger line records it. Whatever the
 append left, the decision or Outcome file is looked at through the descriptor held from its write before the message
@@ -195,7 +198,8 @@ the file this run wrote still has a name: one it still has, or a count that cann
 to be checked, as another process may have given it a second name first (a decision file in `decisions/`, without its
 ledger line). A path that named the file when looked at again, whose count then read is 0, is said to disagree with it,
 and is left to be checked. An entry at the path that is not the file this run wrote (a link put there may lead to it
-under a second name) is not taken for that file: after a whole ledger line that could not be cut, the line this run
+under a second name) is not taken for that file: after a whole ledger line read back after this run tried to cut it
+off, the line this run
 wrote is said to be without the file this run wrote only where that file has no name left. The same look decides a
 write that succeeded: a decision or
 Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
