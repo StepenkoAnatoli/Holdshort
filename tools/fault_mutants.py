@@ -4249,7 +4249,8 @@ def _audit_event(event, args):
         _audit_record({"event": event, "kind": "elsewhere", "class": c, "argv": _audit_argv(args[1]),
                        "executable": os.fsdecode(args[0]) if args[0] is not None else None, "python": sys.executable,
                        "unhooked": _audit_unhooked(args[3]), "spawn": _AUDIT["spawning"].get(threading.get_ident()),
-                       "script_sha": _script_sha(_audit_argv(args[1])), "tests": _audit_frames(frame)})
+                       "tests": _audit_frames(frame), **_launch_identity(args[0], _audit_argv(args[1]), args[2],
+                                                                          args[3])})
         return  # a launch by the code under test, or the tool: recorded only to tell which children run the hook
     if c not in ("test", "code"):
         return  # the standard library or this tool alone, or the code under test: not the test's effect
@@ -4321,6 +4322,7 @@ def _audit_event(event, args):
                 rec["python"] = sys.executable
                 rec["spawn"] = _AUDIT["spawning"].get(threading.get_ident())
                 rec["tests"] = _audit_frames(frame)
+                rec.update(_launch_identity(args[0], rec["argv"], args[2], args[3]))
             else:
                 rec["argv"] = [repr(a)[:200] for a in args[:2]]
         elif kind == "exec":
@@ -4479,14 +4481,41 @@ def _script_operand(argv: list) -> str | None:
     return None if k >= len(argv) or argv[k] in ("-c", "-m", "-") else argv[k]
 
 
-def _script_sha(argv: list) -> str | None:
-    """The sha256 of the bytes the script operand holds as the launch is made (recorded by the hook)."""
-    path = _script_operand(argv)
+def _file_sha(path: str | None) -> str | None:
     try:
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
     except (OSError, TypeError):
         return None
+
+
+def _launch_identity(executable, argv: list, cwd, env) -> dict:
+    """What a launch runs, as the child will see it (GPT on f8771df, F2), taken by the hook as the launch is made:
+    its effective working directory (cwd=, else this process's); the program that runs (executable=, else argv[0]: a
+    path with a separator resolved in that directory, a bare name on the PATH the child is given); the script it is
+    told to run (its operand resolved in that directory, as the child resolves it) and that file's sha256 then; and,
+    for a command after "--" (the keeper's), the same for that command's script. Real paths: the matcher never
+    resolves a name in its own directory."""
+    import shutil
+    where = os.path.realpath(os.fsdecode(cwd) if cwd is not None else os.getcwd())
+    program = os.fsdecode(executable) if executable is not None else (argv[0] if argv else None)
+    if program is not None and (os.sep in program or (os.altsep and os.altsep in program)):
+        program = os.path.realpath(os.path.join(where, program))
+    elif program is not None:
+        path = (env or {}).get("PATH", os.environ.get("PATH")) if env is not None else os.environ.get("PATH")
+        found = shutil.which(program, path=path)
+        program = os.path.realpath(found) if found else None
+    out = {"cwd": where, "program": program}
+
+    def script(command):
+        operand = _script_operand(command)
+        return os.path.realpath(os.path.join(where, operand)) if operand else None
+    out["script"] = script(argv)
+    out["script_sha"] = _file_sha(out["script"])
+    if "--" in argv:
+        out["forward_script"] = script(argv[argv.index("--") + 1:])
+        out["forward_sha"] = _file_sha(out["forward_script"])
+    return out
 
 
 def _repo_program(r: dict, root: str, head: dict) -> bool:
@@ -4495,10 +4524,10 @@ def _repo_program(r: dict, root: str, head: dict) -> bool:
     keeper, started -E -s. Its own effects are production's, which layer B never judges, and it may run without the
     hook. Limit: what such a program starts is seen only if it keeps the hook (its children's handshakes name the
     process that started it, F3's launcher())."""
-    path = _script_operand(r.get("argv") or [])
+    path = r.get("script")  # its identity as the launch was made: resolved in the child's directory (F2)
     if r.get("class") != "repo" or path is None or not path.endswith(".py"):
         return False
-    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    rel = os.path.relpath(path, os.path.realpath(root))
     return not rel.startswith("..") and r.get("script_sha") is not None and head.get(rel) == r["script_sha"]
 
 
@@ -4953,6 +4982,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         if why is not None:
             problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran {'-c' if main == '<string>' else main}: no "
                             f"launch of its own case started it as it ran ({why}: GPT on f8771df, F1)")
+            continue
+        named = x.get("script") if x.get("argv") == given else x.get("forward_script")
+        if r["event"] == "cpython.run_file" and main != named:  # the file the launch named, resolved in the child's
+            problems.append(f"AUDIT\t{r.get('case', '-')}\ta child ran {main}, not the file its launch named "
+                            f"({named}, resolved in the child's directory: GPT on f8771df, F2)")
             continue
         if r["event"] == "cpython.run_file" and (main + os.sep).startswith(root.rstrip(os.sep) + os.sep):
             rel = os.path.relpath(main, root)

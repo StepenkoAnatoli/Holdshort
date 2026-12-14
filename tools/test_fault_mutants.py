@@ -5982,6 +5982,14 @@ def world(case="tools.fx.T.test_a"):
     return preds, {"launch": launch, "spawn": spawn, "shake": shake, "main": main}
 
 
+def tool_operand(command: list) -> str | None:
+    """The script a Python command names (as the hook resolves it, the paths here being absolute)."""
+    k = 1
+    while k < len(command) and command[k].startswith("-") and command[k] != "-c":
+        k += 1
+    return None if k >= len(command) or command[k] in ("-c", "-m") else command[k]
+
+
 class Matcher(unittest.TestCase):
     """audit_problems() on records written here: GPT's matcher reproducers on eeed58f, each with its control."""
 
@@ -6022,7 +6030,7 @@ class Matcher(unittest.TestCase):
             keeper = str(Path(td) / "tools" / "keeper.py")
             for path, sha, flagged in ((keeper, base["script_sha"], False), ("/elsewhere/keeper.py", None, True),
                                        (keeper, hashlib.sha256(b"edited").hexdigest(), True)):  # other bytes
-                r = dict(base, argv=[PY, "-E", "-s", path, "6"], script_sha=sha)
+                r = dict(base, argv=[PY, "-E", "-s", path, "6"], script_sha=sha, script=path)
                 tool = load_tool()
                 got = tool.audit_problems([r, w["spawn"]], preds, td)[0]
                 self.assertEqual(bool(got), flagged, got)
@@ -6044,7 +6052,7 @@ class Matcher(unittest.TestCase):
             keeper = str(Path(td) / "tools" / "keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
             launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
-                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), **{"class": "repo"})
+                          script_sha=hashlib.sha256(b"pass\n").hexdigest(), script=keeper, **{"class": "repo"})
             child = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) ran the command: pid 102
             tool = load_tool()
             got = tool.audit_problems([launch, w["spawn"]], preds, td)[0]
@@ -6058,7 +6066,7 @@ class Matcher(unittest.TestCase):
             (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("ORIGINAL = 1\n", encoding="utf-8")
             copy = "/elsewhere/copy/hosts/grok/brief_route.py"
             preds["tools/fx.py"]["lines"].append(("launch", 10, 10, ("py", frozenset({"brief_route.py"}))))
-            launch = dict(w["launch"], argv=[PY, copy])
+            launch = dict(w["launch"], argv=[PY, copy], script=copy)
             for text, flagged in (("print('harmless')\n", True), ("ORIGINAL = 1\n", False)):  # the copy, control
                 main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=text)
                 got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main], preds, td)[0]
@@ -6079,11 +6087,11 @@ class Matcher(unittest.TestCase):
                  "resolved": a, "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None,
                  "t": 1}
         for path, text, flagged in ((b, "print(2)", True), (a, "pass", False)):  # another same-named file; control
-            launch = dict(w["launch"], line=14, argv=[PY, path])
+            launch = dict(w["launch"], line=14, argv=[PY, path], script=path)
             main = dict(w["main"], event="cpython.run_file", main=path, argv=[PY, path], text=text, t=3)
             got = self.problems(preds, [write, launch, w["spawn"], w["shake"], main])
             self.assertEqual(any("a child ran" in p for p in got), flagged, got)
-        launch = dict(w["launch"], line=14, argv=[PY, a])
+        launch = dict(w["launch"], line=14, argv=[PY, a], script=a)
         main = dict(w["main"], event="cpython.run_file", main=a, argv=[PY, a], text="pass", t=3)
         rewritten = dict(write, line=13, t=2)  # the same path written again, at a line judging no script
         later = dict(write, line=15, t=2)  # a later judged write of other content: the child ran the first's
@@ -6107,7 +6115,7 @@ class Matcher(unittest.TestCase):
             Path(keeper).write_text("pass\n", encoding="utf-8")
             launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
                           script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", 10]],
-                          **{"class": "repo"})
+                          script=keeper, **{"class": "repo"})
             shake = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) kept the parent's token, not its own
             main = dict(w["main"], pid=102)
             got = load_tool().audit_problems([launch, w["spawn"], shake, main], preds, td)[0]
@@ -6122,9 +6130,10 @@ class Matcher(unittest.TestCase):
         (Path(td) / "tools").mkdir(exist_ok=True)
         path = str(Path(td) / "tools" / "keeper.py")
         Path(path).write_text("pass\n", encoding="utf-8")
+        operand = tool_operand(given)
         return dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", path, "--", *given],
                     script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", line]],
-                    **{"class": "repo"})
+                    script=path, forward_script=operand, **{"class": "repo"})
 
     def test_r37_f12_a_forwarded_command_of_no_python_program_is_one_its_origin_judged(self):
         preds, w = world()
@@ -6194,6 +6203,39 @@ class Matcher(unittest.TestCase):
         bad = dict(w["main"], argv=[PY, "-c", "pass", "extra"])  # a direct child: not the command its launch gave
         found = self.problems(preds, [w["launch"], w["spawn"], w["shake"], bad])
         self.assertTrue(any("where its launch gave" in p for p in found), found)
+
+    def test_r38_f2_a_launch_is_resolved_in_the_childs_directory(self):
+        """GPT on f8771df, F2: two directories, each with its own child.py; a relative operand and an explicit cwd.
+        The hook's identity is the file the child selects (by its directory, never the launching process's), and
+        the matcher reads only that identity: a keeper started by a relative path is verified by its recorded
+        file, and a child running another file than its launch named is flagged."""
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            Path(one, "child.py").write_text("ONE = 1\n", encoding="utf-8")
+            Path(two, "child.py").write_text("TWO = 2\n", encoding="utf-8")
+            for where, text in ((one, b"ONE = 1\n"), (two, b"TWO = 2\n")):
+                got = tool._launch_identity(None, [sys.executable, "child.py"], where, None)
+                self.assertEqual(got["cwd"], os.path.realpath(where))
+                self.assertEqual(got["script"], os.path.realpath(os.path.join(where, "child.py")))
+                self.assertEqual(got["script_sha"], hashlib.sha256(text).hexdigest())
+                self.assertEqual(got["program"], os.path.realpath(sys.executable))
+            rel = os.path.relpath(sys.executable, one)  # a relative program: resolved in the child's directory
+            self.assertEqual(tool._launch_identity(None, [rel, "child.py"], one, None)["program"],
+                             os.path.realpath(sys.executable))
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            k = self.keeper(td, w, [PY, "-c", "pass"])
+            k["argv"][3] = "tools/keeper.py"  # relative: resolved in its recorded directory, not the matcher's
+            kid = [dict(w["shake"], ppid=101, pid=102), dict(w["main"], pid=102)]  # the command's child
+            self.assertEqual(load_tool().audit_problems([k, w["spawn"], *kid], preds, td)[0], [])
+            other = str(Path(td) / "tools" / "other.py")
+            Path(other).write_text("pass\n", encoding="utf-8")
+            k = self.keeper(td, w, [PY, other])
+            shake = dict(w["shake"], ppid=101, pid=102)
+            ran = str(Path(td) / "tools" / "keeper.py")  # a head file, its argv as given: not the file named
+            main = dict(w["main"], pid=102, event="cpython.run_file", main=ran, text="pass\n", argv=[PY, other])
+            got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
+            self.assertTrue(any("not the file its launch named" in p for p in got), got)
 
     def test_r37_f12_a_grandchild_is_judged_by_the_same_rules(self):
         preds, w = world()
