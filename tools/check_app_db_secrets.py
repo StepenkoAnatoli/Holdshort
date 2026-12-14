@@ -184,20 +184,27 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     check's own: a directory below the root that cannot be listed, or an entry in it whose type cannot be told
     (DirEntry.is_dir() fails), fails closed. Path.rglob() and os.walk() pass over both, taking the entry for a
     file, and a store below it would go unscanned. It takes a name for a store as Path.rglob() does
-    (user_checkout.name_matches(), as the commit's walk does: case folded on Windows). The watcher
-    (tools/watch_app_db_secrets.py) calls it without."""
+    (user_checkout.name_matches(), as the commit's walk does: case folded on Windows). A directory that is one
+    above it in the walk (user_checkout.cycle(): a junction back up) fails closed the first time it is met; the
+    walk went round it until the system refused a lookup through too many links (GPT review of ec2a8f0, R22-F2).
+    The watcher (tools/watch_app_db_secrets.py) calls it without."""
     if not strict:
         return sorted(app_dir.rglob(STORE_GLOB))
     found: list[Path] = []
-    todo = [app_dir]
+    todo: list[tuple[Path, dict]] = [(app_dir, {})]
     while todo:
-        directory = todo.pop()
+        directory, above = todo.pop()
         try:
+            here = user_checkout.walk_identity(directory)
+            looped = user_checkout.cycle(directory, here, above)
+            if looped is not None:
+                raise FailClosed(f"{looped.strerror}: whether a store is below it cannot be told")
             with os.scandir(directory) as listed:
                 entries = list(listed)
         except OSError as e:
             raise FailClosed(f"{directory} below the app root cannot be listed ({e.strerror or e}): a store in it "
                              "would go unscanned") from e
+        below = above if here is None else {**above, here: directory}
         for entry in entries:
             path = directory / entry.name
             if user_checkout.name_matches(entry.name, STORE_GLOB):
@@ -208,7 +215,7 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
                 raise FailClosed(f"{path} below the app root cannot be looked up ({e.strerror or e}): whether a "
                                  "store is below it cannot be told") from e
             if into:
-                todo.append(path)
+                todo.append((path, below))
     return sorted(found)
 
 

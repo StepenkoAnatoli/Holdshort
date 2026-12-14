@@ -464,6 +464,25 @@ def name_matches(name: str, pattern: str) -> bool:
     return re.fullmatch(fnmatch.translate(pattern), name, re.IGNORECASE if NAMES_FOLD_CASE else 0) is not None
 
 
+def walk_identity(path: str | os.PathLike) -> tuple[int, int] | None:
+    """The identity (device, inode) of the directory at `path`, links and junctions followed, for a walk's
+    ancestry (files_below(), check_app_db_secrets.store_files()): a directory whose identity is that of one above
+    it is a cycle (a junction or a link back up). None where the file system gives no inode (0, as some Windows
+    file systems do), so no directory is taken for another. Raises OSError as os.stat() does."""
+    st = os.stat(path)
+    return None if st.st_ino == 0 else _key(st)
+
+
+def cycle(directory: str | os.PathLike, here: tuple[int, int] | None, above: dict) -> OSError | None:
+    """ELOOP where `directory`, whose identity is `here` (walk_identity()), is a directory above it in the walk
+    (`above`: identity to path, along the walk's own ancestry only, so a directory two junctions name that is not
+    above them is walked under each); else None."""
+    if here is None or here not in above:
+        return None
+    return OSError(errno.ELOOP, f"{directory} leads back to {above[here]}, a directory above it (through a "
+                                "junction or a link), so a walk would only go round it")
+
+
 def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern: str) -> list[Path]:
     """Path.rglob(pattern) on the directory at `location`, as the stash-based hook's checkout held it: every
     entry below it whose name matches (name_matches(), as Path.rglob() matches it on this platform), by its name
@@ -476,10 +495,18 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
     into such a junction and this one did not, so a store the commit holds below a junction into the checkout
     went unscanned (GPT review of 0298984, R21-F2). Raises OSError where a directory cannot be listed, or an
     entry below it cannot be looked up, so cannot be told a directory or not (Path.rglob() passes over both,
-    and would leave what is below them unread)."""
+    and would leave what is below them unread). Raises OSError (ELOOP) where a directory is one above it in the
+    walk (cycle()): a junction that leads back up was walked round until locate() met MAX_LINKS (GPT review of
+    ec2a8f0, R22-F2)."""
     found: list[Path] = []
 
-    def visit(directory: Path) -> None:
+    def visit(directory: Path, above: dict) -> None:
+        loc = locate(directory, checkout, tree)
+        here = walk_identity(loc.path) if loc.state == "present" else None
+        looped = cycle(directory, here, above)
+        if looped is not None:
+            raise looped
+        below = above if here is None else {**above, here: directory}
         for name in listing(directory, checkout, tree):
             child = directory / name
             if name_matches(name, pattern):
@@ -488,9 +515,9 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
             if here.state == "error":
                 raise _unlisted(child, here)
             if here.kind == "dir" or here.kind == "link" and here.holder == "machine" and _junction(here.path):
-                visit(child)
+                visit(child, below)
 
-    visit(Path(location) if Path(location).is_absolute() else Path(checkout) / location)
+    visit(Path(location) if Path(location).is_absolute() else Path(checkout) / location, {})
     return sorted(found)
 
 

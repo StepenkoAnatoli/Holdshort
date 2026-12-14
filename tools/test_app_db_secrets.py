@@ -71,6 +71,12 @@ Invariants under test (each one is a real failure mode, not decoration):
        commit's walk took the junction for a link and the run read SKIP. A real junction on Windows, with
        Path.rglob() as the oracle; elsewhere one simulated (a link to a directory the machine's walk and
        user_checkout take for a junction)
+  A26. (GPT review of ec2a8f0, R22-F2) a junction that leads back to a directory above it fails CLOSED in both
+       walks the first time it is met, naming the cycle, where each went on round it until the system (or
+       locate()'s MAX_LINKS) refused a lookup through too many links, 40 levels down here, and failed closed
+       there with a message that named neither; two junctions to one directory that is not above them are each
+       walked (no directory is skipped for having been seen elsewhere). Real junctions on Windows, with
+       Path.rglob() as the oracle for the aliases; elsewhere simulated, as in A25
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -990,6 +996,127 @@ class AppDbSecrets(unittest.TestCase):
                                                      str(checkout), "--committed-tree", str(tree)]))
                 self.assertEqual(done, 1, said.getvalue())
                 self.assertIn("anthropic-key", said.getvalue())
+
+    # A26 ------------------------------------------------------------------
+    def test_a26_a_junction_cycle_fails_closed_and_aliases_are_each_walked(self):
+        """GPT review of ec2a8f0, R22-F2: both walks descend into a junction (A25), and neither kept the directories
+        above the one it lists, so a junction that leads back to one of them was walked round and round: the
+        machine's walk (store_files(strict=True)) until the system refused a lookup through too many links, the
+        commit's (user_checkout.files_below()) until locate() met MAX_LINKS. Both walks stop at their first
+        failure, so they did fail closed, but only at the system's limit (40 levels down on Linux), with a
+        message that named neither the junction nor the cycle, and how deep that is depends on the system. A
+        directory whose identity (device, inode) is that of one above it now fails closed in both walks, the
+        first time it is met. A directory reached by
+        two junctions that is not above them is walked under each: only the walk's own ancestry counts, so no
+        store is skipped for having been seen under another name. Real junctions on Windows, with Path.rglob() as
+        the oracle for the aliases; elsewhere links to directories taken for junctions, as in A25. Each walk is
+        stopped after LIMIT listings, so a walk that does not end fails the test rather than hanging it."""
+        uc = cads.user_checkout
+        windows = sys.platform == "win32"
+        limit = 200
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            app, shared = machine / "app", machine / "shared"
+            for d in (checkout, tree, app, shared):
+                d.mkdir(parents=True)
+            (app / "desktop-v2.db").write_bytes(b"the machine's own")
+            (shared / "desktop-v2.db").write_bytes(b"shared")
+            junctions: set[tuple[int, int]] = set()
+
+            def junction(at: Path, to: Path) -> None:
+                if windows:
+                    import _winapi
+                    _winapi.CreateJunction(str(to), str(at))
+                else:
+                    os.symlink(to, at)
+                st = os.lstat(at)
+                junctions.add((st.st_dev, st.st_ino))
+
+            real_scandir, real_reparse, real_listing = os.scandir, uc._reparse, uc.listing
+            listings = {"machine": 0, "commit": 0}
+
+            def taken_for_junction(st) -> bool:
+                return (st.st_dev, st.st_ino) in junctions and stat.S_ISLNK(st.st_mode)
+
+            class Entry:
+                def __init__(self, entry):
+                    self._entry, self.name, self.path = entry, entry.name, entry.path
+
+                def is_dir(self, follow_symlinks=True):
+                    if not follow_symlinks and taken_for_junction(os.lstat(self.path)):
+                        return True
+                    return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+                def __getattr__(self, name):
+                    return getattr(self._entry, name)
+
+            @contextlib.contextmanager
+            def counted_scandir(path):
+                listings["machine"] += 1
+                if listings["machine"] > limit:
+                    raise AssertionError(f"the machine's walk did not stop: {limit} listings")
+                with real_scandir(path) as entries:
+                    yield entries if windows else (Entry(e) for e in entries)
+
+            def counted_listing(location, checkout, tree):
+                listings["commit"] += 1
+                if listings["commit"] > limit:
+                    raise AssertionError(f"the commit's walk did not stop: {limit} listings")
+                return real_listing(location, checkout, tree)
+
+            def reparse(st):
+                return "junction" if taken_for_junction(st) else real_reparse(st)
+
+            def walks() -> tuple[list[str], list[str]]:
+                listings.update(machine=0, commit=0)
+                machine_walk = sorted(p.relative_to(app).as_posix() for p in cads.store_files(app, strict=True))
+                commit_walk = sorted(p.relative_to(app).as_posix() for p in uc.files_below(app, checkout, tree,
+                                                                                         cads.STORE_GLOB))
+                return machine_walk, commit_walk
+
+            junction(app / "one", shared)
+            junction(app / "two", shared)
+            with contextlib.ExitStack() as simulated:
+                simulated.enter_context(mock.patch.object(os, "scandir", counted_scandir))
+                simulated.enter_context(mock.patch.object(uc, "listing", counted_listing))
+                if not windows:
+                    simulated.enter_context(mock.patch.object(uc, "_reparse", reparse))
+                self.assertEqual(uc._reparse(os.lstat(app / "one")), "junction", "precondition: taken for a junction")
+
+                # aliases: the directory both junctions name is walked under each
+                machine_walk, commit_walk = walks()
+                self.assertEqual(machine_walk, ["desktop-v2.db", "one/desktop-v2.db", "two/desktop-v2.db"])
+                self.assertEqual(commit_walk, machine_walk)
+                if windows:
+                    self.assertEqual(sorted(p.relative_to(app).as_posix() for p in app.rglob(cads.STORE_GLOB)),
+                                     machine_walk, "Path.rglob() on Windows")
+
+                # a cycle: two junctions back to the root
+                junction(app / "back", app)
+                junction(app / "again", app)
+                self.assertEqual(uc._reparse(os.lstat(app / "back")), "junction", "precondition: taken for a junction")
+                listings.update(machine=0, commit=0)
+                with self.assertRaises(cads.FailClosed) as machine_refused:
+                    cads.store_files(app, strict=True)
+                self.assertIn("leads back to", str(machine_refused.exception))
+                self.assertLessEqual(listings["machine"], 6, "fails closed the first time it meets the cycle")
+                with self.assertRaises(OSError) as commit_refused:
+                    uc.files_below(app, checkout, tree, cads.STORE_GLOB)
+                self.assertEqual(commit_refused.exception.errno, errno.ELOOP)
+                self.assertIn("leads back to", str(commit_refused.exception))
+                self.assertLessEqual(listings["commit"], 6, "fails closed the first time it meets the cycle")
+
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {"HOME": str(tmp / "caller-home"), "FREEBUFF_APP_DB_DIR": str(app)}), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    os.environ.pop("USERPROFILE", None)
+                    listings.update(machine=0, commit=0)
+                    done = cads.run(cads.parse_args(["--baseline", str(tmp / "b.json"), "--user-checkout",
+                                                     str(checkout), "--committed-tree", str(tree)]))
+                self.assertEqual(done, 2, said.getvalue())
+                self.assertIn("FAIL-CLOSED", said.getvalue())
+                self.assertIn("leads back to", said.getvalue())
 
 
 if __name__ == "__main__":
