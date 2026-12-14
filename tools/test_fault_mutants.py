@@ -6030,8 +6030,11 @@ class Matcher(unittest.TestCase):
     def test_r36_f2_a_child_stopped_while_installing_the_hook_ran_none_of_its_code(self):
         preds, w = world()
         starting = {"event": "starting", "pid": 101, "ppid": 100}
-        self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], starting]), [])  # killed in sitecustomize
-        got = self.problems(preds, [w["launch"], w["spawn"], dict(starting, ppid=99)])  # another parent's child
+        ended = {"event": "exit", "child": 101, "status": -9, "pid": 100, "proc": "p", "case": w["launch"]["case"]}
+        self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], starting, ended]), [])  # killed, reaped
+        got = self.problems(preds, [w["launch"], w["spawn"], starting])  # GPT on f8771df, F1: no end recorded
+        self.assertTrue(any("with no exit status recorded" in p for p in got), got)
+        got = self.problems(preds, [w["launch"], w["spawn"], dict(starting, ppid=99), ended])  # another's child
         self.assertTrue(any("0 startup handshakes" in p for p in got), got)
 
     def test_r36_f2_a_repository_program_given_a_python_command_shows_its_child(self):
@@ -6054,9 +6057,11 @@ class Matcher(unittest.TestCase):
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
             (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("ORIGINAL = 1\n", encoding="utf-8")
             copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+            preds["tools/fx.py"]["lines"].append(("launch", 10, 10, ("py", frozenset({"brief_route.py"}))))
+            launch = dict(w["launch"], argv=[PY, copy])
             for text, flagged in (("print('harmless')\n", True), ("ORIGINAL = 1\n", False)):  # the copy, control
                 main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=text)
-                got = load_tool().audit_problems([main], preds, td)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main], preds, td)[0]
                 self.assertEqual(any(copy in p for p in got), flagged, got)
 
     def test_gpt_r36_f3_a_carrier_is_the_file_its_test_wrote(self):
@@ -6100,7 +6105,7 @@ class Matcher(unittest.TestCase):
             (Path(td) / "tools").mkdir()
             keeper = str(Path(td) / "tools" / "keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
-            launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper],
+            launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
                           script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", 10]],
                           **{"class": "repo"})
             shake = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) kept the parent's token, not its own
@@ -6152,9 +6157,43 @@ class Matcher(unittest.TestCase):
             shake = dict(w["shake"], ppid=101, pid=102)
             for text, flagged in (("pass\n", False), ("print('edited')\n", True)):
                 main = dict(w["main"], pid=102, event="cpython.run_file", main=str(Path(td) / "tools" / "keeper.py"),
-                            text=text)
+                            text=text, argv=[PY, str(Path(td) / "tools" / "keeper.py")])
                 got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
                 self.assertEqual(any("whose bytes are not that file's at the head" in p for p in got), flagged, got)
+
+    def test_r38_f1_one_chain_per_child_through_the_keeper(self):
+        """GPT on f8771df, F1: a keeper's child with two handshakes; a child running another head script than its
+        launch gave; a repository-file child whose launch is another case's; a direct child whose argv is not its
+        launch's; the keeper's start-only child with no recorded end. Controls: each as its launch gave it."""
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tools").mkdir()
+            a, b = str(Path(td) / "tools" / "a.py"), str(Path(td) / "tools" / "b.py")
+            Path(a).write_text("A = 1\n", encoding="utf-8")
+            Path(b).write_text("B = 1\n", encoding="utf-8")
+            k = self.keeper(td, w, [PY, a])
+            shake = dict(w["shake"], ppid=101, pid=102)
+            main = dict(w["main"], pid=102, event="cpython.run_file", main=a, text="A = 1\n", argv=[PY, a])
+            tool = load_tool()
+
+            def got(*records):
+                return tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+            self.assertEqual(got(shake, main), [])  # control: the head script its launch gave
+            self.assertTrue(any("2 startup handshakes" in p for p in got(shake, dict(shake), main)))
+            other = dict(main, main=b, text="B = 1\n", argv=[PY, b])  # another head file than the one given
+            self.assertTrue(any("where its launch gave" in p for p in got(shake, other)), got(shake, other))
+            late = [dict(k, case="tools.fx.T.test_b"), w["spawn"], shake, main]  # its launch: another case's
+            found = tool.audit_problems(late, preds, td)[0]
+            self.assertTrue(any("the launch that started it is another case's" in p for p in found), found)
+            k2 = self.keeper(td, w, [PY, "-c", "pass"])
+            start = {"event": "starting", "pid": 102, "ppid": 101}
+            ended = {"event": "exit", "child": 101, "status": -9, "pid": 100, "proc": "p", "case": k2["case"]}
+            stopped = tool.audit_problems([k2, w["spawn"], start], preds, td)[0]
+            self.assertTrue(any("the program's exit was not recorded" in p for p in stopped), stopped)
+            self.assertEqual(tool.audit_problems([k2, w["spawn"], start, ended], preds, td)[0], [])  # control
+        bad = dict(w["main"], argv=[PY, "-c", "pass", "extra"])  # a direct child: not the command its launch gave
+        found = self.problems(preds, [w["launch"], w["spawn"], w["shake"], bad])
+        self.assertTrue(any("where its launch gave" in p for p in found), found)
 
     def test_r37_f12_a_grandchild_is_judged_by_the_same_rules(self):
         preds, w = world()
