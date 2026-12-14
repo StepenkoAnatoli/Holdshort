@@ -1839,8 +1839,10 @@ class CredentialHygiene(unittest.TestCase):
         for raw in ("./\u00e9/../../b", "x\udcff"):
             with self.subTest(refused=raw), self.assertRaises(cch.FailClosed):
                 cch.git_normalized(raw, windows=True)
-        self.assertEqual(cch.git_normalized("./\u00e9/../../b", windows=False).encode("utf-8", "surrogateescape"),
-                         b"\xc3\xa9/\xa9/../../b", "POSIX keeps the bytes git opens")
+        if sys.platform != "win32":
+            # POSIX's own byte names, which os.fsdecode() can give only there: Windows' decodes strictly as UTF-8.
+            self.assertEqual(cch.git_normalized("./\u00e9/../../b", windows=False).encode("utf-8", "surrogateescape"),
+                             b"\xc3\xa9/\xa9/../../b", "POSIX keeps the bytes git opens")
 
     # C40 ------------------------------------------------------------------
     @unittest.skipUnless(sys.platform == "win32", "Git for Windows' own answer: the Windows CI job runs it")
