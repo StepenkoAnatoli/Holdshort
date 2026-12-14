@@ -920,6 +920,7 @@ from __future__ import annotations
 
 import errno
 import functools
+import inspect
 import json
 import os
 import re
@@ -974,6 +975,47 @@ def own_pid_view(why: str | None = None) -> None:
         raise unittest.SkipTest(f"this test reads pids in /proc: {why}")
 
 
+STAT_STATES = "RSDZTtWXxKPI"  # proc(5): every state a kernel has shown in /proc/<pid>/stat
+
+
+def parse_stat(text: str, pid: int | None = None) -> tuple[str, int, int]:
+    """One /proc/<pid>/stat record (or a task's), read strictly, as (state, parent, start time) (GPT's seventieth
+    review, F5: each reader took the field it needed from a record it did not check, so a record cut right after a
+    zombie's state read as an end, a start time that is not a number as another process, and a record cut short as a
+    running one): the pid (PID, if given), " (", the name up to the last ")", then at least the 50 fields Linux has
+    given since 3.5, the first one state letter proc(5) lists and every other an integer. Anything else raises
+    ValueError: a damaged record is never read as an end, nor as another process."""
+    head, close, rest = text.rpartition(")")
+    opened = head.find(" (")
+    number = head[:opened] if opened > 0 else ""
+    if not close or not (number.isascii() and number.isdigit()) or (pid is not None and int(number) != pid):
+        raise ValueError(f"not a /proc/<pid>/stat record: {text!r}")
+    fields = rest.split()
+    if len(fields) < 50 or len(fields[0]) != 1 or fields[0] not in STAT_STATES:
+        raise ValueError(f"not a /proc/<pid>/stat record: {text!r}")
+    for field in fields[1:]:
+        digits = field[1:] if field[:1] == "-" else field
+        if not (digits.isascii() and digits.isdigit()):
+            raise ValueError(f"not a /proc/<pid>/stat record: {text!r}")
+    return fields[0], int(fields[1]), int(fields[19])
+
+
+def stat_malformations(text: str) -> dict[str, str]:
+    """The tests' structured stand-ins for a damaged /proc/<pid>/stat, each made from the real record TEXT, and each
+    one parse_stat() refuses (GPT's seventieth review, F5), beside the garbage string and the refused read."""
+    head, _, rest = text.rpartition(")")
+    fields = rest.split()
+    start = [*fields[:19], "x", *fields[20:]]
+    return {"truncated after Z": f"{head}) Z",
+            "truncated state": f"{head}) ",
+            "nonnumeric start time": f"{head}) {' '.join(start)}\n",
+            "too few fields": f"{head}) {' '.join(fields[:10])}\n"}
+
+
+# the same source for the case program and B3's reaper: these definitions' own text (one parser, not a copy of it)
+STAT_PARSER = (f"STAT_STATES = {STAT_STATES!r}\n" + inspect.getsource(parse_stat) + inspect.getsource(stat_malformations))
+
+
 def alive(pid: int) -> bool:
     """True while the process exists and is not a zombie (a process whose main thread ended while another thread runs
     is alive). On Linux, read from /proc: only an entry shown gone (ENOENT; ESRCH, for one that ends while it is read)
@@ -993,17 +1035,17 @@ def alive(pid: int) -> bool:
         except OSError as e:
             raise AssertionError(f"whether process {pid} runs cannot be established: {path}: {e!r}") from e
 
-    def state(text: str, path: str) -> str:
+    def state(text: str, path: str, number: int) -> str:  # parse_stat(): a damaged record is never read as an end
         try:
-            return text[text.rindex(")") + 2]
-        except (ValueError, IndexError) as e:
+            return parse_stat(text, number)[0]
+        except ValueError as e:
             raise AssertionError(f"whether process {pid} runs cannot be established: {path} does not parse: "
                                  f"{text!r}") from e
 
     stat = read(f"/proc/{pid}/stat")
     if stat is None:
         return False
-    if state(stat, f"/proc/{pid}/stat") != "Z":
+    if state(stat, f"/proc/{pid}/stat", pid) != "Z":
         return True
     # Z is the main thread's state: a process whose main thread ended while another thread runs is still alive
     try:
@@ -1014,7 +1056,7 @@ def alive(pid: int) -> bool:
         raise AssertionError(f"whether process {pid} runs cannot be established: /proc/{pid}/task: {e!r}") from e
     for tid in tasks:
         task = read(f"/proc/{pid}/task/{tid}/stat")
-        if task is not None and state(task, f"/proc/{pid}/task/{tid}/stat") not in "ZX":
+        if task is not None and state(task, f"/proc/{pid}/task/{tid}/stat", int(tid)) not in "ZX":
             return True
     return False
 
@@ -1415,7 +1457,7 @@ class Crash(unittest.TestCase):
         _, grand = self.pids_of_tree()
         own_pid_view()  # its /proc/<pid> files are this runner's pids'
         stat = Path(f"/proc/{grand}/stat").read_text()
-        self.assertEqual(stat[stat.rindex(")") + 2], "Z")  # what /proc/<pid>/stat shows of it
+        self.assertEqual(parse_stat(stat, grand)[0], "Z")  # what /proc/<pid>/stat shows of it
         self.assertTrue(alive(grand))
         self.assertNotEqual(he._proc_stat(grand)[0], "Z")
         self.assertIn(grand, he._descendants(he._proc_table(), p.pid, set()))
@@ -1738,7 +1780,7 @@ def alive(pid):  # where /proc is not this case's own PID view, the runner is to
                 st = f.read()
         except (FileNotFoundError, ProcessLookupError):
             return False
-        return st[st.rindex(")") + 2] != "Z"
+        return parse_stat(st, pid)[0] != "Z"  # a damaged record raises ValueError (GPT's seventieth review, F5)
     try:
         os.kill(pid, 0)
         return True
@@ -1823,6 +1865,7 @@ def fake_run(pidfd, pgid):  # the supervisor's side of a keeper that has ended: 
     run.pgid, run.pidfd = pgid, pidfd
     return run
 #@PROC_STAT_OWNER@
+#@STAT_PARSER@
 #@B3_CONTROL@
 def deny_pidfd_send_signal(err, trap=False):  # B1, B3: a real seccomp filter on this process and its children; why not
     # it could not be installed, or None. With trap, the call raises SIGSYS (SECCOMP_RET_TRAP) instead of failing with err
@@ -2022,14 +2065,28 @@ elif case == "alive-unreadable":  # this program's alive(), asked of a live proc
         if file == target:
             return io.StringIO("the test's stand-in: not a stat")
         return real_open(file, *args, **kwargs)
-    for key, stand_in in (("unreadable", unreadable), ("malformed", malformed)):
+    with real_open(target) as f:  # the structured damage, made from its real record (GPT's seventieth review, F5)
+        damage = stat_malformations(f.read())
+    def damaged(text):
+        def stand_in(file, *args, **kwargs):
+            if file == target:
+                return io.StringIO(text)
+            return real_open(file, *args, **kwargs)
+        return stand_in
+    out["damaged"] = {}
+    for key, stand_in in (("unreadable", unreadable), ("malformed", malformed),
+                          *((kind, damaged(text)) for kind, text in damage.items())):
         builtins.open = stand_in
         try:
-            out[key] = f"answered {alive(sleeper.pid)!r}"
+            said = f"answered {alive(sleeper.pid)!r}"
         except (OSError, ValueError, IndexError) as e:
-            out[key] = type(e).__name__
+            said = type(e).__name__
         finally:
             builtins.open = real_open
+        if key in damage:
+            out["damaged"][key] = said
+        else:
+            out[key] = said
     out["readable"] = alive(sleeper.pid)
     sleeper.kill()
     sleeper.wait()
@@ -3326,7 +3383,7 @@ elif case.startswith("pid-reused-"):  # B2, as PID 1 of a pid namespace of its o
         pid = os.fork()
         if pid == 0:
             os._exit(0)
-        wait_until(lambda: open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the child's exit")
+        wait_until(lambda: parse_stat(open(f"/proc/{pid}/stat").read(), pid)[0] == "Z", "the child's exit")
     else:
         open(go, "w").close()
         wait_until(lambda: os.path.exists(xfile), "the helper's fork")
@@ -3342,7 +3399,7 @@ elif case.startswith("status-kept-"):  # B2, as PID 1 of a pid namespace of its 
     how = case.split("-")[2]
     he._become_subreaper()
     proc = subprocess.Popen(["sh", "-c", "exit 42"], start_new_session=True)
-    wait_until(lambda: open(f"/proc/{proc.pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the command's exit")
+    wait_until(lambda: parse_stat(open(f"/proc/{proc.pid}/stat").read(), proc.pid)[0] == "Z", "the command's exit")
     host_keeper._reap(proc)  # the keeper's reaper collects the command's status, as in its run loop
     out["first"] = proc.returncode
     with open("/proc/sys/kernel/ns_last_pid", "w") as f:
@@ -3350,7 +3407,7 @@ elif case.startswith("status-kept-"):  # B2, as PID 1 of a pid namespace of its 
     pid = os.fork()
     if pid == 0:
         os._exit(7)  # another child takes the command's pid and ends with another status
-    wait_until(lambda: open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the child's exit")
+    wait_until(lambda: parse_stat(open(f"/proc/{pid}/stat").read(), pid)[0] == "Z", "the child's exit")
     out["reused"] = pid == proc.pid
     if how == "reap":
         host_keeper._reap(proc)
@@ -3381,6 +3438,7 @@ except OSError as e:
 print("CONTROL", sys.argv[1], "ok", flush=True)
 '''
 REUSE = REUSE.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))
+REUSE = REUSE.replace("#@STAT_PARSER@\n", STAT_PARSER.lstrip("\n"))  # the runner's parser, the same source
 REUSE = REUSE.replace("#@PIDFD_RECORD@\n", PIDFD_RECORD.lstrip("\n"))
 REUSE = REUSE.replace("#@RECORD_KEEPER@\n", RECORD_KEEPER)
 REUSE = REUSE.replace("#@ACK_REPORT@\n", ACK_REPORT.lstrip("\n"))
@@ -3410,6 +3468,7 @@ B3_REAPER = r'''
 import ctypes, json, os, signal, subprocess, sys, time
 
 #@PROC_STAT_OWNER@
+#@STAT_PARSER@
 
 def own_view(read=None, getpid=os.getpid):
     """Why /proc is not this process's own PID view, or None: /proc/self/status's NSpid must be this pid alone (another
@@ -3453,9 +3512,9 @@ def children(listdir=os.listdir, read=None, me=None):
         except (OSError, ValueError) as e:  # refused (a restricted /proc, an LSM), or not read: whose child is unseen
             unreadable[int(name)] = repr(e)
             continue
-        try:
-            parent = stat[stat.rindex(")") + 2:].split()[1]  # the field after the state
-        except (ValueError, IndexError) as e:
+        try:  # parse_stat(): a damaged record is unreadable, never a child, nor taken for gone (GPT's seventieth
+            parent = str(parse_stat(stat, int(name))[1])  # review, F5)
+        except ValueError as e:
             unreadable[int(name)] = repr(e)
             continue
         if parent == me:
@@ -3656,6 +3715,7 @@ if __name__ == "__main__":
 '''
 
 B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
+B3_REAPER = B3_REAPER.replace("#@STAT_PARSER@\n", STAT_PARSER.lstrip("\n"))  # and the same stat parser
 
 # The probes a test runs before its cases, each in a process of its own, under the case's prefix. Each answers by one
 # protocol (GroupIdReuse.probe_answer): its whole stdout is one line, "NAME ok" or "NAME unavailable: <why>", the latter only
@@ -4740,14 +4800,17 @@ class GroupIdReuse(unittest.TestCase):
         for nspid in ("NSpid:\n", "NSpid:\tseven\n", "NSpid:\t7 x\n"):  # and an NSpid line it does not know, too
             with self.assertRaises(ValueError, msg=nspid):
                 own_view(lambda path, nspid=nspid: "Name:\tpython3\n" + nspid, getpid=lambda: 7)
-        stats = {"10": "10 (sh) S 7 10 10", "11": "11 (python3) S 99 11 11",  # 11: new, but not the reaper's child
-                 "12": "12 (sleep) Z 7 12 12",  # ended and not reaped: still its child
+        def record(pid: int, name: str, state: str, parent: int) -> str:  # a whole record: 50 fields after the name
+            return f"{pid} ({name}) {state} {parent} " + " ".join(["1"] * 48) + "\n"
+        stats = {"10": record(10, "sh", "S", 7), "11": record(11, "python3", "S", 99),  # 11: not the reaper's child
+                 "12": record(12, "sleep", "Z", 7),  # ended and not reaped: still its child
                  "13": FileNotFoundError(errno.ENOENT, "gone"),  # ended and reaped between the listing and its read
-                 "14": "14 (a) b) S 7 1 1",  # a name with ") " in it
+                 "14": record(14, "a) b", "S", 7),  # a name with ") " in it
                  "15": PermissionError(errno.EACCES, "denied"),  # a restricted /proc: whose child it is cannot be seen
                  "16": ProcessLookupError(errno.ESRCH, "gone"),  # ended while its stat was read
                  "17": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),  # a reader that decodes
-                 "18": "18 (cut)"}  # no fields after its name
+                 "18": "18 (cut)",  # no fields after its name
+                 "19": "19 (sleep) S 7 19 19\n"}  # cut short after its parent (GPT's seventieth review, F5)
 
         def read(path):
             value = stats[path.split("/")[2]]
@@ -4755,8 +4818,8 @@ class GroupIdReuse(unittest.TestCase):
                 raise value
             return value
         found, unreadable = children(listdir=lambda d: ["self", "10", "11", "12", "13", "14", "15", "16", "17", "18",
-                                                         "sys"], read=read, me=7)
-        self.assertEqual((found, sorted(unreadable)), ([10, 12, 14], [15, 17, 18]))  # never taken for gone or signalled
+                                                         "19", "sys"], read=read, me=7)
+        self.assertEqual((found, sorted(unreadable)), ([10, 12, 14], [15, 17, 18, 19]))  # never gone, nor signalled
         self.assertIn("PermissionError", unreadable[15])
         self.assertIn("UnicodeDecodeError", unreadable[17])  # and the census goes on (the break test of 1a06ad7, H2)
 
@@ -6777,7 +6840,10 @@ class GroupIdReuse(unittest.TestCase):
         (alive(), gone_within()) and by the case program (its alive()), and each took any error reading
         /proc/<pid>/stat for an end, so a test that a process ended could pass while it ran. Asked of a live sleeper
         whose stat cannot be read (EACCES: this test's stand-in), or does not parse, each now fails or raises with
-        that observation; with the real read, each finds it running."""
+        that observation; with the real read, each finds it running. "Does not parse" is a garbage string, and each
+        structured damage of its real record (GPT's seventieth review, F5: a record cut right after a zombie's state
+        read as an end, one cut short, or cut in its state, as a running process): parse_stat(), the one parser
+        every reader here uses, refuses each, and accepts the real record."""
         from unittest import mock
         own_pid_view()
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -6792,13 +6858,29 @@ class GroupIdReuse(unittest.TestCase):
                 if path == target:
                     return "this test's stand-in: not a stat"
                 return real(path, *args, **kwargs)
-            for stand_in in (unreadable, malformed):
+            record = real(target)
+            self.assertEqual(parse_stat(record, sleeper.pid)[1], os.getpid(), record)
+            damage = stat_malformations(record)
+            self.assertEqual(sorted(damage), ["nonnumeric start time", "too few fields", "truncated after Z",
+                                              "truncated state"])
+            stand_ins = [(unreadable.__name__, unreadable, "this test's stand-in"),
+                         (malformed.__name__, malformed, "this test's stand-in")]
+            for kind, text in damage.items():
+                with self.assertRaises(ValueError, msg=kind):
+                    parse_stat(text, sleeper.pid)
+
+                def damaged(path, *args, text=text, **kwargs):
+                    if path == target:
+                        return text
+                    return real(path, *args, **kwargs)
+                stand_ins.append((kind, damaged, "does not parse"))
+            for kind, stand_in, said_here in stand_ins:
                 with mock.patch.object(Path, "read_text", stand_in):
                     for name, ask in (("alive", lambda: alive(sleeper.pid)),
                                       ("gone_within", lambda: gone_within(sleeper.pid, 0.2))):
-                        with self.assertRaises(AssertionError, msg=(name, stand_in.__name__)) as said:
+                        with self.assertRaises(AssertionError, msg=(name, kind)) as said:
                             ask()
-                        self.assertIn("this test's stand-in", str(said.exception), (name, stand_in.__name__))
+                        self.assertIn(said_here, str(said.exception), (name, kind))
             self.assertTrue(alive(sleeper.pid))
             self.assertFalse(gone_within(sleeper.pid, 0.2))
         finally:
@@ -6806,6 +6888,7 @@ class GroupIdReuse(unittest.TestCase):
             sleeper.wait(timeout=30)
         r = self.case("alive-unreadable")
         self.assertEqual((r["unreadable"], r["malformed"], r["readable"]), ("PermissionError", "ValueError", True), r)
+        self.assertEqual(r["damaged"], {kind: "ValueError" for kind in damage}, r)
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4_linux_a_case_namespace_ends_when_its_launcher_is_killed(self):
@@ -6846,12 +6929,14 @@ class GroupIdReuse(unittest.TestCase):
         prefix = ("unshare", "-rpf", "--mount-proc")  # without --kill-child: the namespace outlives its launcher
         self.need_unshare()
         self.need_namespace(prefix, self.no_pid_namespace)
+        damaged = ("truncated after Z", "truncated state", "nonnumeric start time", "too few fields")  # F5
         for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse"),
+                           *((kind, "does not parse") for kind in damaged),
                            ("unreadable from the start", "no child of")):
             with self.subTest(stat=kind):
                 refused: list[int] = []
                 unread: list[int] = []
-                identity: dict[int, str] = {}
+                identity: dict[int, int] = {}
 
                 def refuse(pid: int, flags: int = 0, refused=refused) -> int:
                     refused.append(pid)
@@ -6860,10 +6945,11 @@ class GroupIdReuse(unittest.TestCase):
                 def read_stat(pid: int, kind=kind, refused=refused, unread=unread) -> str:
                     if kind == "unreadable from the start" or pid in refused:
                         unread.append(pid)
-                        if kind != "malformed":
-                            raise PermissionError(errno.EACCES, "Permission denied (B4b's stand-in)",
-                                                  f"/proc/{pid}/stat")
-                        return "B4b's stand-in: not a stat"
+                        if kind == "malformed":
+                            return "B4b's stand-in: not a stat"
+                        if kind in damaged:  # made from the real record, after the refused open
+                            return stat_malformations(Path(f"/proc/{pid}/stat").read_text())[kind]
+                        raise PermissionError(errno.EACCES, "Permission denied (B4b's stand-in)", f"/proc/{pid}/stat")
                     return Path(f"/proc/{pid}/stat").read_text()
 
                 lifeline = Lifeline()
@@ -6926,7 +7012,7 @@ class GroupIdReuse(unittest.TestCase):
         import host_execution as he
         pidfd_open = pidfd_open or os.pidfd_open
         read_stat = read_stat or (lambda pid: Path(f"/proc/{pid}/stat").read_text())
-        identity: dict[int, str] = seen if seen is not None else {}  # each process the scan identified: its start time
+        identity: dict[int, int] = seen if seen is not None else {}  # each process the scan identified: its start time
         # the namespace's pid 1 starts a descendant, says so, and hangs, as a stuck case would: until its lifeline ends
         # (its pipe's end of file: the runner's write end closed, by the runner or by the kernel as the runner ends)
         code = ("import os, subprocess, sys\n"
@@ -6941,10 +7027,11 @@ class GroupIdReuse(unittest.TestCase):
         class Unobservable(Exception):
             """/proc/<pid>/stat could not be read, other than as gone, or did not parse: whether it runs is unknown."""
 
-        def observe(pid: int) -> tuple[str, int, str] | None:
+        def observe(pid: int) -> tuple[str, int, int] | None:
             """/proc/<pid>/stat's (state, parent, start time), from one read; None only where its entry is shown gone
-            (ENOENT; ESRCH, for a process that ended during the read). Any other error, and a stat that does not
-            parse, raise Unobservable: never taken for an end (GPT's sixty-ninth review, F3: they were read as gone)."""
+            (ENOENT; ESRCH, for a process that ended during the read). Any other error, and a record parse_stat()
+            refuses, raise Unobservable: never taken for an end (GPT's sixty-ninth review, F3: they were read as gone),
+            nor for another process (its seventieth, F5: a start time that was not a number was another one's)."""
             try:
                 text = read_stat(pid)
             except (FileNotFoundError, ProcessLookupError):
@@ -6952,9 +7039,8 @@ class GroupIdReuse(unittest.TestCase):
             except OSError as e:
                 raise Unobservable(f"/proc/{pid}/stat could not be read: {e!r}") from e
             try:
-                fields = text.rsplit(")", 1)[1].split()
-                return fields[0], int(fields[1]), fields[19]
-            except (IndexError, ValueError) as e:
+                return parse_stat(text, pid)
+            except ValueError as e:
                 raise Unobservable(f"/proc/{pid}/stat does not parse: {text!r}") from e
 
         def end_by_pidfd(fd: int) -> None:
