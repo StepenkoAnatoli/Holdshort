@@ -929,6 +929,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -7194,40 +7195,64 @@ class GroupIdReuse(unittest.TestCase):
         virtual environment), and a startup configuration that held in one and not the other made its processes lack,
         or be refused, what this runner has: R9 then skipped on its keeper's missing pidfd_open, and C8 and R12 expected
         no open, as if that were production's limit here. This test's stand-in is a configuration of the new
-        environment alone, run at each start ahead of the hook (a .pth importing a module of its own), chosen to differ
+        environment alone, run at each start after the hook (a .pth importing a module of its own, named to sort after
+        the hook's: the hook runs this runner's own startup, policies included, and a stand-in placed ahead of it was
+        undone where such a policy acts on the same call, so that the two did not differ), chosen to differ
         from what this runner's own Python answers: os.pidfd_open of another process refused (EPERM) there, where this
-        runner's open succeeds (removed where it is refused already, added where there is none).
-        recording_python() checks the context at each call, and must now fail, saying how the two differ; made without
-        the stand-in, it answered as this runner does."""
+        runner's open succeeds (removed where it is refused already, added where there is none). It acts in every launch
+        role, then in the keeper's alone (started -E -s), then in the watchdog's alone (started with no flags): the
+        context is checked per role (GPT's seventieth review, supplement), and a role left unchecked would pass here.
+        recording_python() checks the context at each call, and must fail in each row, naming the role that differs
+        where only one does; made without the stand-in, and again once it is removed, it answers as this runner does."""
         where = self.dir / "recording-context-venv"
         python = recording_python(where)  # as made: the same context as this runner's
         purelib = subprocess.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
                                  capture_output=True, text=True, check=True, timeout=60).stdout.strip()
         # a module of its own, imported by the .pth (a .pth line runs in exec() within site's addpackage(): a function
-        # defined there would not find the names that line binds), ahead of the hook's .pth, as a configuration would.
-        # It differs from what this runner's own Python answers here, whatever that is: where its pidfd_open of a
-        # child succeeds, that open is refused (EPERM); where the call is there but refused already (a runner-wide
-        # policy), the call is removed; where there is none, one is added, refusing
-        runner = recording_context(sys.executable, where)
-        if runner["api"]["pidfd_open"] and runner["calls"].get("pidfd_open") == "ok":
-            policy = ("_real = getattr(os, 'pidfd_open', None)\n"
-                      "def refused(pid, flags=0):  # another process's pidfd refused here; this process's own kept\n"
-                      "    if _real is not None and pid == os.getpid():\n"
-                      "        return _real(pid, flags)\n"
-                      "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
-                      "os.pidfd_open = refused\n")
-        elif runner["api"]["pidfd_open"]:
-            policy = "del os.pidfd_open\n"
-        else:
-            policy = ("def refused(pid, flags=0):\n"
-                      "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
-                      "os.pidfd_open = refused\n")
-        Path(purelib, "aa_holdshort_stand_in.py").write_text("import errno, os\n" + policy)
-        Path(purelib, "aa_holdshort_stand_in.pth").write_text("import aa_holdshort_stand_in\n")
-        with self.assertRaises(AssertionError) as said:
-            recording_python(where)
-        self.assertIn("the recording Python's context differs from this runner's", str(said.exception))
-        self.assertTrue("'calls'" in str(said.exception) or "'api'" in str(said.exception), str(said.exception))
+        # defined there would not find the names that line binds), after the hook's .pth (site reads them in name order).
+        # It differs from what this runner's own Python answers here in that role, whatever that is: where its
+        # pidfd_open of a child succeeds, that open is refused (EPERM); where the call is there but refused already (a
+        # runner-wide policy), the call is removed; where there is none, one is added, refusing
+        policies = {}
+        for role, flags in LAUNCH_ROLES.items():
+            runner = recording_context(sys.executable, where, flags)
+            if runner["api"]["pidfd_open"] and runner["calls"].get("pidfd_open") == "ok":
+                policies[role] = (
+                    "_real = getattr(os, 'pidfd_open', None)\n"
+                    "def refused(pid, flags=0):  # another process's pidfd refused here; this process's own kept\n"
+                    "    if _real is not None and pid == os.getpid():\n"
+                    "        return _real(pid, flags)\n"
+                    "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
+                    "os.pidfd_open = refused\n")
+            elif runner["api"]["pidfd_open"]:
+                policies[role] = "del os.pidfd_open\n"
+            else:
+                policies[role] = (
+                    "def refused(pid, flags=0):\n"
+                    "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
+                    "os.pidfd_open = refused\n")
+        # which role a start is, from its flags: the keeper's -E, the watchdog's none
+        started_as = {"keeper": "sys.flags.ignore_environment", "watchdog": "not sys.flags.ignore_environment"}
+        said_of = {"keeper": "(the keeper, started with -E -s;", "watchdog": "(the watchdog, started with no flags;"}
+        self.assertEqual(set(started_as), set(LAUNCH_ROLES))
+        module, pth = Path(purelib, "zz_holdshort_stand_in.py"), Path(purelib, "zz_holdshort_stand_in.pth")
+        self.assertEqual(sorted(p.name for p in Path(purelib).glob("*.pth")), ["holdshort_record.pth"])
+        for row, roles in (("every launch role", tuple(LAUNCH_ROLES)), ("the keeper's alone", ("keeper",)),
+                           ("the watchdog's alone", ("watchdog",))):
+            with self.subTest(stand_in=row):
+                module.write_text("import errno, os, sys\n" + "".join(
+                    f"if {started_as[role]}:\n" + textwrap.indent(policies[role], "    ") for role in roles))
+                pth.write_text("import zz_holdshort_stand_in\n")
+                with self.assertRaises(AssertionError) as said:
+                    recording_python(where)
+                self.assertIn("the recording Python's context differs from this runner's", str(said.exception))
+                self.assertTrue("'calls'" in str(said.exception) or "'api'" in str(said.exception),
+                                str(said.exception))
+                if len(roles) == 1:
+                    self.assertIn(said_of[roles[0]], str(said.exception))
+        pth.unlink()
+        module.unlink()
+        recording_python(where)  # the stand-in removed: the same context as this runner's again
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
     def test_r9_and_r12_fail_where_their_command_saw_no_mark_by_its_deadline(self):
