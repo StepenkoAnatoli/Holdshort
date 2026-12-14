@@ -59,6 +59,12 @@ Invariants under test (each one is a real failure mode, not decoration):
   A22. (GPT review of 7133cc0, R20-F1) the machine's walk and the commit's walk take a name for a store alike,
        as Path.rglob() does on the platform: natively, on every CI platform, and with Windows' case rule
        simulated, where the commit's walk passed over a DESKTOP-V2.DB that the machine's walk took for a store
+  A23. (GPT review of 0298984, R21-F1) a lookup user_checkout.locate() refuses as one it does not model (Windows: a
+       verbatim name, a reparse point outside the checkout) is never left to the run on the user's checkout, with
+       no entry of the commit on the way or one: at the root FREEBUFF_APP_DB_DIR names, at the default root, and at
+       a store that run's scan reads too (a link on the machine into the checkout), the commit's run fails CLOSED,
+       where it read SKIP over a store the commit holds. The refusal is injected, on every platform; A24 makes it
+       natively on Windows
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -789,6 +795,116 @@ class AppDbSecrets(unittest.TestCase):
                         self.assertEqual(uc.name_matches(name, cads.STORE_GLOB),
                                          flavour(name).match(cads.STORE_GLOB))
             self.assertEqual(uc.NAMES_FOLD_CASE, os.path.normcase("Aa") != "Aa")
+
+    # A23 ------------------------------------------------------------------
+    def test_a23_a_lookup_not_modeled_is_never_left_to_the_user_checkout_run(self):
+        """GPT review of 0298984, R21-F1: on Windows locate() refuses a lookup it does not model as an "error" whose
+        message begins with NOT_MODELED, often with no entry of the commit on the way (used_commit False), and
+        user_checkout.changes() took that for a location the commit does not change. committed_app_dirs() skipped
+        the root, and committed_stores() left a store to the run on the user's checkout where that run's scan reads
+        the same name, so the commit's run read SKIP over a store the commit holds. What lies past a refused lookup
+        is not known: it counts as a change, and the run fails closed. The refusal is injected at
+        user_checkout.locate(), the seam both walks call (no other platform refuses a lookup): at the root
+        FREEBUFF_APP_DB_DIR names, at the default root, and at a store that is a link on the machine into the
+        checkout, whose target Windows refuses only when the link is followed (a device path, `\\\\.\\`; the
+        walk's own lookup of the link, not followed, passes). The same run without the refusal finds the token the
+        commit holds, so the refusal is what decides; A24 makes one natively on Windows."""
+        uc = cads.user_checkout
+        real = uc.locate
+        token = b"y " + FAKE_ANTHROPIC.encode()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+
+            def store(root: Path, data: bytes) -> Path:
+                (root / "projects" / "p1").mkdir(parents=True, exist_ok=True)
+                (root / "projects" / "p1" / "desktop-v2.db").write_bytes(data)
+                return root / "projects" / "p1" / "desktop-v2.db"
+
+            for n, label in enumerate(("the root FREEBUFF_APP_DB_DIR names", "the default root",
+                                       "a store on the machine that leads into the checkout")):
+                checkout, tree, machine = tmp / f"checkout-{n}", tmp / f"tree-{n}", tmp / f"machine-{n}"
+                for d in (checkout, tree, machine):
+                    d.mkdir()
+                followed_only = False
+                if n == 0:
+                    app_dir, refused = "data/app", checkout / "data" / "app"
+                    store(tree / "data" / "app", token)
+                elif n == 1:
+                    app_dir, refused = None, checkout / ".config" / "freebuff-desktop"
+                    store(tree / ".config" / "freebuff-desktop", token)
+                else:
+                    app_dir, followed_only = str(machine / "app"), True
+                    refused = store(machine / "app", b"")
+                    refused.unlink()
+                    os.symlink(checkout / "x.db", refused)
+                    (checkout / "x.db").write_bytes(b"clean")       # the working tree's copy
+                    (tree / "x.db").write_bytes(token)              # the commit's
+                asked: list[bool] = []
+
+                def locate(location, where, held, follow=True, refused=refused, followed_only=followed_only,
+                           asked=asked):
+                    if Path(uc.raw_path(location, where)) == refused and (follow or not followed_only):
+                        asked.append(follow)
+                        return uc.Location("error", refused, "machine",
+                                           error=f"{uc.NOT_MODELED}: a refusal this test injects")
+                    return real(location, where, held, follow)
+
+                def committed(refusing: bool) -> tuple[int, str]:
+                    said = io.StringIO()
+                    with mock.patch.dict(os.environ, {"HOME": str(tmp / "caller-home")}), \
+                            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), \
+                            mock.patch.object(uc, "locate", locate if refusing else real):
+                        for name in ("USERPROFILE", "FREEBUFF_APP_DB_DIR"):
+                            os.environ.pop(name, None)
+                        if app_dir is not None:
+                            os.environ["FREEBUFF_APP_DB_DIR"] = app_dir
+                        done = cads.run(cads.parse_args(["--baseline", str(tmp / "b.json"), "--user-checkout",
+                                                         str(checkout), "--committed-tree", str(tree)]))
+                    return done, said.getvalue()
+
+                with self.subTest(refused=label):
+                    done, said = committed(refusing=False)
+                    self.assertEqual(done, 1, said)                      # control: the commit's token is found
+                    self.assertIn("anthropic-key", said)
+                    done, said = committed(refusing=True)
+                    self.assertTrue(asked, "precondition: the lookup was refused")
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn(f"not readable ({uc.NOT_MODELED}: a refusal this test injects)", said)
+
+    # A24 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform != "win32", "verbatim and device paths (\\\\?\\, \\\\.\\) are Windows' alone")
+    def test_a24_a_verbatim_app_root_fails_closed_on_windows(self):
+        """GPT review of 0298984, R21-F1, natively: FREEBUFF_APP_DB_DIR naming the checkout's data/app as a verbatim
+        (`\\\\?\\`) or device (`\\\\.\\`) path is a lookup locate() refuses, with no entry of the commit
+        on the way: the commit's run read SKIP over the commit's store there. It fails closed; the same root named
+        plainly finds the token."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            (tree / "data" / "app" / "projects" / "p1").mkdir(parents=True)
+            (tree / "data" / "app" / "projects" / "p1" / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def committed(app_dir: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120,
+                    env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
+
+            plain = str(checkout / "data" / "app")
+            found = committed(plain)
+            self.assertEqual(found.returncode, 1, found.stdout + found.stderr)     # control
+            self.assertIn("anthropic-key", found.stdout)
+            for form in ("\\\\?\\", "\\\\.\\"):
+                with self.subTest(form=form):
+                    refused = committed(form + plain)
+                    self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                    self.assertIn(cads.user_checkout.NOT_MODELED, refused.stderr)
 
 
 if __name__ == "__main__":

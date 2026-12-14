@@ -363,7 +363,13 @@ def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:
     """Whether the commit changes what is read at `location`, where locate() found `loc`: an entry of the commit is
     on the way, and the way does not end at an entry that the working tree's own lookup of `location` reaches as
     well (which the run on the user's checkout reads): both lookups succeed and end at the same entry
-    (_same_entry()). Where the working tree's lookup fails, or ends elsewhere, the commit changes it."""
+    (_same_entry()). Where the working tree's lookup fails, or ends elsewhere, the commit changes it. A lookup
+    that locate() refuses as one it does not model (an "error" whose message begins with NOT_MODELED) counts as
+    a change whether or not an entry of the commit was on the way before the refusal: what lies past it is not
+    known, so whether the commit changes it cannot be told, and the caller fails closed on it (GPT review of
+    0298984, R21-F1). The run on the user's checkout reads the working tree, never the commit."""
+    if loc.state == "error" and loc.error.startswith(NOT_MODELED):
+        return True
     if not loc.used_commit:
         return False
     return not (loc.state == "present" and loc.holder != "commit"

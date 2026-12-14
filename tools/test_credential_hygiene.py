@@ -148,6 +148,12 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        os.fsdecode() stopped the check with a traceback; an include of a path that is no UTF-8
        is skipped where nothing is there on POSIX, and fails closed on Windows, which takes a
        name as UTF-8 alone.
+  C42. (GPT review of 0298984, R21-F1) a lookup user_checkout.locate() refuses as one it does
+       not model (Windows: a verbatim name, a reparse point outside the checkout) is never
+       left to the run on the user's checkout, with no entry of the commit on the way or one:
+       at gh's hosts file, at .git-credentials and at a git config file, the commit's run
+       fails CLOSED, where it read clean over a token or a broken config the commit holds.
+       The refusal is injected, on every platform; C43 makes it natively on Windows.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -157,8 +163,10 @@ tools/check_secrets.py itself, and no test ever prints a credential-shaped value
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import importlib.util
+import io
 import json
 import ntpath
 import os
@@ -2000,6 +2008,106 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
                     self.assertIn(says, done.stdout + done.stderr)
                     self.assertNotIn("Traceback", done.stderr)
+
+    # C42 ------------------------------------------------------------------
+    def test_c42_a_lookup_not_modeled_is_never_left_to_the_user_checkout_run(self):
+        """GPT review of 0298984, R21-F1: on Windows locate() refuses a lookup it does not model as an "error" whose
+        message begins with NOT_MODELED, often with no entry of the commit on the way (used_commit False), and
+        user_checkout.changes() took that for a location the commit does not change: committed_locations() left
+        gh's hosts file and .git-credentials to the run on the user's checkout, and committed_git_config() skipped
+        the config file, so the commit's run read clean over a token or a broken config the commit holds. What lies
+        past a refused lookup is not known: it counts as a change, and the run fails closed. The refusal is injected
+        at user_checkout.locate(), the seam both kinds of location call (no other platform refuses a lookup); the
+        same run without it judges what the commit holds there, so the refusal is what decides."""
+        uc = cch.user_checkout
+        real = uc.locate
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            for n, (label, rel, body, extra, control, says) in enumerate((
+                    ("gh's hosts file", "rel-gh/hosts.yml", f"github.com:\n    oauth_token: {FAKE_PAT}\n",
+                     {"GH_CONFIG_DIR": "rel-gh"}, 1, "committed-credential: commit:hosts-token:github.com"),
+                    ("git's credential store", ".git-credentials", f"https://someone:{FAKE_PAT}@github.com\n", {},
+                     1, "committed-credential: commit:store-file:github.com"),
+                    ("a git config file", "conf/global", "[unclosed\n", {"GIT_CONFIG_GLOBAL": "conf/global"}, 2,
+                     "conf/global in the commit cannot be read as git config"))):
+                checkout, tree = tmp / f"checkout-{n}", tmp / f"tree-{n}"
+                subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tree / rel).write_text(body, encoding="utf-8")
+                refused = Path(checkout, *rel.split("/"))
+                asked: list[Path] = []
+
+                def locate(location, where, held, follow=True, refused=refused, asked=asked):
+                    if Path(uc.raw_path(location, where)) == refused:
+                        asked.append(refused)
+                        return uc.Location("error", refused, "machine",
+                                           error=f"{uc.NOT_MODELED}: a refusal this test injects")
+                    return real(location, where, held, follow)
+
+                def committed(refusing: bool) -> tuple[int, str]:
+                    said = io.StringIO()
+                    with mock.patch.dict(os.environ, {**env, **extra}), \
+                            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), \
+                            mock.patch.object(uc, "locate", locate if refusing else real):
+                        for name in set(os.environ) - set(env) - set(extra):
+                            del os.environ[name]
+                        done = cch.run(cch.parse_args(["--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                                                       str(checkout), "--committed-tree", str(tree)]))
+                    return done, said.getvalue()
+
+                with self.subTest(refused=label):
+                    done, said = committed(refusing=False)
+                    self.assertEqual(done, control, said)       # control: what the commit holds there is judged
+                    self.assertIn(says, said)
+                    done, said = committed(refusing=True)
+                    self.assertTrue(asked, "precondition: the lookup was refused")
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn(f"({uc.NOT_MODELED}: a refusal this test injects)", said)
+                    self.assertNotIn(FAKE_PAT, said)
+
+    # C43 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform != "win32", "verbatim and device paths (\\\\?\\, \\\\.\\) are Windows' alone")
+    def test_c43_a_verbatim_location_fails_closed_on_windows(self):
+        """GPT review of 0298984, R21-F1, natively: GH_CONFIG_DIR or GIT_CONFIG_GLOBAL naming a place in the checkout
+        as a verbatim (`\\\\?\\`) or device (`\\\\.\\`) path is a lookup locate() refuses, with no entry of
+        the commit on the way: the commit's run read clean over the commit's file there. It fails closed; the same
+        place named plainly is judged."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            for d in (tree / "rel-gh", tree / "conf", machine):
+                d.mkdir(parents=True)
+            (tree / "rel-gh" / "hosts.yml").write_text(f"github.com:\n    oauth_token: {FAKE_PAT}\n", encoding="utf-8")
+            (tree / "conf" / "global").write_text("[unclosed\n", encoding="utf-8")
+
+            def committed(**extra_env) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **extra_env})
+
+            for name, place, control, says in (
+                    ("GH_CONFIG_DIR", checkout / "rel-gh", 1, "committed-credential: commit:hosts-token:github.com"),
+                    ("GIT_CONFIG_GLOBAL", checkout / "conf" / "global", 2, "cannot be read as git config")):
+                judged = committed(**{name: str(place)})
+                self.assertEqual(judged.returncode, control, judged.stdout + judged.stderr)     # control
+                self.assertIn(says, judged.stdout + judged.stderr)
+                for form in ("\\\\?\\", "\\\\.\\"):
+                    with self.subTest(variable=name, form=form):
+                        refused = committed(**{name: form + str(place)})
+                        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                        self.assertIn(cch.user_checkout.NOT_MODELED, refused.stderr)
+                        self.assertNotIn(FAKE_PAT, refused.stdout + refused.stderr)
 
 
 if __name__ == "__main__":

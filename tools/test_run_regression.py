@@ -1447,6 +1447,23 @@ class Locate(unittest.TestCase):
         looped = self.uc.Location("present", self.user / "loop", "checkout", "file", True)
         self.assertTrue(self.uc.changes(self.user / "loop", looped, self.user))
 
+    def test_a_lookup_not_modeled_counts_as_a_change(self):
+        """GPT review of 0298984, R21-F1: a lookup locate() refuses as one it does not model (an "error" whose message
+        begins with NOT_MODELED) counts as a change, with no entry of the commit on the way too: what lies past the
+        refusal is not known, and a caller that took it for unchanged left it to the run on the user's checkout,
+        which reads the working tree. Any other error with no entry of the commit on the way is the machine's, read
+        by that run. The checkers' own runs: test_app_db_secrets A23, test_credential_hygiene C42."""
+        where = self.user / "x"
+        for used in (False, True):
+            with self.subTest(used_commit=used):
+                refused = self.uc.Location("error", where, "machine", used_commit=used,
+                                           error=f"{self.uc.NOT_MODELED}: a refusal")
+                self.assertTrue(self.uc.changes(where, refused, self.user))
+                with mock.patch.object(self.uc, "locate", return_value=refused):
+                    self.assertIs(self.uc.committed(where, self.user, self.commit), refused)
+        machine = self.uc.Location("error", where, "machine", error=os.strerror(errno.EACCES))
+        self.assertFalse(self.uc.changes(where, machine, self.user))
+
     def test_what_is_at_tells_nothing_from_something_unreadable(self):
         (self.user / "f").write_text("f\n", encoding="utf-8")
         os.symlink("nowhere", self.user / "dangling")
