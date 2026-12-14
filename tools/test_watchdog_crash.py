@@ -1752,12 +1752,32 @@ def startup_sitecustomize(python: str, role: str) -> str | None:
 # later run removes them only once it can take that lock itself, without waiting: never from a pid or a start time,
 # which name a process only in their own PID namespace and boot (GPT's seventy-second review, F3: a live run of another
 # PID namespace, sharing this interpreter, was taken for gone, and its hook removed). What it cannot remove is said, not
-# ignored. Where the hook cannot be written (a read-only site-packages), or a process of this interpreter started -E -s
-# is not recorded through it, the tests that record skip with that reason, or fail with HOLDSHORT_REQUIRE_SECCOMP=1:
-# they never run another interpreter.
+# ignored. Where the hook's files cannot be made (EROFS, EACCES or EPERM: a read-only or closed site-packages), the
+# tests that record skip with that reason, or fail with HOLDSHORT_REQUIRE_SECCOMP=1; where anything else goes wrong,
+# a process of this interpreter started -E -s not recorded through the installed hook included, they fail, whatever
+# the flag (GPT's seventy-second review, F4). They never run another interpreter.
 RECORD_LOCK = re.compile(r"zzzz_holdshort_record_([0-9a-f]{16})\.lock")
-RECORDING: dict = {}  # this run's hook once asked for: variable, value (its file), pth, lock (its descriptor); or
-# unavailable
+RECORDINGS: dict[str, dict] = {}  # each interpreter's hook once asked for: variable, value (its file), pth, hook,
+# lock_path, lock (its descriptor); or unavailable, or failed
+RECORDING: dict = RECORDINGS.setdefault(sys.executable, {})  # this runner's own
+# The answers by which a hook's files cannot be made in a site-packages here: the one inability that makes the recorded
+# tests' prerequisite unmet (GPT's seventy-second review, F4: anything the installed hook's probe answered, a failure or
+# a missing, damaged or foreign record, was taken for it too, and skipped them)
+HOOK_REFUSALS = (errno.EROFS, errno.EACCES, errno.EPERM)
+
+
+class HookUnavailable(Exception):
+    """A recording hook's file could not be made: an errno of HOOK_REFUSALS."""
+
+
+def made(what: str, make):
+    """MAKE()'s answer; where it raises an OSError of HOOK_REFUSALS, HookUnavailable, naming WHAT."""
+    try:
+        return make()
+    except OSError as e:
+        if e.errno in HOOK_REFUSALS:
+            raise HookUnavailable(f"{what} cannot be made: {e!r}") from e
+        raise
 
 
 def recording_site(python: str) -> str:
@@ -1858,11 +1878,11 @@ def install_recording_hook(python: str, hook: dict) -> None:
     _, failed = remove_left_hooks(site_dir)
     if failed:
         sys.stderr.write(f"recording hooks left in {site_dir} that could not be removed: {failed}\n")
-    files, hook["lock"] = claim_hook(site_dir)
+    files, hook["lock"] = made(f"its lock in {site_dir}", lambda: claim_hook(site_dir))
     hook.update(lock_path=files["lock"], hook=files["hook"])
-    Path(files["hook"]).write_text(RECORD_HOOK)
+    made(f"its hook {files['hook']}", lambda: Path(files["hook"]).write_text(RECORD_HOOK))
     variable = f"HOLDSHORT_RECORD_HOOK_{RECORD_LOCK.fullmatch(os.path.basename(files['lock']))[1]}"
-    with open(files["pth"], "x") as out:
+    with made(f"its .pth {files['pth']}", lambda: open(files["pth"], "x")) as out:
         hook.update(variable=variable, value=files["hook"], pth=files["pth"])
         out.write(f"import os; (_hook := os.environ.get({variable!r})) and "
                   f"exec(compile(open(_hook).read(), _hook, 'exec'), {{'__name__': 'holdshort_record'}})\n")
@@ -1874,34 +1894,50 @@ def install_recording_hook(python: str, hook: dict) -> None:
                    **{variable: files["hook"]})
         done = subprocess.run([python, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
                               timeout=60, env=env, check=False)
-        head = json.loads(Path(log).read_text().splitlines()[0]) if os.path.exists(log) else None
+        lines = Path(log).read_text().splitlines() if os.path.exists(log) else []
     finally:
         shutil.rmtree(where)
-    if done.returncode != 0 or not head or head["argv"][:1] != [python]:
-        raise OSError(errno.ENOEXEC, f"a process of {python} started -E -s was not recorded through "
-                                     f"{files['pth']}: {done.returncode} {head} {done.stderr[-1000:]!r}")
-
-
-def recording_hook() -> dict[str, str]:
-    """This run's recording hook in this runner's own interpreter, installed on first use (install_recording_hook) and
-    removed at this run's exit, or {"unavailable": why}."""
-    import atexit
-    if RECORDING:
-        return RECORDING
-    atexit.register(remove_recording_hook, RECORDING)
     try:
-        install_recording_hook(sys.executable, RECORDING)
-    except (OSError, ValueError) as e:
-        remove_recording_hook(RECORDING)
-        RECORDING.clear()
-        RECORDING["unavailable"] = f"the recording hook cannot be used in {sys.executable}'s site-packages here: {e}"
-    return RECORDING
+        head = json.loads(lines[0]) if lines else None
+    except ValueError:
+        head = lines[0]
+    if done.returncode != 0 or not isinstance(head, dict) or head.get("argv", [])[:1] != [python]:
+        raise AssertionError(f"a process of {python} started -E -s was not recorded through {files['pth']}: "
+                             f"{done.returncode} {head!r} {done.stderr[-1000:]!r}")
 
 
-def record_env(test: unittest.TestCase) -> dict[str, str]:
-    """What to add to the environment of a process TEST records (with its HOLDSHORT_RECORD). Where the hook cannot be
-    used here, TEST skips with the reason, or fails with HOLDSHORT_REQUIRE_SECCOMP=1."""
-    hook = recording_hook()
+def recording_hook(python: str = sys.executable) -> dict:
+    """This run's recording hook in PYTHON (this runner's own interpreter, but in this file's own tests), installed on
+    first use (install_recording_hook) and removed at this run's exit; or {"unavailable": why} where its files cannot be
+    made there (HookUnavailable), or {"failed": why} where anything else went wrong, the probe of the installed hook
+    included."""
+    import atexit
+    hook = RECORDINGS.setdefault(python, {})
+    if hook:
+        return hook
+    atexit.register(remove_recording_hook, hook)
+    try:
+        install_recording_hook(python, hook)
+    except (HookUnavailable, OSError, ValueError, AssertionError, subprocess.SubprocessError) as e:  # else raised
+        kind = "unavailable" if isinstance(e, HookUnavailable) else "failed"
+        why = (f"the recording hook cannot be used in {python}'s site-packages here: {e}" if kind == "unavailable" else
+               f"the recording hook was not shown working in {python}'s site-packages: {e!r}")
+        try:
+            remove_recording_hook(hook)
+        except OSError as left:
+            why += f"; and its files could not be removed: {left!r}"
+        hook.clear()
+        hook[kind] = why
+    return hook
+
+
+def record_env(test: unittest.TestCase, python: str = sys.executable) -> dict[str, str]:
+    """What to add to the environment of a process TEST records (with its HOLDSHORT_RECORD) under PYTHON. Where the hook's
+    files cannot be made here, TEST skips with the reason, or fails with HOLDSHORT_REQUIRE_SECCOMP=1; where anything
+    else went wrong with it, TEST fails, whatever the flag (GPT's seventy-second review, F4)."""
+    hook = recording_hook(python)
+    if "failed" in hook:
+        test.fail(hook["failed"])
     if "unavailable" in hook:
         if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
             test.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {hook['unavailable']}")
@@ -7529,6 +7565,66 @@ class GroupIdReuse(unittest.TestCase):
                         self.assertEqual(head["sitecustomize"], startup_sitecustomize(sys.executable, role), head)
                     else:
                         self.assertFalse(log.exists(), f"the hook recorded a process it was not asked to: {row}")
+
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_a_recording_hook_that_fails_its_probe_fails_the_recorded_tests(self):
+        """GPT's seventy-second review, F4: once the recording hook was installed, whatever its probe answered (a
+        failure, no record, a damaged one, or another process's) was taken for an unmet prerequisite, and the recorded
+        tests skipped: a defect of the recorder turned their coverage into skips. Only an identified inability to make
+        the hook's files here (EROFS, EACCES or EPERM) is that prerequisite now. Here, in an interpreter of this test's own
+        (a virtual environment of this runner's, its site-packages writable), the hook is installed as it is but for
+        what it does in the probe (RECORD_HOOK stood in for): it records nothing, a line that is not JSON, another
+        command line, or fails the probe. A test of this test's own that records under that interpreter (record_env)
+        must then fail, with HOLDSHORT_REQUIRE_SECCOMP=1 and without it. And where the hook's lock cannot be made
+        (claim_hook stood in for, refused with EROFS), it skips, or fails with the flag: the one unmet prerequisite."""
+        from unittest import mock
+        where = self.dir / "probe-defects"
+        made_venv = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
+                                   capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
+        python = str(where / "venv" / "bin" / "python")
+        site_dir = recording_site(python)
+        at_run = ("import json, os, sys\n"
+                  "def _at_run(event, args):\n"
+                  "    if event == 'cpython.run_file':\n"
+                  "        ACT\n"
+                  "sys.addaudithook(_at_run)\n")
+        write = ("for _e in json.loads(os.environ.get('HOLDSHORT_RECORD') or '{}').values():\n"
+                 "            open(_e['calls'], 'a').write(LINE + '\\n')")
+        rows = {"no record": "",
+                "a line that is not JSON": at_run.replace("ACT", write.replace("LINE", repr("{not json"))),
+                "another command line": at_run.replace("ACT", write.replace("LINE", repr(json.dumps(
+                    {"argv": ["another"], "pid": 0, "sitecustomize": None})))),
+                "the probe fails": at_run.replace("ACT", "raise RuntimeError('a defect of the recorder')")}
+
+        class Records(unittest.TestCase):
+            def runTest(inner):
+                record_env(inner, python)
+
+        def refused_lock(site: str):
+            raise OSError(errno.EROFS, "Read-only file system (a stand-in)")
+        for strict in (False, True):
+            env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_SECCOMP"}
+            if strict:
+                env["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
+            for row, stand_in in [*rows.items(), ("its lock refused (EROFS)", None)]:
+                with self.subTest(row=row, strict=strict):
+                    RECORDINGS.pop(python, None)
+                    patches = ({"RECORD_HOOK": stand_in} if stand_in is not None else {"claim_hook": refused_lock})
+                    result = unittest.TestResult()
+                    with mock.patch.dict(globals(), patches), mock.patch.dict(os.environ, env, clear=True):
+                        Records().run(result)
+                    hook = RECORDINGS.pop(python, {})
+                    self.assertEqual(result.errors, [], result.errors)
+                    if stand_in is None and not strict:
+                        self.assertEqual((len(result.skipped), result.failures), (1, []), hook)
+                        self.assertIn("cannot be made", result.skipped[0][1], hook)
+                    else:
+                        self.assertEqual((len(result.failures), result.skipped), (1, []), hook)
+                        if stand_in is not None:
+                            self.assertIn("was not shown working", result.failures[0][1], hook)
+                    self.assertEqual([n for n in os.listdir(site_dir) if n.startswith("zzzz_holdshort_record_")], [],
+                                     "the hook's files were left after it failed")
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_a_recording_hook_is_removed_only_once_its_owner_has_ended(self):
