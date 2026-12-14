@@ -72,8 +72,8 @@ index, and these tests pin it:
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
-worktree left behind is caught. POSIX only: the hook is a bash script, and Windows CI does
-not commit through it.
+worktree left behind is caught. On Windows too, under Git for Windows' bash (the Windows CI job),
+but for the cases that send POSIX signals to a process group, which Windows does not have.
 """
 from __future__ import annotations
 
@@ -402,10 +402,14 @@ class Scratch:
             self.write("g.txt", "g-unstaged\n", base=base)
 
 
+# GPT review of 7133cc0 (Windows acceptance): the hook runs on Windows too, under Git for Windows' bash, and these
+# tests commit through it there (the Windows CI job). Only what Windows does not have is skipped: POSIX signals to a
+# process group (Windows has no SIGHUP, os.killpg() or setsid(); Ctrl+C reaches a console's processes otherwise).
+POSIX_SIGNALS = unittest.skipIf(sys.platform == "win32", "POSIX signals to a process group: Windows has none")
+
+
 class HookCase(unittest.TestCase):
     def setUp(self):
-        if sys.platform == "win32":
-            self.skipTest("the hook is a bash script; Windows CI does not commit through it")
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self._n = 0
@@ -1240,6 +1244,7 @@ class FailClosed(HookCase):
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
 
+    @POSIX_SIGNALS
     def test_interrupt_during_the_gate_leaves_nothing_behind(self):
         s = self.scratch()
         s.stop_merge()
@@ -1258,6 +1263,7 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("write-tree"), tree)
         self.assert_dirt_untouched(s, "untracked")
 
+    @POSIX_SIGNALS
     def test_a_signal_to_the_whole_commit_during_removal_leaves_nothing_behind(self):
         # The hook removes its worktree after a refusal, after an interrupt and after a passing
         # gate. Ctrl-C (SIGINT to the whole process group) during that removal must not stop it
@@ -1286,6 +1292,7 @@ class FailClosed(HookCase):
                 self.assert_no_leftovers(s)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
+    @POSIX_SIGNALS
     def test_a_signal_to_the_hook_during_removal_refuses_the_commit(self):
         # A signal that reaches only the hook (git goes on waiting for it) while it removes its
         # worktree after a passing gate: the removal finishes, and the commit is refused.
