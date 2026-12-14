@@ -230,7 +230,8 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     for nothing there: a form windows_full() does not model, in `location` or in a link's target; a junction, or
     another reparse point that names a path, in the checkout (the stash-based hook's checkout would hold the
     commit's entry there); a short 8.3 name in the checkout (the committed tree may give it to another entry);
-    and a trailing separator or `.` after a file."""
+    and a trailing separator or `.` after a file. On every platform, every lookup in a checkout the file system
+    gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another."""
     raw = os.fspath(location)
     checkout, tree = Path(checkout), Path(tree)
     if WINDOWS:
@@ -242,7 +243,16 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
         location = Path(raw)
         if not location.is_absolute():
             location = checkout / location
-    home = _key(os.stat(checkout))
+    home_st = os.stat(checkout)
+    if home_st.st_ino == 0:
+        # the walk knows the checkout by its identity (device, inode) alone, and a file system that gives no inode (0,
+        # as some Windows file systems do) gives every directory the checkout's: the walk took the root for the
+        # checkout, looked the commit up below it, found nothing, and the commit's key file passed (break test of
+        # 4b9b2dc). Refused, so the caller fails closed (changes()).
+        return Location("error", Path(raw_path(raw, checkout)), "machine",
+                        error=f"{NOT_MODELED}: the file system gives the checkout {checkout} no inode (0), so where a "
+                              "lookup enters it cannot be told")
+    home = _key(home_st)
     todo = list(location.parts[1:]) + _wants_dir(raw)
     cur = Path(location.anchor)     # outside the checkout: the directory reached, a path without links
     pos: list[str] | None = None    # inside: the components below the checkout
@@ -357,11 +367,13 @@ def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
     """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode).
     A lookup that fails (not there, ENOTDIR on the way, a loop, no permission) is the same as nothing: a
     lexical or non-strict comparison of the names (os.path.realpath()) would take `file/../x` for `x`, where
-    the lookup fails at `file`."""
+    the lookup fails at `file`. An entry the file system gives no inode (0, as some Windows file systems do) is the
+    same as no other: its identity cannot be told from another's (break test of 4b9b2dc)."""
     try:
-        return _key(os.stat(one)) == _key(os.stat(other))
+        first, second = os.stat(one), os.stat(other)
     except OSError:
         return False
+    return first.st_ino != 0 and _key(first) == _key(second)
 
 
 def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:

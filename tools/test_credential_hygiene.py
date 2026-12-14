@@ -163,6 +163,12 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
   C45. (same) natively: a key file the commit holds in `.secrets/holdshort` under a name shaped
        like a short 8.3 name (`KEY~1.PEM`), which locate() refuses in the checkout on Windows,
        fails CLOSED there; elsewhere the name is an ordinary one, flagged by name.
+  C46. (break test of 4b9b2dc) a checkout on a file system that gives no inode (0, as some
+       Windows file systems do): locate() knew the checkout by (device, inode) alone, took the
+       root for it, found nothing of the commit below it, and the commit's run read clean over
+       the key file the commit holds in `.secrets/holdshort`. Every lookup there is refused, so
+       the run fails CLOSED, and no two entries are the same entry (_same_entry()). The inode
+       is taken away at user_checkout's `os`, on every platform.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -2228,6 +2234,52 @@ class CredentialHygiene(unittest.TestCase):
             else:
                 self.assertEqual(done, 1, said)
                 self.assertIn("committed-credential: commit:plaintext-file:KEY~1.PEM", said)
+
+    # C46 ------------------------------------------------------------------
+    def test_c46_a_checkout_whose_file_system_gives_no_inode_fails_closed(self):
+        """Break test of 4b9b2dc: locate() knew the checkout by its identity (device, inode) alone. A file system
+        that gives every entry inode 0 gives every directory the checkout's identity: the walk took the root for
+        the checkout, looked the commit up below the root, found nothing, and the commit's run passed clean over
+        the key file the commit holds. walk_identity() already took inode 0 for no identity. The inode is taken
+        away at user_checkout's `os` (stat() and lstat(), one device for every entry), the symbols locate() and
+        _same_entry() call; the same run without it flags the key file, so the missing inode is what decides."""
+        uc = cch.user_checkout
+        real_os = uc.os
+
+        class NoInodes:
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            @staticmethod
+            def _zero(st):
+                return real_os.stat_result((st.st_mode, 0, 7, st.st_nlink, st.st_uid, st.st_gid, st.st_size,
+                                            int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+            def stat(self, path, *args, **kwargs):
+                return self._zero(real_os.stat(path, *args, **kwargs))
+
+            def lstat(self, path, *args, **kwargs):
+                return self._zero(real_os.lstat(path, *args, **kwargs))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 1, said)                     # control: the commit's key file is flagged
+            self.assertIn("committed-credential: commit:plaintext-file:router-key-file", said)
+            with mock.patch.object(uc, "os", NoInodes()):
+                self.assertEqual(uc.os.stat(checkout).st_ino, 0, "precondition: no inode")
+                key = checkout / ".secrets" / "holdshort" / "router-key-file"
+                loc = uc.locate(key, checkout, tree)
+                self.assertEqual(loc.state, "error", loc)
+                self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: the file system gives the checkout"), loc)
+                self.assertTrue(uc.changes(key, loc, checkout), "a refused lookup counts as a change")
+                self.assertFalse(uc._same_entry(checkout, tree), "no two entries are one without an inode")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("no inode (0)", said)
+            self.assertNotIn(FAKE_PAT, said)
 
 
 if __name__ == "__main__":
