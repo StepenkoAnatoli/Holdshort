@@ -1609,11 +1609,14 @@ def acknowledge_report(he, ack):
         return report
     def take_fd(self):
         fd = real_take(self)
-        report = last.get(id(self))
+        report = last.pop(id(self), None)  # the report this fd follows, consumed here
         if isinstance(report, dict) and type(report.get("pid")) is int and not os.path.exists(ack):
-            with open(ack + ".part", "w") as out:
-                out.write(str(report["pid"]))
-            os.rename(ack + ".part", ack)
+            try:  # a mark that cannot be written changes nothing production's reader does (GPT's seventieth
+                with open(ack + ".part", "w") as out:  # review's notes): it is missing then, and the command's own
+                    out.write(str(report["pid"]))  # record, that it saw none, fails the test (KEEPER_KILLER)
+                os.rename(ack + ".part", ack)
+            except OSError:
+                pass
         return fd
     he._Reports.next, he._Reports.take_fd = next_report, take_fd
 """
