@@ -1101,11 +1101,12 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertIn("git finds no repository in", lost.stderr)
 
     # C30 ------------------------------------------------------------------
-    @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
     def test_c30_a_secrets_dir_that_cannot_be_looked_up_is_not_absent(self):
         """Discovery completeness (GPT's invariant on 21880ae): Path.exists() takes a link loop for nothing there,
         so the machine's .secrets/holdshort as a loop read as "no secrets dir", and any key files were never
-        listed. It fails closed now; not there, or a link that leads nowhere, is still clean."""
+        listed. It fails closed now; not there, or a link that leads nowhere, is still clean. On every platform:
+        Windows has links, loops among them, and the test was skipped there whole, the absent and dangling cases
+        with the loop, on an assumption no run had checked (GPT review of 0298984, R21-F3)."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1335,11 +1336,12 @@ class CredentialHygiene(unittest.TestCase):
                                  (0, other, b"\n"), var.stderr)
 
     # C32 ------------------------------------------------------------------
-    @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
     def test_c32_a_legacy_folder_that_cannot_be_looked_up_is_not_absent(self):
         """Discovery completeness, the class of GPT's F3 on 25a0222: os.path.lexists() answers False where the
         lookup fails, so a legacy custody folder behind a link loop read as no folder, and with --secrets-dir
-        elsewhere nothing else looked at the home's .secrets. It fails closed now; nothing there is still clean."""
+        elsewhere nothing else looked at the home's .secrets. It fails closed now; nothing there is still clean.
+        On every platform: it was skipped on Windows on an assumption no run had checked (GPT review of 0298984,
+        R21-F3)."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1353,7 +1355,6 @@ class CredentialHygiene(unittest.TestCase):
             self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 
     # C33 ------------------------------------------------------------------
-    @unittest.skipIf(sys.platform == "win32", "the system file reaches the checkout through a link")
     def test_c33_the_system_config_is_looked_up_in_the_commit_whatever_the_machine_holds(self):
         """GPT review of fe30970, F1: the system config file git is built with was looked up in the commit only
         where the machine's copy held entries. Through a link into the checkout, where the working tree's file is
@@ -1362,13 +1363,16 @@ class CredentialHygiene(unittest.TestCase):
         which builtin_system_config() otherwise clears. GPT review of bfd0080, F1: where the file is not there, git
         names it only in its message, which shows a control byte as `?`, so a path holding a carriage return was
         kept as another path and the commit's file was never read. git var names it as it is (git 2.42 and later);
-        an older git fails closed."""
+        an older git fails closed. The plain name `etc` on every platform (GPT review of 0298984, R21-F3: the
+        test was skipped on Windows whole, though Windows has links); the names holding a carriage return, a
+        control byte or `?` only where a file name can hold one, which Windows refuses."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             checkout, tree, home = tmp / "checkout", tmp / "tree", tmp / "home"
             for d in (tree, home):
                 d.mkdir()
-            environ = {"PATH": os.environ.get("PATH", ""), "HOME": str(home)}
+            environ = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
+                       **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}}
             subprocess.run(["git", "init", "-q", str(checkout)], env=environ, check=True)
             real_run = subprocess.run
             builtin = Path()
@@ -1386,7 +1390,7 @@ class CredentialHygiene(unittest.TestCase):
                         mock.patch.object(cch.subprocess, "run", side_effect=built_with):
                     return cch.committed_git_config(tree, checkout)
 
-            for etc in ("etc", "et\rc", "et\x01c", "et?c"):
+            for etc in ("etc",) if sys.platform == "win32" else ("etc", "et\rc", "et\x01c", "et?c"):
                 (tmp / etc).mkdir()
                 builtin = tmp / etc / "gitconfig"
                 os.symlink(checkout / "sys.cfg", builtin)

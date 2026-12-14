@@ -1472,8 +1472,9 @@ class Locate(unittest.TestCase):
                           ("dangling", "a link that leads nowhere"), (Path("dangling") / "x", "missing")):
             with self.subTest(rel=str(rel)):
                 self.assertEqual(self.uc.what_is_at(self.user / rel), what)
-        if sys.platform != "win32":     # ELOOP: POSIX; Windows reports a loop otherwise
-            self.assertTrue(self.uc.what_is_at(self.user / "loop").startswith("not readable ("))
+        # a loop is not absent, nor a link that leads nowhere, on every platform: it was not checked on Windows, on
+        # an assumption no run had checked (GPT review of 0298984, R21-F3)
+        self.assertTrue(self.uc.what_is_at(self.user / "loop").startswith("not readable ("))
 
     def test_windows_paths_are_made_absolute_and_normal_by_name(self):
         """GPT review of 7133cc0, R20-F2: windows_full() takes a path as Windows takes it before the lookup, or refuses
@@ -1576,11 +1577,12 @@ class Locate(unittest.TestCase):
         self.assertEqual(self.uc.files_below(self.user / "dir", self.user, self.commit, "desktop-v2.*"),
                          [self.user / "dir" / "sub" / "desktop-v2.db"])
 
-    @unittest.skipIf(sys.platform == "win32", "a link loop is reported otherwise on Windows")
     def test_a_listing_that_cannot_be_made_is_never_empty(self):
-        """Discovery completeness (GPT's invariant on 21880ae): a directory whose lookup fails, or an entry below
-        it that cannot be looked up, so cannot be told a directory or not, raises; Path.rglob() passes over both,
-        and what is below them would go unread."""
+        """Discovery completeness (GPT's invariant on 21880ae): a directory whose lookup fails raises; Path.rglob()
+        passes over it, and what is below it would go unread. On every platform: Windows has link loops too, and
+        the test was skipped there whole, the absent directory and the link below with the loop, on an assumption
+        no run had checked (GPT review of 0298984, R21-F3). Directories this user may not list:
+        test_a_listing_this_user_may_not_make_is_never_empty."""
         os.symlink("loop", self.user / "loop")
         with self.assertRaises(OSError):
             self.uc.listing(self.user / "loop", self.user, self.commit)
@@ -1589,8 +1591,14 @@ class Locate(unittest.TestCase):
         self.assertEqual(self.uc.listing(self.user / "absent", self.user, self.commit), [], "nothing there: empty")
         # a link below is not descended, as Path.rglob() does not descend it, so a loop there is no error
         self.assertEqual(self.uc.files_below(self.user, self.user, self.commit, "desktop-v2.*"), [])
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has no POSIX permission bits: os.chmod() sets only the "
+                                              "read-only flag, and a directory stays listable")
+    def test_a_listing_this_user_may_not_make_is_never_empty(self):
+        """Discovery completeness (GPT's invariant on 21880ae): a directory that cannot be listed, or an entry below
+        it that cannot be looked up, so cannot be told a directory or not, raises."""
         if os.geteuid() == 0:
-            return      # root reads every directory: CI's non-root steps run the rest
+            self.skipTest("root reads every directory: CI's non-root steps run this")
         (self.user / "locked" / "sub").mkdir(parents=True)
         (self.user / "locked" / "sub" / "desktop-v2.db").write_text("x\n", encoding="utf-8")
         try:
