@@ -5618,6 +5618,31 @@ class Inventory(unittest.TestCase):
         self.assertEqual(sorted(b.lineno for b in names.py_bindings(reads[9], "handler")), [5, 8])  # middle's
         self.assertEqual(names.scope_disagreements(), [])
 
+    def test_r40_f4_a_lambda_inside_a_comprehension_is_refused(self):
+        """GPT on dd618a0, F4: on Python 3.10 and 3.11 a lambda in a comprehension's body has the comprehension's
+        target as a free name the comprehension owns, which the owner walk over function scopes misses (3.12 and
+        later inline the comprehension). No host suite, and none of #187's files, has a closure inside a
+        comprehension: the form is refused, on every version, with or without an enclosing local of the same name.
+        A lambda in the first iterable (evaluated in the enclosing scope) and a plain comprehension are controls."""
+        import ast
+        tool = load_tool()
+        refused = ("def f():\n    return [(lambda: item) for item in (1,)]\n",
+                   "def f():\n    item = 0\n    return [(lambda: item) for item in (1,)]\n",
+                   "def f(xs):\n    return {k: (lambda: k) for k in xs}\n",
+                   "def f(xs):\n    return [[(lambda: y) for y in x] for x in xs]\n")
+        for src in refused:
+            names = tool.Names(ast.parse(src))
+            self.assertTrue([e for e in names.errors if "GPT on dd618a0, F4" in e[1]], (src, names.errors))
+        controls = ("def f(xs):\n    return [x for x in map(lambda y: y, xs)]\n",
+                    "def f(xs):\n    item = 0\n    return [item for item in xs]\n")
+        for src in controls:
+            names = tool.Names(ast.parse(src))
+            self.assertEqual(names.errors, [], src)
+        for rel in tool.FILES:  # the host suites hold none
+            text = (TOOLS.parent / rel).read_text(encoding="utf-8")
+            for first, _, names, _, _ in tool._analysis(text):
+                self.assertFalse([e for e in names.errors if "GPT on dd618a0, F4" in e[1]], (rel, first))
+
     def test_r39_f7_cpythons_scope_analysis_agrees_with_the_ast_on_the_host_suites(self):
         """GPT on c53d5cc, F7 (the coordinator's cross-check): on both host suites and every script they hold,
         CPython's symtable and the inventory's AST index agree on what each scope binds and who owns it, and every

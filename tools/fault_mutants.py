@@ -720,6 +720,12 @@ class Names:
             if len(meanings) > 1:
                 self.errors.append((max(self.lines[scope, name]), f"the name {name} is bound to {sorted(meanings)}"))
         self.errors += self.scope_disagreements()  # the AST's scopes and CPython's must agree (GPT on c53d5cc, F7)
+        for node in ast.walk(tree):  # a closure inside a comprehension: its free names' owner is not modelled
+            if isinstance(node, ast.Lambda) and any(isinstance(s, COMPREHENSIONS) for s in self.py_scopes(node)):
+                self.errors.append((node.lineno, "a lambda inside a comprehension: its free names may belong to the "
+                                                 "comprehension (its own scope on Python 3.10 and 3.11, inlined on "
+                                                 "3.12 and later), which the inventory does not model: refused "
+                                                 "(GPT on dd618a0, F4)"))
         self.owned()  # every binding has an owner by symtable, or an error
         self.wildcard = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
                             for n in ast.walk(tree))
