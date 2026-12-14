@@ -2588,5 +2588,76 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("is not the one this lookup started with", said)
             self.assertNotIn(FAKE_PAT, said)
 
+    # C51 ------------------------------------------------------------------
+    def test_c51_an_entry_written_while_it_is_read_is_still_the_working_tree_s(self):
+        """Break test of 08f6ac5, H3: _same_entry() took two stat() results of one name that differed in a time
+        stamp for two entries. The working tree's own untracked `.config/gh/hosts.yml`, below a `.config` the commit
+        tracks, written between the two stat() calls (gh refreshing its token, say), made the commit's run refuse
+        the commit for an entry on the way "staged differently from the working tree", which it was not. Both
+        lookups end at one name, so they end at one entry, whatever was written to it between the two reads; a
+        rename over it (another inode at the name) is still the entry at that name. The writes are given at
+        user_checkout's `os` (stat() of that path, from its second call on), the seam _same_entry() calls; two
+        names with one identity and other fields are still two entries (C48)."""
+        uc = cch.user_checkout
+        real_os = uc.os
+
+        class Written:
+            """os, with stat() of `path` from its second call on giving a modification time a second later, or
+            (renamed=True) another inode."""
+            def __init__(self, path: Path, renamed: bool):
+                self.target, self.renamed, self.calls = os.path.normpath(str(path)), renamed, 0
+
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            def stat(self, p, *args, **kwargs):
+                st = real_os.stat(p, *args, **kwargs)
+                if os.path.normpath(os.fspath(p)) != self.target:
+                    return st
+                self.calls += 1
+                if self.calls < 2:
+                    return st
+                seq = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+                given = {"st_ino": st.st_ino + 1} if self.renamed else {"st_mtime_ns": st.st_mtime_ns + 10**9,
+                                                                        "st_mtime": st.st_mtime + 1}
+                fields = [given.get(n, getattr(st, n)) for n in seq] + list(tuple(st)[7:10])
+                if not self.renamed:
+                    fields[8] = int(st.st_mtime) + 1
+                return real_os.stat_result(fields, {n: given.get(n, getattr(st, n)) for n in dir(st)
+                                                    if n.startswith("st_") and n not in seq})
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            for root in (checkout, tree):
+                (root / ".config").mkdir(parents=True)
+                (root / ".config" / "keep.txt").write_text("tracked\n", encoding="utf-8")
+            hosts = checkout / ".config" / "gh" / "hosts.yml"
+            hosts.parent.mkdir()
+            hosts.write_text(f"github.com:\n    oauth_token: {FAKE_PAT}\n", encoding="utf-8")
+            loc = uc.locate(hosts, checkout, tree)
+            self.assertEqual((loc.state, loc.holder, loc.used_commit), ("present", "checkout", True),
+                             "precondition: the way passes the commit's .config to the working tree's own file")
+            self.assertFalse(uc.changes(hosts, loc, checkout), "control: the working tree's own file")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 0, said)                     # control: the machine's, not the commit's
+            for renamed in (False, True):
+                with self.subTest(renamed=renamed):
+                    written = Written(hosts, renamed)
+                    with mock.patch.object(uc, "os", written):
+                        self.assertFalse(uc.changes(hosts, loc, checkout))
+                        self.assertGreaterEqual(written.calls, 2, "precondition: stat() saw the write")
+                        written.calls = 0
+                        done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertGreaterEqual(written.calls, 2, "precondition: the run's stat() saw the write")
+                    self.assertEqual(done, 0, said)
+                    self.assertNotIn("staged differently", said)
+                    self.assertNotIn(FAKE_PAT, said)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

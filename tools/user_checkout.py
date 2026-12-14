@@ -470,8 +470,11 @@ def _failed(e: OSError, where: Path, final_link: tuple[Path, str] | None, used: 
 
 
 def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
-    """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode,
-    and the other fields _same_stat() compares).
+    """Whether both lookups succeed, links followed, and end at the same filesystem entry: by the same resolved
+    name (os.path.realpath(), once both lookups have succeeded), or by stat() (device and inode, and the other
+    fields _same_stat() compares) where the names differ (a bind mount). An entry written between the two stat()
+    calls, by the same name, is the same entry: _same_stat() alone took it for another, and the run refused the
+    commit for an entry "staged differently" that was not (break test of 08f6ac5, H3).
     A lookup that fails (not there, ENOTDIR on the way, a loop, no permission) is the same as nothing: a
     lexical or non-strict comparison of the names (os.path.realpath()) would take `file/../x` for `x`, where
     the lookup fails at `file`. An entry the file system gives no inode (0, as some Windows file systems do) is the
@@ -480,7 +483,7 @@ def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
         first, second = os.stat(one), os.stat(other)
     except OSError:
         return False
-    return first.st_ino != 0 and _same_stat(first, second)
+    return first.st_ino != 0 and (os.path.realpath(one) == os.path.realpath(other) or _same_stat(first, second))
 
 
 def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:
