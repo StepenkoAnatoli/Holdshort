@@ -89,6 +89,33 @@ function sortKeys(v) {
   return v;
 }
 export function canonicalJson(v) { return JSON.stringify(sortKeys(v)); }
+// how deeply a JSON value may nest objects and arrays. The walks over a value (sortKeys, secretFindings, redactDeep,
+// JSON.stringify) recurse, and each overflows the stack at its own depth, which also differs with the value's shape and
+// the Node: a request or a policy that passed Gate 1's walk overflowed sortKeys (GPT review of #193, round 38: R38-1;
+// before, an unexpected error, exit 1). So a fixed bound is checked, by a walk that does not recurse, before anything
+// else reads the value: MAX_JSON_DEPTH for what the lead gives route.mjs (a request, an Outcome, a usage reading, a
+// policy, the project-stop state), and MAX_TRACE_JSON_DEPTH for a file or line a command reads from a trace (a ledger or
+// usage.jsonl line, a decision file, an Outcome a typed reference names, a calibration run's observations.json), which
+// holds such a value a level or two down; route.lock's three fields are read without a walk. The deepest JSON committed
+// in this repository nests 7 deep
+export const MAX_JSON_DEPTH = 64;
+export const MAX_TRACE_JSON_DEPTH = 2 * MAX_JSON_DEPTH;
+// whether a JSON value nests objects and arrays more than `limit` deep: a scalar is 0 deep, [] and {} 1, [[]] 2
+export function nestsDeeper(value, limit) {
+  const stack = [[value, 0]];
+  while (stack.length) {
+    const [v, above] = stack.pop();
+    if (v === null || typeof v !== 'object') continue;
+    if (above + 1 > limit) return true;
+    for (const x of Array.isArray(v) ? v : Object.values(v)) if (x !== null && typeof x === 'object') stack.push([x, above + 1]);
+  }
+  return false;
+}
+const nestedMore = (limit) => `nests objects and arrays more than ${limit} deep`;
+// what the lead gives route.mjs is refused first, named, as invalid input (exit 2)
+function checkInputDepth(value, what) {
+  if (nestsDeeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
+}
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function briefFingerprint(brief) { return sha256(canonicalJson(brief)); }
 const round4 = (x) => Math.round(x * 1e4) / 1e4;
@@ -216,10 +243,11 @@ const pairClassesOf = (k, x) => (isScalar(x) ? secretClassesOf(`${JSON.stringify
 // every credential-shaped string in a JSON value, keys included, and every key with a scalar value whose line is
 // credential-shaped when neither is: [{ path, classes }], each object in its key order (integer-like keys first). A key
 // is named '<key>' in a path when it matches itself, and a path that matches once its keys are joined is redacted, so a
-// path never carries a credential. A value nested deeper than this Node's stack lets the walk go is refused (exit 2),
-// `what` named: nothing in it could be checked (tenth break test of #193: H3; before, the walk's RangeError reached main
-// as an unexpected error, exit 1, for a usage reading or a policy the base had recorded or read)
-export function secretFindings(value, what = 'a value') {
+// path never carries a credential. The walk recurses: every value a command gives it has had its depth checked first
+// (checkInputDepth, or MAX_TRACE_JSON_DEPTH for what a trace holds), so it is at most 128 deep and cannot overflow the
+// stack (GPT review of #193, round 38: R38-1 and R38-2; the tenth break test's H3 caught the walk's overflow instead,
+// for this walk only, and named an input only where its caller passed one)
+export function secretFindings(value) {
   const found = [];
   const add = (path, classes) => found.push({ path: redactText(path), classes });
   const walk = (v, path) => {
@@ -239,12 +267,7 @@ export function secretFindings(value, what = 'a value') {
       }
     }
   };
-  try {
-    walk(value, '');
-  } catch (e) {
-    if (e instanceof RangeError) throw invalid(`${what} is nested too deeply to be checked for credential-shaped values (${e.message}), so nothing is read from it or written`);
-    throw e;
-  }
+  walk(value, '');
   return found;
 }
 
@@ -286,7 +309,7 @@ const findingsText = (found) => found.map((f) => `${f.classes.join(', ')} at ${f
 // Gate 1's findings for a request: secretFindings, and the Brief's branch hint, which is built from the unit and can be
 // credential-shaped when the unit is not (lower-cased, each run of other characters a '-': break test of #193: H4)
 export function requestSecretFindings(req) {
-  const found = secretFindings(req, 'the request');
+  const found = secretFindings(req);
   if (isStr(req?.unit) && !secretClassesOf(req.unit).length) {
     const classes = secretClassesOf(branchHint(req.unit));
     if (classes.length) found.push({ path: "unit, as the Brief's branch hint", classes });
@@ -347,9 +370,10 @@ export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && ar
 const POLICY_SHA256 = new WeakMap();
 export function loadPolicy(path = DEFAULT_POLICY) {
   const { json: p, bytes } = readJsonBytes(path, 'policy', true);
+  checkInputDepth(p, 'the policy');
   // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
   // is refused before anything uses it (GPT review of #193, round 4)
-  const found = secretFindings(p, 'the policy');
+  const found = secretFindings(p);
   if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
   // typed production references resolve against the policy file's directory, never against --trace (E1)
   const root = policyRoot(path);
@@ -421,6 +445,7 @@ function resolveReference(ref, pr, baseDir, stores) {
   try { bytes = readRegular(file).bytes; } catch (e) { return `${ref.path} cannot be read (${e?.code ?? 'error'})`; }
   let o;
   try { o = JSON.parse(bytes.toString('utf8')); } catch { return `${ref.path} is not JSON`; }
+  if (nestsDeeper(o, MAX_TRACE_JSON_DEPTH)) return `${ref.path} ${nestedMore(MAX_TRACE_JSON_DEPTH)}`;
   try { validateOutcome(o); } catch (e) { return `${ref.path} is not an Outcome (${e.message})`; }
   if (o['task-id'] !== ref.task) return `${ref.path} is the outcome of ${o['task-id']}, not ${ref.task}`;
   if (o.outcome !== 'accepted') return `${ref.path} records outcome ${o.outcome}, not accepted`;
@@ -1210,6 +1235,7 @@ function ledgerAt(traceDir, keep = false) {
   const records = lines.map((line, i) => {
     let rec;
     try { rec = JSON.parse(line); } catch { throw new RouterError(4, `ledger line ${i + 1} is unparseable; refusing to read or append (${path})`); }
+    if (nestsDeeper(rec, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `ledger line ${i + 1} ${nestedMore(MAX_TRACE_JSON_DEPTH)}; refusing to read or append (${path})`);
     const why = validateLedgerRecord(rec);
     if (why) throw new RouterError(4, `ledger line ${i + 1} is not a §10.5 LedgerRecord (${why}); refusing to read or append`);
     const prev = lastSeq.get(rec['task-id']) ?? 0;
@@ -1935,6 +1961,7 @@ function usageAt(traceDir, keep = false) {
   const readings = lines.map((line, i) => {
     let rec;
     try { rec = JSON.parse(line); } catch { throw new RouterError(4, `usage.jsonl line ${i + 1} is unparseable; refusing to read or append (${path})`); }
+    if (nestsDeeper(rec, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `usage.jsonl line ${i + 1} ${nestedMore(MAX_TRACE_JSON_DEPTH)}; refusing to read or append (${path})`);
     const ok = rec && isoMs(rec.ts) !== null && rec.windows && typeof rec.windows === 'object'
       && Object.values(rec.windows).every((w) => w && typeof w.utilization === 'number' && isoMs(w['resets-at']) !== null);
     if (!ok) throw new RouterError(4, `usage.jsonl line ${i + 1} is not a usage reading; refusing to read or append (${path})`);
@@ -1977,9 +2004,10 @@ export function recordUsage(raw, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'usage', () => recordUsageLocked(raw, opts), { waitMs: opts.lockWaitMs });
 }
 function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+  checkInputDepth(raw, 'the usage reading');
   // the reading's note is written to usage.jsonl as given and its values are printed in messages (GPT review of #193,
   // round 3)
-  const found = secretFindings(raw, 'the usage reading');
+  const found = secretFindings(raw);
   if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const cfg = usageConfig(loadPolicy(policyPath));
@@ -2150,6 +2178,7 @@ function categoryMap(traceDir) {
     try { bytes = readRegular(join(dir, f)).bytes; } catch (e) { throw new RouterError(4, `decision file ${f} cannot be read (${e?.code ?? 'error'})`); }
     let j;
     try { j = JSON.parse(bytes.toString('utf8')); } catch { throw new RouterError(4, `decision file ${f} is unparseable`); }
+    if (nestsDeeper(j, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `decision file ${f} ${nestedMore(MAX_TRACE_JSON_DEPTH)}`);
     if (!(isStr(j?.request?.taskId) && isStr(j.request.category))) continue;
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
@@ -2689,6 +2718,7 @@ export function decide(req, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
 }
 function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+  checkInputDepth(req, 'the request');
   const policy = loadPolicy(policyPath);
   const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
@@ -2740,6 +2770,7 @@ function storedDecision(traceDir, taskId, dec) {
   try { bytes = readRegular(path).bytes; } catch (e) { throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json cannot be read (${e?.code ?? 'error'})`); }
   let j;
   try { j = JSON.parse(bytes.toString('utf8')); } catch { throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json is unparseable`); }
+  if (nestsDeeper(j, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json ${nestedMore(MAX_TRACE_JSON_DEPTH)}`);
   if (j?.['ledger-seq'] !== dec.seq || j.request?.taskId !== taskId || (j['brief-fingerprint'] ?? null) !== dec['brief-fingerprint']) {
     throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json does not match ledger decision seq ${dec.seq}`);
   }
@@ -2798,6 +2829,7 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
   if (isStr(deviation) && secretClassesOf(deviation).length) throw invalid(`--deviation is shaped like a credential (${secretClassesOf(deviation).join(', ')}); it is written to the ledger as given, so nothing is written`);
   // gates.md binding item 3 rechecks current permission: Gate 1's project stops are part of it, so no default
   if (!isProjectStop(projectStop)) throw invalid(`dispatch needs the current project-stop state: ${PROJECT_STOP_USAGE} (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)`);
+  checkInputDepth(projectStop, 'the project-stop state');
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
   if (!pr) throw invalid(`unknown profile ${redactText(String(profileId))}`);
@@ -2881,10 +2913,11 @@ export function recordOutcome(o, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'outcome', () => recordOutcomeLocked(o, opts), { waitMs: opts.lockWaitMs });
 }
 function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
+  checkInputDepth(o, 'the Outcome');
   validateOutcome(o);
   checkTaskId(o['task-id']);
   // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
-  const found = secretFindings(o, 'the Outcome');
+  const found = secretFindings(o);
   if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
@@ -3062,6 +3095,7 @@ function calibrationEvidence(policy, traceDir) {
     try { bytes = readRegular(path).bytes; } catch (e) { throw new RouterError(4, `${run}/observations.json is unreadable (${e.code ?? e.message}); refusing to rate (${path})`); }
     let obs;
     try { obs = JSON.parse(bytes); } catch { throw new RouterError(4, `${run}/observations.json is unparseable; refusing to rate (${path})`); }
+    if (nestsDeeper(obs, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `${run}/observations.json ${nestedMore(MAX_TRACE_JSON_DEPTH)}; refusing to rate (${path})`);
     if (!obs || typeof obs !== 'object' || Array.isArray(obs)) throw new RouterError(4, `${run}/observations.json is not an object of observations (${path})`);
     for (const [key, o] of Object.entries(obs)) {
       if (!o || typeof o !== 'object' || Array.isArray(o)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} is not an object; refusing to rate (${path})`);

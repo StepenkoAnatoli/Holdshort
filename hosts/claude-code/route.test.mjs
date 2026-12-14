@@ -10459,14 +10459,15 @@ test('tenth break test of #193 (GPT review, round 37: R37-2): an Outcome removed
 // tenth break test of #193 (H3), on 1690188: Gate 1's walk recurses through every value, and a value nested 100000 deep
 // overflowed the stack: its RangeError reached main as an unexpected error (exit 1, with a stack trace) for a usage
 // reading and a policy, which the base recorded or read, and for a request and an Outcome. Each is now refused as
-// invalid input (exit 2), named, and nothing is written
+// invalid input (exit 2), named, and nothing is written: since GPT's round 38 (R38-1), by the fixed bound on nesting
+// checked before any walk, so the message names the bound
 test('tenth break test of #193 (H3): a request, an Outcome, a usage reading or a policy nested too deeply for Gate 1 to check is invalid input (exit 2), and nothing is written', () => {
   const deep = (obj) => `${JSON.stringify(obj).slice(0, -1)},"x":${'['.repeat(100000)}${']'.repeat(100000)}}`;
   const text = (s) => { const p = join(tmp(), 'in.json'); writeFileSync(p, s); return p; };
   const refused = (r, what) => {
     const out = `${r.stdout}${r.stderr}`;
     assert.equal(r.code, 2, `${what}: ${out}`);
-    assert.ok(out.startsWith(`route.mjs: ${what} is nested too deeply to be checked for credential-shaped values (`), out);
+    assert.equal(r.stderr, `route.mjs: ${what} nests objects and arrays more than 64 deep, so nothing is read from it or written\n`, out);
     assert.ok(!out.includes('unexpected error'), out);
   };
   // a usage reading: the base recorded it
@@ -10491,4 +10492,196 @@ test('tenth break test of #193 (H3): a request, an Outcome, a usage reading or a
   writeFileSync(policy, deep(POLICY));
   refused(cli(['decide', writeJson(req({ taskId: 'h3-3' })), '--trace', t4, '--policy', policy]), 'the policy');
   assert.ok(!existsSync(join(t4, 'ledger.jsonl')));
+});
+
+// GPT review of #193, round 38 (R38-1), on 240ba11: the tenth break test's H3 caught Gate 1's walk overflowing the stack,
+// but the other walks recurse too, each overflowing at its own depth, which also differs with the value's shape and the
+// Node. A request or a policy with objects nested 2401 deep passed Gate 1's walk and overflowed sortKeys (an unexpected
+// error, exit 1), where arrays as deep were refused. And Gate 1's scan of a request's difficultyTier named no input
+// ("a value is nested too deeply": R38-2). A fixed bound is now checked first, by a walk that does not recurse: what the
+// lead gives nests at most 64 deep, whatever its shape, and the refusal names it
+test('GPT review of #193, round 38 (R38-1, R38-2): a request, an Outcome, a usage reading, a policy or the project-stop state nested more than 64 deep is invalid input (exit 2), whatever its shape, named, and one 64 deep is recorded', () => {
+  const shapes = {
+    objects: (n) => `${'{"a":'.repeat(n)}1${'}'.repeat(n)}`,
+    arrays: (n) => `${'['.repeat(n)}${']'.repeat(n)}`,
+    mixed: (n) => { let open = ''; let close = ''; for (let i = 0; i < n; i += 1) { if (i % 2) { open += '{"a":'; close = `}${close}`; } else { open += '['; close = `]${close}`; } } return `${open}1${close}`; }
+  };
+  // the object's JSON with one more key "x" holding the text given: one level deeper than that text
+  const withX = (obj, x) => `${JSON.stringify(obj).slice(0, -1)},"x":${x}}`;
+  const text = (s) => { const p = join(tmp(), 'in.json'); writeFileSync(p, s); return p; };
+  const refused = (r, what, where) => {
+    assert.equal(r.code, 2, `${where}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stderr, `route.mjs: ${what} nests objects and arrays more than 64 deep, so nothing is read from it or written\n`, where);
+    assert.equal(r.stdout, '', where);
+  };
+  const decided = (taskId) => {
+    const t = tmp();
+    const d = run(req({ taskId, category: 'fix' }), { traceDir: t });
+    return { t, fp: d.briefFingerprint };
+  };
+  const dispatched = (taskId) => {
+    const { t, fp } = decided(taskId);
+    dispatch(taskId, 'cc-opus-high', { projectStop: CLEAR, traceDir: t, policyPath: POLICY_PATH, now: NOW });
+    return { t, fp };
+  };
+  // GPT's counterexample: objects 2400 deep in one more key, a request and a policy 2401 deep
+  {
+    const t = tmp();
+    refused(cli(['decide', text(withX(req({ taskId: 'r38-g' }), shapes.objects(2400))), '--trace', t]), 'the request', 'request, objects 2401 deep');
+    assert.ok(!existsSync(join(t, 'ledger.jsonl')) && !existsSync(join(t, 'decisions')) && !existsSync(join(t, 'route.lock')), 'nothing written');
+    const policy = archivedPath(tmp());
+    writeFileSync(policy, withX(POLICY, shapes.objects(2400)));
+    refused(cli(['decide', writeJson(req({ taskId: 'r38-g' })), '--trace', t, '--policy', policy]), 'the policy', 'policy, objects 2401 deep');
+  }
+  // R38-2: a difficultyTier nested 100000 deep is refused as the request, before Gate 1's scan of it
+  refused(cli(['decide', text(JSON.stringify(req({ taskId: 'r38-2' })).replace('"projectStop"', `"difficultyTier":${shapes.arrays(100000)},"projectStop"`)), '--trace', tmp()]), 'the request', 'difficultyTier 100000 deep');
+  assert.throws(() => run(req({ taskId: 'r38-2', difficultyTier: JSON.parse(shapes.arrays(64)) }), { traceDir: tmp() }), { code: 2, message: 'the request nests objects and arrays more than 64 deep, so nothing is read from it or written' });
+  // each shape, the whole 64 deep (recorded) and 65 deep (refused)
+  for (const [shape, mk] of Object.entries(shapes)) {
+    for (const n of [63, 64]) {
+      const where = `${shape}, ${n + 1} deep`;
+      const deep = n === 64;
+      // a request: decided, then dispatched, its decision file holding it one level down, and its Outcome recorded
+      const t = tmp();
+      const d = cli(['decide', text(withX(req({ taskId: 'r38-1', category: 'fix' }), mk(n))), '--trace', t]);
+      if (deep) {
+        refused(d, 'the request', `request, ${where}`);
+        assert.ok(!existsSync(join(t, 'ledger.jsonl')) && !existsSync(join(t, 'route.lock')), `request, ${where}: nothing written`);
+      } else {
+        assert.equal(d.code, 0, `request, ${where}: ${d.stderr}`);
+        const fp = JSON.parse(readFileSync(join(t, 'decisions', 'r38-1-1.json'), 'utf8'))['brief-fingerprint'];
+        const r = cli(['dispatch', 'r38-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]);
+        assert.equal(r.code, 0, `dispatch of a request ${where}: ${r.stderr}`);
+        const o = cli(['outcome', text(withX(outcome({ 'task-id': 'r38-1', 'original-brief-fingerprint': fp }), mk(n))), '--trace', t, '--now', NOW]);
+        assert.equal(o.code, 0, `Outcome, ${where}: ${o.stderr}`);
+        for (const args of [['status', 'r38-1', '--trace', t], ['rate', '--trace', t, '--now', NOW]]) assert.equal(cli(args).code, 0, `${args[0]} after ${where}`);
+      }
+      // an Outcome of a task decided and dispatched
+      {
+        const { t: to, fp } = dispatched('r38-3');
+        const ledger = readFileSync(join(to, 'ledger.jsonl'), 'utf8');
+        const r = cli(['outcome', text(withX(outcome({ 'task-id': 'r38-3', 'original-brief-fingerprint': fp }), mk(n))), '--trace', to, '--now', NOW]);
+        if (deep) {
+          refused(r, 'the Outcome', `Outcome, ${where}`);
+          assert.equal(readFileSync(join(to, 'ledger.jsonl'), 'utf8'), ledger, `Outcome, ${where}: the ledger is as it was`);
+          assert.ok(!existsSync(join(to, 'outcomes')) || readdirSync(join(to, 'outcomes')).length === 0, `Outcome, ${where}: none written`);
+        } else assert.equal(r.code, 0, `Outcome, ${where}: ${r.stderr}`);
+      }
+      // a usage reading
+      {
+        const tu = tmp();
+        const r = cli(['usage', text(withX(READING, mk(n))), '--trace', tu, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+        if (deep) {
+          refused(r, 'the usage reading', `usage reading, ${where}`);
+          assert.ok(!existsSync(join(tu, 'usage.jsonl')) && !existsSync(join(tu, 'route.lock')), `usage reading, ${where}: nothing written`);
+        } else assert.equal(r.code, 0, `usage reading, ${where}: ${r.stderr}`);
+      }
+      // a policy
+      {
+        const policy = archivedPath(tmp());
+        writeFileSync(policy, withX(POLICY, mk(n)));
+        const tp = tmp();
+        const r = cli(['decide', writeJson(req({ taskId: 'r38-4' })), '--trace', tp, '--policy', policy]);
+        if (deep) {
+          refused(r, 'the policy', `policy, ${where}`);
+          assert.ok(!existsSync(join(tp, 'ledger.jsonl')), `policy, ${where}: nothing written`);
+        } else assert.equal(r.code, 0, `policy, ${where}: ${r.stderr}`);
+      }
+      // the project-stop state: the recheck re-walks it inside the stored request, a level further down
+      {
+        const { t: ts } = decided('r38-5');
+        const ledger = readFileSync(join(ts, 'ledger.jsonl'), 'utf8');
+        const r = cli(['dispatch', 'r38-5', 'cc-opus-high', '--project-stop', withX(CLEAR, mk(n)), '--trace', ts, '--now', NOW]);
+        if (deep) {
+          refused(r, 'the project-stop state', `project-stop state, ${where}`);
+          assert.equal(readFileSync(join(ts, 'ledger.jsonl'), 'utf8'), ledger, `project-stop state, ${where}: the ledger is as it was`);
+        } else assert.equal(r.code, 0, `project-stop state, ${where}: ${r.stderr}`);
+      }
+    }
+  }
+  // the bound itself, counted without recursion: a scalar is 0 deep, [] and {} 1
+  assert.equal(route.MAX_JSON_DEPTH, 64);
+  assert.equal(route.MAX_TRACE_JSON_DEPTH, 128);
+  for (const [shape, mk] of Object.entries(shapes)) for (const n of [1, 63, 64, 65, 100000]) assert.equal(route.nestsDeeper(JSON.parse(mk(n)), 64), n > 64, `${shape} ${n}`);
+  for (const v of [null, 1, 'x', true]) assert.equal(route.nestsDeeper(v, 0), false);
+  assert.equal(route.nestsDeeper([], 0), true);
+  assert.equal(route.nestsDeeper({ a: [1, { b: [] }], c: 2 }, 3), true);
+  assert.equal(route.nestsDeeper({ a: [1, { b: [] }], c: 2 }, 4), false);
+});
+
+// GPT review of #193, round 38 (R38-1), the same class in the trace: a file or line route.mjs reads from a trace holds
+// what the lead gave a level or two down, and its values reach the same walks (the recheck re-walks the stored request).
+// It nests at most 128 deep: one deeper is refused (exit 4; an Outcome a typed reference names makes the policy invalid,
+// exit 2), and one 128 deep is read
+test('GPT review of #193, round 38 (R38-1): a ledger or usage.jsonl line, a decision file, an observations.json or a referenced Outcome nested more than 128 deep is refused, named; one 128 deep is read', () => {
+  const objects = (n) => `${'{"a":'.repeat(n)}1${'}'.repeat(n)}`;
+  // one more key "x" holding a value n deep, added to the JSON text's top object
+  const withX = (json, n) => `${json.trimEnd().slice(0, -1)},"x":${objects(n)}}`;
+  const failsWith = (r, code, message, where) => {
+    assert.equal(r.code, code, `${where}: ${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.includes(message), `${where}: ${r.stderr}`);
+    assert.ok(!r.stderr.includes('unexpected error'), where);
+  };
+  // a ledger line, for status
+  for (const n of [127, 128]) {
+    const t = tmp();
+    run(req({ taskId: 'r38-l', category: 'fix' }), { traceDir: t });
+    const path = join(t, 'ledger.jsonl');
+    writeFileSync(path, `${withX(readFileSync(path, 'utf8'), n)}\n`);
+    const r = cli(['status', 'r38-l', '--trace', t]);
+    if (n === 128) failsWith(r, 4, `ledger line 1 nests objects and arrays more than 128 deep; refusing to read or append (${path})`, 'ledger line 129 deep');
+    else assert.equal(r.code, 0, `ledger line 128 deep: ${r.stderr}`);
+  }
+  // a usage.jsonl line, for the usage summary
+  for (const n of [127, 128]) {
+    const t = tmp();
+    assert.equal(cli(['usage', writeJson(READING), '--trace', t, '--now', NOW, '--policy', USAGE_POLICY_PATH]).code, 0);
+    const path = join(t, 'usage.jsonl');
+    writeFileSync(path, `${withX(readFileSync(path, 'utf8'), n)}\n`);
+    const r = cli(['usage', '--trace', t, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+    if (n === 128) failsWith(r, 4, `usage.jsonl line 1 nests objects and arrays more than 128 deep; refusing to read or append (${path})`, 'usage.jsonl line 129 deep');
+    else assert.equal(r.code, 0, `usage.jsonl line 128 deep: ${r.stderr}`);
+  }
+  // a decision file, for dispatch's recheck and for rate
+  for (const n of [127, 128]) {
+    const t = tmp();
+    run(req({ taskId: 'r38-d', category: 'fix' }), { traceDir: t });
+    const path = join(t, 'decisions', 'r38-d-1.json');
+    writeFileSync(path, withX(readFileSync(path, 'utf8'), n));
+    const r = cli(['dispatch', 'r38-d', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]);
+    const rr = cli(['rate', '--trace', t, '--now', NOW]);
+    if (n === 128) {
+      failsWith(r, 4, 'decision file r38-d-1.json nests objects and arrays more than 128 deep', 'dispatch, decision file 129 deep');
+      failsWith(rr, 4, 'decision file r38-d-1.json nests objects and arrays more than 128 deep', 'rate, decision file 129 deep');
+    } else {
+      assert.equal(r.code, 0, `dispatch, decision file 128 deep: ${r.stderr}`);
+      assert.equal(rr.code, 0, `rate, decision file 128 deep: ${rr.stderr}`);
+    }
+  }
+  // a calibration run's observations.json, for rate
+  for (const n of [127, 128]) {
+    const t = tmp();
+    mkdirSync(join(t, 'calibration-1'));
+    const path = join(t, 'calibration-1', 'observations.json');
+    const [key] = Object.keys(CAL1);
+    writeFileSync(path, JSON.stringify({ ...CAL1, [key]: JSON.parse(withX(JSON.stringify(CAL1[key]), n - 1)) }));
+    const r = cli(['rate', '--trace', t, '--now', NOW, '--policy', HP2_POLICY_PATH]);
+    if (n === 128) failsWith(r, 4, `calibration-1/observations.json nests objects and arrays more than 128 deep; refusing to rate (${path})`, 'observations.json 129 deep');
+    else assert.equal(r.code, 0, `observations.json 128 deep: ${r.stderr}`);
+  }
+  // an Outcome a typed reference names: the policy is invalid
+  for (const n of [127, 128]) {
+    const d = tmp();
+    for (const sub of ['decisions', 'outcomes']) cpSync(join(HERE, 'trace', sub), join(d, 'trace', sub), { recursive: true });
+    cpSync(join(HERE, 'trace', 'ledger.jsonl'), join(d, 'trace', 'ledger.jsonl'));
+    const policy = join(d, 'host-policy-live-off.json');
+    writeFileSync(policy, featureOff(COMMITTED_POLICY));
+    const dir = join(d, 'trace', 'outcomes');
+    for (const f of readdirSync(dir)) writeFileSync(join(dir, f), withX(readFileSync(join(dir, f), 'utf8'), n));
+    const r = cli(['rate', '--trace', join(d, 'trace'), '--policy', policy, '--now', NOW]);
+    if (n === 128) {
+      assert.equal(r.code, 2, `referenced Outcome 129 deep: ${r.stdout}${r.stderr}`);
+      assert.match(r.stderr, /^route\.mjs: invalid policy: .*trace\/outcomes\/[^ ]+\.json nests objects and arrays more than 128 deep/, r.stderr);
+    } else assert.equal(r.code, 0, `referenced Outcome 128 deep: ${r.stderr}`);
+  }
 });
