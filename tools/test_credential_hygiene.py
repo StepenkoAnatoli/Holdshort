@@ -275,6 +275,23 @@ def relative(path) -> str:
         return os.path.relpath(path, Path(path).parent.parent)
 
 
+def git_access_errno(path: str) -> int:
+    """0 where git's lookup of `path` finds something, else the errno it gets. On POSIX, as os.stat() looks it up. On
+    Windows, as the C runtime's _waccess() does, which Git for Windows' access() calls (compat/mingw.c
+    mingw_access()): os.stat() took `glob/` (glob a file) for nothing there, where _waccess() answers EINVAL and git
+    stops, "fatal: unable to access '...glob/': Invalid argument" (the Windows CI job, 8a41240)."""
+    if sys.platform == "win32":
+        import ctypes
+        crt = ctypes.CDLL("ucrtbase", use_errno=True)
+        ctypes.set_errno(0)
+        return 0 if crt._waccess(ctypes.c_wchar_p(path), 4) == 0 else ctypes.get_errno()
+    try:
+        os.stat(path)
+    except OSError as e:
+        return e.errno
+    return 0
+
+
 class CredentialHygiene(unittest.TestCase):
 
     def setUp(self):
@@ -916,18 +933,16 @@ class CredentialHygiene(unittest.TestCase):
                     except cch.FailClosed:
                         self.assertEqual(git.returncode, 128, said)
                         continue
-                    # Each name looked up as the filesystem looks it up, as git does (wrapper.c access_or_die()):
-                    # nothing there (ENOENT, ENOTDIR) is skipped, any other failure stops git. On POSIX `glob/` is
-                    # ENOTDIR where glob is a file; on Windows it is EINVAL, and `glob/.` is glob (the Windows job).
+                    # Each name looked up as git looks it up (wrapper.c access_or_die()): nothing there (ENOENT,
+                    # ENOTDIR) is skipped, any other failure stops git. On POSIX `glob/` is ENOTDIR where glob is a
+                    # file; on Windows it is EINVAL, and `glob/.` is glob (the Windows job).
                     there, stops = set(), []
                     for f in mine:
-                        try:
-                            os.stat(f)
-                        except OSError as e:
-                            if e.errno not in (errno.ENOENT, errno.ENOTDIR):
-                                stops.append(f)
-                            continue
-                        there.add(Path(os.path.realpath(f)))
+                        failed = git_access_errno(f)
+                        if failed and failed not in (errno.ENOENT, errno.ENOTDIR):
+                            stops.append(f)
+                        elif not failed:
+                            there.add(Path(os.path.realpath(f)))
                     if stops:
                         self.assertEqual(git.returncode, 128, f"{stops}: {said}")
                         continue
