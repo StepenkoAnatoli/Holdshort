@@ -1370,7 +1370,7 @@ class Crash(unittest.TestCase):
         # sixty-ninth review, F1: it was started as a wrapper of the test's)
         kills = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
         self.assertTrue(kills and kills[0] == {"argv": list(map(str, p.args)), "pid": p.pid,
-                                                "sitecustomize": RUNNER_SITECUSTOMIZE},
+                                                "sitecustomize": startup_sitecustomize(p.args[0], "watchdog")},
                         f"the watchdog was not started as production's command, or its record does not say so: "
                         f"{kills[:1]} {p.args}")
         kills = kills[1:]
@@ -1700,8 +1700,6 @@ PRODUCTION_KEEPER = str(ROOT / "tools" / "host_keeper.py")
 # the sitecustomize this runner's Python ran at its start (a real path, or None): a process the recording Python starts
 # must have run the same (RECORD_HOOK runs it first), so that what this runner's Python is given, policies included,
 # reaches the processes it records
-RUNNER_SITECUSTOMIZE = (os.path.realpath(sys.modules["sitecustomize"].__file__)
-                        if getattr(sys.modules.get("sitecustomize"), "__file__", None) else None)
 
 
 # What the recording Python's context is checked on (GPT's seventieth review, F1: it differed from this runner's in its
@@ -1742,14 +1740,23 @@ print(json.dumps({"api": api, "calls": calls,
 """
 
 
-def recording_context(python: str, where: Path) -> dict:
-    """CONTEXT_PROBE's answer under PYTHON, started as production starts its keeper (python -E -s SCRIPT), with this
-    runner's environment, and recorded by no hook (HOLDSHORT_RECORD removed)."""
+# The launch roles whose startup is checked, and the flags each process is started with: production's keeper
+# (`python -E -s host_keeper.py ...`), and C8's watchdog (`python host_watchdog.py ...`, as this test starts it). What a
+# process must have loaded at its start (its sitecustomize) is what this runner's own Python loads when started so,
+# per role (GPT's seventieth review, supplement: a sitecustomize this runner took from its user site or PYTHONPATH is
+# not one a -E -s keeper loads, and the keeper was required to have this runner's own)
+LAUNCH_ROLES = {"keeper": ("-E", "-s"), "watchdog": ()}
+CONTEXTS: dict[str, dict] = {}  # recording Python -> {role: this runner's own answer for that role}, from each check
+
+
+def recording_context(python: str, where: Path, flags: tuple[str, ...] = LAUNCH_ROLES["keeper"]) -> dict:
+    """CONTEXT_PROBE's answer under PYTHON, started with FLAGS (python FLAGS SCRIPT) and this runner's environment,
+    recorded by no hook (HOLDSHORT_RECORD removed)."""
     probe = where / "context_probe.py"
     if not probe.exists():
         probe.write_text(CONTEXT_PROBE)
     env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_RECORD"}
-    done = subprocess.run([python, "-E", "-s", str(probe)], capture_output=True, text=True, timeout=60, env=env,
+    done = subprocess.run([python, *flags, str(probe)], capture_output=True, text=True, timeout=60, env=env,
                           check=False)
     if done.returncode != 0:
         raise AssertionError(f"the context probe failed under {python} ({done.returncode}): {done.stderr[-2000:]}")
@@ -1757,18 +1764,30 @@ def recording_context(python: str, where: Path) -> dict:
 
 
 def check_recording_context(python: str, where: Path) -> None:
-    """Fails (AssertionError) unless the recording PYTHON's context answers as this runner's own does (CONTEXT_PROBE):
-    a capability, a call's answer under a policy, whose sitecustomize ran, the startup flags, the version (GPT's
-    seventieth review, F1: fail closed). What differs by construction is not compared: the executable's path and
-    sys.prefix (a virtual environment), and the hook itself (recording_python, below)."""
-    runner = recording_context(sys.executable, where)
-    recording = recording_context(python, where)
-    if runner != recording:
-        differs = {key: (runner.get(key), recording.get(key)) for key in sorted(set(runner) | set(recording))
-                   if runner.get(key) != recording.get(key)}
-        raise AssertionError(f"the recording Python's context differs from this runner's, so what its processes "
-                             f"lack or are refused would not be production's here (this runner's, then the recording "
-                             f"Python's): {differs}")
+    """Fails (AssertionError) unless the recording PYTHON's context answers as this runner's own does (CONTEXT_PROBE),
+    in each launch role (LAUNCH_ROLES, each with its flags): a capability, a call's answer under a policy, whose
+    sitecustomize ran, the startup flags, the version (GPT's seventieth review, F1: fail closed). What differs by
+    construction is not compared: the executable's path and sys.prefix (a virtual environment), and the hook itself
+    (recording_python, below). This runner's answers are kept (CONTEXTS): what each role's process must report."""
+    answers = {}
+    for role, flags in LAUNCH_ROLES.items():
+        runner = recording_context(sys.executable, where, flags)
+        recording = recording_context(python, where, flags)
+        if runner != recording:
+            differs = {key: (runner.get(key), recording.get(key)) for key in sorted(set(runner) | set(recording))
+                       if runner.get(key) != recording.get(key)}
+            raise AssertionError(f"the recording Python's context differs from this runner's, so what its processes "
+                                 f"lack or are refused would not be production's here (the {role}, started with "
+                                 f"{' '.join(flags) or 'no flags'}; this runner's, then the recording Python's): "
+                                 f"{differs}")
+        answers[role] = runner
+    CONTEXTS[python] = answers
+
+
+def startup_sitecustomize(python: str, role: str) -> str | None:
+    """The sitecustomize (realpath, or None) a process of ROLE started with the recording PYTHON must report having run:
+    the one this runner's own Python loads when started with that role's flags (check_recording_context)."""
+    return CONTEXTS[python][role]["sitecustomize"]
 
 
 def recording_python(where: Path) -> str:
@@ -4006,17 +4025,19 @@ def keeper_opened(record: list, child: int, keeper: int, python: str, command: l
     pidfd_open, or "missing" where the keeper's Python has no pidfd_open. The record (the recording Python's hook)
     starts, once, with the keeper's pid (KEEPER), its command line from /proc, which must be production's own
     (`PYTHON -E -s <the real host_keeper.py> REPORT CONTROL LC_CTYPE -- COMMAND`: GPT's sixty-ninth review, F1, the
-    keeper was started as a wrapper of the test's), the sitecustomize its Python ran, which must be this runner's (so
-    what this runner's Python is given reaches it), and whether its Python has pidfd_open; where it has it, the keeper
+    keeper was started as a wrapper of the test's), the sitecustomize its Python ran, which must be the one this
+    runner's Python runs when started as the keeper is, -E -s (startup_sitecustomize: so what this runner's Python is
+    given reaches it; never one from the user site or PYTHONPATH, which -E -s does not read), and whether its Python has pidfd_open; where it has it, the keeper
     opened exactly two pidfds and made no other pidfd call (it is killed before any cleanup of its own): itself first,
     as _hello does, then the command (CHILD), as it reports the command's pid; where it has not, none. Any other record
     fails the test."""
     require(bool(record) and set(record[0]) == {"api", "argv", "pid", "sitecustomize"}
             and all("call" in e for e in record[1:]),
             f"the keeper's record does not start with its launch and whether its Python has pidfd_open, once: {record}")
-    require(record[0]["sitecustomize"] == RUNNER_SITECUSTOMIZE,
-            f"the keeper's Python did not run this runner's sitecustomize ({RUNNER_SITECUSTOMIZE}) at its start: "
-            f"{record[0]}")
+    expected = startup_sitecustomize(python, "keeper")
+    require(record[0]["sitecustomize"] == expected,
+            f"the keeper's Python did not run, at its start, the sitecustomize this runner's Python runs when started "
+            f"as the keeper is, -E -s ({expected}): {record[0]}")
     head, argv = record[0], record[0]["argv"]
     try:
         lc_ctype = json.loads(argv[6]) if len(argv) > 6 else False
@@ -7153,8 +7174,9 @@ class GroupIdReuse(unittest.TestCase):
         virtual environment), and a startup configuration that held in one and not the other made its processes lack,
         or be refused, what this runner has: R9 then skipped on its keeper's missing pidfd_open, and C8 and R12 expected
         no open, as if that were production's limit here. This test's stand-in is a configuration of the new
-        environment alone, run at each start ahead of the hook (a .pth importing a module of its own): os.pidfd_open
-        of another process refused (EPERM) there (and added, refusing, where this runner has no such call).
+        environment alone, run at each start ahead of the hook (a .pth importing a module of its own), chosen to differ
+        from what this runner's own Python answers: os.pidfd_open of another process refused (EPERM) there, where this
+        runner's open succeeds (removed where it is refused already, added where there is none).
         recording_python() checks the context at each call, and must now fail, saying how the two differ; made without
         the stand-in, it answered as this runner does."""
         where = self.dir / "recording-context-venv"
@@ -7162,15 +7184,25 @@ class GroupIdReuse(unittest.TestCase):
         purelib = subprocess.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
                                  capture_output=True, text=True, check=True, timeout=60).stdout.strip()
         # a module of its own, imported by the .pth (a .pth line runs in exec() within site's addpackage(): a function
-        # defined there would not find the names that line binds), ahead of the hook's .pth, as a configuration would
-        Path(purelib, "aa_holdshort_stand_in.py").write_text(
-            "import errno, os\n"
-            "_real = getattr(os, 'pidfd_open', None)\n"
-            "def refused(pid, flags=0):  # another process's pidfd refused here; this process's own kept\n"
-            "    if _real is not None and pid == os.getpid():\n"
-            "        return _real(pid, flags)\n"
-            "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
-            "os.pidfd_open = refused\n")
+        # defined there would not find the names that line binds), ahead of the hook's .pth, as a configuration would.
+        # It differs from what this runner's own Python answers here, whatever that is: where its pidfd_open of a
+        # child succeeds, that open is refused (EPERM); where the call is there but refused already (a runner-wide
+        # policy), the call is removed; where there is none, one is added, refusing
+        runner = recording_context(sys.executable, where)
+        if runner["api"]["pidfd_open"] and runner["calls"].get("pidfd_open") == "ok":
+            policy = ("_real = getattr(os, 'pidfd_open', None)\n"
+                      "def refused(pid, flags=0):  # another process's pidfd refused here; this process's own kept\n"
+                      "    if _real is not None and pid == os.getpid():\n"
+                      "        return _real(pid, flags)\n"
+                      "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
+                      "os.pidfd_open = refused\n")
+        elif runner["api"]["pidfd_open"]:
+            policy = "del os.pidfd_open\n"
+        else:
+            policy = ("def refused(pid, flags=0):\n"
+                      "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
+                      "os.pidfd_open = refused\n")
+        Path(purelib, "aa_holdshort_stand_in.py").write_text("import errno, os\n" + policy)
         Path(purelib, "aa_holdshort_stand_in.pth").write_text("import aa_holdshort_stand_in\n")
         with self.assertRaises(AssertionError) as said:
             recording_python(where)
