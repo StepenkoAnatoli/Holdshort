@@ -137,8 +137,12 @@ python tools/run_regression.py
 The installer sets this clone's `core.hooksPath` to `.githooks`. Each subsequent
 `git commit` runs the gate against the content being committed and refuses on failure.
 Git runs no pre-commit hook for a merge it completes on its own, a cherry-pick, revert
-or rebase step that applies cleanly, or `git rebase --continue`, so those are gated by
-CI only. An interactive rebase's `reword` step is the exception: git runs the hook for it.
+or rebase step that applies cleanly, or the step `git rebase --continue` resumes, so
+those are gated by CI only. The exception is an interactive rebase's step that applies
+cleanly and writes a new message (a `reword`, or with `--rebase-merges` a `merge` without
+`-C`): git runs the hook for it, as an amend of the commit the step has already made.
+A refusal stops the rebase, but `git rebase --continue` then keeps that commit with its
+old message, ungated, as it does a step that stopped for a conflict.
 The hook runs the gate in a temporary worktree checked out from that content, so
 untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
 progress are left as they are. Content staged while the gate runs refuses the

@@ -613,8 +613,8 @@ class OperationsInProgress(HookCase):
                     self.assert_no_leftovers(s)
 
     def test_commit_during_a_rebase_stop_keeps_the_rebase(self):
-        # `git rebase --continue` commits without running pre-commit (git's sequencer passes
-        # --no-verify); a `git commit` made at the stop does run it.
+        # `git rebase --continue` commits the step it resumes without running pre-commit (git's
+        # sequencer passes --no-verify); a `git commit` made at the stop does run it.
         for kind in ("untracked", "unstaged"):
             with self.subTest(dirt=kind):
                 s = self.scratch()
@@ -642,7 +642,8 @@ class OperationsInProgress(HookCase):
         # cleanly runs pre-commit. git runs it for a `reword` step, as an amend of the commit the step picked: the
         # gate's HEAD is that commit (on the new base, or the commit itself where the step fast-forwards) and its
         # tree the reworded commit's. A passing gate lets the rebase finish; a failing one stops it there, its state
-        # kept, HEAD the picked commit.
+        # kept, HEAD the picked commit, which `git rebase --continue` then keeps with its old message, ungated
+        # (test_rebase_continue_runs_no_hook_for_the_step_it_resumes).
         for moved in (False, True):
             for gate in ("pass", "fail"):
                 with self.subTest(onto_a_moved_branch=moved, gate=gate):
@@ -695,6 +696,148 @@ class OperationsInProgress(HookCase):
                         self.assertNotEqual(done.returncode, 0, "a failing gate must stop the rebase")
                         self.assertIn("rebase-merge", s.state(), "the rebase stops there, its state kept")
                         self.assertEqual(s.out("rev-parse", "HEAD"), picked, "HEAD is the picked commit")
+                    self.assert_dirt_untouched(s, "untracked")
+                    self.assert_no_leftovers(s)
+
+    @staticmethod
+    def _sequence_editor(s: "Scratch") -> str:
+        """A command for GIT_SEQUENCE_EDITOR and GIT_EDITOR: `<cmd> <mode>`. Mode `msg` adds "-reworded" to a
+        message's first line; the others change the rebase's todo list."""
+        edit = s.root / "edit.py"
+        edit.write_text(
+            "import sys\n"
+            "path = sys.argv[2]\n"
+            "text = open(path, encoding='utf-8').read()\n"
+            "mode = sys.argv[1]\n"
+            "if mode == 'edit-reword':\n"
+            "    text = text.replace('pick', 'edit', 1).replace('pick', 'reword', 1)\n"
+            "elif mode == 'reword':\n"
+            "    text = text.replace('pick', 'reword', 1)\n"
+            "elif mode == 'merge-c':\n"
+            "    text = text.replace('merge -C', 'merge -c', 1)\n"
+            "elif mode == 'msg':\n"
+            "    first, _, rest = text.partition('\\n')\n"
+            "    text = first + '-reworded\\n' + rest\n"
+            "open(path, 'w', encoding='utf-8', newline='').write(text)\n", encoding="utf-8")
+        return f'"{Path(sys.executable).as_posix()}" "{edit.as_posix()}"'
+
+    def test_rebase_continue_runs_no_hook_for_the_step_it_resumes(self):
+        # Break test of 0387eb7 (GPT review of 0387eb7, R24-F1, and the break test's own reviewer): the texts said
+        # `git rebase --continue` runs no pre-commit hook and that each `reword` step does. git runs none for the
+        # step --continue resumes: a `reword` that stopped for a conflict, or that the hook refused, is committed
+        # ungated, the refused one with its old message. It runs it for a later `reword` that applies cleanly.
+        for case in ("edit, then a reword", "a reword that stopped for a conflict", "a reword the gate refused"):
+            for gate in ("pass", "fail"):
+                with self.subTest(case=case, gate=gate):
+                    s = self.scratch()
+                    run = self._sequence_editor(s)
+                    if case == "a reword that stopped for a conflict":
+                        s.git("checkout", "-q", "-b", "feature")
+                        s.write("f.txt", "1\n2-feat\n3\n")
+                        s.git("commit", "-qam", "feat", "--no-verify")
+                        s.git("checkout", "-q", "main")
+                        s.write("f.txt", "1\n2-main\n3\n")
+                        s.git("commit", "-qam", "main change", "--no-verify")
+                        s.git("checkout", "-q", "feature")
+                        upstream, todo = "main", "reword"
+                    else:
+                        s.write("g.txt", "g-1\n")
+                        s.git("commit", "-qam", "first", "--no-verify")
+                        upstream, todo = "HEAD~1", "reword"
+                        if case == "edit, then a reword":
+                            s.write("g.txt", "g-2\n")
+                            s.git("commit", "-qam", "second", "--no-verify")
+                            upstream, todo = "HEAD~2", "edit-reword"
+                    last = s.out("rev-parse", "HEAD")
+                    onto = s.out("rev-parse", upstream)
+                    env = dict(s.env, GIT_SEQUENCE_EDITOR=f"{run} {todo}", GIT_EDITOR=f"{run} msg")
+                    s.add_dirt("untracked")
+                    s.set_gate("fail" if case == "a reword the gate refused" else gate)
+                    if s.record.exists():
+                        s.record.unlink()
+                    started = subprocess.run(["git", "rebase", "-i", upstream], cwd=s.repo, env=env,
+                                             capture_output=True, text=True, timeout=300)
+                    self.assertIn("rebase-merge", s.state(), started.stdout + started.stderr)
+                    if case == "a reword the gate refused":
+                        self.assertNotEqual(started.returncode, 0)
+                        self.assertTrue(s.record.exists(), "the hook ran for the reword and refused it")
+                        self.assertEqual(s.out("rev-parse", "HEAD"), last, "the step's commit is in place")
+                        s.record.unlink()
+                        s.set_gate(gate)
+                    else:
+                        self.assertFalse(s.record.exists(), "no hook ran before the stop")
+                    if case == "a reword that stopped for a conflict":
+                        s.resolve()
+                    done = subprocess.run(["git", "rebase", "--continue"], cwd=s.repo, env=env,
+                                          capture_output=True, text=True, timeout=300)
+                    if case == "edit, then a reword":
+                        self.assertTrue(s.record.exists(), "git ran the hook for the later reword step")
+                        self.assertEqual(s.gate_record()["head"], last, "the gate's HEAD is the pick (fast-forward)")
+                        if gate == "pass":
+                            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                            self.assertEqual(s.state(), {})
+                            self.assertEqual(s.out("log", "-1", "--format=%s"), "second-reworded")
+                            self.assertEqual(s.out("log", "-1", "--format=%s", "HEAD~1"), "first")
+                            self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), last, s.committed_contents())
+                        else:
+                            self.assertNotEqual(done.returncode, 0, "a failing gate must stop the rebase")
+                            self.assertIn("rebase-merge", s.state(), "the rebase stops there, its state kept")
+                            self.assertEqual(s.out("rev-parse", "HEAD"), last, "HEAD is the picked commit")
+                    else:
+                        self.assertFalse(s.record.exists(), "git runs no hook for the step --continue resumes")
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                        # finished; git 2.43 leaves REBASE_HEAD behind after a conflict, with or without a hook
+                        self.assertNotIn("rebase-merge", s.state(), "the rebase is finished")
+                        self.assertEqual(s.parents(), [onto])
+                        if case == "a reword the gate refused":
+                            self.assertEqual(s.out("rev-parse", "HEAD"), last, "kept as it was, its old message")
+                        else:
+                            self.assertEqual(s.out("log", "-1", "--format=%s"), "feat-reworded")
+                    self.assert_dirt_untouched(s, "untracked")
+                    self.assert_no_leftovers(s)
+
+    def test_a_rebase_merges_step_that_writes_its_message_is_gated(self):
+        # Break test of 0387eb7 (its reviewer's H3): with --rebase-merges, git runs pre-commit for a `merge -c` step
+        # (and a `merge` without -C), as an amend of the merge commit the step has made, and none for `merge -C`.
+        for form in ("merge -c", "merge -C"):
+            for gate in ("pass", "fail"):
+                with self.subTest(step=form, gate=gate):
+                    s = self.scratch()
+                    run = self._sequence_editor(s)
+                    s.git("checkout", "-q", "-b", "side")
+                    s.write("s.txt", "s\n")
+                    s.git("add", "s.txt")
+                    s.git("commit", "-qm", "side", "--no-verify")
+                    s.git("checkout", "-q", "main")
+                    s.git("merge", "-q", "--no-ff", "--no-edit", "--no-verify", "side")
+                    onto = s.out("rev-parse", "HEAD~1")
+                    todo = "merge-c" if form == "merge -c" else "msg-none"
+                    env = dict(s.env, GIT_SEQUENCE_EDITOR=f"{run} {todo}", GIT_EDITOR=f"{run} msg")
+                    s.add_dirt("untracked")
+                    s.set_gate(gate)
+                    if s.record.exists():
+                        s.record.unlink()
+                    done = subprocess.run(["git", "rebase", "-i", "-r", "--force-rebase", "HEAD~1"], cwd=s.repo,
+                                          env=env, capture_output=True, text=True, timeout=300)
+                    if form == "merge -C":
+                        self.assertFalse(s.record.exists(), "no hook runs for a merge that keeps its message")
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                        self.assertNotIn("rebase-merge", s.state())
+                        self.assertEqual(s.out("log", "-1", "--format=%s"), "Merge branch 'side'")
+                    else:
+                        self.assertTrue(s.record.exists(), "git ran the hook for the merge step")
+                        merged = s.gate_record()["head"]
+                        self.assertEqual(len(s.parents(merged)), 2, "the gate's HEAD is the merge the step made")
+                        self.assertEqual(s.parents(merged)[0], onto)
+                        if gate == "pass":
+                            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                            self.assertNotIn("rebase-merge", s.state())
+                            self.assertEqual(s.out("log", "-1", "--format=%s"), "Merge branch 'side'-reworded")
+                            self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), merged, s.committed_contents())
+                        else:
+                            self.assertNotEqual(done.returncode, 0, "a failing gate must stop the rebase")
+                            self.assertIn("rebase-merge", s.state(), "the rebase stops there, its state kept")
+                            self.assertEqual(s.out("rev-parse", "HEAD"), merged, "HEAD is the merge the step made")
                     self.assert_dirt_untouched(s, "untracked")
                     self.assert_no_leftovers(s)
 

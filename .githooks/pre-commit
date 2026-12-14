@@ -6,11 +6,15 @@
 # that leaves open). Git runs this hook for `git commit` alone, which also ends
 # a merge, cherry-pick or revert that stopped for a conflict (with
 # `git commit` or the command's --continue), and which an interactive rebase
-# runs for each `reword` step, as an amend of the commit the step picked (the
-# gate's HEAD). A merge git completes on its own, any
-# other cherry-pick, revert or rebase step that applies cleanly, and
-# `git rebase --continue` run no pre-commit hook: nothing gates them here, and
-# CI runs the gate on every pull request and every push to main.
+# runs for a step that applies cleanly and writes a new message: a `reword`, or
+# with --rebase-merges a `merge` without -C (seen on git 2.43). It runs then as
+# an amend of the commit the step has made (the gate's HEAD), and a refusal
+# stops the rebase with that commit in place. A merge git completes on its own,
+# any other cherry-pick, revert or rebase step that applies cleanly, and the
+# step `git rebase --continue` resumes (one that stopped for a conflict or that
+# this hook refused, which it keeps with its old message) run no pre-commit
+# hook: nothing gates them here, and CI runs the gate on every pull request and
+# every push to main.
 # Fail-closed: a failure to build that content, a gate failure, a change to that
 # content before the hook's last check, a signal, or a failure to clean up after
 # the gate refuses the commit. Besides git and python3 the hook runs only mktemp,
