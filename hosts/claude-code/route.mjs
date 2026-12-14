@@ -514,6 +514,12 @@ function validatePolicy(p, baseDir, frozen = false) {
     // (tupleId), so an id with a comma or an edge space was decided, then dispatched and closed as another id (twelfth
     // break test of #193: H4)
     if (tupleId(profileTuple(p, pr)) !== pr.id) fail(`profile id ${JSON.stringify(pr.id)} cannot be read back from its identity tuple (an id holds no comma and no leading or trailing space)`);
+    // and a previous result names its owner by that tuple, which the request check reads (TUPLE) as six fields none of which
+    // holds a comma or a parenthesis: a parenthesis in the id, or a comma or a parenthesis in the effort, the config or the
+    // harness id, made the tuple a decision recorded one the task's next request was refused for (GPT review of #193, round
+    // 43: R43-1)
+    const tuple = profileTuple(p, pr);
+    if (!TUPLE.test(tuple)) fail(`profile ${pr.id}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis)`);
     if (ids.has(pr.id)) fail(`duplicate profile ${pr.id}`);
     ids.add(pr.id);
     // a qualification names a category the policy has: a misspelt one would silently never qualify. An entry may carry

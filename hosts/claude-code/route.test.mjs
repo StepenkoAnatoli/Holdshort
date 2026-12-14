@@ -11212,3 +11212,45 @@ test('twelfth break test of #193 (H5): a policy category named "unknown", the na
     `untiered unknown: ${refused}`
   ]);
 });
+
+// GPT review of #193, round 43 (R43-1): H4's check read a profile's id back from its identity tuple but not the tuple itself,
+// which a previous result carries as its owner-profile and the request check reads only as six fields, none holding a
+// comma or a parenthesis (TUPLE). A profile whose id held a parenthesis, or whose effort, config or harness id held a
+// comma or a parenthesis, loaded and was decided, dispatched and closed, and the tuple its decision recorded was then
+// refused as the owner-profile of the task's next request (exit 2)
+test('GPT review of #193, round 43 (R43-1): a profile whose identity tuple a previous result cannot carry is refused at load', () => {
+  const read = [];
+  for (const [field, value] of [['id', 'opus-y'], ['id', 'opus(test)'], ['effort', 'max, fast'], ['config', 'structured-output (beta)'], ['harness.id', 'claude-code (x)']]) {
+    const id = field === 'id' ? value : 'opus-y';
+    const path = policyWith((p) => {
+      if (field === 'harness.id') p.harness.id = value;
+      p.profiles.push({ ...profileOf(p, 'cc-opus-high'), id, effort: 'max', ...(field === 'effort' || field === 'config' ? { [field]: value } : {}) });
+    });
+    try {
+      loadPolicy(path);
+    } catch (e) {
+      read.push(`${field} ${JSON.stringify(value)}: ${e.code} ${e.message}`);
+      continue;
+    }
+    const trace = tmp();
+    try {
+      const d = decide(req({ taskId: 'r431', category: 'fix', candidates: [id] }), { traceDir: trace, policyPath: path });
+      dispatch('r431', id, { projectStop: CLEAR, traceDir: trace, policyPath: path, now: NOW });
+      const o = outcome({ 'task-id': 'r431', 'owner-profile': d.decision['profile-tuple'], 'original-brief-fingerprint': d.briefFingerprint });
+      recordOutcome(o, { traceDir: trace, policyPath: path, now: NOW });
+      const again = decide(req({ taskId: 'r431', category: 'fix', previousResult: o, now: '2026-10-17T19:30:00Z' }), { traceDir: trace, policyPath: path });
+      read.push(`${field} ${JSON.stringify(value)}: decided ${d.decision.route}, then ${again.decision.route} with its tuple as the previous owner`);
+    } catch (e) {
+      read.push(`${field} ${JSON.stringify(value)}: loads; ${e.code} ${e.message}`);
+    }
+  }
+  const refused = (field, value, profile, tuple) => `${field} ${JSON.stringify(value)}: 2 invalid policy: profile ${profile}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis)`;
+  const rest = `${POLICY.harness.id}, anthropic, ${OPUS.model}`;
+  assert.deepEqual(read, [
+    'id "opus-y": decided delegate, then delegate with its tuple as the previous owner',
+    refused('id', 'opus(test)', 'opus(test)', `(opus(test), ${rest}, max, ${OPUS.config})`),
+    refused('effort', 'max, fast', 'opus-y', `(opus-y, ${rest}, max, fast, ${OPUS.config})`),
+    refused('config', 'structured-output (beta)', 'opus-y', `(opus-y, ${rest}, max, structured-output (beta))`),
+    refused('harness.id', 'claude-code (x)', POLICY.profiles[0].id, `(${POLICY.profiles[0].id}, claude-code (x), anthropic, ${POLICY.profiles[0].model}, ${POLICY.profiles[0].effort}, ${POLICY.profiles[0].config})`)
+  ]);
+});
