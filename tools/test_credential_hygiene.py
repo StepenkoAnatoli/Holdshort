@@ -2732,8 +2732,10 @@ class CredentialHygiene(unittest.TestCase):
         lookup is refused wherever the commit holds another name there, and is not where it holds none: FAT's
         too, whose short names need not have a `~` (GPT review of bc185f2, R28-F1). The type
         is given at user_checkout's `_file_system`, the symbol _no_other_spelling() calls, which asks it of the
-        deepest directory the checkout itself has on the way (the commit's checkout makes the rest there). The
-        machine's own answer for the test's directory is a type the model is for, on every platform CI runs."""
+        deepest directory the checkout itself has on the way (the commit's checkout makes the rest there); a
+        directory on the way whose lookup fails for another reason than that nothing is there refuses the lookup
+        too (GPT review of bc185f2, R28-F2). The machine's own answer for the test's directory is a type the model
+        is for, on every platform CI runs."""
         uc = cch.user_checkout
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
@@ -2772,6 +2774,39 @@ class CredentialHygiene(unittest.TestCase):
                     asked.clear()
                     self.assertEqual(uc.locate(checkout / "a" / "b" / "other.txt", checkout, tree).state, "present")
                     self.assertEqual(asked, [])
+            # GPT review of bc185f2, R28-F2: a directory on the way the checkout cannot look up for another reason
+            # than that nothing is there is not taken for nothing there, and no file system is asked in its place
+            # (given here as a modeled one, so only the directory's lookup can refuse); nothing there is. The
+            # commit holds the name looked up, so nothing after _no_other_spelling() looks at the checkout there.
+            held = tmp / "held"
+            (held / "a" / "b").mkdir(parents=True)
+            for name in ("other.txt", "key.txt"):
+                (held / "a" / "b" / name).write_text("x\n", encoding="utf-8")
+            real_lstat = os.lstat
+            unreadable = checkout / "a" / "b"
+
+            def failing(code):
+                def lstat(path, *args, **kwargs):
+                    if Path(path) == unreadable:
+                        raise OSError(code, os.strerror(code), str(path))
+                    return real_lstat(path, *args, **kwargs)
+                return lstat
+            for code in [getattr(errno, n) for n in ("EIO", "EACCES", "ELOOP", "ESTALE", "ENOENT", "ENOTDIR")
+                         if hasattr(errno, n)]:
+                with self.subTest(lstat=errno.errorcode[code]), mock.patch.object(uc.os, "lstat", failing(code)), \
+                        mock.patch.object(uc, "_file_system", told("ext2/ext3/ext4")):
+                    asked.clear()
+                    loc = uc.locate(checkout / "a" / "b" / "key.txt", checkout, held)
+                    if code in (errno.ENOENT, errno.ENOTDIR):
+                        self.assertEqual((loc.state, loc.holder), ("present", "commit"), loc)
+                        self.assertEqual(asked, [checkout / "a"])
+                        continue
+                    self.assertEqual(loc.state, "error", loc)
+                    self.assertTrue(loc.error.startswith(
+                        f"{uc.NOT_MODELED}: which directory of the checkout the commit's entries in {unreadable} land "
+                        "on, and so which file system's naming applies, cannot be told"), loc)
+                    self.assertIn(f"the commit holds 'other.txt' in {unreadable}", loc.error)
+                    self.assertEqual(asked, [], "no file system asked in the directory's place")
             self.assertIn(uc._file_system(tmp), uc._MODELED_FILE_SYSTEMS, "the machine's own file system")
             self.assertEqual(uc.locate(checkout / "a" / "b" / ".config" / "key", checkout, tree).state, "missing")
 

@@ -373,13 +373,19 @@ def _file_system(path: Path) -> str:
 def _landing(checkout: Path, pos: list[str]) -> Path:
     """The directory of the checkout's own that the commit's entries in `pos` land on: the deepest of the checkout
     and its directories along `pos` that is a plain directory (_plain_dir()). A directory the working tree lacks, or
-    holds as a link, the commit's checkout makes in the one above it."""
+    holds as a link, the commit's checkout makes in the one above it. Raises OSError where a directory on the way
+    cannot be looked up for another reason than that nothing is there (_MISSING): an I/O error, a directory that
+    may not be searched, a stale handle (GPT review of bc185f2, R28-F2: each was taken for nothing there, and the
+    file system above it asked in its place)."""
     where = checkout
     for name in pos:
         try:
-            if not _plain_dir(os.lstat(where / name)):
+            st = os.lstat(where / name)
+        except OSError as e:
+            if e.errno in _MISSING:
                 break
-        except OSError:
+            raise
+        if not _plain_dir(st):
             break
         where = where / name
     return where
@@ -395,10 +401,10 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file system takes which names
     for one is not modeled, so the lookup is refused wherever the commit holds such a name, and the caller fails
     closed. Where the checkout's directory there is on a file system whose naming the model is not for (a network
-    share, a FUSE driver, FAT, one _file_system() cannot tell; _MODELED_FILE_SYSTEMS), any other name the commit
-    holds there may be taken for `name`, and the lookup is refused wherever it holds one (GPT review of 162c1b6,
-    R27-F2: a Samba share mangles names and maps characters by its own settings; of bc185f2, R28-F1: a FAT volume
-    mounted with `nonumtail` gives short names with no `~`)."""
+    share, a FUSE driver, FAT, one _file_system() cannot tell, or a directory _landing() cannot tell;
+    _MODELED_FILE_SYSTEMS), any other name the commit holds there may be taken for `name`, and the lookup is refused
+    wherever it holds one (GPT review of 162c1b6, R27-F2: a Samba share mangles names and maps characters by its own
+    settings; of bc185f2, R28-F1: a FAT volume mounted with `nonumtail` gives short names with no `~`, and R28-F2)."""
     try:
         held = os.listdir(tree.joinpath(*pos))
     except OSError as e:
@@ -408,20 +414,24 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     others = sorted(o for o in held if o != name)
     if not others:
         return
-    landing = _landing(checkout, pos)
     try:
-        kind = _file_system(landing)
+        landing = _landing(checkout, pos)
     except OSError as e:
-        kind, why = "", f"a file system whose type cannot be told ({e})"
+        kind, said = "", (f"which directory of the checkout the commit's entries in {checkout.joinpath(*pos)} land "
+                          f"on, and so which file system's naming applies, cannot be told ({e})")
     else:
-        why = f"a file system of type {kind!r}"
+        try:
+            kind = _file_system(landing)
+        except OSError as e:
+            kind, why = "", f"a file system whose type cannot be told ({e})"
+        else:
+            why = f"a file system of type {kind!r}"
+        said = (f"{landing} is on {why}, whose naming is not modeled (a network share's server, a FUSE driver or a "
+                "FAT volume's short names decide which names are one)")
     if kind not in _MODELED_FILE_SYSTEMS:
         raise _Refused(Location("error", tree.joinpath(*pos, others[0]), "commit", used_commit=True,
-                                error=f"{NOT_MODELED}: {landing} is on {why}, whose naming is not modeled (a "
-                                      "network share's server, a FUSE driver or a FAT volume's short names decide "
-                                      "which names are one), and "
-                                      f"the commit holds {others[0]!r} in {checkout.joinpath(*pos)}, which it may "
-                                      f"take for {name!r}"))
+                                error=f"{NOT_MODELED}: {said}, and the commit holds {others[0]!r} in "
+                                      f"{checkout.joinpath(*pos)}, which it may take for {name!r}"))
     for other in others:
         if _alike(other, name):
             raise _Refused(Location("error", tree.joinpath(*pos, other), "commit", used_commit=True,
