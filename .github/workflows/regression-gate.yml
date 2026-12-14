@@ -161,10 +161,13 @@ jobs:
   # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
   # user's files alone, and still refuses on a failing gate. With it, the suites of what the
   # hook's gate runs on the user's checkout and the commit (tools/test_run_regression.py,
-  # tools/test_credential_hygiene.py, tools/test_app_db_secrets.py). The second step runs them
+  # tools/test_credential_hygiene.py, tools/test_app_db_secrets.py), and of the guard that keeps
+  # SQLite from writing beside a message store, which looks a store up through links
+  # (tools/test_message_schema.py). The second step runs them
   # under the system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the
-  # suites inside the gate (regression-gate and gate-older-toolchain, on the runner image's Git)
-  # and on Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
+  # suites inside the gate (regression-gate and gate-older-toolchain, on the runner image's Git),
+  # and all but tools/test_message_schema.py on Git 2.34 in pre-commit-hook-git-2.34. Not a
+  # required context.
   pre-commit-hook-macos:
     name: pre-commit-hook-macos
     runs-on: macos-latest
@@ -176,7 +179,7 @@ jobs:
       - name: Pre-commit hook suite
         run: |
           set -e
-          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
             echo "::group::$suite"; python "tools/$suite.py"; echo "::endgroup::"
           done
       - name: Pre-commit hook suite under the system bash and git
@@ -188,7 +191,7 @@ jobs:
           command -v bash git python3
           bash --version | head -n 1
           git --version
-          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
             echo "::group::$suite"; "$PY" "tools/$suite.py"; echo "::endgroup::"
           done
 

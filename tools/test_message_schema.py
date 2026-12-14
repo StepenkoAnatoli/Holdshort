@@ -373,6 +373,16 @@ class MessageSchema(unittest.TestCase):
                 self.assertIn(f"{at / 'm.db'}: a -wal file is beside it ({os.path.realpath(at / 'm.db')}-wal)",
                               r.stdout)
                 self.assertEqual((files(linked), files(at)), before, "nothing is made beside either")
+            # a store reached through a link to its directory: the -wal beside it is found through the same link
+            # (GPT review of 0387eb7, R24-F2)
+            via = Path(td) / "via-a-directory-link"
+            os.symlink(linked, via, target_is_directory=True)
+            with self.subTest(store="a store reached through a link to its directory"):
+                before = files(linked)
+                r = self._guard(via / "m.db")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{via / 'm.db'}: a -wal file is beside it", r.stdout)
+                self.assertEqual(files(linked), before, "nothing is made beside the store")
 
 
 if __name__ == "__main__":
