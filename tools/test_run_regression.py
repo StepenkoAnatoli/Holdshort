@@ -1043,11 +1043,17 @@ class HomeChecks(unittest.TestCase):
                          "precondition: the relative entry names the checkout's git there\n" + there.stderr)
 
     def test_nothing_is_loaded_from_or_changed_in_the_users_checkout(self):
-        # Python's start reads a user site directory under HOME (usercustomize) and a
-        # relative PYTHONPATH entry (an empty one is the working directory).
+        # Python's start reads a user site directory (usercustomize) and a relative PYTHONPATH entry (an empty one is
+        # the working directory). The user site is under HOME, on Windows under APPDATA (else the profile's), and
+        # under PYTHONUSERBASE wherever that is set: the Windows CI job (0941e90) planted these modules in the
+        # runner's own profile, where every later Python start ran them. Both name the user's checkout here, for the
+        # run that must load them, and the planting stops unless the directory is inside the scratch.
+        here = {"HOME": str(self.user), "APPDATA": str(self.user)}
+        base = {k: v for k, v in self.base.items() if k != "PYTHONUSERBASE"}
         site = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"],
-                              env={**self.base, "HOME": str(self.user)}, capture_output=True, text=True,
-                              check=True).stdout.strip()
+                              env={**base, **here}, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertTrue(Path(site).resolve().is_relative_to(self.user),
+                        f"precondition: the user site directory {site} is in the scratch checkout")
         marker = self.tmp / "loaded"
         for where in (Path(site), self.user / f"{_REL}py"):
             where.mkdir(parents=True, exist_ok=True)
@@ -1058,9 +1064,9 @@ class HomeChecks(unittest.TestCase):
         (self.user / "private").write_text("mode 600\n", encoding="utf-8")
         (self.user / "private").chmod(0o600)
         (self.user / "link").symlink_to("private")
-        env = {**self.base, "PYTHONPATH": os.pathsep.join([f"{_REL}py", ""])}
-        there = self.run_from("credential_hygiene", env, cwd=self.user, home=self.user)
-        self.assertTrue(marker.exists(), "precondition: started in the checkout with HOME set to it, "
+        env = {**base, "PYTHONPATH": os.pathsep.join([f"{_REL}py", ""])}
+        there = self.run_from("credential_hygiene", {**env, **here}, cwd=self.user, home=self.user)
+        self.assertTrue(marker.exists(), "precondition: started in the checkout with HOME (and APPDATA) set to it, "
                         "Python loads its planted modules\n" + there.stdout + there.stderr)
         marker.unlink()
         before = _snapshot(self.user)
