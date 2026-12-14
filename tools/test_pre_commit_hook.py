@@ -1274,11 +1274,65 @@ class WhatTheGateSees(HookCase):
         # H5's daemon form, where git has one (macOS, Windows): with core.fsmonitor=true the
         # first git that reads an index starts `git fsmonitor--daemon` for its worktree, and the
         # daemon outlives it, watching a worktree the hook then removes. Every git writes trace2
-        # events here (GIT_TRACE2_EVENT): none that runs in the gate's checkout asks a monitor
-        # or starts one, while the commit's own git asks the daemon for the user's checkout.
+        # events here (GIT_TRACE2_EVENT): none that runs in the gate's checkout, or below a git
+        # that does, asks a monitor or starts one, and every monitor event is placed, while the
+        # commit's own git asks the daemon for the user's checkout. The same reading of a trace
+        # finds the daemon in a disposable worktree named as the gate's are, where it is turned on
+        # on purpose (GPT review of 162c1b6, R27-F3: a process that wrote no def_repo event of its
+        # own was taken for no gate's, and any such event for the user's checkout).
         s = self.scratch()
         if "not watching" not in s.git("fsmonitor--daemon", "status", check=False).stdout:
             self.skipTest("this git has no file system monitor daemon on this platform")
+
+        def monitor(e: dict) -> bool:
+            return (e.get("category", "").startswith("fsm") or e.get("child_class") == "fsmonitor"
+                    or (e.get("event") == "cmd_name" and "fsmonitor" in e.get("name", "")))
+        user = os.path.normcase(os.path.realpath(s.repo))
+
+        def placed(trace: Path) -> dict:
+            """The monitor events of `trace` by where their git ran: "gate" (a worktree whose path
+            holds holdshort-pre-commit.), "user" (the user's checkout), "other" (another worktree,
+            or none the trace names). Each git names its worktree in a def_repo event; one that
+            names none ran for the nearest git above it that does: trace2 gives a git the session
+            id of the git that started it, `/`, then its own."""
+            events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+            worktree: dict = {}
+            for e in events:
+                if e.get("event") == "def_repo":
+                    worktree.setdefault(e["sid"], e.get("worktree", ""))
+
+            def where(sid: str) -> str:
+                parts = sid.split("/")
+                for n in range(len(parts), 0, -1):
+                    w = worktree.get("/".join(parts[:n]))
+                    if w is None:
+                        continue
+                    if "holdshort-pre-commit." in w:
+                        return "gate"
+                    return "user" if w and os.path.normcase(os.path.realpath(w)) == user else "other"
+                return "other"
+            found: dict = {}
+            for e in events:
+                if monitor(e):
+                    found.setdefault(where(e["sid"]), []).append(e)
+            return found
+
+        # Control: the daemon turned on in a disposable worktree named as the gate's are.
+        control, control_trace = s.root / "holdshort-pre-commit.control", s.root / "control-trace2.json"
+        s.git("worktree", "add", "--detach", str(control))
+        try:
+            s.git("-c", "core.fsmonitor=true", "status", "--porcelain", cwd=control,
+                  env=dict(s.env, GIT_TRACE2_EVENT=str(control_trace)))
+        finally:
+            s.git("fsmonitor--daemon", "stop", check=False, cwd=control)
+            for attempt in range(10):
+                if s.git("worktree", "remove", "--force", str(control), check=attempt == 9).returncode == 0:
+                    break
+                time.sleep(0.5)
+        found = placed(control_trace)
+        self.assertTrue(found.get("gate"), f"control: a daemon in a worktree named as the gate's is placed there: "
+                                           f"{sorted(found)}")
+
         trace = s.root / "trace2.json"
         s.git("config", "core.fsmonitor", "true")
         s.set_gate("fsmonitor")
@@ -1292,16 +1346,13 @@ class WhatTheGateSees(HookCase):
             s.git("fsmonitor--daemon", "stop", check=False)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
-        worktree = {e["sid"]: e.get("worktree", "") for e in events if e.get("event") == "def_repo"}
-        gate = {sid for sid, w in worktree.items() if "holdshort-pre-commit." in w}
-
-        def monitor(e: dict) -> bool:
-            return (e.get("category", "").startswith("fsm") or e.get("child_class") == "fsmonitor"
-                    or (e.get("event") == "cmd_name" and "fsmonitor" in e.get("name", "")))
-        self.assertTrue(gate, "precondition: git in the gate's checkout wrote trace2 events")
-        self.assertTrue([e for e in events if monitor(e) and e["sid"] not in gate],
-                        "precondition: the commit asked the daemon for the user's checkout")
-        self.assertEqual([e for e in events if monitor(e) and e["sid"] in gate], [])
+        self.assertTrue([e for e in events if e.get("event") == "def_repo"
+                         and "holdshort-pre-commit." in e.get("worktree", "")],
+                        "precondition: git in the gate's checkout wrote trace2 events")
+        found = placed(trace)
+        self.assertTrue(found.get("user"), "precondition: the commit asked the daemon for the user's checkout")
+        self.assertEqual(found.get("gate", []), [])
+        self.assertEqual(found.get("other", []), [], "every monitor event is placed in the user's checkout")
         self.assert_gate_saw_commit(s)
         self.assert_no_leftovers(s)
 
