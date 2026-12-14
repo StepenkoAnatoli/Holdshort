@@ -1634,7 +1634,11 @@ class CredentialHygiene(unittest.TestCase):
             # What os.fsdecode() gives for b"\xff.cfg" on POSIX; on Windows (UTF-16 names) the same lone surrogate is a
             # name the filesystem takes, and git config holds its UTF-8 form (os.fsencode()'s there)
             name = "\udcff.cfg"
-            for n, (body, expected) in enumerate((("[core]\n\tabbrev = 9\n", 0), ("[unclosed\n", 2))):
+            # Git for Windows reads a path as UTF-8, which this one is not, and cannot open the file: there the check
+            # fails closed on the include either way, the name still shown escaped (the Windows CI job, 8a41240:
+            # "cannot be read as git config (exit 128): fatal: unable to read config file ...: No such file")
+            readable = 2 if sys.platform == "win32" else 0
+            for n, (body, expected) in enumerate((("[core]\n\tabbrev = 9\n", readable), ("[unclosed\n", 2))):
                 with self.subTest(expected=expected):
                     tree = tmp / f"tree-{n}"
                     tree.mkdir()
