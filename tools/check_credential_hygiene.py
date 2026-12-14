@@ -1304,7 +1304,17 @@ def committed_findings(tree: Path, checkout: Path) -> tuple[list[Finding], list[
             names = user_checkout.listing(where, checkout, tree)
         except OSError as e:
             raise FailClosed(f"{named(where, loc)} in the commit cannot be listed ({e})") from e
-        mine = [n for n in names if user_checkout.locate(where / n, checkout, tree, follow=False).holder == "commit"]
+        # whose each entry is (the commit's, or the working tree's own) is asked only of a lookup that succeeded: a
+        # failed one names a holder too (a short 8.3 name on Windows is refused as the checkout's, whoever holds
+        # it), and an entry left out of the commit's was taken for the working tree's (GPT review of ec2a8f0, R22-F1)
+        mine = []
+        for name in names:
+            entry = user_checkout.locate(where / name, checkout, tree, follow=False)
+            if entry.state != "present":
+                raise FailClosed(f"{user_checkout.shown(where / name, checkout)} in the commit is "
+                                 f"{user_checkout.describe(entry)}: whose entry it is cannot be told")
+            if entry.holder == "commit":
+                mine.append(name)
         if len(mine) < len(names) and not user_checkout.same_place(where, loc, checkout, tree):
             raise FailClosed(user_checkout.elsewhere(where, loc, checkout))
         read.append(f"{named(where, loc)} ({len(mine)} entr(ies), names only)")

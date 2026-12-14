@@ -154,6 +154,15 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        at gh's hosts file, at .git-credentials and at a git config file, the commit's run
        fails CLOSED, where it read clean over a token or a broken config the commit holds.
        The refusal is injected, on every platform; C43 makes it natively on Windows.
+  C44. (GPT review of ec2a8f0, R22-F1) an entry of the commit's `.secrets/holdshort` whose own
+       lookup fails is never taken for the working tree's: the entries were sorted by who holds
+       them without asking whether the lookup succeeded, so one refused as "checkout" or
+       "machine" dropped out, and where the directory is the working tree's as well
+       (same_place()) the commit's run read clean over the key file the commit holds. It fails
+       CLOSED. The refusal is injected, on every platform; C45 makes it natively on Windows.
+  C45. (same) natively: a key file the commit holds in `.secrets/holdshort` under a name shaped
+       like a short 8.3 name (`KEY~1.PEM`), which locate() refuses in the checkout on Windows,
+       fails CLOSED there; elsewhere the name is an ordinary one, flagged by name.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -2131,6 +2140,94 @@ class CredentialHygiene(unittest.TestCase):
                         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
                         self.assertIn(cch.user_checkout.NOT_MODELED, refused.stderr)
                         self.assertNotIn(FAKE_PAT, refused.stdout + refused.stderr)
+
+    # C44 ------------------------------------------------------------------
+    def _secrets_dir_case(self, tmp: Path, key_name: str) -> tuple[dict, Path, Path]:
+        """A checkout whose working tree has `.secrets/holdshort` as a directory of its own (empty), and a
+        committed tree holding a key file `key_name` there: the directory is the same place in both, so what the
+        commit holds there is the commit's run's to find."""
+        env = env_for(tmp)
+        env.pop("USERPROFILE")
+        env["HOME"] = str(tmp / "caller-home")
+        (tmp / "caller-home").mkdir()
+        checkout, tree = tmp / "checkout", tmp / "tree"
+        subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+        (checkout / ".secrets" / "holdshort").mkdir(parents=True)
+        (tree / ".secrets" / "holdshort").mkdir(parents=True)
+        (tree / ".secrets" / "holdshort" / key_name).write_text(FAKE_PAT, encoding="utf-8")
+        return env, checkout, tree
+
+    def _run_committed(self, tmp: Path, env: dict, checkout: Path, tree: Path) -> tuple[int, str]:
+        said = io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            for name in set(os.environ) - set(env):
+                del os.environ[name]
+            done = cch.run(cch.parse_args(["--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                                           str(checkout), "--committed-tree", str(tree)]))
+        return done, said.getvalue()
+
+    def test_c44_an_entry_of_the_secrets_dir_that_cannot_be_looked_up_is_never_the_working_tree_s(self):
+        """GPT review of ec2a8f0, R22-F1: committed_findings() sorted the entries of the commit's
+        `.secrets/holdshort` by the holder of each one's lookup (locate(follow=False)) and never asked whether the
+        lookup succeeded. A refused lookup carries a holder too ("checkout" for a short 8.3 name on Windows, whoever
+        holds it; "machine" for a form windows_full() refuses), so the entry dropped out of the commit's, and where
+        the directory is the working tree's as well (same_place()), the run took it for the working tree's own and
+        read clean over the key file the commit holds there. An entry whose lookup fails fails closed, whatever
+        holder the failure names. The refusal is injected at user_checkout.locate(), the seam the classification
+        calls, for the entry alone; the same run without it flags the key file, so the refusal is what decides."""
+        uc = cch.user_checkout
+        real = uc.locate
+        for holder in ("checkout", "machine"):
+            with self.subTest(holder=holder), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
+                where = checkout / ".secrets" / "holdshort"
+                refused = where / "router-key-file"
+                asked: list[Path] = []
+
+                def locate(location, at, held, follow=True, refused=refused, asked=asked, holder=holder):
+                    if Path(uc.raw_path(location, at)) == refused:
+                        asked.append(refused)
+                        return uc.Location("error", refused, holder, used_commit=holder == "checkout",
+                                           error=f"{uc.NOT_MODELED}: a refusal this test injects")
+                    return real(location, at, held, follow)
+
+                # precondition: the directory is the same place in the commit and in the working tree, the case
+                # where an entry left out of the commit's was taken for the working tree's own
+                dir_loc = real(where, checkout, tree)
+                self.assertEqual((dir_loc.state, dir_loc.kind), ("present", "dir"))
+                self.assertTrue(uc.same_place(where, dir_loc, checkout, tree))
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 1, said)                 # control: the commit's key file is flagged
+                self.assertIn("committed-credential: commit:plaintext-file:router-key-file", said)
+                with mock.patch.object(uc, "locate", locate):
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertTrue(asked, "precondition: the entry's lookup was refused")
+                self.assertEqual(done, 2, said)
+                self.assertIn("FAIL-CLOSED", said)
+                self.assertIn(f"{uc.NOT_MODELED}: a refusal this test injects", said)
+                self.assertNotIn(FAKE_PAT, said)
+
+    # C45 ------------------------------------------------------------------
+    def test_c45_a_key_file_under_a_short_name_fails_closed_on_windows(self):
+        """GPT review of ec2a8f0, R22-F1, natively: on Windows locate() refuses a name in the checkout shaped like a
+        short 8.3 name (`KEY~1.PEM`): the commit's tree and the checkout can give one to different entries. Its
+        refusal named the checkout as holder, whoever held the entry, so a key file the commit holds in
+        `.secrets/holdshort` under such a name read as the working tree's own, and the commit's run passed. It fails
+        closed there. Elsewhere the name is an ordinary one, and the key file is flagged by name."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._secrets_dir_case(tmp, "KEY~1.PEM")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertNotIn(FAKE_PAT, said)
+            if sys.platform == "win32":
+                self.assertEqual(done, 2, said)
+                self.assertIn("FAIL-CLOSED", said)
+                self.assertIn(cch.user_checkout.NOT_MODELED, said)
+            else:
+                self.assertEqual(done, 1, said)
+                self.assertIn("committed-credential: commit:plaintext-file:KEY~1.PEM", said)
 
 
 if __name__ == "__main__":
