@@ -4723,7 +4723,7 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     sys.addaudithook(_audit_hook)
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
-                       "ppid": os.getppid(), "hooked": True})
+                       "ppid": os.getppid(), "hooked": True, "argv": list(getattr(sys, "orig_argv", []))})
 
 
 AUDIT_STDLIB_CODEGEN: dict[str, str] = {}  # pinned: a standard module whose own exec/compile a test call may cause
@@ -4965,13 +4965,18 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         """(the spawn record of the launch that started the process whose startup record h is, "direct" or
         "keeper"), or (None, None): the launch h names by its launching process's token and the launch's own token
         (GPT on dd618a0, F1). Direct: that launch's child is h's process. Through the keeper: that launch started
-        the repository program (unhooked) whose child h's process is; the child inherited the launch's token."""
+        the repository program (unhooked) whose child h's process is, and it is the keeper, verified as chain()
+        verifies it (the code under test's launch, of a repository program whose bytes are the head's, handed a
+        command after "--"); any other intermediate process is no ancestry the matcher accepts (GPT on ebcdba2,
+        F1). Every caller, the main-code chain and the handshake-without-main closure alike, goes through here."""
         s = launches.get((h.get("parent"), h.get("spawn"))) if h.get("spawn") else None
         if s is None:
             return None, None
         if s.get("child") == h.get("pid") and s.get("pid") == h.get("ppid"):
             return s, "direct"
-        if s.get("child") == h.get("ppid"):
+        x = popen_of(s)
+        if (s.get("child") == h.get("ppid") and x is not None and x.get("kind") == "elsewhere"
+                and "--" in (x.get("argv") or []) and _repo_program(x, root, head_shas())):
             return s, "keeper"
         return None, None
 
@@ -5401,9 +5406,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             continue
         s, how = launch_of(h)  # by tokens; through the keeper, the keeper's launch (it reaps its child unhooked;
         x = popen_of(s)  # its own end is the evidence), and the launch of the handshake's own full case, as for a
-        test = h.get("case", "-").split(" ")[0]  # main code (GPT on dd618a0, F1)
-        if (s is not None and x is not None and x.get("case") == h.get("case")
-                and (s.get("proc"), s.get("spawn")) in exits):
+        test = h.get("case", "-").split(" ")[0]  # main code (GPT on dd618a0, F1). An indirect end closes only the
+        argv = (x or {}).get("argv") or []  # keeper's judged forwarded command: the child's own argv is the one
+        ran = argv if how == "direct" else argv[argv.index("--") + 1:] if "--" in argv else None  # the launch gave
+        if (s is not None and x is not None and x.get("case") == h.get("case") and h.get("argv") == ran
+                and (s.get("proc"), s.get("spawn")) in exits):  # (GPT on ebcdba2, F1)
             counts.setdefault(test, {}).setdefault("Python child stopped after its handshake, before its code", 0)
             counts[test]["Python child stopped after its handshake, before its code"] += 1
             continue

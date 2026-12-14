@@ -6251,7 +6251,7 @@ def world(case="tools.fx.T.test_a"):
               "spawn": "s1", "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, **IDS}
     spawn = {"event": "spawn", "spawn": "s1", "ok": True, "child": 101, "pid": 100, "proc": "p", "case": case}
     shake = {"event": "handshake", "parent": "p", "spawn": "s1", "ppid": 100, "hooked": True, "pid": 101, "proc": "c",
-             "case": case}
+             "case": case, "argv": [PY, "-c", "pass"]}
     main = {"event": "cpython.run_command", "main": "pass\n", "argv": [PY, "-c", "pass"], "text": "pass\n",
             "pid": 101, "proc": "c", "case": case}
     return preds, {"launch": launch, "spawn": spawn, "shake": shake, "main": main}
@@ -6676,6 +6676,28 @@ class Matcher(unittest.TestCase):
             self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
             self.assertEqual(tool.audit_problems([k, w["spawn"], shake, dict(ended, case=k["case"])], preds, td)[0],
                              [])  # control: the keeper's end, its launch's token
+
+    def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
+        """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
+        handshake in a distinct descendant naming that launch's token, no main code for the descendant, and an end
+        recorded for the intermediate process only: that end is no
+        evidence the descendant ended: flagged. Through the verified keeper, an end closes only its judged forwarded
+        command: a descendant running another command is flagged. Controls: the keeper's forwarded command, ended;
+        a direct child ended (its own launch's end)."""
+        preds, w = world()
+        case = w["launch"]["case"]
+        end = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p", "case": case}
+        grand = dict(w["shake"], ppid=101, pid=102, proc="g")  # its descendant, naming its launch's token
+        got = self.problems(preds, [*w.values(), grand, end])
+        self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+        self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], w["shake"], end]), [])  # control: direct
+        with tempfile.TemporaryDirectory() as td:
+            k = self.keeper(td, w, [PY, "-c", "pass"])
+            tool = load_tool()
+            self.assertEqual(tool.audit_problems([k, w["spawn"], grand, end], preds, td)[0], [])  # control: keeper
+            other = dict(grand, argv=[PY, "-c", "print(9)"])  # not the command the keeper was handed
+            got = tool.audit_problems([k, w["spawn"], other, end], preds, td)[0]
+            self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
 
     def test_r41_a_child_writes_its_starting_record_before_any_import(self):
         """#187's trial merge of ebcdba2 (the coordinator): a keeper's child killed 0.1 s after its start showed no
