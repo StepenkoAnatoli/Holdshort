@@ -2324,5 +2324,85 @@ class CredentialHygiene(unittest.TestCase):
         self.assertFalse(isabs_since_313("/x"), "precondition: 3.13's rule takes /x for relative")
 
 
+    # C48 ------------------------------------------------------------------
+    def test_c48_a_directory_with_the_checkout_s_identity_is_not_taken_for_it(self):
+        """Break test of 0387eb7, H1: locate() took any directory with the checkout's (device, inode) for the
+        checkout. Where ids are not unique on a file system (GPT review of 4b9b2dc, R23-F1), the checkout's parent
+        with the checkout's own non-zero id was taken for the checkout: the walk looked the commit up below it, found
+        nothing, and the commit's key file passed. The id is given at user_checkout's `os` (stat() and lstat()),
+        the symbols locate() and _same_entry() call. A directory that has every field stat() gives of the checkout's
+        (a bind mount of it) is still the checkout; two entries with one id and other fields are not one."""
+        uc = cch.user_checkout
+        real_os = uc.os
+
+        def with_identity(st, of):
+            """`st` with the device and inode of `of`, and a modification time a second past `of`'s, so it is
+            another entry whatever the file system's time stamps: every other field (Windows' reparse tag among
+            them, which locate() reads) is `st`'s own."""
+            seq = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+            given = {"st_ino": of.st_ino, "st_dev": of.st_dev, "st_mtime_ns": of.st_mtime_ns + 10**9,
+                     "st_mtime": of.st_mtime_ns / 10**9 + 1}
+            fields = [given.get(n, getattr(st, n)) for n in seq] + list(tuple(st)[7:10])
+            fields[8] = given["st_mtime_ns"] // 10**9
+            return real_os.stat_result(fields, {n: given.get(n, getattr(st, n)) for n in dir(st)
+                                                if n.startswith("st_") and n not in seq})
+
+        class Ids:
+            """stat()/lstat() of a path in `given` give what `given` maps its key to."""
+            def __init__(self, given):
+                self.given = {os.path.normpath(k): v for k, v in given.items()}
+
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            def stat(self, path, *args, **kwargs):
+                st = real_os.stat(path, *args, **kwargs)
+                return self.given.get(os.path.normpath(os.fspath(path)), lambda st: st)(st)
+
+            def lstat(self, path, *args, **kwargs):
+                st = real_os.lstat(path, *args, **kwargs)
+                return self.given.get(os.path.normpath(os.fspath(path)), lambda st: st)(st)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
+            key = checkout / ".secrets" / "holdshort"
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 1, said)                     # control: the commit's key file is flagged
+            self.assertIn("committed-credential: commit:plaintext-file:router-key-file", said)
+            home = real_os.stat(checkout)
+            with self.subTest(parent="the checkout's parent has its id"):
+                with mock.patch.object(uc, "os", Ids({str(tmp): lambda st: with_identity(st, home)})):
+                    parent = uc.os.stat(tmp)
+                    self.assertEqual((parent.st_dev, parent.st_ino), (home.st_dev, home.st_ino), "precondition")
+                    self.assertNotEqual(home.st_ino, 0, "precondition: a non-zero id")
+                    self.assertNotEqual(parent.st_mtime_ns, home.st_mtime_ns, "precondition: another directory")
+                    loc = uc.locate(key, checkout, tree)
+                    self.assertEqual(loc.state, "error", loc)
+                    self.assertTrue(loc.error.startswith(
+                        f"{uc.NOT_MODELED}: {tmp} has the identity (device, inode) of the checkout"), loc)
+                    self.assertTrue(uc.changes(key, loc, checkout), "a refused lookup counts as a change")
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 2, said)
+                self.assertIn("FAIL-CLOSED", said)
+                self.assertIn("has the identity (device, inode) of the checkout", said)
+                self.assertNotIn(FAKE_PAT, said)
+            with self.subTest(alias="a directory that stat() cannot tell from the checkout (a bind mount)"):
+                alias = tmp / "alias"
+                alias.mkdir()
+                with mock.patch.object(uc, "os", Ids({str(alias): lambda st: real_os.stat(checkout)})):
+                    loc = uc.locate(alias / ".secrets" / "holdshort", checkout, tree)
+                self.assertEqual((loc.state, loc.holder, loc.used_commit), ("present", "commit", True), loc)
+            with self.subTest(entries="two files with one id and other fields"):
+                one, other = tmp / "one", tmp / "other"
+                one.write_bytes(b"1")
+                other.write_bytes(b"22")
+                self.assertTrue(uc._same_entry(one, one), "control: one entry is the same as itself")
+                first = real_os.stat(one)
+                with mock.patch.object(uc, "os", Ids({str(other): lambda st: with_identity(st, first)})):
+                    self.assertEqual((uc.os.stat(other).st_dev, uc.os.stat(other).st_ino),
+                                     (first.st_dev, first.st_ino), "precondition")
+                    self.assertFalse(uc._same_entry(one, other))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

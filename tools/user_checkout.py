@@ -49,6 +49,7 @@ error, never taken for an absent file.
 # in sys.modules, and a dataclass cannot resolve string annotations then.
 import errno
 import fnmatch
+import functools
 import ntpath
 import os
 import re
@@ -194,6 +195,33 @@ def _key(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+def _same_stat(one: os.stat_result, other: os.stat_result) -> bool:
+    """Whether two stat() results are of one entry, as far as stat() can tell: (device, inode) is not unique on every
+    file system (GPT review of 4b9b2dc, R23-F1: ReFS file ids before Python 3.12), so every other field stat() gives
+    must match as well, save the access time, which reading the entry changes. One entry stat()ed twice gives the
+    same fields unless it changed in between, which this takes for another entry (break test of 0387eb7)."""
+    a, b = tuple(one), tuple(other)
+    return a[:7] + a[8:] == b[:7] + b[8:] and one.st_mtime_ns == other.st_mtime_ns
+
+
+class _Refused(Exception):
+    """A lookup that locate()'s walk refuses: `location` is what locate() returns for it."""
+
+    def __init__(self, location: "Location"):
+        super().__init__(location.error)
+        self.location = location
+
+
+def _refusals_returned(walk):
+    @functools.wraps(walk)
+    def returning(*args, **kwargs) -> "Location":
+        try:
+            return walk(*args, **kwargs)
+        except _Refused as e:
+            return e.location
+    return returning
+
+
 def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path, str, os.stat_result]:
     """The entry `name` in the directory `pos` (components below the checkout) as the stash-based hook's
     checkout held it: the commit's (the committed tree), else the checkout's own untracked or ignored one,
@@ -214,6 +242,7 @@ def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path,
     return where, "checkout", os.lstat(where)
 
 
+@_refusals_returned
 def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool = True) -> Location:
     """Look `location` up as the filesystem would in the user's checkout with the commit in it (the stash-based
     hook's view): component by component from the root, each entry below the checkout taken from `tree` (the
@@ -232,7 +261,8 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     another reparse point that names a path, in the checkout (the stash-based hook's checkout would hold the
     commit's entry there); a short 8.3 name in the checkout (the committed tree may give it to another entry);
     and a trailing separator or `.` after a file. On every platform, every lookup in a checkout the file system
-    gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another."""
+    gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another; and so
+    is a lookup that meets a directory with the checkout's identity that is not the checkout (at_home())."""
     raw = os.fspath(location)
     checkout, tree = Path(checkout), Path(tree)
     if WINDOWS:
@@ -254,11 +284,30 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                         error=f"{NOT_MODELED}: the file system gives the checkout {checkout} no inode (0), so where a "
                               "lookup enters it cannot be told")
     home = _key(home_st)
+    home_real = os.path.realpath(checkout)
+
+    def at_home(where: Path, st: os.stat_result, used: bool) -> bool:
+        """Whether the directory at `where` (a path without links), whose stat() is `st`, is the checkout's: it has
+        the checkout's identity, and it is the checkout by its resolved name or, where the names differ (the
+        checkout reached through a bind mount), by every other field stat() gives (_same_stat()). A directory with
+        the checkout's identity that is neither is refused (_Refused), so the caller fails closed: a file system
+        whose ids are not unique gave the checkout's parent the checkout's, the walk took the parent for the
+        checkout, looked the commit up below it, found nothing, and the commit's key file passed (break test of
+        0387eb7, H1)."""
+        if _key(st) != home:
+            return False
+        if os.path.realpath(where) == home_real or _same_stat(st, home_st):
+            return True
+        raise _Refused(Location("error", where, "machine", used_commit=used,
+                                error=f"{NOT_MODELED}: {where} has the identity (device, inode) of the checkout "
+                                      f"{checkout} but is another directory, so where a lookup enters the checkout "
+                                      "cannot be told"))
+
     todo = list(location.parts[1:]) + _wants_dir(raw)
     cur = Path(location.anchor)     # outside the checkout: the directory reached, a path without links
     pos: list[str] | None = None    # inside: the components below the checkout
     entered = cur                   # the checkout's directory as the walk reached it (Windows joins by name from it)
-    if _key(os.stat(cur)) == home:
+    if at_home(cur, os.stat(cur), False):
         pos = []
     links, used = 0, False
     final_link: tuple[Path, str] | None = None
@@ -271,7 +320,7 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                 pos.pop()
                 continue
             cur = Path(os.path.realpath(checkout)).parent if pos is not None else cur.parent
-            pos = [] if _key(os.stat(cur)) == home else None
+            pos = [] if at_home(cur, os.stat(cur), used) else None
             entered = cur
             continue
         if WINDOWS and pos is not None and _WINDOWS_SHORT_NAME.fullmatch(name):
@@ -311,20 +360,20 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                 target = Path(full)
                 todo = list(target.parts[1:]) + _wants_dir(raw_target) + todo
                 cur = entered = Path(target.anchor)
-                pos = [] if _key(os.stat(cur)) == home else None
+                pos = [] if at_home(cur, os.stat(cur), used) else None
                 continue
             target = Path(raw_target)
             if target.is_absolute():
                 todo = list(target.parts[1:]) + _wants_dir(raw_target) + todo
                 cur = Path(target.anchor)
-                pos = [] if _key(os.stat(cur)) == home else None
+                pos = [] if at_home(cur, os.stat(cur), used) else None
             else:
                 todo = list(target.parts) + _wants_dir(raw_target) + todo
             continue
         if stat.S_ISDIR(st.st_mode):
             if pos is None:
                 cur = where
-                if _key(st) == home:
+                if at_home(where, st, used):
                     pos, entered = [], where
             else:
                 pos.append(name)
@@ -365,7 +414,8 @@ def _failed(e: OSError, where: Path, final_link: tuple[Path, str] | None, used: 
 
 
 def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
-    """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode).
+    """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode, and
+    every other field stat() gives but the access time: _same_stat()).
     A lookup that fails (not there, ENOTDIR on the way, a loop, no permission) is the same as nothing: a
     lexical or non-strict comparison of the names (os.path.realpath()) would take `file/../x` for `x`, where
     the lookup fails at `file`. An entry the file system gives no inode (0, as some Windows file systems do) is the
@@ -374,7 +424,7 @@ def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
         first, second = os.stat(one), os.stat(other)
     except OSError:
         return False
-    return first.st_ino != 0 and _key(first) == _key(second)
+    return first.st_ino != 0 and _same_stat(first, second)
 
 
 def changes(location: str | os.PathLike, loc: Location, checkout: Path) -> bool:
