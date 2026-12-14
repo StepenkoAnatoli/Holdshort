@@ -898,8 +898,9 @@ After GPT's sixty-ninth review of #179 (test code only):
   - production's keeper was recorded by starting it as a file of the test's, which then ran host_keeper.py: its command
     line was not production's, and a policy keyed on the script could refuse the recorded keeper's opens while letting
     production's own through, so C8 and R12 took their "unavailable" branch and R9 skipped. The keeper, and C8's
-    watchdog (started as `python -c <wrapper> ... host_watchdog.py` before), now run as production starts them, under
-    a test-made virtual environment of this Python (recording_python) whose startup hook records them (RECORD_HOOK).
+    watchdog (started as `python -c <wrapper> ... host_watchdog.py` before), now run as production starts them, with
+    this runner's own interpreter, whose startup hook (a .pth of this run's) records them (RECORD_HOOK, recording_hook;
+    a test-made virtual environment until GPT's seventy-first review, F2).
     Each record starts with its process's command line, from /proc, which the tests require to be production's, with
     the real host_keeper.py (keeper_opened)
   - C8, R9 and R12's end-to-end case killed the keeper once the command ran, and the keeper could be killed before it
@@ -929,7 +930,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -1116,16 +1116,17 @@ class Crash(unittest.TestCase):
 
     def start(self, task: str, timeout: float, cmd: list[str], name: str = "first",
               record: tuple[Path, Path] | None = None, ack: Path | None = None) -> subprocess.Popen:
-        """The watchdog, started as `python host_watchdog.py`. With RECORD or ACK, that Python is the recording one
-        (recording_python), whose startup hook writes each of production's kills through a pidfd to RECORD's first
-        file, and every pidfd call the watchdog's keeper makes to its second (the watchdog and its keeper each started
-        as production starts them: GPT's sixty-ninth review, F1), and marks ACK once the watchdog has taken the keeper's
-        report of the command (ACK_REPORT; its F2)."""
+        """The watchdog, started as `python host_watchdog.py` with this runner's own interpreter. With RECORD or ACK, its
+        environment has the recording hook's variable (recording_hook: GPT's seventy-first review, F2), which writes
+        each of production's kills through a pidfd to RECORD's first file, and every pidfd call the watchdog's keeper
+        makes to its second (the watchdog and its keeper each started as production starts them: GPT's sixty-ninth
+        review, F1), and marks ACK once the watchdog has taken the keeper's report of the command (ACK_REPORT; its
+        F2)."""
         out = open(self.dir / f"{name}.out", "wb")
         self.addCleanup(out.close)
-        python, env = sys.executable, None
+        env = None
         if record or ack:
-            python = recording_python(self.dir / "recording-venv")
+            hook = record_env(self)
             plan: dict = {os.path.realpath(TOOL): {}}
             if record:
                 for f in record:
@@ -1134,8 +1135,8 @@ class Crash(unittest.TestCase):
             if ack:
                 ack.unlink(missing_ok=True)
                 plan[os.path.realpath(TOOL)]["ack"] = str(ack)
-            env = dict(os.environ, HOLDSHORT_RECORD=json.dumps(plan))
-        p = subprocess.Popen([python, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
+            env = dict(os.environ, HOLDSHORT_RECORD=json.dumps(plan), **hook)
+        p = subprocess.Popen([sys.executable, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
                               "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd], stdout=out,
                              stderr=subprocess.STDOUT, env=env)
         self.procs.append(p)
@@ -1375,7 +1376,7 @@ class Crash(unittest.TestCase):
             self.assertTrue(alive(child) and alive(grand), "on macOS the supervisor signalled the command's group")
             return
         # what the supervisor's kill of the command through the keeper's pidfd was answered, as the watchdog made it
-        # (the recording Python's hook): what production must report, and do, comes from those answers (GPT's
+        # (the recording hook): what production must report, and do, comes from those answers (GPT's
         # sixty-seventh review: they were asked of a stand-in in another process, with calls production does not make).
         # The record starts with the watchdog's own command line and pid: production's, as this test started it (GPT's
         # sixty-ninth review, F1: it was started as a wrapper of the test's)
@@ -1590,17 +1591,14 @@ def record_pidfd_calls(log=None):
         signal.pidfd_send_signal = pidfd_send_signal
     return calls
 '''
-# The startup hook of the Python that runs production's keeper (C8, R9, R12's end-to-end case) and C8's watchdog, each
-# started as production starts it (GPT's sixty-ninth review, F1: the keeper was started as a file of the test's, which
-# then ran host_keeper.py, so its command line was not production's, and a policy keyed on the script could refuse the
-# recorded keeper's opens and not production's own). recording_python() makes a virtual environment of this Python whose
-# site-packages runs this hook at each start of that Python, with -E -s too (they drop PYTHON* variables and the user's
-# site directory, not site-packages). The hook first adds this runner's own site directories and runs their
-# sitecustomize (and the user's, where this runner's Python has the user's site and -s is not given), as this runner's
-# Python does at its start, so a process starts here as under the runner's Python, policies included. Then, only in a
-# process whose script (its argv[0], as a real path) is named in HOLDSHORT_RECORD (a JSON map the test sets; -E keeps
-# it, its name not being PYTHON*), it takes that script's entry out of the variable, so nothing this process starts
-# inherits it, and records into the entry's files, each a JSON line at a time:
+# The startup hook that records production's keeper (C8, R9, R12's end-to-end case) and C8's watchdog, each started as
+# production starts it (GPT's sixty-ninth review, F1: the keeper was started as a file of the test's, which then ran
+# host_keeper.py, so its command line was not production's), with this runner's own interpreter (GPT's seventy-first
+# review, F2: recording_hook(), below). Only in a process whose script (its argv[0], as a real path) is named in
+# HOLDSHORT_RECORD (a JSON map the test sets; -E keeps it, its name not being PYTHON*) does it do anything: it takes that
+# script's entry out of the variable, so nothing this process starts inherits it; runs this interpreter's own
+# sitecustomize (and usercustomize, where this process has the user's site), as site would right after the .pth files,
+# so that the calls they change are recorded as changed; and records into the entry's files, each a JSON line at a time:
 # - "calls": first {"api", "argv", "pid", "sitecustomize"} (whether this Python has the two pidfd calls; this process's
 #   command line, from /proc/self/cmdline; its pid; the sitecustomize its Python ran, as a real path, or None), then
 #   every pidfd call this process makes, each as it is made (PIDFD_RECORD: each call passed through unchanged);
@@ -1649,14 +1647,6 @@ def note(path, entry):
     with open(path, "a") as out:
         out.write(json.dumps(entry) + "\n")
 def start():
-    for d in RUNNER_SITES:
-        site.addsitedir(d)
-    user = RUNNER_USER_SITE and not sys.flags.no_user_site
-    if user:
-        site.addsitedir(RUNNER_USER_SITE)
-    site.execsitecustomize()
-    if user:
-        site.execusercustomize()
     plan = json.loads(os.environ.get("HOLDSHORT_RECORD") or "{}")
     entry = plan.pop(os.path.realpath(sys.argv[0]), None) if sys.argv and sys.argv[0] else None
     if entry is None:
@@ -1665,6 +1655,9 @@ def start():
         os.environ["HOLDSHORT_RECORD"] = json.dumps(plan)
     else:
         del os.environ["HOLDSHORT_RECORD"]
+    site.execsitecustomize()  # as site runs them next, this hook's .pth being the last read; imported once
+    if site.ENABLE_USER_SITE:
+        site.execusercustomize()
     custom = sys.modules.get("sitecustomize")
     who = {"argv": own_argv(), "pid": os.getpid(),
            "sitecustomize": os.path.realpath(custom.__file__) if getattr(custom, "__file__", None) else None}
@@ -1693,7 +1686,7 @@ def start():
             setattr(he, name, kill)
 start()
 """
-# the cases (REUSE) whose keeper is recorded: case() runs them under the recording Python (Linux)
+# the cases (REUSE) whose keeper is recorded: case() gives them the recording hook's variable (Linux)
 KEEPER_RECORDED_CASES = ("keeper-killed", "keeper-autoreaped")
 # In such a case, production's keeper records its pidfd calls into LOG (emptied here: a case's own record), through the
 # hook of the Python this case runs under, which production starts its keeper with (sys.executable)
@@ -1710,122 +1703,141 @@ REAL_KEEPER = os.path.realpath(ROOT / "tools" / "host_keeper.py")  # the keeper 
 PRODUCTION_KEEPER = str(ROOT / "tools" / "host_keeper.py")
 
 
-# What the recording Python's context is checked on (GPT's seventieth review, F1: it differed from this runner's in its
-# executable, prefix, site order and startup, and a capability that differed there would have passed as production's
-# limit). The same probe runs under this runner's Python and under the recording one, in each launch role, started
-# with that role's flags (LAUNCH_ROLES, below: production's keeper, -E -s; C8's watchdog, none) and this runner's
-# environment, the probe recorded by neither: what each has of the two pidfd calls, what each call answers on a child
-# of its own (pidfd_open, signal 0, SIGKILL), whose sitecustomize ran, and the startup flags in effect. They must
-# answer alike, or the test fails: never a skip, never an "unavailable" taken as production's.
-CONTEXT_PROBE = r"""
-import errno, json, os, signal, subprocess, sys
-api = {"pidfd_open": hasattr(os, "pidfd_open"), "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}
-def answer(call, *args):
-    try:
-        return call(*args), "ok"
-    except OSError as e:
-        return None, errno.errorcode.get(e.errno, str(e.errno))
-child = subprocess.Popen([sys.executable, "-E", "-s", "-c", "import time; time.sleep(30)"])
-calls, fd = {}, None
-try:
-    if api["pidfd_open"]:
-        fd, calls["pidfd_open"] = answer(os.pidfd_open, child.pid)
-    if api["pidfd_send_signal"] and fd is not None:
-        calls["signal 0"] = answer(signal.pidfd_send_signal, fd, 0)[1]
-        calls["SIGKILL"] = answer(signal.pidfd_send_signal, fd, signal.SIGKILL)[1]
-finally:
-    if fd is not None:
-        os.close(fd)
-    child.kill()  # its own child, unreaped: its pid is still its own
-    child.wait()
-custom = sys.modules.get("sitecustomize")
-print(json.dumps({"api": api, "calls": calls,
-                  "sitecustomize": os.path.realpath(custom.__file__) if getattr(custom, "__file__", None) else None,
-                  "flags": {name: getattr(sys.flags, name) for name in ("ignore_environment", "no_user_site",
-                                                                        "isolated", "no_site", "safe_path")
-                            if hasattr(sys.flags, name)},
-                  "version": sys.version}))
-"""
-
-
 # The launch roles whose startup is checked, and the flags each process is started with: production's keeper
 # (`python -E -s host_keeper.py ...`), and C8's watchdog (`python host_watchdog.py ...`, as this test starts it). What a
-# process must have loaded at its start (its sitecustomize) is what this runner's own Python loads when started so,
-# per role (GPT's seventieth review, supplement: a sitecustomize this runner took from its user site or PYTHONPATH is
-# not one a -E -s keeper loads, and the keeper was required to have this runner's own)
+# process must report having loaded at its start (its sitecustomize) is what this runner's own interpreter loads when
+# started so (GPT's seventieth review, supplement: a sitecustomize this runner took from its user site or PYTHONPATH is
+# not one a -E -s keeper loads)
 LAUNCH_ROLES = {"keeper": ("-E", "-s"), "watchdog": ()}
-CONTEXTS: dict[str, dict] = {}  # recording Python -> {role: this runner's own answer for that role}, from each check
-
-
-def recording_context(python: str, where: Path, flags: tuple[str, ...] = LAUNCH_ROLES["keeper"]) -> dict:
-    """CONTEXT_PROBE's answer under PYTHON, started with FLAGS (python FLAGS SCRIPT) and this runner's environment,
-    recorded by no hook (HOLDSHORT_RECORD removed)."""
-    probe = where / "context_probe.py"
-    if not probe.exists():
-        probe.write_text(CONTEXT_PROBE)
-    env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_RECORD"}
-    done = subprocess.run([python, *flags, str(probe)], capture_output=True, text=True, timeout=60, env=env,
-                          check=False)
-    if done.returncode != 0:
-        raise AssertionError(f"the context probe failed under {python} ({done.returncode}): {done.stderr[-2000:]}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
-
-
-def check_recording_context(python: str, where: Path) -> None:
-    """Fails (AssertionError) unless the recording PYTHON's context answers as this runner's own does (CONTEXT_PROBE),
-    in each launch role (LAUNCH_ROLES, each with its flags): a capability, a call's answer under a policy, whose
-    sitecustomize ran, the startup flags, the version (GPT's seventieth review, F1: fail closed). What differs by
-    construction is not compared: the executable's path and sys.prefix (a virtual environment), and the hook itself
-    (recording_python, below). This runner's answers are kept (CONTEXTS): what each role's process must report."""
-    answers = {}
-    for role, flags in LAUNCH_ROLES.items():
-        runner = recording_context(sys.executable, where, flags)
-        recording = recording_context(python, where, flags)
-        if runner != recording:
-            differs = {key: (runner.get(key), recording.get(key)) for key in sorted(set(runner) | set(recording))
-                       if runner.get(key) != recording.get(key)}
-            raise AssertionError(f"the recording Python's context differs from this runner's, so what its processes "
-                                 f"lack or are refused would not be production's here (the {role}, started with "
-                                 f"{' '.join(flags) or 'no flags'}; this runner's, then the recording Python's): "
-                                 f"{differs}")
-        answers[role] = runner
-    CONTEXTS[python] = answers
+STARTUPS: dict[tuple[str, str], str | None] = {}  # (interpreter, role): the sitecustomize it loads so, as a real path
+SITECUSTOMIZE_PROBE = ("import json, os, sys\n"
+                       "m = sys.modules.get('sitecustomize')\n"
+                       "print(json.dumps(os.path.realpath(m.__file__) if getattr(m, '__file__', None) else None))\n")
 
 
 def startup_sitecustomize(python: str, role: str) -> str | None:
-    """The sitecustomize (realpath, or None) a process of ROLE started with the recording PYTHON must report having run:
-    the one this runner's own Python loads when started with that role's flags (check_recording_context)."""
-    return CONTEXTS[python][role]["sitecustomize"]
+    """The sitecustomize (a real path, or None) a process of ROLE started with PYTHON must report having run at its
+    start: what PYTHON loads when started with that role's flags, asked of it once, with this runner's environment
+    without the recording hook's variables."""
+    if (python, role) not in STARTUPS:
+        env = {k: v for k, v in os.environ.items()
+               if k != "HOLDSHORT_RECORD" and not k.startswith("HOLDSHORT_RECORD_HOOK_")}
+        done = subprocess.run([python, *LAUNCH_ROLES[role], "-c", SITECUSTOMIZE_PROBE], capture_output=True, text=True,
+                              timeout=60, env=env, check=False)
+        if done.returncode != 0:
+            raise AssertionError(f"the startup probe failed under {python} ({done.returncode}): {done.stderr[-2000:]}")
+        STARTUPS[(python, role)] = json.loads(done.stdout.strip().splitlines()[-1])
+    return STARTUPS[(python, role)]
 
 
-def recording_python(where: Path) -> str:
-    """This Python's interpreter in a virtual environment at WHERE, made on first use: its startup hook (RECORD_HOOK)
-    adds this runner's own site directories and runs their sitecustomize first, then records the processes that
-    HOLDSHORT_RECORD names (production's keeper; C8's watchdog), each started as production starts it. Every process
-    started with it, recorded or not, runs that site setup, as it would under this runner's Python.
-    What differs from this runner's Python, unavoidably, and is documented here rather than compared: its executable's
-    path and sys.prefix (a virtual environment: venv, symlinks, no pip); its own site-packages, which holds the hook
-    (holdshort_record.pth and holdshort_record, imported at each start) and comes first in sys.path; the order of site
-    setup (this runner's site directories are added, and their sitecustomize run, by the hook, from within the venv's
-    .pth processing, not by site.main's own step); and what is recorded: the calls a recorded process makes after the
-    hook has run, not those made earlier in its interpreter's startup.
-    Each call checks the context that matters (check_recording_context), and the test fails where it differs (GPT's
-    seventieth review, F1)."""
+# How the processes production starts are recorded (GPT's seventy-first review, F2: they ran under a second interpreter,
+# a virtual environment of this one, whose context was compared with this runner's by a probe, and a difference the
+# probe did not ask about, such as a policy acting only in the recorded keeper, still turned a refusal there into a skip
+# or an "unavailable" taken as production's). They now run this runner's own interpreter (sys.executable), exactly as
+# production starts them, with production's flags, environment and startup: there is no second interpreter to compare.
+# The hook is a .pth file in this interpreter's own site-packages (read at every start, -E -s included), written for
+# this run alone and removed at its exit. Its one line does nothing unless the process's environment has this run's own
+# variable, HOLDSHORT_RECORD_HOOK_<token> (-E keeps it, its name not being PYTHON*), whose value is the hook's file
+# (RECORD_HOOK, in a directory of this run's), which it then runs; the hook itself does nothing but in a process that
+# HOLDSHORT_RECORD names. Every other process of this interpreter, another run's included, finds no such variable. The
+# file is named for this run (its pid and start time, and a random part) and sorts after any other .pth; one a run
+# killed before its exit left is removed by a later run once its owner is shown gone (its pid no longer names a process
+# started at that time). Where the hook cannot be written (a read-only site-packages), or a process of this interpreter
+# started -E -s is not recorded through it, the tests that record skip with that reason, or fail with
+# HOLDSHORT_REQUIRE_SECCOMP=1: they never run another interpreter.
+RECORD_PTH = re.compile(r"zzzz_holdshort_record_(\d+)_(\d+)_[0-9a-f]+\.pth")
+RECORDING: dict[str, str] = {}  # this run's hook once asked for: variable, value (its file), pth, where; or unavailable
+
+
+def own_start(pid: int) -> int | None:
+    """Process PID's start time, from /proc, or None where there is no such process."""
+    try:
+        return parse_stat(Path(f"/proc/{pid}/stat").read_text(), pid)[2]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def recording_site() -> str:
+    """The site-packages directory of this runner's interpreter whose .pth files it reads at every start: its purelib
+    where site lists it, else the first directory site lists that exists."""
     import site
-    import venv
-    python = where / "bin" / "python"
-    if not python.exists():
-        venv.EnvBuilder(symlinks=True, with_pip=False).create(where)
-        purelib = subprocess.run([str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-                                 capture_output=True, text=True, check=True, timeout=60).stdout.strip()
-        sites = [d for d in site.getsitepackages() if os.path.isdir(d)]
-        user = site.getusersitepackages() if site.ENABLE_USER_SITE and os.path.isdir(site.getusersitepackages()) else None
-        Path(purelib, "holdshort_record.py").write_text(f"RUNNER_SITES, RUNNER_USER_SITE = {sites!r}, {user!r}\n"
-                                                         + RECORD_HOOK)
-        Path(purelib, "holdshort_record.pth").write_text("import holdshort_record\n")
-    check_recording_context(str(python), where)
-    return str(python)
+    import sysconfig
+    listed = [os.path.realpath(d) for d in site.getsitepackages()]
+    purelib = os.path.realpath(sysconfig.get_path("purelib"))
+    found = purelib if purelib in listed else next((d for d in listed if os.path.isdir(d)), None)
+    if found is None:
+        raise OSError(errno.ENOENT, f"site lists no site-packages directory of {sys.executable}: {listed}")
+    return found
 
+
+def remove_left_hooks(site_dir: str) -> list[str]:
+    """Each recording hook's .pth in SITE_DIR whose owner is gone (its pid no longer names a process started at the
+    time in its name), removed; the names removed. Nothing is signalled."""
+    removed = []
+    for name in sorted(os.listdir(site_dir)):
+        named = RECORD_PTH.fullmatch(name)
+        if named and own_start(int(named[1])) != int(named[2]):
+            Path(site_dir, name).unlink(missing_ok=True)
+            removed.append(name)
+    return removed
+
+
+def remove_recording_hook() -> None:
+    """This run's hook removed: its .pth, then its directory."""
+    if RECORDING.get("pth"):
+        Path(RECORDING["pth"]).unlink(missing_ok=True)
+    if RECORDING.get("where"):
+        shutil.rmtree(RECORDING["where"], ignore_errors=True)
+
+
+def recording_hook() -> dict[str, str]:
+    """This run's recording hook, installed on first use: {"variable": ..., "value": ...} to add to the environment of a
+    process to record (with HOLDSHORT_RECORD naming its script), or {"unavailable": why}. It is shown working first: a
+    script of this run's, started with this interpreter -E -s as production starts its keeper, must be recorded
+    through it, its command line naming this interpreter."""
+    import atexit
+    import secrets
+    if RECORDING:
+        return RECORDING
+    atexit.register(remove_recording_hook)
+    try:
+        site_dir = recording_site()
+        remove_left_hooks(site_dir)
+        token = f"{os.getpid()}_{own_start(os.getpid())}_{secrets.token_hex(4)}"
+        RECORDING["where"] = where = tempfile.mkdtemp(prefix="holdshort-record-")
+        hook = os.path.join(where, "holdshort_record.py")
+        Path(hook).write_text(RECORD_HOOK)
+        variable = f"HOLDSHORT_RECORD_HOOK_{token}"
+        pth = os.path.join(site_dir, f"zzzz_holdshort_record_{token}.pth")
+        with open(pth, "x") as out:
+            RECORDING.update(variable=variable, value=hook, pth=pth)
+            out.write(f"import os; (_hook := os.environ.get({variable!r})) and "
+                      f"exec(compile(open(_hook).read(), _hook, 'exec'), {{'__name__': 'holdshort_record'}})\n")
+        probe, log = os.path.join(where, "probe.py"), os.path.join(where, "probe.jsonl")
+        Path(probe).write_text("pass\n")
+        env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}), **{variable: hook})
+        done = subprocess.run([sys.executable, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
+                              timeout=60, env=env, check=False)
+        head = json.loads(Path(log).read_text().splitlines()[0]) if os.path.exists(log) else None
+        if done.returncode != 0 or not head or head["argv"][:1] != [sys.executable]:
+            raise OSError(errno.ENOEXEC, f"a process of {sys.executable} started -E -s was not recorded through "
+                                         f"{pth}: {done.returncode} {head} {done.stderr[-1000:]!r}")
+    except (OSError, ValueError) as e:
+        remove_recording_hook()
+        RECORDING.clear()
+        RECORDING["unavailable"] = f"the recording hook cannot be used in {sys.executable}'s site-packages here: {e}"
+    return RECORDING
+
+
+def record_env(test: unittest.TestCase) -> dict[str, str]:
+    """What to add to the environment of a process TEST records (with its HOLDSHORT_RECORD). Where the hook cannot be
+    used here, TEST skips with the reason, or fails with HOLDSHORT_REQUIRE_SECCOMP=1."""
+    hook = recording_hook()
+    if "unavailable" in hook:
+        if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+            test.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {hook['unavailable']}")
+        test.skipTest(hook["unavailable"])
+    return {hook["variable"]: hook["value"]}
 
 REUSE = r'''
 import errno, json, mmap, os, signal, socket, subprocess, sys, time, types
@@ -4034,7 +4046,7 @@ def command_kill_expected(kill: dict, old: bool = False, pid: int | None = None)
 def keeper_opened(record: list, child: int, keeper: int, python: str, command: list) -> tuple[str | int, str | int]:
     """What production's keeper itself opened, from its own record (GPT's sixty-eighth review, F1: it was inferred from
     a later open of the command in another process): (its own pidfd, the command's), each "ok", the errno of a refused
-    pidfd_open, or "missing" where the keeper's Python has no pidfd_open. The record (the recording Python's hook)
+    pidfd_open, or "missing" where the keeper's Python has no pidfd_open. The record (the recording hook)
     starts, once, with the keeper's pid (KEEPER), its command line from /proc, which must be production's own
     (`PYTHON -E -s <the real host_keeper.py> REPORT CONTROL LC_CTYPE -- COMMAND`: GPT's sixty-ninth review, F1, the
     keeper was started as a wrapper of the test's), the sitecustomize its Python ran, which must be the one this
@@ -4413,11 +4425,12 @@ class GroupIdReuse(unittest.TestCase):
             (self.dir / f).unlink(missing_ok=True)
         wrapper = (f"{prelude}\nimport runpy, sys\nsys.argv = sys.argv[1:]\n"
                    "runpy.run_path(sys.argv[0], run_name='__main__')")
-        # a case whose keeper is recorded runs under the recording Python, which production then starts its keeper
-        # with, as it starts it (GPT's sixty-ninth review, F1)
-        python = (recording_python(self.dir / "recording-venv") if LINUX and name in KEEPER_RECORDED_CASES
-                  else sys.executable)
-        start = [python, "-c", wrapper] if prelude else [python]
+        # a case whose keeper is recorded has the recording hook's variable, which production's keeper, started with
+        # this runner's own interpreter as production starts it, inherits (GPT's sixty-ninth review, F1; its
+        # seventy-first, F2)
+        if LINUX and name in KEEPER_RECORDED_CASES:
+            env.update(record_env(self))
+        start = [sys.executable, "-c", wrapper] if prelude else [sys.executable]
         done = subprocess.run([*prefix, *start, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
                                str(self.dir / "tree.py"), name], capture_output=True, text=True, timeout=120, env=env)
         # a case in a pid namespace of its own (a prefix) writes that namespace's pids, which name other processes here;
@@ -7353,70 +7366,59 @@ class GroupIdReuse(unittest.TestCase):
             self.assertIn("During handling of the above exception, another exception occurred", said, row)
         self.assertTrue(all(lifeline.ended == 1 for lifeline in made), [lifeline.ended for lifeline in made])
 
-    @unittest.skipIf(WINDOWS, "the recording Python is a POSIX virtual environment's")
-    def test_the_recording_python_fails_where_its_context_differs_from_this_runners(self):
-        """GPT's seventieth review, F1: the recording Python's context differs from this runner's by construction (a
-        virtual environment), and a startup configuration that held in one and not the other made its processes lack,
-        or be refused, what this runner has: R9 then skipped on its keeper's missing pidfd_open, and C8 and R12 expected
-        no open, as if that were production's limit here. This test's stand-in is a configuration of the new
-        environment alone, run at each start after the hook (a .pth importing a module of its own, named to sort after
-        the hook's: the hook runs this runner's own startup, policies included, and a stand-in placed ahead of it was
-        undone where such a policy acts on the same call, so that the two did not differ), chosen to differ
-        from what this runner's own Python answers: os.pidfd_open of another process refused (EPERM) there, where this
-        runner's open succeeds (removed where it is refused already, added where there is none). It acts in every launch
-        role, then in the keeper's alone (started -E -s), then in the watchdog's alone (started with no flags): the
-        context is checked per role (GPT's seventieth review, supplement), and a role left unchecked would pass here.
-        recording_python() checks the context at each call, and must fail in each row, naming the role that differs
-        where only one does; made without the stand-in, and again once it is removed, it answers as this runner does."""
-        where = self.dir / "recording-context-venv"
-        python = recording_python(where)  # as made: the same context as this runner's
-        purelib = subprocess.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-                                 capture_output=True, text=True, check=True, timeout=60).stdout.strip()
-        # a module of its own, imported by the .pth (a .pth line runs in exec() within site's addpackage(): a function
-        # defined there would not find the names that line binds), after the hook's .pth (site reads them in name order).
-        # It differs from what this runner's own Python answers here in that role, whatever that is: where its
-        # pidfd_open of a child succeeds, that open is refused (EPERM); where the call is there but refused already (a
-        # runner-wide policy), the call is removed; where there is none, one is added, refusing
-        policies = {}
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_the_recording_hook_records_only_what_it_is_asked_to(self):
+        """GPT's seventy-first review, F2: the processes production starts were recorded under a second interpreter (a
+        virtual environment of this one), whose difference from this runner's a probe could not fully establish. They
+        now run this runner's own interpreter, through a hook in its own site-packages (recording_hook). Here, a script
+        of this test's, started with this interpreter in each launch role (the keeper's -E -s, the watchdog's no
+        flags), is recorded only where its environment has this run's variable and HOLDSHORT_RECORD names it: then its
+        record starts with its own command line, naming this interpreter, and the sitecustomize this interpreter loads
+        in that role. Without the variable, with another run's, or with HOLDSHORT_RECORD naming another script, nothing
+        is recorded, and the script runs as it would. And a hook's .pth a run left is removed once its owner is shown
+        gone (its pid then names no process, or one started at another time), never while its owner runs."""
+        hook = record_env(self)
+        self.assertRegex(Path(RECORDING["pth"]).name, f"zzzz_holdshort_record_{os.getpid()}_{own_start(os.getpid())}_")
+        self.assertTrue(Path(RECORDING["pth"]).is_file(), RECORDING)
+        where = self.dir / "recording-hook"
+        where.mkdir()
+        script, other = where / "script.py", where / "other.py"
+        for f in (script, other):
+            f.write_text("print('ran')\n")
+        another_run = {f"HOLDSHORT_RECORD_HOOK_{os.getpid()}_0_00": next(iter(hook.values()))}
         for role, flags in LAUNCH_ROLES.items():
-            runner = recording_context(sys.executable, where, flags)
-            if runner["api"]["pidfd_open"] and runner["calls"].get("pidfd_open") == "ok":
-                policies[role] = (
-                    "_real = getattr(os, 'pidfd_open', None)\n"
-                    "def refused(pid, flags=0):  # another process's pidfd refused here; this process's own kept\n"
-                    "    if _real is not None and pid == os.getpid():\n"
-                    "        return _real(pid, flags)\n"
-                    "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
-                    "os.pidfd_open = refused\n")
-            elif runner["api"]["pidfd_open"]:
-                policies[role] = "del os.pidfd_open\n"
-            else:
-                policies[role] = (
-                    "def refused(pid, flags=0):\n"
-                    "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
-                    "os.pidfd_open = refused\n")
-        # which role a start is, from its flags: the keeper's -E, the watchdog's none
-        started_as = {"keeper": "sys.flags.ignore_environment", "watchdog": "not sys.flags.ignore_environment"}
-        said_of = {"keeper": "(the keeper, started with -E -s;", "watchdog": "(the watchdog, started with no flags;"}
-        self.assertEqual(set(started_as), set(LAUNCH_ROLES))
-        module, pth = Path(purelib, "zz_holdshort_stand_in.py"), Path(purelib, "zz_holdshort_stand_in.pth")
-        self.assertEqual(sorted(p.name for p in Path(purelib).glob("*.pth")), ["holdshort_record.pth"])
-        for row, roles in (("every launch role", tuple(LAUNCH_ROLES)), ("the keeper's alone", ("keeper",)),
-                           ("the watchdog's alone", ("watchdog",))):
-            with self.subTest(stand_in=row):
-                module.write_text("import errno, os, sys\n" + "".join(
-                    f"if {started_as[role]}:\n" + textwrap.indent(policies[role], "    ") for role in roles))
-                pth.write_text("import zz_holdshort_stand_in\n")
-                with self.assertRaises(AssertionError) as said:
-                    recording_python(where)
-                self.assertIn("the recording Python's context differs from this runner's", str(said.exception))
-                self.assertTrue("'calls'" in str(said.exception) or "'api'" in str(said.exception),
-                                str(said.exception))
-                if len(roles) == 1:
-                    self.assertIn(said_of[roles[0]], str(said.exception))
-        pth.unlink()
-        module.unlink()
-        recording_python(where)  # the stand-in removed: the same context as this runner's again
+            for row, extra, named in (("asked", hook, script), ("no variable", {}, script),
+                                      ("another run's variable", another_run, script),
+                                      ("another script named", hook, other)):
+                with self.subTest(role=role, row=row):
+                    log = where / f"{role}-{row.replace(' ', '-')}.jsonl"
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("HOLDSHORT_RECORD")}
+                    env.update(extra, HOLDSHORT_RECORD=json.dumps({os.path.realpath(named): {"calls": str(log)}}))
+                    done = subprocess.run([sys.executable, *flags, str(script)], capture_output=True, text=True,
+                                          timeout=60, env=env, check=False)
+                    self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+                    if row == "asked":
+                        head = json.loads(log.read_text().splitlines()[0])
+                        self.assertEqual(head["argv"], [sys.executable, *flags, str(script)], head)
+                        self.assertEqual(head["sitecustomize"], startup_sitecustomize(sys.executable, role), head)
+                    else:
+                        self.assertFalse(log.exists(), f"the hook recorded a process it was not asked to: {row}")
+        # what a run leaves, in a directory of this test's: a hook whose owner was this test's reaped child (gone), one
+        # whose pid runs but started at another time (reused), and this runner's own (running); another .pth is kept
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        child_start = own_start(child.pid)
+        child.stdin.close()
+        child.wait(timeout=30)
+        mine = own_start(os.getpid())
+        left = {"gone": f"zzzz_holdshort_record_{child.pid}_{child_start}_00.pth",
+                "reused": f"zzzz_holdshort_record_{os.getpid()}_{mine + 1}_00.pth",
+                "running": f"zzzz_holdshort_record_{os.getpid()}_{mine}_00.pth", "another": "zzzz_another.pth"}
+        site_dir = where / "site-packages"
+        site_dir.mkdir()
+        for name in left.values():
+            (site_dir / name).write_text("")
+        self.assertEqual(remove_left_hooks(str(site_dir)), sorted([left["gone"], left["reused"]]))
+        self.assertEqual(sorted(os.listdir(site_dir)), sorted([left["running"], left["another"]]))
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
     def test_r9_and_r12_fail_where_their_command_saw_no_mark_by_its_deadline(self):
