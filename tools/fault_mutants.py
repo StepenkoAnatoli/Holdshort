@@ -4155,6 +4155,39 @@ _ENTRY: dict[int, list] = {}  # a running frame of a host suite: the paths and c
 _OUT: dict[str, int] = {}  # a child's act trace: its descriptor, opened once (every occurrence is written: F5)
 _WRITTEN: dict[int, set] = {}  # a frame that opened .py files for writing: (path, the write's token) for each; their
 # digests are taken once its line is done, under that write's token (GPT on c53d5cc, F3)
+_SYNC: dict[int, tuple] = {}  # a thread inside a synchronous write (SYNC_WRITES): (that call's token, its form)
+SYNC_WRITES = ("write_text", "write_bytes")  # pathlib.Path's: the call opens, writes and closes the file, and returns
+# only once it is closed; the one form whose completion is the write's own (GPT on dd618a0, F3)
+
+
+def _audit_sync(real, how: str):
+    """pathlib.Path.write_text or write_bytes as the hook installs it: the open inside the call is recorded under this
+    call's token, and once the call has returned (the file written and closed) the file's bytes then, under the same
+    token, marked synchronous. A copy-edit is accepted only on such a completion: a write that is not one call that
+    closes its file has no completion that is its own (GPT on dd618a0, F3)."""
+    def write(self, *args, **kwargs):
+        if not _AUDIT:
+            return real(self, *args, **kwargs)
+        me = threading.get_ident()
+        outer, token = _SYNC.get(me), os.urandom(6).hex()
+        _SYNC[me] = (token, how)
+        try:
+            out = real(self, *args, **kwargs)
+        finally:
+            if outer is None:
+                _SYNC.pop(me, None)
+            else:
+                _SYNC[me] = outer
+        path = os.path.realpath(self)
+        if path.endswith(".py"):
+            _AUDIT["busy"].add(me)  # its own read of the file: no event
+            try:
+                _audit_record({"event": "written", "resolved": path, "write": token, "sync": how,
+                               "sha": _file_sha(path)})
+            finally:
+                _AUDIT["busy"].discard(me)
+        return out
+    return write
 
 
 def _entry_values(frame) -> list:
@@ -4328,8 +4361,8 @@ def _audit_where(frame):
     inside = []
     while frame is not None:
         code = frame.f_code
-        if code is _audit_execute_child.__code__:  # the hook's own wrapper of a child's start: no frame of its own
-            frame = frame.f_back
+        if code in _AUDIT_WRAPPERS:  # the hook's own wrappers (a child's start, a synchronous write): no frame
+            frame = frame.f_back  # of their own
             continue
         c, what = _audit_class(code.co_filename)
         if c != "stdlib":
@@ -4344,7 +4377,7 @@ def _audit_caller(frame) -> list | None:
     the standard library's: who called a test's function ("repo": the code under test ran a replacement)."""
     frame = frame.f_back if frame is not None else None
     while frame is not None:
-        if frame.f_code is _audit_execute_child.__code__:
+        if frame.f_code in _AUDIT_WRAPPERS:
             frame = frame.f_back
             continue
         c, rel = _audit_class(frame.f_code.co_filename)
@@ -4473,7 +4506,10 @@ def _audit_event(event, args):
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
-                if rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
+                sync = _SYNC.get(threading.get_ident())
+                if rec["resolved"].endswith(".py") and sync is not None and event == "open":  # inside a synchronous
+                    rec["write"], rec["sync"] = sync  # write: its call's token; completed at its return (F3)
+                elif rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
                     rec["write"] = os.urandom(6).hex()  # bound to this write: its token (GPT on c53d5cc, F3)
                     _WRITTEN.setdefault(id(at_frame), set()).add((rec["resolved"], rec["write"]))
             if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
@@ -4649,6 +4685,9 @@ def _audit_reaped(real):
     return reaped
 
 
+_AUDIT_WRAPPERS = {_audit_execute_child.__code__, _audit_sync(None, "").__code__}  # the hook's own frames
+
+
 def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None = None):
     """Install the hook: records to out_dir/audit-<pid>.jsonl (a forked child keeps the parent's file: each record
     carries its pid). Every child this process starts names it (HOLDSHORT_ACT_PROC, its token) and is recorded with
@@ -4678,6 +4717,9 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     subprocess.Popen._execute_child = _audit_execute_child
     subprocess.Popen.wait = _audit_reaped(subprocess.Popen.wait)
     subprocess.Popen.poll = _audit_reaped(subprocess.Popen.poll)
+    import pathlib
+    for name in SYNC_WRITES:  # the synchronous writes: their completion is their own (GPT on dd618a0, F3)
+        setattr(pathlib.Path, name, _audit_sync(getattr(pathlib.Path, name), "Path." + name))
     sys.addaudithook(_audit_hook)
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
@@ -4978,7 +5020,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         PRODUCTION_COPY_WRITES line, and the child ran exactly what that write left: the digest the hook took once
         that write's statement was done, recorded under that write's own token by its own process, before the
         child's main (a digest of another writer, or one taken after the child ran, is none). A name alone is no
-        copy (GPT on eeed58f, F3; on f8771df, F3; on c53d5cc, F3)."""
+        copy (GPT on eeed58f, F3; on f8771df, F3; on c53d5cc, F3). The write must be synchronous (SYNC_WRITES: its
+        open inside one call that returns once the file is closed, its digest taken at that return), and no other
+        write of that path may overlap it: another opened before its completion whose own synchronous completion
+        is not before this write's open (a write with no such completion never ends). Any other form is refused
+        (GPT on dd618a0, F3)."""
         if not path.endswith(".py") or text is None:
             return False
         ran = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -5000,7 +5046,20 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 continue
             done = written.get((w.get("proc"), w.get("write"))) if w.get("write") else None  # that write's own
             if (done is not None and done.get("resolved") == os.path.realpath(path)  # completion, never another
-                    and w["t"] <= done.get("t", -1) < r["t"] and done.get("sha") == ran):  # writer's digest
+                    and w.get("sync") and done.get("sync") == w.get("sync")  # writer's digest, at the return of a
+                    and w["t"] <= done.get("t", -1) < r["t"] and done.get("sha") == ran  # synchronous write (F3)
+                    and not overlapping(w, done, os.path.realpath(path))):
+                return True
+        return False
+
+    def overlapping(w: dict, done: dict, path: str) -> bool:
+        """Another write of path whose interval meets w's (its open to its completion): opened no later than w's
+        completion, and not completed, synchronously, before w's open (GPT on dd618a0, F3)."""
+        for x in writes.get(path, []):
+            if x is w or x.get("t") is None or x["t"] > done["t"]:
+                continue
+            end = written.get((x.get("proc"), x.get("write"))) if x.get("write") and x.get("sync") else None
+            if end is None or end.get("sync") != x.get("sync") or end.get("t", float("inf")) >= w["t"]:
                 return True
         return False
 

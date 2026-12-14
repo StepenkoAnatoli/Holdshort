@@ -6378,9 +6378,9 @@ class Matcher(unittest.TestCase):
         main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=edited, t=3)
         write = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
                  "resolved": copy, "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, "t": 1,
-                 "write": "w1"}
+                 "write": "w1", "sync": "Path.write_text"}  # a synchronous write (GPT on dd618a0, F3)
         left = {"event": "written", "resolved": copy, "sha": sha[edited], "pid": 100, "proc": "p", "case": case,
-                "t": 1.5, "write": "w1"}
+                "t": 1.5, "write": "w1", "sync": "Path.write_text"}
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
             (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("CHANGED = 2\n", encoding="utf-8")
@@ -6414,10 +6414,10 @@ class Matcher(unittest.TestCase):
         launch = dict(w["launch"], argv=[PY, copy], script=copy)
         main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=x, t=22)
         opened = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
-                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None}
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "sync": "Path.write_text"}
         b_open = dict(opened, case=b, t=10, write="wb")
         a_open = dict(opened, case=a, t=20, write="wa")
-        done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p"}
+        done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "sync": "Path.write_text"}
         b_done = dict(done, case=b, t=21, write="wb")
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
@@ -6428,7 +6428,68 @@ class Matcher(unittest.TestCase):
                 return any(copy in p for p in got)
             self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=23, write="wa")))  # B's digest
             self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa", proc="q")))
-            self.assertFalse(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa")))  # control
+            self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa")))  # B overlaps A
+            # (GPT on dd618a0, F3: refused since); control: A's own write alone, completed before its child ran
+            self.assertFalse(flagged(a_open, dict(done, case=a, t=21.5, write="wa")))
+
+    def test_r40_f3_a_copy_edit_is_a_synchronous_write_no_other_write_overlaps(self):
+        """GPT on dd618a0, F3: a copy-edit's bytes are proved only by a synchronous write (Path.write_text or
+        write_bytes: its open inside one call, its digest at the call's return), with no other write of that path
+        overlapping it. Flagged: a buffered write (no synchronous completion); a writer opened before A and never
+        completed; one completed after A opened. Controls: A alone; an earlier writer completed before A opened.
+        The real hook marks a Path.write_text's open and completion with one token, and a buffered open not."""
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+        x = "EDITED = 1\n"
+        sha = hashlib.sha256(x.encode()).hexdigest()
+        case = w["launch"]["case"]
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=x, t=22)
+        a_open = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "case": case, "t": 20,
+                  "write": "wa", "sync": "Path.write_text"}
+        a_done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "case": case, "t": 21,
+                  "write": "wa", "sync": "Path.write_text"}
+        b_open = dict(a_open, t=5, write="wb")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
+
+            def flagged(*records):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                return any(copy in p for p in got)
+            buffered = {k: v for k, v in a_open.items() if k != "sync"}
+            self.assertTrue(flagged(buffered, {k: v for k, v in a_done.items() if k != "sync"}))  # buffered
+            self.assertTrue(flagged(b_open, a_open, a_done))  # B opened before A, never completed
+            self.assertTrue(flagged(b_open, dict(a_done, t=20.5, write="wb", sha="b"), a_open, a_done))  # B ends late
+            self.assertFalse(flagged(a_open, a_done))  # control: A alone
+            self.assertFalse(flagged(b_open, dict(a_done, t=6, write="wb", sha="b"), a_open, a_done))  # B done before
+        with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("from pathlib import Path\\n"
+                             "Path({td!r}, 'a.py').write_text('A = 1\\\\n')\\n"
+                             "f = open({td!r} + '/b.py', 'w')\\n"
+                             "f.write('B = 1\\\\n')\\n"
+                             "f.close()\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            a_py, b_py = os.path.realpath(Path(td, "a.py")), os.path.realpath(Path(td, "b.py"))
+            opens = {r["resolved"]: r for r in records if r.get("event") == "open" and r.get("kind") == "write"}
+            done = [r for r in records if r.get("event") == "written" and r.get("resolved") == a_py]
+            self.assertEqual(opens[a_py].get("sync"), "Path.write_text", opens[a_py])
+            self.assertEqual([(r["write"], r["sync"], r["sha"]) for r in done],
+                             [(opens[a_py]["write"], "Path.write_text", hashlib.sha256(b"A = 1\n").hexdigest())])
+            self.assertNotIn("sync", opens[b_py])  # a buffered write: no synchronous completion
 
     def test_r39_f4_every_launch_runs_the_program_its_command_names(self):
         """GPT on c53d5cc, F4: a launch by a byte-verified production copy (class "code", attributed to nothing: a
