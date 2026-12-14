@@ -5036,13 +5036,15 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             return check(r, kind, caller[1], caller[2])
         return why
 
+    refused: set = set()  # launches whose program is not the one their command names: reported once, never attributed
     for r in audit:  # every started Python child, the test's or the code under test's, installed the hook
         if r.get("event") != "subprocess.Popen" or r.get("kind") not in ("launch", "elsewhere"):
             continue
         place = (f"{r['file']}:{r['line']}: a launch" if r.get("class") == "test" else
                  f"a launch by {'the code under test' if r.get('kind') == 'elsewhere' else r.get('file')}")
         s = spawns.get((r.get("proc"), r["pid"], r.get("spawn")))
-        if r.get("kind") == "elsewhere" and program_problem(r):  # the code under test's launches too, keeper first
+        if program_problem(r):  # every launch, first: before any attribution, copy or replacement exemption (an
+            refused.add(id(r))  # empty attribution included), the code under test's too (GPT on c53d5cc, F4)
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: "
                             f"{program_problem(r)}")
         if s is None:
@@ -5161,8 +5163,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             counts.setdefault(test, {}).setdefault(r["event"], 0)
             counts[test][r["event"]] += 1
             continue
-        if kind == "elsewhere" or kind is None:
-            continue
+        if kind == "elsewhere" or kind is None or id(r) in refused:  # (a refused launch: reported where it was
+            continue  # checked, before anything could exempt it: F4)
         if kind == "exec" and r.get("inside") and r["inside"][0].split(".")[0] in AUDIT_STDLIB_CODEGEN:
             counts.setdefault(test, {}).setdefault(r["event"], 0)
             counts[test][r["event"]] += 1

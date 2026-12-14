@@ -6213,6 +6213,29 @@ class Matcher(unittest.TestCase):
             self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa", proc="q")))
             self.assertFalse(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa")))  # control
 
+    def test_r39_f4_every_launch_runs_the_program_its_command_names(self):
+        """GPT on c53d5cc, F4: a launch by a byte-verified production copy (class "code", attributed to nothing: a
+        copy of the code under test) whose program is not the one its command names. Checked for every launch
+        record before any attribution or exemption: flagged. Control: the same launch, one program."""
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("ORIGINAL = 1\n", encoding="utf-8")
+            copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+            preds["tools/fx.py"]["lines"].append(("launch", 10, 10, ("py", frozenset({"brief_route.py"}))))
+            launch = dict(w["launch"], argv=[PY, copy], script=copy)
+            main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text="ORIGINAL = 1\n")
+            inner = {"event": "subprocess.Popen", "kind": "launch", "class": "code", "file": copy, "line": 1,
+                     "argv": ["/bin/echo", "x"], "executable": "/bin/sh", "program": "/bin/sh", "named": "/bin/echo",
+                     "python": PY, "unhooked": False, "spawn": "s9", "pid": 101, "proc": "c",
+                     "case": w["launch"]["case"], "inside": [], "caller": None}
+            started = dict(w["spawn"], spawn="s9", child=103, pid=101, proc="c")
+            base = [launch, w["spawn"], w["shake"], main, started]
+            got = load_tool().audit_problems([*base, inner], preds, td)[0]
+            self.assertTrue(any("is not the one its command names" in p for p in got), got)
+            same = dict(inner, executable=None, program="/bin/echo")  # control: the program its command names
+            self.assertEqual(load_tool().audit_problems([*base, same], preds, td)[0], [])
+
     def test_gpt_r36_f3_a_carrier_is_the_file_its_test_wrote(self):
         preds, w = world()
         preds["tools/fx.py"]["lines"] += [("write", 12, 12, ("child.py",)), ("carrier", 12, 12, "pass"),
