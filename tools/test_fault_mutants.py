@@ -6251,7 +6251,7 @@ def world(case="tools.fx.T.test_a"):
               "spawn": "s1", "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, **IDS}
     spawn = {"event": "spawn", "spawn": "s1", "ok": True, "child": 101, "pid": 100, "proc": "p", "case": case}
     shake = {"event": "handshake", "parent": "p", "spawn": "s1", "ppid": 100, "hooked": True, "pid": 101, "proc": "c",
-             "case": case, "argv": [PY, "-c", "pass"]}
+             "case": case, "argv": [PY, "-c", "pass"], "exe_id": PYID}
     main = {"event": "cpython.run_command", "main": "pass\n", "argv": [PY, "-c", "pass"], "text": "pass\n",
             "pid": 101, "proc": "c", "case": case}
     return preds, {"launch": launch, "spawn": spawn, "shake": shake, "main": main}
@@ -6739,6 +6739,47 @@ class Matcher(unittest.TestCase):
                                                {"PATH": td})
             self.assertEqual((got["forward_program_id"], got["forward_missing"]), (None, True))
 
+    def test_r41_f3_a_launch_is_checked_by_recorded_ids_and_its_childs_running_image(self):
+        """GPT on ebcdba2, F3: two recorded names of one executable (a hard link: equal file ids, distinct real
+        paths) are one program; distinct ids are not, whatever the paths. A hooked child's image (the kernel's
+        /proc/self/exe, recorded by its own hook) must be the program its launch recorded, else flagged. A program
+        in a directory the run writes is refused: its launch-time identity is a snapshot the run could change."""
+        import inspect
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as td:
+            one, two = Path(td) / "a" / "tool", Path(td) / "b" / "tool"
+            one.parent.mkdir()
+            two.parent.mkdir()
+            one.write_text("#!/bin/sh\n", encoding="utf-8")
+            one.chmod(0o755)
+            os.link(one, two)
+            got = tool._launch_identity(str(one), [str(two)], td, None)
+            self.assertNotEqual(got["program"], got["named"])
+            self.assertEqual(got["program_id"], got["named_id"])  # one file under two names
+        self.assertEqual(tool._file_id("/proc/self/exe"), tool._file_id(os.path.realpath(sys.executable)))
+        self.assertIn('_file_id("/proc/self/exe")', inspect.getsource(tool.audit_install))
+        preds, w = world()
+        pin = {"/a/tool": "fixture"}
+        linked = dict(w["launch"], kind="elsewhere", argv=["/b/tool"], executable="/a/tool", program="/a/tool",
+                      named="/b/tool", program_id=[1, 7], named_id=[1, 7], tests=[["test", "tools/fx.py", 10]],
+                      **{"class": "repo"})
+        for k in ("file", "line", "inside", "caller"):
+            linked.pop(k)
+        got = self.problems(preds, [linked, dict(w["spawn"], ok=False, raised="OSError")], pin)
+        self.assertFalse(any("is not the one its command names" in p for p in got), got)  # one file: no refusal
+        apart = dict(linked, named_id=[1, 8])
+        got = self.problems(preds, [apart, dict(w["spawn"], ok=False, raised="OSError")], pin)
+        self.assertTrue(any("is not the one its command names" in p for p in got), got)  # control: two files
+        got = self.problems(preds, [*w.values()][:2] + [dict(w["shake"], exe_id=[1, 9]), w["main"]])
+        self.assertTrue(any("running an image other than the program its launch recorded" in p for p in got), got)
+        self.assertEqual(self.problems(preds, w.values()), [])  # control: the image its launch recorded
+        wrote = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                 "path": "/usr/bin/x", "resolved": "/usr/bin/x", "pid": 100, "proc": "p", "case": w["launch"]["case"],
+                 "inside": [], "caller": None, "t": 0}
+        got = self.problems(preds, [wrote, dict(w["launch"], program="/usr/bin/python3-fixture"),
+                                    *[r for k, r in w.items() if k != "launch"]])
+        self.assertTrue(any("a program in a directory the run writes" in p for p in got), got)
+
     def test_r41_a_child_writes_its_starting_record_before_any_import(self):
         """#187's trial merge of ebcdba2 (the coordinator): a keeper's child killed 0.1 s after its start showed no
         start, since round 40's sitecustomize imported json and drew a token before writing its starting record.
@@ -6961,11 +7002,13 @@ class Matcher(unittest.TestCase):
             got = self.problems(preds, [r, start], pinned)
             self.assertTrue(got and all(f"tools/fx.py:{r['line']}" in p for p in got), got)  # no evidence
             self.assertEqual(self.problems(preds, [dict(r, forwarded=True), start], pinned), [])  # control: forwarded
-        other = dict(launch, forwarded=True, executable="/bin/true", program="/bin/true", named="/bin/echo")
+        other = dict(launch, forwarded=True, executable="/bin/true", program="/bin/true", named="/bin/echo",
+                     program_id=[1, 8])  # another file than the one its command names, by identity (F3)
         got = self.problems(preds, [other, start], pinned)  # GPT on f8771df, F4: the arguments forwarded, another
         # program
         self.assertTrue(any("is not the one its command names" in p for p in got), got)
-        same = dict(other, executable="/usr/bin/echo", program="/usr/bin/echo", named="/usr/bin/echo")
+        same = dict(other, executable="/usr/bin/echo", program="/usr/bin/echo", named="/usr/bin/echo",
+                    program_id=[1, 7])
         self.assertEqual(self.problems(preds, [same, start], pinned), [])  # control: one program under two spellings
         keeper = dict(other, kind="elsewhere", **{"class": "repo"})  # the code under test's own launch: checked too
         for k in ("file", "line", "inside", "caller"):

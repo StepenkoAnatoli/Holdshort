@@ -4723,7 +4723,9 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     sys.addaudithook(_audit_hook)
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
-                       "ppid": os.getppid(), "hooked": True, "argv": list(getattr(sys, "orig_argv", []))})
+                       "ppid": os.getppid(), "hooked": True, "argv": list(getattr(sys, "orig_argv", [])),
+                       "exe_id": _file_id("/proc/self/exe")})  # the image this process runs, as the kernel has it
+        # (Linux, the proof's platform; elsewhere none, and the matcher refuses: GPT on ebcdba2, F3)
 
 
 AUDIT_STDLIB_CODEGEN: dict[str, str] = {}  # pinned: a standard module whose own exec/compile a test call may cause
@@ -4985,16 +4987,29 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         s = launches.get((h.get("parent"), h.get("spawn"))) if h.get("spawn") else None
         if s is None:
             return None, None
-        if s.get("child") == h.get("pid") and s.get("pid") == h.get("ppid"):
-            return s, "direct"
         x = popen_of(s)
+        image = h.get("exe_id")  # the image the child runs, as its own hook read it: the program its launch
+        if s.get("child") == h.get("pid") and s.get("pid") == h.get("ppid"):  # recorded, or no launch of it
+            ok = x is not None and image is not None and list(image) == list(x.get("program_id") or [])
+            return (s, "direct") if ok else (None, None)  # (GPT on ebcdba2, F3)
         if (s.get("child") == h.get("ppid") and x is not None and x.get("kind") == "elsewhere"
-                and "--" in (x.get("argv") or []) and _repo_program(x, root, head_shas())):
+                and "--" in (x.get("argv") or []) and _repo_program(x, root, head_shas())
+                and image is not None and list(image) == list(x.get("forward_program_id") or [])):
             return s, "keeper"
         return None, None
 
     def popen_of(s: dict | None) -> dict | None:
         return popens.get((s.get("proc"), s["pid"], s.get("spawn"))) if s else None
+    for proc, found in sorted(shakes.items(), key=str):  # a hooked child's image is its launch's program (F3)
+        for h in found:
+            s = launches.get((h.get("parent"), h.get("spawn"))) if h.get("spawn") else None
+            if s is not None and launch_of(h)[0] is None and h.get("exe_id") is not None:
+                x = popen_of(s) or {}
+                want = x.get("program_id") if s.get("child") == h.get("pid") else x.get("forward_program_id")
+                if want is not None and list(h["exe_id"]) != list(want):
+                    problems.append(f"AUDIT\t{h.get('case', '-')}\ta child (pid {h.get('pid')}) running an image "
+                                    "other than the program its launch recorded: refused (GPT on ebcdba2, F3)")
+    written_dirs = {d for w in writes.values() for r in w for d in (r["resolved"], os.path.dirname(r["resolved"]))}
     for proc, found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake
         if len(found) > 1:
             problems.append(f"AUDIT\t{found[0].get('case', '-')}\ta child (pid {found[0].get('pid')}) that recorded "
@@ -5240,12 +5255,16 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         if r.get("search"):
             return f"a program found by a PATH search with {r['search']}: refused (GPT on c53d5cc, F2)"
         exe, argv = r.get("executable"), r.get("argv") or []
-        if exe is None or not argv or exe == argv[0]:
+        if exe is None or not argv:
             return None
-        if r.get("program") is not None and r.get("program") == r.get("named"):
-            return None  # two spellings of one program
-        return (f"the program that ran ({str(exe)[:80]}) is not the one its command names ({str(argv[0])[:80]}): "
-                "checked before any exemption (GPT on eeed58f, F1; on f8771df, F4)")
+        ran, named = r.get("program_id"), r.get("named_id")
+        if ran is not None and named is not None and list(ran) == list(named):
+            return None  # one file, by the identities recorded at the launch, under any two names (GPT on ebcdba2, F3)
+        if (ran is None or named is None) and exe == argv[0]:
+            return None  # one name, one lookup: nothing to compare (a start that fails is judged on its own)
+        return (f"the program that ran ({str(exe)[:80]}) is not the one its command names ({str(argv[0])[:80]}), by "
+                "the identities recorded at its launch: checked before any exemption (GPT on eeed58f, F1; on "
+                "f8771df, F4; on ebcdba2, F3)")
 
     def check(r: dict, kind: str, rel: str, line: int) -> str | None:
         """Why the inventory does not accept this effect at this line; None when it does."""
@@ -5350,6 +5369,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             refused.add(id(r))  # empty attribution included), the code under test's too (GPT on c53d5cc, F4)
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: "
                             f"{program_problem(r)}")
+        program = r.get("program") or ""
+        if s is not None and s.get("ok") and any(program == d or program.startswith(d.rstrip(os.sep) + os.sep)
+                                                 for d in written_dirs):  # a launch-time snapshot of a file the
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program in a "
+                            "directory the run writes: its launch-time identity is no proof of what ran (an unhooked "
+                            "child's identity is that snapshot alone): refused (GPT on ebcdba2, F3)")  # run can change
         if s is None:
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]} whose start the "
                             "hook did not record (GPT on eeed58f, F2)")
