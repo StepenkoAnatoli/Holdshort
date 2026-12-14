@@ -300,9 +300,11 @@ class MessageSchema(unittest.TestCase):
                                      "nothing is made beside the store")
 
     def test_t14_a_store_with_a_wal_file_beside_it_fails_unread(self):
-        # Break test of 4b9b2dc: SQLite opens a store in WAL mode wherever a -wal file is beside it, whatever the
-        # store's header says. The guard read the header alone: beside a rollback-journal store, a read-only open
-        # made and left the -shm file; beside a store of 0 bytes it deleted the -wal; the guard passed both.
+        # Break test of 4b9b2dc: SQLite opens a store in WAL mode wherever a -wal file that holds data is beside it,
+        # whatever the store's header says. The guard read the header alone: beside a rollback-journal store, a
+        # read-only open made and left the -shm file; beside a store of 0 bytes it deleted the -wal; the guard passed
+        # both. An empty -wal (SQLite takes it for none) fails too, and the message does not say SQLite would open it
+        # (break test of 0387eb7).
         def wal_bytes(where: Path) -> bytes:
             """A -wal file holding a committed transaction, taken while its writer still has it open."""
             with closing(sqlite3.connect(str(where / "w.db"))) as conn:
@@ -334,6 +336,20 @@ class MessageSchema(unittest.TestCase):
                     r = self._guard(p)
                     self.assertEqual(r.returncode, 1, r.stdout)
                     self.assertIn(f"{p}: a -wal file is beside it ({p}-wal)", r.stdout)
+                    self.assertEqual(files(where), before, "nothing is made or removed beside the store")
+            for kind, make in cases.items():
+                with self.subTest(store=kind, wal="an empty one"):
+                    where = Path(td) / ("empty-wal-" + kind.replace(" ", "-"))
+                    where.mkdir()
+                    p = where / "m.db"
+                    make(p)
+                    Path(f"{p}-wal").write_bytes(b"")
+                    before = files(where)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"{p}: a -wal file is beside it ({p}-wal), so not read: where that file holds data",
+                                  r.stdout)
+                    self.assertNotIn("SQLite would open", r.stdout)
                     self.assertEqual(files(where), before, "nothing is made or removed beside the store")
             # controls: a -shm or a -journal file alone beside a rollback-journal store is read and left as it was
             for sidecar in ("-shm", "-journal"):
