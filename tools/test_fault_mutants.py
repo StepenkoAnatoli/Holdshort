@@ -5636,11 +5636,12 @@ class Inventory(unittest.TestCase):
                    r3: {"outcome": "pass"}}
         rows = {("m.T.t", FM.case_label(r1)): ("fx/fault-one",), ("m.T.t", FM.case_label(r2)): ("fx/fault-two",)}
         controls = {("m.T.t", FM.case_label(r3)): "an input"}
+        setup = {"m.T.t": ("fx/setup",)}  # declared shared (GPT on f8771df, F8)
         shared = {r1: ["fx/setup"], r2: ["fx/setup"], r3: ["fx/setup"]}  # GPT's case: only the shared act fired
-        self.assertEqual(len(FM.b_row_problems(results, shared, rows, controls)), 2)
+        self.assertEqual(len(FM.b_row_problems(results, shared, rows, controls, None, setup)), 2)
         own = {r1: ["fx/setup", "fx/fault-one"], r2: ["fx/setup", "fx/fault-two"], r3: ["fx/setup"]}
-        self.assertEqual(FM.b_row_problems(results, own, rows, controls), [])
-        self.assertEqual(len(FM.b_row_problems(results, own, rows, {})), 1)  # the control row unaccounted
+        self.assertEqual(FM.b_row_problems(results, own, rows, controls, None, setup), [])
+        self.assertEqual(len(FM.b_row_problems(results, own, rows, {}, None, setup)), 1)  # the control unaccounted
         self.assertEqual(len(FM.b_row_problems(results, own, {}, {})), 1)  # rows differ: an undeclared table
         same = {r1: ["fx/setup"], r2: ["fx/setup"], r3: ["fx/setup"]}  # GPT on 5a84be7, F7: rows sharing their acts
         self.assertEqual(FM.b_row_problems(results, same, {}, {}), [  # (a bound per row): still a table to declare
@@ -5648,8 +5649,8 @@ class Inventory(unittest.TestCase):
             "not they differ in acts: GPT on 5a84be7, F7)"])
         self.assertEqual(FM.b_row_problems(results, {}, {}, {}), [])  # rows running no act: no table
         stale = {**rows, ("m.T.t", "gone"): ("fx/x",)}
-        self.assertEqual(len(FM.b_row_problems(results, own, stale, controls)), 1)
-        self.assertEqual(FM.b_row_problems(results, own, {("n.T.u", "x"): ("fx/x",)}, controls, {"m.T.t"}),
+        self.assertEqual(len(FM.b_row_problems(results, own, stale, controls, None, setup)), 1)
+        self.assertEqual(FM.b_row_problems(results, own, {("n.T.u", "x"): ("fx/x",)}, controls, {"m.T.t"}, setup),
                          ["B_ROW\tm.T.t\tits rows execute acts: a fault table with no B_ROWS (its rows must be "
                           "declared, whether or not they differ in acts: GPT on 5a84be7, F7)"])
         whole = {"w.T.t": {"outcome": "pass"}}  # a fault table iterated without subtests: refused (GPT on eeed58f,
@@ -5672,16 +5673,39 @@ class Inventory(unittest.TestCase):
                 ("m.T.t", FM.case_label(r2)): ("fx/setup", "fx/fault-two")}
         controls = {("m.T.t", FM.case_label(r3)): "an input"}
         own = {r1: ["fx/setup", "fx/fault-one"], r2: ["fx/setup", "fx/fault-two"], r3: ["fx/setup"]}
-        self.assertEqual(FM.b_row_problems(results, own, rows, controls), [])  # control
+        setup = {"m.T.t": ("fx/setup",)}  # what the control runs: declared shared (GPT on f8771df, F8)
+        self.assertEqual(FM.b_row_problems(results, own, rows, controls, None, setup), [])  # control
         before = {**own, "m.T.t": ["fx/fault-one", "fx/fault-two"]}  # h2's shape: the faults applied before the rows
-        self.assertEqual(len(FM.b_row_problems(results, before, rows, controls)), 1)
+        self.assertEqual(len(FM.b_row_problems(results, before, rows, controls, None, setup)), 1)
         sibling = {**own, r2: ["fx/setup", "fx/fault-two", "fx/fault-one"]}
-        self.assertTrue(any("another row's own acts" in p for p in FM.b_row_problems(results, sibling, rows, controls)))
+        self.assertTrue(any("another row's own acts" in p
+                            for p in FM.b_row_problems(results, sibling, rows, controls, None, setup)))
         faulted = {**own, r3: ["fx/setup", "fx/fault-one"]}
         self.assertTrue(any("a fault applied in a control" in p
-                            for p in FM.b_row_problems(results, faulted, rows, controls)))
+                            for p in FM.b_row_problems(results, faulted, rows, controls, None, setup)))
         failed = {**results, r3: {"outcome": "fail"}}
-        self.assertTrue(any("did not pass its own checks" in p for p in FM.b_row_problems(failed, own, rows, controls)))
+        self.assertTrue(any("did not pass its own checks"
+                            in p for p in FM.b_row_problems(failed, own, rows, controls, None, setup)))
+
+    def test_r38_f8_every_act_a_tables_row_runs_is_declared(self):
+        """GPT on f8771df, F8: two B rows each run their declared act and an undeclared one, and the control runs
+        it too: an error for each (the extra act was outside the declared union, and in the rows' observed
+        intersection). Declared shared, it passes; a declared shared act a row does not run is an error."""
+        FM = load_tool()
+
+        def case(label):
+            return "m.T.t" + FM.case_level([("tools/x.py", 3)], label, {})
+        r1, r2, r3 = case("one"), case("two"), case("control")
+        results = {c: {"outcome": "pass"} for c in ("m.T.t", r1, r2, r3)}
+        rows = {("m.T.t", FM.case_label(r1)): ("fx/fault-one",), ("m.T.t", FM.case_label(r2)): ("fx/fault-two",)}
+        controls = {("m.T.t", FM.case_label(r3)): "an input"}
+        hits = {r1: ["fx/fault-one", "fx/extra"], r2: ["fx/fault-two", "fx/extra"], r3: ["fx/extra"]}
+        got = FM.b_row_problems(results, hits, rows, controls)
+        self.assertEqual(sum("fx/extra" in p for p in got), 3, got)
+        self.assertEqual(FM.b_row_problems(results, hits, rows, controls, None, {"m.T.t": ("fx/extra",)}), [])
+        partial = {**hits, r2: ["fx/fault-two"]}
+        got = FM.b_row_problems(results, partial, rows, controls, None, {"m.T.t": ("fx/extra",)})
+        self.assertTrue(any("its table's declared shared acts" in p and r2 in p for p in got), got)
 
     def test_gpt_r36_f11_a_worker_keeps_the_row_that_started_it(self):
         """GPT's two-row barrier (on eeed58f, F11): a worker started in row A, released after row B opened, acts for
@@ -5750,10 +5774,11 @@ class Inventory(unittest.TestCase):
         label = {("m.T.t", FM.case_label(a)): ("fx/fault-one",)}
         self.assertTrue(any("pin naming 2 cases" in p for p in FM.b_row_problems(two, both, label, {})))
         full = {("m.T.t", a[len("m.T.t"):]): ("fx/fault-one",), ("m.T.t", b[len("m.T.t"):]): ("fx/fault-one",)}
-        self.assertEqual(FM.b_row_problems(two, both, full, {}),
+        setup = {"m.T.t": ("fx/setup",)}  # declared shared (GPT on f8771df, F8)
+        self.assertEqual(FM.b_row_problems(two, both, full, {}, None, setup),
                          [f"B_ROW\t{b}\tthis row did not execute its own declared acts ['fx/fault-one']"])
         fixed = {a: ["fx/setup", "fx/fault-one"], b: ["fx/setup", "fx/fault-one"]}
-        self.assertEqual(FM.b_row_problems(two, fixed, full, {}), [])
+        self.assertEqual(FM.b_row_problems(two, fixed, full, {}, None, setup), [])
         control = {("m.T.t", b[len("m.T.t"):]): "an input"}
         self.assertTrue(any("both as a fault row" in p for p in FM.b_row_problems(two, fixed, full, control)))
         self.assertTrue(any("pin naming 2 cases" in p for p in FM.uncovered_cases(

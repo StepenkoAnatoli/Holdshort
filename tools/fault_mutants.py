@@ -5849,9 +5849,10 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
          ({'reply': 'truncated'}, ('outcome-server/truncated',)),
          ({'reply': 'two-lengths'}, ('outcome-server/two-lengths',))),
     **_b('test_grok_host.GPTReview7da420c.test_q42_crashes_around_the_completion_record',
-         ('child killed after the response', ('kill-after-response/kill',)),
-         ('parent killed after completion', ('after-completion/kill',)),
-         ('parent killed before completion', ('before-completion/kill',))),
+         ('child killed after the response', ('kill-after-response/kill', 'kill-after-response/write-private',
+                                              'scripted_parent/load', 'scripted_parent/supervise')),  # its own sites
+         ('parent killed after completion', ('after-completion/kill', 'scripted-parent/record')),  # (F8)
+         ('parent killed before completion', ('before-completion/kill', 'scripted-parent/record'))),
     **_b('test_grok_host.GPTReview7da420c.test_q44_a_completion_record_that_cannot_be_written_leaves_the_task_unres'
          'olved',
          ({'closure': 'closed_flush_fails'}, ('q44/closed-flush-raise', 'q44/closed-flush-write')),
@@ -5962,7 +5963,7 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
          ({'status': 'needs-human'}, ('wd-short-dir/pathconf-minimum',))),
     **_b('test_host_watchdog.SupervisorPreflight.test_state_write_problem_removes_its_sibling_when_interrupted',
          ('close', ('wd-sibling-interrupt/close-raise',)),
-         ('fsync', ('wd-sibling-interrupt/fsync-raise',))),
+         ('fsync', ('wd-sibling-interrupt/fsync-raise', 'wd-sibling-interrupt/fsync'))),  # its own site (F8)
     **_b('test_host_watchdog.Watchdog.test_cleanup_on_exit_is_off_by_default_and_its_result_is_printed_beside_the_o'
          'utcome',
          ({'code': 0, 'cleanup': ''}, ('wd-cleanup/run',)),  # subTest rows, by their labels (GPT on eeed58f, F9)
@@ -5971,12 +5972,63 @@ B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
 }
 
 
-def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced: set[str] | None = None) -> list[str]:
+def _shared(test: str, *acts: str) -> dict[str, tuple[str, ...]]:
+    """A TABLE_SHARED_ACTS entry (the test's id after "tools.")."""
+    return {"tools." + test: tuple(acts)}
+
+
+TABLE_SHARED_ACTS: dict[str, tuple[str, ...]] = {  # setup every row of a fault table runs, declared: each a site that
+    # puts the code under test's own loader, supervisor or helper in place for every row, or a substitution every row
+    # (and a control) shares; measured on a traced run of both host suites (GPT on f8771df, F8)
+    **_shared('test_grok_host.BreakTest742.test_k5b_the_loader_reads_at_most_its_bound_plus_one_byte', 'k5b/read'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q10_a_ledger_pair_binds_reservation_issuance_and_consumption_by'
+              '_its_generation', 'q10/aside'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q20_the_state_dir_probe_is_removed_whatever_its_close_raises',
+              'q20/close'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q25_a_child_killed_after_its_consumption_leaves_the_job_blocked',
+              'q25/consume', 'q25/load', 'q25/supervise'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q29e_an_interrupted_unlock_still_closes_every_descriptor',
+              'q29e/flock'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q44_a_completion_record_that_cannot_be_written_leaves_the_task_'
+              'unresolved', 'q44/append-closure', 'q44/load', 'q44/no-child'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q54_the_child_and_the_parent_share_one_completion_point',
+              'scripted_parent/load', 'scripted_parent/supervise'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q57_a_malformed_handoff_file_is_reported_as_an_unknown_outcome_'
+              'without_a_traceback', 'q57/load', 'q57/supervise'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q59_a_refusal_after_consumption_survives_an_unreadable_'
+              'replacement', 'refuse_after_consumption_with/verify'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q60_the_parent_reports_a_childs_closure_whatever_became_of_the_'
+              'authorization_file', 'q60/brief-change', 'q60/load', 'q60/supervise', 'q60/verify'),
+    **_shared('test_grok_host.GPTReview7da420c.test_q61_a_genuine_publication_or_refusal_of_another_dispatch_never_'
+              'resolves_this_one', 'q61/consume', 'q61/load', 'q61/supervise'),
+    **_shared('test_grok_host.GPTReview9d89e01.test_f1a_the_parent_refuses_helper_exports_of_the_wrong_shape',
+              'f1a/here'),
+    **_shared('test_grok_host.GPTReview9d89e01.test_f1b_the_sending_child_refuses_helper_exports_of_the_wrong_shape',
+              'captured_child/load', 'captured_child/supervise', 'parent-keeps-auth/complete', 'run_child/here'),
+    **_shared('test_grok_host.GPTReview9d89e01.test_f2a_the_parent_hashes_the_brief_within_its_bound_and_refuses_'
+              'otherwise', 'swap_after_reservation/reserve'),
+    **_shared('test_grok_host.GPTReview9d89e01.test_f2b_the_sending_child_hashes_brief_and_policy_within_their_'
+              'bounds', 'captured_child/load', 'captured_child/supervise', 'parent-keeps-auth/complete'),
+    **_shared('test_grok_host.GPTReviewBfd78ba.test_g1a_the_parent_refuses_a_helper_that_exits_or_is_an_'
+              'incompatible_version', 'g1a/here'),
+    **_shared('test_grok_host.GPTReviewBfd78ba.test_g1b_the_sending_child_refuses_a_helper_that_exits_or_is_an_'
+              'incompatible_version', 'g1b/here', 'g1b/load-capturing', 'g1b/supervise', 'parent-keeps-auth/complete'),
+    **_shared('test_host_watchdog.SupervisorPreflight.test_state_write_problem_removes_its_sibling_when_interrupted',
+              'wd-sibling-interrupt/close'),
+}
+
+
+def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced: set[str] | None = None,
+                   shared: dict | None = None) -> list[str]:
     """The fault-table rule (GPT on 660c1df, F8; the coordinator's direction): every row of B_ROWS (a test and its
     case's levels, as case_label() gives them) executes each of its declared acts, the acts that apply its own fault;
     in a test with a B row, every leaf row is a B row or a CONTROL_CASES control; and a test with two or more leaf
     rows any of which executes an act is a fault table, so has B rows, whether or not its rows' acts differ (rows
     sharing their acts can supply different values while the code under test runs: GPT on 5a84be7, F7).
+    Every act a row or control of a table runs is classified (GPT on f8771df, F8): a row's own declared act, or one
+    its table declares shared (shared: TABLE_SHARED_ACTS, setup every row of the table runs); anything else is an
+    error, and so is a declared shared act some row does not run. A control is compared with the declared shared
+    acts, never with what its rows happened to share.
     A pin naming no case of a test
     traced (traced: the full ids of the tests run; None: all) is an error."""
     by_test: dict[str, list[str]] = {}
@@ -6000,15 +6052,31 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
         if label == "" and (traced is None or test in traced):
             problems.append(f"B_ROW\t{test}\ta fault table iterated without subTest rows: no row told from another "
                             "(GPT on eeed58f, F9)")
+    shared = shared or {}
     for test, cases in sorted(by_test.items()):  # GPT on eeed58f, F9: a row's fault applies in that row alone
         own = {case: set(rows[b_named[case]]) for case in cases if case in b_named}
         if not own:
             continue
-        shared = set.intersection(*own.values())
+        common = set.intersection(*own.values())
+        declared_shared = set(shared.get(test, ()))
+        everyone = set().union(*own.values())
+        leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
+        for case in leaves:  # GPT on f8771df, F8: every act a row runs, classified (a control: its own rule below)
+            if case in c_named:
+                continue
+            extra = sorted(set(hits.get(case, [])) - own.get(case, set()) - declared_shared - everyone)
+            if extra:
+                problems.append(f"B_ROW\t{case}\tran {extra}, acts no row of its table declares (B_ROWS) and the "
+                                "table does not declare shared (TABLE_SHARED_ACTS): GPT on f8771df, F8")
+        for case in sorted(own):
+            missing = sorted(declared_shared - set(hits.get(case, [])))
+            if missing:
+                problems.append(f"B_ROW\t{case}\tdid not run {missing}, its table's declared shared acts "
+                                "(TABLE_SHARED_ACTS: setup every row runs): GPT on f8771df, F8")
         for case in cases:
             if case in own or case in c_named:
                 continue
-            stray = sorted((set(hits.get(case, [])) & set().union(*own.values())) - shared)
+            stray = sorted((set(hits.get(case, [])) & everyone) - common)
             if stray:  # a parent, or an enclosing level: its verdict is any row's, so a sibling's failure would do
                 problems.append(f"B_ROW\t{case}\tran {stray}, acts of single rows, outside those rows (each fault is "
                                 "applied inside its own row: GPT on eeed58f, F9)")
@@ -6021,14 +6089,13 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
         controls = [c for c in cases if c in c_named]
         if not controls:
             continue
-        leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
-        rows_ = [c for c in leaves if c not in c_named]
-        shared = set.intersection(*(set(hits.get(c, [])) for c in rows_)) if rows_ else set()
+        declared_shared = set(shared.get(test, ()))  # the declared set, never the rows' observed intersection (F8)
         for c in controls:
-            extra = sorted(set(hits.get(c, [])) - shared)
+            extra = sorted(set(hits.get(c, [])) - declared_shared)
             if extra:
-                problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that ran {extra}, acts not every row of its "
-                                "test runs: a fault applied in a control (GPT on eeed58f, F9)")
+                problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that ran {extra}, acts its table does not "
+                                "declare shared (TABLE_SHARED_ACTS): a fault applied in a control (GPT on eeed58f, "
+                                "F9; on f8771df, F8)")
             if results.get(c, {}).get("outcome") != "pass":
                 problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that did not pass its own checks "
                                 f"({results.get(c, {}).get('outcome')}): its declared behaviour is unshown")
@@ -6101,7 +6168,8 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
             if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
     uncovered = uncovered_cases(results, hits, pins, traced_tests)
     b_pins = {k: v for k, v in B_ROWS.items() if k[0].rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
-    uncovered += b_row_problems(results, hits, b_pins, pins, traced_tests)
+    shared_pins = {k: v for k, v in TABLE_SHARED_ACTS.items() if k.rsplit(".", 2)[0].replace(".", "/") + ".py" in FILES}
+    uncovered += b_row_problems(results, hits, b_pins, pins, traced_tests, shared_pins)
     preds = extra_predictions({rel: predictions(rel, snapshot) for rel in FILES}, list(extra))
     audit, counts = audit_problems(traced.get("audit", []), preds, str(snapshot.resolve()), head)
     uncovered += audit
