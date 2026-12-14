@@ -1171,12 +1171,17 @@ function ledgerAt(traceDir, keep = false) {
   const read = readStore(path, 'ledger.jsonl', keep);
   const text = read.bytes.toString('utf8');
   // an append onto an unterminated last line would itself write an unparseable line, repairable only by a rewrite
-  // a line written by hand without its newline is a whole record; a line an append failed to finish and could not cut
-  // off is not one to keep, even when only its newline is missing (a file size limit or a full disk can stop the write
-  // there): a newline added to it would record the command that failed, so the refusal tells the two apart by whether a
-  // command said it cannot append to the ledger (second break test: H7; eighth break test of #193: H3, where the
-  // refusal said a whole last line gets its newline, which changes no record)
-  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${path}); if a command said it cannot append to ledger.jsonl, the lead removes the last line, even one that reads as a whole record (an append can fail with only its newline unwritten); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one`);
+  // a line written by hand without its newline is a whole record; a line an append failed to finish, left after this run
+  // tried to cut it off, is not one to keep, even when only its newline is missing (a file size limit or a full disk can
+  // stop the write there): a newline added to it would record the command that failed. The run cannot tell the two
+  // apart, so the refusal asks the lead to keep a copy and change the ledger only once it knows where the line came
+  // from: from a failed append only after a command's append that wrote before it failed, as its message shows (one that
+  // says nothing was appended or nothing is recorded, or no more of the ledger than that it cannot append to it, wrote
+  // nothing), and a line whose origin is not known is left as it is (second break test: H7; eighth break test of #193:
+  // H3, where the refusal said a whole last line gets its newline, which changes no record; GPT review of #193, round
+  // 35: R35-1, where it said the line is removed after any command that said it cannot append to the ledger, though one
+  // that wrote nothing, such as one that found the ledger not as it read it, says so too)
+  if (text.length && !text.endsWith('\n')) throw new RouterError(4, `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${path}); the lead keeps a copy of the ledger and changes it only once it knows where the last line came from: a line an append failed to finish is removed, even one that reads as a whole record (an append can fail with only its newline unwritten), and can be one only after a command's append to ledger.jsonl that wrote before it failed (a command whose message says nothing was appended or nothing is recorded, or says no more of ledger.jsonl than that it cannot append to it, wrote nothing); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one; a line whose origin is not known is left as it is`);
   const lines = text.split('\n');
   lines.pop();
   const lastSeq = new Map();

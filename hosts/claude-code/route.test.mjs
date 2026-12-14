@@ -1043,7 +1043,7 @@ test('second break test of #193 (H7, H8, H9): an append that could not be undone
   const h7 = tmp();
   run(req({ taskId: 'bt-7' }), { traceDir: h7 });
   assert.throws(() => withFs({ appendFileSync: failingHalfway('ENOSPC'), ftruncateSync: failing('EPERM') }, () => dispatch('bt-7', 'cc-opus-high', { projectStop: CLEAR, traceDir: h7, policyPath: POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); ledger.jsonl could not be restored to what it held and may end with part or all of the line: check it before the next run' });
-  assert.throws(() => status('bt-7', { traceDir: h7, policyPath: POLICY_PATH }), { code: 4, message: `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${join(h7, 'ledger.jsonl')}); if a command said it cannot append to ledger.jsonl, the lead removes the last line, even one that reads as a whole record (an append can fail with only its newline unwritten); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one` });
+  assert.throws(() => status('bt-7', { traceDir: h7, policyPath: POLICY_PATH }), { code: 4, message: `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${join(h7, 'ledger.jsonl')}); the lead keeps a copy of the ledger and changes it only once it knows where the last line came from: a line an append failed to finish is removed, even one that reads as a whole record (an append can fail with only its newline unwritten), and can be one only after a command's append to ledger.jsonl that wrote before it failed (a command whose message says nothing was appended or nothing is recorded, or says no more of ledger.jsonl than that it cannot append to it, wrote nothing); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one; a line whose origin is not known is left as it is` });
   // H8: an append that wrote its whole line and then failed (a close that reports a deferred write error), with the cut
   // failing too: the ledger holds the record, so the message no longer says nothing is recorded, and the decision file
   // is kept with its line (GPT review of #193, round 9: F2; before, it was removed, leaving a line with no file)
@@ -10223,7 +10223,8 @@ test('eighth break test of #193 (R34-1): a whole line read back after the cut is
 // (a file size limit, or a full disk, can stop a write there) and could not cut it off left a last line that reads as a
 // whole record. The next run's refusal said the lead adds the missing newline to a whole record, "which changes no
 // record", and adding it recorded the command that failed. The refusal now gives the README's rule: a last line left by
-// a failed append is removed, even one that reads as a whole record
+// a failed append is removed, even one that reads as a whole record (and, since GPT review of #193, round 35: R35-1, only
+// once the lead knows the line came from it: after a command's append that wrote before it failed, as this one says)
 test('eighth break test of #193 (H3): a last line a failed append wrote whole but for its newline is removed by the refusal\'s rule, not given its newline', () => {
   const t = tmp();
   run(req({ taskId: 'h3-1' }), { traceDir: t });
@@ -10236,7 +10237,7 @@ test('eighth break test of #193 (H3): a last line a failed append wrote whole bu
   assert.ok(!last.endsWith('\n'), 'the newline was not written');
   const rec = JSON.parse(last);
   assert.deepEqual([rec['task-id'], rec.kind, rec.seq], ['h3-1', 'dispatch', 2], 'it reads as a whole record of the dispatch that failed');
-  const refusal = `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${store}); if a command said it cannot append to ledger.jsonl, the lead removes the last line, even one that reads as a whole record (an append can fail with only its newline unwritten); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one`;
+  const refusal = `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${store}); the lead keeps a copy of the ledger and changes it only once it knows where the last line came from: a line an append failed to finish is removed, even one that reads as a whole record (an append can fail with only its newline unwritten), and can be one only after a command's append to ledger.jsonl that wrote before it failed (a command whose message says nothing was appended or nothing is recorded, or says no more of ledger.jsonl than that it cannot append to it, wrote nothing); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one; a line whose origin is not known is left as it is`;
   assert.throws(() => status('h3-1', { traceDir: t, policyPath: POLICY_PATH }), { code: 4, message: refusal });
   // the rule followed: the line removed, the ledger is what it was, and the task is dispatched once, by the next command
   writeFileSync(store, before);
@@ -10270,4 +10271,35 @@ test('eighth break test of #193 (H4): a folder this run made and could not remov
     assert.equal(looked, 1, `${what}: the folder was looked at once`);
     assert.equal(existsSync(join(trace, 'route.lock')), other, `${what}: the other run's lock ${other ? 'stands' : 'was never there'}`);
   }
+});
+
+// GPT review of #193, round 35 (R35-1), on ac4643d: the ledger's refusal of an unterminated last line told the lead to
+// remove it "if a command said it cannot append to ledger.jsonl". A command that wrote nothing says that too: here a
+// whole record written by hand without its newline lands after the command read the ledger and before its append, the
+// append finds the ledger not as it read it and writes nothing, and the rule had the lead remove the hand-written record.
+// The refusal now names a failed append as the line's origin only after a command's append that wrote before it failed,
+// and has the lead keep a copy and change the ledger only once it knows where the line came from
+test('GPT review of #193, round 35 (R35-1): a line written by hand while a command read the ledger is not removed by the refusal\'s rule', () => {
+  const t = tmp();
+  run(req({ taskId: 'r35-1' }), { traceDir: t });
+  const store = join(t, 'ledger.jsonl');
+  const before = readFileSync(store, 'utf8');
+  // a whole record of another task, as the lead would write it by hand, without its newline
+  const other = tmp();
+  run(req({ taskId: 'r35-hand' }), { traceDir: other });
+  const hand = readFileSync(join(other, 'ledger.jsonl'), 'utf8').replace(/\n$/, '');
+  assert.ok(!hand.includes('\n'), 'one line');
+  // written after the command read the ledger, before its append (as the append makes its folder)
+  assert.throws(() => withFs(atAppend(t, () => appendFileSync(store, hand)), () => dispatch('r35-1', 'cc-opus-high', API(t))), { code: 4, message: STALE('ledger.jsonl') });
+  assert.equal(readFileSync(store, 'utf8'), before + hand, 'nothing was appended: the last line is the one written by hand');
+  // what the refusal's rule asks of the command's message: this one says nothing was appended, so the line is not its own
+  assert.match(STALE('ledger.jsonl'), /nothing was appended/);
+  const refusal = `ledger does not end with a newline (last line unterminated: written by hand, or part or all of a line an append failed to finish); refusing to read or append (${store}); ${'the lead keeps a copy of the ledger and changes it only once it knows where the last line came from: a line an append failed to finish is removed, even one that reads as a whole record (an append can fail with only its newline unwritten), and can be one only after a command\'s append to ledger.jsonl that wrote before it failed (a command whose message says nothing was appended or nothing is recorded, or says no more of ledger.jsonl than that it cannot append to it, wrote nothing); a line written by hand gets the missing newline if it is a whole record, which changes no record, and is removed if it is part of one; a line whose origin is not known is left as it is'}`;
+  assert.throws(() => status('r35-1', { traceDir: t, policyPath: POLICY_PATH }), { code: 4, message: refusal });
+  // the rule followed for a whole record written by hand: its newline added, it is kept, and the command runs again
+  appendFileSync(store, '\n');
+  assert.deepEqual(readLedger(t).map((r) => `${r['task-id']} ${r.kind} ${r.seq}`), ['r35-1 decision 1', 'r35-hand decision 1']);
+  dispatch('r35-1', 'cc-opus-high', API(t));
+  assert.deepEqual(readLedger(t).map((r) => `${r['task-id']} ${r.kind} ${r.seq}`), ['r35-1 decision 1', 'r35-hand decision 1', 'r35-1 dispatch 2']);
+  assert.ok(!existsSync(join(t, 'route.lock')), 'the lock is released');
 });

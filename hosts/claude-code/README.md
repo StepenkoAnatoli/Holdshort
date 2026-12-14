@@ -275,9 +275,13 @@ run waits with `Atomics.wait`, so a program that calls the exported functions in
 held lock (a `lockWaitMs` it passes must be a finite number of milliseconds, 0 or more, else exit 2; the wait is
 measured on a monotonic clock, so a step of the wall clock does not stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
-it, and the fix is to add the missing newline, which changes no record; a last line an append failed to finish (its
-command said it cannot append to the file) is removed instead, even one that reads as a whole record, since an append
-can fail with only its newline unwritten.
+it, and cannot tell a line written by hand from one an append failed to finish. The lead keeps a copy of the ledger
+and changes it only once it knows where the last line came from. A line written by hand gets the missing newline if it
+is a whole record, which changes no record, and is removed if it is part of one. A line an append failed to finish is
+removed, even one that reads as a whole record, since an append can fail with only its newline unwritten; it can be one
+only after a command's append to `ledger.jsonl` that wrote before it failed (a command whose message says nothing was
+appended or nothing is recorded, or says no more of `ledger.jsonl` than that it cannot append to it, wrote nothing). A
+line whose origin is not known is left as it is, and the ledger stays refused.
 
 ## Enforced vs advisory in this host
 
