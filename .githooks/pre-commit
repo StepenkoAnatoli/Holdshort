@@ -5,8 +5,10 @@
 # index again after the hook exits (see "A plain `git commit`" below for what
 # that leaves open). Git runs this hook for `git commit` alone, which also ends
 # a merge, cherry-pick or revert that stopped for a conflict (with
-# `git commit` or the command's --continue). A merge git completes on its own,
-# a cherry-pick, revert or rebase step that applies cleanly, and
+# `git commit` or the command's --continue), and which an interactive rebase
+# runs for each `reword` step, as an amend of the commit the step picked (the
+# gate's HEAD). A merge git completes on its own, any
+# other cherry-pick, revert or rebase step that applies cleanly, and
 # `git rebase --continue` run no pre-commit hook: nothing gates them here, and
 # CI runs the gate on every pull request and every push to main.
 # Fail-closed: a failure to build that content, a gate failure, a change to that

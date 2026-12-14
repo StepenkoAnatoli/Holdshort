@@ -637,6 +637,67 @@ class OperationsInProgress(HookCase):
                     self.assertEqual(s.parents("feature"), [onto])
                     self.assert_dirt_untouched(s, kind)
 
+    def test_a_reword_step_is_gated(self):
+        # Break test of 4b9b2dc: the hook's header, the README and the installer said no rebase step that applies
+        # cleanly runs pre-commit. git runs it for a `reword` step, as an amend of the commit the step picked: the
+        # gate's HEAD is that commit (on the new base, or the commit itself where the step fast-forwards) and its
+        # tree the reworded commit's. A passing gate lets the rebase finish; a failing one stops it there, its state
+        # kept, HEAD the picked commit.
+        for moved in (False, True):
+            for gate in ("pass", "fail"):
+                with self.subTest(onto_a_moved_branch=moved, gate=gate):
+                    s = self.scratch()
+                    edit = s.root / "edit.py"
+                    edit.write_text(
+                        "import sys\n"
+                        "path = sys.argv[2]\n"
+                        "text = open(path, encoding='utf-8').read()\n"
+                        "if sys.argv[1] == 'todo':\n"
+                        "    text = text.replace('pick', 'reword', 1)\n"
+                        "else:\n"
+                        "    first, _, rest = text.partition('\\n')\n"
+                        "    text = first + '-reworded\\n' + rest\n"
+                        "open(path, 'w', encoding='utf-8', newline='').write(text)\n", encoding="utf-8")
+                    run = f'"{Path(sys.executable).as_posix()}" "{edit.as_posix()}"'
+                    env = dict(s.env, GIT_SEQUENCE_EDITOR=f"{run} todo", GIT_EDITOR=f"{run} msg")
+                    if moved:
+                        s.git("checkout", "-q", "-b", "feature")
+                    s.write("g.txt", "g-feat\n")
+                    s.git("commit", "-qam", "feat", "--no-verify")
+                    feat = s.out("rev-parse", "HEAD")
+                    upstream = "HEAD~1"
+                    if moved:
+                        s.git("checkout", "-q", "main")
+                        s.write("f.txt", "1\n2-main\n3\n")
+                        s.git("commit", "-qam", "main change", "--no-verify")
+                        s.git("checkout", "-q", "feature")
+                        upstream = "main"
+                    onto = s.out("rev-parse", upstream)
+                    s.add_dirt("untracked")
+                    s.set_gate(gate)
+                    if s.record.exists():
+                        s.record.unlink()
+                    done = subprocess.run(["git", "rebase", "-i", upstream], cwd=s.repo, env=env,
+                                          capture_output=True, text=True, timeout=300)
+                    self.assertTrue(s.record.exists(), "git ran the hook for the reword step")
+                    picked = s.gate_record()["head"]
+                    self.assertEqual(s.out("log", "-1", "--format=%s", picked), "feat", "the gate's HEAD is the pick")
+                    self.assertEqual(s.parents(picked), [onto])
+                    if not moved:
+                        self.assertEqual(picked, feat, "a step that fast-forwards picks the commit itself")
+                    if gate == "pass":
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                        self.assertEqual(s.state(), {})
+                        self.assertEqual(s.out("log", "-1", "--format=%s"), "feat-reworded")
+                        self.assertEqual(s.parents(), [onto])
+                        self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), picked, s.committed_contents())
+                    else:
+                        self.assertNotEqual(done.returncode, 0, "a failing gate must stop the rebase")
+                        self.assertIn("rebase-merge", s.state(), "the rebase stops there, its state kept")
+                        self.assertEqual(s.out("rev-parse", "HEAD"), picked, "HEAD is the picked commit")
+                    self.assert_dirt_untouched(s, "untracked")
+                    self.assert_no_leftovers(s)
+
 
 class FailingGate(HookCase):
     """2-3. A failing gate refuses the commit and changes nothing; a clean tree still works."""
