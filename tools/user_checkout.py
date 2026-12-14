@@ -125,10 +125,12 @@ _SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
 # mangles names and maps characters as it is set up to), nor a FUSE driver's, nor one this module does not know.
 # Nor FAT's, on any platform: its short names need not take the _SHORT_NAME form (Linux's `nonumtail` mount option
 # makes `LONGFILE.TXT` for `longfilename.txt`), and how a FAT volume was mounted is not established (GPT review of
-# bc185f2, R28-F1). exFAT makes no short names.
+# bc185f2, R28-F1). exFAT makes no short names. Nor an overlay's: it finds a name in its upper layer, then in
+# each lower one, each a file system of its own whose type is not told from inside it (in a container, the layers
+# are the host's), so which names are one there is not established (GPT review of bc185f2, R28-F4).
 _MODELED_FILE_SYSTEMS = frozenset({
     # Linux, statfs()'s f_type
-    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "overlay", "zfs", "f2fs", "bcachefs", "exfat",
+    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "zfs", "f2fs", "bcachefs", "exfat",
     # macOS, statfs()'s f_fstypename
     "apfs", "hfs",
     # Windows, GetVolumeInformationW()'s file system name, on a volume that is not remote
@@ -413,10 +415,11 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file system takes which names
     for one is not modeled, so the lookup is refused wherever the commit holds such a name, and the caller fails
     closed. Where the checkout's directory there is on a file system whose naming the model is not for (a network
-    share, a FUSE driver, FAT, one _file_system() cannot tell, or a directory _landing() cannot tell;
+    share, a FUSE driver, FAT, an overlay, one _file_system() cannot tell, or a directory _landing() cannot tell;
     _MODELED_FILE_SYSTEMS), any other name the commit holds there may be taken for `name`, and the lookup is refused
     wherever it holds one (GPT review of 162c1b6, R27-F2: a Samba share mangles names and maps characters by its own
-    settings; of bc185f2, R28-F1: a FAT volume mounted with `nonumtail` gives short names with no `~`, and R28-F2)."""
+    settings; of bc185f2, R28-F1: a FAT volume mounted with `nonumtail` gives short names with no `~`, R28-F2, and
+    R28-F4: an overlay's layers are file systems of their own)."""
     try:
         held = os.listdir(tree.joinpath(*pos))
     except OSError as e:
@@ -438,8 +441,8 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
             kind, why = "", f"a file system whose type cannot be told ({e})"
         else:
             why = f"a file system of type {kind!r}"
-        said = (f"{landing} is on {why}, whose naming is not modeled (a network share's server, a FUSE driver or a "
-                "FAT volume's short names decide which names are one)")
+        said = (f"{landing} is on {why}, whose naming is not modeled (a network share's server, a FUSE driver, a "
+                "FAT volume's short names or an overlay's layers decide which names are one)")
     if kind not in _MODELED_FILE_SYSTEMS:
         raise _Refused(Location("error", tree.joinpath(*pos, others[0]), "commit", used_commit=True,
                                 error=f"{NOT_MODELED}: {said}, and the commit holds {others[0]!r} in "
