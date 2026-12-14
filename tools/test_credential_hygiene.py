@@ -2579,6 +2579,11 @@ class CredentialHygiene(unittest.TestCase):
                 checkout, tree = tmp / "checkout", tmp / "tree"
                 checkout.mkdir()
                 (tree / held).mkdir(parents=True)
+                if held not in os.listdir(tree):
+                    # Windows drops a trailing dot as it makes the directory: the tree then holds the looked-up
+                    # name itself, and cannot hold this one (CI on a2d1908, the Windows job).
+                    self.assertTrue(sys.platform == "win32" and held.endswith("."), (held, os.listdir(tree)))
+                    continue
                 loc = uc.locate(checkout / looked_up / "key", checkout, tree)
                 if not refused:
                     self.assertEqual(loc.state, "missing", loc)
