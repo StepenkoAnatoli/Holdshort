@@ -36,7 +36,7 @@
 # apply, as in the user's own checkout; the repository's .gitattributes name no
 # filter. The repository's own attributes are read from the tree being
 # committed, as CI's checkout reads them: never from a tree named in
-# GIT_ATTR_SOURCE or attr.tree (Git 2.40 and later), which the hook clears or
+# GIT_ATTR_SOURCE (Git 2.41 and later) or attr.tree (2.43), which the hook clears or
 # overrides, and which made the checkout's line endings that tree's.
 #
 # Nothing in the user's checkout is touched: not its files (staged, unstaged or
@@ -328,7 +328,7 @@ git_path -C "$WT" rev-parse --show-prefix && WT_PREFIX="$GOT"
 # hide them from the checks below. Links and line endings as CI checks them out,
 # with the repository's attributes as the tree being committed holds them
 # (GIT_ATTR_SOURCE, which overrides an attr.tree in any config; a Git older
-# than 2.40 reads neither), and no submodule checked out (see the top of this
+# than 2.41 reads neither), and no submodule checked out (see the top of this
 # file).
 wt_git() {
   GIT_ATTR_SOURCE="$TREE" git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false \

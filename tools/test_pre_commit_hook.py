@@ -80,6 +80,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -252,6 +253,17 @@ def hook_pids(leader: int) -> list:
         a == ".githooks/pre-commit" or a.endswith("/.githooks/pre-commit") for a in argv)}
     parent = {pid: ppid for pid, ppid, _ in procs}
     return sorted(pid for pid in hooks if parent.get(pid) not in hooks)
+
+
+def git_version(env) -> tuple[int, int]:
+    """The major and minor version of the git these tests run (`git version 2.56.1.windows.2`,
+    `git version 2.39.5 (Apple Git-154)`)."""
+    said = subprocess.run(["git", "version"], env=env, capture_output=True, text=True, check=True,
+                          timeout=60).stdout
+    found = re.match(r"git version (\d+)\.(\d+)", said)
+    if found is None:
+        raise AssertionError(f"a git version this test does not read: {said!r}")
+    return int(found[1]), int(found[2])
 
 
 class Scratch:
@@ -801,22 +813,27 @@ class WhatTheGateSees(HookCase):
                 self.assert_no_leftovers(s)
 
     def test_an_attribute_source_does_not_change_the_checkout(self):
-        # Break test of d8f143e, H5: a tree named in GIT_ATTR_SOURCE or attr.tree (Git 2.40 and later) stood in for
-        # the repository's .gitattributes in the gate's checkout, and one asking for eol=crlf checked the files out
-        # with CRLF. The checkout reads the attributes of the tree being committed, as CI's does, and the gate is
-        # given no GIT_ATTR_SOURCE.
+        # Break test of d8f143e, H5: a tree named in GIT_ATTR_SOURCE or attr.tree stood in for the repository's
+        # .gitattributes in the gate's checkout, and one asking for eol=crlf checked the files out with CRLF. The
+        # checkout reads the attributes of the tree being committed, as CI's does, and the gate is given no
+        # GIT_ATTR_SOURCE. Git reads GIT_ATTR_SOURCE from 2.41 (git.c, attr.c; RelNotes 2.41.0: --attr-source) and
+        # attr.tree from 2.43 (config.c; RelNotes 2.43.0); only a Git older than that may skip a case, and only
+        # where it answers as a Git that ignores the source (GPT review of 7133cc0, R20-F5: any error or other
+        # answer skipped the case).
         def tree_with(s, attributes):
             blob = s.git_input(attributes, "hash-object", "-w", "--stdin")
             return s.git_input(f"100644 blob {blob}\t.gitattributes\n", "mktree")
 
-        # name: (the repository's .gitattributes, where the source is named, its attributes, line ending)
+        # name: (the repository's .gitattributes, where the source is named, its attributes, line ending,
+        #        the first Git that reads it)
         cases = {
-            "GIT_ATTR_SOURCE": (None, "env", "lines.txt text eol=crlf\n", "\n"),
-            "git -c attr.tree": (None, "-c", "lines.txt text eol=crlf\n", "\n"),
-            "attr.tree in the repository's config": (None, "config", "lines.txt text eol=crlf\n", "\n"),
-            "GIT_ATTR_SOURCE without the repository's eol=crlf": ("lines.txt text eol=crlf\n", "env", "", "\r\n"),
+            "GIT_ATTR_SOURCE": (None, "env", "lines.txt text eol=crlf\n", "\n", (2, 41)),
+            "git -c attr.tree": (None, "-c", "lines.txt text eol=crlf\n", "\n", (2, 43)),
+            "attr.tree in the repository's config": (None, "config", "lines.txt text eol=crlf\n", "\n", (2, 43)),
+            "GIT_ATTR_SOURCE without the repository's eol=crlf": ("lines.txt text eol=crlf\n", "env", "", "\r\n",
+                                                                   (2, 41)),
         }
-        for name, (attributes, where, source, eol) in cases.items():
+        for name, (attributes, where, source, eol, since) in cases.items():
             with self.subTest(case=name):
                 s = self.scratch()
                 if attributes:
@@ -833,12 +850,17 @@ class WhatTheGateSees(HookCase):
                     args = ["-c", f"attr.tree={other}", *args]
                 else:
                     s.git("config", "attr.tree", other)
-                # the source applies here (Git 2.40 and later): it is what the hook must not let reach the checkout
+                # the source applies here: it is what the hook must not let reach the checkout
                 said = subprocess.run(["git", *args[:-3], "check-attr", "eol", "--", "lines.txt"], cwd=s.repo,
                                       env=env, capture_output=True, text=True, timeout=60)
+                ignored = "lines.txt: eol: crlf\n" if attributes else "lines.txt: eol: unspecified\n"
                 wanted = "lines.txt: eol: unspecified\n" if attributes else "lines.txt: eol: crlf\n"
-                if said.returncode != 0 or said.stdout != wanted:
-                    self.skipTest(f"this git takes no attribute source this way: {said.stdout}{said.stderr}")
+                self.assertEqual(said.returncode, 0, said.stdout + said.stderr)
+                version = git_version(s.env)
+                if version < since:
+                    self.assertEqual(said.stdout, ignored, f"git {version} ignores the source")
+                    self.skipTest(f"git {version} reads no attribute source this way (from {since})")
+                self.assertEqual(said.stdout, wanted, f"precondition: git {version} reads the source")
                 if s.record.exists():
                     s.record.unlink()
                 done = subprocess.run(["git", *args], cwd=s.repo, env=env, capture_output=True, text=True,
