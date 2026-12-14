@@ -493,6 +493,12 @@ function validatePolicy(p, baseDir, frozen = false) {
   const s = p.accounting?.strict;
   if (!s || !isInt(s['calls-per-task'], 1) || !isInt(s['same-profile-repairs-per-task']) || !(s['deadline-per-task-hours'] > 0)) fail('accounting.strict incomplete');
   if (!p.prices || typeof p.prices !== 'object') fail('prices missing');
+  // JSON reads a number past a double's range (1e309) as Infinity, which a bound then carried as eligible and JSON wrote back
+  // as null (GPT review of #193, round 43: R43-2). An absent or non-number price stays an unknown price at Gate 4
+  for (const [model, price] of Object.entries(p.prices)) {
+    const r = price?.output_rate_per_mtok;
+    if (typeof r === 'number' && !Number.isFinite(r)) fail(`prices.${model}.output_rate_per_mtok is not a finite number (JSON reads a number past a double's range, such as 1e309, as Infinity)`);
+  }
   if (!p.categories || typeof p.categories !== 'object') fail('categories missing');
   if (p['difficulty-tiers'] !== undefined && p['difficulty-tiers'] !== TIERS_ENFORCED) fail(`difficulty-tiers must be "${TIERS_ENFORCED}" when present (absent: untiered); got ${JSON.stringify(p['difficulty-tiers'])}`);
   if (p.evidence !== undefined && p.evidence !== EVIDENCE_TYPED) fail(`evidence must be "${EVIDENCE_TYPED}" when present (absent: free-text evidence accepted); got ${JSON.stringify(p.evidence)}`);
@@ -723,9 +729,10 @@ function tupleId(tuple) {
   const m = /^\(([^,]+),/.exec(tuple);
   return m ? m[1].trim() : tuple;
 }
+// a price is a finite number, 0 or more: Infinity is no price (R43-2)
 const outRate = (policy, pr) => {
   const r = policy.prices[pr.model]?.output_rate_per_mtok;
-  return typeof r === 'number' && r >= 0 ? r : null;
+  return Number.isFinite(r) && r >= 0 ? r : null;
 };
 function optInsOf(policy, override) {
   const o = { ...policy['host-opt-ins'], ...(override ?? {}) };
@@ -748,7 +755,9 @@ export function validateOutcome(o) {
   if (!ev || typeof ev !== 'object') fail('evidence');
   if (!Array.isArray(ev.checks) || !ev.checks.every((c) => c && typeof c.command === 'string' && Number.isInteger(c['exit-code']) && typeof c['output-ref'] === 'string')) fail('evidence.checks');
   // estimate-only host: actual spend is unknown, so null is the honest value (decision-trace.md §1)
-  if (!(ev['actual-spend'] === null || (typeof ev['actual-spend'] === 'number' && ev['actual-spend'] >= 0))) fail('evidence.actual-spend');
+  // a finite number: JSON reads 1e309 as Infinity and writes it back as null, a null spend without the basis Item 4 requires
+  // beside one (GPT review of #193, round 43: R43-2)
+  if (!(ev['actual-spend'] === null || (Number.isFinite(ev['actual-spend']) && ev['actual-spend'] >= 0))) fail('evidence.actual-spend');
   // additive (spec-v2 §13): the tokens the unit actually used, for the usage-window learning in rate
   if (!(ev['actual-tokens'] === undefined || ev['actual-tokens'] === null || isInt(ev['actual-tokens']))) fail('evidence.actual-tokens (an integer >= 0, or null = unknown)');
   // Holdshort Item 4: a basis other than "estimate-only" is a violation upstream (conform_spec.py); null = no basis
@@ -768,7 +777,7 @@ export function validateBrief(b, { callsRemaining, repairsAllowed, now }) {
   if (!ISOLATION.includes(b.isolation)) fail('isolation');
   if (!isStr(b['branch-hint'])) fail('branch-hint');
   const al = b.allowance;
-  if (!al || typeof al.cash !== 'number' || al.cash < 0) fail('allowance.cash');
+  if (!al || !Number.isFinite(al.cash) || al.cash < 0) fail('allowance.cash');
   if (!isInt(al.calls, 1) || al.calls > callsRemaining) fail(`allowance.calls ${al?.calls} exceeds the ${callsRemaining} remaining call slots`);
   const dl = isoMs(al.deadline);
   if (dl === null || !(Date.parse(now) < dl)) fail('allowance.deadline');
@@ -2506,6 +2515,9 @@ function gate4(ctx, pr, id, kind, out) {
   if (!(ctx.nowMs < ctx.deadlineMs)) return `deadline expired: now ${ctx.req.now} not strictly before ${ctx.deadlineIso}`;
   const b = bounds(ctx, pr, kind);
   if (!b) return `unknown price for ${pr.model}: the bound cannot be computed (no silent zero)`;
+  // a finite price times the tokens can still overflow a double: an infinite bound read as eligible, and JSON wrote it as
+  // null (R43-2)
+  if (!Number.isFinite(b.allIn)) return `the all-in bound for ${pr.model} is not a finite number (work ${b.work}, review ${b.review}, overhead ${b.overhead}): it cannot be bounded (no silent infinity)`;
   out.bounds = b;
   out.note = `cash estimate ${usd(b.allIn)}: estimate only, never a strict cap in this host`;
   if (ctx.usage) {

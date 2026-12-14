@@ -11254,3 +11254,55 @@ test('GPT review of #193, round 43 (R43-1): a profile whose identity tuple a pre
     refused('harness.id', 'claude-code (x)', POLICY.profiles[0].id, `(${POLICY.profiles[0].id}, claude-code (x), anthropic, ${POLICY.profiles[0].model}, ${POLICY.profiles[0].effort}, ${POLICY.profiles[0].config})`)
   ]);
 });
+
+// GPT review of #193, round 43 (R43-2): the adapter writes every number by JSON, which writes Infinity as null, and JSON
+// reads a number past a double's range (1e309) as Infinity, which `typeof r === 'number' && r >= 0` admits. A lead-direct
+// price of 1e309 loaded and gave every delegate an infinite brief overhead; another profile's price of 1e309, or a finite
+// price whose product with the tokens overflows, left that profile eligible with an infinite all-in bound, written as null;
+// and an Outcome whose actual-spend was 1e309 was stored with actual-spend null and no actual-spend-basis, the form Item 4
+// admits only beside "estimate-only". Each is refused now, and the Brief check refuses an infinite cash too
+test('GPT review of #193, round 43 (R43-2): a price, a bound, an actual spend or a Brief cash that is not a finite number is refused', () => {
+  const leadModel = profileOf(POLICY, POLICY.economics['lead-direct-profile']).model;
+  const fixReq = (over = {}) => req({ taskId: 'r432', category: 'fix', estimatedTokens: 50000, ...over });
+  const shown = (c) => (c.eligible ? `eligible, all-in ${JSON.stringify(c['all-in-bound-usd'])}, overhead ${JSON.stringify(c['overhead-bound-usd'])}` : `gate ${c['first-failing-gate']}: ${c.reason}`);
+  const read = [];
+  // the policy text holds 1e309 itself: JSON.stringify would write Infinity as null before loadPolicy read it
+  for (const model of [leadModel, OPUS.model]) {
+    const path = policyWith((p) => { p.prices[model].output_rate_per_mtok = 123456789.5; });
+    writeFileSync(path, readFileSync(path, 'utf8').replace('"output_rate_per_mtok": 123456789.5', '"output_rate_per_mtok": 1e309'));
+    try {
+      read.push(`${model} at 1e309: loads; cc-opus-high ${shown(computeDecision(fixReq(), loadPolicy(path), []).candidates['cc-opus-high'])}`);
+    } catch (e) {
+      read.push(`${model} at 1e309: ${e.code} ${e.message}`);
+    }
+  }
+  // a finite price whose bound overflows a double: 50000 tokens x 1e305 per MTok
+  read.push(`${OPUS.model} at 1e305: cc-opus-high ${shown(computeDecision(fixReq(), loadPolicy(policyWith((p) => { p.prices[OPUS.model].output_rate_per_mtok = 1e305; })), []).candidates['cc-opus-high'])}`);
+  // an Outcome whose actual-spend is 1e309, through the CLI from the file as it holds it
+  const trace = tmp();
+  const d = run(fixReq(), { traceDir: trace });
+  dispatch('r432', d.decision.profile, { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+  const file = join(tmp(), 'outcome.json');
+  writeFileSync(file, JSON.stringify(outcome({ 'task-id': 'r432', 'owner-profile': d.decision.profile, 'original-brief-fingerprint': d.briefFingerprint, evidence: { ...outcome().evidence, 'actual-spend': 123456789.5 } })).replace('"actual-spend":123456789.5', '"actual-spend":1e309'));
+  const o = cli(['outcome', file, '--trace', trace, '--now', NOW]);
+  const stored = existsSync(join(trace, 'outcomes')) ? readdirSync(join(trace, 'outcomes')).map((f) => JSON.stringify(JSON.parse(readFileSync(join(trace, 'outcomes', f), 'utf8')).evidence)) : ['none'];
+  read.push(`actual-spend 1e309: exit ${o.code} ${(o.stderr || o.stdout).split('\n')[0]}; stored ${stored.join(', ')}`);
+  // a Brief: route.mjs makes its cash from the all-in bound, finite now; the check refuses an infinite one too
+  const brief = computeDecision(fixReq(), loadPolicy(POLICY_PATH), []).brief;
+  for (const cash of [brief.allowance.cash, Infinity]) {
+    try {
+      validateBrief({ ...brief, allowance: { ...brief.allowance, cash } }, { callsRemaining: 6, repairsAllowed: 1, now: NOW });
+      read.push(`Brief cash ${cash}: valid`);
+    } catch (e) {
+      read.push(`Brief cash ${cash}: ${e.code} ${e.message}`);
+    }
+  }
+  assert.deepEqual(read, [
+    `${leadModel} at 1e309: 2 invalid policy: prices.${leadModel}.output_rate_per_mtok is not a finite number (JSON reads a number past a double's range, such as 1e309, as Infinity)`,
+    `${OPUS.model} at 1e309: 2 invalid policy: prices.${OPUS.model}.output_rate_per_mtok is not a finite number (JSON reads a number past a double's range, such as 1e309, as Infinity)`,
+    `${OPUS.model} at 1e305: cc-opus-high gate 4: the all-in bound for ${OPUS.model} is not a finite number (work Infinity, review 10.45, overhead 1): it cannot be bounded (no silent infinity)`,
+    'actual-spend 1e309: exit 2 route.mjs: invalid Outcome (spec-v2 §10.3): evidence.actual-spend; stored none',
+    `Brief cash ${brief.allowance.cash}: valid`,
+    'Brief cash Infinity: 2 refusing to emit an invalid Brief (spec-v2 §10.1, §14): allowance.cash'
+  ]);
+});
