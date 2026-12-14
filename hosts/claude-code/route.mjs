@@ -2204,11 +2204,19 @@ function categoryMap(traceDir) {
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
-    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {} });
-    entry.category = j.request.category;
-    entry.tier = tier;
-    // the tier as the decision declares it, null for none (E1: a reference's tier is checked against a declared one only)
-    entry.latestDeclared = t ?? null;
+    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, latestSeq: -1 });
+    // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
+    // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
+    // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
+    // in an earlier decision's category, and a hand-walked file named to sort after the task's own outranked them)
+    const seq = isInt(j['ledger-seq'], 1) ? j['ledger-seq'] : 0;
+    if (seq >= entry.latestSeq) {
+      entry.latestSeq = seq;
+      entry.category = j.request.category;
+      entry.tier = tier;
+      // the tier as the decision declares it, null for none (E1: a reference's tier is checked against a declared one only)
+      entry.latestDeclared = t ?? null;
+    }
     if (isInt(j['ledger-seq'], 1)) {
       entry.tiers[j['ledger-seq']] = tier;
       entry.declared[j['ledger-seq']] = t ?? null;

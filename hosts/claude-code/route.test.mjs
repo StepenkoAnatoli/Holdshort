@@ -11067,3 +11067,33 @@ test('GPT review of #193, round 41 (R41-1): a ledger record\'s decision-seq or d
     assert.deepEqual(pending, [`pending proposal (not applied): ${want[0]}`], `${bad}: ${pending.join(' | ')}`);
   }
 });
+
+// twelfth break test of #193 (H1): categoryMap took a task's category, tier and declared tier from the decision file whose
+// name sorted last, not from its latest decision: "<task>-10.json" sorts before "<task>-9.json", so a task whose latest
+// decision was its tenth record or later was read in the category of an earlier one (rate counted its outcomes there, and a
+// typed reference was checked against it), and a hand-walked file, which predates every decision route.mjs writes, outranked
+// a later decision whenever its name ("hand-<task>.json") sorted after the task's own
+test('twelfth break test of #193 (H1): a task is read in the category of its latest decision by ledger seq, not of the decision file whose name sorts last', () => {
+  const read = [];
+  for (const reviewAt of [9, 10, 11]) {
+    const trace = tmp();
+    cycle(trace, 'h1', 'fix', 'cc-opus-high', 'verification-failed'); // seqs 1-3
+    for (let s = 4; s < reviewAt; s++) run(req({ taskId: 'h1', category: 'fix' }), { traceDir: trace });
+    run(req({ taskId: 'h1', category: 'review' }), { traceDir: trace });
+    const last = readLedger(trace).filter((r) => r['task-id'] === 'h1').at(-1);
+    assert.deepEqual([last.seq, last.kind], [reviewAt, 'decision'], 'the review decision is the task\'s latest record');
+    const r = rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    read.push(`seq ${reviewAt}: ${Object.keys(r.stats.stats['cc-opus-high'] ?? {}).join(',')}`);
+  }
+  // a hand-walked decision file has no ledger-seq: it is older than the task's decisions, whatever the task is named
+  // ("aa-h1" sorts before "hand-", so its hand file sorted last; "zz-h1" after)
+  for (const task of ['aa-h1', 'zz-h1']) {
+    const trace = tmp();
+    cycle(trace, task, 'fix', 'cc-opus-high', 'verification-failed');
+    writeFileSync(join(trace, 'decisions', `hand-${task}.json`), `${JSON.stringify({ request: { taskId: task, category: 'review' }, decision: { route: 'delegate' }, note: 'hand-walked' }, null, 1)}\n`);
+    const r = rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    read.push(`${task}: ${Object.keys(r.stats.stats['cc-opus-high'] ?? {}).join(',')}`);
+  }
+  // the latest decision: review at seqs 9, 10 and 11; fix, the decision at seq 1, over either hand-walked file
+  assert.deepEqual(read, ['seq 9: review', 'seq 10: review', 'seq 11: review', 'aa-h1: fix', 'zz-h1: fix']);
+});
