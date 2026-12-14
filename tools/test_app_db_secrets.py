@@ -380,8 +380,15 @@ class AppDbSecrets(unittest.TestCase):
             make_app(tree / "sub" / "app", {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
             (tree / "app").write_text("the name without the link\n", encoding="utf-8")
             hit = committed(tree, str(Path("link") / ".." / "app"))
-            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
-            self.assertIn("anthropic-key", hit.stdout)
+            if sys.platform == "win32":
+                # Windows takes `..` by name before any lookup (GetFullPathNameW; user_checkout.locate(), Windows
+                # mode): `link/../app` is `app` whatever `link` is, the file the commit holds there (the Windows CI
+                # job, 27d563d).
+                self.assertEqual(hit.returncode, 2, hit.stdout + hit.stderr)
+                self.assertIn("which in the commit is a file, not a directory", hit.stdout + hit.stderr)
+            else:
+                self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+                self.assertIn("anthropic-key", hit.stdout)
 
     def test_a14_a_default_app_root_that_is_there_but_no_directory_is_refused(self):
         """GPT review of 21880ae, F5: the default <home>/.config/freebuff-desktop that is a file, a link that leads

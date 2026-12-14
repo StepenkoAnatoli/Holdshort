@@ -950,6 +950,13 @@ class HomeChecks(unittest.TestCase):
         (tree / f"{_REL}app").write_text("a file at the name taken without the link\n", encoding="utf-8")
         (self.user / "sub" / f"{_REL}app").mkdir()
         committed, user, out = self.runs("app_db_secrets", env, tree)
+        if sys.platform == "win32":
+            # Windows takes `..` by name before any lookup (GetFullPathNameW; user_checkout.locate(), Windows mode):
+            # `link/../app` is `app` whatever `link` is, the file the commit holds there (the Windows CI job, 0941e90).
+            # No link is followed to reach a name, so the cases below have nothing to show there.
+            self.assertEqual((committed, user), (2, 0), out)
+            self.assertIn("which in the commit is a file, not a directory", out)
+            return
         self.assertEqual((committed, user), (1, 0), out)
         self.assertIn(str(tree / "sub" / f"{_REL}app"), out)
         for n, (label, make) in enumerate((
@@ -976,8 +983,14 @@ class HomeChecks(unittest.TestCase):
         tree = self.tree("enotdir")
         (tree / f"{_REL}a").mkdir()
         committed, user, out = self.runs("credential_hygiene", env, tree)
-        self.assertEqual((committed, user), (2, 0), out)
-        self.assertIn("the commit leads", out)
+        if sys.platform == "win32":
+            # Windows takes `..` by name before any lookup (GetFullPathNameW): `a/../gh` is `gh` whatever `a` is, so the
+            # two places are one, and the run on the user's checkout judges it (the Windows CI job, 0941e90).
+            self.assertEqual((committed, user), (0, 2), out)
+            self.assertIn("unrecognized hosts.yml structure", out)
+        else:
+            self.assertEqual((committed, user), (2, 0), out)
+            self.assertIn("the commit leads", out)
         # `a` a directory in the working tree too: the same place, judged by the run on the user's checkout
         (self.user / f"{_REL}a").unlink()
         (self.user / f"{_REL}a").mkdir()
