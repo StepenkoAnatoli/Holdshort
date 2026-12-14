@@ -255,8 +255,10 @@ jobs:
   # checks of its gate model there how Windows and Git for Windows take a path (GPT review of 7133cc0, R20-F1 and
   # F2). This job checks each model against Windows and Git for Windows themselves: GIT_CONFIG_SYSTEM normalized as
   # Git for Windows normalizes it (C39, C40), and a store name taken alike by the machine's walk and the commit's
-  # (A22). The last two steps run the hook's suites whole and the full gate, to report what else fails on Windows;
-  # they are not yet required to pass (continue-on-error). Not a required context.
+  # (A22). The hook's suites, run whole, must pass here (since 774dbbc); among them A24, A25 and C43 make natively
+  # what other platforms inject or simulate (a verbatim or device path, a junction: GPT review of 0298984, R21-F1
+  # and F2). The last step runs the full gate and is reported, not yet required (continue-on-error): it stops at
+  # test_calibration_kit (see the step). Not a required context.
   pre-commit-hook-windows:
     name: pre-commit-hook-windows
     runs-on: windows-latest
