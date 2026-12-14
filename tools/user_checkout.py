@@ -504,16 +504,48 @@ def elsewhere(where: Path, loc: Location, checkout: Path) -> str:
             "or the working tree as the commit has it")
 
 
+def unresolved(path: str | os.PathLike, e: OSError) -> OSError | None:
+    """None where the failed lookup `e` of `path` means that nothing is there: `e` is ENOENT or ENOTDIR (_MISSING),
+    and the nearest directory above `path` whose own lookup does not fail so is there. Else the error that leaves it
+    unknown whether something is there: `e`, or the failure of that directory's lookup (a loop, no permission).
+    Windows reports a lookup that meets a link loop above the last component as nothing there, where POSIX reports
+    ELOOP: on Windows a legacy custody folder below a loop read as no folder (the Windows CI job on 4e857cb, C32),
+    while a loop at the last component Windows reports as an error too (C30 passed there). A "nothing there" is
+    taken only where what is above it can be looked up, so a path reads the same on every platform."""
+    if e.errno not in _MISSING:
+        return e
+    above = os.fspath(path)
+    while True:
+        parent = os.path.dirname(above) or os.curdir
+        if parent == above:
+            return None
+        try:
+            os.stat(parent)
+            return None
+        except OSError as up:
+            if up.errno not in _MISSING:
+                return up
+        above = parent
+
+
+def why_unknown(e: OSError, why: OSError) -> str:
+    """The failure `why` that leaves a lookup that failed with `e` unknown, for a message: where it is a directory
+    above's, which one."""
+    return f"{why.strerror or why}" + (f" at {why.filename}" if why is not e and why.filename else "")
+
+
 def what_is_at(path: str | os.PathLike) -> str:
     """What a lookup of `path` on the machine finds, links followed: "dir" or "file"; "missing" where nothing is
     there (ENOENT, or ENOTDIR: something on the way is not a directory, as git, gh and the OS take it); else what
     is there that is neither, for a message ("a link that leads nowhere", "not readable (...)", "neither a file
-    nor a directory"). What is there and cannot be read is never "missing"."""
+    nor a directory"). What is there and cannot be read is never "missing", nor what is below a directory that cannot
+    be looked up (unresolved())."""
     try:
         st = os.stat(path)
     except OSError as e:
-        if e.errno not in _MISSING:
-            return f"not readable ({e.strerror or e})"
+        why = unresolved(path, e)
+        if why is not None:
+            return f"not readable ({why_unknown(e, why)})"
         try:
             return "a link that leads nowhere" if stat.S_ISLNK(os.lstat(path).st_mode) else "missing"
         except OSError as e2:

@@ -902,17 +902,19 @@ def surface_locations(env: dict | None = None) -> dict[str, Path | None]:
 def refuse_legacy_secrets_dir(home: Path | None) -> None:
     """Fail closed while <home>/.secrets/smart-router exists (ADR-0003), or whether it exists cannot be told (its
     lookup fails otherwise than with nothing there: a loop, no permission; os.path.lexists() took that for no
-    folder). Nothing in it is read."""
+    folder). Nothing there is taken only where what is above it can be looked up (user_checkout.unresolved()):
+    Windows reports a folder below a link loop as nothing there. Nothing in it is read."""
     if home is None:
         return
     legacy = home / LEGACY_SECRETS_DIR_NAME
     try:
         os.lstat(legacy)            # in any form: a link to it, even one that leads nowhere, is the old name
     except OSError as e:
-        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+        why = user_checkout.unresolved(legacy, e)
+        if why is None:
             return
         raise FailClosed(f"whether the legacy custody folder {legacy} is there cannot be told "
-                         f"({e.strerror or e})") from e
+                         f"({user_checkout.why_unknown(e, why)})") from e
     else:
         raise FailClosed(f"legacy custody folder {legacy} is present; rename it to "
                          f"{home / SECRETS_DIR_NAME}, or move its files into that folder if it "

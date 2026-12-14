@@ -1106,7 +1106,8 @@ class CredentialHygiene(unittest.TestCase):
         so the machine's .secrets/holdshort as a loop read as "no secrets dir", and any key files were never
         listed. It fails closed now; not there, or a link that leads nowhere, is still clean. On every platform:
         Windows has links, loops among them, and the test was skipped there whole, the absent and dangling cases
-        with the loop, on an assumption no run had checked (GPT review of 0298984, R21-F3)."""
+        with the loop, on an assumption no run had checked (GPT review of 0298984, R21-F3). A secrets dir below a
+        loop too, which Windows reports as nothing there (the Windows CI job on 4e857cb, C32's class)."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1118,9 +1119,11 @@ class CredentialHygiene(unittest.TestCase):
                                       timeout=120, env=env)
 
             os.symlink("loop", tmp / "loop")
-            looped = run(tmp / "loop")
-            self.assertEqual(looped.returncode, 2, looped.stdout + looped.stderr)
-            self.assertIn("cannot be looked up", looped.stderr)
+            for below in (tmp / "loop", tmp / "loop" / "holdshort"):   # Windows: below a loop is "not there"
+                with self.subTest(secrets=str(below.relative_to(tmp))):
+                    looped = run(below)
+                    self.assertEqual(looped.returncode, 2, looped.stdout + looped.stderr)
+                    self.assertIn("cannot be looked up", looped.stderr)
             os.symlink("nowhere", tmp / "dangling")
             for gone in (tmp / "absent", tmp / "dangling"):
                 with self.subTest(secrets=gone.name):
@@ -1341,7 +1344,8 @@ class CredentialHygiene(unittest.TestCase):
         lookup fails, so a legacy custody folder behind a link loop read as no folder, and with --secrets-dir
         elsewhere nothing else looked at the home's .secrets. It fails closed now; nothing there is still clean.
         On every platform: it was skipped on Windows on an assumption no run had checked (GPT review of 0298984,
-        R21-F3)."""
+        R21-F3), and there it failed (the Windows CI job on 4e857cb): Windows reports a folder below a loop as
+        nothing there, so nothing there is now taken only where what is above it can be looked up."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1350,7 +1354,22 @@ class CredentialHygiene(unittest.TestCase):
             looped = run_cli(tmp, env, "--secrets-dir", str(elsewhere))
             self.assertEqual(looped.returncode, 2, looped.stdout + looped.stderr)
             self.assertIn("whether the legacy custody folder", looped.stderr)
+            # the Windows CI job on 4e857cb: Windows reports the folder below the loop as nothing there (ENOENT),
+            # where POSIX reports ELOOP, and the check read no folder; here with os.lstat() answering as Windows does
+            legacy = tmp / "userhome" / ".secrets" / "smart-router"
+            real_lstat = os.lstat
+
+            def windows(path, *args, **kwargs):
+                if Path(os.fspath(path)) == legacy:
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(path))
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(os, "lstat", windows), self.assertRaises(cch.FailClosed) as told:
+                cch.refuse_legacy_secrets_dir(tmp / "userhome")
+            self.assertIn("whether the legacy custody folder", str(told.exception))
             (tmp / "userhome" / ".secrets").unlink()
+            with mock.patch.object(os, "lstat", windows):
+                cch.refuse_legacy_secrets_dir(tmp / "userhome")        # nothing above it fails: no folder
             clean = run_cli(tmp, env, "--secrets-dir", str(elsewhere))
             self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 

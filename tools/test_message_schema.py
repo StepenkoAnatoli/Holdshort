@@ -24,6 +24,9 @@ Invariants:
   T12. (GPT review of 7133cc0, section 4: SQLite URI drive-letter and UNC handling) on Windows a store
       named by a drive letter, by the `\\\\?\\` prefix and by a UNC path is the store inspected, and
       nothing is made beside it.
+  T13. (the Windows CI job on 4e857cb, C32's class) a store below a link loop fails the guard: it
+      is not "nothing at the name", which Windows reports for a name below a loop (ENOENT), where
+      POSIX reports the loop. Natively, and with os.lstat() answering as Windows does.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -35,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -216,6 +220,27 @@ class MessageSchema(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(f"{nowhere}: a link that leads nowhere, so not read", r.stdout)
                 self.assertFalse(os.path.lexists(Path(td) / "elsewhere.db"), "nothing is made where it leads")
+
+    def test_t13_a_store_below_a_link_loop_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            loop = Path(td).resolve() / "loop"
+            os.symlink("loop", loop)
+            store = loop / "messages.db"
+            r = self._guard(store)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(f"{store}: cannot be looked up", r.stdout)
+            real_lstat = os.lstat
+
+            def windows(path, *args, **kwargs):
+                if Path(os.fspath(path)) == store:
+                    raise FileNotFoundError(2, "The system cannot find the file specified", os.fspath(path))
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(os, "lstat", windows):
+                found = guard.check_store(store)
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith(f"{store}: cannot be looked up"), found)
+                self.assertEqual(guard.check_store(Path(td).resolve() / "absent" / "messages.db"), [])
 
     def test_t11_the_guard_makes_nothing_beside_a_store(self):
         # GPT review of 7133cc0, R20-F4: mode=ro does not keep SQLite from writing beside a WAL store; it made

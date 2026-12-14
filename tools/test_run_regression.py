@@ -1476,6 +1476,41 @@ class Locate(unittest.TestCase):
         # an assumption no run had checked (GPT review of 0298984, R21-F3)
         self.assertTrue(self.uc.what_is_at(self.user / "loop").startswith("not readable ("))
 
+    def test_nothing_below_a_directory_that_cannot_be_looked_up_is_unknown(self):
+        """The Windows CI job on 4e857cb (C32): Windows reports a lookup that meets a link loop above the last
+        component as nothing there (ENOENT or ENOTDIR), where POSIX reports ELOOP, so what_is_at() and the checks
+        read what is below a loop as missing on Windows alone. A failed lookup is nothing there only where the
+        nearest directory above whose own lookup does not fail so is there (unresolved()). Natively on every
+        platform, with the failure as Windows gives it handed in; and what_is_at() with os.stat() and os.lstat()
+        answering as Windows does below the loop."""
+        os.symlink("loop", self.user / "loop")
+        (self.user / "f").write_text("f\n", encoding="utf-8")
+        os.symlink("nowhere", self.user / "dangling")
+        gone = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+        below = self.user / "loop" / "x"
+        self.assertIsNotNone(self.uc.unresolved(below, gone), "below a loop: unknown")
+        self.assertIsNotNone(self.uc.unresolved(self.user / "loop" / "y" / "x", gone), "further below: unknown")
+        for there in (self.user / "absent" / "x", self.user / "absent" / "y" / "x", self.user / "dangling" / "x",
+                      self.user / "x"):
+            with self.subTest(nothing=str(there)):
+                self.assertIsNone(self.uc.unresolved(there, gone))
+        self.assertIsNone(self.uc.unresolved(self.user / "f" / "x", NotADirectoryError(errno.ENOTDIR, "x")))
+        denied = PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        self.assertIs(self.uc.unresolved(self.user / "x", denied), denied, "another failure is its own answer")
+        self.assertTrue(self.uc.what_is_at(below).startswith("not readable ("), self.uc.what_is_at(below))
+        real_stat, real_lstat = os.stat, os.lstat
+
+        def windows(real):
+            def look(path, *args, **kwargs):
+                if Path(os.fspath(path)).is_relative_to(self.user / "loop") and Path(os.fspath(path)) != self.user / "loop":
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(path))
+                return real(path, *args, **kwargs)
+            return look
+
+        with mock.patch.object(os, "stat", windows(real_stat)), mock.patch.object(os, "lstat", windows(real_lstat)):
+            self.assertTrue(self.uc.what_is_at(below).startswith("not readable ("), self.uc.what_is_at(below))
+            self.assertEqual(self.uc.what_is_at(self.user / "absent" / "x"), "missing")
+
     def test_windows_paths_are_made_absolute_and_normal_by_name(self):
         """GPT review of 7133cc0, R20-F2: windows_full() takes a path as Windows takes it before the lookup, or refuses
         a form whose lookup is not modeled. Pure (ntpath), so it is checked on every platform."""

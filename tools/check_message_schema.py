@@ -29,6 +29,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import message_store as ms
+import user_checkout
 
 DEFAULT_STORE = REPO / ".local" / "messages.db"
 
@@ -43,13 +44,16 @@ def check_store(path: Path) -> list[str]:
     findings: list[str] = []
     # Clean only where nothing is at the name. Path.exists() follows a link, so a link that leads
     # nowhere read as no store (GPT review of 7133cc0, R20-F3), though a writer opening the store by
-    # its name follows the link and makes the store where it leads.
+    # its name follows the link and makes the store where it leads. Nothing is at the name only where
+    # what is above it can be looked up (user_checkout.unresolved()): Windows reports a name below a
+    # link loop as nothing there, where POSIX reports the loop.
     try:
         os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return findings
     except OSError as e:
-        return [f"{path}: cannot be looked up ({e})"]
+        why = user_checkout.unresolved(path, e)
+        if why is None:
+            return findings
+        return [f"{path}: cannot be looked up ({why})"]
     # SQLite opens a store by its name and waits on a FIFO that has no writer, which hung the guard and
     # the gate (break test of d8f143e): anything but a regular file fails here, unread. A FIFO put at
     # the name between this look and SQLite's open still waits, as SQLite opens it by name.
