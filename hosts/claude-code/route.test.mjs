@@ -10868,3 +10868,50 @@ test('eleventh break test of #193 (H1c): an outcome whose task was last decided 
     assert.equal(d3.code, 0, `${cat}: a later decide on the trace: ${d3.stderr}`);
   }
 });
+
+// GPT review of #193, round 40 (R40-1): calibrationEvidence kept its counts in plain objects keyed by the policy's profile
+// ids and categories, which a policy may name anything. A category named like a member of Object.prototype, which no
+// observation names, found the inherited member in the report's loop (exit 1, ".join is not a function"); a profile of
+// such a name counted its grades on the inherited member (exit 1). Through the CLI, so a run of the old code changes no
+// object of this process
+test('GPT review of #193, round 40 (R40-1): a policy category or profile named like an Object.prototype member is its own entry of the calibration evidence, and rate reads the calibration runs', () => {
+  const hp2 = JSON.parse(readFileSync(HP2_POLICY_PATH, 'utf8'));
+  const calTrace = () => {
+    const t = tmp();
+    mkdirSync(join(t, 'calibration-1'));
+    writeFileSync(join(t, 'calibration-1', 'observations.json'), JSON.stringify(CAL1, null, 1));
+    return t;
+  };
+  // a changed copy of host-policy-2, where its frozen copy is (policyJson, archivedPath)
+  const policyFile = (p) => {
+    const f = archivedPath(tmp());
+    writeFileSync(f, policyJson(p));
+    return f;
+  };
+  const rated = (policy, where) => {
+    const t = calTrace();
+    const r = cli(['rate', '--trace', t, '--now', NOW, '--policy', policy]);
+    assert.equal(r.code, 0, `${where}: ${r.stderr}`);
+    return {
+      lines: r.stdout.split('\n').filter((l) => l.startsWith('CALIBRATION ')),
+      cal: JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).calibration
+    };
+  };
+  // the control: calibration-1 under host-policy-2 as it is
+  const base = rated(HP2_POLICY_PATH, 'control');
+  assert.ok(base.lines.includes('CALIBRATION cc-haiku-low fix: 1 pass, 0 partial, 0 fail (calibration-1)'), base.lines.join('\n'));
+  for (const name of ['constructor', 'toString', '__proto__']) {
+    // A: a category of that name (fix's definition), which no observation names: the evidence is the control's
+    const a = rated(policyFile({ ...hp2, categories: { ...hp2.categories, [name]: hp2.categories.fix } }), `category ${name}`);
+    assert.deepEqual(a.cal, base.cal, `category ${name}`);
+    assert.deepEqual(a.lines, base.lines, `category ${name}`);
+    // B: cc-haiku-low renamed to that name: the haiku-low observation counts under it, an own key
+    const b = rated(policyFile({ ...hp2, profiles: hp2.profiles.map((p) => (p.id === 'cc-haiku-low' ? { ...p, id: name } : p)) }), `profile ${name}`);
+    assert.ok(Object.hasOwn(b.cal.profiles, name), `profile ${name}: ${Object.keys(b.cal.profiles).join(', ')}`);
+    assert.ok(!Object.hasOwn(b.cal.profiles, 'cc-haiku-low'), `profile ${name}`);
+    assert.deepEqual(b.cal.profiles[name], base.cal.profiles['cc-haiku-low'], `profile ${name}`);
+    assert.deepEqual(b.lines.filter((l) => l.startsWith(`CALIBRATION ${name} `)),
+      base.lines.filter((l) => l.startsWith('CALIBRATION cc-haiku-low ')).map((l) => l.replace('cc-haiku-low', name)), `profile ${name}`);
+  }
+});
+

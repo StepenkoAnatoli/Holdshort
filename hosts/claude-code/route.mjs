@@ -2243,6 +2243,12 @@ function ownEntry(map, key, make) {
   return map[key];
 }
 
+// the own member of a map whose keys are names (a policy's category or profile id), or undefined: `map[key]` finds the
+// inherited member for a name like one of Object.prototype's (GPT review of #193, round 40)
+function ownValue(map, key) {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 // under an enforced policy the streams are per (profile, category, tier) (D7, proposal 2.3-2.4): stats keys and proposals
 // read '<category>@T<k>'; a profile is qualified at tier k when it holds the category at k or above. Untiered: per
 // (profile, category), as before
@@ -3140,9 +3146,12 @@ function calibrationEvidence(policy, traceDir) {
         if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${task.name} tier ${JSON.stringify(t)} is not T1, T2 or T3; refusing to rate (${path})`);
         const cat = taskCategory(policy, task, o, { run, key, path });
         const k = t === undefined || t === 'T1' ? cat : `${cat}@${t}`;
-        const c = ((profiles[label] ??= {})[k] ??= { pass: 0, partial: 0, fail: 0, ungraded: 0 });
+        // the policy names the profile and the category, and may name them like members of Object.prototype: each is an
+        // entry of its own (GPT review of #193, round 40: R40-1; before, a profile so named counted its grades on the
+        // inherited member, and a category so named that no observation reached found it below, exit 1)
+        const c = ownEntry(ownEntry(profiles, label, () => ({})), k, () => ({ pass: 0, partial: 0, fail: 0, ungraded: 0 }));
         c[g] += 1;
-        const r = ((seen[label] ??= {})[k] ??= []);
+        const r = ownEntry(ownEntry(seen, label, () => ({})), k, () => []);
         if (!r.includes(run)) r.push(run);
       }
     }
@@ -3155,7 +3164,7 @@ function calibrationEvidence(policy, traceDir) {
     for (const cat of order) {
       for (const suffix of CALIBRATION_SUFFIXES) {
         const k = `${cat}${suffix}`;
-        const c = profiles[label][k];
+        const c = ownValue(profiles[label], k);
         if (!c) continue;
         lines.push(`CALIBRATION ${label} ${k}: ${c.pass} pass, ${c.partial} partial, ${c.fail} fail${c.ungraded ? `, ${c.ungraded} ungraded` : ''} (${seen[label][k].join(', ')})`);
       }
