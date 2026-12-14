@@ -7467,7 +7467,10 @@ class GroupIdReuse(unittest.TestCase):
         - its parent lost during its wait (getppid() names another process after the pin): the SIGKILL still goes to
           the parent it pinned, never to the one getppid() names then;
         - the open refused (EPERM), the send refused (EPERM), and a Python without pidfd_open: nothing reaches any pid
-          but its own children, and its record says why ("none: ...")."""
+          but its own children, and its record says why ("none: ...").
+        The rows that do not stand in for the open make the real one, of the stand-in parent: where it is refused here,
+        as a sandbox may refuse it, that row is an unmet prerequisite (skipped, or failed with
+        HOLDSHORT_REQUIRE_SECCOMP=1), once no number and nothing through a pidfd is shown signalled."""
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call the command's pin needs")
         recorder = r"""
@@ -7564,7 +7567,14 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
                 numbers = [e for e in signals if e["call"] in ("kill", "killpg") and not e["own_child"]]
                 self.assertEqual(numbers, [], f"the command signalled a pid number but its own children's: {signals}")
                 sends = [e for e in signals if e["call"] == "pidfd_send_signal" and not e["own_child"]]
-                self.assertEqual(json.loads((d / "command-kill").read_text()), said, signals)
+                kill = json.loads((d / "command-kill").read_text())
+                if (row not in ("open refused", "no pidfd_open")
+                        and kill.startswith("none: os.pidfd_open of its parent refused (")):  # the real open, refused
+                    # here as a sandbox may refuse it, where this row did not: its unmet prerequisite, once the command
+                    # is shown to have signalled no number (above) and nothing through a pidfd
+                    self.assertEqual(sends, [], signals)
+                    self.pidfds_unusable(f"the command's pidfd_open of its parent was refused here: {kill}")
+                self.assertEqual(kill, said, signals)
                 expected = ([] if said.startswith("none: ") and row != "send refused" else
                             [{"call": "pidfd_send_signal", "pid": parent.pid, "sig": int(signal.SIGKILL),
                               "own_child": False}])
