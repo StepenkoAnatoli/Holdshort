@@ -6160,9 +6160,10 @@ class Matcher(unittest.TestCase):
         launch = dict(w["launch"], argv=[PY, copy], script=copy)
         main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=edited, t=3)
         write = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
-                 "resolved": copy, "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, "t": 1}
+                 "resolved": copy, "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, "t": 1,
+                 "write": "w1"}
         left = {"event": "written", "resolved": copy, "sha": sha[edited], "pid": 100, "proc": "p", "case": case,
-                "t": 1.5}
+                "t": 1.5, "write": "w1"}
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
             (Path(td) / "hosts" / "grok" / "brief_route.py").write_text("CHANGED = 2\n", encoding="utf-8")
@@ -6175,9 +6176,42 @@ class Matcher(unittest.TestCase):
             row = "tools.fx.T.test_a @{\"params\":[\"dict\",[[[\"str\",\"k\"],[\"int\",\"2\"]]]]}"
             self.assertTrue(flagged(dict(write, case=row), dict(left, case=row)))  # another row's edit
             self.assertTrue(flagged(dict(write, t=4), dict(left, t=4.5)))  # an edit after the child ran
-            self.assertTrue(flagged(write, left, dict(write, t=2), dict(left, sha=sha[other], t=2.5)))  # then other
+            self.assertTrue(flagged(write, left, dict(write, t=2, write="w2"),
+                                    dict(left, sha=sha[other], t=2.5, write="w2")))  # then other content
             self.assertFalse(flagged(ran=dict(main, text="ORIGINAL = 1\n")))  # untouched: its pre-run bytes
             self.assertTrue(flagged(ran=dict(main, text="CHANGED = 2\n")))  # the file as it stands now: no copy
+
+    def test_r39_f3_a_copys_bytes_are_its_own_writes_completion(self):
+        """GPT on c53d5cc, F3: overlapping writers of one copy. Row B opens it (t=10); row A opens it at its pinned
+        copy-edit line (t=20); B's write completes with X (t=21); A's child runs X (t=22), before A's own write
+        completed (t=23). The digest is B's, not A's write's: flagged. Also flagged: A's token from another
+        process. Control: A's own write completed with X before its child ran."""
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+        x = "EDITED_BY_B = 1\n"
+        sha = hashlib.sha256(x.encode()).hexdigest()
+        a = w["launch"]["case"]
+        b = "tools.fx.T.test_a @{\"params\":[\"dict\",[[[\"str\",\"k\"],[\"int\",\"2\"]]]]}"
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=x, t=22)
+        opened = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None}
+        b_open = dict(opened, case=b, t=10, write="wb")
+        a_open = dict(opened, case=a, t=20, write="wa")
+        done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p"}
+        b_done = dict(done, case=b, t=21, write="wb")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
+
+            def flagged(*records):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                return any(copy in p for p in got)
+            self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=23, write="wa")))  # B's digest
+            self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa", proc="q")))
+            self.assertFalse(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa")))  # control
 
     def test_gpt_r36_f3_a_carrier_is_the_file_its_test_wrote(self):
         preds, w = world()

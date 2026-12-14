@@ -3994,7 +3994,8 @@ def _marks_for(filename: str):
 
 
 _ENTRY: dict[int, list] = {}  # a running frame of a host suite: the paths and commands it was called with
-_WRITTEN: dict[int, set] = {}  # a frame that opened .py files for writing: their digests, taken once its line is done
+_WRITTEN: dict[int, set] = {}  # a frame that opened .py files for writing: (path, the write's token) for each; their
+# digests are taken once its line is done, under that write's token (GPT on c53d5cc, F3)
 
 
 def _entry_values(frame) -> list:
@@ -4020,8 +4021,9 @@ def _entry_values(frame) -> list:
 def _tracer(out=None):
     def local(frame, event, arg):
         if _WRITTEN and id(frame) in _WRITTEN and event in ("line", "return") and _AUDIT:
-            for path in sorted(_WRITTEN.pop(id(frame))):  # the statement that wrote them is done: what they hold
-                _audit_record({"event": "written", "resolved": path, "sha": _file_sha(path)})  # (GPT on f8771df, F3)
+            for path, token in sorted(_WRITTEN.pop(id(frame))):  # the statement that wrote them is done: what they
+                _audit_record({"event": "written", "resolved": path, "write": token,  # hold, as that write's
+                               "sha": _file_sha(path)})  # completion (GPT on f8771df, F3; on c53d5cc, F3)
         if event == "return":
             _ENTRY.pop(id(frame), None)
         if event == "line":
@@ -4312,8 +4314,9 @@ def _audit_event(event, args):
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
-                if rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3)
-                    _WRITTEN.setdefault(id(at_frame), set()).add(rec["resolved"])
+                if rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
+                    rec["write"] = os.urandom(6).hex()  # bound to this write: its token (GPT on c53d5cc, F3)
+                    _WRITTEN.setdefault(id(at_frame), set()).add((rec["resolved"], rec["write"]))
             if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
                 rec["source"] = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else None
         elif kind == "launch":
@@ -4659,7 +4662,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     kids: dict[int, list] = {}  # a parent's pid: its children's handshakes
     starts: dict[int, set] = {}  # a parent's pid: the pids of its children that began installing the hook
     exits: dict[tuple, dict] = {}  # (the reaping process's token, the launch's token): its exit status (F1)
-    written: dict[str, list] = {}  # a resolved .py destination: its digests once each statement writing it was done
+    written: dict[tuple, dict] = {}  # (process token, write token): that write's digest once its statement was done
 
     def head_shas() -> dict:  # the repository's .py files as they were before the run (prove()), else read now
         if head is None and not shas:
@@ -4680,8 +4683,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             kids.setdefault(r.get("ppid"), []).append(r)
         elif ev == "exit":  # a launch's end, by its token (GPT on c53d5cc, F1)
             exits[(r.get("proc"), r.get("spawn"))] = r
-        elif ev == "written":
-            written.setdefault(r.get("resolved"), []).append(r)
+        elif ev == "written":  # one write's completion, by its process and its token (GPT on c53d5cc, F3)
+            written.setdefault((r.get("proc"), r.get("write")), r)
         elif ev == "starting":  # began installing the hook; a handshake follows unless it stopped before its code
             starts.setdefault(r.get("ppid"), set()).add(r["pid"])
         elif ev == "cpython.run_module":
@@ -4749,8 +4752,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         path of at least two parts, and its text is that file's bytes as they were before the traced run (its pre-run
         digest, never the file as it stands now), or the bytes of an edited copy: the last write of that very path
         before the child ran (as carriers()) is the child's own case's (its full case key), at a pinned
-        PRODUCTION_COPY_WRITES line, and the child ran exactly what that write left (the digest the hook took once
-        its statement was done). A name alone is no copy (GPT on eeed58f, F3; on f8771df, F3)."""
+        PRODUCTION_COPY_WRITES line, and the child ran exactly what that write left: the digest the hook took once
+        that write's statement was done, recorded under that write's own token by its own process, before the
+        child's main (a digest of another writer, or one taken after the child ran, is none). A name alone is no
+        copy (GPT on eeed58f, F3; on f8771df, F3; on c53d5cc, F3)."""
         if not path.endswith(".py") or text is None:
             return False
         ran = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -4770,8 +4775,9 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if w.get("case") != r.get("case") or isinstance(where, str) or not any(
                     predicted(rel2, line, "copy-edit") for rel2, line in where):
                 continue
-            left = [d for d in written.get(os.path.realpath(path), []) if w["t"] <= d.get("t", -1) < r["t"]]
-            if left and min(left, key=lambda d: d["t"]).get("sha") == ran:
+            done = written.get((w.get("proc"), w.get("write"))) if w.get("write") else None  # that write's own
+            if (done is not None and done.get("resolved") == os.path.realpath(path)  # completion, never another
+                    and w["t"] <= done.get("t", -1) < r["t"] and done.get("sha") == ran):  # writer's digest
                 return True
         return False
 
