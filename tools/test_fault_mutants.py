@@ -3580,6 +3580,24 @@ for f in [Path(p) for p in sys.argv[1:]]:
         child = Path("child.py")
         child.write_text(self.CHILD)
         annotated(None)
+        subprocess.run([sys.executable, str(child)])  # EAGER-EXPECT (Holder | None, list[Holder]: evaluated: F8)
+
+    def test_r39_a_class_subscribed_in_an_annotation(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+
+        def inner(x: Indexed[int]) -> None:
+            return None
+        inner(None)
+        subprocess.run([sys.executable, str(child)])  # EAGER-EXPECT (Indexed.__class_getitem__ runs: F8)
+
+    def test_r39_a_class_named_bare_in_an_annotation(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+
+        def inner(x: Indexed) -> None:
+            return None
+        inner(None)
         subprocess.run([sys.executable, str(child)])
 
     def test_r38_an_annotation_that_calls(self):
@@ -3617,6 +3635,12 @@ class Log:  # #187's ServerLog shape: n is this function's own; Python never rea
 class Holder:  # reaches the pinned unnamed write
     def holder_write(self):
         self.test.record()
+
+
+class Indexed:  # Indexed[int] calls __class_getitem__ where it is evaluated (GPT on c53d5cc, F8)
+    def __class_getitem__(cls, item):  # EXPECT (a dunder no host suite defines: refused on its own)
+        RECORDER()
+        return cls
 
 
 def reads_n():
@@ -4154,6 +4178,30 @@ class T(unittest.TestCase):
                 if fault:
                     got.append(1)  # act fx/row write -> pass
                 self.assertEqual(len(got), 1 if fault else 0)
+'''
+
+
+ANNOTATION_READERS = '''from __future__ import annotations
+
+import inspect  # EXPECT
+import typing  # EXPECT
+import annotationlib  # EXPECT
+import unittest
+
+
+def helper(x: int) -> int:
+    return x
+
+
+class T(unittest.TestCase):
+    def test_reads(self):
+        typing.get_type_hints(helper)  # EXPECT
+        inspect.get_annotations(helper)  # EXPECT
+        annotationlib.get_annotations(helper)  # (its import is refused)
+        self.assertTrue(helper.__annotations__)  # EXPECT
+        self.assertTrue(getattr(helper, "__annotations__"))  # EXPECT
+        self.assertTrue(vars(helper)["__annotations__"])  # EXPECT
+        self.assertTrue(__import__("typing").get_type_hints(helper))  # EXPECT
 '''
 
 
@@ -5657,10 +5705,23 @@ class Inventory(unittest.TestCase):
                 self.addCleanup(tree.close)
                 p = tree.run("--inventory")
                 lines = (tree.dir / "tools" / name).read_text(encoding="utf-8").split("\n")
-                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
+                expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line or "# EAGER-EXPECT" in line
+                            and "postponed" not in label}  # evaluated where they stand, unless postponed (F8)
                 if name == "test_grok_host.py":  # named as the host suite, so its pins apply; their calls are absent
                     expected.add(1)
                 self.assertEqual(sorted(set(problem_lines(p))), sorted(expected), p.stdout)
+
+    def test_r39_f8_no_reader_of_postponed_annotations_is_accepted(self):
+        """GPT on c53d5cc, F8 (the coordinator's direction): with from __future__ import annotations an annotation
+        is inert only because nothing in test code evaluates it: every reader (typing.get_type_hints,
+        inspect.get_annotations, annotationlib, __annotations__ read, fetched or looked up, an import by call) is
+        refused by the import allowlist, the module-name rule or the dunder rule. Already so on c53d5cc: a pin."""
+        tree = Tree({"fx_annotation_readers.py": ANNOTATION_READERS})
+        self.addCleanup(tree.close)
+        p = tree.run("--inventory")
+        lines = ANNOTATION_READERS.split("\n")
+        expected = sorted(n for n, line in enumerate(lines, 1) if "# EXPECT" in line)
+        self.assertEqual(sorted(set(problem_lines(p))), expected, p.stdout)
 
     def test_gpt_r36_f9_a_loop_running_acts_needs_subtest_rows(self):
         tree = Tree({"fx_loops.py": UNROWED_LOOP})

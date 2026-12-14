@@ -3055,7 +3055,8 @@ def _reach(tree: ast.AST, names: Names):
     calling it)."""
     defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     parents = _parents(tree)
-    inert = {id(x) for a in _annotations(tree) if _inert_annotation(a) for x in ast.walk(a)}  # names no code runs
+    postponed = _postponed(tree)  # from __future__ import annotations: none is evaluated where it stands (F8)
+    inert = {id(x) for a in _annotations(tree) if _inert_annotation(a, postponed) for x in ast.walk(a)}
     classes: dict[str, list[ast.ClassDef]] = {}
     for c in ast.walk(tree):
         if isinstance(c, ast.ClassDef):
@@ -3133,15 +3134,27 @@ def _annotations(tree: ast.AST) -> list[ast.AST]:
     return out
 
 
-def _inert_annotation(a: ast.AST) -> bool:
-    """An annotation the inventory accepts (ANNOTATION_SYNTAX: names, attributes, subscripts, constants, tuples of
-    them, X | Y): evaluating it runs no code, so reach does not follow its names (a class named there runs none of its
-    methods: the coordinator on #187's trial merge of f8771df). Any other annotation (a call, a lambda ...) is
-    refused by the inventory, and reach follows it as code all the same, with or without from __future__ import
-    annotations: without it, it runs when the def or assignment runs; with it, when something evaluates it
-    (typing.get_type_hints), which the inventory does not model. More than Python may call, never less."""
-    return all(type(x).__name__ in ANNOTATION_SYNTAX and (not isinstance(x, ast.BinOp) or isinstance(x.op, ast.BitOr))
-               for x in ast.walk(a))
+def _postponed(tree: ast.AST) -> bool:
+    """The module holds from __future__ import annotations: its annotations are kept as strings, evaluated only by
+    something that reads them (typing.get_type_hints, inspect.get_annotations, __annotations__, annotationlib),
+    none of which the inventory accepts (the import allowlist and the dunder rules refuse each: GPT on c53d5cc, F8)."""
+    return any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations"
+                                                                                  for a in n.names)
+               for n in getattr(tree, "body", []))
+
+
+def _inert_annotation(a: ast.AST, postponed: bool) -> bool:
+    """An annotation no code runs for, so reach does not follow its names (the coordinator on #187's trial merge of
+    f8771df): with from __future__ import annotations, any the inventory accepts (ANNOTATION_SYNTAX; no reader of
+    them is accepted); evaluated eagerly (where the def or assignment runs: Python 3.10 to 3.13, the interpreters
+    this runs on), only a bare name, a constant or a tuple of those: a subscript may call __class_getitem__, an
+    attribute a descriptor, X | Y an operator, so they are followed as code (GPT on c53d5cc, F8). Python 3.14
+    evaluates annotations lazily (PEP 649), only when read: following them is more than Python may call there,
+    never less. Any other annotation (a call, a lambda ...) is refused by the inventory and followed all the same."""
+    if not all(type(x).__name__ in ANNOTATION_SYNTAX and (not isinstance(x, ast.BinOp) or isinstance(x.op, ast.BitOr))
+               for x in ast.walk(a)):
+        return False
+    return postponed or all(isinstance(x, (ast.Name, ast.Constant, ast.Tuple, ast.expr_context)) for x in ast.walk(a))
 
 
 def _forwards(call: ast.Call, fn: ast.FunctionDef, target: str, names: Names, parents: dict[int, ast.AST]) -> bool:
