@@ -1005,11 +1005,17 @@ def stat_malformations(text: str) -> dict[str, str]:
     one parse_stat() refuses (GPT's seventieth review, F5), beside the garbage string and the refused read."""
     head, _, rest = text.rpartition(")")
     fields = rest.split()
-    start = [*fields[:19], "x", *fields[20:]]
+    number, name = head.split(" (", 1)
+
+    def changed(index: int, value: str) -> str:
+        return f"{head}) {' '.join([*fields[:index], value, *fields[index + 1:]])}\n"
     return {"truncated after Z": f"{head}) Z",
             "truncated state": f"{head}) ",
-            "nonnumeric start time": f"{head}) {' '.join(start)}\n",
-            "too few fields": f"{head}) {' '.join(fields[:10])}\n"}
+            "unknown state": changed(0, "?"),
+            "nonnumeric start time": changed(19, "x"),
+            "nonnumeric field": changed(11, "x"),  # utime: neither the parent nor the start time
+            "too few fields": f"{head}) {' '.join(fields[:30])}\n",  # the start time there: only the count refuses it
+            "another pid": f"{int(number) + 1} ({name}) {' '.join(fields)}\n"}
 
 
 # the same source for the case program and B3's reaper: these definitions' own text (one parser, not a copy of it)
@@ -3516,8 +3522,8 @@ print(json.dumps(out))
 # deadline also passed). Then it kills its keeper, its parent: through a pidfd of getppid(), signalled only while
 # getppid() still names that parent after the open (it is then the keeper: had the keeper ended, this command would
 # have another parent), so no pid number is signalled; only where its own Python lacks or refuses a pidfd call, by
-# os.kill of the getppid() it read just before, the reason recorded (command-kill). Then it sleeps, as a stuck
-# command would.
+# os.kill of the getppid() it read just before. How it kills is recorded (command-kill) before the kill: production may
+# end this command as soon as its keeper has ended. Then it sleeps, as a stuck command would.
 KEEPER_KILLER = '''import json, os, signal, subprocess, sys, time
 d, deadline = sys.argv[1], time.monotonic() + float(sys.argv[2])
 g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
@@ -3546,6 +3552,7 @@ if all(api.values()):
     else:
         try:
             if os.getppid() == keeper:
+                note('command-kill', 'pidfd')  # before the kill: production may end this command at once after it
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
                 kill = 'pidfd'
             else:
@@ -3556,9 +3563,10 @@ if all(api.values()):
             os.close(fd)
 else:
     kill = 'pid: this Python lacks ' + ' and '.join(name for name, has in api.items() if not has)
+if kill != 'pidfd':
+    note('command-kill', kill)  # before the kill, as above
 if kill.startswith('pid: '):
     os.kill(keeper, signal.SIGKILL)
-note('command-kill', kill)
 time.sleep(60)
 '''
 
@@ -7005,8 +7013,9 @@ class GroupIdReuse(unittest.TestCase):
             record = real(target)
             self.assertEqual(parse_stat(record, sleeper.pid)[1], os.getpid(), record)
             damage = stat_malformations(record)
-            self.assertEqual(sorted(damage), ["nonnumeric start time", "too few fields", "truncated after Z",
-                                              "truncated state"])
+            self.assertEqual(sorted(damage), ["another pid", "nonnumeric field", "nonnumeric start time",
+                                              "too few fields", "truncated after Z", "truncated state",
+                                              "unknown state"])
             stand_ins = [(unreadable.__name__, unreadable, "this test's stand-in"),
                          (malformed.__name__, malformed, "this test's stand-in")]
             for kind, text in damage.items():
@@ -7073,7 +7082,8 @@ class GroupIdReuse(unittest.TestCase):
         prefix = ("unshare", "-rpf", "--mount-proc")  # without --kill-child: the namespace outlives its launcher
         self.need_unshare()
         self.need_namespace(prefix, self.no_pid_namespace)
-        damaged = ("truncated after Z", "truncated state", "nonnumeric start time", "too few fields")  # F5
+        damaged = ("truncated after Z", "truncated state", "unknown state", "nonnumeric start time",  # F5
+                   "nonnumeric field", "too few fields", "another pid")
         for kind, said in (("unreadable", "Permission denied (B4b's stand-in)"), ("malformed", "does not parse"),
                            *((kind, "does not parse") for kind in damaged),
                            ("unreadable from the start", "no child of")):
@@ -7193,6 +7203,10 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertIsNone(r["command_saw"]["seen"], f"the command saw a mark written after its deadline: {r}")
                 with self.assertRaises(AssertionError, msg=r):
                     self.assert_command_saw_the_mark(r)
+                # and a mark naming another process than this command fails it too
+                other = dict(r, command_saw=dict(r["command_saw"], seen=r["child"] + 1))
+                with self.assertRaises(AssertionError, msg=other):
+                    self.assert_command_saw_the_mark(other)
 
     def assert_command_saw_the_mark(self, r: dict) -> None:
         """R9's and R12's end-to-end case: its command (KEEPER_KILLER) saw, before it killed its keeper, the supervisor's
@@ -7417,6 +7431,8 @@ class GroupIdReuse(unittest.TestCase):
                 self.no_pid_namespace(why)
             gone = ended_after_launcher()
             self.assertEqual(gone, set(held), "the namespace's pid 1 or its descendant outlived the killed launcher")
+            # its lifeline says so too: INIT no longer held, its pid 1 ended (the launcher reaped above)
+            self.assertFalse(lifeline.runs(), "the namespace's pid 1, shown ended, still holds its lifeline's INIT")
 
     @unittest.skipUnless(LINUX, "pid namespaces are Linux")
     def test_b2_linux_a_child_that_took_the_reaped_commands_pid_is_reaped(self):
