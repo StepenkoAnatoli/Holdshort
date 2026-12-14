@@ -11120,3 +11120,28 @@ test('twelfth break test of #193 (H3): a lead-direct price that is not a non-neg
     ...['null', '"50"', 'true', '""', '[]', '{}', '-1', '"ABSENT"'].map((v) => `${v}: 2 ${refused}`)
   ]);
 });
+
+// twelfth break test of #193 (H4): a profile is recorded in the ledger by its identity tuple, "(<id>, <harness>, ...)", and
+// read back by the text before the first comma, trimmed. A policy admitted any id, so one with a comma or a leading or
+// trailing space was decided, but its dispatch read back as another id: refused as a host deviation, recorded under
+// --deviation as the id the tuple gave back ("opus" for "opus,x"), and its outcome then refused
+test('twelfth break test of #193 (H4): a profile id its identity tuple cannot carry is refused at load', () => {
+  const read = [];
+  for (const id of ['opus-x', 'opus,x', 'opus-x ', ' opus-x', ' ']) {
+    const path = policyWith((p) => { p.profiles.push({ ...profileOf(p, 'cc-opus-high'), id, effort: 'max' }); });
+    try {
+      loadPolicy(path);
+    } catch (e) {
+      read.push(`${JSON.stringify(id)}: ${e.code} ${e.message}`);
+      continue;
+    }
+    const trace = tmp();
+    const d = decide(req({ taskId: 'h4', category: 'fix', candidates: [id] }), { traceDir: trace, policyPath: path });
+    dispatch('h4', id, { projectStop: CLEAR, traceDir: trace, policyPath: path, now: NOW });
+    recordOutcome(outcome({ 'task-id': 'h4', outcome: 'accepted', 'owner-profile': id, 'original-brief-fingerprint': d.briefFingerprint }), { traceDir: trace, policyPath: path, now: NOW });
+    const ids = readLedger(trace).map((r) => `${r.kind} ${JSON.stringify(/^\(([^,]+),/.exec(r.profile)?.[1]?.trim())}`);
+    read.push(`${JSON.stringify(id)}: ${d.decision.route}; ${ids.join('; ')}`);
+  }
+  const refused = (id) => `${JSON.stringify(id)}: 2 invalid policy: profile id ${JSON.stringify(id)} cannot be read back from its identity tuple (an id holds no comma and no leading or trailing space)`;
+  assert.deepEqual(read, ['"opus-x": delegate; decision "opus-x"; dispatch "opus-x"; outcome "opus-x"', refused('opus,x'), refused('opus-x '), refused(' opus-x'), refused(' ')]);
+});

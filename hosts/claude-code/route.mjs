@@ -507,6 +507,10 @@ function validatePolicy(p, baseDir, frozen = false) {
   const supports = new Map();
   for (const pr of p.profiles) {
     if (!isStr(pr.id) || !isStr(pr.model) || !isStr(pr.effort) || !isStr(pr.config) || !isStrArray(pr['qualified-for'])) fail(`profile ${pr.id} incomplete`);
+    // the ledger records a profile by its identity tuple and reads it back by the text before the first comma, trimmed
+    // (tupleId), so an id with a comma or an edge space was decided, then dispatched and closed as another id (twelfth
+    // break test of #193: H4)
+    if (tupleId(profileTuple(p, pr)) !== pr.id) fail(`profile id ${JSON.stringify(pr.id)} cannot be read back from its identity tuple (an id holds no comma and no leading or trailing space)`);
     if (ids.has(pr.id)) fail(`duplicate profile ${pr.id}`);
     ids.add(pr.id);
     // a qualification names a category the policy has: a misspelt one would silently never qualify. An entry may carry
