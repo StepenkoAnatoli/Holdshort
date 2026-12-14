@@ -178,7 +178,9 @@ def resolve_app_dir() -> Path | None:
 
 def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     """Every desktop-v2.* store under the app root (sorted, deterministic): what Path.rglob(STORE_GLOB) finds,
-    descending into directories, not into links to them. With `strict` (this check's own run), the walk is this
+    descending into directories, not into links to them, where DirEntry.is_dir(follow_symlinks=False) is true:
+    on Windows into a junction too, as the commit's walk does (user_checkout.files_below()). With `strict` (this
+    check's own run), the walk is this
     check's own: a directory below the root that cannot be listed, or an entry in it whose type cannot be told
     (DirEntry.is_dir() fails), fails closed. Path.rglob() and os.walk() pass over both, taking the entry for a
     file, and a store below it would go unscanned. It takes a name for a store as Path.rglob() does

@@ -65,6 +65,12 @@ Invariants under test (each one is a real failure mode, not decoration):
        a store that run's scan reads too (a link on the machine into the checkout), the commit's run fails CLOSED,
        where it read SKIP over a store the commit holds. The refusal is injected, on every platform; A24 makes it
        natively on Windows
+  A25. (GPT review of 0298984, R21-F2) the machine's walk and the commit's walk descend alike into a junction
+       outside the checkout, as Path.rglob() does on Windows (DirEntry.is_dir(follow_symlinks=False) is true for
+       one): a store the commit holds below a junction into the checkout is scanned in the commit, where the
+       commit's walk took the junction for a link and the run read SKIP. A real junction on Windows, with
+       Path.rglob() as the oracle; elsewhere one simulated (a link to a directory the machine's walk and
+       user_checkout take for a junction)
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -82,6 +88,7 @@ import json
 import ntpath
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -905,6 +912,84 @@ class AppDbSecrets(unittest.TestCase):
                     refused = committed(form + plain)
                     self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
                     self.assertIn(cads.user_checkout.NOT_MODELED, refused.stderr)
+
+    # A25 ------------------------------------------------------------------
+    def test_a25_the_machine_and_the_commit_descend_alike_into_a_junction(self):
+        """GPT review of 0298984, R21-F2: on Windows DirEntry.is_dir(follow_symlinks=False) is true for a junction
+        (Python's lstat() takes one for a directory), so Path.rglob() and the machine's walk (store_files(strict=True))
+        descend into one, where the commit's walk (user_checkout.files_below()) took a junction outside the checkout
+        for a link and did not. Below an app root on the machine, a junction into the checkout leads to what the
+        commit holds there: the commit's store went unscanned, the run on the user's checkout read the working
+        tree's copy, and the commit's run read SKIP. On Windows the junction is real and Path.rglob() is the oracle;
+        elsewhere a link to a directory stands in for one, taken for a junction by the machine's walk (its
+        DirEntry.is_dir(follow_symlinks=False)) and by user_checkout (_reparse()), the two places that tell."""
+        uc = cads.user_checkout
+        windows = sys.platform == "win32"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for root, data in ((checkout, b"clean"), (tree, b"y " + FAKE_ANTHROPIC.encode())):
+                (root / "data" / "projects" / "p1").mkdir(parents=True)
+                (root / "data" / "projects" / "p1" / "desktop-v2.db").write_bytes(data)
+            app = machine / "app"
+            app.mkdir(parents=True)
+            (app / "desktop-v2.db").write_bytes(b"the machine's own")
+            junction = app / "linked"
+            if windows:
+                import _winapi
+                _winapi.CreateJunction(str(checkout / "data"), str(junction))
+            else:
+                os.symlink(checkout / "data", junction)
+            stand_in = os.lstat(junction)
+            real_scandir, real_reparse = os.scandir, uc._reparse
+
+            class Entry:
+                def __init__(self, entry):
+                    self._entry, self.name, self.path = entry, entry.name, entry.path
+
+                def is_dir(self, follow_symlinks=True):
+                    if not follow_symlinks and Path(self.path) == junction:
+                        return True
+                    return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+                def __getattr__(self, name):
+                    return getattr(self._entry, name)
+
+            @contextlib.contextmanager
+            def listed(path):
+                with real_scandir(path) as entries:
+                    yield (Entry(e) for e in entries)
+
+            def reparse(st):
+                if (st.st_dev, st.st_ino) == (stand_in.st_dev, stand_in.st_ino) and stat.S_ISLNK(st.st_mode):
+                    return "junction"
+                return real_reparse(st)
+
+            with contextlib.ExitStack() as simulated:
+                if not windows:
+                    simulated.enter_context(mock.patch.object(os, "scandir", listed))
+                    simulated.enter_context(mock.patch.object(uc, "_reparse", reparse))
+                self.assertEqual(uc._reparse(os.lstat(junction)), "junction", "precondition: taken for a junction")
+                machine_walk = sorted(p.relative_to(app).as_posix() for p in cads.store_files(app, strict=True))
+                commit_walk = sorted(p.relative_to(app).as_posix() for p in uc.files_below(app, checkout, tree,
+                                                                                         cads.STORE_GLOB))
+                self.assertEqual(machine_walk, ["desktop-v2.db", "linked/projects/p1/desktop-v2.db"])
+                if windows:
+                    self.assertEqual(sorted(p.relative_to(app).as_posix() for p in app.rglob(cads.STORE_GLOB)),
+                                     machine_walk, "Path.rglob() on Windows")
+                self.assertEqual(commit_walk, machine_walk)
+                stores = cads.committed_stores(tree, checkout, [(app, None)], {str(p) for p in
+                                                                             cads.store_files(app, strict=True)})
+                self.assertEqual([path for path, _, _ in stores], [tree / "data" / "projects" / "p1" / "desktop-v2.db"])
+                self.assertTrue(all(changed for _, changed, _ in stores), "the store is the commit's")
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {"HOME": str(tmp / "caller-home"), "FREEBUFF_APP_DB_DIR": str(app)}), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    os.environ.pop("USERPROFILE", None)
+                    done = cads.run(cads.parse_args(["--baseline", str(tmp / "b.json"), "--user-checkout",
+                                                     str(checkout), "--committed-tree", str(tree)]))
+                self.assertEqual(done, 1, said.getvalue())
+                self.assertIn("anthropic-key", said.getvalue())
 
 
 if __name__ == "__main__":

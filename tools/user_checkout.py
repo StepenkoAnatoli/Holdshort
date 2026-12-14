@@ -165,6 +165,11 @@ def _reparse(st: os.stat_result) -> str:
     return "reparse" if tag & _REPARSE_NAME_SURROGATE else ""
 
 
+def _junction(path: Path) -> bool:
+    """Whether the entry at `path`, not followed, is a junction (_reparse()). Raises OSError as lstat() does."""
+    return _reparse(os.lstat(path)) == "junction"
+
+
 def _plain_dir(st: os.stat_result) -> bool:
     """A directory that is not a link to one (no junction either)."""
     return stat.S_ISDIR(st.st_mode) and not _reparse(st)
@@ -463,8 +468,14 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
     """Path.rglob(pattern) on the directory at `location`, as the stash-based hook's checkout held it: every
     entry below it whose name matches (name_matches(), as Path.rglob() matches it on this platform), by its name
     under `location` (read it with locate() or committed()),
-    descending into directories, not into links to them. Raises OSError where a directory cannot be listed, or
-    an entry below it cannot be looked up, so cannot be told a directory or not (Path.rglob() passes over both,
+    descending into directories, not into links to them, as Path.rglob() descends: where DirEntry.is_dir(
+    follow_symlinks=False) is true. On Windows that is true for a junction too (Python's lstat() takes one for a
+    directory), so a junction outside the checkout, which locate() follows as a link, is descended into as well
+    (_junction()), and what is below it is looked up through it, as the stash-based hook's checkout held it; one
+    in the checkout is refused (locate()). The machine's walk (check_app_db_secrets.store_files()) descended
+    into such a junction and this one did not, so a store the commit holds below a junction into the checkout
+    went unscanned (GPT review of 0298984, R21-F2). Raises OSError where a directory cannot be listed, or an
+    entry below it cannot be looked up, so cannot be told a directory or not (Path.rglob() passes over both,
     and would leave what is below them unread)."""
     found: list[Path] = []
 
@@ -476,7 +487,7 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
             here = locate(child, checkout, tree, follow=False)
             if here.state == "error":
                 raise _unlisted(child, here)
-            if here.kind == "dir":
+            if here.kind == "dir" or here.kind == "link" and here.holder == "machine" and _junction(here.path):
                 visit(child)
 
     visit(Path(location) if Path(location).is_absolute() else Path(checkout) / location)
