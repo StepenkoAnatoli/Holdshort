@@ -10799,3 +10799,44 @@ test('GPT review of #193, round 39 (R39-2): a malformed project-stop state neste
   assert.throws(() => dispatch('r39-2', 'cc-opus-high', { projectStop: JSON.parse(arrays(65)), traceDir: t, policyPath: POLICY_PATH, now: NOW }), { code: 2, message: deep.slice('route.mjs: '.length, -1) });
   for (const projectStop of [null, 'clear', 1]) assert.throws(() => dispatch('r39-2', 'cc-opus-high', { projectStop, traceDir: t, policyPath: POLICY_PATH, now: NOW }), { code: 2, message: malformed.slice('route.mjs: '.length, -1) });
 });
+
+// GPT review of #193, round 39 (R39-1): the round-38 test put the deep key at the decision file's root, so the deepest
+// stored request the trace bound admits never reached dispatch's recheck, which re-walks it (computeDecision, Gate 1's
+// scan). Here the key is inside the stored request: the file exactly 128 deep (the request 127) is dispatched, its
+// Outcome recorded and rated; one deeper is refused, named. Each shape: objects, arrays, both
+test('GPT review of #193, round 39 (R39-1): a stored request nested so its decision file is exactly 128 deep is rechecked and dispatched; one deeper is refused, named', () => {
+  const shapes = {
+    objects: (n) => `${'{"a":'.repeat(n)}1${'}'.repeat(n)}`,
+    arrays: (n) => `${'['.repeat(n)}${']'.repeat(n)}`,
+    mixed: (n) => { let open = ''; let close = ''; for (let i = 0; i < n; i += 1) { if (i % 2) { open += '{"a":'; close = `}${close}`; } else { open += '['; close = `]${close}`; } } return `${open}1${close}`; }
+  };
+  for (const [shape, mk] of Object.entries(shapes)) {
+    for (const n of [126, 127]) {
+      const where = `${shape}, the stored request ${n + 1} deep`;
+      const t = tmp();
+      run(req({ taskId: 'r39-1', category: 'fix' }), { traceDir: t });
+      const path = join(t, 'decisions', 'r39-1-1.json');
+      const j = JSON.parse(readFileSync(path, 'utf8'));
+      j.request.x = JSON.parse(mk(n));
+      // the request is the file's deepest part: the file is one deeper
+      assert.equal(route.nestsDeeper(j.request, n), true, where);
+      assert.equal(route.nestsDeeper(j.request, n + 1), false, where);
+      assert.equal(route.nestsDeeper(j, n + 1), true, where);
+      assert.equal(route.nestsDeeper(j, n + 2), false, where);
+      writeFileSync(path, JSON.stringify(j, null, 2));
+      const d = cli(['dispatch', 'r39-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]);
+      const r = cli(['rate', '--trace', t, '--now', NOW]);
+      if (n === 127) {
+        for (const [x, cmd] of [[d, 'dispatch'], [r, 'rate']]) {
+          assert.equal(x.code, 4, `${cmd}, ${where}: ${x.stderr}`);
+          assert.equal(x.stderr, 'route.mjs: decision file r39-1-1.json nests objects and arrays more than 128 deep\n', `${cmd}, ${where}`);
+        }
+      } else {
+        assert.equal(d.code, 0, `dispatch, ${where}: ${d.stderr}`);
+        const o = cli(['outcome', writeJson(outcome({ 'task-id': 'r39-1', 'original-brief-fingerprint': j['brief-fingerprint'] })), '--trace', t, '--now', NOW]);
+        assert.equal(o.code, 0, `outcome, ${where}: ${o.stderr}`);
+        assert.equal(cli(['rate', '--trace', t, '--now', NOW]).code, 0, `rate, ${where}`);
+      }
+    }
+  }
+});
