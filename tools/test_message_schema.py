@@ -17,6 +17,10 @@ Invariants:
   T10. (break test of d8f143e) a store that is not a regular file (a FIFO, which SQLite waited
       on, or a directory) fails the guard, unread; so does (GPT review of 7133cc0, R20-F3) a link
       that leads nowhere, which read as no store, while nothing at the name is clean (T7).
+  T11. (GPT review of 7133cc0, R20-F4) the guard changes nothing beside a store: a store in WAL
+      mode, where a read-only open made and left its -wal and -shm files, fails unread, and a
+      rollback-journal store in each of SQLite's modes (DELETE, TRUNCATE, PERSIST) is read and
+      leaves its directory as it was.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -209,6 +213,29 @@ class MessageSchema(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(f"{nowhere}: a link that leads nowhere, so not read", r.stdout)
                 self.assertFalse(os.path.lexists(Path(td) / "elsewhere.db"), "nothing is made where it leads")
+
+    def test_t11_the_guard_makes_nothing_beside_a_store(self):
+        # GPT review of 7133cc0, R20-F4: mode=ro does not keep SQLite from writing beside a WAL store; it made
+        # the store's -wal and -shm files and left them, and the guard passed the store.
+        with tempfile.TemporaryDirectory() as td:
+            for mode in ("delete", "truncate", "persist", "wal"):
+                with self.subTest(journal_mode=mode):
+                    where = Path(td) / mode
+                    where.mkdir()
+                    p = fresh_db(where)
+                    with closing(sqlite3.connect(str(p))) as conn:
+                        self.assertEqual(conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0], mode)
+                        ms.add_message(conn, "a write in this mode")
+                    before = sorted(e.name for e in where.iterdir())
+                    if mode == "wal":
+                        self.assertEqual(before, ["m.db"], "precondition: SQLite removed the sidecars on close")
+                    r = self._guard(p)
+                    if mode == "wal":
+                        self.assertEqual(r.returncode, 1, r.stdout)
+                        self.assertIn(f"{p}: in WAL mode, which this guard cannot read", r.stdout)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stdout)
+                    self.assertEqual(sorted(e.name for e in where.iterdir()), before, "nothing is made beside it")
 
 
 if __name__ == "__main__":

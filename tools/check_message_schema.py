@@ -4,7 +4,10 @@
 Fails the gate (exit 1) when a `messages` table exists WITHOUT both triggers
 (e.g. the table was recreated bare) or with a wrong schema version. Nothing at
 the store's name is clean (exit 0): there is nothing unprotected. A link there that
-leads nowhere is not nothing, and fails, as does anything but a regular file. Trigger stubs are
+leads nowhere is not nothing, and fails, as does anything but a regular file. The
+guard reads a store without changing anything beside it: it reads the rollback-journal
+stores open_store() makes (SQLite's default journal), and fails a store in WAL mode
+unread, where a read-only open makes the store's -wal and -shm files. Trigger stubs are
 not enough — each trigger's SQL must contain RAISE plus one shape marker per
 audited class, so a neutered trigger still fails.
 
@@ -33,6 +36,8 @@ DEFAULT_STORE = REPO / ".local" / "messages.db"
 MARKERS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
            "sk-ant-", "sk-proj-", "sk-")
 
+SQLITE_MAGIC = b"SQLite format 3\x00"   # the first 16 bytes of every SQLite database file
+
 
 def check_store(path: Path) -> list[str]:
     findings: list[str] = []
@@ -56,6 +61,28 @@ def check_store(path: Path) -> list[str]:
         return [f"{path}: cannot be looked up ({e})"]
     if not regular:
         return [f"{path}: not a regular file, so not read"]
+    # mode=ro does not keep SQLite from writing beside a store in WAL mode: it makes the store's -wal and
+    # -shm files there and leaves them (GPT review of 7133cc0, R20-F4). A rollback-journal store (DELETE,
+    # TRUNCATE, PERSIST: what open_store() makes) a read-only open leaves as it was, and a hot journal it
+    # does not roll back but fails on. So the store's header is read first, from a descriptor whose file
+    # is checked once more (opened without waiting, so a FIFO put at the name meanwhile fails here), and
+    # a store in WAL mode (bytes 18 and 19 of the header: 1 for a rollback journal, 2 for WAL) fails
+    # unread. A store put in WAL mode between this read and SQLite's open is opened as before.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except OSError as e:
+        return [f"{path}: unreadable ({e})"]
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return [f"{path}: not a regular file, so not read"]
+        header = os.read(fd, 100)
+    except OSError as e:
+        return [f"{path}: unreadable ({e})"]
+    finally:
+        os.close(fd)
+    if header.startswith(SQLITE_MAGIC) and 2 in header[18:20]:
+        return [f"{path}: in WAL mode, which this guard cannot read without making files beside it, so not"
+                " read (open_store() makes rollback-journal stores: PRAGMA journal_mode=DELETE)"]
     try:
         # A URI of the path itself: SQLite reads `?` in a URI as the start of its query, `#` as its
         # fragment and `%` as an escape, so `file:{path}` for a path under `C#/` opened, and created
