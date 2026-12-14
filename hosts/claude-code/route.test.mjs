@@ -10391,3 +10391,29 @@ test('ninth break test of #193 (R36-1): an append that wrote nothing and one who
   appendFileSync(store, '{"by":"hand"}');
   assert.throws(() => status('r36-1', { traceDir: t, policyPath: POLICY_PATH }), { code: 4, message: /wrote nothing; any other message leaves open whether it wrote\); a line written by hand/ });
 });
+
+// ninth break test of #193 (H3), on 370bd1c: the README said a decisions that is a file is an unexpected error, exit
+// 1, for decide and rate. Where the policy's typed references name that trace as their store, the policy is checked
+// against it first and is invalid (exit 2), and its reason carried Node's message, which repeats the path, though the
+// README says a file that cannot be read is named with its error code. The reason now names the code, and the README
+// gives both cases
+test('ninth break test of #193 (H3): a decisions that is a file in the store the policy names makes the policy invalid, the store named with its error code', () => {
+  const d = tmp();
+  for (const sub of ['decisions', 'outcomes']) cpSync(join(HERE, 'trace', sub), join(d, 'trace', sub), { recursive: true });
+  cpSync(join(HERE, 'trace', 'ledger.jsonl'), join(d, 'trace', 'ledger.jsonl'));
+  const policy = join(d, 'host-policy-live-off.json');
+  writeFileSync(policy, featureOff(COMMITTED_POLICY));
+  const trace = join(d, 'trace');
+  // the store intact: the policy is valid
+  assert.equal(cli(['rate', '--trace', trace, '--policy', policy, '--now', NOW]).code, 0);
+  rmSync(join(trace, 'decisions'), { recursive: true });
+  writeFileSync(join(trace, 'decisions'), 'x');
+  for (const args of [['decide', writeJson(req({ taskId: 'h3-1' })), '--trace', trace, '--policy', policy], ['rate', '--trace', trace, '--policy', policy, '--now', NOW]]) {
+    const r = cli(args);
+    const out = `${r.stdout}${r.stderr}`;
+    assert.equal(r.code, 2, `${args[0]}: ${out}`);
+    assert.match(out, /^route\.mjs: invalid policy: /m, args[0]);
+    assert.ok(out.includes(`the outcome store ${trace} is unreadable (ENOTDIR)`), `${args[0]}: the store is named with the code: ${out}`);
+    assert.ok(!out.includes('scandir'), `${args[0]}: not Node's message`);
+  }
+});

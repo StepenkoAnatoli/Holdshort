@@ -230,7 +230,9 @@ is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and
 do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
 be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. One exception: a
 `decisions` in the trace that is a file, not a folder, is an unexpected error (exit 1, its path redacted) for `decide`
-and `rate`, which list it before anything is written. The lock makes a missing trace folder
+and `rate`, which list it before anything is written, unless the policy's typed references name that trace as their
+outcome store: the policy is checked against that store first, so it is invalid (exit 2), the store named with the
+error's code. The lock makes a missing trace folder
 one folder at a time, so it knows which it made (one another run made meanwhile is not its own); a folder another run
 removes meanwhile is looked for and made again, up to three looks. When the lock is not taken, or the command wrote
 nothing, it removes again only the folders it made, and only while empty. One that stands empty and

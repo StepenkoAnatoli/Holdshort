@@ -380,10 +380,17 @@ function inside(dir, path) {
   return !(existsSync(dir) && existsSync(path)) || under(realpathSync(dir), realpathSync(path));
 }
 
-// one outcome store (a trace directory: ledger.jsonl, decisions/), read once per validation
+// one outcome store (a trace directory: ledger.jsonl, decisions/), read once per validation. One that cannot be read
+// is named with route.mjs's own message, or with the error's code, not Node's message, which repeats the path (ninth
+// break test of #193: H3; a decisions/ that is a file gave the policy's reason Node's "ENOTDIR: not a directory,
+// scandir ...")
 function storeOf(stores, dir) {
   if (!stores.has(dir)) {
-    try { stores.set(dir, { records: readLedger(dir), catMap: categoryMap(dir) }); } catch (e) { stores.set(dir, { error: e.message }); }
+    try {
+      stores.set(dir, { records: readLedger(dir), catMap: categoryMap(dir) });
+    } catch (e) {
+      stores.set(dir, { error: e instanceof RouterError ? e.message : e?.code ?? 'error' });
+    }
   }
   return stores.get(dir);
 }
