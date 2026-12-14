@@ -963,7 +963,10 @@ class WhatTheGateSees(HookCase):
 
     def test_a_checkout_path_may_end_in_a_newline_or_a_carriage_return(self):
         # Both are valid in a POSIX path. The hook reads every path from git whole, and the
-        # gate is told the checkout's path as it is.
+        # gate is told the checkout's path as it is. A Windows name holds neither ([WinError
+        # 123] making the directory, the Windows CI job), so no checkout there has such a path.
+        if sys.platform == "win32":
+            self.skipTest("a Windows file name holds no newline or carriage return")
         for name in ("repo\n", "repo\r", "repo\r\n"):
             with self.subTest(name=name):
                 s = self.scratch(name=name)
