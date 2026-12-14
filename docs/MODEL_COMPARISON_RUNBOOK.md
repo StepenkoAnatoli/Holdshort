@@ -306,6 +306,29 @@ Worst case at the pinned $0.30/$1.20 per Mtok, the dearest DeepSeek window, is
 about $0.37 for the 10 cells; `run_limits.max_usd` is 1. Run it as in
 section 5, smoke first, with `--manifest tools/comparison/manifest-v5.json`.
 
+### manifest-v6: DeepSeek at medium reasoning effort
+
+On 2026-12-07 v5's DeepSeek smoke cell (`mc-smoke-20261207T104831Z-ed7f11`)
+reached DeepSeek's own endpoint with identity exact, but was truncated. v5
+declares no `reasoning_effort`, so the model ran at its default, high (echoed),
+and spent 15,273 of its 16,000 output tokens reasoning before
+`max_output_tokens` cut it off. The owner chose medium effort at the same output
+cap (2026-12-07). `manifest-v6.json` is v5 with the DeepSeek profile renamed
+`deepseek-v4.1-flash-1017-medium` and `settings.reasoning_effort: "medium"`, as
+for the GPT profiles. Everything else is v5's, the route's
+`data_collection: "allow"` and the run limits included; v5 stays
+byte-identical. The authorization's `data_collection_allowed` must list the new
+profile id. Worst case is unchanged, about $0.37 for the 10 cells. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v6.json`.
+
+DeepSeek's own endpoint is listed as a provider that may train on inputs. On
+2026-12-07 a training filter in the OpenRouter account or workspace privacy
+settings hid it from the key: the keyed endpoint list lacked it while the
+unauthenticated list had it, and v5's first smoke cell
+(`mc-smoke-20261207T091443Z-d21d96`) returned HTTP 404. Allowing
+training-permitted providers there restored it. Check the keyed endpoint list
+for `deepseek/deepseek-v4.1-flash-1017` before a live run.
+
 ### A private, held-out task set
 
 The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
