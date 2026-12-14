@@ -5477,12 +5477,12 @@ SITECUSTOMIZE = """import os, sys
 if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of tools/fault_mutants.py
     _fd = os.open(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "audit-%d.jsonl" % os.getpid()),
                   os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    import json
     _proc = os.urandom(8).hex()  # this process's own token: its startup, handshake and main code carry it (F1)
-    os.write(_fd, (json.dumps({"event": "starting", "pid": os.getpid(), "ppid": os.getppid(), "proc": _proc,
-                               "parent": os.environ.get("HOLDSHORT_ACT_PROC"),
-                               "spawn": os.environ.get("HOLDSHORT_ACT_SPAWN")}) + "\\n").encode())
-    os.close(_fd)  # the child began installing the hook: its own code runs only once this file has returned
+    _tok = [os.environ.get(k) for k in ("HOLDSHORT_ACT_PROC", "HOLDSHORT_ACT_SPAWN")]
+    _tok = ['"%s"' % v if v and len(v) <= 64 and v.strip("0123456789abcdef") == "" else "null" for v in _tok]
+    os.write(_fd, ('{"event": "starting", "pid": %d, "ppid": %d, "proc": "%s", "parent": %s, "spawn": %s}\\n'
+                   % (os.getpid(), os.getppid(), _proc, *_tok)).encode())  # first, before any import: a child
+    os.close(_fd)  # stopped early is seen to have begun (F1); its own code runs only once this file has returned
     try:
         import importlib.util
         _spec = importlib.util.spec_from_file_location(

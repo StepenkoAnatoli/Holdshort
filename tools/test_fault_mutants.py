@@ -6677,6 +6677,46 @@ class Matcher(unittest.TestCase):
             self.assertEqual(tool.audit_problems([k, w["spawn"], shake, dict(ended, case=k["case"])], preds, td)[0],
                              [])  # control: the keeper's end, its launch's token
 
+    def test_r41_a_child_writes_its_starting_record_before_any_import(self):
+        """#187's trial merge of ebcdba2 (the coordinator): a keeper's child killed 0.1 s after its start showed no
+        start, since round 40's sitecustomize imported json and drew a token before writing its starting record.
+        The record is again the first thing the child writes: the trace file's open and the record's write come
+        before any import but the first line's os and sys; the record is valid JSON naming the child's own token and,
+        from its environment, the launching process's and the launch's tokens (hex only, else null). A child stopped
+        before Python reaches sitecustomize still leaves no record: it is flagged, never accepted (fails closed)."""
+        import ast
+        tool = load_tool()
+        tree = ast.parse(tool.SITECUSTOMIZE)
+        self.assertIsInstance(tree.body[0], ast.Import)
+        self.assertEqual(sorted(a.name for a in tree.body[0].names), ["os", "sys"])
+        guard = tree.body[1]
+        self.assertIsInstance(guard, ast.If)
+
+        def calls(node):
+            return {ast.unparse(c.func) for c in ast.walk(node) if isinstance(c, ast.Call)}
+        written = next(k for k, s in enumerate(guard.body) if "os.write" in calls(s))
+        before = guard.body[:written + 1]
+        self.assertIn("os.open", calls(guard.body[0]))
+        self.assertFalse([s for s in before if any(isinstance(n, (ast.Import, ast.ImportFrom))
+                                                   for n in ast.walk(s))], ast.unparse(guard)[:400])
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td) / "site"
+            site.mkdir()
+            (site / "sitecustomize.py").write_text(tool.SITECUSTOMIZE, encoding="utf-8")
+            for proc, spawn, want in (("ab12", "cd34", ("ab12", "cd34")), ("ab12", 'x", "y', ("ab12", None))):
+                env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
+                env.update(HOLDSHORT_ACT_TRACE=td, PYTHONPATH=str(site), HOLDSHORT_ACT_PROC=proc,
+                           HOLDSHORT_ACT_SPAWN=spawn, HOLDSHORT_ACT_ROOT=str(Path(td) / "nowhere"))
+                child = subprocess.run([sys.executable, "-c", "pass"], env=env, timeout=60)
+                self.assertEqual(child.returncode, 97)  # the hook could not be installed: none of its code ran
+                found = [json.loads(line) for f in Path(td).glob("audit-*.jsonl")
+                         for line in f.read_text().splitlines()]
+                start = [r for r in found if r.get("event") == "starting" and r["pid"] != os.getpid()][-1]
+                self.assertEqual((start["parent"], start["spawn"]), want, start)
+                self.assertRegex(start["proc"], r"^[0-9a-f]{16}$")
+                for f in Path(td).glob("audit-*.jsonl"):
+                    f.unlink()
+
     def test_r40_f1_two_launches_reusing_one_pid_are_two_children(self):
         """GPT on dd618a0, F1: one long-lived parent launches two children in turn; the system gives both pid 101.
         Each launch has its own token, each child its own process token, its own startup and its own end: both
