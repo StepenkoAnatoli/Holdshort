@@ -21,6 +21,9 @@ Invariants:
       mode, where a read-only open made and left its -wal and -shm files, fails unread, and a
       rollback-journal store in each of SQLite's modes (DELETE, TRUNCATE, PERSIST) is read and
       leaves its directory as it was.
+  T12. (GPT review of 7133cc0, section 4: SQLite URI drive-letter and UNC handling) on Windows a store
+      named by a drive letter, by the `\\\\?\\` prefix and by a UNC path is the store inspected, and
+      nothing is made beside it.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -236,6 +239,36 @@ class MessageSchema(unittest.TestCase):
                     else:
                         self.assertEqual(r.returncode, 0, r.stdout)
                     self.assertEqual(sorted(e.name for e in where.iterdir()), before, "nothing is made beside it")
+
+    def test_t12_a_windows_store_named_in_each_form_is_the_store_inspected(self):
+        # GPT review of 7133cc0, section 4 (SQLite URI drive-letter and UNC handling): the guard's URI escapes every
+        # byte of the path, `\\` and `:` too, and SQLite takes the bytes back. A drive letter is no URI scheme, and
+        # `\\\\` at the start no URI authority, so each name is the file Windows opens by it.
+        if sys.platform != "win32":
+            self.skipTest("drive letters, the \\\\?\\ prefix and UNC paths are Windows names")
+        with tempfile.TemporaryDirectory() as td:
+            where = Path(td).resolve()
+            fresh_db(where)
+            bare = where / "bare.db"
+            with closing(sqlite3.connect(str(bare))) as conn:
+                conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.commit()
+            drive, rest = os.path.splitdrive(str(where))
+            self.assertRegex(drive, r"^[A-Za-z]:$", "precondition: the temporary directory is on a drive letter")
+            share = f"\\\\localhost\\{drive[0]}$" + rest
+            forms = [("a drive letter", str(where)), ("the \\\\?\\ prefix", "\\\\?\\" + str(where)),
+                     ("a UNC path, the administrative share", share)]
+            for label, named in forms:
+                with self.subTest(label):
+                    if label.startswith("a UNC") and not os.path.isdir(share):
+                        self.skipTest(f"this machine serves no administrative share ({share} is not there)")
+                    r = self._guard(Path(named) / "m.db")
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    r = self._guard(Path(named) / "bare.db")
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn(f"{Path(named) / 'bare.db'}: messages table missing trigger", r.stdout)
+                    self.assertEqual(sorted(e.name for e in where.iterdir()), ["bare.db", "m.db"],
+                                     "nothing is made beside the store")
 
 
 if __name__ == "__main__":
