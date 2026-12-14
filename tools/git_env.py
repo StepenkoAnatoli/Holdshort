@@ -1,6 +1,6 @@
 """Keep the developer's own git config, and the caller's repository, out of the gate and its tests.
 
-Four things would otherwise reach a test's git processes:
+Five things would otherwise reach a test's git processes:
 
 * Config given on a git command line. `git -c name=value <command>` puts the setting in
   GIT_CONFIG_PARAMETERS (newer Git can also use GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n>
@@ -29,6 +29,11 @@ Four things would otherwise reach a test's git processes:
   another's place, in a checkout and in history alike, and CI never fetches them. Both
   functions set GIT_NO_REPLACE_OBJECTS=1 (what `git --no-replace-objects` sets), whatever
   the caller had, as the pre-commit hook does.
+* An attribute source: GIT_ATTR_SOURCE (Git 2.41 and later; what `git --attr-source` sets)
+  makes git read .gitattributes from the tree it names, not from the working tree or the
+  index, so a check's or a test's checkout, diff or `check-attr` follows the caller's tree.
+  Both functions drop it, as the pre-commit hook clears it (GPT review of 7133cc0, R20-F6:
+  a gate or test started by hand kept it).
 
 tools/run_regression.py runs each check with isolated_env(). Each test that starts git
 calls isolate_git_config() when it loads, so it sees the config it would see under the hook
@@ -61,16 +66,18 @@ REPOSITORY_LOCATION = frozenset({
 
 
 NO_REPLACE_OBJECTS = "GIT_NO_REPLACE_OBJECTS"
+ATTRIBUTE_SOURCE = "GIT_ATTR_SOURCE"
 
 
 def _callers(name: str) -> bool:
-    return bool(COMMAND_LINE_CONFIG.fullmatch(name)) or name in REPOSITORY_LOCATION
+    return (bool(COMMAND_LINE_CONFIG.fullmatch(name)) or name in REPOSITORY_LOCATION
+            or name == ATTRIBUTE_SOURCE)
 
 
 def isolated_env(environ=None) -> dict:
-    """A copy of `environ` (default os.environ) without command-line git config and without
-    the variables that point git at a repository, in which git applies no replacement
-    object."""
+    """A copy of `environ` (default os.environ) without command-line git config, without
+    the variables that point git at a repository and without an attribute source, in which
+    git applies no replacement object."""
     environ = os.environ if environ is None else environ
     env = {k: v for k, v in environ.items() if not _callers(k)}
     env[NO_REPLACE_OBJECTS] = "1"
@@ -78,8 +85,8 @@ def isolated_env(environ=None) -> dict:
 
 
 def isolate_git_config() -> None:
-    """Make this process's git children read neither command-line nor personal config, and
-    find their repositories themselves."""
+    """Make this process's git children read neither command-line nor personal config, nor
+    attributes from a tree the caller names, and find their repositories themselves."""
     for name in [k for k in os.environ if _callers(k)]:
         del os.environ[name]
     os.environ[NO_REPLACE_OBJECTS] = "1"

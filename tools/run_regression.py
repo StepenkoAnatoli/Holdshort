@@ -333,8 +333,8 @@ _spec.loader.exec_module(git_env)
 
 
 def check_env(environ=None) -> dict:
-    """The environment each check runs in: the caller's, minus command-line git config and
-    the variables that point git at a repository (see tools/git_env.py)."""
+    """The environment each check runs in: the caller's, minus command-line git config, the
+    variables that point git at a repository and an attribute source (see tools/git_env.py)."""
     return git_env.isolated_env(environ)
 
 

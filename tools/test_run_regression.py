@@ -23,6 +23,9 @@ Pins:
     running the test reads (`git rev-parse --local-env-vars`), and a scratch repository's
     `git config`, which wrote the user's config under GIT_COMMON_DIR or GIT_CONFIG, writes its
     own once they are dropped, and holds the identity it set;
+  * check_env() and isolate_git_config() drop GIT_ATTR_SOURCE (GPT review of 7133cc0,
+    R20-F6): a real git given either reads the working tree's .gitattributes, where the
+    unscrubbed environment reads the tree it names (Git 2.41 and later);
   * check_env() sets GIT_NO_REPLACE_OBJECTS=1 whatever the caller had, and so does
     isolate_git_config(): a real git given check_env() reads the blob a commit records, where
     the unscrubbed environment reads its refs/replace replacement, in a checkout and in
@@ -212,6 +215,48 @@ class RepositoryVariables(unittest.TestCase):
             test = subprocess.run([sys.executable, "-c", code, str(TOOLS / "git_env.py")],
                                   cwd=repo, env=base, capture_output=True, text=True, check=True)
             self.assertEqual(test.stdout, "recorded\n")
+
+    def test_no_check_or_test_reads_attributes_from_a_tree_the_caller_names(self):
+        # GPT review of 7133cc0, R20-F6: the pre-commit hook clears GIT_ATTR_SOURCE, but a gate or test
+        # started by hand kept it, and its git read .gitattributes from the tree it names. Git reads it from
+        # 2.41 (git.c, attr.c; RelNotes 2.41.0); an older one must answer as one that ignores it.
+        self.assertNotIn("GIT_ATTR_SOURCE", gate.check_env({"GIT_ATTR_SOURCE": "HEAD", "PATH": "/usr/bin"}))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            empty = tmp / "empty-config"
+            empty.write_text("", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty))
+            repo = tmp / "repo"
+            repo.mkdir()
+
+            def git(*args, env=base, stdin=""):
+                # stdin as bytes: in text mode Python on Windows would write each "\n" as "\r\n"
+                return subprocess.run(["git", *args], cwd=repo, env=env, input=stdin.encode("utf-8"),
+                                      capture_output=True, check=True).stdout.decode("utf-8")
+
+            git("init", "-q")
+            blob = git("hash-object", "-w", "--stdin", stdin="f.txt text eol=crlf\n").strip()
+            source = git("mktree", stdin=f"100644 blob {blob}\t.gitattributes\n").strip()
+            leaked = {**base, "GIT_ATTR_SOURCE": source}
+            ask = ("check-attr", "eol", "--", "f.txt")
+            self.assertEqual(git(*ask), "f.txt: eol: unspecified\n", "precondition: the working tree says none")
+            version = tuple(int(n) for n in re.match(r"git version (\d+)\.(\d+)", git("version")).groups())
+            if version < (2, 41):
+                self.assertEqual(git(*ask, env=leaked), "f.txt: eol: unspecified\n", f"git {version} ignores it")
+                self.skipTest(f"git {version} reads no GIT_ATTR_SOURCE")
+            self.assertEqual(git(*ask, env=leaked), "f.txt: eol: crlf\n",
+                             "precondition: the unscrubbed environment reads the named tree")
+            self.assertEqual(git(*ask, env=gate.check_env(leaked)), "f.txt: eol: unspecified\n")
+            code = ("import importlib.util, subprocess, sys\n"
+                    "spec = importlib.util.spec_from_file_location('git_env', sys.argv[1])\n"
+                    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                    "m.isolate_git_config()\n"
+                    "sys.stdout.write(subprocess.run(['git', 'check-attr', 'eol', '--', 'f.txt'],"
+                    " capture_output=True, text=True, check=True).stdout)\n")
+            test = subprocess.run([sys.executable, "-c", code, str(TOOLS / "git_env.py")],
+                                  cwd=repo, env=leaked, capture_output=True, text=True, check=True)
+            self.assertEqual(test.stdout, "f.txt: eol: unspecified\n")
 
     def test_the_list_holds_every_name_this_git_reads(self):
         listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True,
