@@ -2279,6 +2279,9 @@ class CredentialHygiene(unittest.TestCase):
                 loc = uc.locate(key, checkout, tree)
                 self.assertEqual(loc.state, "error", loc)
                 self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: the file system gives the checkout"), loc)
+                # refused on every platform, so the message names none (break test of 0387eb7: it began "not
+                # modeled on Windows" on Linux too)
+                self.assertNotIn("Windows", loc.error)
                 self.assertTrue(uc.changes(key, loc, checkout), "a refused lookup counts as a change")
                 self.assertFalse(uc._same_entry(checkout, tree), "no two entries are one without an inode")
                 done, said = self._run_committed(tmp, env, checkout, tree)
