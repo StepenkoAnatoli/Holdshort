@@ -1156,7 +1156,9 @@ class AppDbSecrets(unittest.TestCase):
             env.pop("USERPROFILE", None)
 
             def committed(held: str) -> subprocess.CompletedProcess:
-                tree = tmp / f"tree-{held}"
+                # One tree per run, named apart from `held`: where the temporary directory's file system matches
+                # names without regard to case (Windows, macOS), `tree-data` and `tree-Data` are one directory.
+                tree = tmp / ("tree-exact" if held == "data" else "tree-other")
                 store = tree / held / "app" / "projects" / "p1"
                 store.mkdir(parents=True)
                 (store / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
