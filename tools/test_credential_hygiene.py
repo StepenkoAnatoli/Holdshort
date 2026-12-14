@@ -2884,6 +2884,26 @@ class CredentialHygiene(unittest.TestCase):
         if sys.platform == "linux":
             self.assertIn(os.uname().machine, uc._STATFS_LONG_F_TYPE | uc._STATFS_U32_BE_F_TYPE, "this machine")
 
+    @unittest.skipIf(sys.platform == "win32", "macOS's statfs() gives a POSIX path as the mount point")
+    def test_c55_the_mount_point_statfs_gives_on_macos_is_a_directory_on_the_paths_device(self):
+        """GPT review of bc185f2: the mount point macOS's statfs() gives for the checkout's directory was checked
+        by device alone, so a layout read wrong that gave the name of a file on that device passed. It must be an
+        absolute path to a directory on the device of the directory asked about (_check_mount_point())."""
+        uc = cch.user_checkout
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            (tmp / "file").write_text("x\n", encoding="utf-8")
+            (tmp / "dir").mkdir()
+            uc._check_mount_point(str(tmp), str(tmp / "dir"))
+            cases = [(str(tmp / "file"), "not a directory"), ("Volumes/Data", "not an absolute path")]
+            if os.stat("/dev").st_dev != os.stat(tmp).st_dev:
+                cases.append(("/dev", "on another device"))
+            for mounted, says in cases:
+                with self.subTest(mounted=mounted), self.assertRaises(OSError) as raised:
+                    uc._check_mount_point(mounted, str(tmp / "dir"))
+                self.assertIn(f"statfs() gave {mounted!r} as the mount point of {str(tmp / 'dir')!r}, {says}",
+                              str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

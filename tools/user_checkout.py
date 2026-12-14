@@ -395,12 +395,23 @@ def _file_system(path: Path) -> str:
         return _LINUX_MAGIC.get(magic, f"0x{magic:x}")
     # macOS's struct statfs (64-bit inodes): f_fstypename[16] at 72, f_mntonname[1024] at 88. The mount point
     # need not be above the path's real name (/private/var is on /System/Volumes/Data, by a firmlink): it is
-    # checked by device, which also catches a layout read wrong.
+    # checked by device, which also catches a layout read wrong (_check_mount_point()).
     kind = buf.raw[72:88].split(b"\0", 1)[0].decode("ascii", "replace")
-    mounted = os.fsdecode(buf.raw[88:1112].split(b"\0", 1)[0])
-    if not mounted.startswith("/") or os.stat(mounted).st_dev != os.stat(where).st_dev:
-        raise OSError(f"statfs() gave {mounted!r} as the mount point of {where!r}, on another device")
+    _check_mount_point(os.fsdecode(buf.raw[88:1112].split(b"\0", 1)[0]), where)
     return kind
+
+
+def _check_mount_point(mounted: str, where: str) -> None:
+    """Raises OSError unless `mounted`, the mount point macOS's statfs() gave for the directory `where`, is an
+    absolute path to a directory on `where`'s device: a layout read wrong gives some other string, and the device
+    alone passed one that names a file on that device (GPT review of bc185f2)."""
+    if not mounted.startswith("/"):
+        raise OSError(f"statfs() gave {mounted!r} as the mount point of {where!r}, not an absolute path")
+    st = os.stat(mounted)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"statfs() gave {mounted!r} as the mount point of {where!r}, not a directory")
+    if st.st_dev != os.stat(where).st_dev:
+        raise OSError(f"statfs() gave {mounted!r} as the mount point of {where!r}, on another device")
 
 
 def _landing(checkout: Path, pos: list[str]) -> Path:
