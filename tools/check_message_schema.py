@@ -7,7 +7,9 @@ the store's name is clean (exit 0): there is nothing unprotected. A link there t
 leads nowhere is not nothing, and fails, as does anything but a regular file. The
 guard reads a store without changing anything beside it: it reads the rollback-journal
 stores open_store() makes (SQLite's default journal), and fails a store in WAL mode
-unread, where a read-only open makes the store's -wal and -shm files. Trigger stubs are
+unread, where a read-only open makes the store's -wal and -shm files, as it fails a store
+with a -wal file beside it, which SQLite opens in WAL mode whatever the store's header
+says. Trigger stubs are
 not enough — each trigger's SQL must contain RAISE plus one shape marker per
 audited class, so a neutered trigger still fails.
 
@@ -87,6 +89,21 @@ def check_store(path: Path) -> list[str]:
     if header.startswith(SQLITE_MAGIC) and 2 in header[18:20]:
         return [f"{path}: in WAL mode, which this guard cannot read without making files beside it, so not"
                 " read (open_store() makes rollback-journal stores: PRAGMA journal_mode=DELETE)"]
+    # SQLite opens a store in WAL mode wherever a -wal file is beside it, whatever its header says: a read-only open
+    # of a rollback-journal store with a -wal beside it made and left the store's -shm file, and beside a store of
+    # 0 bytes it deleted the -wal, and the guard passed (break test of 4b9b2dc). Where the store is a link, SQLite
+    # takes the -wal beside the file the link leads to (seen on Linux) and the guard reads both names. Anything at
+    # either (a link, a directory) fails here, unread; a -wal put there between this look and SQLite's open is
+    # opened as before.
+    for wal in dict.fromkeys((os.fspath(path) + "-wal", os.path.realpath(path) + "-wal")):
+        try:
+            os.lstat(wal)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return [f"{path}: whether a -wal file is beside it cannot be told ({e}), so not read"]
+        return [f"{path}: a -wal file is beside it ({wal}), which SQLite would open, and would make or remove files "
+                "beside, so not read (open_store() makes rollback-journal stores, which have no -wal)"]
     try:
         # A URI of the path itself: SQLite reads `?` in a URI as the start of its query, `#` as its
         # fragment and `%` as an escape, so `file:{path}` for a path under `C#/` opened, and created

@@ -27,6 +27,10 @@ Invariants:
   T13. (the Windows CI job on 4e857cb, C32's class) a store below a link loop fails the guard: it
       is not "nothing at the name", which Windows reports for a name below a loop (ENOENT), where
       POSIX reports the loop. Natively, and with os.lstat() answering as Windows does.
+  T14. (break test of 4b9b2dc) a store with a -wal file beside it fails unread, whatever its header
+      says (SQLite opens it in WAL mode, making a -shm file, or deleting the -wal beside a store of
+      0 bytes), and nothing is made or removed beside it; so does a link to a store with a -wal
+      beside the file it leads to. A -shm or a -journal file alone is read and left as it was.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -294,6 +298,81 @@ class MessageSchema(unittest.TestCase):
                     self.assertIn(f"{Path(named) / 'bare.db'}: messages table missing trigger", r.stdout)
                     self.assertEqual(sorted(e.name for e in where.iterdir()), ["bare.db", "m.db"],
                                      "nothing is made beside the store")
+
+    def test_t14_a_store_with_a_wal_file_beside_it_fails_unread(self):
+        # Break test of 4b9b2dc: SQLite opens a store in WAL mode wherever a -wal file is beside it, whatever the
+        # store's header says. The guard read the header alone: beside a rollback-journal store, a read-only open
+        # made and left the -shm file; beside a store of 0 bytes it deleted the -wal; the guard passed both.
+        def wal_bytes(where: Path) -> bytes:
+            """A -wal file holding a committed transaction, taken while its writer still has it open."""
+            with closing(sqlite3.connect(str(where / "w.db"))) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("CREATE TABLE t(x)")
+                conn.commit()
+                return (where / "w.db-wal").read_bytes()
+
+        def files(where: Path) -> dict:
+            return {e.name: (e.read_bytes() if e.is_file() and not e.is_symlink() else os.readlink(e))
+                    for e in where.iterdir()}
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            wal = wal_bytes(src)
+            self.assertTrue(wal, "precondition: the -wal holds the transaction")
+            cases = {"a rollback-journal store": lambda p: fresh_db(p.parent),
+                     "a store of 0 bytes": lambda p: p.write_bytes(b"")}
+            for kind, make in cases.items():
+                with self.subTest(store=kind):
+                    where = Path(td) / kind.replace(" ", "-")
+                    where.mkdir()
+                    p = where / "m.db"
+                    make(p)
+                    Path(f"{p}-wal").write_bytes(wal)
+                    before = files(where)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"{p}: a -wal file is beside it ({p}-wal)", r.stdout)
+                    self.assertEqual(files(where), before, "nothing is made or removed beside the store")
+            # controls: a -shm or a -journal file alone beside a rollback-journal store is read and left as it was
+            for sidecar in ("-shm", "-journal"):
+                with self.subTest(control=sidecar):
+                    where = Path(td) / f"control{sidecar}"
+                    where.mkdir()
+                    p = fresh_db(where)
+                    Path(f"{p}{sidecar}").write_bytes(b"")
+                    before = files(where)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 0, r.stdout)
+                    self.assertEqual(files(where), before)
+            # a -wal name that is a link leading nowhere is something there; a link to a store has SQLite take the
+            # -wal beside the file it leads to (seen on Linux), so that one counts as well
+            linked = Path(td) / "linked"
+            linked.mkdir()
+            real = fresh_db(linked)
+            try:
+                os.symlink(Path(td) / "nowhere-wal", Path(f"{real}-wal"))
+            except OSError as e:
+                if sys.platform != "win32":
+                    raise
+                self.skipTest(f"this Windows account may not make a link: {e}")
+            with self.subTest(wal="a link that leads nowhere"):
+                r = self._guard(real)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{real}: a -wal file is beside it", r.stdout)
+            os.unlink(f"{real}-wal")
+            Path(f"{real}-wal").write_bytes(wal)
+            at = Path(td) / "link-to-store"
+            at.mkdir()
+            os.symlink(real, at / "m.db")
+            with self.subTest(store="a link to a store with a -wal beside the file it leads to"):
+                before = files(linked), files(at)
+                r = self._guard(at / "m.db")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{at / 'm.db'}: a -wal file is beside it ({os.path.realpath(at / 'm.db')}-wal)",
+                              r.stdout)
+                self.assertEqual((files(linked), files(at)), before, "nothing is made beside either")
 
 
 if __name__ == "__main__":
