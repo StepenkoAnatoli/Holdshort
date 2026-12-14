@@ -1175,7 +1175,9 @@ class CredentialHygiene(unittest.TestCase):
             if sys.platform.startswith("linux"):
                 self.assertEqual(looked_up, errno.ENOENT, "Linux looks the name up")
             long_gone = looked_up in (errno.ENOENT, errno.ENOTDIR)
-            if long_gone:
+            # On Windows the name starts with a drive (`C:\\...`), and a name git var gives is taken only where it
+            # starts with `/` (_system_config_unread()): the check fails closed there (the Windows CI job, 8a41240)
+            if long_gone and sys.platform != "win32":
                 found.append((*long_case, os.fsdecode(long)))
             if sys.platform != "win32":
                 found += [("a control byte, named by git var", [unread(os.fsdecode(shown), b"No such file or directory"),
@@ -1238,6 +1240,8 @@ class CredentialHygiene(unittest.TestCase):
                        )[:cch.GIT_MESSAGE_MAX - 1] + b"\n")])]
             if not long_gone:
                 refused.append((long_case[0] + ", which the system cannot look up", long_case[1]))
+            elif sys.platform == "win32":
+                refused.append((long_case[0] + ", a Windows path", long_case[1]))
             for label, answers, expected in found:
                 with self.subTest(label), mock.patch.object(cch, "_BUILTIN_SYSTEM", []), \
                         mock.patch.object(cch.subprocess, "run", side_effect=answers) as run:
@@ -1310,7 +1314,8 @@ class CredentialHygiene(unittest.TestCase):
                                   env={**os.environ, "GIT_CONFIG_SYSTEM": str(keys), "LC_ALL": "C"},
                                   capture_output=True, timeout=60)
             self.assertEqual(real.returncode, 0, real.stderr)
-            self.assertEqual(cch._system_config_listed(real.stdout), str(keys), real.stdout)
+            # as git names it: normalized (git_normalized()), with `/` on Windows (the Windows CI job, 8a41240)
+            self.assertEqual(cch._system_config_listed(real.stdout), cch.git_normalized(str(keys)), real.stdout)
             self.assertIn(b"\0.Sub Ject.name\nv\0", real.stdout)
             var = subprocess.run(["git", "var", "GIT_CONFIG_SYSTEM"], capture_output=True, timeout=60,
                                  env={**os.environ, "GIT_CONFIG_SYSTEM": str(other), "LC_ALL": "C",
