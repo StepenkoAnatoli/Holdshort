@@ -4146,8 +4146,9 @@ def _audit_class(filename: str) -> tuple[str, str | None]:
             path = os.path.realpath(filename) if not filename.startswith("<") else filename
             lib = next((p for p in _AUDIT["stdlib"] if path.startswith(p)), None)
             root = _AUDIT["root"] + os.sep
-            if path.startswith(_AUDIT["third"]):
-                got = ("site", None)
+            site = next((p for p in _AUDIT["third"] if path.startswith(p)), None)
+            if site:  # an installed package's module, by its name under that directory (GPT on f8771df, F7)
+                got = ("site", path[len(site):].rsplit(".", 1)[0].replace(os.sep, "."))
             elif lib:
                 got = ("stdlib", path[len(lib):].rsplit(".", 1)[0].replace(os.sep, "."))
             elif path.startswith(root):
@@ -4261,15 +4262,9 @@ def _audit_event(event, args):
         return  # the standard library or this tool alone, or the code under test: not the test's effect
     if c == "test":
         filename = _audit_class(filename)[1]  # repository-relative
-    importer = next((m for m, _ in inside if m not in IMPORT_MACHINERY), None)  # a standard module's own body or
-    # function (importlib.util's body importing importlib._abc), not the machinery doing the import itself
-    if event in ("import", "exec") and importer is not None and (event == "import" or any(
-            m.startswith("importlib") for m, _ in inside)):
-        loaded = getattr(args[0], "co_filename", None) if event == "exec" else None
-        if (_stdlib_own(str(args[0])) if event == "import" else
-                _audit_class(loaded or "<?>")[0] in ("stdlib", "site")):
-            return  # a standard module's own (lazy) import of the standard library, within a call the test made; any
-            # other module a standard function imports on the test's behalf is judged at its line (GPT on eeed58f, F5)
+    if _lazy_own(event, args, inside):
+        return  # a standard module's own (lazy) import of the standard library, within a call the test made; any
+        # other module a standard function imports on the test's behalf is judged at its line (GPT on eeed58f, F5)
     if any(m.startswith("importlib") for m, _ in inside) and not (
             event in AUDIT_JUDGED and AUDIT_JUDGED[event][0] in ("write", "launch")):  # those: judged below, as such
         # the import machinery, on the test's behalf: judged as the import at this line, by what it loads
@@ -4347,6 +4342,22 @@ def _audit_event(event, args):
     else:
         rec.update(kind="unknown", args=repr(args)[:200])
         _audit_record(rec)
+
+
+def _lazy_own(event: str, args, inside: list) -> bool:
+    """A standard module's own (lazy) import of the standard library, within a call a test made: an import event of
+    a standard name (or the pinned absent fallback, _stdlib_own), or a load whose file is the standard library's,
+    by its path (positively verified, _audit_class), made by a standard module's body or function, not the import
+    machinery alone. Never an installed package (site-packages): its load is judged at the test's line like any
+    other module a standard function imports on the test's behalf (GPT on f8771df, F7)."""
+    importer = next((m for m, _ in inside if m not in IMPORT_MACHINERY), None)  # a standard module's own body or
+    # function (importlib.util's body importing importlib._abc), not the machinery doing the import itself
+    if event not in ("import", "exec") or importer is None or not (event == "import" or any(
+            m.startswith("importlib") for m, _ in inside)):
+        return False
+    if event == "import":
+        return _stdlib_own(str(args[0]))
+    return _audit_class(getattr(args[0], "co_filename", None) or "<?>")[0] == "stdlib"
 
 
 def _audit_forwarded(frame, rec: dict) -> bool:
@@ -4936,6 +4947,13 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 if not _import_allowed(module, ds):
                     return (f"{place}: the standard module {module} loaded at a line whose imports the inventory "
                             f"resolves to others ({_import_shown(ds)}: GPT on eeed58f, F5)")
+            if r["event"] == "exec" and r.get("loaded_class") == "site":  # an installed package: by the names its
+                module = str(r.get("loaded_module"))  # line imports, never as the standard library (F7)
+                module = module[:-9] if module.endswith(".__init__") else module
+                if not any(d == "file" or isinstance(d, frozenset) and any(module == n or n.startswith(module + ".")
+                                                                           for n in d) for d in ds):
+                    return (f"{place}: the installed module {module} loaded at a line whose imports the inventory "
+                            f"resolves to others ({_import_shown(ds)}: GPT on f8771df, F7)")
             loaded_text = texts.get((r.get("proc"), r["pid"], r.get("loaded")))
             if r["event"] == "exec" and r.get("loaded_class") == "code" and copy_of_repo(r["loaded"], loaded_text, r):
                 return None if "file" in ds else f"{place}: a copy of {r['loaded']} loaded where no file loader is " \

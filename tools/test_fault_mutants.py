@@ -6369,6 +6369,41 @@ class Matcher(unittest.TestCase):
         self.assertTrue(tool._audit_forwarded(frame, {"kind": "launch", "argv": ["r", "s"]}))
         self.assertFalse(tool._audit_forwarded(frame, {"kind": "launch", "argv": ["p"]}))
 
+    def test_r38_f7_an_installed_package_a_standard_helper_loads_is_the_tests(self):
+        """GPT on f8771df, F7: an isolated site directory holding a harmless package; a standard helper (pkgutil,
+        through the import machinery) loading it is not the standard library's own lazy import, while the same
+        helper loading a real standard module is (the control). At the matcher, the package's load is judged at the
+        test's line, by the names that line imports."""
+        tool = load_tool()
+        saved = dict(tool._AUDIT)
+        self.addCleanup(lambda: (tool._AUDIT.clear(), tool._AUDIT.update(saved)))
+        with tempfile.TemporaryDirectory() as site:
+            pkg = Path(site, "harmless_pkg")
+            pkg.mkdir()
+            Path(pkg, "__init__.py").write_text("X = 1\n", encoding="utf-8")
+            import json.decoder
+            import sysconfig
+            paths = sysconfig.get_paths()
+            tool._AUDIT.clear()
+            tool._AUDIT.update(classes={}, tools=frozenset(), root="/nonexistent-root", files=frozenset(),
+                               stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
+                               third=(os.path.realpath(site) + os.sep,))
+            installed = compile("X = 1\n", os.path.join(os.path.realpath(site), "harmless_pkg", "__init__.py"), "exec")
+            standard = compile("X = 1\n", json.decoder.__file__, "exec")
+            helper = [("importlib._bootstrap", "_call_with_frames_removed"), ("importlib._bootstrap", "_load"),
+                      ("pkgutil", "resolve_name")]
+            self.assertEqual(tool._audit_class(installed.co_filename), ("site", "harmless_pkg.__init__"))
+            self.assertFalse(tool._lazy_own("exec", (installed,), helper))  # judged at the test's line
+            self.assertTrue(tool._lazy_own("exec", (standard,), helper))  # control: the standard library's own
+        preds = {"tools/fx.py": {"lines": [("import", 5, 5, frozenset({"json"})),
+                                           ("import", 6, 6, frozenset({"harmless_pkg"}))], "templates": []}}
+        rec = {"event": "exec", "kind": "import", "class": "test", "file": "tools/fx.py", "line": 5,
+               "loaded": "/site/harmless_pkg/__init__.py", "loaded_class": "site",
+               "loaded_module": "harmless_pkg.__init__", "pid": 1, "proc": "p", "case": "tools.fx.T.test_a"}
+        got = tool.audit_problems([rec], preds, "/nonexistent-root")[0]
+        self.assertTrue(any("the installed module harmless_pkg" in p for p in got), got)
+        self.assertEqual(tool.audit_problems([dict(rec, line=6)], preds, "/nonexistent-root")[0], [])  # its name
+
     def test_gpt_r36_f5_an_import_event_is_the_module_its_line_names(self):
         preds = {"tools/fx.py": {"lines": [("import", 5, 5, frozenset({"json"})),
                                            ("import", 6, 6, frozenset({"hosts.grok", "hosts.grok.route"}))],
