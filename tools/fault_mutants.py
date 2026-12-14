@@ -3947,6 +3947,16 @@ AUDIT_IGNORED = {  # pinned: an event a host suite's own frame raises that neith
     "urllib.Request": "a request to a host suite's own loopback server: no file, no process, no code",
 }
 IMPORT_MACHINERY = frozenset({"importlib", "importlib._bootstrap", "importlib._bootstrap_external"})
+STDLIB_ABSENT_IMPORTS = {  # pinned: a module a standard module's own code tries, that no CPython has (it catches the
+    # ImportError); its name, and each package of it, is the standard library's own import, as a standard name is
+    "org.python.core": "pickle and copy (Python 3.10, 3.11) try Jython's PyStringMap at import",
+}
+
+
+def _stdlib_own(name: str) -> bool:
+    """A module a standard module's own code may import on its own account: a standard one, or a pinned
+    STDLIB_ABSENT_IMPORTS name or package of one (GPT on eeed58f, F5, on Python 3.10 and 3.11)."""
+    return _stdlib_module(name) or any(n == name or n.startswith(name + ".") for n in STDLIB_ABSENT_IMPORTS)
 AUDIT_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 AUDIT_SHUTIL = {"copytree", "copy", "copy2", "copyfile", "move", "rmtree", "copymode", "copystat", "copyfileobj"}
 _AUDIT: dict = {}
@@ -4094,7 +4104,7 @@ def _audit_event(event, args):
     if event in ("import", "exec") and importer is not None and (event == "import" or any(
             m.startswith("importlib") for m, _ in inside)):
         loaded = getattr(args[0], "co_filename", None) if event == "exec" else None
-        if (_stdlib_module(str(args[0])) if event == "import" else
+        if (_stdlib_own(str(args[0])) if event == "import" else
                 _audit_class(loaded or "<?>")[0] in ("stdlib", "site")):
             return  # a standard module's own (lazy) import of the standard library, within a call the test made; any
             # other module a standard function imports on the test's behalf is judged at its line (GPT on eeed58f, F5)

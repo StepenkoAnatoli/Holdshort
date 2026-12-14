@@ -5331,6 +5331,24 @@ class Inventory(unittest.TestCase):
             1 for k in tool.STARRED_CALLS if k[0] in (key[0], key[0] + " script") and k != key))
         self.assertEqual(tool.unpacking_problems([], None), [])  # a file with no pins: nothing stale
 
+    def test_r37_f5_a_standard_modules_absent_fallback_is_its_own_import(self):
+        """STDLIB_ABSENT_IMPORTS: each pinned name is one no CPython here can import, and one a standard module of
+        this Python tries where it says (on 3.12 and later the pin is unused); it and its packages are the standard
+        library's own import, as standard names are; nothing else is (GPT on eeed58f, F5)."""
+        import copy
+        import importlib.util
+        import inspect
+        import pickle
+        tool = load_tool()
+        for name, why in tool.STDLIB_ABSENT_IMPORTS.items():
+            self.assertIsNone(importlib.util.find_spec(name.split(".")[0]), name)
+            if sys.version_info < (3, 12):
+                self.assertTrue(any(f"from {name} import" in inspect.getsource(m) for m in (pickle, copy)), why)
+        for name in ("org", "org.python", "org.python.core", "os", "json.decoder"):
+            self.assertTrue(tool._stdlib_own(name), name)
+        for name in ("org.python.core.x", "orgx", "org2.python", "tools", "tools.fault_mutants", "requests"):
+            self.assertFalse(tool._stdlib_own(name), name)
+
     def test_r37_f12_a_script_that_runs_its_dashes_has_that_command_judged_at_its_launch(self):
         """A launch of a SCRIPT_RUNNERS script judges the command after its "--" at that launch: what the script
         forwards, by itself or through a keeper, is one its launch line judges (the coordinator on F2/F3, F12)."""
