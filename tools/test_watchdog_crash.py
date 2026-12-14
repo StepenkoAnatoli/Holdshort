@@ -1697,18 +1697,15 @@ REAL_KEEPER = os.path.realpath(ROOT / "tools" / "host_keeper.py")  # the keeper 
 # and as production names it on the keeper's command line (host_execution.KEEPER, from the tools directory this runner
 # gives the case program and the watchdog: ROOT is resolved)
 PRODUCTION_KEEPER = str(ROOT / "tools" / "host_keeper.py")
-# the sitecustomize this runner's Python ran at its start (a real path, or None): a process the recording Python starts
-# must have run the same (RECORD_HOOK runs it first), so that what this runner's Python is given, policies included,
-# reaches the processes it records
 
 
 # What the recording Python's context is checked on (GPT's seventieth review, F1: it differed from this runner's in its
 # executable, prefix, site order and startup, and a capability that differed there would have passed as production's
-# limit). The same probe runs under this runner's Python and under the recording one, each started as production
-# starts its keeper (python -E -s SCRIPT) with this runner's environment, the probe recorded by neither: what each has of
-# the two pidfd calls, what each call answers on a child of its own (pidfd_open, signal 0, SIGKILL), whose
-# sitecustomize ran, and the startup flags in effect. They must answer alike, or the test fails: never a skip, never an
-# "unavailable" taken as production's.
+# limit). The same probe runs under this runner's Python and under the recording one, in each launch role, started
+# with that role's flags (LAUNCH_ROLES, below: production's keeper, -E -s; C8's watchdog, none) and this runner's
+# environment, the probe recorded by neither: what each has of the two pidfd calls, what each call answers on a child
+# of its own (pidfd_open, signal 0, SIGKILL), whose sitecustomize ran, and the startup flags in effect. They must
+# answer alike, or the test fails: never a skip, never an "unavailable" taken as production's.
 CONTEXT_PROBE = r"""
 import errno, json, os, signal, subprocess, sys
 api = {"pidfd_open": hasattr(os, "pidfd_open"), "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}
@@ -4027,10 +4024,10 @@ def keeper_opened(record: list, child: int, keeper: int, python: str, command: l
     (`PYTHON -E -s <the real host_keeper.py> REPORT CONTROL LC_CTYPE -- COMMAND`: GPT's sixty-ninth review, F1, the
     keeper was started as a wrapper of the test's), the sitecustomize its Python ran, which must be the one this
     runner's Python runs when started as the keeper is, -E -s (startup_sitecustomize: so what this runner's Python is
-    given reaches it; never one from the user site or PYTHONPATH, which -E -s does not read), and whether its Python has pidfd_open; where it has it, the keeper
-    opened exactly two pidfds and made no other pidfd call (it is killed before any cleanup of its own): itself first,
-    as _hello does, then the command (CHILD), as it reports the command's pid; where it has not, none. Any other record
-    fails the test."""
+    given reaches it; never one from the user site or PYTHONPATH, which -E -s does not read), and whether its Python
+    has pidfd_open; where it has it, the keeper opened exactly two pidfds and made no other pidfd call (it is killed
+    before any cleanup of its own): itself first, as _hello does, then the command (CHILD), as it reports the command's
+    pid; where it has not, none. Any other record fails the test."""
     require(bool(record) and set(record[0]) == {"api", "argv", "pid", "sitecustomize"}
             and all("call" in e for e in record[1:]),
             f"the keeper's record does not start with its launch and whether its Python has pidfd_open, once: {record}")
