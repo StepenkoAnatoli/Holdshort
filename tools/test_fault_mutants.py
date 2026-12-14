@@ -5824,6 +5824,37 @@ class Inventory(unittest.TestCase):
         got = FM.b_row_problems(results, partial, rows, controls, None, {"m.T.t": ("fx/extra",)})
         self.assertTrue(any("its table's declared shared acts" in p and r2 in p for p in got), got)
 
+    def test_r39_f9_a_control_runs_exactly_the_shared_acts_and_every_row_is_classified(self):
+        """GPT on c53d5cc, F9: a fault row declares fault, its table declares setup shared, the row runs both; a
+        passing control runs neither: an error (a control runs exactly the declared shared acts). A declared row
+        nested above a leaf (its own B row) runs an act no row declares: an error, as for a leaf. Controls: the
+        control running setup; the nested row running only its own act."""
+        FM = load_tool()
+        level = FM.case_level
+
+        def case(label, parent="m.T.t"):
+            return parent + level([("tools/x.py", 3)], label, {})
+        row, control = case("fault"), case("control")
+        results = {c: {"outcome": "pass"} for c in ("m.T.t", row, control)}
+        rows = {("m.T.t", FM.case_label(row)): ("fx/fault",)}
+        controls = {("m.T.t", FM.case_label(control)): "an input"}
+        shared = {"m.T.t": ("fx/setup",)}
+        hits = {row: ["fx/fault", "fx/setup"], control: []}
+        got = FM.b_row_problems(results, hits, rows, controls, None, shared)
+        self.assertTrue(any(control in p and "did not run ['fx/setup']" in p for p in got), got)
+        self.assertEqual(FM.b_row_problems(results, {**hits, control: ["fx/setup"]}, rows, controls, None, shared),
+                         [])  # control: exactly the declared shared act
+        outer = case("outer")
+        inner = case("inner", outer)
+        results = {c: {"outcome": "pass"} for c in ("m.T.t", outer, inner, control)}
+        rows = {("m.T.t", FM.case_label(outer)): ("fx/outer",), ("m.T.t", FM.case_label(inner)): ("fx/inner",)}
+        hits = {outer: ["fx/outer", "fx/undeclared"], inner: ["fx/inner"], control: []}
+        got = FM.b_row_problems(results, hits, rows, controls)
+        self.assertTrue(any(outer + "\t" in p and "fx/undeclared" in p and "no row of its table declares" in p
+                            for p in got), got)
+        self.assertFalse([p for p in FM.b_row_problems(results, {**hits, outer: ["fx/outer"]}, rows, controls)
+                          if "no row of its table declares" in p])  # control: its own act only
+
     def test_gpt_r36_f11_a_worker_keeps_the_row_that_started_it(self):
         """GPT's two-row barrier (on eeed58f, F11): a worker started in row A, released after row B opened, acts for
         A, after A ended: recorded as late; a thread the test started acts for the test, never for the row open."""

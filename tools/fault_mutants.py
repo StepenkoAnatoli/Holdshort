@@ -6246,8 +6246,9 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
     sharing their acts can supply different values while the code under test runs: GPT on 5a84be7, F7).
     Every act a row or control of a table runs is classified (GPT on f8771df, F8): a row's own declared act, or one
     its table declares shared (shared: TABLE_SHARED_ACTS, setup every row of the table runs); anything else is an
-    error, and so is a declared shared act some row does not run. A control is compared with the declared shared
-    acts, never with what its rows happened to share.
+    error, and so is a declared shared act some row does not run. A control runs exactly the declared shared acts
+    (no fewer, no more), never compared with what its rows happened to share; every declared row is classified, a
+    nested one as a leaf (GPT on c53d5cc, F9).
     A pin naming no case of a test
     traced (traced: the full ids of the tests run; None: all) is an error."""
     by_test: dict[str, list[str]] = {}
@@ -6280,8 +6281,8 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
         declared_shared = set(shared.get(test, ()))
         everyone = set().union(*own.values())
         leaves = [c for c in cases if " @" in c and not any(o != c and o.startswith(c + " @") for o in cases)]
-        for case in leaves:  # GPT on f8771df, F8: every act a row runs, classified (a control: its own rule below)
-            if case in c_named:
+        for case in sorted(set(leaves) | set(own)):  # GPT on f8771df, F8: every act a row runs, classified: every
+            if case in c_named:  # leaf, and every declared row at any level (GPT on c53d5cc, F9); a control below
                 continue
             extra = sorted(set(hits.get(case, [])) - own.get(case, set()) - declared_shared - everyone)
             if extra:
@@ -6310,6 +6311,10 @@ def b_row_problems(results: dict, hits: dict, rows: dict, controls: dict, traced
             continue
         declared_shared = set(shared.get(test, ()))  # the declared set, never the rows' observed intersection (F8)
         for c in controls:
+            missing = sorted(declared_shared - set(hits.get(c, [])))  # exactly the declared set (GPT on c53d5cc, F9)
+            if missing:
+                problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that did not run {missing}, its table's "
+                                "declared shared acts: a control runs exactly them (GPT on c53d5cc, F9)")
             extra = sorted(set(hits.get(c, [])) - declared_shared)
             if extra:
                 problems.append(f"B_ROW\t{c}\ta control (CONTROL_CASES) that ran {extra}, acts its table does not "
