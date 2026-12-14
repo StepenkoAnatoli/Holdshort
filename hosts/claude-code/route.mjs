@@ -2844,8 +2844,10 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
   // the reason is written to the ledger and printed as given (break test of #193: H11)
   if (isStr(deviation) && secretClassesOf(deviation).length) throw invalid(`--deviation is shaped like a credential (${secretClassesOf(deviation).join(', ')}); it is written to the ledger as given, so nothing is written`);
   // gates.md binding item 3 rechecks current permission: Gate 1's project stops are part of it, so no default
-  if (!isProjectStop(projectStop)) throw invalid(`dispatch needs the current project-stop state: ${PROJECT_STOP_USAGE} (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)`);
+  // its depth first, as for every input, then its shape (GPT review of #193, round 39: R39-2; the shape check read it
+  // first, so a malformed state nested too deeply was named as malformed)
   checkInputDepth(projectStop, 'the project-stop state');
+  if (!isProjectStop(projectStop)) throw invalid(`dispatch needs the current project-stop state: ${PROJECT_STOP_USAGE} (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)`);
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
   if (!pr) throw invalid(`unknown profile ${redactText(String(profileId))}`);

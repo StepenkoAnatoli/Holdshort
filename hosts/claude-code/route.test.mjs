@@ -10767,3 +10767,35 @@ test('eleventh break test of #193 (H4): --__proto__ is an unknown option (exit 2
   assert.equal(readFileSync(join(t, 'ledger.jsonl'), 'utf8'), ledger, 'nothing written');
   assert.ok(!existsSync(join(t, 'qualification-stats.json')), 'no stats written');
 });
+
+// GPT review of #193, round 39 (R39-2), reproduced by the eleventh break test: dispatch read the project-stop state's
+// three fields before its depth was checked, so a malformed state nested more than 64 deep was refused as malformed,
+// where the README and the comment say the depth is checked before any other step reads it, as it is for every other input
+test('GPT review of #193, round 39 (R39-2): a malformed project-stop state nested more than 64 deep is refused as nested too deeply, before its shape is read', () => {
+  const objects = (n) => `${'{"a":'.repeat(n)}1${'}'.repeat(n)}`;
+  const arrays = (n) => `${'['.repeat(n)}${']'.repeat(n)}`;
+  const withX = (obj, x) => `${JSON.stringify(obj).slice(0, -1)},"x":${x}}`;
+  const noRedSuite = { gateOff: false, researchGateFailing: false };
+  const deep = 'route.mjs: the project-stop state nests objects and arrays more than 64 deep, so nothing is read from it or written\n';
+  const malformed = `route.mjs: dispatch needs the current project-stop state: --project-stop '{"redSuite":false,"gateOff":false,"researchGateFailing":false}' (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)\n`;
+  for (const [what, ps, stderr] of [
+    ['missing redSuite, one more key 64 deep (65 in all)', withX(noRedSuite, objects(64)), deep],
+    ['redSuite an array 64 deep (65 in all)', JSON.stringify({ ...CLEAR, redSuite: JSON.parse(arrays(64)) }), deep],
+    ['an array 20000 deep', arrays(20000), deep],
+    ['missing redSuite, one more key 63 deep (64 in all)', withX(noRedSuite, objects(63)), malformed],
+    ['redSuite an array 63 deep (64 in all)', JSON.stringify({ ...CLEAR, redSuite: JSON.parse(arrays(63)) }), malformed]
+  ]) {
+    const t = tmp();
+    run(req({ taskId: 'r39-2', category: 'fix' }), { traceDir: t });
+    const ledger = readFileSync(join(t, 'ledger.jsonl'), 'utf8');
+    const r = cli(['dispatch', 'r39-2', 'cc-opus-high', '--project-stop', ps, '--trace', t, '--now', NOW]);
+    assert.equal(r.code, 2, `${what}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stderr, stderr, what);
+    assert.equal(readFileSync(join(t, 'ledger.jsonl'), 'utf8'), ledger, `${what}: nothing written`);
+  }
+  // in-process too, and a state that is no object at all
+  const t = tmp();
+  run(req({ taskId: 'r39-2', category: 'fix' }), { traceDir: t });
+  assert.throws(() => dispatch('r39-2', 'cc-opus-high', { projectStop: JSON.parse(arrays(65)), traceDir: t, policyPath: POLICY_PATH, now: NOW }), { code: 2, message: deep.slice('route.mjs: '.length, -1) });
+  for (const projectStop of [null, 'clear', 1]) assert.throws(() => dispatch('r39-2', 'cc-opus-high', { projectStop, traceDir: t, policyPath: POLICY_PATH, now: NOW }), { code: 2, message: malformed.slice('route.mjs: '.length, -1) });
+});
