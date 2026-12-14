@@ -143,6 +143,11 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        own answer, as C35 on POSIX: the name git gives where it cannot read the file, and the
        file git reads where the port names one in the case's directory (run by the Windows
        CI job; skipped elsewhere).
+  C41. (the Windows CI job, 12d943b) a git config file in the commit holding a byte that is no
+       UTF-8 is read as git reads it: a Latin-1 user.name passes, where Windows' strict
+       os.fsdecode() stopped the check with a traceback; an include of a path that is no UTF-8
+       is skipped where nothing is there on POSIX, and fails closed on Windows, which takes a
+       name as UTF-8 alone.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -1606,7 +1611,9 @@ class CredentialHygiene(unittest.TestCase):
             checkout, machine = tmp / "checkout", tmp / "machine"
             subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
             machine.mkdir()
-            name = os.fsdecode(b"\xff.cfg")
+            # What os.fsdecode() gives for b"\xff.cfg" on POSIX; on Windows (UTF-16 names) the same lone surrogate is a
+            # name the filesystem takes, and git config holds its UTF-8 form (os.fsencode()'s there)
+            name = "\udcff.cfg"
             for n, (body, expected) in enumerate((("[core]\n\tabbrev = 9\n", 0), ("[unclosed\n", 2))):
                 with self.subTest(expected=expected):
                     tree = tmp / f"tree-{n}"
@@ -1617,7 +1624,7 @@ class CredentialHygiene(unittest.TestCase):
                         if not apfs_refused(e):
                             raise
                         self.skipTest(f"this filesystem refuses a name that is no UTF-8 ({e})")
-                    (tree / ".gitconfig").write_bytes(b"[include]\n\tpath = \xff.cfg\n")
+                    (tree / ".gitconfig").write_bytes(b"[include]\n\tpath = " + os.fsencode(name) + b"\n")
                     done = subprocess.run(
                         [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
                          str(checkout), "--committed-tree", str(tree)],
@@ -1937,6 +1944,38 @@ class CredentialHygiene(unittest.TestCase):
             # no UTF-8 and is refused (both counted with the port and ntpath on Linux, and asserted, so that a narrower
             # qualification cannot pass with fewer files read)
             self.assertEqual((qualified, refusals), (64, 1), "the cases that name a file, and the one refused")
+
+    # C41 ------------------------------------------------------------------
+    def test_c41_a_config_byte_that_is_no_utf8_is_read_as_git_reads_it(self):
+        """The Windows CI job (12d943b): the committed tree's config entries were decoded whole with os.fsdecode(),
+        which on Windows is strict UTF-8, so one byte that is no UTF-8 anywhere in a file the check reads (a Latin-1
+        user.name) stopped it with a traceback. It is read as git reads it; only an include's path is a name."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            env["PYTHONIOENCODING"] = "utf-8"
+            (tmp / "caller-home").mkdir()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            machine.mkdir()
+            nowhere = b"[include]\n\tpath = \xff-not-there.cfg\n"
+            for n, (label, body, expected, says) in enumerate((
+                    ("a Latin-1 user.name", b"[user]\n\tname = Jos\xe9\n", 0, ".gitconfig in the commit"),
+                    ("an include path that is no UTF-8", nowhere, 2 if sys.platform == "win32" else 0,
+                     "a path that is no UTF-8" if sys.platform == "win32" else ".gitconfig in the commit"))):
+                with self.subTest(label):
+                    tree = tmp / f"tree-{n}"
+                    tree.mkdir()
+                    (tree / ".gitconfig").write_bytes(body)
+                    done = subprocess.run(
+                        [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                         str(checkout), "--committed-tree", str(tree)],
+                        cwd=machine, capture_output=True, text=True, errors="surrogateescape", timeout=120, env=env)
+                    self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+                    self.assertIn(says, done.stdout + done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":

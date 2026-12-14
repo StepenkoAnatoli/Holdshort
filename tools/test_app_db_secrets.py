@@ -711,7 +711,8 @@ class AppDbSecrets(unittest.TestCase):
         and in the commit."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
-            name = os.fsdecode(b"p\xff")
+            # what os.fsdecode() gives for b"p\xff" on POSIX; on Windows (UTF-16 names) a lone surrogate is a name too
+            name = "p\udcff"
             try:
                 for root in (tmp / "machine", tmp / "tree"):
                     (root / ".config" / "freebuff-desktop" / "projects" / name).mkdir(parents=True)

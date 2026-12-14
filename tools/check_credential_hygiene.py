@@ -1188,12 +1188,21 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         if judged:
             read.append(label.rstrip(","))
         for entry in proc.stdout.split(b"\0"):
-            key, newline, value = os.fsdecode(entry).partition("\n")
-            if not (key == "include.path" or (key.startswith("includeif.") and key.endswith(".path"))):
+            # On the bytes: an entry is any bytes git read, and Windows' os.fsdecode() is strict UTF-8, so a byte that is
+            # no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check there with a traceback.
+            key, newline, raw_value = entry.partition(b"\n")
+            if not (key == b"include.path" or (key.startswith(b"includeif.") and key.endswith(b".path"))):
                 continue
             if not newline:
                 if judged:
-                    raise FailClosed(f"{label} has {key} with no value: git refuses it")
+                    raise FailClosed(f"{label} has {decode(key)} with no value: git refuses it")
+                continue
+            try:
+                value = os.fsdecode(raw_value)      # POSIX keeps every byte; Windows takes UTF-8 alone
+            except UnicodeDecodeError:
+                if judged:
+                    raise FailClosed(f"{label} includes {decode(raw_value)!r}, a path that is no UTF-8, which this "
+                                     "check does not model on Windows") from None
                 continue
             target = include_target(value, name, home)
             if target is None:
