@@ -82,7 +82,10 @@ def main() -> int:
           "the step `git rebase --continue` resumes run no pre-commit hook; CI gates those. The "
           "exceptions: an interactive rebase's `reword` step that applies cleanly and, with "
           "--rebase-merges, a `merge` step without -C run it (a `squash` or `fixup -c` step, "
-          "which writes a new message too, runs none).")
+          "which writes a new message too, runs none). A refusal there stops the rebase, but "
+          "`git rebase --continue` then keeps that commit as it is, with its old message, ungated; "
+          "a step that stopped for a conflict is committed by `git rebase --continue` ungated too, "
+          "with the step's own message (README.md, section 3, Enable contributor checks).")
     return 0
 
 

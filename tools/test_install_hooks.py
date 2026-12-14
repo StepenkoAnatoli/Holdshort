@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -86,11 +86,20 @@ class OnboardingPath(unittest.TestCase):
             orig = ih.REPO_ROOT
             ih.REPO_ROOT = c["dst"]
             ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            said = io.StringIO()
             try:
-                rc = ih.main()
+                with redirect_stdout(said):
+                    rc = ih.main()
             finally:
                 ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
             self.assertEqual(rc, 0, "install_hooks must succeed on a fresh clone")
+            # GPT review of bfbd312, R26-F4: the message says what a refused rebase step and one that stopped for
+            # a conflict keep, as the README and the hook's header do.
+            said = " ".join(said.getvalue().split())
+            self.assertIn("`git rebase --continue` then keeps that commit as it is, with its old message, ungated",
+                          said)
+            self.assertIn("a step that stopped for a conflict is committed by `git rebase --continue` ungated too, "
+                          "with the step's own message", said)
             configured = subprocess.run(
                 ["git", "config", "--get", "core.hooksPath"],
                 cwd=c["dst"], env=c["env"], capture_output=True, text=True, check=True
