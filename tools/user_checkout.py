@@ -146,7 +146,7 @@ _LINUX_MAGIC = {0xEF53: "ext2/ext3/ext4", 0x58465342: "xfs", 0x9123683E: "btrfs"
                 0x858458F6: "ramfs", 0x794C7630: "overlay", 0x2FC12FC1: "zfs", 0xF2F52010: "f2fs",
                 0xCA451A4E: "bcachefs", 0x4D44: "vfat", 0x2011BAB0: "exfat", 0xFE534D42: "smb2",
                 0xFF534D42: "cifs", 0x517B: "smb", 0x6969: "nfs", 0x65735546: "fuse", 0x01021997: "9p",
-                0x7366746E: "ntfs"}
+                0x7366746E: "ntfs3", 0x5346544E: "ntfs"}
 
 # Where Linux's struct statfs keeps f_type, by the machine os.uname() names: its first field, a `long` on these (the
 # C unsigned long of the running Python, whose low 32 bits hold the magic, in its byte order; a 32-bit Python on a

@@ -2883,6 +2883,12 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn(f"where statfs() puts f_type on {machine!r} is not modeled", str(raised.exception))
         if sys.platform == "linux":
             self.assertIn(os.uname().machine, uc._STATFS_LONG_F_TYPE | uc._STATFS_U32_BE_F_TYPE, "this machine")
+        # R28-F6: the ntfs3 driver's magic and the legacy ntfs driver's, named as their own; neither is modeled
+        for magic, name in ((0x7366746E, "ntfs3"), (0x5346544E, "ntfs")):
+            with self.subTest(magic=f"0x{magic:x}"):
+                raw = magic.to_bytes(8, "little") + bytes(112)
+                self.assertEqual(uc._LINUX_MAGIC.get(uc._linux_f_type(raw, "x86_64", 8, "little")), name)
+                self.assertNotIn(name, uc._MODELED_FILE_SYSTEMS)
 
     @unittest.skipIf(sys.platform == "win32", "macOS's statfs() gives a POSIX path as the mount point")
     def test_c55_the_mount_point_statfs_gives_on_macos_is_a_directory_on_the_paths_device(self):
