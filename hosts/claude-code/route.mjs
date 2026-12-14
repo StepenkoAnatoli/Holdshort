@@ -2233,6 +2233,16 @@ function latestOutcomes(records) {
   return [...latest.values()];
 }
 
+// the entry of a map whose keys are read from input (a request's category, which may be any string, or a profile id), made
+// an own member: `map[key] ??= value` reads an inherited member for a key named like one of Object.prototype's
+// ("constructor", "toString", "__proto__"), so the entry was never made (eleventh break test of #193: H1c; before, under an
+// untiered policy a task last decided in such a category made rate and every later decide on the trace an unexpected
+// error, exit 1, and "__proto__" counted the outcome on Object.prototype itself)
+function ownEntry(map, key, make) {
+  if (!Object.hasOwn(map, key)) Object.defineProperty(map, key, { value: make(), writable: true, enumerable: true, configurable: true });
+  return map[key];
+}
+
 // under an enforced policy the streams are per (profile, category, tier) (D7, proposal 2.3-2.4): stats keys and proposals
 // read '<category>@T<k>'; a profile is qualified at tier k when it holds the category at k or above. Untiered: per
 // (profile, category), as before
@@ -2256,14 +2266,10 @@ function learn(policy, records, catMap, reference = () => null) {
     // the tier that decision declares, null for none: a typed reference to this outcome carries it, or none (E1, E7)
     const declared = (d && entry?.declared && Object.hasOwn(entry.declared, d['decision-seq']) ? entry.declared[d['decision-seq']] : entry?.latestDeclared) ?? null;
     const label = tiered && cat !== 'unknown' ? `${cat}@${tier}` : cat;
-    stats[pid] ??= {};
-    stats[pid][label] ??= { ...Object.fromEntries(OUTCOMES.map((o) => [o, 0])), deviations: 0 };
-    const s = stats[pid][label];
+    const s = ownEntry(ownEntry(stats, pid, () => ({})), label, () => ({ ...Object.fromEntries(OUTCOMES.map((o) => [o, 0])), deviations: 0 }));
     s[value] += 1;
     if (d && isDeviation(d)) s.deviations += 1;
-    streams[pid] ??= {};
-    streams[pid][label] ??= { cat, tier, list: [] };
-    streams[pid][label].list.push({ value, task: r['task-id'], ms: isoMs(r.ts), seq: r.seq, declared });
+    ownEntry(ownEntry(streams, pid, () => ({})), label, () => ({ cat, tier, list: [] })).list.push({ value, task: r['task-id'], ms: isoMs(r.ts), seq: r.seq, declared });
   }
   const proposals = [];
   for (const pid of Object.keys(streams).sort()) {

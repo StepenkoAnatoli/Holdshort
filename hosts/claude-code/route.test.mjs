@@ -10840,3 +10840,31 @@ test('GPT review of #193, round 39 (R39-1): a stored request nested so its decis
     }
   }
 });
+
+// eleventh break test of #193 (H1c): learn() kept its counts in plain objects keyed by the profile id and the category, and a
+// request may name any category, so one named like a member of Object.prototype found the inherited member under ??=:
+// under an untiered policy, a task last decided in such a category made rate and every later decide on the trace an
+// unexpected error (exit 1), and "__proto__" counted the outcome on Object.prototype itself. Through the CLI, so a run of
+// the old code changes no object of this process
+test('eleventh break test of #193 (H1c): an outcome whose task was last decided in a category named like an Object.prototype member counts under that category, and rate and decide read the trace', () => {
+  for (const cat of ['constructor', 'toString', '__proto__']) {
+    const t = tmp();
+    assert.equal(cli(['decide', writeJson(req({ taskId: 'h1c', category: 'fix' })), '--trace', t]).code, 0, `${cat}: decide`);
+    const fp = JSON.parse(readFileSync(join(t, 'decisions', 'h1c-1.json'), 'utf8'))['brief-fingerprint'];
+    assert.equal(cli(['dispatch', 'h1c', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]).code, 0, `${cat}: dispatch`);
+    const o = cli(['outcome', writeJson(outcome({ 'task-id': 'h1c', outcome: 'accepted', 'original-brief-fingerprint': fp })), '--trace', t, '--now', NOW]);
+    assert.equal(o.code, 0, `${cat}: outcome: ${o.stderr}`);
+    // a later decision of the task in that category: the request admits it (the route is blocked, no category of the policy)
+    const d2 = cli(['decide', writeJson({ ...req({ taskId: 'h1c', category: 'fix' }), category: cat }), '--trace', t]);
+    assert.equal(d2.code, 0, `${cat}: decide in ${cat}: ${d2.stderr}`);
+    assert.equal(readdirSync(join(t, 'decisions')).length, 2, cat);
+    const r = cli(['rate', '--trace', t, '--now', NOW]);
+    assert.equal(r.code, 0, `${cat}: rate: ${r.stderr}`);
+    // the outcome counts under the category its task was last decided in, as for any category: an own key, "__proto__" too
+    const stats = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).stats['cc-opus-high'];
+    assert.deepEqual(Object.keys(stats), [cat], `${cat}: ${JSON.stringify(stats)}`);
+    assert.equal(stats[cat].accepted, 1, cat);
+    const d3 = cli(['decide', writeJson(req({ taskId: 'h1c-next', category: 'fix' })), '--trace', t]);
+    assert.equal(d3.code, 0, `${cat}: a later decide on the trace: ${d3.stderr}`);
+  }
+});
