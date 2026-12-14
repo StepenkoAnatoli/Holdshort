@@ -80,8 +80,9 @@ def main() -> int:
           "Every `git commit` now runs the full regression gate on this clone. A merge git "
           "completes on its own, a cherry-pick, revert or rebase step that applies cleanly, and "
           "the step `git rebase --continue` resumes run no pre-commit hook; CI gates those. The "
-          "exception: an interactive rebase's step that applies cleanly and writes a new message "
-          "(a `reword`, or with --rebase-merges a `merge` without -C) runs it.")
+          "exceptions: an interactive rebase's `reword` step that applies cleanly and, with "
+          "--rebase-merges, a `merge` step without -C run it (a `squash` or `fixup -c` step, "
+          "which writes a new message too, runs none).")
     return 0
 
 

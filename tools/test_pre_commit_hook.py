@@ -702,7 +702,8 @@ class OperationsInProgress(HookCase):
     @staticmethod
     def _sequence_editor(s: "Scratch") -> str:
         """A command for GIT_SEQUENCE_EDITOR and GIT_EDITOR: `<cmd> <mode>`. Mode `msg` adds "-reworded" to a
-        message's first line; the others change the rebase's todo list (`merge` drops a merge step's `-C <commit>`)."""
+        message's first line that is neither blank nor a comment; the others change the rebase's todo list (`merge`
+        drops a merge step's `-C <commit>`; `squash` and `fixup-c` make the second pick a `squash` or a `fixup -c`)."""
         edit = s.root / "edit.py"
         edit.write_text(
             "import re, sys\n"
@@ -717,9 +718,14 @@ class OperationsInProgress(HookCase):
             "    text = text.replace('merge -C', 'merge -c', 1)\n"
             "elif mode == 'merge':\n"
             "    text = re.sub(r'^merge -C \\S+ ', 'merge ', text, count=1, flags=re.M)\n"
+            "elif mode in ('squash', 'fixup-c'):\n"
+            "    second = [m.start() for m in re.finditer(r'^pick ', text, flags=re.M)][1]\n"
+            "    text = text[:second] + ('squash ' if mode == 'squash' else 'fixup -c ') + text[second + 5:]\n"
             "elif mode == 'msg':\n"
-            "    first, _, rest = text.partition('\\n')\n"
-            "    text = first + '-reworded\\n' + rest\n"
+            "    lines = text.split('\\n')\n"
+            "    at = next(i for i, line in enumerate(lines) if line.strip() and not line.startswith('#'))\n"
+            "    lines[at] += '-reworded'\n"
+            "    text = '\\n'.join(lines)\n"
             "open(path, 'w', encoding='utf-8', newline='').write(text)\n"
             "if mode != 'msg':\n"
             "    open(__file__[:-len('edit.py')] + 'todo-seen', 'w', encoding='utf-8').write(text)\n",
@@ -859,6 +865,38 @@ class OperationsInProgress(HookCase):
                             self.assertEqual(s.out("log", "-1", "--format=%s"), message)
                     self.assert_dirt_untouched(s, "untracked")
                     self.assert_no_leftovers(s)
+
+    def test_a_squash_or_fixup_c_step_runs_no_hook(self):
+        # Break test of 08f6ac5, H4: the texts said an interactive rebase's step that applies cleanly and writes a
+        # new message runs pre-commit. A `squash` and a `fixup -c` step write one too, and git runs no hook for
+        # either: with a failing gate the rebase still finishes, one commit with the new message.
+        for form in ("squash", "fixup-c"):
+            with self.subTest(step=form):
+                s = self.scratch()
+                run = self._sequence_editor(s)
+                base = s.out("rev-parse", "HEAD")
+                for n in ("first", "second"):
+                    s.write("g.txt", f"g-{n}\n")
+                    s.git("commit", "-qam", n, "--no-verify")
+                env = dict(s.env, GIT_SEQUENCE_EDITOR=f"{run} {form}", GIT_EDITOR=f"{run} msg")
+                s.add_dirt("untracked")
+                s.set_gate("fail")
+                if s.record.exists():
+                    s.record.unlink()
+                done = subprocess.run(["git", "rebase", "-i", "HEAD~2"], cwd=s.repo, env=env,
+                                      capture_output=True, text=True, timeout=300)
+                word = {"squash": "squash", "fixup-c": "fixup -c"}[form]
+                self.assertIn(f"\n{word} ", "\n" + s.root.joinpath("todo-seen").read_text(encoding="utf-8"),
+                              "precondition: the second step is a " + word)
+                self.assertFalse(s.record.exists(), "git runs no hook for the step")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertNotIn("rebase-merge", s.state())
+                self.assertEqual(s.parents(), [base], "the two commits are one")
+                self.assertEqual(s.out("log", "-1", "--format=%s"),
+                                 {"squash": "first", "fixup-c": "second"}[form] + "-reworded",
+                                 "the step wrote a new message")
+                self.assert_dirt_untouched(s, "untracked")
+                self.assert_no_leftovers(s)
 
 
 class FailingGate(HookCase):
