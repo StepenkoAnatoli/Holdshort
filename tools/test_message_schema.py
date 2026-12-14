@@ -28,8 +28,8 @@ Invariants:
       is not "nothing at the name", which Windows reports for a name below a loop (ENOENT), where
       POSIX reports the loop. Natively, and with os.lstat() answering as Windows does.
   T14. (break test of 4b9b2dc) a store with a -wal file beside it fails unread, whatever its header
-      says (SQLite opens it in WAL mode, making a -shm file, or deleting the -wal beside a store of
-      0 bytes), and nothing is made or removed beside it; so does a link to a store with a -wal
+      says (SQLite 3.53.1 opened it in WAL mode, making a -shm file, or deleting the -wal beside a store
+      of 0 bytes), and nothing is made or removed beside it; so does a link to a store with a -wal
       beside the file it leads to. A -shm or a -journal file alone is read and left as it was.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
@@ -350,6 +350,8 @@ class MessageSchema(unittest.TestCase):
                     self.assertIn(f"{p}: a -wal file is beside it ({p}-wal), so not read: where that file holds data",
                                   r.stdout)
                     self.assertNotIn("SQLite would open", r.stdout)
+                    # GPT review of 08f6ac5, R25-F4: what SQLite does with a -wal that holds data is what it may do
+                    self.assertIn("SQLite may open the store in WAL mode and make or remove files beside it", r.stdout)
                     self.assertEqual(files(where), before, "nothing is made or removed beside the store")
             # controls: a -shm or a -journal file alone beside a rollback-journal store is read and left as it was
             for sidecar in ("-shm", "-journal"):
