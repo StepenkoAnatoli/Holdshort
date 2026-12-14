@@ -11097,3 +11097,26 @@ test('twelfth break test of #193 (H1): a task is read in the category of its lat
   // the latest decision: review at seqs 9, 10 and 11; fix, the decision at seq 1, over either hand-walked file
   assert.deepEqual(read, ['seq 9: review', 'seq 10: review', 'seq 11: review', 'aa-h1: fix', 'zz-h1: fix']);
 });
+
+// twelfth break test of #193 (H3): the policy check of the lead-direct price read `>= 0`, which JavaScript also answers
+// true for null, "50", true, "" and [], while every bound reads the price only as a number (outRate). Such a policy
+// loaded, and each delegate's all-in bound then carried no brief overhead, a silent zero the README says never occurs
+test('twelfth break test of #193 (H3): a lead-direct price that is not a non-negative number is refused at load, as the brief overhead could not be bounded', () => {
+  const leadModel = profileOf(POLICY, POLICY.economics['lead-direct-profile']).model;
+  const read = [];
+  for (const v of [50, 0, null, '50', true, '', [], {}, -1, 'ABSENT']) {
+    const path = policyWith((p) => { if (v === 'ABSENT') delete p.prices[leadModel].output_rate_per_mtok; else p.prices[leadModel].output_rate_per_mtok = v; });
+    try {
+      const policy = loadPolicy(path);
+      const d = computeDecision(req({ taskId: 'h3', category: 'fix', acceptanceChecks: checksFor('fix'), estimatedTokens: 50000 }), policy, []);
+      read.push(`${JSON.stringify(v)}: loads, overhead ${d.candidates['cc-opus-high']['overhead-bound-usd']}`);
+    } catch (e) {
+      read.push(`${JSON.stringify(v)}: ${e.code} ${e.message}`);
+    }
+  }
+  const refused = 'invalid policy: the lead-direct profile has no price; brief overhead cannot be bounded';
+  assert.deepEqual(read, [
+    '50: loads, overhead 1', '0: loads, overhead 0',
+    ...['null', '"50"', 'true', '""', '[]', '{}', '-1', '"ABSENT"'].map((v) => `${v}: 2 ${refused}`)
+  ]);
+});

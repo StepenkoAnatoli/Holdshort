@@ -544,7 +544,10 @@ function validatePolicy(p, baseDir, frozen = false) {
   const e = p.economics;
   if (!e || !ids.has(e['lead-direct-profile']) || !isInt(e['direct-max-tokens']) || !isInt(e['delegate-overhead-tokens'])) fail('economics incomplete');
   const lead = p.profiles.find((x) => x.id === e['lead-direct-profile']);
-  if (!(p.prices[lead.model]?.output_rate_per_mtok >= 0)) fail('the lead-direct profile has no price; brief overhead cannot be bounded');
+  // read as every bound reads it (outRate: a number, 0 or more): `>= 0` alone also admits null, "50", true, "" and [], which
+  // the bounds then read as no price, so each delegate's bound carried no brief overhead, a silent zero (twelfth break
+  // test of #193: H3)
+  if (outRate(p, lead) === null) fail('the lead-direct profile has no price; brief overhead cannot be bounded');
   // E2: under "evidence": "typed" every qualified-for entry needs a PASS grade entry or an accepted reference for its
   // category at its tier or above (untiered: of its category). The validator counts no passes; the lead's rules do.
   // E3: the lead-direct profile is exempt - its qualifications are the operator's authorization of the lead's own inline
