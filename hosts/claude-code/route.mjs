@@ -2171,7 +2171,11 @@ function counters(st, calls = st.callsUsed, repairs = st.repairsUsed) {
 // one before host-policy-5, or under an untiered policy) counts at T1
 function categoryMap(traceDir) {
   const dir = join(traceDir, 'decisions');
-  const map = {};
+  // a task id is a key of its own: the map has no prototype, so an id named like a member of Object.prototype
+  // ("constructor", "toString", "valueOf"), which TASK_ID admits, is that task's entry, not the inherited member (eleventh
+  // break test of #193: H1; before, the first decision of such a task made every later decide and rate on the trace an
+  // unexpected error, exit 1, and every policy whose typed references name the trace invalid)
+  const map = Object.create(null);
   if (!existsSync(dir)) return map;
   for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
     let bytes;
@@ -2231,7 +2235,9 @@ function learn(policy, records, catMap, reference = () => null) {
     const value = outcomeValue(r);
     const pid = tupleId(r.profile);
     if (!value || !pid) continue;
-    const m = catMap[r['task-id']];
+    // an own entry only: a caller's map may be a plain object (computeDecision's default, the recheck's), whose inherited
+    // members are no task's (H1)
+    const m = Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
     const entry = typeof m === 'string' ? { category: m, tier: 'T1', tiers: {}, declared: {}, latestDeclared: null } : m;
     const cat = entry?.category ?? 'unknown';
     const d = dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`);

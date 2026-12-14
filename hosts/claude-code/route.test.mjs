@@ -10685,3 +10685,39 @@ test('GPT review of #193, round 38 (R38-1): a ledger or usage.jsonl line, a deci
     } else assert.equal(r.code, 0, `referenced Outcome 128 deep: ${r.stderr}`);
   }
 });
+
+// eleventh break test of #193 (H1): TASK_ID admits an id named like a member of Object.prototype, and categoryMap kept the
+// decisions in a plain object, so such an id found the inherited member: the first decision of the task was written, and
+// every later decide and rate on the trace was an unexpected error (exit 1); a policy whose typed references name the
+// trace was invalid. Through the CLI, so a run of the old code changes no object of this process
+test('eleventh break test of #193 (H1): a task id named like an Object.prototype member is its own entry: later decides, rate and a policy\'s typed references read the trace as for any other id', () => {
+  for (const id of ['constructor', 'toString', 'valueOf', 'hasOwnProperty']) {
+    const t = tmp();
+    for (const [task, file] of [[id, `${id}-1.json`], ['h1-other', 'h1-other-1.json'], [id, `${id}-2.json`]]) {
+      const r = cli(['decide', writeJson(req({ taskId: task, category: 'fix' })), '--trace', t]);
+      assert.equal(r.code, 0, `${id}, decide ${task}: ${r.stderr}`);
+      assert.ok(existsSync(join(t, 'decisions', file)), `${id}, decide ${task}: ${file}`);
+    }
+    const fp = JSON.parse(readFileSync(join(t, 'decisions', `${id}-2.json`), 'utf8'))['brief-fingerprint'];
+    assert.equal(cli(['dispatch', id, 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]).code, 0, `${id}: dispatch`);
+    const o = cli(['outcome', writeJson(outcome({ 'task-id': id, outcome: 'accepted', 'original-brief-fingerprint': fp })), '--trace', t, '--now', NOW]);
+    assert.equal(o.code, 0, `${id}: outcome: ${o.stderr}`);
+    const r = cli(['rate', '--trace', t, '--now', NOW]);
+    assert.equal(r.code, 0, `${id}: rate: ${r.stderr}`);
+    // the outcome counts under the category its task was decided in, not as unknown
+    const stats = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).stats['cc-opus-high'];
+    assert.deepEqual(Object.keys(stats), ['fix'], `${id}: ${JSON.stringify(stats)}`);
+    assert.equal(stats.fix.accepted, 1, id);
+  }
+  // a policy's typed references to a store that holds a decision of "constructor": the committed policy's references,
+  // feature off, to a copy of the committed store
+  const d = tmp();
+  for (const sub of ['decisions', 'outcomes']) cpSync(join(HERE, 'trace', sub), join(d, 'trace', sub), { recursive: true });
+  cpSync(join(HERE, 'trace', 'ledger.jsonl'), join(d, 'trace', 'ledger.jsonl'));
+  const policy = join(d, 'host-policy-live-off.json');
+  writeFileSync(policy, featureOff(COMMITTED_POLICY));
+  assert.equal(cli(['decide', writeJson(req({ taskId: 'constructor', category: 'fix' })), '--trace', join(d, 'trace'), '--policy', POLICY_PATH]).code, 0);
+  const r = cli(['rate', '--trace', join(d, 'trace'), '--policy', policy, '--now', NOW]);
+  assert.equal(r.code, 0, `rate under the policy whose references name the store: ${r.stderr}`);
+  assert.equal(cli(['decide', writeJson(req({ taskId: 'h1-ref', category: 'fix' })), '--trace', tmp(), '--policy', policy]).code, 0, 'the policy is valid');
+});
