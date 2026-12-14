@@ -1744,23 +1744,20 @@ def startup_sitecustomize(python: str, role: str) -> str | None:
 # The hook is a .pth file in this interpreter's own site-packages (read at every start, -E -s included), written for
 # this run alone and removed at its exit. Its one line does nothing unless the process's environment has this run's own
 # variable, HOLDSHORT_RECORD_HOOK_<token> (-E keeps it, its name not being PYTHON*), whose value is the hook's file
-# (RECORD_HOOK, in a directory of this run's), which it then runs; the hook itself does nothing but in a process that
-# HOLDSHORT_RECORD names. Every other process of this interpreter, another run's included, finds no such variable. The
-# file is named for this run (its pid and start time, and a random part) and sorts after any other .pth; one a run
-# killed before its exit left is removed by a later run once its owner is shown gone (its pid no longer names a process
-# started at that time). Where the hook cannot be written (a read-only site-packages), or a process of this interpreter
-# started -E -s is not recorded through it, the tests that record skip with that reason, or fail with
-# HOLDSHORT_REQUIRE_SECCOMP=1: they never run another interpreter.
-RECORD_PTH = re.compile(r"zzzz_holdshort_record_(\d+)_(\d+)_[0-9a-f]+\.pth")
-RECORDING: dict[str, str] = {}  # this run's hook once asked for: variable, value (its file), pth, where; or unavailable
-
-
-def own_start(pid: int) -> int | None:
-    """Process PID's start time, from /proc, or None where there is no such process."""
-    try:
-        return parse_stat(Path(f"/proc/{pid}/stat").read_text(), pid)[2]
-    except (FileNotFoundError, ProcessLookupError):
-        return None
+# (RECORD_HOOK, beside it), which it then runs; the hook itself does nothing but in a process that HOLDSHORT_RECORD
+# names. Every other process of this interpreter, another run's included, finds no such variable. The run's three files
+# (zzzz_holdshort_record_<token>.lock, .pth and .hook; the token random) sort after any other .pth, and are owned by the
+# lock: the run holds it locked (flock) for its whole life, made under a temporary name, locked, and only then renamed
+# into place, so that no sweep finds it unlocked while its owner lives. A run killed before its exit leaves them, and a
+# later run removes them only once it can take that lock itself, without waiting: never from a pid or a start time,
+# which name a process only in their own PID namespace and boot (GPT's seventy-second review, F3: a live run of another
+# PID namespace, sharing this interpreter, was taken for gone, and its hook removed). What it cannot remove is said, not
+# ignored. Where the hook cannot be written (a read-only site-packages), or a process of this interpreter started -E -s
+# is not recorded through it, the tests that record skip with that reason, or fail with HOLDSHORT_REQUIRE_SECCOMP=1:
+# they never run another interpreter.
+RECORD_LOCK = re.compile(r"zzzz_holdshort_record_([0-9a-f]{16})\.lock")
+RECORDING: dict = {}  # this run's hook once asked for: variable, value (its file), pth, lock (its descriptor); or
+# unavailable
 
 
 def recording_site(python: str) -> str:
@@ -1778,53 +1775,111 @@ def recording_site(python: str) -> str:
     return found
 
 
-def remove_left_hooks(site_dir: str) -> list[str]:
-    """Each recording hook's .pth in SITE_DIR whose owner is gone (its pid no longer names a process started at the
-    time in its name), removed; the names removed. Nothing is signalled."""
-    removed = []
+def hook_files(site_dir: str, token: str) -> dict[str, str]:
+    """The files of the recording hook TOKEN in SITE_DIR: its lock, its .pth and its hook."""
+    return {kind: os.path.join(site_dir, f"zzzz_holdshort_record_{token}.{kind}") for kind in ("lock", "pth", "hook")}
+
+
+def claim_hook(site_dir: str) -> tuple[dict[str, str], int]:
+    """A new recording hook's files in SITE_DIR (hook_files), claimed for this process: their lock made under a
+    temporary name, locked (flock, without waiting: it is new), and only then renamed into place, so that a sweep
+    (remove_left_hooks) never finds it unlocked while this process holds the descriptor returned, which it keeps open
+    until its hook is removed (remove_recording_hook). Neither the .pth nor the hook is written yet."""
+    import fcntl
+    import secrets
+    token = secrets.token_hex(8)
+    files, part = hook_files(site_dir, token), os.path.join(site_dir, f".holdshort_record_{token}.part")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.rename(part, files["lock"])
+    except BaseException:
+        os.close(fd)
+        Path(part).unlink(missing_ok=True)
+        raise
+    return files, fd
+
+
+def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
+    """The files of each recording hook in SITE_DIR whose owner has ended, removed: those whose lock this process can
+    take at once (flock, without waiting), which only the owner's end releases; one whose lock is held is left, wherever
+    its owner runs. Returns (the locks removed, {lock: why} for those not removed). Nothing is signalled, and no pid is
+    read."""
+    import fcntl
+    removed, failed = [], {}
     for name in sorted(os.listdir(site_dir)):
-        named = RECORD_PTH.fullmatch(name)
-        if named and own_start(int(named[1])) != int(named[2]):
-            Path(site_dir, name).unlink(missing_ok=True)
-            removed.append(name)
-    return removed
+        named = RECORD_LOCK.fullmatch(name)
+        if not named:
+            continue
+        try:
+            fd = os.open(os.path.join(site_dir, name), os.O_RDONLY)
+        except FileNotFoundError:  # removed meanwhile, by its owner or another sweep
+            continue
+        except OSError as e:
+            failed[name] = repr(e)
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:  # held: its owner runs
+                continue
+            except OSError as e:
+                failed[name] = repr(e)
+                continue
+            files = hook_files(site_dir, named[1])
+            try:
+                for kind in ("pth", "hook", "lock"):  # the lock last, still held
+                    Path(files[kind]).unlink(missing_ok=True)
+                removed.append(name)
+            except OSError as e:
+                failed[name] = repr(e)
+        finally:
+            os.close(fd)
+    return removed, failed
 
 
 def remove_recording_hook(hook: dict) -> None:
-    """HOOK removed: its .pth, then its directory."""
-    if hook.get("pth"):
-        Path(hook["pth"]).unlink(missing_ok=True)
-    if hook.get("where"):
-        shutil.rmtree(hook["where"], ignore_errors=True)
+    """HOOK removed: its .pth, its hook file, then its lock, still held, which is then released. An error is raised."""
+    for kind in ("pth", "hook", "lock_path"):
+        if hook.get(kind):
+            Path(hook[kind]).unlink(missing_ok=True)
+    if hook.get("lock") is not None:
+        os.close(hook.pop("lock"))
 
 
 def install_recording_hook(python: str, hook: dict) -> None:
     """The recording hook installed for PYTHON into HOOK: {"variable": ..., "value": ...} to add to the environment of a
-    process to record (with HOLDSHORT_RECORD naming its script), and where it is ("pth", "where"; removed by
-    remove_recording_hook, also where this raises). It is shown working first: a script of this run's, started with
-    PYTHON -E -s as production starts its keeper, must be recorded through it, its command line naming PYTHON."""
-    import secrets
+    process to record (with HOLDSHORT_RECORD naming its script), and its files and lock ("pth", "hook", "lock_path",
+    "lock"; removed by remove_recording_hook, also where this raises). A sweep of the files left by runs that have ended
+    comes first (remove_left_hooks; what it could not remove is said on stderr). The hook is shown working first: a
+    script of this run's, started with PYTHON -E -s as production starts its keeper, must be recorded through it, its
+    command line naming PYTHON."""
     site_dir = recording_site(python)
-    remove_left_hooks(site_dir)
-    token = f"{os.getpid()}_{own_start(os.getpid())}_{secrets.token_hex(4)}"
-    hook["where"] = where = tempfile.mkdtemp(prefix="holdshort-record-")
-    path = os.path.join(where, "holdshort_record.py")
-    Path(path).write_text(RECORD_HOOK)
-    variable = f"HOLDSHORT_RECORD_HOOK_{token}"
-    pth = os.path.join(site_dir, f"zzzz_holdshort_record_{token}.pth")
-    with open(pth, "x") as out:
-        hook.update(variable=variable, value=path, pth=pth)
+    _, failed = remove_left_hooks(site_dir)
+    if failed:
+        sys.stderr.write(f"recording hooks left in {site_dir} that could not be removed: {failed}\n")
+    files, hook["lock"] = claim_hook(site_dir)
+    hook.update(lock_path=files["lock"], hook=files["hook"])
+    Path(files["hook"]).write_text(RECORD_HOOK)
+    variable = f"HOLDSHORT_RECORD_HOOK_{RECORD_LOCK.fullmatch(os.path.basename(files['lock']))[1]}"
+    with open(files["pth"], "x") as out:
+        hook.update(variable=variable, value=files["hook"], pth=files["pth"])
         out.write(f"import os; (_hook := os.environ.get({variable!r})) and "
                   f"exec(compile(open(_hook).read(), _hook, 'exec'), {{'__name__': 'holdshort_record'}})\n")
-    probe, log = os.path.join(where, "probe.py"), os.path.join(where, "probe.jsonl")
-    Path(probe).write_text("pass\n")
-    env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}), **{variable: path})
-    done = subprocess.run([python, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
-                          timeout=60, env=env, check=False)
-    head = json.loads(Path(log).read_text().splitlines()[0]) if os.path.exists(log) else None
+    where = tempfile.mkdtemp(prefix="holdshort-record-probe-")
+    try:
+        probe, log = os.path.join(where, "probe.py"), os.path.join(where, "probe.jsonl")
+        Path(probe).write_text("pass\n")
+        env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}),
+                   **{variable: files["hook"]})
+        done = subprocess.run([python, *LAUNCH_ROLES["keeper"], probe], capture_output=True, text=True,
+                              timeout=60, env=env, check=False)
+        head = json.loads(Path(log).read_text().splitlines()[0]) if os.path.exists(log) else None
+    finally:
+        shutil.rmtree(where)
     if done.returncode != 0 or not head or head["argv"][:1] != [python]:
         raise OSError(errno.ENOEXEC, f"a process of {python} started -E -s was not recorded through "
-                                     f"{pth}: {done.returncode} {head} {done.stderr[-1000:]!r}")
+                                     f"{files['pth']}: {done.returncode} {head} {done.stderr[-1000:]!r}")
 
 
 def recording_hook() -> dict[str, str]:
@@ -7447,17 +7502,16 @@ class GroupIdReuse(unittest.TestCase):
         flags), is recorded only where its environment has this run's variable and HOLDSHORT_RECORD names it: then its
         record starts with its own command line, naming this interpreter, and the sitecustomize this interpreter loads
         in that role. Without the variable, with another run's, or with HOLDSHORT_RECORD naming another script, nothing
-        is recorded, and the script runs as it would. And a hook's .pth a run left is removed once its owner is shown
-        gone (its pid then names no process, or one started at another time), never while its owner runs."""
+        is recorded, and the script runs as it would."""
         hook = record_env(self)
-        self.assertRegex(Path(RECORDING["pth"]).name, f"zzzz_holdshort_record_{os.getpid()}_{own_start(os.getpid())}_")
+        self.assertRegex(Path(RECORDING["pth"]).name, r"\Azzzz_holdshort_record_[0-9a-f]{16}\.pth\Z")
         self.assertTrue(Path(RECORDING["pth"]).is_file(), RECORDING)
         where = self.dir / "recording-hook"
         where.mkdir()
         script, other = where / "script.py", where / "other.py"
         for f in (script, other):
             f.write_text("print('ran')\n")
-        another_run = {f"HOLDSHORT_RECORD_HOOK_{os.getpid()}_0_00": next(iter(hook.values()))}
+        another_run = {f"HOLDSHORT_RECORD_HOOK_{'0' * 16}": next(iter(hook.values()))}
         for role, flags in LAUNCH_ROLES.items():
             for row, extra, named in (("asked", hook, script), ("no variable", {}, script),
                                       ("another run's variable", another_run, script),
@@ -7475,22 +7529,78 @@ class GroupIdReuse(unittest.TestCase):
                         self.assertEqual(head["sitecustomize"], startup_sitecustomize(sys.executable, role), head)
                     else:
                         self.assertFalse(log.exists(), f"the hook recorded a process it was not asked to: {row}")
-        # what a run leaves, in a directory of this test's: a hook whose owner was this test's reaped child (gone), one
-        # whose pid runs but started at another time (reused), and this runner's own (running); another .pth is kept
-        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
-        child_start = own_start(child.pid)
-        child.stdin.close()
-        child.wait(timeout=30)
-        mine = own_start(os.getpid())
-        left = {"gone": f"zzzz_holdshort_record_{child.pid}_{child_start}_00.pth",
-                "reused": f"zzzz_holdshort_record_{os.getpid()}_{mine + 1}_00.pth",
-                "running": f"zzzz_holdshort_record_{os.getpid()}_{mine}_00.pth", "another": "zzzz_another.pth"}
-        site_dir = where / "site-packages"
+
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_a_recording_hook_is_removed_only_once_its_owner_has_ended(self):
+        """GPT's seventy-second review, F3: a hook a run left was removed once its pid and start time, read in the
+        sweeping run's own /proc, named no such process; but a run of another PID namespace, sharing this interpreter,
+        is not in that /proc, or its pid is another process's there, and its live hook was removed. A hook is now owned
+        by a lock its run holds for its whole life (claim_hook), and a sweep (remove_left_hooks) removes only the files
+        of a lock it can take at once. Here two runners share a site-packages directory of this test's: an owner, a
+        disposable process of this test's, claims a hook there (its lock, .pth and hook files) and holds it; a second
+        runner, another, sweeps it: as it is, with the owner hidden from its PID view (a stand-in: its own_start, by
+        which a sweep read a pid, answers that no such process runs), and from a PID namespace of its own (unshare, where
+        one can be made). The owner's files must all be left. Once the owner has ended (killed: this test's own unreaped
+        child), a sweep removes them all, and only them: another .pth, a .pth without a lock, and a lock's temporary
+        name (a claim not yet in place) are left."""
+        import shutil as _shutil
+        site_dir = self.dir / "shared-site-packages"
         site_dir.mkdir()
-        for name in left.values():
+        others = ("zzzz_another.pth", "zzzz_holdshort_record_123_456_00.pth", f".holdshort_record_{'1' * 16}.part")
+        for name in others:
             (site_dir / name).write_text("")
-        self.assertEqual(remove_left_hooks(str(site_dir)), sorted([left["gone"], left["reused"]]))
-        self.assertEqual(sorted(os.listdir(site_dir)), sorted([left["running"], left["another"]]))
+        load = ("import importlib.util, json, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "spec = importlib.util.spec_from_file_location('holdshort_hooks', sys.argv[2])\n"
+                "m = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(m)\n")
+        owner_code = load + ("files, fd = m.claim_hook(sys.argv[3])\n"
+                             "for kind in ('pth', 'hook'):\n"
+                             "    open(files[kind], 'x').close()\n"
+                             "print(json.dumps(files), flush=True)\n"
+                             "sys.stdin.read()\n")
+        sweeper = load + ("if sys.argv[4] == 'hidden':\n"
+                          "    m.own_start = lambda pid: None  # the owner is in no process this runner can see\n"
+                          "print(json.dumps(m.remove_left_hooks(sys.argv[3])))\n")
+        args = [str(ROOT / "tools"), str(Path(__file__).resolve()), str(site_dir)]
+        owner = subprocess.Popen([sys.executable, "-c", owner_code, *args], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True)
+        try:
+            files = json.loads(owner.stdout.readline())
+            self.assertEqual(sorted(files), ["hook", "lock", "pth"], files)
+
+            def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
+                done = subprocess.run([*prefix, sys.executable, "-c", sweeper, *args, how], capture_output=True,
+                                      text=True, timeout=60, check=False)
+                self.assertEqual(done.returncode, 0, (how, done.stderr))
+                removed, failed = json.loads(done.stdout.strip().splitlines()[-1])
+                return removed, failed
+            rows = [("as it is", ())]
+            if _shutil.which("unshare"):
+                rows.append(("in a PID namespace of its own", ("unshare", "-rpf", "--mount-proc")))
+            rows.append(("hidden", ()))
+            for how, prefix in rows:
+                with self.subTest(sweeper=how):
+                    if prefix:
+                        probe = subprocess.run([*prefix, "true"], capture_output=True, text=True, timeout=60,
+                                               check=False)
+                        if probe.returncode != 0:
+                            self.no_pid_namespace(f"a PID namespace cannot be made here: {probe.stderr.strip()}")
+                    self.assertEqual(sweep(how, prefix), ([], {}), how)
+                    self.assertTrue(all(os.path.exists(f) for f in files.values()),
+                                    f"a live owner's hook was removed by a sweep {how}: {os.listdir(site_dir)}")
+            if not _shutil.which("unshare"):
+                with self.subTest(sweeper="in a PID namespace of its own"):
+                    self.no_pid_namespace("unshare is missing")
+        finally:
+            owner.kill()  # this test's own unreaped child
+            owner.wait(timeout=30)
+            owner.stdin.close()
+            owner.stdout.close()
+        with self.subTest(sweeper="once the owner has ended"):
+            removed, failed = sweep("as it is")
+            self.assertEqual((removed, failed), ([os.path.basename(files["lock"])], {}))
+            self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), "a sweep removed what it did not own")
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_recording_hook_starts_after_the_whole_startup(self):
