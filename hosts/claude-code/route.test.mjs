@@ -10749,3 +10749,21 @@ test('eleventh break test of #193 (H3): a ledger.jsonl or usage.jsonl longer tha
   assert.deepEqual(readdirSync(u), ['usage.jsonl'], 'nothing written');
   rmSync(u, { recursive: true });
 });
+
+// eleventh break test of #193 (H4): the options were kept in a plain object, so --__proto__ <value> set its prototype
+// instead of adding a key, and was taken silently where every other name the CLI does not know is exit 2
+test('eleventh break test of #193 (H4): --__proto__ is an unknown option (exit 2), as every other name the CLI does not know is', () => {
+  const t = tmp();
+  assert.equal(cli(['decide', writeJson(req({ taskId: 'h4', category: 'fix' })), '--trace', t]).code, 0);
+  const ledger = readFileSync(join(t, 'ledger.jsonl'), 'utf8');
+  for (const name of ['__proto__', 'constructor', 'toString']) {
+    for (const args of [['status', 'h4'], ['decide', writeJson(req({ taskId: 'h4b', category: 'fix' }))], ['rate']]) {
+      const r = cli([...args, `--${name}`, 'x', '--trace', t]);
+      assert.equal(r.code, 2, `${args[0]} --${name}: ${r.stdout}${r.stderr}`);
+      assert.equal(r.stderr, `route.mjs: unknown option --${name}\n`, `${args[0]} --${name}`);
+      assert.equal(r.stdout, '', `${args[0]} --${name}`);
+    }
+  }
+  assert.equal(readFileSync(join(t, 'ledger.jsonl'), 'utf8'), ledger, 'nothing written');
+  assert.ok(!existsSync(join(t, 'qualification-stats.json')), 'no stats written');
+});

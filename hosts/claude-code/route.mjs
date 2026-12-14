@@ -3219,7 +3219,9 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
 // ---------------------------------------------------------------------------------------------
 function parseArgs(argv) {
   const pos = [];
-  const opt = {};
+  // the options have no prototype, so every name given is a key of its own: --__proto__ set the prototype of a plain
+  // object, which listed no such key, and the option was taken silently (eleventh break test of #193: H4)
+  const opt = Object.create(null);
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a.startsWith('--')) {
