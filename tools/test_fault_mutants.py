@@ -3558,10 +3558,56 @@ for f in [Path(p) for p in sys.argv[1:]]:
 '''])
         subprocess.run([sys.executable, str(child)])  # EXPECT
 
+    def test_r38_a_name_its_function_binds(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        Log()([1])
+        subprocess.run([sys.executable, str(child)])
+
+    def test_r38_a_comprehension_target_is_no_module_name(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        reads_n()
+        subprocess.run([sys.executable, str(child)])
+
+    def test_r38_a_module_name_a_function_reads(self):
+        child = Path("child.py")
+        child.write_text(self.CHILD)
+        reads_kept()
+        subprocess.run([sys.executable, str(child)])  # EXPECT
+
     def test_control(self):
         child = Path("child.py")
         child.write_text(self.CHILD)
         subprocess.run([sys.executable, str(child)])
+
+
+class Log:  # #187's ServerLog shape: n is this function's own; Python never reads the module's comprehension's n
+    def __call__(self, items):
+        for n in items:
+            mine = [r for r in items if r == n]
+        return mine
+
+
+class Holder:  # reaches the pinned unnamed write
+    def holder_write(self):
+        self.test.record()
+
+
+def reads_n():
+    return [n]  # no module binding: the reshuffle's n is its comprehension's own
+
+
+KEPT = Holder()
+
+
+def reads_kept():
+    return KEPT  # a module name: what its value refers to (Holder's methods)
+
+
+for _cls in (Holder,):  # the host suites' reshuffle: a comprehension over vars(<class>) at module level
+    for _name in [n for n in vars(_cls) if n.startswith("test_")]:
+        pass
 
 
 class Entered(Recorder):  # a context manager: entering and leaving it runs __enter__ and __exit__
@@ -5447,6 +5493,69 @@ class Inventory(unittest.TestCase):
                 expected = {n for n, line in enumerate(lines, 1) if "# EXPECT" in line}
                 got = {int(line.split(":")[1]) for line in p.stdout.splitlines() if line.startswith("PROBLEM ")}
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
+
+    def test_r38_a_name_resolves_to_the_binding_python_uses(self):
+        """Names.py_bindings and resolve() follow Python's scopes: a comprehension's target is its own, a function's
+        binding hides the module's, a class body is not seen from a comprehension in it, a global declaration stands
+        for the assignments it makes; an import a nearer binding hides is no meaning (the coordinator on #187's
+        trial merge of f8771df)."""
+        import ast
+        tool = load_tool()
+        src = textwrap.dedent('''
+            from pathlib import Path
+            XS = [n for n in range(3)]
+
+
+            def shadowed(numbers):
+                for n in numbers:
+                    return n
+
+
+            def unbound():
+                return n
+
+
+            def param(Path):
+                return Path("a")
+
+
+            def plain():
+                return Path("a")
+
+
+            class C:
+                k = 1
+                v = [k for _ in range(2)]
+                w = k
+
+
+            def setter():
+                global G
+                G = 1
+
+
+            def getter():
+                return G
+        ''').lstrip()
+        tree = ast.parse(src)
+        names = tool.Names(tree)
+        loads = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                loads.setdefault((node.id, node.lineno), node)
+
+        def bound(name, line):
+            return [(type(b).__name__, b.lineno) for b in names.py_bindings(loads[name, line], name)]
+        self.assertEqual(bound("n", 7), [("Name", 6)])  # the loop's, never the module comprehension's
+        self.assertEqual(bound("n", 2), [("Name", 2)])  # inside the comprehension: its own target
+        self.assertEqual(bound("n", 11), [])  # Python: a NameError, not XS's comprehension target
+        self.assertEqual(bound("k", 24), [])  # a comprehension in a class body does not see the class's k
+        self.assertEqual(bound("k", 25), [("Name", 23)])  # code directly in the class body does
+        self.assertEqual(bound("G", 34), [("Name", 30)])  # the assignment the global declaration makes
+        calls = {n.lineno: n.func for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "Path"}
+        self.assertEqual(names.resolve(calls[15]), "Path")  # the parameter, unresolved: never pathlib.Path
+        self.assertEqual(names.resolve(calls[19]), "pathlib.Path")
 
     def test_a_written_carrier_is_launched_only_where_no_unnamed_write_is_reached(self):
         """An unnamed write, pinned or refused, in the test, in a function it calls or in a script it runs, means the

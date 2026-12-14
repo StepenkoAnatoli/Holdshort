@@ -658,6 +658,9 @@ def parse_markers(text: str, file: str) -> list[Act]:
     return out
 
 
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
 class Names:
     """What the names of one module (a test file, or a script it runs) are bound to by its imports: resolve() gives
     an expression's dotted meaning, so an alias of the patch API is the patch API. Each binding belongs to the scope
@@ -733,6 +736,125 @@ class Names:
 
     def scope_of(self, node: ast.AST) -> ast.AST:
         return self.scopes(node)[0]
+
+    def py_scopes(self, node: ast.AST) -> list[ast.AST]:
+        """The scopes Python looks node's names up in, innermost first, ending with the module: scopes(), and a
+        comprehension too (its first iterable is evaluated outside it; a class body is never seen from inside one).
+        A comprehension's target is local to it (the coordinator on #187's trial merge of f8771df)."""
+        out, prev, child, p = [], None, node, self.parents.get(id(node))
+        while p is not None:
+            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(child is b for b in p.body):
+                if not isinstance(p, ast.ClassDef) or not out:  # a class body: seen only by code directly in it
+                    out.append(p)
+            elif isinstance(p, ast.Lambda) and child is p.body:
+                out.append(p)
+            elif isinstance(p, COMPREHENSIONS) and not (child is p.generators[0] and prev is p.generators[0].iter):
+                out.append(p)
+            prev, child, p = child, p, self.parents.get(id(p))
+        return out + [self.tree]
+
+    def py_bindings(self, node: ast.AST, name: str) -> list[ast.AST]:
+        """The bindings Python would use for name where node is: those of the innermost scope (py_scopes) that binds
+        it, every one of them (which runs last is not known); a global or nonlocal declaration there stands for the
+        bindings of the scope it names, and a nested scope's declaration for the bindings it makes there. Never a
+        binding of another scope that Python would not reach (the coordinator on #187's trial merge of f8771df)."""
+        chain = self.py_scopes(node)
+        for k, scope in enumerate(chain):
+            found = self.exact_map(scope).get(name, [])
+            if not found:
+                continue
+            own = [b for b in found if isinstance(b, (ast.Global, ast.Nonlocal)) and self.py_scopes(b)[0] is scope]
+            if any(isinstance(b, ast.Global) for b in own):
+                return self._declared_bindings(self.tree, name)
+            if own:  # nonlocal: the nearest enclosing function that binds it
+                for outer in chain[k + 1:]:
+                    if isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and \
+                            self.exact_map(outer).get(name):
+                        return self._declared_bindings(outer, name)
+                return []
+            return self._declared_bindings(scope, name)
+        return []
+
+    def _declared_bindings(self, scope: ast.AST, name: str) -> list[ast.AST]:
+        """scope's bindings of name, each declaration of a nested scope replaced by what that scope binds."""
+        out = []
+        for b in self.exact_map(scope).get(name, []):
+            if isinstance(b, (ast.Global, ast.Nonlocal)) and self.py_scopes(b)[0] is not scope:
+                inner = self.py_scopes(b)[0]
+                out += [x for x in self.exact_map(inner).get(name, []) if not isinstance(x, (ast.Global, ast.Nonlocal))]
+            else:
+                out.append(b)
+        return out
+
+    def exact_map(self, scope: ast.AST) -> dict[str, list[ast.AST]]:
+        """binding_map() as Python scopes it: a comprehension is its own scope (its targets bind there; a walrus in
+        it binds in the enclosing function or module), so a comprehension's target is no binding of the scope
+        around it. binding_map() counts it there too, which only makes the rules that count bindings stricter."""
+        key = -id(scope) - 1
+        if key in self._maps:
+            return self._maps[key]
+        out: dict[str, list[ast.AST]] = {}
+        if isinstance(scope, COMPREHENSIONS):
+            todo = []
+            for k, g in enumerate(scope.generators):
+                todo += [g.target, *g.ifs] + ([g.iter] if k else [])
+            todo += [x for x in (getattr(scope, "elt", None), getattr(scope, "key", None),
+                                 getattr(scope, "value", None)) if x is not None]
+        else:
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                a = scope.args
+                for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]:
+                    if x:
+                        out.setdefault(x.arg, []).append(x)
+            todo = list(scope.body) if isinstance(scope.body, list) else [scope.body]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                for inner in ast.walk(node):  # as binding_map: a nested declaration binds here
+                    if (isinstance(inner, ast.Global) and scope is self.tree
+                            or isinstance(inner, ast.Nonlocal)
+                            and isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))):
+                        for n in inner.names:
+                            out.setdefault(n, []).append(inner)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                out.setdefault(node.name, []).append(node)
+                todo += node.decorator_list
+                todo += (node.bases + [k.value for k in node.keywords] if isinstance(node, ast.ClassDef) else
+                         [d for d in node.args.defaults + node.args.kw_defaults if d])
+                continue
+            if isinstance(node, ast.Lambda):
+                todo += [d for d in node.args.defaults + node.args.kw_defaults if d]
+                continue
+            if isinstance(node, COMPREHENSIONS):  # its own scope: only its first iterable is evaluated here, and a
+                todo.append(node.generators[0].iter)  # walrus in it binds here (unless this is a comprehension)
+                if not isinstance(scope, COMPREHENSIONS):
+                    stack = [node]
+                    while stack:
+                        x = stack.pop()
+                        if isinstance(x, ast.NamedExpr) and isinstance(x.target, ast.Name):
+                            out.setdefault(x.target.id, []).append(x.target)
+                        if not isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                            stack += list(ast.iter_child_nodes(x))
+                continue
+            if isinstance(node, ast.NamedExpr) and isinstance(scope, COMPREHENSIONS):
+                todo.append(node.value)  # its target binds in the enclosing function or module
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                out.setdefault(node.id, []).append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    if a.name != "*":
+                        out.setdefault(a.asname or a.name.split(".")[0], []).append(node)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                out.setdefault(node.name, []).append(node)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                out.setdefault(node.rest, []).append(node)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for n in node.names:
+                    out.setdefault(n, []).append(node)
+            todo += list(ast.iter_child_nodes(node))
+        self._maps[key] = out
+        return out
 
     @staticmethod
     def _module(name: str) -> str:
@@ -842,19 +964,26 @@ class Names:
                 "relies on exactly one")
 
     def resolve_at(self, name: str, node: ast.AST) -> str:
-        """What name means where node is: its import or followed alias in node's scope chain, or itself."""
-        for scope in self.scopes(node):
-            meanings = self.bound.get((id(scope), name))
-            if meanings:
-                return next(iter(meanings)) if len(meanings) == 1 else name
-        return name
+        """What name means where node is: the import or followed alias Python would use there (_meanings), or
+        itself."""
+        meanings = self._meanings(name, node)
+        return next(iter(meanings)) if meanings and len(meanings) == 1 else name
 
     def _lookup(self, node: ast.Name) -> set[str] | None:
-        for scope in self.scopes(node):
-            meanings = self.bound.get((id(scope), node.id))
-            if meanings:
-                return meanings
-        return None
+        return self._meanings(node.id, node)
+
+    def _meanings(self, name: str, node: ast.AST) -> set[str] | None:
+        """The meanings of name where node is, when every binding Python would use there (py_bindings) is an import
+        or a followed alias; None when one is anything else (a parameter, an assignment, a loop target ...): the name
+        is then unresolved, never an outer import that binding hides (the coordinator on #187's trial merge of
+        f8771df: Part 30's wrong-scope question). A shadowed relied-on name is an error anyway (binding_problem)."""
+        found = self.py_bindings(node, name)
+        if not found or not all(isinstance(b, (ast.Import, ast.ImportFrom)) or id(b) in self.aliases
+                                for b in found):
+            return None
+        out = {self.import_meaning(b, name) if isinstance(b, (ast.Import, ast.ImportFrom)) else self.aliases[id(b)]
+               for b in found}
+        return out if None not in out else None
 
     def _verified(self, expr: ast.AST) -> bool:
         """expr is a dotted name whose base is bound in its whole visible scope chain only by imports of one meaning,
@@ -2819,8 +2948,8 @@ def _reach(tree: ast.AST, names: Names):
             for n in ast.walk(f):
                 targets = []
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-                    for b in names.chain_bindings(n, n.id):
-                        if id(b) in ids:
+                    for b in names.py_bindings(n, n.id):  # the binding Python uses: a comprehension's target or
+                        if id(b) in ids:  # a shadowed outer name is none (the coordinator on #187's merge of f8771df)
                             targets.append(b)
                         elif isinstance(b, ast.ClassDef):  # called, entered or passed: every method may run (as
                             up = parents.get(id(n))  # <Class>.<name>, only the named one: the Attribute's edge)
