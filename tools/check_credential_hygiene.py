@@ -1081,7 +1081,8 @@ MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before i
 def include_target(value: str, including: str, home: str | None) -> str | None:
     """Where git looks for the file an include.path or includeIf.*.path `value` names, in the file git names
     `including` (config.c handle_path_include(), path.c interpolate_path()): ~/ is HOME, ~user/ that user's
-    home, a relative path is taken from the including file's directory as git names it. "" for
+    home, a relative path is taken from the including file's directory as git names it, and one that begins with a
+    separator is kept as it is, on every Python version (git takes it for absolute). "" for
     %(prefix)/, the directory git is installed in (no checkout holds it); None where git cannot expand it."""
     if value.startswith("%(prefix)/"):
         return ""
@@ -1100,7 +1101,12 @@ def include_target(value: str, including: str, home: str | None) -> str | None:
         if base is None:
             return None
         value = base + value[slash:]
-    if os.path.isabs(value):
+    # git takes a path that begins with a separator for an absolute one (is_absolute_path()). On Windows, Python 3.13
+    # and later no longer take one with no drive for absolute (ntpath.isabs("/x") is False), and the value was joined
+    # below the including file's directory, where git does not look, while 3.10 to 3.12 kept it (break test of
+    # 4b9b2dc). Kept, it is taken from the checkout's drive (raw_path() on 3.13), or refused as rooted on the current
+    # drive (windows_full(), where os.path.isabs() takes it for absolute).
+    if os.path.isabs(value) or value[:1] in (os.sep, os.altsep or os.sep):
         return value
     cut = max(including.rfind("/"), including.rfind(os.sep))
     return including[:cut + 1] + value

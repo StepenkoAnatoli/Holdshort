@@ -169,6 +169,12 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        the key file the commit holds in `.secrets/holdshort`. Every lookup there is refused, so
        the run fails CLOSED, and no two entries are the same entry (_same_entry()). The inode
        is taken away at user_checkout's `os`, on every platform.
+  C47. (break test of 4b9b2dc) an include path that begins with a separator (`/x`, `\\x`) is kept
+       as it is on every Python version, as git takes it for absolute: with Windows' os.path on
+       Python 3.13 and later (where ntpath.isabs("/x") is False) include_target() joined it below
+       the including file's directory, where git does not look, so a broken file the commit
+       holds where git does look went unjudged; 3.10 to 3.12 kept it. Windows' path rules are put
+       in at check_credential_hygiene's `os`, this Python's own and 3.13's alike.
 
 Every fixture is a temp dir; the real credential store and the real hosts.yml are never
 read (cmdkey is never executed, APPDATA/HOME/USERPROFILE all point into the fixture, for
@@ -2280,6 +2286,39 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("FAIL-CLOSED", said)
             self.assertIn("no inode (0)", said)
             self.assertNotIn(FAKE_PAT, said)
+
+    # C47 ------------------------------------------------------------------
+    def test_c47_an_include_that_begins_with_a_separator_is_kept_on_every_python(self):
+        """Break test of 4b9b2dc: include_target() kept a value os.path.isabs() takes for absolute and joined the rest
+        below the including file's directory. On Windows, Python 3.13 and later no longer take a path that begins
+        with one separator and has no drive for absolute (ntpath.isabs("/x") is False), where git does
+        (is_absolute_path()): `include.path = /repo/bad` was looked for below .git, where git does not look, so
+        what the commit holds where git does look went unjudged; 3.10 to 3.12 kept it. Windows' path rules are
+        put in at the module's `os` (the symbol include_target() calls): this Python's own ntpath, and 3.13's rule
+        written out, so the test is the same on every version."""
+        import os as real_os
+
+        def isabs_since_313(path: str) -> bool:
+            drive, rest = ntpath.splitdrive(path.replace("/", "\\"))
+            return len(drive) > 2 or (len(drive) == 2 and rest.startswith("\\"))
+
+        for rule, isabs in (("this Python's ntpath", ntpath.isabs), ("Python 3.13's", isabs_since_313)):
+            class WindowsOs:
+                sep, altsep = "\\", "/"
+                path = mock.Mock(wraps=ntpath, isabs=isabs)
+
+                def __getattr__(self, name):
+                    return getattr(real_os, name)
+
+            with mock.patch.object(cch, "os", WindowsOs()):
+                for value in ("/repo/bad", "\\repo\\bad"):
+                    with self.subTest(rule=rule, value=value):
+                        self.assertEqual(cch.include_target(value, "C:/repo/.git/config", None), value)
+                with self.subTest(rule=rule, value="a drive path"):
+                    self.assertEqual(cch.include_target("D:/x", "C:/repo/.git/config", None), "D:/x")
+                with self.subTest(rule=rule, value="a relative path"):
+                    self.assertEqual(cch.include_target("bad", "C:/repo/.git/config", None), "C:/repo/.git/bad")
+        self.assertFalse(isabs_since_313("/x"), "precondition: 3.13's rule takes /x for relative")
 
 
 if __name__ == "__main__":
