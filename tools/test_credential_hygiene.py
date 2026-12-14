@@ -891,18 +891,35 @@ class CredentialHygiene(unittest.TestCase):
             for extra in envs:
                 env = {**base, **extra}
                 with self.subTest(env=extra):
-                    git = subprocess.run(["git", "config", "--list", "--show-origin"], env=env, cwd=tmp,
-                                         capture_output=True, text=True, timeout=60)
+                    # -z: unquoted. Without it Git for Windows quotes an origin that holds `\` (the XDG file under a
+                    # HOME of `C:\...`), which the oracle read as another name (the Windows CI job, 12d943b).
+                    git = subprocess.run(["git", "config", "--list", "--show-origin", "-z"], env=env, cwd=tmp,
+                                         capture_output=True, timeout=60)
+                    said = (git.stdout + git.stderr).decode("utf-8", "replace")
                     try:
                         mine = [os.path.join(tmp, f) for f in cch.git_config_files(env)]
                     except cch.FailClosed:
-                        self.assertEqual(git.returncode, 128, git.stdout + git.stderr)
+                        self.assertEqual(git.returncode, 128, said)
                         continue
-                    self.assertEqual(git.returncode, 0, git.stderr)
-                    read = {Path(os.path.realpath(os.path.join(tmp, line.split("\t", 1)[0][len("file:"):])))
-                            for line in git.stdout.splitlines() if line.startswith("file:")}
-                    self.assertEqual({Path(os.path.realpath(f)) for f in mine if os.path.exists(f)},
-                                     {f for f in read if f.is_relative_to(tmp)})
+                    # Each name looked up as the filesystem looks it up, as git does (wrapper.c access_or_die()):
+                    # nothing there (ENOENT, ENOTDIR) is skipped, any other failure stops git. On POSIX `glob/` is
+                    # ENOTDIR where glob is a file; on Windows it is EINVAL, and `glob/.` is glob (the Windows job).
+                    there, stops = set(), []
+                    for f in mine:
+                        try:
+                            os.stat(f)
+                        except OSError as e:
+                            if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+                                stops.append(f)
+                            continue
+                        there.add(Path(os.path.realpath(f)))
+                    if stops:
+                        self.assertEqual(git.returncode, 128, f"{stops}: {said}")
+                        continue
+                    self.assertEqual(git.returncode, 0, said)
+                    read = {Path(os.path.realpath(os.path.join(tmp, os.fsdecode(origin[len(b"file:"):]))))
+                            for origin in git.stdout.split(b"\0")[0::2] if origin.startswith(b"file:")}
+                    self.assertEqual(there, {f for f in read if f.is_relative_to(tmp)})
 
     # C27 ------------------------------------------------------------------
     def test_c27_there_but_not_readable_is_not_absent(self):
