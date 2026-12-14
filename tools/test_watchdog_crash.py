@@ -1695,10 +1695,86 @@ RUNNER_SITECUSTOMIZE = (os.path.realpath(sys.modules["sitecustomize"].__file__)
                         if getattr(sys.modules.get("sitecustomize"), "__file__", None) else None)
 
 
+# What the recording Python's context is checked on (GPT's seventieth review, F1: it differed from this runner's in its
+# executable, prefix, site order and startup, and a capability that differed there would have passed as production's
+# limit). The same probe runs under this runner's Python and under the recording one, each started as production
+# starts its keeper (python -E -s SCRIPT) with this runner's environment, the probe recorded by neither: what each has of
+# the two pidfd calls, what each call answers on a child of its own (pidfd_open, signal 0, SIGKILL), whose
+# sitecustomize ran, and the startup flags in effect. They must answer alike, or the test fails: never a skip, never an
+# "unavailable" taken as production's.
+CONTEXT_PROBE = r"""
+import errno, json, os, signal, subprocess, sys
+api = {"pidfd_open": hasattr(os, "pidfd_open"), "pidfd_send_signal": hasattr(signal, "pidfd_send_signal")}
+def answer(call, *args):
+    try:
+        return call(*args), "ok"
+    except OSError as e:
+        return None, errno.errorcode.get(e.errno, str(e.errno))
+child = subprocess.Popen([sys.executable, "-E", "-s", "-c", "import time; time.sleep(30)"])
+calls, fd = {}, None
+try:
+    if api["pidfd_open"]:
+        fd, calls["pidfd_open"] = answer(os.pidfd_open, child.pid)
+    if api["pidfd_send_signal"] and fd is not None:
+        calls["signal 0"] = answer(signal.pidfd_send_signal, fd, 0)[1]
+        calls["SIGKILL"] = answer(signal.pidfd_send_signal, fd, signal.SIGKILL)[1]
+finally:
+    if fd is not None:
+        os.close(fd)
+    child.kill()  # its own child, unreaped: its pid is still its own
+    child.wait()
+custom = sys.modules.get("sitecustomize")
+print(json.dumps({"api": api, "calls": calls,
+                  "sitecustomize": os.path.realpath(custom.__file__) if getattr(custom, "__file__", None) else None,
+                  "flags": {name: getattr(sys.flags, name) for name in ("ignore_environment", "no_user_site",
+                                                                        "isolated", "no_site", "safe_path")
+                            if hasattr(sys.flags, name)},
+                  "version": sys.version}))
+"""
+
+
+def recording_context(python: str, where: Path) -> dict:
+    """CONTEXT_PROBE's answer under PYTHON, started as production starts its keeper (python -E -s SCRIPT), with this
+    runner's environment, and recorded by no hook (HOLDSHORT_RECORD removed)."""
+    probe = where / "context_probe.py"
+    if not probe.exists():
+        probe.write_text(CONTEXT_PROBE)
+    env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_RECORD"}
+    done = subprocess.run([python, "-E", "-s", str(probe)], capture_output=True, text=True, timeout=60, env=env,
+                          check=False)
+    if done.returncode != 0:
+        raise AssertionError(f"the context probe failed under {python} ({done.returncode}): {done.stderr[-2000:]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def check_recording_context(python: str, where: Path) -> None:
+    """Fails (AssertionError) unless the recording PYTHON's context answers as this runner's own does (CONTEXT_PROBE):
+    a capability, a call's answer under a policy, whose sitecustomize ran, the startup flags, the version (GPT's
+    seventieth review, F1: fail closed). What differs by construction is not compared: the executable's path and
+    sys.prefix (a virtual environment), and the hook itself (recording_python, below)."""
+    runner = recording_context(sys.executable, where)
+    recording = recording_context(python, where)
+    if runner != recording:
+        differs = {key: (runner.get(key), recording.get(key)) for key in sorted(set(runner) | set(recording))
+                   if runner.get(key) != recording.get(key)}
+        raise AssertionError(f"the recording Python's context differs from this runner's, so what its processes "
+                             f"lack or are refused would not be production's here (this runner's, then the recording "
+                             f"Python's): {differs}")
+
+
 def recording_python(where: Path) -> str:
     """This Python's interpreter in a virtual environment at WHERE, made on first use: its startup hook (RECORD_HOOK)
     adds this runner's own site directories and runs their sitecustomize first, then records the processes that
-    HOLDSHORT_RECORD names (production's keeper; C8's watchdog), each started as production starts it."""
+    HOLDSHORT_RECORD names (production's keeper; C8's watchdog), each started as production starts it. Every process
+    started with it, recorded or not, runs that site setup, as it would under this runner's Python.
+    What differs from this runner's Python, unavoidably, and is documented here rather than compared: its executable's
+    path and sys.prefix (a virtual environment: venv, symlinks, no pip); its own site-packages, which holds the hook
+    (holdshort_record.pth and holdshort_record, imported at each start) and comes first in sys.path; the order of site
+    setup (this runner's site directories are added, and their sitecustomize run, by the hook, from within the venv's
+    .pth processing, not by site.main's own step); and what is recorded: the calls a recorded process makes after the
+    hook has run, not those made earlier in its interpreter's startup.
+    Each call checks the context that matters (check_recording_context), and the test fails where it differs (GPT's
+    seventieth review, F1)."""
     import site
     import venv
     python = where / "bin" / "python"
@@ -1711,6 +1787,7 @@ def recording_python(where: Path) -> str:
         Path(purelib, "holdshort_record.py").write_text(f"RUNNER_SITES, RUNNER_USER_SITE = {sites!r}, {user!r}\n"
                                                          + RECORD_HOOK)
         Path(purelib, "holdshort_record.pth").write_text("import holdshort_record\n")
+    check_recording_context(str(python), where)
     return str(python)
 
 
@@ -7056,6 +7133,36 @@ class GroupIdReuse(unittest.TestCase):
                         left = lifeline.end(10)
                 self.assertEqual(calls, [], "B4b's teardown named a process by its pid, or asked for a pidfd")
                 self.assertEqual(left, [], "a process of the namespace B4b made outlived its teardown")
+
+    @unittest.skipIf(WINDOWS, "the recording Python is a POSIX virtual environment's")
+    def test_the_recording_python_fails_where_its_context_differs_from_this_runners(self):
+        """GPT's seventieth review, F1: the recording Python's context differs from this runner's by construction (a
+        virtual environment), and a startup configuration that held in one and not the other made its processes lack,
+        or be refused, what this runner has: R9 then skipped on its keeper's missing pidfd_open, and C8 and R12 expected
+        no open, as if that were production's limit here. This test's stand-in is a configuration of the new
+        environment alone, run at each start ahead of the hook (a .pth importing a module of its own): os.pidfd_open
+        of another process refused (EPERM) there (and added, refusing, where this runner has no such call).
+        recording_python() checks the context at each call, and must now fail, saying how the two differ; made without
+        the stand-in, it answered as this runner does."""
+        where = self.dir / "recording-context-venv"
+        python = recording_python(where)  # as made: the same context as this runner's
+        purelib = subprocess.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                 capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+        # a module of its own, imported by the .pth (a .pth line runs in exec() within site's addpackage(): a function
+        # defined there would not find the names that line binds), ahead of the hook's .pth, as a configuration would
+        Path(purelib, "aa_holdshort_stand_in.py").write_text(
+            "import errno, os\n"
+            "_real = getattr(os, 'pidfd_open', None)\n"
+            "def refused(pid, flags=0):  # another process's pidfd refused here; this process's own kept\n"
+            "    if _real is not None and pid == os.getpid():\n"
+            "        return _real(pid, flags)\n"
+            "    raise PermissionError(errno.EPERM, 'refused (a stand-in for the new environment alone)')\n"
+            "os.pidfd_open = refused\n")
+        Path(purelib, "aa_holdshort_stand_in.pth").write_text("import aa_holdshort_stand_in\n")
+        with self.assertRaises(AssertionError) as said:
+            recording_python(where)
+        self.assertIn("the recording Python's context differs from this runner's", str(said.exception))
+        self.assertTrue("'calls'" in str(said.exception) or "'api'" in str(said.exception), str(said.exception))
 
     @unittest.skipIf(WINDOWS, "the keeper is POSIX")
     def test_r9_and_r12_fail_where_their_command_saw_no_mark_by_its_deadline(self):
