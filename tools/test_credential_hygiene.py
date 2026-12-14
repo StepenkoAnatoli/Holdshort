@@ -161,8 +161,9 @@ Invariants under test (each one is a real failure mode, observed or reasoned abo
        (same_place()) the commit's run read clean over the key file the commit holds. It fails
        CLOSED. The refusal is injected, on every platform; C45 makes it natively on Windows.
   C45. (same) natively: a key file the commit holds in `.secrets/holdshort` under a name shaped
-       like a short 8.3 name (`KEY~1.PEM`), which locate() refuses in the checkout on Windows,
-       fails CLOSED there; elsewhere the name is an ordinary one, flagged by name.
+       like a short 8.3 name (`KEY~1.PEM`), which locate() refuses in the checkout, fails CLOSED;
+       on every platform since GPT's review of 162c1b6 (R27-F2), as a checkout anywhere may be on
+       a FAT or NTFS volume.
   C46. (break test of 4b9b2dc) a checkout on a file system that gives no inode (0, as some
        Windows file systems do): locate() knew the checkout by (device, inode) alone, took the
        root for it, found nothing of the commit below it, and the commit's run read clean over
@@ -2197,7 +2198,7 @@ class CredentialHygiene(unittest.TestCase):
     def test_c44_an_entry_of_the_secrets_dir_that_cannot_be_looked_up_is_never_the_working_tree_s(self):
         """GPT review of ec2a8f0, R22-F1: committed_findings() sorted the entries of the commit's
         `.secrets/holdshort` by the holder of each one's lookup (locate(follow=False)) and never asked whether the
-        lookup succeeded. A refused lookup carries a holder too ("checkout" for a short 8.3 name on Windows, whoever
+        lookup succeeded. A refused lookup carries a holder too ("checkout" for a short 8.3 name, whoever
         holds it; "machine" for a form windows_full() refuses), so the entry dropped out of the commit's, and where
         the directory is the working tree's as well (same_place()), the run took it for the working tree's own and
         read clean over the key file the commit holds there. An entry whose lookup fails fails closed, whatever
@@ -2237,24 +2238,21 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertNotIn(FAKE_PAT, said)
 
     # C45 ------------------------------------------------------------------
-    def test_c45_a_key_file_under_a_short_name_fails_closed_on_windows(self):
-        """GPT review of ec2a8f0, R22-F1, natively: on Windows locate() refuses a name in the checkout shaped like a
-        short 8.3 name (`KEY~1.PEM`): the commit's tree and the checkout can give one to different entries. Its
-        refusal named the checkout as holder, whoever held the entry, so a key file the commit holds in
-        `.secrets/holdshort` under such a name read as the working tree's own, and the commit's run passed. It fails
-        closed there. Elsewhere the name is an ordinary one, and the key file is flagged by name."""
+    def test_c45_a_key_file_under_a_short_name_fails_closed(self):
+        """GPT review of ec2a8f0, R22-F1, natively: locate() refuses a name in the checkout shaped like a short 8.3
+        name (`KEY~1.PEM`): the commit's tree and the checkout can give one to different entries. Its refusal named
+        the checkout as holder, whoever held the entry, so a key file the commit holds in `.secrets/holdshort` under
+        such a name read as the working tree's own, and the commit's run passed. It fails closed. Only Windows
+        refused the name until GPT's review of 162c1b6 (R27-F2): a checkout on Linux or macOS may be on a FAT or
+        NTFS volume too, where the name was flagged by name as an ordinary one."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env, checkout, tree = self._secrets_dir_case(tmp, "KEY~1.PEM")
             done, said = self._run_committed(tmp, env, checkout, tree)
             self.assertNotIn(FAKE_PAT, said)
-            if sys.platform == "win32":
-                self.assertEqual(done, 2, said)
-                self.assertIn("FAIL-CLOSED", said)
-                self.assertIn(cch.user_checkout.NOT_MODELED, said)
-            else:
-                self.assertEqual(done, 1, said)
-                self.assertIn("committed-credential: commit:plaintext-file:KEY~1.PEM", said)
+            self.assertEqual(done, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn(f"{cch.user_checkout.NOT_MODELED}: 'KEY~1.PEM' may be a short 8.3 name", said)
 
     # C46 ------------------------------------------------------------------
     def test_c46_a_checkout_whose_file_system_gives_no_inode_fails_closed(self):
@@ -2577,7 +2575,7 @@ class CredentialHygiene(unittest.TestCase):
             # joiner was looked at, and neither was refused.
             (".config.", ".config.\u200c", True),
             (".config.\u200c", ".config", True),
-            ("CONFIG~1", ".config", sys.platform == "win32"),     # a possible short 8.3 name, on Windows
+            ("CONFIG~1", ".config", True),          # a possible short 8.3 name, on every platform (R27-F2)
         )
         for held, looked_up, refused in held_names:
             with self.subTest(held=held, looked_up=looked_up), tempfile.TemporaryDirectory() as td:
@@ -2724,6 +2722,52 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(done, 0, said)
                     self.assertNotIn("staged differently", said)
                     self.assertNotIn(FAKE_PAT, said)
+
+    # C52 ------------------------------------------------------------------
+    def test_c52_a_checkout_on_a_file_system_whose_naming_is_not_modeled_fails_closed(self):
+        """GPT review of 162c1b6, R27-F2: which names a network share takes for one is its server's to decide (a
+        Samba share mangles names and maps characters by its own settings), and a FUSE driver's its own, so a name
+        the commit holds beside the one looked up may be taken for it whatever _alike() says. Where the checkout's
+        directory is on a file system _MODELED_FILE_SYSTEMS does not name, or one whose type cannot be told, the
+        lookup is refused wherever the commit holds another name there, and is not where it holds none. The type
+        is given at user_checkout's `_file_system`, the symbol _no_other_spelling() calls, which asks it of the
+        deepest directory the checkout itself has on the way (the commit's checkout makes the rest there). The
+        machine's own answer for the test's directory is a type the model is for, on every platform CI runs."""
+        uc = cch.user_checkout
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            (checkout / "a").mkdir(parents=True)
+            (tree / "a" / "b").mkdir(parents=True)
+            (tree / "a" / "b" / "other.txt").write_text("x\n", encoding="utf-8")
+            asked: list[Path] = []
+
+            def told(found):
+                def kind(path):
+                    asked.append(Path(path))
+                    if isinstance(found, OSError):
+                        raise found
+                    return found
+                return kind
+            for found, says in (("smb2", "a file system of type 'smb2'"),
+                                ("remote", "a file system of type 'remote'"),
+                                (OSError(errno.EIO, "not told"), "a file system whose type cannot be told")):
+                with self.subTest(found=found), mock.patch.object(uc, "_file_system", told(found)):
+                    asked.clear()
+                    looked_up = checkout / "a" / "b" / ".config" / "key"
+                    loc = uc.locate(looked_up, checkout, tree)
+                    self.assertEqual(loc.state, "error", loc)
+                    self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: {checkout / 'a'} is on {says}"), loc)
+                    self.assertIn(f"the commit holds 'other.txt' in {checkout / 'a' / 'b'}", loc.error)
+                    self.assertEqual(asked, [checkout / "a"], "asked of the deepest directory the checkout has")
+                    self.assertTrue(uc.changes(looked_up, loc, checkout), "a refused lookup counts as a change")
+                    # control: the name the commit holds is looked up where it holds no other one
+                    asked.clear()
+                    self.assertEqual(uc.locate(checkout / "a" / "b" / "other.txt", checkout, tree).state, "present")
+                    self.assertEqual(asked, [])
+            self.assertIn(uc._file_system(tmp), uc._MODELED_FILE_SYSTEMS, "the machine's own file system")
+            self.assertEqual(uc.locate(checkout / "a" / "b" / ".config" / "key", checkout, tree).state, "missing")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

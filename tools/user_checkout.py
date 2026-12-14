@@ -41,8 +41,11 @@ On Windows, where the hook runs under Git for Windows' bash, a path is taken as 
 (locate()): `..` and `.` by name before any lookup, as GetFullPathNameW() does, and a link's
 relative target joined by name to the directory that holds the link. A form whose lookup this
 module does not model there (a device or verbatim path, a drive-relative or current-drive path, a
-name Windows changes or reserves, a short 8.3 name or a junction in the checkout) is refused as an
-error, never taken for an absent file.
+name Windows changes or reserves, or a junction in the checkout) is refused as an error, never taken
+for an absent file. On every platform, so is a name in the checkout shaped like a short 8.3 name,
+and a name the commit holds that a file system may take for the one looked up, or any other name
+the commit holds beside it where the checkout is on a file system whose naming is not modeled
+(_no_other_spelling()).
 """
 
 # No `from __future__ import annotations` here: check_calibration_evidence.py loads this file without entering it
@@ -110,7 +113,27 @@ _WINDOWS_SEPS = "\\/"
 _WINDOWS_RESERVED = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])"
                                r" *(\..*)?")
 _WINDOWS_REFUSED_CHARS = frozenset('<>"|?*:') | frozenset(map(chr, range(32)))
-_WINDOWS_SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
+# A short 8.3 name of the form FAT and NTFS make for an entry beside its own name (`CONFIG~1`, `CO1A2B~1.JSO`), on
+# every platform that mounts them. Not every short name: NTFS takes one of any 8.3 shape set by hand (`fsutil file
+# setshortname`, which needs the restore privilege), and a Samba share makes them by its own settings; neither is
+# modeled (GPT review of 162c1b6, R27-F2).
+_SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
+# File systems whose naming _alike() models, by _file_system()'s name for them: which names are one entry's there
+# follows from the names alone (case, Unicode form, ignored characters, trailing dots and spaces, short names of the
+# _SHORT_NAME form). Not a network share's (SMB, NFS, AFP, WebDAV), whose server decides by its own settings (Samba
+# mangles names and maps characters as it is set up to), nor a FUSE driver's, nor one this module does not know.
+_MODELED_FILE_SYSTEMS = frozenset({
+    # Linux, statfs()'s f_type
+    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "overlay", "zfs", "f2fs", "bcachefs", "vfat", "exfat",
+    # macOS, statfs()'s f_fstypename
+    "apfs", "hfs", "msdos",
+    # Windows, GetVolumeInformationW()'s file system name, on a volume that is not remote
+    "NTFS", "ReFS", "FAT", "FAT32", "exFAT"})
+_LINUX_MAGIC = {0xEF53: "ext2/ext3/ext4", 0x58465342: "xfs", 0x9123683E: "btrfs", 0x01021994: "tmpfs",
+                0x858458F6: "ramfs", 0x794C7630: "overlay", 0x2FC12FC1: "zfs", 0xF2F52010: "f2fs",
+                0xCA451A4E: "bcachefs", 0x4D44: "vfat", 0x2011BAB0: "exfat", 0xFE534D42: "smb2",
+                0xFF534D42: "cifs", 0x517B: "smb", 0x6969: "nfs", 0x65735546: "fuse", 0x01021997: "9p",
+                0x7366746E: "ntfs"}
 
 
 class NotModeled(ValueError):
@@ -240,9 +263,10 @@ def _pattern(name: str) -> tuple[str | None, ...]:
     holds another character too: a file system that ignores that character keeps the dots before it (HFS+), and
     one that drops trailing dots may drop them once it is gone, and the wildcard stands for both (GPT review of
     162c1b6, R27-F1: the dots were dropped before the character was looked at, so `a.` and `a.` with a zero width
-    non-joiner after it, one name to HFS+, were not alike). On Windows, a name that may be a short 8.3 name is one
-    wildcard alone (it may be another name of any entry)."""
-    if WINDOWS and _WINDOWS_SHORT_NAME.fullmatch(name):
+    non-joiner after it, one name to HFS+, were not alike). A name shaped like a short 8.3 name (_SHORT_NAME) is
+    one wildcard alone, on every platform (it may be another name of any entry: a checkout on Linux or macOS may
+    be on a FAT or NTFS volume; GPT review of 162c1b6, R27-F2, where only Windows took it so)."""
+    if _SHORT_NAME.fullmatch(name):
         return (None,)
     end = len(name)
     while end and (name[end - 1] in " ." or not name[end - 1].isascii()):
@@ -260,14 +284,18 @@ def _pattern(name: str) -> tuple[str | None, ...]:
 
 def _alike(one: str, other: str) -> bool:
     """Whether a file system may take the names `one` and `other` for one: whether some string matches both
-    _pattern()s. A file system that takes two names for one only where they are one after each ASCII letter is put
-    in one case and each run of other characters is replaced by some string (none too) is covered: matching by
-    case, folded or upper-cased by a table of any Unicode version (APFS, HFS+, an NTFS volume's own table, ext4 and
-    tmpfs casefold directories, ZFS), by Unicode form, decomposed or composed, and without characters it ignores
-    (HFS+ ignores some; Linux's casefolding has ignored the default-ignorable ones). Which characters each file
-    system folds, decomposes or ignores is not modeled (GPT review of bfbd312, R26-F1: three folds of the name
-    missed the ignored characters and any volume's own table), so names alike here but distinct on every file
-    system are refused all the same: a name of other characters alone is alike any name."""
+    _pattern()s. The model: a file system takes two names for one only where they are one after each ASCII letter
+    is put in one case, each run of other characters is replaced by some string (none too) and trailing dots and
+    spaces are dropped, or where one is a short name of the _SHORT_NAME form it made for the other. That covers
+    matching by case, folded or upper-cased by a table of any Unicode version (APFS, HFS+, an NTFS volume's own
+    table, ext4, f2fs and tmpfs casefold directories, ZFS), by Unicode form, decomposed or composed, and without
+    characters it ignores (HFS+ ignores some; Linux's casefolding has ignored the default-ignorable ones). It does
+    not cover a name a file system gives an entry by other rules: a short name set by hand, or a network share's
+    or FUSE driver's own naming; _no_other_spelling() refuses where the checkout is on a file system the model is
+    not for (_MODELED_FILE_SYSTEMS; GPT review of 162c1b6, R27-F2). Which characters each file system folds,
+    decomposes or ignores is not modeled (GPT review of bfbd312, R26-F1: three folds of the name missed the
+    ignored characters and any volume's own table), so names alike here but distinct on every file system are
+    refused all the same: a name of other characters alone is alike any name."""
     a, b = _pattern(one), _pattern(other)
     if None not in a and None not in b:
         return a == b
@@ -285,6 +313,72 @@ def _alike(one: str, other: str) -> bool:
     return done[0][0]
 
 
+def _file_system(path: Path) -> str:
+    """The type of the file system the directory `path` is on: on Linux statfs()'s f_type, by its name where
+    _LINUX_MAGIC has one (`0x...` where not); on macOS statfs()'s f_fstypename; on Windows `remote` for a volume
+    GetDriveTypeW() says is one, else GetVolumeInformationW()'s file system name. Raises OSError where it cannot be
+    told (another platform, a call that fails, a macOS result whose mount point is not above `path`)."""
+    try:
+        import ctypes
+    except ImportError as e:
+        raise OSError(f"ctypes is not there ({e})") from e
+    where = os.fspath(path)
+    if WINDOWS:
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetVolumePathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        k32.GetVolumePathNameW.restype = wintypes.BOOL
+        k32.GetDriveTypeW.argtypes = (wintypes.LPCWSTR,)
+        k32.GetDriveTypeW.restype = wintypes.UINT
+        k32.GetVolumeInformationW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPDWORD,
+                                              wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPWSTR, wintypes.DWORD)
+        k32.GetVolumeInformationW.restype = wintypes.BOOL
+        root = ctypes.create_unicode_buffer(32768)
+        if not k32.GetVolumePathNameW(where, root, len(root)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if k32.GetDriveTypeW(root.value) == 4:          # DRIVE_REMOTE
+            return "remote"
+        name = ctypes.create_unicode_buffer(261)
+        if not k32.GetVolumeInformationW(root.value, None, 0, None, None, None, name, len(name)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return name.value
+    if sys.platform not in ("linux", "darwin"):
+        raise OSError(f"which file system a directory is on is not told on {sys.platform}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc["statfs$INODE64" if sys.platform == "darwin" and os.uname().machine == "x86_64" else "statfs"]
+    call.argtypes = (ctypes.c_char_p, ctypes.c_void_p)
+    call.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(4096)          # struct statfs: 120 bytes on Linux, 2168 on macOS
+    if call(os.fsencode(where), buf) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), where)
+    if sys.platform == "linux":
+        magic = ctypes.c_ulong.from_buffer(buf).value & 0xFFFFFFFF     # f_type, the struct's first field
+        return _LINUX_MAGIC.get(magic, f"0x{magic:x}")
+    # macOS's struct statfs (64-bit inodes): f_fstypename[16] at 72, f_mntonname[1024] at 88
+    kind = buf.raw[72:88].split(b"\0", 1)[0].decode("ascii", "replace")
+    mounted = os.fsdecode(buf.raw[88:1112].split(b"\0", 1)[0])
+    real = os.path.realpath(where)
+    if not mounted.startswith("/") or os.path.commonpath([mounted, real]) != mounted:
+        raise OSError(f"statfs() gave {mounted!r} as the mount point of {real!r}")
+    return kind
+
+
+def _landing(checkout: Path, pos: list[str]) -> Path:
+    """The directory of the checkout's own that the commit's entries in `pos` land on: the deepest of the checkout
+    and its directories along `pos` that is a plain directory (_plain_dir()). A directory the working tree lacks, or
+    holds as a link, the commit's checkout makes in the one above it."""
+    where = checkout
+    for name in pos:
+        try:
+            if not _plain_dir(os.lstat(where / name)):
+                break
+        except OSError:
+            break
+        where = where / name
+    return where
+
+
 def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) -> None:
     """Refuses (_Refused) the lookup of `name` in the directory `pos` where the commit's tree holds an entry
     there under another name that a file system may take for `name` (_alike(): `.Config` for `.config`). The
@@ -294,15 +388,34 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     none in the commit, took the checkout's own entry (the commit's file, folded) for the working tree's or found
     nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file system takes which names
     for one is not modeled, so the lookup is refused wherever the commit holds such a name, and the caller fails
-    closed."""
+    closed. Where the checkout's directory there is on a file system whose naming the model is not for (a network
+    share, a FUSE driver, one _file_system() cannot tell; _MODELED_FILE_SYSTEMS), any other name the commit holds
+    there may be taken for `name`, and the lookup is refused wherever it holds one (GPT review of 162c1b6,
+    R27-F2: a Samba share mangles names and maps characters by its own settings)."""
     try:
         held = os.listdir(tree.joinpath(*pos))
     except OSError as e:
         if e.errno in _MISSING:
             return
         raise
-    for other in sorted(held):
-        if other != name and _alike(other, name):
+    others = sorted(o for o in held if o != name)
+    if not others:
+        return
+    landing = _landing(checkout, pos)
+    try:
+        kind = _file_system(landing)
+    except OSError as e:
+        kind, why = "", f"a file system whose type cannot be told ({e})"
+    else:
+        why = f"a file system of type {kind!r}"
+    if kind not in _MODELED_FILE_SYSTEMS:
+        raise _Refused(Location("error", tree.joinpath(*pos, others[0]), "commit", used_commit=True,
+                                error=f"{NOT_MODELED}: {landing} is on {why}, whose naming is not modeled (a "
+                                      "network share's server or a FUSE driver decides which names are one), and "
+                                      f"the commit holds {others[0]!r} in {checkout.joinpath(*pos)}, which it may "
+                                      f"take for {name!r}"))
+    for other in others:
+        if _alike(other, name):
             raise _Refused(Location("error", tree.joinpath(*pos, other), "commit", used_commit=True,
                                     error=f"{NOT_MODELED}: the commit holds {other!r} in {checkout.joinpath(*pos)}, "
                                           f"a name a file system may take for {name!r} (one that matches names "
@@ -349,12 +462,14 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     followed as a link to its target. Refused as an "error" whose message begins with NOT_MODELED, never taken
     for nothing there: a form windows_full() does not model, in `location` or in a link's target; a junction, or
     another reparse point that names a path, in the checkout (the stash-based hook's checkout would hold the
-    commit's entry there); a short 8.3 name in the checkout (the committed tree may give it to another entry);
-    and a trailing separator or `.` after a file. On every platform, every lookup in a checkout the file system
+    commit's entry there); and a trailing separator or `.` after a file. On every platform: a name in the
+    checkout shaped like a short 8.3 name (_SHORT_NAME: the committed tree may give it to another entry, and a
+    checkout anywhere may be on a FAT or NTFS volume); every lookup in a checkout the file system
     gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another; so
     is a lookup that meets a directory with the checkout's identity that is not the checkout, or the checkout by its
     name with another identity (at_home()); and so is a lookup of a name below the checkout that the commit holds
-    under another spelling a file system may take for it (`.Config` for `.config`, _no_other_spelling())."""
+    under another spelling a file system may take for it (`.Config` for `.config`), or under any other name where
+    the checkout is on a file system whose naming is not modeled (_no_other_spelling())."""
     raw = os.fspath(location)
     checkout, tree = Path(checkout), Path(tree)
     if WINDOWS:
@@ -423,9 +538,10 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
             pos = [] if at_home(cur, os.stat(cur), used) else None
             entered = cur
             continue
-        if WINDOWS and pos is not None and _WINDOWS_SHORT_NAME.fullmatch(name):
+        if pos is not None and _SHORT_NAME.fullmatch(name):
             return Location("error", checkout.joinpath(*pos, name), "checkout", used_commit=used,
-                            error=f"{_ON_WINDOWS}: {name!r} may be a short 8.3 name, which the commit's tree and the "
+                            error=f"{NOT_MODELED}: {name!r} may be a short 8.3 name (FAT and NTFS make one for an "
+                                  "entry, on every platform that mounts them), which the commit's tree and the "
                                   "checkout can give to different entries")
         try:
             if pos is None:
