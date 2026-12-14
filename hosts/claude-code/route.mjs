@@ -1463,7 +1463,7 @@ function stillNamed(fd) {
 // the message says what that shows (GPT review of #193, round 29: R29-1; before, the look made before the removal was
 // taken to hold after it, and the lead was told to remove the file, though it could have a second name, at the stats'
 // path say, which removing its path would leave). kind is own only where the path still names the file and it has no
-// other name: only then is the lead told to remove it. Otherwise it is replaced (another file at the path), gone (the
+// other name: only then is the lead told to remove it. Otherwise it is replaced (another entry at the path), gone (the
 // path empty and no name left), or unsure (a look that failed, or a name left elsewhere). Where another file stands at
 // the path, the link count still says whether the file this run wrote has a name left (stillNamed: GPT review of #193,
 // round 30: R30-1). Where the path named the file when looked at, but the count then read is 0, the two looks disagree
@@ -1786,7 +1786,7 @@ function replaceWhole(path, text) {
 // it is and not named for removal, and one whose path cannot be looked at is left, to be checked (sixth break test of
 // #193: H2). A file this run removed is said to be removed again only when it then has no name left; one another
 // process gave a second name meanwhile still has a directory entry, to be checked (removed; GPT review of #193, round
-// 28: R28-1). One whose path another process put another file at is said to still have a directory entry, to be
+// 28: R28-1). One at whose path another process put another entry is said to still have a directory entry, to be
 // checked, where its link count shows one or cannot be read: it may stand under another name without its line
 // (stillNamed; GPT review of #193, round 30: R30-1). The entry at its path is then said not to be the file this run
 // wrote, which it may lead to (a link), and the whole line this run wrote is said to be without that file only where

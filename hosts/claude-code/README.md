@@ -169,7 +169,7 @@ named for removal, and one whose path cannot be looked at is left, to be checked
 written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
 is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
 does not replace it (the message says the stats were not replaced by this run, not that they are as they were: another
-process may have changed them). Where the copy was not then found at its path as this run's (another file there, the
+process may have changed them). Where the copy was not then found at its path as this run's (another entry there, the
 copy gone, or still with a directory entry elsewhere, or its path not looked at), it may stand at the stats' path, so
 the message asks for the stats to be checked too; a decision or Outcome file asks only for itself, where it may stand
 elsewhere. A file this run created is removed after such a failure only while its path names it, looked at
@@ -190,11 +190,12 @@ for removal only where its path named the file this run wrote and the count then
 it showed when it was made: another process may move the file, put another at its path or give it a second name between
 them, or after them, so the lead is told to remove the file only if its path still names the file this run wrote, with
 no other name, and otherwise to check it (and so, after an append whose result is uncertain, for a decision or Outcome
-file that is kept). Otherwise the message says what that look found (another file at its path, the path empty
+file that is kept). Otherwise the message says what that look found (another entry at its path, the path empty
 and the file with no name left or with one elsewhere, a second name, or a look that could not be made), the file is left
-as it is, and the checks are asked for as above: for the copy, the stats as well. Wherever the path of a file this run
-wrote is found to name another file, before a removal or after one that failed, the descriptor's link count says whether
-the file this run wrote still has a name: one it still has, or a count that cannot be read, is said, and the file is
+as it is, and the checks are asked for as above: for the copy, the stats as well. Wherever the entry at the path of a
+file this run wrote is found not to be that file (another file, or a link, which may lead to it), before a removal or
+after one that failed, the descriptor's link count says whether the file this run wrote still has a name: one it still
+has, or a count that cannot be read, is said, and the file is
 to be checked, as another process may have given it a second name first (a decision file in `decisions/`, without its
 ledger line). A path that named the file when looked at again, whose count then read is 0, is said to disagree with it,
 and is left to be checked. An entry at the path that is not the file this run wrote (a link put there may lead to it
