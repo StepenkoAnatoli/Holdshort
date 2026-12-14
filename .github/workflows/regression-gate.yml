@@ -286,9 +286,10 @@ jobs:
       - name: A store name taken alike by the machine's walk and the commit's (A22)
         if: ${{ !cancelled() }}
         run: python tools/test_app_db_secrets.py AppDbSecrets.test_a22_the_machine_and_the_commit_take_a_store_name_alike
-      - name: The hook's suites, whole (reported, not yet required)
+      # Required since 774dbbc, the first head where each passed here (GPT review of 7133cc0, section 4: the hook and
+      # the committed-tree checks, run natively on Windows)
+      - name: The hook's suites, whole
         if: ${{ !cancelled() }}
-        continue-on-error: true
         shell: bash
         run: |
           rc=0
