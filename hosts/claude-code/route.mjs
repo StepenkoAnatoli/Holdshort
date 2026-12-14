@@ -788,6 +788,10 @@ function validateLedgerRecord(r) {
   if (!(r['brief-fingerprint'] === null || FINGERPRINT.test(r['brief-fingerprint']))) return 'brief-fingerprint';
   if (typeof r.detail !== 'string') return 'detail';
   if (!(r['outcome-ref'] === null || isStr(r['outcome-ref']))) return 'outcome-ref';
+  // a reference to another record of the task, where a record gives one (records written before decision-seq was added
+  // have none): a positive integer, as route.mjs writes it, so it is never read as a key a map inherits (GPT review of
+  // #193, round 41: R41-1; before, a dispatch whose decision-seq was "__proto__" counted its outcome at "fix@[object Object]")
+  for (const k of ['decision-seq', 'dispatch-seq']) if (Object.hasOwn(r, k) && !isInt(r[k], 1)) return k;
   return null;
 }
 
@@ -2277,7 +2281,8 @@ function learn(policy, records, catMap, reference = () => null) {
     const cat = entry?.category ?? 'unknown';
     const d = dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`);
     // the tier of the decision the dispatch was made under, else the task's (a dispatch recorded without decision-seq)
-    const tier = (d && entry?.tiers?.[d['decision-seq']]) || entry?.tier || 'T1';
+    // an own entry only (R41-1): the ledger admits a positive integer, but a caller may give records it never read
+    const tier = (d && entry?.tiers && Object.hasOwn(entry.tiers, d['decision-seq']) ? entry.tiers[d['decision-seq']] : null) || entry?.tier || 'T1';
     // the tier that decision declares, null for none: a typed reference to this outcome carries it, or none (E1, E7)
     const declared = (d && entry?.declared && Object.hasOwn(entry.declared, d['decision-seq']) ? entry.declared[d['decision-seq']] : entry?.latestDeclared) ?? null;
     const label = tiered && cat !== 'unknown' ? `${cat}@${tier}` : cat;

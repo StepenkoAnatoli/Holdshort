@@ -11000,3 +11000,47 @@ test('GPT review of #193, round 40: a profile named like an Object.prototype mem
     assert.equal(d2.code, 0, `${name}: a later decide on the trace: ${d2.stderr}`);
   }
 });
+
+// GPT review of #193, round 41 (R41-1): the ledger did not check a record's decision-seq or dispatch-seq, and learn()
+// read a decision's tier as `entry.tiers[d['decision-seq']]`, a plain object's member: a dispatch record whose
+// decision-seq was "__proto__" or "constructor" counted its outcome at the inherited member's tier ("fix@[object
+// Object]"). The ledger admits each only as a positive integer, as route.mjs writes it (absent in records written before
+// decision-seq was added), and learn() reads the tier as an own entry only, for records a caller gives it unread
+test('GPT review of #193, round 41 (R41-1): a ledger record\'s decision-seq or dispatch-seq is a positive integer where given, and learning reads a decision\'s tier as an own entry only', () => {
+  const trace = tmp();
+  for (const id of ['r41-a', 'r41-b']) tieredCycle(trace, TIERED_PATH, id, 'fix', 'T1', 'cc-haiku-high', 'verification-failed');
+  const want = ['demote cc-haiku-high from fix@T1: 2 consecutive verification-failed (r41-a, r41-b)'];
+  assert.deepEqual(rate({ traceDir: trace, policyPath: TIERED_PATH, now: LATE }).proposals.map(proposalLine), want);
+  const lines = readFileSync(join(trace, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean);
+  // a copy of the trace whose r41-a record of `kind` has `key` set to `value`, or taken out for undefined
+  const edited = (kind, key, value) => {
+    const t = tmp();
+    cpSync(trace, t, { recursive: true });
+    const i = lines.findIndex((l) => { const r = JSON.parse(l); return r['task-id'] === 'r41-a' && r.kind === kind; });
+    const out = lines.map((l, j) => {
+      if (j !== i) return l;
+      const r = JSON.parse(l);
+      if (value === undefined) delete r[key]; else r[key] = value;
+      return JSON.stringify(r);
+    });
+    writeFileSync(join(t, 'ledger.jsonl'), `${out.join('\n')}\n`);
+    return { t, line: i + 1 };
+  };
+  for (const [kind, key] of [['dispatch', 'decision-seq'], ['outcome', 'dispatch-seq']]) {
+    for (const bad of ['__proto__', 'constructor', '1', 0, -1, 1.5, null, true, {}]) {
+      const { t, line } = edited(kind, key, bad);
+      assert.throws(() => rate({ traceDir: t, policyPath: TIERED_PATH, now: LATE }), (e) => e.code === 4 && e.message.startsWith(`ledger line ${line} is not a §10.5 LedgerRecord (${key}); refusing to read or append`), `${key} ${JSON.stringify(bad)}`);
+    }
+  }
+  // a dispatch recorded without decision-seq (records written before it was added) still reads, at the task's tier
+  assert.deepEqual(rate({ traceDir: edited('dispatch', 'decision-seq', undefined).t, policyPath: TIERED_PATH, now: LATE }).proposals.map(proposalLine), want);
+  // records a caller gives computeDecision unread: the tier is the decision's own entry, else the task's (here T1)
+  const pol = loadPolicy(TIERED_PATH);
+  for (const bad of ['__proto__', 'constructor', 'toString']) {
+    const records = readLedger(trace).map((r) => (r.kind === 'dispatch' ? { ...r, 'decision-seq': bad } : r));
+    const d = computeDecision(reqFor(pol, 'fix', { taskId: 'r41-next', difficultyTier: 'T1', now: LATE }), pol, records, { 'r41-a': 'fix', 'r41-b': 'fix' });
+    assert.equal(d.profile, 'cc-haiku-high', bad);
+    const pending = d.uncertainty.filter((u) => u.startsWith('pending proposal (not applied): '));
+    assert.deepEqual(pending, [`pending proposal (not applied): ${want[0]}`], `${bad}: ${pending.join(' | ')}`);
+  }
+});
