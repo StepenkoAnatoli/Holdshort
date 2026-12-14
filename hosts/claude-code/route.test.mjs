@@ -11176,3 +11176,39 @@ test('twelfth break test of #193 (H7): a ledger record\'s speculative-profiles i
   assert.deepEqual([inside.code, inside.stderr.split('\n')[0]], [4, 'route.mjs: ledger line 1 is not a §10.5 LedgerRecord (speculative-profiles); refusing to read or append']);
   assert.equal(readFileSync(join(t, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).length, 1, 'no dispatch recorded');
 });
+
+// twelfth break test of #193 (H5): learn() counts the outcome of a task with no decision file under the category
+// "unknown" and proposes nothing for it, and a policy could name a category "unknown" too: its outcomes were counted
+// without their tier, beside those of undecided tasks, and never proposed for. The name is refused at load
+test('twelfth break test of #193 (H5): a policy category named "unknown", the name rate gives an outcome without a decision, is refused at load', () => {
+  const read = [];
+  for (const name of ['unknown', 'fix2']) {
+    const p = JSON.parse(readFileSync(TIERED_PATH, 'utf8'));
+    p.categories[name] = structuredClone(p.categories.fix);
+    profileOf(p, 'cc-haiku-high')['qualified-for'].push(`${name}@T1`);
+    const path = archivedPath(tmp());
+    writeFileSync(path, policyJson(p));
+    try {
+      loadPolicy(path);
+    } catch (e) {
+      read.push(`${name}: ${e.code} ${e.message}`);
+      continue;
+    }
+    const trace = tmp();
+    for (const id of ['u-1', 'u-2']) tieredCycle(trace, path, id, name, 'T1', 'cc-haiku-high', 'verification-failed');
+    const r = rate({ traceDir: trace, policyPath: path, now: LATE });
+    read.push(`${name}: ${Object.keys(r.stats.stats['cc-haiku-high'] ?? {}).join(',')}; ${r.proposals.map(proposalLine).join('; ')}`);
+  }
+  try {
+    loadPolicy(policyWith((q) => { q.categories.unknown = structuredClone(q.categories.fix); }));
+    read.push('untiered unknown: loads');
+  } catch (e) {
+    read.push(`untiered unknown: ${e.code} ${e.message}`);
+  }
+  const refused = '2 invalid policy: category "unknown" is reserved: rate counts there the outcomes of a task with no decision file';
+  assert.deepEqual(read, [
+    `unknown: ${refused}`,
+    'fix2: fix2@T1; demote cc-haiku-high from fix2@T1: 2 consecutive verification-failed (u-1, u-2)',
+    `untiered unknown: ${refused}`
+  ]);
+});

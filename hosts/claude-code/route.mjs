@@ -497,6 +497,9 @@ function validatePolicy(p, baseDir, frozen = false) {
   if (p['difficulty-tiers'] !== undefined && p['difficulty-tiers'] !== TIERS_ENFORCED) fail(`difficulty-tiers must be "${TIERS_ENFORCED}" when present (absent: untiered); got ${JSON.stringify(p['difficulty-tiers'])}`);
   if (p.evidence !== undefined && p.evidence !== EVIDENCE_TYPED) fail(`evidence must be "${EVIDENCE_TYPED}" when present (absent: free-text evidence accepted); got ${JSON.stringify(p.evidence)}`);
   for (const [id, c] of Object.entries(p.categories)) {
+    // learn() counts the outcome of a task with no decision file under "unknown" and proposes nothing there, so a category
+    // of that name was counted without its tier, beside those outcomes, and never proposed for (twelfth break test of #193: H5)
+    if (id === 'unknown') fail('category "unknown" is reserved: rate counts there the outcomes of a task with no decision file');
     if (!isStrArray(c.verification) || !isStrArray(c['required-tools']) || !isInt(c['median-tokens'], 1) || !isStr(c.risk)) fail(`category ${id} incomplete`);
   }
   if (p['verification-contracts'] !== undefined) validateContracts(p['verification-contracts'], p.categories, fail);
