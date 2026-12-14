@@ -3888,6 +3888,12 @@ class R36F10(unittest.TestCase):  # GPT on eeed58f, F10: a truncation changes wh
 class R36F1(unittest.TestCase):  # GPT on eeed58f, F1: the program that ran is not the command's
     def test_a_positional_executable(self):
         subprocess.Popen([sys.executable, "-c", "pass"], -1, "/bin/true").wait()  # RUNTIME R36F1
+
+
+class R37F6(unittest.TestCase):  # GPT on f8771df, F6: a start that fails, as judged, is no broken record
+    def test_control_a_start_that_fails(self):
+        with self.assertRaises(FileNotFoundError):
+            subprocess.run(["holdshort-no-such-command-xyz"])  # RUNTIME R37F6
 '''
 
 # F5 alone: its reproducer rebinds the class name C, which the inventory's method-parameter form (F4) rightly refuses
@@ -6033,8 +6039,19 @@ class Matcher(unittest.TestCase):
         self.assertTrue(any("2 startup handshakes" in p for p in self.problems(preds, twice)))
         no_start = [r for k, r in w.items() if k != "spawn"]
         self.assertTrue(any("whose start the hook did not record" in p for p in self.problems(preds, no_start)))
-        failed = [w["launch"], dict(w["spawn"], ok=False, child=None)]
-        self.assertEqual(self.problems(preds, failed), [])  # attempted, not started: no child, nothing ran
+        failed = dict(w["spawn"], ok=False, raised="FileNotFoundError")  # the real wrapper's shape (GPT on f8771df,
+        failed.pop("child")  # F6): what it raised, no child, no error
+        got = self.problems(preds, [w["launch"], failed])  # a judged Python command that did not start: unexpected
+        self.assertTrue(any("that did not start (FileNotFoundError)" in p for p in got), got)
+        preds["tools/fx.py"]["lines"].append(("launch", 11, 11, ("unstartable", "holdshort-no-such-command-xyz")))
+        missing = dict(w["launch"], line=11, argv=["holdshort-no-such-command-xyz"],
+                       executable="holdshort-no-such-command-xyz")
+        self.assertEqual(self.problems(preds, [missing, failed]), [])  # control: judged UNSTARTABLE, it raised so
+        got = self.problems(preds, [missing, dict(failed, raised="RuntimeError")])
+        self.assertTrue(any("that did not start (RuntimeError)" in p for p in got), got)
+        broken = {"event": "open", "error": "OSError: no space", "pid": 100, "proc": "p", "case": "tools.fx.T.test_a"}
+        got = self.problems(preds, [missing, failed, broken])  # a record the hook could not make: still flagged
+        self.assertEqual(["could not make or read" in p for p in got], [True], got)
 
     def test_gpt_r36_f2_the_code_under_tests_python_children_need_a_handshake_too(self):
         preds, w = world()

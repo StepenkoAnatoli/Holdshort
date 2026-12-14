@@ -4391,6 +4391,13 @@ def _site_dirs() -> list[str]:
         return []
 
 
+SPAWN_FAILURES = {  # what a start that fails may raise, for a command judged UNSTARTABLE (GPT on f8771df, F6)
+    "FileNotFoundError": "no program of that name",
+    "PermissionError": "a file that is not executable",
+    "NotADirectoryError": "a path through a file",
+}
+
+
 def _child_env(env, case: str):
     """The environment a hooked child is given, carrying the case of the thread that launches it: the child's
     events and acts are that case's, never the row open when it runs (GPT on f8771df, F5). Unchanged for a child
@@ -4416,8 +4423,8 @@ def _audit_execute_child(self, *args, **kwargs):
         kwargs["env"] = _child_env(kwargs["env"], _case())
     try:
         _AUDIT["execute_child"](self, *args, **kwargs)
-    except BaseException as e:
-        _audit_record({"event": "spawn", "spawn": token, "ok": False, "error": type(e).__name__})
+    except BaseException as e:  # a start that failed: what it raised, never "error" (a record the hook could not
+        _audit_record({"event": "spawn", "spawn": token, "ok": False, "raised": type(e).__name__})  # make: F6)
         raise
     finally:
         _AUDIT["spawning"].pop(me, None)
@@ -4834,6 +4841,16 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 out = origin(y, seen | {key})
         return sorted(set(out))
 
+    def judged_unstartable(r: dict) -> bool:
+        """A launch whose command is one its line (or, for the code under test, a line it was reached from) judges
+        UNSTARTABLE, exactly: a start that fails is expected for it alone (F6)."""
+        argv = r.get("argv") or []
+        if r.get("kind") == "elsewhere":
+            return judged_plain(argv, r)
+        where = at(r)
+        return not isinstance(where, str) and any(d[0] == "unstartable" and argv == [d[1]] for rel, line in where
+                                                  for d in predicted(rel, line, "launch"))
+
     def judged_plain(argv: list, x: dict) -> bool:
         """A command of no Python program (no hook can start in it) that a line the launch x was reached from judges
         as it stands: an UNSTARTABLE name, alone (the coordinator on F2/F3, F12)."""
@@ -4988,6 +5005,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             test = r.get("case", "-").split(" ")[0]
             counts.setdefault(test, {}).setdefault("launch attempted, not started", 0)
             counts[test]["launch attempted, not started"] += 1
+            if s.get("raised") not in SPAWN_FAILURES or not judged_unstartable(r):  # expected only as judged
+                problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]} that did not "
+                                f"start ({s.get('raised')}): a failure no line judged (an UNSTARTABLE command "
+                                "raising one of SPAWN_FAILURES): GPT on f8771df, F6")
         elif not _python_program(r) and r.get("kind") == "elsewhere" and not judged_plain(r.get("argv") or [], r):
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program no hook "
                             "can start in, that no line it was reached from judges: what it ran would go unchecked "
