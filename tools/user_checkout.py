@@ -148,6 +148,25 @@ _LINUX_MAGIC = {0xEF53: "ext2/ext3/ext4", 0x58465342: "xfs", 0x9123683E: "btrfs"
                 0xFF534D42: "cifs", 0x517B: "smb", 0x6969: "nfs", 0x65735546: "fuse", 0x01021997: "9p",
                 0x7366746E: "ntfs"}
 
+# Where Linux's struct statfs keeps f_type, by the machine os.uname() names: its first field, a `long` on these (the
+# C unsigned long of the running Python, whose low 32 bits hold the magic, in its byte order; a 32-bit Python on a
+# 64-bit kernel too), and an unsigned 32-bit int, big-endian, on s390 and s390x, where a `long` read gave f_bsize
+# (GPT review of bc185f2, R28-F5). Any other machine's layout is not established (_linux_f_type() raises there).
+_STATFS_LONG_F_TYPE = frozenset({"x86_64", "i386", "i486", "i586", "i686", "aarch64", "armv6l", "armv7l", "armv8l",
+                                 "riscv64", "ppc64", "ppc64le", "loongarch64"})
+_STATFS_U32_BE_F_TYPE = frozenset({"s390", "s390x"})
+
+
+def _linux_f_type(raw: bytes, machine: str, long_size: int, order: str) -> int:
+    """statfs()'s f_type from the struct statfs `raw` filled on a Linux `machine` (os.uname()'s), with the running
+    Python's C unsigned long `long_size` bytes in byte order `order`. Raises OSError for a machine whose layout is
+    not established (_STATFS_LONG_F_TYPE, _STATFS_U32_BE_F_TYPE)."""
+    if machine in _STATFS_U32_BE_F_TYPE:
+        return int.from_bytes(raw[:4], "big")
+    if machine in _STATFS_LONG_F_TYPE:
+        return int.from_bytes(raw[:long_size], order) & 0xFFFFFFFF
+    raise OSError(f"where statfs() puts f_type on {machine!r} is not modeled")
+
 
 class NotModeled(ValueError):
     """A Windows path whose lookup this module does not model (windows_full())."""
@@ -372,7 +391,7 @@ def _file_system(path: Path) -> str:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), where)
     if sys.platform == "linux":
-        magic = ctypes.c_ulong.from_buffer(buf).value & 0xFFFFFFFF     # f_type, the struct's first field
+        magic = _linux_f_type(buf.raw, os.uname().machine, ctypes.sizeof(ctypes.c_ulong), sys.byteorder)
         return _LINUX_MAGIC.get(magic, f"0x{magic:x}")
     # macOS's struct statfs (64-bit inodes): f_fstypename[16] at 72, f_mntonname[1024] at 88. The mount point
     # need not be above the path's real name (/private/var is on /System/Volumes/Data, by a firmlink): it is

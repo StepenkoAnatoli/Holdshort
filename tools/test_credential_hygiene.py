@@ -2856,6 +2856,34 @@ class CredentialHygiene(unittest.TestCase):
                                   str(raised.exception))
                     self.assertEqual(calls, ["GetVolumePathNameW", "GetDriveTypeW"], "no name asked of the volume")
 
+    def test_c54_statfs_f_type_is_read_where_the_machine_keeps_it(self):
+        """GPT review of bc185f2, R28-F5: _file_system() read f_type on Linux as the C unsigned long at the start
+        of struct statfs. On s390x f_type is an unsigned 32-bit int followed by the 32-bit f_bsize, big-endian, so
+        that read gave f_bsize. f_type is now read by the machine os.uname() names (_linux_f_type()), and a machine
+        whose layout is not established raises, which _no_other_spelling() refuses (C52). Synthetic buffers: an
+        ext4 magic followed by a block size of 4096."""
+        uc = cch.user_checkout
+        ext4, bsize = 0xEF53, 4096
+
+        def statfs(size, order):
+            head = ext4.to_bytes(size, order) + bsize.to_bytes(size, order)
+            return head + bytes(120 - len(head))
+        s390x = statfs(4, "big")
+        self.assertEqual(int.from_bytes(s390x[:8], "big") & 0xFFFFFFFF, bsize, "a `long` read gives f_bsize there")
+        for machine, size, order in (("s390x", 8, "big"), ("s390", 4, "big"), ("x86_64", 8, "little"),
+                                     ("i686", 4, "little"), ("x86_64", 4, "little"), ("aarch64", 8, "little"),
+                                     ("armv7l", 4, "little"), ("riscv64", 8, "little"), ("ppc64", 8, "big"),
+                                     ("ppc64le", 8, "little"), ("loongarch64", 8, "little")):
+            raw = s390x if machine.startswith("s390") else statfs(size, order)
+            with self.subTest(machine=machine, long_size=size):
+                self.assertEqual(uc._linux_f_type(raw, machine, size, order), ext4)
+        for machine in ("mips64", "alpha", "aarch64_be", "sparc64", ""):
+            with self.subTest(machine=machine), self.assertRaises(OSError) as raised:
+                uc._linux_f_type(statfs(8, "little"), machine, 8, "little")
+            self.assertIn(f"where statfs() puts f_type on {machine!r} is not modeled", str(raised.exception))
+        if sys.platform == "linux":
+            self.assertIn(os.uname().machine, uc._STATFS_LONG_F_TYPE | uc._STATFS_U32_BE_F_TYPE, "this machine")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
