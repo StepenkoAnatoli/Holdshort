@@ -285,8 +285,10 @@ and changes it only once it knows where the last line came from. A line written 
 is a whole record, which changes no record, and is removed if it is part of one. A line an append failed to finish is
 removed, even one that reads as a whole record, since an append can fail with only its newline unwritten; it can be one
 only after a command's append to `ledger.jsonl` that wrote before it failed (a command whose message says nothing was
-appended or nothing is recorded, or says no more of `ledger.jsonl` than that it cannot append to it, wrote nothing). A
-line whose origin is not known is left as it is, and the ledger stays refused.
+appended or nothing is recorded, or says no more of `ledger.jsonl` than that it cannot append to it, wrote nothing; any
+other message leaves open whether it wrote: one that says `ledger.jsonl` was read back as it was before the append
+follows an append that wrote nothing and one whose part was cut off alike). A line whose origin is not known is left as
+it is, and the ledger stays refused.
 
 ## Enforced vs advisory in this host
 
