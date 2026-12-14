@@ -10915,3 +10915,46 @@ test('GPT review of #193, round 40 (R40-1): a policy category or profile named l
   }
 });
 
+// GPT review of #193, round 40 (R40-2): the usage windows a reading records were kept in plain objects keyed by the
+// policy's window names. A window named "__proto__" was recorded as the object's prototype, not an entry, so the
+// usage.jsonl line had no such window (exit 0); read back, the inherited Object.prototype stood in for it, and the summary
+// said it had reset. A reading without such a window was read through the inherited member, not refused as missing
+test('GPT review of #193, round 40 (R40-2): a usage window named like an Object.prototype member is its own entry: a reading records it, the summary, a decision and rate read it back, and a reading without it is refused', () => {
+  for (const name of ['__proto__', 'constructor', 'toString']) {
+    const policy = policyWithUsage((u) => { u.windows = { ...u.windows, [name]: u.windows.five_hour }; });
+    const reading = (utilization) => ({ windows: { ...READING.windows, [name]: { utilization, 'resets-at': '2026-10-17T23:00:00Z' } } });
+    // a reading without that window is refused, named, and nothing is recorded
+    const t0 = tmp();
+    const r0 = cli(['usage', writeJson(READING), '--trace', t0, '--now', NOW, '--policy', policy]);
+    assert.equal(r0.code, 2, `${name}, a reading without it: ${r0.stdout}${r0.stderr}`);
+    assert.ok(r0.stderr.includes(`window ${name} (named in the policy) is missing`), `${name}: ${r0.stderr}`);
+    assert.ok(!existsSync(join(t0, 'usage.jsonl')), `${name}: nothing recorded`);
+    // a reading with it is recorded with it
+    const t = tmp();
+    const r1 = cli(['usage', writeJson(reading(0.3)), '--trace', t, '--now', NOW, '--policy', policy]);
+    assert.equal(r1.code, 0, `${name}: ${r1.stderr}`);
+    assert.ok(r1.stdout.includes(`${name} 0.3 (resets 2026-10-17T23:00:00Z)`), `${name}: ${r1.stdout}`);
+    const line = JSON.parse(readFileSync(join(t, 'usage.jsonl'), 'utf8'));
+    assert.deepEqual(Object.keys(line.windows).sort(), ['five_hour', 'seven_day', name].sort(), name);
+    assert.deepEqual(line.windows[name], { utilization: 0.3, 'resets-at': '2026-10-17T23:00:00Z' }, name);
+    // the summary reads it back
+    const s = cli(['usage', '--trace', t, '--now', NOW, '--policy', policy]);
+    assert.equal(s.code, 0, `${name}: ${s.stderr}`);
+    assert.ok(s.stdout.includes(`  ${name}: utilization 0.3, resets 2026-10-17T23:00:00Z, headroom `), `${name}: ${s.stdout}`);
+    // a decision's Gate 4 projects it and its usage block carries it
+    const d = cli(['decide', writeJson(req({ taskId: 'r40-2', category: 'fix' })), '--trace', t, '--policy', policy]);
+    assert.equal(d.code, 0, `${name}: decide: ${d.stderr}`);
+    const usage = JSON.parse(readFileSync(join(t, 'decisions', 'r40-2-1.json'), 'utf8')).decision.usage;
+    assert.deepEqual(Object.keys(usage.windows).sort(), ['five_hour', 'seven_day', name].sort(), name);
+    assert.equal(usage.windows[name].utilization, 0.3, name);
+    assert.equal(typeof usage.windows[name].projected, 'number', `${name}: ${JSON.stringify(usage.windows[name])}`);
+    // rate's usage learning has an entry for it
+    assert.equal(cli(['usage', writeJson(reading(0.35)), '--trace', t, '--now', '2026-10-17T19:20:00Z', '--policy', policy]).code, 0, name);
+    const r = cli(['rate', '--trace', t, '--now', '2026-10-17T19:30:00Z', '--policy', policy]);
+    assert.equal(r.code, 0, `${name}: rate: ${r.stderr}`);
+    const learned = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).usage;
+    assert.deepEqual(Object.keys(learned).sort(), ['five_hour', 'seven_day', name].sort(), name);
+    assert.equal(learned[name].current, 0.24, name);
+  }
+});
+

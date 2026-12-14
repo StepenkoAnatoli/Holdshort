@@ -1991,9 +1991,11 @@ function normaliseReading(raw, cfg, ts) {
   else if (isObj(raw.windows)) { src = raw.windows; note = isStr(raw.note) ? raw.note : null; }
   const tsMs = isoMs(ts);
   const windows = {};
-  // only the windows the policy names are recorded: the policy decides which windows bind
+  // only the windows the policy names are recorded: the policy decides which windows bind. The policy may name a window
+  // like a member of Object.prototype: it is read and recorded as an entry of its own (GPT review of #193, round 40:
+  // R40-2; before, a window "__proto__" was recorded as the prototype of the windows, so usage.jsonl had no such window)
   for (const [name, w] of Object.entries(cfg.windows)) {
-    const e = src[name];
+    const e = ownValue(src, name);
     if (!isObj(e)) fail(`window ${name} (named in the policy) is missing`);
     const u = e.utilization;
     if (!(typeof u === 'number' && Number.isFinite(u) && u >= 0 && u <= 1)) fail(`${name} utilization ${JSON.stringify(u)} is not a number in [0, 1]`);
@@ -2005,7 +2007,7 @@ function normaliseReading(raw, cfg, ts) {
     if (!(rMs > tsMs)) fail(`${name} resets-at ${rMs > 0 && rMs < 8.64e15 ? isoOf(rMs) : shown} is not strictly after the reading ts ${ts}`);
     // a rolling window resets within one window length of any moment in it (catches milliseconds pasted as seconds)
     if (rMs - tsMs > w['length-seconds'] * 1000) fail(`${name} resets-at ${shown} is more than one window length (${w['length-seconds']} s) after the reading ts ${ts}`);
-    windows[name] = { utilization: u, 'resets-at': typeof e.resetsAt === 'number' ? isoOf(rMs) : e['resets-at'] };
+    setOwn(windows, name, { utilization: u, 'resets-at': typeof e.resetsAt === 'number' ? isoOf(rMs) : e['resets-at'] });
   }
   return { windows, note };
 }
@@ -2080,8 +2082,9 @@ function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0,
   if (!reading) return { reason: 'usage reading missing' };
   const age = nowMs - isoMs(reading.ts);
   if (age > cfg['reading-max-age-minutes'] * 60000) return { reason: `usage reading stale: age ${minutesOf(age)} min > ${cfg['reading-max-age-minutes']}; ${USAGE_REFRESH}` };
+  // a window's entry is its own member only (R40-2): an inherited one is no window of the reading
   for (const name of Object.keys(cfg.windows)) {
-    const r = reading.windows[name];
+    const r = ownValue(reading.windows, name);
     if (!r) return { reason: `usage reading has no window ${name}; ${USAGE_REFRESH}` };
     if (!(nowMs < isoMs(r['resets-at']))) return { reason: `usage window ${name} reset at ${r['resets-at']} after the reading; ${USAGE_REFRESH}` };
   }
@@ -2089,7 +2092,7 @@ function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0,
   const projected = {};
   let binding = null;
   for (const [name, w] of Object.entries(cfg.windows)) {
-    const r = reading.windows[name];
+    const r = ownValue(reading.windows, name);
     const p = r.utilization + ((since.tokens + tokens) / 1e6) * w['utilization-per-mtok'];
     const limit = usageLimit(w);
     if (p - limit > 1e-12) {
@@ -2097,7 +2100,7 @@ function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0,
       const with_ = since.tokens ? ` (with ${since.tokens} tokens dispatched and not in the reading)` : '';
       return { reason: `usage window ${name}: projected ${round4(p)}${with_} > ${round4(limit)} (stop-at ${w['stop-at']} - lead-reserve ${w['lead-reserve']}); resets ${r['resets-at']}${defer}` };
     }
-    projected[name] = p;
+    setOwn(projected, name, p);
     if (!binding || limit - p < binding.slack) binding = { name, slack: limit - p, projected: p, limit };
   }
   return { reason: null, projected, binding };
@@ -2108,9 +2111,9 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   if (!reading) return { 'reading-ts': null, 'reading-age-minutes': null, 'dispatched-not-in-reading-tokens': null, windows: {} };
   const windows = {};
   for (const [name, w] of Object.entries(cfg.windows)) {
-    const r = reading.windows[name];
+    const r = ownValue(reading.windows, name);
     if (!r) continue;
-    windows[name] = { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(chosenProjected[name]) : null, 'headroom-mtok': headroomMtok(w, r.utilization, since.tokens) };
+    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(ownValue(chosenProjected, name)) : null, 'headroom-mtok': headroomMtok(w, r.utilization, since.tokens) });
   }
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown ? null : since.tokens, windows };
 }
@@ -2133,7 +2136,7 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   else if (since.tokens) lines.push(`  dispatched and not in the reading: ${since.tokens} tokens (${since.after} since the reading, ${since.inFlight} in flight from before it)`);
   const minus = since.tokens ? ` - ${round6(since.tokens / 1e6)} dispatched and not in the reading` : '';
   for (const [name, w] of Object.entries(cfg.windows)) {
-    const x = r.windows[name];
+    const x = ownValue(r.windows, name);
     if (!x) { lines.push(`  ${name}: not in the reading; ${USAGE_REFRESH}`); continue; }
     if (!(nowMs < isoMs(x['resets-at']))) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}: reset since the reading; ${USAGE_REFRESH}`); continue; }
     lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom ${headroomMtok(w, x.utilization, since.tokens)} Mtok ((${w['stop-at']} - ${w['lead-reserve']} - ${x.utilization}) / ${w['utilization-per-mtok']}${minus})`);
@@ -2247,6 +2250,12 @@ function ownEntry(map, key, make) {
 // inherited member for a name like one of Object.prototype's (GPT review of #193, round 40)
 function ownValue(map, key) {
   return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+// sets an own member of such a map: `map[key] = value` with the key "__proto__" sets the object's prototype instead, and
+// JSON.stringify writes no such entry (GPT review of #193, round 40: R40-2)
+function setOwn(map, key, value) {
+  Object.defineProperty(map, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
 // under an enforced policy the streams are per (profile, category, tier) (D7, proposal 2.3-2.4): stats keys and proposals
@@ -3026,8 +3035,8 @@ function usageLearning(cfg, readings, records) {
     for (let i = 1; i < readings.length; i += 1) {
       const a = readings[i - 1];
       const b = readings[i];
-      const ra = a.windows[name];
-      const rb = b.windows[name];
+      const ra = ownValue(a.windows, name);
+      const rb = ownValue(b.windows, name);
       if (!ra || !rb || ra['resets-at'] !== rb['resets-at'] || isoMs(ra['resets-at']) <= isoMs(b.ts)) { skipped.reset += 1; continue; }
       if (inFlightAt(isoMs(a.ts)) || inFlightAt(isoMs(b.ts))) { skipped.spanning += 1; continue; }
       const inside = outs.filter((o) => o.ms > isoMs(a.ts) && o.ms <= isoMs(b.ts));
@@ -3046,7 +3055,7 @@ function usageLearning(cfg, readings, records) {
     const ratMs = w['ratified-at'] ? isoMs(w['ratified-at']) : null;
     const considered = ratMs === null ? observed : observed.filter((o) => isoMs(o.to) > ratMs);
     const max = considered.length ? Math.max(...considered.map((o) => o.coefficient)) : null;
-    usage[name] = { observed, considered: considered.length, 'ratified-at': w['ratified-at'] ?? null, 'max-observed': max, current, skipped };
+    setOwn(usage, name, { observed, considered: considered.length, 'ratified-at': w['ratified-at'] ?? null, 'max-observed': max, current, skipped });
     const last = considered.slice(-3);
     if (max !== null && max > current * 1.1) {
       proposals.push({ window: name, from: current, to: max, direction: 'up', reason: 'max observed exceeds the current by more than 10 %; upward at once' });
