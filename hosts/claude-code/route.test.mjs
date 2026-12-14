@@ -10876,10 +10876,10 @@ test('eleventh break test of #193 (H1c): an outcome whose task was last decided 
 // object of this process
 test('GPT review of #193, round 40 (R40-1): a policy category or profile named like an Object.prototype member is its own entry of the calibration evidence, and rate reads the calibration runs', () => {
   const hp2 = JSON.parse(readFileSync(HP2_POLICY_PATH, 'utf8'));
-  const calTrace = () => {
+  const calTrace = (obs = CAL1) => {
     const t = tmp();
     mkdirSync(join(t, 'calibration-1'));
-    writeFileSync(join(t, 'calibration-1', 'observations.json'), JSON.stringify(CAL1, null, 1));
+    writeFileSync(join(t, 'calibration-1', 'observations.json'), JSON.stringify(obs, null, 1));
     return t;
   };
   // a changed copy of host-policy-2, where its frozen copy is (policyJson, archivedPath)
@@ -10888,8 +10888,8 @@ test('GPT review of #193, round 40 (R40-1): a policy category or profile named l
     writeFileSync(f, policyJson(p));
     return f;
   };
-  const rated = (policy, where) => {
-    const t = calTrace();
+  const rated = (policy, where, obs) => {
+    const t = calTrace(obs);
     const r = cli(['rate', '--trace', t, '--now', NOW, '--policy', policy]);
     assert.equal(r.code, 0, `${where}: ${r.stderr}`);
     return {
@@ -10912,6 +10912,21 @@ test('GPT review of #193, round 40 (R40-1): a policy category or profile named l
     assert.deepEqual(b.cal.profiles[name], base.cal.profiles['cc-haiku-low'], `profile ${name}`);
     assert.deepEqual(b.lines.filter((l) => l.startsWith(`CALIBRATION ${name} `)),
       base.lines.filter((l) => l.startsWith('CALIBRATION cc-haiku-low ')).map((l) => l.replace('cc-haiku-low', name)), `profile ${name}`);
+    // C: the haiku-low observation's fix counted in a category of that name (fix's definition), as its task object says:
+    // an own key of cc-haiku-low's evidence with the control's fix counts, and its line, in place of fix's (GPT review of
+    // #193, round 41: R41-2)
+    const obs = structuredClone(CAL1);
+    obs['haiku-low'].fix.category = name;
+    const c = rated(policyFile({ ...hp2, categories: { ...hp2.categories, [name]: hp2.categories.fix } }), `observed in category ${name}`, obs);
+    const { fix, ...rest } = base.cal.profiles['cc-haiku-low'];
+    assert.ok(fix, 'the control counts cc-haiku-low\'s fix');
+    assert.ok(Object.hasOwn(c.cal.profiles['cc-haiku-low'], name), `observed in category ${name}: ${Object.keys(c.cal.profiles['cc-haiku-low']).join(', ')}`);
+    assert.deepEqual(c.cal.profiles['cc-haiku-low'], { ...rest, [name]: fix }, `observed in category ${name}`);
+    assert.deepEqual({ ...c.cal.profiles, 'cc-haiku-low': null }, { ...base.cal.profiles, 'cc-haiku-low': null }, `observed in category ${name}`);
+    const low = (lines) => lines.filter((l) => l.startsWith('CALIBRATION cc-haiku-low '));
+    const fixLine = low(base.lines).find((l) => l.startsWith('CALIBRATION cc-haiku-low fix: '));
+    assert.deepEqual(low(c.lines), [...low(base.lines).filter((l) => l !== fixLine), fixLine.replace(' fix: ', ` ${name}: `)], `observed in category ${name}`);
+    assert.deepEqual(c.lines.filter((l) => !l.startsWith('CALIBRATION cc-haiku-low ')), base.lines.filter((l) => !l.startsWith('CALIBRATION cc-haiku-low ')), `observed in category ${name}`);
   }
 });
 
