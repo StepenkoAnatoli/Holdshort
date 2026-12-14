@@ -1273,7 +1273,7 @@ test('GPT review of #193, a second review of round 10 (F1-R10, F2-R10, F3-R10): 
   assert.equal(readFileSync(theirs, 'utf8'), '', "the other process's ledger stands");
   assert.ok(existsSync(join(fresh, 'decisions', 'rr-1-1.json')), 'the decision file is kept for the lead');
   // the removal of this run's new, empty ledger is read back. A file another process puts at the path as it is removed
-  // is theirs ('replaced', left as it is); a removal that fails leaves this run's file standing, which is not called
+  // is theirs ('replaced', left as it is); a removal that fails and leaves this run's file standing is not called
   // restored, and is said as read back empty (GPT review of #193, round 35: R35-2). In both, the decision file is kept
   // for the lead
   const swapped = join(tmp(), 'swapped');
@@ -1289,6 +1289,16 @@ test('GPT review of #193, a second review of round 10 (F1-R10, F2-R10, F3-R10): 
   // README says (ninth break test of #193: GPT review, round 36: R36-2)
   assert.deepEqual(readLedger(stuck), [], 'the next run reads it');
   assert.ok(existsSync(join(stuck, 'decisions', 'rr-7-1.json')));
+  // a removal that fails need not leave the file standing: another process removes it first, and this run's removal
+  // fails with ENOENT. The look after it finds nothing there, and that is what is said, as the README says (tenth break
+  // test of #193: GPT review, round 37: R37-1; before, the README said a removal that fails leaves the file standing)
+  const firstGone = join(tmp(), 'first-gone');
+  let removals = 0;
+  const removedFirst = (orig) => (p) => { if (String(p) !== join(firstGone, 'ledger.jsonl')) return orig(p); removals += 1; orig(p); throw fsError('ENOENT'); };
+  assert.throws(() => withFs({ appendFileSync: failing('ENOSPC'), unlinkSync: removedFirst }, () => run(req({ taskId: 'rr-8' }), { traceDir: firstGone })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); nothing stood at the path of ledger.jsonl, which this run created, when it was looked at: check it before the next run; decision file rr-8-1.json was removed again' });
+  assert.equal(removals, 1, "this run's removal was tried, and failed");
+  assert.ok(!existsSync(join(firstGone, 'ledger.jsonl')), 'nothing stands at the path');
+  assert.ok(!existsSync(join(firstGone, 'decisions', 'rr-8-1.json')));
   // a ledger that stood: the append writes part of its line, and another process puts a copy at the path, holding the old
   // bytes and that part. Before, the copy was cut back and called restored, and the decision file removed
   const trace = tmp();

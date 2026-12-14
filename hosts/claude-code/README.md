@@ -113,7 +113,9 @@ acts only on the file this run appended to. This run tries to cut a part-written
 begins with all it held and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
 process appends between that read-back and the cut is cut with it, as `node:fs` has no truncate-only-if-unchanged). A
 file is created, by an exclusive create, only when the run read none, and is then this run's new one, which this run
-tries to remove again even when nothing reached it (a removal that fails leaves it standing, and the message says so);
+tries to remove again even when nothing reached it, then looks at the path again: the message says what stood there,
+nothing, the file or another entry, failed removal or not (another process may remove the file first, failing this
+run's removal, so a removal that fails need not leave the file standing);
 one the run read is opened without creating one, so a link that leads nowhere fails the append rather than begin a file
 where it points. The descriptor must hold a regular file, the one the run read (a link put at
 the path to that same file still is; a store the command appends to stays open from its read until the command ends, so a
