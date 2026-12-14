@@ -669,10 +669,12 @@ class HomeChecks(unittest.TestCase):
 
     def test_a_conditional_include_in_global_config_applies_as_in_the_users_checkout(self):
         # helper=store only on branch main: the user's .git-credentials is in use there, and
-        # a detached worktree would call it stale (a false refusal).
+        # a detached worktree would call it stale (a false refusal). The path with `/`: git reads
+        # each `\\` in a config value as an escape ("bad config line" on Windows, the CI job).
         (self.tmp / "store.inc").write_text("[credential]\n\thelper = store\n", encoding="utf-8")
         glob = self.tmp / "global-config"
-        glob.write_text(f'[includeIf "onbranch:main"]\n\tpath = {self.tmp / "store.inc"}\n', encoding="utf-8")
+        glob.write_text(f'[includeIf "onbranch:main"]\n\tpath = {(self.tmp / "store.inc").as_posix()}\n',
+                        encoding="utf-8")
         self.credentials_file()
         self.assert_context({**self.base, "GIT_CONFIG_GLOBAL": str(glob)}, user_exit=0, worktree_exit=1)
 
@@ -901,7 +903,8 @@ class HomeChecks(unittest.TestCase):
                     "[include]\n\tpath = frag\n", encoding="utf-8"), 2),
                 ("the commit's copy includes a broken file outside the checkout", lambda f: (
                     (self.tmp / "outside-broken").write_text("[unclosed\n", encoding="utf-8"),
-                    f.write_text(f"[include]\n\tpath = {self.tmp / 'outside-broken'}\n", encoding="utf-8")), 2),
+                    f.write_text(f"[include]\n\tpath = {(self.tmp / 'outside-broken').as_posix()}\n",
+                                 encoding="utf-8")), 2),
                 ("a directory in the commit", lambda f: f.mkdir(), 2),
                 ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), 0),
                 ("not in the commit", lambda f: None, 0))):
