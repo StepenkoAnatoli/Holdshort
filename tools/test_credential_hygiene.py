@@ -2331,7 +2331,9 @@ class CredentialHygiene(unittest.TestCase):
         with the checkout's own non-zero id was taken for the checkout: the walk looked the commit up below it, found
         nothing, and the commit's key file passed. The id is given at user_checkout's `os` (stat() and lstat()),
         the symbols locate() and _same_entry() call. A directory that has every field stat() gives of the checkout's
-        (a bind mount of it) is still the checkout; two entries with one id and other fields are not one."""
+        (a bind mount of it) is still the checkout; two entries with one id and other fields are not one. GPT review
+        of 08f6ac5, R25-F1: the fields compared are named (_SAME_STAT_FIELDS), the change time among them to the
+        nanosecond, and the access time is not compared."""
         uc = cch.user_checkout
         real_os = uc.os
 
@@ -2403,6 +2405,24 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual((uc.os.stat(other).st_dev, uc.os.stat(other).st_ino),
                                      (first.st_dev, first.st_ino), "precondition")
                     self.assertFalse(uc._same_entry(one, other))
+            with self.subTest(fields="the change time is compared to the nanosecond; the access time is not"):
+                first = real_os.stat(one)
+
+                def but(st, **given):
+                    fields = list(tuple(st))
+                    return real_os.stat_result(fields, {n: given.get(n, getattr(st, n)) for n in dir(st)
+                                                        if n.startswith("st_") and n not in (
+                                                            "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                                                            "st_gid", "st_size")})
+
+                self.assertTrue(uc._same_stat(first, but(first)), "control: a copy of the fields is the same")
+                ctime = but(first, st_ctime_ns=first.st_ctime_ns + 1)
+                self.assertEqual(tuple(ctime), tuple(first), "precondition: only the nanoseconds differ")
+                self.assertFalse(uc._same_stat(first, ctime))
+                self.assertTrue(uc._same_stat(first, but(first, st_atime_ns=first.st_atime_ns + 10**9,
+                                                         st_atime=first.st_atime + 1)))
+                self.assertEqual(set(uc._SAME_STAT_FIELDS), {"st_dev", "st_ino", "st_mode", "st_nlink", "st_uid",
+                                                             "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns"})
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -195,13 +195,21 @@ def _key(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+# The stat() fields _same_stat() compares: every field each platform gives with one meaning, in nanoseconds where
+# Python gives both. Not the access time, which reading the entry changes, nor the fields one platform alone gives or
+# gives with another meaning (st_blocks, st_blksize, st_rdev, st_flags, st_gen, st_birthtime, st_file_attributes,
+# st_reparse_tag): two stat() results alike in these are one entry as far as this module tells, not proven one.
+_SAME_STAT_FIELDS = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid", "st_size", "st_mtime_ns",
+                     "st_ctime_ns")
+
+
 def _same_stat(one: os.stat_result, other: os.stat_result) -> bool:
     """Whether two stat() results are of one entry, as far as stat() can tell: (device, inode) is not unique on every
-    file system (GPT review of 4b9b2dc, R23-F1: ReFS file ids before Python 3.12), so every other field stat() gives
-    must match as well, save the access time, which reading the entry changes. One entry stat()ed twice gives the
-    same fields unless it changed in between, which this takes for another entry (break test of 0387eb7)."""
-    a, b = tuple(one), tuple(other)
-    return a[:7] + a[8:] == b[:7] + b[8:] and one.st_mtime_ns == other.st_mtime_ns
+    file system (GPT review of 4b9b2dc, R23-F1: ReFS file ids before Python 3.12), so the other _SAME_STAT_FIELDS must
+    match as well (break test of 0387eb7). One entry stat()ed twice gives the same fields unless it changed in
+    between, which this takes for another entry. Metadata alike is evidence of one entry, not proof (GPT review of
+    08f6ac5, R25-F1: the change time is compared to the nanosecond, as the modification time is)."""
+    return all(getattr(one, f) == getattr(other, f) for f in _SAME_STAT_FIELDS)
 
 
 class _Refused(Exception):
@@ -289,7 +297,7 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     def at_home(where: Path, st: os.stat_result, used: bool) -> bool:
         """Whether the directory at `where` (a path without links), whose stat() is `st`, is the checkout's: it has
         the checkout's identity, and it is the checkout by its resolved name or, where the names differ (the
-        checkout reached through a bind mount), by every other field stat() gives (_same_stat()). A directory with
+        checkout reached through a bind mount), by the other fields _same_stat() compares. A directory with
         the checkout's identity that is neither is refused (_Refused), so the caller fails closed: a file system
         whose ids are not unique gave the checkout's parent the checkout's, the walk took the parent for the
         checkout, looked the commit up below it, found nothing, and the commit's key file passed (break test of
@@ -414,8 +422,8 @@ def _failed(e: OSError, where: Path, final_link: tuple[Path, str] | None, used: 
 
 
 def _same_entry(one: str | os.PathLike, other: str | os.PathLike) -> bool:
-    """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode, and
-    every other field stat() gives but the access time: _same_stat()).
+    """Whether both lookups succeed, links followed, and end at the same filesystem entry (device and inode,
+    and the other fields _same_stat() compares).
     A lookup that fails (not there, ENOTDIR on the way, a loop, no permission) is the same as nothing: a
     lexical or non-strict comparison of the names (os.path.realpath()) would take `file/../x` for `x`, where
     the lookup fails at `file`. An entry the file system gives no inode (0, as some Windows file systems do) is the
