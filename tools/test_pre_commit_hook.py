@@ -1066,7 +1066,12 @@ class FailClosed(HookCase):
         # commits, and no command it runs is missing: it uses nothing else. Without any one
         # of the system tools, the commit is refused. A check whose command cannot run must
         # never read as a pass: a grep that could not run once let the checkout's completeness
-        # check through.
+        # check through. The PATH of links is POSIX's: on Windows git looks for the hook's bash
+        # by its .exe name and cannot spawn the hook ("cannot spawn .githooks/pre-commit", the
+        # Windows CI job), and Git for Windows' programs load their DLLs from their own
+        # directories, not from a link's.
+        if sys.platform == "win32":
+            self.skipTest("a PATH of links to POSIX tools: Windows finds and loads programs otherwise")
         s = self.scratch()
         bin_dir = s.root / "bin"
         bin_dir.mkdir()
