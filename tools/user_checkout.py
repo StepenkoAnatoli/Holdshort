@@ -317,7 +317,7 @@ def _file_system(path: Path) -> str:
     """The type of the file system the directory `path` is on: on Linux statfs()'s f_type, by its name where
     _LINUX_MAGIC has one (`0x...` where not); on macOS statfs()'s f_fstypename; on Windows `remote` for a volume
     GetDriveTypeW() says is one, else GetVolumeInformationW()'s file system name. Raises OSError where it cannot be
-    told (another platform, a call that fails, a macOS result whose mount point is not above `path`)."""
+    told (another platform, a call that fails, a macOS result whose mount point is not on `path`'s device)."""
     try:
         import ctypes
     except ImportError as e:
@@ -355,12 +355,13 @@ def _file_system(path: Path) -> str:
     if sys.platform == "linux":
         magic = ctypes.c_ulong.from_buffer(buf).value & 0xFFFFFFFF     # f_type, the struct's first field
         return _LINUX_MAGIC.get(magic, f"0x{magic:x}")
-    # macOS's struct statfs (64-bit inodes): f_fstypename[16] at 72, f_mntonname[1024] at 88
+    # macOS's struct statfs (64-bit inodes): f_fstypename[16] at 72, f_mntonname[1024] at 88. The mount point
+    # need not be above the path's real name (/private/var is on /System/Volumes/Data, by a firmlink): it is
+    # checked by device, which also catches a layout read wrong.
     kind = buf.raw[72:88].split(b"\0", 1)[0].decode("ascii", "replace")
     mounted = os.fsdecode(buf.raw[88:1112].split(b"\0", 1)[0])
-    real = os.path.realpath(where)
-    if not mounted.startswith("/") or os.path.commonpath([mounted, real]) != mounted:
-        raise OSError(f"statfs() gave {mounted!r} as the mount point of {real!r}")
+    if not mounted.startswith("/") or os.stat(mounted).st_dev != os.stat(where).st_dev:
+        raise OSError(f"statfs() gave {mounted!r} as the mount point of {where!r}, on another device")
     return kind
 
 
