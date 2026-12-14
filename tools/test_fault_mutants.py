@@ -6268,9 +6268,10 @@ def tool_operand(command: list) -> str | None:
 class Matcher(unittest.TestCase):
     """audit_problems() on records written here: GPT's matcher reproducers on eeed58f, each with its control."""
 
-    def problems(self, preds, records):
+    def problems(self, preds, records, non_python=None):
         tool = load_tool()
-        return tool.audit_problems(list(records), preds, "/nonexistent-root")[0]
+        pinned = {} if non_python is None else {"non_python": non_python}  # the pinned set, a fixture's own if given
+        return tool.audit_problems(list(records), preds, "/nonexistent-root", **pinned)[0]
 
     def test_gpt_r36_f2_a_started_python_child_needs_one_handshake(self):
         preds, w = world()
@@ -6304,8 +6305,11 @@ class Matcher(unittest.TestCase):
         self.assertTrue(any("by the code under test" in p and "0 startup handshakes" in p for p in got), got)
         preds["tools/fx.py"]["lines"].append(("launch", 10, 10, ("unstartable", "/bin/true")))
         other = dict(forwarded, argv=["/bin/true"], tests=[["test", "tools/fx.py", 10]], program_id=[1, 7],
-                     named_id=[1, 7])  # another file than the interpreter
-        self.assertEqual(self.problems(preds, [other, w["spawn"]]), [])  # control: no Python, no handshake, judged
+                     named_id=[1, 7], program="/bin/true")  # another file than the interpreter: pinned here only
+        self.assertEqual(self.problems(preds, [other, w["spawn"]], {"/bin/true": "fixture"}), [])  # control: no
+        # Python, no handshake, judged; unpinned, refused (GPT on ebcdba2, F2):
+        self.assertTrue(any("only the tracing interpreter is supported" in p
+                            for p in self.problems(preds, [other, w["spawn"]])))
 
     def test_r36_f2_a_repository_program_started_without_the_hook_is_counted(self):
         preds, w = world()
@@ -6509,11 +6513,12 @@ class Matcher(unittest.TestCase):
                      "case": w["launch"]["case"], "inside": [], "caller": None, "program_id": [1, 7],
                      "named_id": [1, 8], "python_id": PYID}
             started = dict(w["spawn"], spawn="s9", child=103, pid=101, proc="c")
+            pin = {"/bin/sh": "fixture", "/bin/echo": "fixture"}  # pinned here only (GPT on ebcdba2, F2)
             base = [launch, w["spawn"], w["shake"], main, started]
-            got = load_tool().audit_problems([*base, inner], preds, td)[0]
+            got = load_tool().audit_problems([*base, inner], preds, td, non_python=pin)[0]
             self.assertTrue(any("is not the one its command names" in p for p in got), got)
             same = dict(inner, executable=None, program="/bin/echo")  # control: the program its command names
-            self.assertEqual(load_tool().audit_problems([*base, same], preds, td)[0], [])
+            self.assertEqual(load_tool().audit_problems([*base, same], preds, td, non_python=pin)[0], [])
 
     def test_gpt_r36_f3_a_carrier_is_the_file_its_test_wrote(self):
         preds, w = world()
@@ -6577,7 +6582,7 @@ class Matcher(unittest.TestCase):
         return dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", path, "--", *given],
                     script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", line]],
                     script=path, forward_script=operand, forward_program_id=PYID if given[:1] == [PY] else None,
-                    **{"class": "repo"})
+                    forward_missing=given[:1] != [PY], **{"class": "repo"})  # no other program found (F2)
 
     def test_r37_f12_a_forwarded_command_of_no_python_program_is_one_its_origin_judged(self):
         preds, w = world()
@@ -6698,6 +6703,41 @@ class Matcher(unittest.TestCase):
             other = dict(grand, argv=[PY, "-c", "print(9)"])  # not the command the keeper was handed
             got = tool.audit_problems([k, w["spawn"], other, end], preds, td)[0]
             self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+
+    def test_r41_f2_a_program_is_classified_by_its_recorded_identity_alone(self):
+        """GPT on ebcdba2, F2: (a) a python-shaped name whose recorded identity is another, non-Python file; (b) an
+        interpreter of another identity whose name is not python-shaped; (c) a judged forwarded command whose
+        program's identity was not recorded. Each is refused: only the tracing interpreter is supported, and no
+        name decides. Controls: the tracing interpreter by identity; a forwarded UNSTARTABLE name the lookup
+        recorded as missing; the hook records that finding."""
+        preds, w = world()
+        named = dict(w["launch"], argv=["/usr/bin/python3.99", "-c", "pass"], program="/usr/bin/python3.99",
+                     program_id=[1, 7], named_id=[1, 7])  # (a): python-shaped, another file
+        got = self.problems(preds, [named, w["spawn"], w["shake"], dict(w["main"], argv=named["argv"])])
+        self.assertTrue(any("only the tracing interpreter is supported" in p for p in got), got)
+        other = dict(w["launch"], kind="elsewhere", argv=["/opt/interp", "-c", "pass"], program="/opt/interp",
+                     program_id=[1, 99], named_id=[1, 99], tests=[["test", "tools/fx.py", 10]], **{"class": "repo"})
+        for k in ("file", "line", "inside", "caller"):
+            other.pop(k)
+        got = self.problems(preds, [other, w["spawn"]])  # (b): another interpreter's identity, no python name
+        self.assertTrue(any("only the tracing interpreter is supported" in p for p in got), got)
+        self.assertEqual(self.problems(preds, w.values()), [])  # control: the tracing interpreter, by identity
+        preds["tools/fx.py"]["lines"].append(("launch", 11, 11, ("unstartable", "holdshort-x")))
+        with tempfile.TemporaryDirectory() as td:  # (d): the lookup found no such program, but no line judges the
+            k = self.keeper(td, w, ["holdshort-unjudged"], 11)  # name UNSTARTABLE: refused (the coordinator)
+            self.assertTrue(k["forward_missing"] and k["forward_program_id"] is None)
+            got = load_tool().audit_problems([k, w["spawn"]], preds, td)[0]
+            self.assertTrue(any("a command of no Python program" in p for p in got), got)
+        with tempfile.TemporaryDirectory() as td:
+            k = dict(self.keeper(td, w, ["holdshort-x"], 11), forward_program_id=None)
+            k.pop("forward_missing")  # (c): no identity, and no lookup's finding recorded
+            got = load_tool().audit_problems([k, w["spawn"]], preds, td)[0]
+            self.assertTrue(any("whose program's identity was not recorded" in p for p in got), got)
+            self.assertEqual(load_tool().audit_problems([dict(k, forward_missing=True), w["spawn"]], preds, td)[0],
+                             [])  # control: the lookup found no such program, and the name is judged UNSTARTABLE
+            got = load_tool()._launch_identity(None, [sys.executable, "k.py", "--", "holdshort-no-such-xyz"], td,
+                                               {"PATH": td})
+            self.assertEqual((got["forward_program_id"], got["forward_missing"]), (None, True))
 
     def test_r41_a_child_writes_its_starting_record_before_any_import(self):
         """#187's trial merge of ebcdba2 (the coordinator): a keeper's child killed 0.1 s after its start showed no
@@ -6913,21 +6953,24 @@ class Matcher(unittest.TestCase):
         write = dict(base, event="open", kind="write", line=42, path="/t/unexpected.csv", resolved="/t/unexpected.csv")
         launch = dict(base, event="subprocess.Popen", kind="launch", line=43, argv=["/bin/echo", "hi"],
                       executable=None, python=PY, unhooked=False, spawn="s9", program_id=[1, 7], named_id=[1, 7],
-                      python_id=PYID)  # another file than the interpreter, by identity (GPT on dd618a0, F2)
+                      python_id=PYID, program="/bin/echo")  # another file than the interpreter, by identity (GPT
+        # on dd618a0, F2), pinned here only (GPT on ebcdba2, F2)
+        pinned = {"/bin/echo": "fixture", "/bin/true": "fixture", "/usr/bin/echo": "fixture"}
         start = dict(w["spawn"], spawn="s9", child=200)
         for r in (write, launch):
-            got = self.problems(preds, [r, start])
+            got = self.problems(preds, [r, start], pinned)
             self.assertTrue(got and all(f"tools/fx.py:{r['line']}" in p for p in got), got)  # no evidence
-            self.assertEqual(self.problems(preds, [dict(r, forwarded=True), start]), [])  # control: forwarded
+            self.assertEqual(self.problems(preds, [dict(r, forwarded=True), start], pinned), [])  # control: forwarded
         other = dict(launch, forwarded=True, executable="/bin/true", program="/bin/true", named="/bin/echo")
-        got = self.problems(preds, [other, start])  # GPT on f8771df, F4: the arguments forwarded, another program
+        got = self.problems(preds, [other, start], pinned)  # GPT on f8771df, F4: the arguments forwarded, another
+        # program
         self.assertTrue(any("is not the one its command names" in p for p in got), got)
         same = dict(other, executable="/usr/bin/echo", program="/usr/bin/echo", named="/usr/bin/echo")
-        self.assertEqual(self.problems(preds, [same, start]), [])  # control: one program under two spellings
+        self.assertEqual(self.problems(preds, [same, start], pinned), [])  # control: one program under two spellings
         keeper = dict(other, kind="elsewhere", **{"class": "repo"})  # the code under test's own launch: checked too
         for k in ("file", "line", "inside", "caller"):
             keeper.pop(k)
-        got = self.problems(preds, [keeper, start])
+        got = self.problems(preds, [keeper, start], pinned)
         self.assertTrue(any("is not the one its command names" in p for p in got), got)
 
     def test_gpt_r36_f4_forwarding_evidence_is_what_the_caller_passed_at_entry(self):

@@ -4829,7 +4829,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         out["forward_script"] = script(given)
         out["forward_sha"] = _file_sha(out["forward_script"])
         out["forward_program"] = resolve(given[0] if given else None)  # the forwarded command's program, as the
-        out["forward_program_id"] = _file_id(out["forward_program"])  # child that runs it finds it (F2)
+        out["forward_program_id"] = _file_id(out["forward_program"])  # child that runs it finds it (F2); none
+        out["forward_missing"] = bool(given) and out["forward_program_id"] is None  # found: the lookup's own result
         if search is not None:
             out["search"] = search
     return out
@@ -4869,16 +4870,27 @@ def _import_shown(ds) -> list:
     return sorted({x for d in ds for x in (d if isinstance(d, frozenset) else [d])})[:4]
 
 
+NON_PYTHON_PROGRAMS: dict[str, str] = {}  # the programs other than the tracing interpreter a started launch may run,
+# by real path (each identified at its launch by its recorded identity): none. Neither host suite starts any program
+# but the tracing interpreter (directly, or handed to the keeper); the one other command they use is an UNSTARTABLE
+# name, which starts nothing. Only the tracing interpreter is supported (GPT on ebcdba2, F2).
+
+
 def _python_program(r: dict) -> bool:
-    """A launch record whose program is a Python interpreter: this one, by the identity the hook recorded as the launch
-    was made (program_id, the file that runs, against python_id, the tracing interpreter's, taken as the hook was
-    installed: never a spelling resolved in the matcher's filesystem, GPT on dd618a0, F2), or any named python*."""
-    argv = r.get("argv") or []
-    program = r.get("executable") or (argv[0] if argv else "")
-    if re.fullmatch(r"python[0-9.]*(?:\.exe)?", PurePosixPath(str(program).replace("\\", "/")).name or ""):
-        return True
+    """A launch record whose program is the tracing interpreter, by identity alone: the identity the hook recorded
+    as the launch was made (program_id, the file that runs) equals the tracing interpreter's (python_id, recorded as
+    the hook was installed). Never a name or a spelling resolved in the matcher's filesystem (GPT on dd618a0, F2;
+    on ebcdba2, F2: no basename test)."""
     ident, python = r.get("program_id"), r.get("python_id")
     return ident is not None and python is not None and list(ident) == list(python)
+
+
+def _plain_program(r: dict, pinned: dict) -> bool:
+    """A launch record whose program is a pinned non-Python program: its recorded real path is in pinned, and its
+    recorded identity is not the interpreter's (GPT on ebcdba2, F2). Anything neither this nor _python_program is
+    unknown, and refused."""
+    return (r.get("program") in pinned and r.get("program_id") is not None
+            and not _python_program(r))
 
 
 def _given(command: str | None) -> str | None:
@@ -4892,8 +4904,8 @@ def _module_of(path: str, root: str) -> str:
     return rel[:-9].replace("/", ".") if rel.endswith("/__init__") else rel.replace("/", ".")
 
 
-def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: dict | None = None
-                   ) -> tuple[list[str], dict]:
+def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: dict | None = None,
+                   non_python: dict | None = None) -> tuple[list[str], dict]:
     """(problems, counts): every test effect the traced run recorded that the inventory did not accept at its line
     (see AUDIT_JUDGED), every child whose main code is neither a repository file nor a script the inventory judges,
     and per test the counts of what was recorded only (AUDIT_RECORDED, and the steps of a shutil or tempfile call).
@@ -4905,6 +4917,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     A child the code under test launched (a test's command it runs, after "--") has no such tie: its code is matched
     to every script of its text, and an effect stands if it is accepted at one of their lines."""
     problems, counts = [], {}
+    pinned = NON_PYTHON_PROGRAMS if non_python is None else non_python
     patterns = {(rel, i): _template_pattern(t, root) for rel, p in preds.items() for i, t in enumerate(p["templates"])}
     texts: dict[tuple, str | None] = {}
     mains: dict[tuple, dict] = {}
@@ -5352,6 +5365,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a started program "
                             "whose identity the hook did not record at the launch: whether it is Python cannot be "
                             "decided: refused (GPT on dd618a0, F2)")
+        elif not _python_program(r) and not _plain_program(r, pinned):  # unknown, whatever its name (F2)
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a started program "
+                            "that is neither the tracing interpreter nor a pinned non-Python program, by the identity "
+                            "recorded at its launch: only the tracing interpreter is supported: refused (GPT on "
+                            "ebcdba2, F2)")
         elif not _python_program(r) and r.get("kind") == "elsewhere" and not judged_plain(r.get("argv") or [], r):
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program no hook "
                             "can start in, that no line it was reached from judges: what it ran would go unchecked "
@@ -5374,10 +5392,19 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 counts[test]["repository program started without the hook"] += 1
                 argv = r.get("argv") or []
                 given = argv[argv.index("--") + 1:] if "--" in argv else []
-                if given and _python_program({"argv": given, "program_id": r.get("forward_program_id"),  # by the
-                                              "python_id": r.get("python_id")}):  # identities recorded at its launch
-                    # (GPT on dd618a0, F2): a Python command it was
-                    # handed must show its child:
+                handed = {"program": r.get("forward_program"), "program_id": r.get("forward_program_id"),
+                          "python_id": r.get("python_id")}  # the forwarded command's identity, recorded at its launch
+                if given and handed["program_id"] is None and not r.get("forward_missing"):
+                    problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(argv)[:120]}: a forwarded command "
+                                    "whose program's identity was not recorded at the launch, nor its lookup's finding "
+                                    "no such program: refused (GPT on ebcdba2, F2)")
+                elif given and handed["program_id"] is not None and not (_python_program(handed)
+                                                                         or _plain_program(handed, pinned)):
+                    problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(argv)[:120]}: a forwarded command "
+                                    "whose program is neither the tracing interpreter nor a pinned non-Python program, "
+                                    "by the identity recorded at the launch: refused (GPT on ebcdba2, F2)")
+                elif given and _python_program(handed):  # (GPT on dd618a0, F2) a Python command it was handed must
+                    # show its child:
                     hooked = {x.get("proc") for x in mine  # one child: its handshake naming this launch, the
                               if launch_of(x)[1] == "keeper"}  # program its parent, or its start (each child
                     started = {x.get("proc") for x in starts.get((r.get("proc"), s.get("spawn")), [])  # writes both,
