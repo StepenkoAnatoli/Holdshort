@@ -115,20 +115,24 @@ _WINDOWS_RESERVED = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|com[0-9\u
 _WINDOWS_REFUSED_CHARS = frozenset('<>"|?*:') | frozenset(map(chr, range(32)))
 # A short 8.3 name of the form FAT and NTFS make for an entry beside its own name (`CONFIG~1`, `CO1A2B~1.JSO`), on
 # every platform that mounts them. Not every short name: NTFS takes one of any 8.3 shape set by hand (`fsutil file
-# setshortname`, which needs the restore privilege), and a Samba share makes them by its own settings; neither is
-# modeled (GPT review of 162c1b6, R27-F2).
+# setshortname`, which needs the restore privilege), a Samba share makes them by its own settings, and Linux's FAT
+# driver mounted with `nonumtail` makes one with no `~` (`LONGFILE.TXT` for `longfilename.txt`); none is modeled
+# (GPT review of 162c1b6, R27-F2), and no FAT volume is (_MODELED_FILE_SYSTEMS).
 _SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
 # File systems whose naming _alike() models, by _file_system()'s name for them: which names are one entry's there
 # follows from the names alone (case, Unicode form, ignored characters, trailing dots and spaces, short names of the
 # _SHORT_NAME form). Not a network share's (SMB, NFS, AFP, WebDAV), whose server decides by its own settings (Samba
 # mangles names and maps characters as it is set up to), nor a FUSE driver's, nor one this module does not know.
+# Nor FAT's, on any platform: its short names need not take the _SHORT_NAME form (Linux's `nonumtail` mount option
+# makes `LONGFILE.TXT` for `longfilename.txt`), and how a FAT volume was mounted is not established (GPT review of
+# bc185f2, R28-F1). exFAT makes no short names.
 _MODELED_FILE_SYSTEMS = frozenset({
     # Linux, statfs()'s f_type
-    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "overlay", "zfs", "f2fs", "bcachefs", "vfat", "exfat",
+    "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "ramfs", "overlay", "zfs", "f2fs", "bcachefs", "exfat",
     # macOS, statfs()'s f_fstypename
-    "apfs", "hfs", "msdos",
+    "apfs", "hfs",
     # Windows, GetVolumeInformationW()'s file system name, on a volume that is not remote
-    "NTFS", "ReFS", "FAT", "FAT32", "exFAT"})
+    "NTFS", "ReFS", "exFAT"})
 _LINUX_MAGIC = {0xEF53: "ext2/ext3/ext4", 0x58465342: "xfs", 0x9123683E: "btrfs", 0x01021994: "tmpfs",
                 0x858458F6: "ramfs", 0x794C7630: "overlay", 0x2FC12FC1: "zfs", 0xF2F52010: "f2fs",
                 0xCA451A4E: "bcachefs", 0x4D44: "vfat", 0x2011BAB0: "exfat", 0xFE534D42: "smb2",
@@ -290,9 +294,10 @@ def _alike(one: str, other: str) -> bool:
     matching by case, folded or upper-cased by a table of any Unicode version (APFS, HFS+, an NTFS volume's own
     table, ext4, f2fs and tmpfs casefold directories, ZFS), by Unicode form, decomposed or composed, and without
     characters it ignores (HFS+ ignores some; Linux's casefolding has ignored the default-ignorable ones). It does
-    not cover a name a file system gives an entry by other rules: a short name set by hand, or a network share's
-    or FUSE driver's own naming; _no_other_spelling() refuses where the checkout is on a file system the model is
-    not for (_MODELED_FILE_SYSTEMS; GPT review of 162c1b6, R27-F2). Which characters each file system folds,
+    not cover a name a file system gives an entry by other rules: a short name set by hand or with no `~` (FAT
+    mounted with `nonumtail`), or a network share's or FUSE driver's own naming; _no_other_spelling() refuses
+    where the checkout is on a file system the model is not for (_MODELED_FILE_SYSTEMS; GPT review of 162c1b6,
+    R27-F2, and of bc185f2, R28-F1). Which characters each file system folds,
     decomposes or ignores is not modeled (GPT review of bfbd312, R26-F1: three folds of the name missed the
     ignored characters and any volume's own table), so names alike here but distinct on every file system are
     refused all the same: a name of other characters alone is alike any name."""
@@ -390,9 +395,10 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file system takes which names
     for one is not modeled, so the lookup is refused wherever the commit holds such a name, and the caller fails
     closed. Where the checkout's directory there is on a file system whose naming the model is not for (a network
-    share, a FUSE driver, one _file_system() cannot tell; _MODELED_FILE_SYSTEMS), any other name the commit holds
-    there may be taken for `name`, and the lookup is refused wherever it holds one (GPT review of 162c1b6,
-    R27-F2: a Samba share mangles names and maps characters by its own settings)."""
+    share, a FUSE driver, FAT, one _file_system() cannot tell; _MODELED_FILE_SYSTEMS), any other name the commit
+    holds there may be taken for `name`, and the lookup is refused wherever it holds one (GPT review of 162c1b6,
+    R27-F2: a Samba share mangles names and maps characters by its own settings; of bc185f2, R28-F1: a FAT volume
+    mounted with `nonumtail` gives short names with no `~`)."""
     try:
         held = os.listdir(tree.joinpath(*pos))
     except OSError as e:
@@ -412,7 +418,8 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     if kind not in _MODELED_FILE_SYSTEMS:
         raise _Refused(Location("error", tree.joinpath(*pos, others[0]), "commit", used_commit=True,
                                 error=f"{NOT_MODELED}: {landing} is on {why}, whose naming is not modeled (a "
-                                      "network share's server or a FUSE driver decides which names are one), and "
+                                      "network share's server, a FUSE driver or a FAT volume's short names decide "
+                                      "which names are one), and "
                                       f"the commit holds {others[0]!r} in {checkout.joinpath(*pos)}, which it may "
                                       f"take for {name!r}"))
     for other in others:
