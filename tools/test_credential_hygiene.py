@@ -2534,5 +2534,59 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertTrue(uc.changes(checkout / "caf\u00e9" / "key", loc, checkout),
                                 "a refused lookup counts as a change")
 
+    # C50 ------------------------------------------------------------------
+    def test_c50_the_checkout_by_its_name_with_another_identity_fails_closed(self):
+        """Break test of 08f6ac5, H2: at_home() decided "not the checkout" on (device, inode) before it looked at
+        the name. Where the checkout, reached by its own name, gives another identity than the one locate() read at
+        its start (a file system whose ids change from one lookup to the next, or a checkout replaced meanwhile),
+        the walk took it for the machine's directory and read the working tree there: the commit's key file in
+        `.secrets/holdshort` went unread, and the commit's run passed clean. The identity is given at
+        user_checkout's `os` (lstat() of the checkout only, so the identity locate() starts with is the real one),
+        the seam the walk calls; the same run without it flags the key file, so the changed identity is what
+        decides."""
+        uc = cch.user_checkout
+        real_os = uc.os
+
+        class Renumbered:
+            """os, with lstat() of `path` giving its inode plus one: every other field is the entry's own."""
+            def __init__(self, path: Path):
+                self.target, self.asked = os.path.normpath(str(path)), 0
+
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            def lstat(self, p, *args, **kwargs):
+                st = real_os.lstat(p, *args, **kwargs)
+                if os.path.normpath(os.fspath(p)) != self.target:
+                    return st
+                self.asked += 1
+                seq = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+                fields = [st.st_ino + 1 if n == "st_ino" else getattr(st, n) for n in seq] + list(tuple(st)[7:10])
+                return real_os.stat_result(fields, {n: getattr(st, n) for n in dir(st)
+                                                    if n.startswith("st_") and n not in seq})
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
+            key = checkout / ".secrets" / "holdshort"
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 1, said)                     # control: the commit's key file is flagged
+            self.assertIn("committed-credential: commit:plaintext-file:router-key-file", said)
+            renumbered = Renumbered(checkout)
+            with mock.patch.object(uc, "os", renumbered):
+                self.assertNotEqual(uc.os.lstat(checkout).st_ino, real_os.stat(checkout).st_ino, "precondition")
+                self.assertEqual(os.path.realpath(checkout), str(checkout), "precondition: reached by its name")
+                loc = uc.locate(key, checkout, tree)
+                self.assertTrue(renumbered.asked > 1, "precondition: the walk looked the checkout up")
+                self.assertEqual(loc.state, "error", loc)
+                self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: {checkout} is the checkout {checkout} by "
+                                                     "name, but its identity (device, inode) is not the one"), loc)
+                self.assertTrue(uc.changes(key, loc, checkout), "a refused lookup counts as a change")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("is not the one this lookup started with", said)
+            self.assertNotIn(FAKE_PAT, said)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

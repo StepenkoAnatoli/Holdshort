@@ -308,9 +308,9 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     commit's entry there); a short 8.3 name in the checkout (the committed tree may give it to another entry);
     and a trailing separator or `.` after a file. On every platform, every lookup in a checkout the file system
     gives no inode (0) is refused the same way: the walk could not tell the checkout's directory from another; so
-    is a lookup that meets a directory with the checkout's identity that is not the checkout (at_home()); and so is
-    a lookup of a name below the checkout that the commit holds under another spelling a file system may take for it
-    (`.Config` for `.config`, _no_other_spelling())."""
+    is a lookup that meets a directory with the checkout's identity that is not the checkout, or the checkout by its
+    name with another identity (at_home()); and so is a lookup of a name below the checkout that the commit holds
+    under another spelling a file system may take for it (`.Config` for `.config`, _no_other_spelling())."""
     raw = os.fspath(location)
     checkout, tree = Path(checkout), Path(tree)
     if WINDOWS:
@@ -341,8 +341,16 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
         the checkout's identity that is neither is refused (_Refused), so the caller fails closed: a file system
         whose ids are not unique gave the checkout's parent the checkout's, the walk took the parent for the
         checkout, looked the commit up below it, found nothing, and the commit's key file passed (break test of
-        0387eb7, H1)."""
+        0387eb7, H1). So is the checkout itself, by its resolved name, with another identity than the one this
+        lookup started with: a file system whose ids change from one lookup to the next (or a checkout replaced
+        meanwhile) made the walk take it for the machine's directory, read the working tree there, and the commit's
+        key file passed (break test of 08f6ac5, H2)."""
         if _key(st) != home:
+            if os.path.realpath(where) == home_real:
+                raise _Refused(Location("error", where, "machine", used_commit=used,
+                                        error=f"{NOT_MODELED}: {where} is the checkout {checkout} by name, but its "
+                                              "identity (device, inode) is not the one this lookup started with, so "
+                                              "where a lookup enters the checkout cannot be told"))
             return False
         if os.path.realpath(where) == home_real or _same_stat(st, home_st):
             return True
