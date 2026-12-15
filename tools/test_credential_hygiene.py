@@ -1171,7 +1171,9 @@ class CredentialHygiene(unittest.TestCase):
         system file; every other answer fails closed and is asked again."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
-            env = {"PATH": os.environ.get("PATH", ""), "LANGUAGE": "de", "LC_ALL": "de_DE.UTF-8"}
+            # break test of 43b032e, H4: tracing on, which writes to stderr before git's words
+            env = {"PATH": os.environ.get("PATH", ""), "LANGUAGE": "de", "LC_ALL": "de_DE.UTF-8", "GIT_TRACE": "1",
+                   "GIT_TRACE_SETUP": "2", "GIT_TRACE2": "1", "GIT_TRACE2_EVENT": "1"}
             gone, there, other = tmp / "gitconfig", tmp / "present", tmp / "other"
             there.write_text("[a]\n\tb = c\n", encoding="utf-8")
             other.write_text("", encoding="utf-8")
@@ -1295,6 +1297,9 @@ class CredentialHygiene(unittest.TestCase):
                     for call in run.call_args_list:
                         asked = call.kwargs["env"]
                         self.assertEqual((asked["LC_ALL"], "LANGUAGE" in asked), ("C", False), "git's own words")
+                        self.assertEqual({k: v for k, v in asked.items() if k.startswith("GIT_TRACE")},
+                                         {"GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"},
+                                         "nothing traced before git's words")
                     if len(answers) == 2:
                         self.assertEqual(run.call_args.args[0], ["git", "var", "GIT_CONFIG_SYSTEM"])
                         self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
@@ -1323,9 +1328,11 @@ class CredentialHygiene(unittest.TestCase):
                         cch.builtin_system_config(env)
                     self.assertEqual(kept, [])
             # the words matched are git's own: the git that runs the tests, listing a system file that is not there,
-            # and naming one with git var (git 2.42 and later), or refusing the name as an older git does
+            # and naming one with git var (git 2.42 and later), or refusing the name as an older git does; asked as
+            # the check asks it (git_words_env()), with tracing on where the caller has it
             real = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes", "-z"],
-                                  env={**os.environ, "GIT_CONFIG_SYSTEM": str(gone), "LC_ALL": "C"},
+                                  env=cch.git_words_env({**os.environ, "GIT_CONFIG_SYSTEM": str(gone),
+                                                         "GIT_TRACE": "1", "GIT_TRACE2": "1"}),
                                   capture_output=True, timeout=60)
             self.assertEqual(real.returncode, 128, real.stdout)
             said = cch.UNREAD_CONFIG.match(real.stderr)
@@ -1338,8 +1345,9 @@ class CredentialHygiene(unittest.TestCase):
                 for name, whole in ((odd, True), (os.fsencode(tmp) + (b"/" + b"y" * 200) * 21, False)):
                     with self.subTest("git's message", whole=whole):
                         real = subprocess.run(["git", "config", "--system", "--list", "--show-origin", "--no-includes",
-                                               "-z"], env={**os.environ, "GIT_CONFIG_SYSTEM": os.fsdecode(name),
-                                                           "LC_ALL": "C"}, capture_output=True, timeout=60)
+                                               "-z"], env=cch.git_words_env({**os.environ,
+                                                                             "GIT_CONFIG_SYSTEM": os.fsdecode(name)}),
+                                              capture_output=True, timeout=60)
                         self.assertEqual(real.returncode, 128, real.stdout)
                         if whole:
                             said = cch.UNREAD_CONFIG.match(real.stderr)
@@ -3415,7 +3423,10 @@ class CredentialHygiene(unittest.TestCase):
         GPT review of f536b68, R39-F1: any nonzero exit was taken for git's refusal, and the include skipped. Only
         git's own answer is now (exit 128, nothing printed, its untranslated words naming this path, which the
         last case gives as the control); another exit, message, a warning before it, another path, a signal or a
-        printed value fails closed, the git that answers standing in at the call."""
+        printed value fails closed, the git that answers standing in at the call.
+        Break test of 43b032e, H4: with tracing on (GIT_TRACE=1, GIT_TRACE2=1, or trace2 in git's config) a trace
+        line came before git's words, which were then not told, and the check failed closed where git reads the
+        file; git is asked with nothing traced (git_words_env())."""
         real = cch.subprocess
 
         class Failing:
@@ -3449,8 +3460,11 @@ class CredentialHygiene(unittest.TestCase):
             ("git's words with a value printed", (128, b"/x\0", words)),
             ("git's refusal", (128, b"", words)),
         )
+        traced = {"traced: GIT_TRACE=1": ({"GIT_TRACE": "1"}, ""), "traced: GIT_TRACE2=1": ({"GIT_TRACE2": "1"}, ""),
+                  "traced: trace2 in git's config": ({}, "[trace2]\n\tnormalTarget = 1\n")}
         for case, body in (("unmatched condition", unmatched), ("read", f"[include]\n\tpath = {include}\n"),
                            ("not asked", unmatched), ("the commit's", unmatched),
+                           *((what, unmatched + config) for what, (_, config) in traced.items()),
                            *((f"answered: {what}", unmatched) for what, _ in answers)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
@@ -3460,14 +3474,17 @@ class CredentialHygiene(unittest.TestCase):
                 (tmp / "caller-home").mkdir()
                 checkout, tree = tmp / "checkout", tmp / "tree"
                 subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                env.update(traced.get(case, ({}, ""))[0])
                 tree.mkdir()
                 (tree if case == "the commit's" else checkout).joinpath(".gitconfig").write_text(body,
                                                                                                   encoding="utf-8")
                 git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
                 git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
                                      env=git_home)
-                if case == "unmatched condition":
+                if case == "unmatched condition" or case in traced:
                     self.assertEqual(git.returncode, 0, f"precondition: git reads the file ({git.stderr!r})")
+                    if case in traced:
+                        self.assertIn(b"trace", git.stderr, "precondition: git traces to stderr here")
                     done, said = self._run_committed(tmp, env, checkout, tree)
                     self.assertEqual(done, 0, said)     # as git: the include is left unread
                 elif case == "read":

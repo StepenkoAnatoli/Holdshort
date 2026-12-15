@@ -599,9 +599,8 @@ def builtin_system_config(env: dict) -> str | None:
             "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])):
         return None
     if not _BUILTIN_SYSTEM:
-        # git's own messages, untranslated: an unread file is recognized by git's words, then looked at here
-        quiet = {k: v for k, v in env.items() if k not in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "LANGUAGE")}
-        quiet["LC_ALL"] = "C"
+        # git's own messages: an unread file is recognized by git's words, then looked at here
+        quiet = git_words_env({k: v for k, v in env.items() if k not in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")})
         proc = _ask_git(["config", "--system", "--list", "--show-origin", "--no-includes", "-z"], quiet)
         if proc.returncode == 0 and proc.stdout:
             path = _system_config_listed(proc.stdout)
@@ -615,6 +614,18 @@ def builtin_system_config(env: dict) -> str | None:
                                  f"{decode(proc.stderr)[:200]}")
         _BUILTIN_SYSTEM.append(path)
     return _BUILTIN_SYSTEM[0]
+
+
+def git_words_env(env: dict) -> dict:
+    """`env` for a git whose messages this check tells by their words: untranslated (LC_ALL=C, no LANGUAGE), and
+    with nothing traced to stderr before them. Every GIT_TRACE* variable is dropped, and trace2's three targets are
+    set off (GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF as 0, which git takes over a trace2.*Target in its
+    config). With GIT_TRACE=1 (or trace2 on in the config) a trace line came before git's words, which were then not
+    told: the check failed closed where git reads its config, and the whole gate failed (break test of 43b032e,
+    H4)."""
+    words = {k: v for k, v in env.items() if k.upper() != "LANGUAGE" and not k.upper().startswith("GIT_TRACE")}
+    words.update(LC_ALL="C", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
+    return words
 
 
 def git_shown(text: bytes) -> bytes:
@@ -1105,9 +1116,10 @@ def committed_locations(tree: Path, checkout: Path) -> dict[str, list[tuple[Path
 
 
 MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before it refuses to run
-# git's words, untranslated (LC_ALL=C), where it will not expand a ~user/ path, which it shows as git_shown() does
-# (config.c git_config_pathname() die()s so, interpolate_path() having found no such user): its whole stderr then, at
-# exit 128. Seen so with git 2.43; C63 asks each git CI runs, whose refusal must be told by these words
+# git's words, untranslated and with no trace before them (git_words_env()), where it will not expand a ~user/ path,
+# which it shows as git_shown() does (config.c git_config_pathname() die()s so, interpolate_path() having found no such
+# user): its whole stderr then, at exit 128. Seen so with git 2.43; C63 asks each git CI runs, whose refusal must be
+# told by these words
 UNEXPANDED_USER = b"fatal: failed to expand user dir in: '%s'\n"
 
 
@@ -1122,12 +1134,11 @@ def git_expanded(value: str, refused: list[str] | None = None) -> str | None:
     a03f4bb, H4). None where git cannot expand it, or cannot run: the include is then refused in every file
     (committed_git_config()), as where it leads cannot be told, but for a ~user/ one git would not expand in a file
     the commit does not change. `refused`, where given, then gets what git said, and only for that answer: exit 128,
-    nothing printed, and git's own words, untranslated, naming this path (UNEXPANDED_USER). Any other failure (another
-    exit, another message, a warning before it, a signal) is no refusal of the path that git was seen to make, and
-    leaves `refused` empty, so that the include fails closed in every file: a failure was taken for git's refusal
-    and so skipped (GPT review of f536b68, R39-F1)."""
-    quiet = {k: v for k, v in git_env().items() if k != "LANGUAGE"}
-    quiet["LC_ALL"] = "C"       # git's own words, untranslated: its refusal is told by them
+    nothing printed, and git's own words (git_words_env()), naming this path (UNEXPANDED_USER). Any other failure
+    (another exit, another message, a warning before it, a signal) is no refusal of the path that git was seen to
+    make, and leaves `refused` empty, so that the include fails closed in every file: a failure was taken for git's
+    refusal and so skipped (GPT review of f536b68, R39-F1)."""
+    quiet = git_words_env(git_env())        # git's own words: its refusal is told by them
     try:
         proc = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", value, "-z",
                                "--get", "holdshort.include"], env=quiet, capture_output=True, timeout=60)
