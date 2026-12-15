@@ -11777,3 +11777,64 @@ test('GPT review of #193, round 45 (R45-5): every time read is from 0000-01-01T0
     'resetsAt 1792263600.0015: exit 0; recorded 2026-10-17T19:00:00.001Z'
   ]);
 });
+
+// a qualification date that is not a calendar day passed Gate 2: "2026-13-01" parsed to NaN, and `now >= NaN` is false, so
+// the profile was never expired; an impossible day such as "2027-02-30" rolled over to another day, and a qualified-at was
+// checked only for being truthy. Each is refused where the policy is loaded, and Gate 2 fails a policy object that holds
+// one; a null qualification stays unqualified, and a request time on an impossible day is refused
+test('GPT review of #193, round 46 (R46-1): a qualification date or a request time that is not a calendar day is refused, never read as unexpired', () => {
+  const read = [];
+  const opusWith = (set) => (p) => Object.assign(p.profiles.find((x) => x.id === 'cc-opus-high'), set);
+  for (const [label, set] of [
+    ['expires month 13', { expires: '2026-13-01' }],
+    ['expires 30 February', { expires: '2027-02-30' }],
+    ['expires a number', { expires: 20270115 }],
+    ['qualified-at month 13', { 'qualified-at': '2026-13-01' }],
+    ['qualified-at 31 November', { 'qualified-at': '2026-11-31' }],
+    ['qualified-at a number', { 'qualified-at': 20261017 }],
+    ['qualified-at null', { 'qualified-at': null }],
+    ['expires null', { expires: null }],
+    ['calendar days', { 'qualified-at': '2026-10-17', expires: '2027-01-15' }],
+    ['expires 29 February 2028', { expires: '2028-02-29' }]
+  ]) {
+    try {
+      const d = computeDecision(req({ candidates: ['cc-opus-high'] }), loadPolicy(policyWith(opusWith(set))), []);
+      read.push(`${label}: loaded; ${d.candidates['cc-opus-high'].eligible ? 'eligible' : `gate ${d.candidates['cc-opus-high']['first-failing-gate']}: ${d.candidates['cc-opus-high'].reason}`}`);
+    } catch (e) {
+      read.push(`${label}: ${e.message}`);
+    }
+  }
+  // a policy object computeDecision is given without loadPolicy: Gate 2 fails it closed
+  for (const [label, set] of [['object expires month 13', { expires: '2026-13-01' }], ['object qualified-at a number', { 'qualified-at': 1 }]]) {
+    const policy = loadPolicy(policyWith(opusWith({ 'qualified-at': '2026-10-17', expires: '2027-01-15' })));
+    opusWith(set)(policy);
+    const c = computeDecision(req({ candidates: ['cc-opus-high'] }), policy, []).candidates['cc-opus-high'];
+    read.push(`${label}: ${c.eligible ? 'eligible' : `gate ${c['first-failing-gate']}: ${c.reason}`}`);
+  }
+  for (const [label, over] of [['deadline 31 November', { deadline: '2026-11-31T12:00:00Z' }], ['now 31 September', { now: '2026-09-31T19:00:00Z' }]]) {
+    try {
+      const d = run(req({ taskId: 'r461', candidates: ['cc-opus-high'], ...over }), { traceDir: tmp() }).decision;
+      read.push(`${label}: decided, deadline ${d.deadline}`);
+    } catch (e) {
+      read.push(`${label}: exit ${e.code} ${e.message}`);
+    }
+  }
+  const DAY = 'a calendar day (YYYY-MM-DD) or ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, or null (unqualified)';
+  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC';
+  assert.deepEqual(read, [
+    `expires month 13: invalid policy: profile cc-opus-high expires must be ${DAY}; got "2026-13-01"`,
+    `expires 30 February: invalid policy: profile cc-opus-high expires must be ${DAY}; got "2027-02-30"`,
+    `expires a number: invalid policy: profile cc-opus-high expires must be ${DAY}; got 20270115`,
+    `qualified-at month 13: invalid policy: profile cc-opus-high qualified-at must be ${DAY}; got "2026-13-01"`,
+    `qualified-at 31 November: invalid policy: profile cc-opus-high qualified-at must be ${DAY}; got "2026-11-31"`,
+    `qualified-at a number: invalid policy: profile cc-opus-high qualified-at must be ${DAY}; got 20261017`,
+    'qualified-at null: loaded; gate 2: missing or stale capability fingerprint (qualified-at null)',
+    'expires null: loaded; gate 2: missing or stale capability fingerprint (expires null)',
+    'calendar days: loaded; eligible',
+    'expires 29 February 2028: loaded; eligible',
+    'object expires month 13: gate 2: missing or stale capability fingerprint (expires "2026-13-01" is not a calendar day or a time)',
+    'object qualified-at a number: gate 2: missing or stale capability fingerprint (qualified-at 1 is not a calendar day or a time)',
+    `deadline 31 November: exit 2 invalid request: deadline must be ${RANGE}`,
+    `now 31 September: exit 2 invalid request: now must be ${RANGE}`
+  ]);
+});

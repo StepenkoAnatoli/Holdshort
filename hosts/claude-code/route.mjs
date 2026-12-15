@@ -138,17 +138,25 @@ const ISO_TIME = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59
 // a time is read only inside that range (GPT review of #193, round 45: R45-5): an offset moves a four-digit-year time
 // past it in UTC ("9999-12-31T23:00:00-02:00" is 10000-01-01T01:00:00Z), where isoOf writes "+010000-..." or
 // "-000001-...", which isoMs does not read back, so a deadline decide capped from such a now was refused by its own
-// ledger check. Inside the range, every time written from one read is one isoMs reads
+// ledger check. Inside the range, every time written from one read is one isoMs reads.
+// And its date is a calendar day (GPT review of #193, round 46: R46-1): Date.parse rolls an impossible day over
+// ("2026-11-31T12:00:00Z" is 2026-12-01T12:00:00Z), so a time on a day that does not exist was read as another one
 function isoMs(v) {
   if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return null;
+  const [y, m, d] = [v.slice(0, 4), v.slice(5, 7), v.slice(8, 10)].map(Number);
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  if (m < 1 || m > 12 || d < 1 || d > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]) return null;
   const ms = Date.parse(v);
   return Number.isNaN(ms) || ms < FIRST_ISO_MS || ms > LAST_ISO_MS ? null : ms;
 }
+// a calendar day (YYYY-MM-DD, its start in UTC) or a time isoMs reads; null for anything else. A qualification's
+// qualified-at and expires are read here: "2026-13-01" was NaN, which no comparison with now finds expired, and an
+// impossible day rolled over (GPT review of #193, round 46: R46-1)
 function dayMs(v) {
   if (typeof v !== 'string') return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return Date.parse(`${v}T00:00:00Z`);
-  return isoMs(v);
+  return isoMs(/^\d{4}-\d{2}-\d{2}$/.test(v) ? `${v}T00:00:00Z` : v);
 }
+const QUALIFICATION_DAY = `a calendar day (YYYY-MM-DD) or ${ISO_TIME}, or null (unqualified)`;
 const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
@@ -545,6 +553,11 @@ function validatePolicy(p, baseDir, frozen = false) {
     if (!TUPLE.test(tuple)) fail(`profile ${pr.id}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis)`);
     if (ids.has(pr.id)) fail(`duplicate profile ${pr.id}`);
     ids.add(pr.id);
+    // Gate 2 reads a qualification's dates (fingerprintProblem): one that is not a day was never expired (GPT review of
+    // #193, round 46: R46-1). Absent or null is an unqualified profile, as before
+    for (const f of ['qualified-at', 'expires']) {
+      if (pr[f] !== undefined && pr[f] !== null && dayMs(pr[f]) === null) fail(`profile ${pr.id} ${f} must be ${QUALIFICATION_DAY}; got ${JSON.stringify(pr[f])}`);
+    }
     // a qualification names a category the policy has: a misspelt one would silently never qualify. An entry may carry
     // a tier (D2), and a category is held once: two entries for it (bare and tiered, or two tiers) would make the tier ambiguous
     const held = new Map();
@@ -820,7 +833,8 @@ export function validateBrief(b, { callsRemaining, repairsAllowed, now }) {
   if (!al || !Number.isFinite(al.cash) || al.cash < 0) fail('allowance.cash');
   if (!isInt(al.calls, 1) || al.calls > callsRemaining) fail(`allowance.calls ${al?.calls} exceeds the ${callsRemaining} remaining call slots`);
   const dl = isoMs(al.deadline);
-  if (dl === null || !(Date.parse(now) < dl)) fail('allowance.deadline');
+  const nowMs = isoMs(now);
+  if (dl === null || nowMs === null || !(nowMs < dl)) fail('allowance.deadline');
   if (!isInt(b.attempts) || b.attempts > repairsAllowed) fail('attempts');
   if (b.ownership !== 'worker') fail('ownership');
   if (b['nested-allowed'] !== false) fail('nested-allowed: this host cannot produce or enforce a NestedBrief');
@@ -2526,10 +2540,16 @@ function gate1(ctx, pr, id, kind) {
   return null;
 }
 
+// Gate 2's fingerprint. It fails closed on a date that is not a day or a time (GPT review of #193, round 46: R46-1):
+// loadPolicy refuses one, and a policy object given to computeDecision without it is read the same way
 function fingerprintProblem(nowMs, pr) {
-  if (!pr['qualified-at'] || !pr.expires) return `missing or stale capability fingerprint (${!pr['qualified-at'] ? 'qualified-at null' : 'expires null'})`;
-  const ex = dayMs(pr.expires);
-  if (ex === null || nowMs >= ex) return `missing or stale capability fingerprint (expired ${pr.expires})`;
+  for (const f of ['qualified-at', 'expires']) {
+    if (pr[f] === undefined || pr[f] === null) return `missing or stale capability fingerprint (${f} null)`;
+  }
+  for (const f of ['qualified-at', 'expires']) {
+    if (dayMs(pr[f]) === null) return `missing or stale capability fingerprint (${f} ${JSON.stringify(pr[f])} is not a calendar day or a time)`;
+  }
+  if (nowMs >= dayMs(pr.expires)) return `missing or stale capability fingerprint (expired ${pr.expires})`;
   return null;
 }
 
