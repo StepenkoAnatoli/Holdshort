@@ -465,7 +465,7 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     except OSError as e:
         if e.errno in _MISSING:
             return
-        raise
+        raise _unread(e, tree.joinpath(*pos, name)) from e
     others = sorted(o for o in held if o != name)
     if not others:
         return
@@ -496,13 +496,24 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
                                           f"so which entry a lookup of {name!r} there finds cannot be told"))
 
 
+def _unread(e: OSError, where: Path) -> _Refused:
+    """The lookup of `where` in the commit's tree, which failed other than as "not there" (EIO, EACCES, EMFILE,
+    ...): refused as the commit's, so changes() counts it as a change and the caller fails closed. Raised as it
+    was, locate() took it for a failure of the machine's with no entry of the commit on the way (_failed()),
+    changes() for no change, and the commit's run passed clean with the commit's key file unread (break test of
+    a7ec5f9, H2). Its message is not the error's own: the stash-based hook's checkout, which holds the commit's
+    entry, does not raise it, so it is never taken for an EACCES that git skips (access_refused())."""
+    return _Refused(Location("error", where, "commit", used_commit=True,
+                             error=f"the commit's tree cannot be read at {where} ({e.strerror or e})"))
+
+
 def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path, str, os.stat_result]:
     """The entry `name` in the directory `pos` (components below the checkout) as the stash-based hook's
     checkout held it: the commit's (the committed tree), else the checkout's own untracked or ignored one,
     where the checkout has that directory itself (not through a link of its own, which the commit replaced).
     .git and all below it are always the checkout's: no commit holds one, and the committed tree's is its own
-    worktree file. Raises OSError as lstat() does, and _Refused where the commit holds the name under another
-    spelling (_no_other_spelling())."""
+    worktree file. Raises OSError as lstat() does for the checkout's, and _Refused where the commit holds the name
+    under another spelling (_no_other_spelling()) or its tree cannot be read there (_unread())."""
     if all(c.lower() != ".git" for c in (*pos, name)):
         _no_other_spelling(name, pos, checkout, tree)
         where = tree.joinpath(*pos, name)
@@ -510,7 +521,7 @@ def _entry(name: str, pos: list[str], checkout: Path, tree: Path) -> tuple[Path,
             return where, "commit", os.lstat(where)
         except OSError as e:
             if e.errno not in _MISSING:
-                raise
+                raise _unread(e, where) from e
     for i in range(1, len(pos) + 1):
         if not _plain_dir(os.lstat(checkout.joinpath(*pos[:i]))):
             raise FileNotFoundError(errno.ENOENT, "not a directory of the checkout's own", str(checkout.joinpath(*pos[:i])))

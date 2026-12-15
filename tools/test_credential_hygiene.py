@@ -2923,5 +2923,79 @@ class CredentialHygiene(unittest.TestCase):
                               str(raised.exception))
 
 
+    # C56 ------------------------------------------------------------------
+    def test_c56_an_entry_of_the_commit_that_cannot_be_read_fails_closed(self):
+        """Break test of a7ec5f9, H2: a lookup in the commit's tree that failed other than as "not there" (EIO,
+        EACCES, EMFILE) was taken for a failure of the machine's with no entry of the commit on the way: changes()
+        said the commit changed nothing there, the location was left to the run on the user's checkout, and the
+        commit's run passed clean with the commit's credentials file or key file unread. The error is given at
+        user_checkout's `os` (lstat() of the commit's entry, or listdir() of the commit's directory that holds it),
+        the seam the walk calls; the same run without it flags the file, so the error is what decides."""
+        uc = cch.user_checkout
+        real_os = uc.os
+
+        class Failing:
+            """os, with `call` of `path` raising `code`; every other call is the real one."""
+            def __init__(self, call: str, path: Path, code: int):
+                self.call, self.target, self.code, self.asked = call, os.path.normpath(str(path)), code, 0
+
+            def __getattr__(self, name):
+                real = getattr(real_os, name)
+                if name != self.call:
+                    return real
+
+                def failing(p=".", *args, **kwargs):
+                    if os.path.normpath(os.fspath(p)) == self.target:
+                        self.asked += 1
+                        raise OSError(self.code, os.strerror(self.code), os.fspath(p))
+                    return real(p, *args, **kwargs)
+                return failing
+
+        # (looked up, where the error is given, call, error, the control's finding): lstat() of an entry on the
+        # way, or listdir() of the commit's directory that holds it, which _no_other_spelling() reads first
+        store, key = "commit:store-file:github.com", "commit:plaintext-file:router-key-file"
+        cases = (
+            (".git-credentials", ".git-credentials", "lstat", errno.EIO, store),
+            (".git-credentials", ".git-credentials", "lstat", errno.EACCES, store),
+            (".git-credentials", ".git-credentials", "lstat", errno.EMFILE, store),
+            (".git-credentials", "", "listdir", errno.EIO, store),
+            (".secrets/holdshort", ".secrets", "lstat", errno.EIO, key),
+            (".secrets/holdshort", ".secrets", "listdir", errno.EIO, key),
+        )
+        for looked_up, failing_at, call, code, says in cases:
+            with self.subTest(looked_up=looked_up, call=call, at=failing_at, error=errno.errorcode[code]), \
+                    tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                if says == key:
+                    env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
+                else:                                       # the commit's root holds the credentials file alone
+                    env = env_for(tmp)
+                    env.pop("USERPROFILE")
+                    env["HOME"] = str(tmp / "caller-home")
+                    (tmp / "caller-home").mkdir()
+                    checkout, tree = tmp / "checkout", tmp / "tree"
+                    subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                    tree.mkdir()
+                    (tree / looked_up).write_text(f"https://someone:{FAKE_PAT}@github.com\n", encoding="utf-8")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 1, said)                 # control: the commit's file is flagged
+                self.assertIn(f"committed-credential: {says}", said)
+                failing = Failing(call, tree / failing_at, code)
+                with mock.patch.object(uc, "os", failing):
+                    loc = uc.locate(checkout / looked_up, checkout, tree)
+                    self.assertTrue(failing.asked, f"precondition: the walk asked {call}() of {tree / failing_at}")
+                    self.assertEqual((loc.state, loc.holder, loc.used_commit), ("error", "commit", True), loc)
+                    self.assertTrue(loc.error.startswith("the commit's tree cannot be read at "), loc)
+                    self.assertIn(os.strerror(code), loc.error)
+                    self.assertNotEqual(loc.error, os.strerror(errno.EACCES), "never an EACCES that git skips")
+                    self.assertTrue(uc.changes(checkout / looked_up, loc, checkout),
+                                    "a lookup the commit's tree cannot answer counts as a change")
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 2, said)
+                self.assertIn("FAIL-CLOSED", said)
+                self.assertIn("the commit's tree cannot be read at", said)
+                self.assertNotIn(FAKE_PAT, said)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
