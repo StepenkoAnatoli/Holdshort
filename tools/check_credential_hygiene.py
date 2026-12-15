@@ -1078,15 +1078,41 @@ def committed_locations(tree: Path, checkout: Path) -> dict[str, list[tuple[Path
 MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before it refuses to run
 
 
+def prefix_expanded(value: str) -> str | None:
+    """`value`, an include path that begins with %(prefix)/, as the git that runs expands it, asked of git itself
+    (`git config --type=path --default`, reading /dev/null, an absolute path, which Git for Windows opens as its
+    `nul`): the directory git is installed in joined with the rest, or the rest alone where it is absolute (path.c
+    interpolate_path(), exec-cmd.c system_path()), so `%(prefix)/../..` and `%(prefix)//` lead anywhere, the
+    checkout too; `value` unchanged where this git does not expand %(prefix)/ (include_target() then takes it from
+    the including file's directory, as that git does). None where git cannot expand it, or cannot run."""
+    try:
+        proc = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", value, "-z",
+                               "--get", "holdshort.include"], env=git_env(), capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.endswith(b"\0"):
+        return None
+    try:
+        return os.fsdecode(proc.stdout[:-1])
+    except UnicodeDecodeError:
+        return None
+
+
 def include_target(value: str, including: str, home: str | None) -> str | None:
     """Where git looks for the file an include.path or includeIf.*.path `value` names, in the file git names
     `including` (config.c handle_path_include(), path.c interpolate_path()): ~/ is HOME, ~user/ that user's
-    home, a relative path is taken from the including file's directory as git names it, and one that begins with a
-    separator is kept as it is, on every Python version (git takes it for absolute). "" for
-    %(prefix)/, the directory git is installed in (no checkout holds it); None where git cannot expand it."""
+    home, %(prefix)/ the directory git is installed in, as git expands it (prefix_expanded()), a relative path is
+    taken from the including file's directory as git names it, and one that begins with a separator is kept as it
+    is, on every Python version (git takes it for absolute). None where git cannot expand it. %(prefix)/ was taken
+    for a place no checkout holds and its include left unread, where `%(prefix)/../..` or `%(prefix)//` leads
+    anywhere: a commit's .gitconfig that included the commit's own file so, one git cannot read, passed clean
+    (break test of a7ec5f9, H1)."""
     if value.startswith("%(prefix)/"):
-        return ""
-    if value.startswith("~"):
+        expanded = prefix_expanded(value)
+        if expanded is None:
+            return None
+        value = expanded
+    elif value.startswith("~"):
         slash = value.find("/")
         slash = len(value) if slash < 0 else slash
         user = value[1:slash]
@@ -1217,8 +1243,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 if judged:
                     raise FailClosed(f"{label} includes {value!r}, which git cannot expand")
                 continue
-            if target:
-                visit(target, home, depth + 1, label.rstrip(",") if judged else None, False)
+            visit(target, home, depth + 1, label.rstrip(",") if judged else None, False)
 
     repository = repository_config_files(checkout, git_env())
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):

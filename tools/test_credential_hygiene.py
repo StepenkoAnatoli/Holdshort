@@ -2997,5 +2997,70 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertNotIn(FAKE_PAT, said)
 
 
+    # C57 ------------------------------------------------------------------
+    def test_c57_a_prefix_include_is_read_where_git_reads_it(self):
+        """Break test of a7ec5f9, H1: include_target() took every include path that begins with %(prefix)/ for
+        the directory git is installed in, which no checkout holds, and left it unread. git takes what follows
+        `%(prefix)/` from that directory, or as it is where that is absolute, so `%(prefix)//<checkout>/.inc` and
+        `%(prefix)/../../<checkout>/.inc` name the checkout's .inc: the commit's .gitconfig that included the
+        commit's .inc so, which git cannot read, passed clean. The check refuses exactly where git, with the
+        commit's files in the checkout (the stash-based hook's view) and the checkout its home, cannot read its
+        config; a relative include, and a %(prefix)/ one of a file git's own directory does not hold, are the
+        controls."""
+        # git's own expansion of %(prefix)/ (asked here, not of the check): the directory it is installed in, or
+        # %(prefix)/ as it is where this git does not expand it
+        asked = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", "%(prefix)/",
+                                "-z", "--get", "c57.prefix"], capture_output=True, timeout=60)
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        prefix = os.fsdecode(asked.stdout.rstrip(b"\0"))
+        expands = prefix != "%(prefix)/"
+        real = Path(os.path.realpath(prefix)) if expands else None
+
+        def up(inc: Path) -> str | None:
+            """%(prefix)/, up to the root of its drive, then down to `inc`: None where they are on two drives."""
+            if real is None or real.drive.lower() != inc.drive.lower():
+                return None
+            return "%(prefix)/" + "../" * (len(real.parts) + 2) + inc.relative_to(inc.anchor).as_posix()
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            machine = tmp / "machine"
+            machine.mkdir()
+            forms = (("a relative include (control)", lambda inc: ".inc", True),
+                     ("%(prefix)/ before an absolute path", lambda inc: "%(prefix)/" + inc.as_posix(), expands),
+                     ("%(prefix)/ and up to the root", up, expands),
+                     ("%(prefix)/ a file git's directory does not hold (control)",
+                      lambda inc: "%(prefix)/no-such-dir-c57/inc", False))
+            for n, (label, form, dies) in enumerate(forms):
+                checkout, tree = tmp / f"checkout-{n}", tmp / f"tree-{n}"
+                value = form(checkout / ".inc")
+                if value is None:
+                    continue
+                with self.subTest(label, include=value):
+                    subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                    tree.mkdir()
+                    (tree / ".gitconfig").write_text(f"[include]\n\tpath = {value}\n", encoding="utf-8")
+                    (tree / ".inc").write_text("[unclosed\n", encoding="utf-8")
+                    done = subprocess.run(
+                        [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"), "--user-checkout",
+                         str(checkout), "--committed-tree", str(tree)],
+                        cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+                    for name in (".gitconfig", ".inc"):     # the commit's files in the checkout, then git there
+                        (checkout / name).write_bytes((tree / name).read_bytes())
+                    git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, text=True,
+                                         timeout=60, env={**{k: v for k, v in env.items()
+                                                             if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)})
+                    self.assertIn(git.returncode, (0, 128), git.stderr)
+                    self.assertEqual(bool(git.returncode), dies, f"precondition: git reads .inc ({git.stderr})")
+                    self.assertEqual(done.returncode, 2 if git.returncode else 0,
+                                     done.stdout + done.stderr + git.stderr)
+                    if git.returncode:
+                        self.assertIn("cannot be read as git config", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
