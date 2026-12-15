@@ -3174,7 +3174,8 @@ class CredentialHygiene(unittest.TestCase):
         held = "inc\u00e9.cfg"
 
         class Strict:
-            """os, with fsdecode() strict UTF-8 for bytes, as Windows' (PEP 529); everything else the real one."""
+            """os, with fsdecode() strict UTF-8 for bytes, as the check reads a name with Git for Windows (git_path());
+            everything else the real one."""
             def __getattr__(self, name):
                 return getattr(real_os, name)
 
@@ -3219,6 +3220,64 @@ class CredentialHygiene(unittest.TestCase):
             if git.returncode or sys.platform == "win32":
                 self.assertEqual(done, 2, f"git exit {git.returncode}: {said}")
                 self.assertIn("FAIL-CLOSED", said)
+
+    def test_c61_git_s_names_are_read_as_git_for_windows_reads_them_whatever_python_s_encoding(self):
+        """GPT review of eb1f342, R34-F1: with Git for Windows the check read a name git printed with os.fsdecode(),
+        which follows Python's file system encoding: PYTHONLEGACYWINDOWSFSENCODING makes it the ANSI code page's,
+        with `replace`, and its UTF-8 one passes an encoded surrogate (`surrogatepass`). The checkout's own
+        .gitconfig, which the commit does not change, includes the commit's malformed inc.cfg by its absolute path,
+        in a directory named `caf\u00e9`: read as code page 1252 reads it, that is `caf\u00c3\u00a9`, where nothing
+        is, outside the checkout, so the include was skipped as not there and the commit's run passed clean, where
+        git opens the commit's file and dies. Python's encoding is put in at the check's `os` (fsdecode() code page
+        1252's, with `replace`), and the check is told git's names are Git for Windows' (GIT_NAMES_ARE_UTF8); the
+        same run with Python's own decoding reads the file and fails closed, so the decoding is what decides."""
+        real_os = cch.os
+
+        class Legacy:
+            """os, with fsdecode() code page 1252's with `replace` for bytes, as PYTHONLEGACYWINDOWSFSENCODING makes
+            it on a Western European Windows; everything else the real one."""
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            @staticmethod
+            def fsdecode(value):
+                return value.decode("cp1252", "replace") if isinstance(value, bytes) else real_os.fspath(value)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree = tmp / "caf\u00e9" / "checkout", tmp / "tree"
+            checkout.parent.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            tree.mkdir()
+            include = f"{checkout.as_posix()}/inc.cfg".encode("utf-8")
+            (checkout / ".gitconfig").write_bytes(b"[include]\n\tpath = " + include + b"\n")
+            (tree / "inc.cfg").write_text("[unclosed\n", encoding="utf-8")
+            misread = Path(include.decode("cp1252", "replace"))
+            self.assertFalse(os.path.lexists(misread.parent.parent),
+                             "precondition: the name misread is nowhere, outside the checkout")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)                 # control: Python's own decoding reads the commit's file
+            self.assertIn("cannot be read as git config", said)
+            with mock.patch.object(cch, "os", Legacy()), \
+                    mock.patch.object(cch, "GIT_NAMES_ARE_UTF8", True, create=True):
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("cannot be read as git config", said)
+            (checkout / "inc.cfg").write_bytes((tree / "inc.cfg").read_bytes())  # the commit's file in the checkout
+            git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                 env={**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"},
+                                      "HOME": str(checkout)})
+            self.assertEqual(git.returncode, 128, f"precondition: git opens the commit's file ({git.stderr!r})")
+        with mock.patch.object(cch, "GIT_NAMES_ARE_UTF8", True):     # whatever Python's own decoding is
+            self.assertEqual(cch.git_path(b"caf\xc3\xa9"), "caf\u00e9")
+            for raw in (b"inc\xed\xa0\x80.cfg", b"inc\xe9.cfg"):   # an encoded surrogate; a byte that is no UTF-8
+                with self.subTest(raw=raw), self.assertRaises(UnicodeDecodeError):
+                    cch.git_path(raw)
 
 
 if __name__ == "__main__":

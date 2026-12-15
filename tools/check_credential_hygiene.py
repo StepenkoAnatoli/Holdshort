@@ -199,6 +199,30 @@ def decode(raw: bytes) -> str:
     return raw.decode("latin-1")
 
 
+# Git for Windows takes every name as UTF-8 and prints it so (it converts each to UTF-16 to open it)
+GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
+
+
+def git_path(raw: bytes) -> str:
+    """A name git printed, as the name git opens: on POSIX os.fsdecode()'s, which keeps every byte, so it is opened
+    as the bytes git opens; with Git for Windows (GIT_NAMES_ARE_UTF8) strict UTF-8, whatever Python's file system
+    encoding is. That one need not be UTF-8 (PYTHONLEGACYWINDOWSFSENCODING makes it the ANSI code page's, with
+    `replace`), and its UTF-8 one passes an encoded surrogate (`surrogatepass`): either way a name was read as
+    another than git opens, and an include of the commit's file, in a checkout whose path is no ASCII, missed
+    (GPT review of eb1f342, R34-F1). UnicodeDecodeError where it is no UTF-8."""
+    return raw.decode("utf-8") if GIT_NAMES_ARE_UTF8 else os.fsdecode(raw)
+
+
+def git_named(raw: bytes, what: str) -> str:
+    """git_path(), where git names a file of its own (its system config file, the repository's directories): one
+    that is no UTF-8 fails closed, as which file Git for Windows opens then is not modeled."""
+    try:
+        return git_path(raw)
+    except UnicodeDecodeError as e:
+        raise FailClosed(f"{what} {decode(raw)!r}, a name that is no UTF-8: which file Git for Windows opens "
+                         "then is not modeled") from e
+
+
 # ---------------------------------------------------------------- OS store
 
 @dataclass(frozen=True)
@@ -606,7 +630,7 @@ def _system_config_unread(named: bytes, message: bytes, quiet: dict) -> str:
     one as it is, so that is the name git opened. An older git cannot name the file: that fails closed, with what
     to do."""
     if b"?" not in named and len(message) < GIT_MESSAGE_MAX:
-        return os.fsdecode(named)
+        return git_named(named, "git names its system config file")
     path = _git_var_system(quiet)
     if path is None:
         raise FailClosed(f"git names its system config file only as {decode(named)!r} where it cannot read it: a "
@@ -618,7 +642,7 @@ def _system_config_unread(named: bytes, message: bytes, quiet: dict) -> str:
             or any(p in (b".", b"..") for p in parts):
         raise FailClosed(f"git var names {decode(path)!r} as its system config file, which is not the name git "
                          f"could not read ({decode(named)!r} as git shows it), or not a normal path")
-    return os.fsdecode(path)
+    return git_named(path, "git var names its system config file")
 
 
 def _ask_git(args: list[str], env: dict) -> subprocess.CompletedProcess:
@@ -639,7 +663,7 @@ def _system_config_listed(out: bytes) -> str:
         raise FailClosed(f"{what} printed {len(records)} entries from {len(origins)} origins, where this check "
                          "expects entries from one file: what it printed is not shown here, as a config key or "
                          f"value can hold a credential (run `{what} --show-origin -z` to see it)")
-    return os.fsdecode(records[0][0][len(b"file:"):])
+    return git_named(records[0][0][len(b"file:"):], "git names its system config file")
 
 
 def _system_config_var(quiet: dict) -> str:
@@ -654,10 +678,11 @@ def _system_config_var(quiet: dict) -> str:
                          "GIT_CONFIG_SYSTEM` needs git 2.42 or later): whether the commit changes what git reads "
                          "there cannot be told. Set GIT_CONFIG_SYSTEM to that file's path, remove the empty file, "
                          "or use git 2.42 or later")
-    if _not_there(os.fsdecode(path)):
+    name = git_named(path, "git var names its system config file")
+    if _not_there(name):
         raise FailClosed(f"git var names {decode(path)!r} as its system config file, but nothing is there, "
                          "where git has just read that file")
-    return os.fsdecode(path)
+    return name
 
 
 def _git_var_system(quiet: dict) -> bytes | None:
@@ -669,7 +694,8 @@ def _git_var_system(quiet: dict) -> bytes | None:
     if proc.returncode == 129 and proc.stderr.startswith(b"usage: git var"):
         return None
     path = proc.stdout[:-1]
-    if proc.returncode != 0 or not proc.stdout.endswith(b"\n") or not os.path.isabs(os.fsdecode(path)):
+    if proc.returncode != 0 or not proc.stdout.endswith(b"\n") \
+            or not os.path.isabs(git_named(path, "git var names its system config file")):
         raise FailClosed(f"git cannot name its system config file (git var exit {proc.returncode}): "
                          f"{decode(proc.stdout + proc.stderr)[:200]!r}")
     return path
@@ -751,7 +777,7 @@ def repository_path(checkout: Path, env: dict, option: str) -> str:
         out = out[:-1]  # no Windows path ends in a carriage return
     if not out:
         raise FailClosed(f"git rev-parse {option} in {checkout} printed no path ({proc.stdout[:200]!r})")
-    return os.fsdecode(out)
+    return git_named(out, f"git rev-parse {option} in {checkout} prints")
 
 
 def repository_config_files(checkout: Path, env: dict) -> list[str]:
@@ -1094,7 +1120,7 @@ def prefix_expanded(value: str) -> str | None:
     if proc.returncode != 0 or not proc.stdout.endswith(b"\0"):
         return None
     try:
-        return os.fsdecode(proc.stdout[:-1])
+        return git_path(proc.stdout[:-1])
     except UnicodeDecodeError:
         return None
 
@@ -1232,8 +1258,9 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         if judged:
             read.append(label.rstrip(","))
         for entry in proc.stdout.split(b"\0"):
-            # On the bytes: an entry is any bytes git read, and Windows' os.fsdecode() is strict UTF-8, so a byte that is
-            # no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check there with a traceback.
+            # On the bytes: an entry is any bytes git read, and a name is UTF-8 alone with Git for Windows
+            # (git_path()), so a byte that is no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check
+            # there with a traceback.
             key, newline, raw_value = entry.partition(b"\n")
             if not (key == b"include.path" or (key.startswith(b"includeif.") and key.endswith(b".path"))):
                 continue
@@ -1242,7 +1269,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                     raise FailClosed(f"{label} has {decode(key)} with no value: git refuses it")
                 continue
             try:
-                value = os.fsdecode(raw_value)      # POSIX keeps every byte; Windows takes UTF-8 alone
+                value = git_path(raw_value)         # POSIX keeps every byte; Windows takes UTF-8 alone
             except UnicodeDecodeError:
                 # Windows alone: Git for Windows takes such a byte for the character of that code point
                 # (xutftowcsn()) and may open a file of the commit there, which this check cannot name, in a file the
