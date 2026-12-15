@@ -3348,7 +3348,13 @@ class CredentialHygiene(unittest.TestCase):
         does not change, includes `~<user>/../<checkout>/inc.cfg`, and the commit holds inc.cfg malformed: git, with
         the commit in the checkout, dies there. With pwd unable to name the user the commit's run passed clean;
         ~user/ is now asked of git, as %(prefix)/ is (git_expanded()), and where git cannot be asked the include
-        fails closed in any file. Skipped on Windows, where neither Python nor Git for Windows expands ~user/."""
+        fails closed in any file. Skipped on Windows, where neither Python nor Git for Windows expands ~user/.
+        Break test of 43b032e, H3: git gives the same words where its lookup of a user who exists fails (getpwnam()
+        finds no entry also where the name service errs). With the include in the checkout's own .git/config, which
+        the git asked to expand it does not read, and no condition on the way, such an answer skipped the include and
+        the commit's malformed inc.cfg passed clean; this check's own git, which ran, read that file, so the answer
+        tells of a failed lookup and the include fails closed. Git standing in at the call answers with its words,
+        as git did with its lookup made to fail there (EIO), every other git call real."""
         if sys.platform == "win32":
             self.skipTest("Git for Windows does not expand ~user/ (no getpwnam())")
         import pwd
@@ -3362,8 +3368,8 @@ class CredentialHygiene(unittest.TestCase):
 
         class Failing:
             """subprocess, with the run that asks git to expand a path (`--type=path`) failing."""
-            def __init__(self):
-                self.asked = 0
+            def __init__(self, answer=None):
+                self.asked, self.answer = 0, answer
 
             def __getattr__(self, name):
                 return getattr(real, name)
@@ -3372,6 +3378,8 @@ class CredentialHygiene(unittest.TestCase):
                 if "--type=path" not in args:
                     return real.run(args, *more, **kwargs)
                 self.asked += 1
+                if self.answer is not None:
+                    return real.CompletedProcess(args, *self.answer)
                 raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "git")
 
         with tempfile.TemporaryDirectory() as td:
@@ -3407,6 +3415,20 @@ class CredentialHygiene(unittest.TestCase):
             self.assertTrue(failing.asked, "precondition: the check asked git to expand the include")
             self.assertIn("FAIL-CLOSED", said)          # does not change
             self.assertIn("which git expands from that user's home", said)
+            # H3: the same include in the checkout's own .git/config, with no condition on the way
+            (checkout / ".gitconfig").unlink()
+            with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
+                f.write(f"[include]\n\tpath = {include}\n")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)             # control: git expands it to the commit's inc.cfg
+            self.assertIn("cannot be read as git config", said)
+            words = Failing((128, b"", cch.UNEXPANDED_USER % cch.git_shown(os.fsencode(include))))
+            with mock.patch.object(cch, "subprocess", words):
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertTrue(words.asked, "precondition: the check asked git to expand the include")
+            self.assertEqual(done, 2, said)             # git's words, from a git whose own lookup failed
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("which git expands from that user's home", said)
             inc.write_bytes((tree / "inc.cfg").read_bytes())                # the commit's file in the checkout
             git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
                                  env=git_home)
@@ -3426,7 +3448,10 @@ class CredentialHygiene(unittest.TestCase):
         printed value fails closed, the git that answers standing in at the call.
         Break test of 43b032e, H4: with tracing on (GIT_TRACE=1, GIT_TRACE2=1, or trace2 in git's config) a trace
         line came before git's words, which were then not told, and the check failed closed where git reads the
-        file; git is asked with nothing traced (git_words_env())."""
+        file; git is asked with nothing traced (git_words_env()). Break test of 43b032e, H3: such an include is
+        skipped only where git may leave it unread (an includeIf on the way, or a file this check reads where its
+        own git does not); two cases show it still skipped there, git the oracle: below an includeIf that includes
+        the file holding it, and in the checkout's .gitconfig where GIT_CONFIG_GLOBAL names another file."""
         real = cch.subprocess
 
         class Failing:
@@ -3462,7 +3487,10 @@ class CredentialHygiene(unittest.TestCase):
         )
         traced = {"traced: GIT_TRACE=1": ({"GIT_TRACE": "1"}, ""), "traced: GIT_TRACE2=1": ({"GIT_TRACE2": "1"}, ""),
                   "traced: trace2 in git's config": ({}, "[trace2]\n\tnormalTarget = 1\n")}
+        below = '[includeIf "gitdir:/holdshort-no-such-dir-c63/"]\n\tpath = below-c63.cfg\n'
+        elsewhere = f"[include]\n\tpath = {include}\n"
         for case, body in (("unmatched condition", unmatched), ("read", f"[include]\n\tpath = {include}\n"),
+                           ("below an unmatched condition", below), ("GIT_CONFIG_GLOBAL elsewhere", elsewhere),
                            ("not asked", unmatched), ("the commit's", unmatched),
                            *((what, unmatched + config) for what, (_, config) in traced.items()),
                            *((f"answered: {what}", unmatched) for what, _ in answers)):
@@ -3475,13 +3503,18 @@ class CredentialHygiene(unittest.TestCase):
                 checkout, tree = tmp / "checkout", tmp / "tree"
                 subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
                 env.update(traced.get(case, ({}, ""))[0])
+                if case == "below an unmatched condition":
+                    (checkout / "below-c63.cfg").write_text(f"[include]\n\tpath = {include}\n", encoding="utf-8")
+                if case == "GIT_CONFIG_GLOBAL elsewhere":
+                    env["GIT_CONFIG_GLOBAL"] = str(tmp / "empty-gitconfig")
                 tree.mkdir()
                 (tree if case == "the commit's" else checkout).joinpath(".gitconfig").write_text(body,
                                                                                                   encoding="utf-8")
                 git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
                 git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
                                      env=git_home)
-                if case == "unmatched condition" or case in traced:
+                if case in ("unmatched condition", "below an unmatched condition", "GIT_CONFIG_GLOBAL elsewhere") \
+                        or case in traced:
                     self.assertEqual(git.returncode, 0, f"precondition: git reads the file ({git.stderr!r})")
                     if case in traced:
                         self.assertIn(b"trace", git.stderr, "precondition: git traces to stderr here")

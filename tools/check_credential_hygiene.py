@@ -1235,23 +1235,27 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
     a lookup error, includes nested deeper than git follows. A %(prefix)/ or ~user/ include whose expansion cannot
     be asked of git (git_expanded()), and on Windows an include path that is no UTF-8, fail closed in any file,
-    changed or not; a ~user/ include git would not expand (no such user to git) is skipped in a file the commit does
-    not change, as git leaves it unread where its condition does not hold and cannot run where it reads it. One that
+    changed or not; a ~user/ include git would not expand is skipped in a file the commit does not change that git
+    may leave unread (an includeIf on the way to it, its own entry's or one that includes the file, or a file this
+    check's own git does not read), as git leaves it unread there and cannot run where it reads it; elsewhere it
+    fails closed, as that git read it, and git's words then tell of a lookup that failed. One that
     is not there is skipped, as git skips it, and so is a global or XDG file this user may not read (EACCES,
     access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the system file,
     the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The rest is
     the machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
-    done: set[tuple[str, str | None, bool, int]] = set()
+    done: set[tuple[str, str | None, bool, int, bool]] = set()
 
-    def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool) -> None:
+    def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool, unread_maybe: bool) -> None:
         # the name as git reads it, the lookup's and the visit's identity: a trailing slash or a last `.` requires a
-        # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown
+        # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown.
+        # `unread_maybe`: git may leave this file unread, an includeIf lying on the way to it, or the file one this
+        # check reads where its own git, which ran, does not (another of readings())
         raw = user_checkout.raw_path(name, checkout)
         where = Path(raw)
-        if (raw, home, via is not None, depth) in done:
+        if (raw, home, via is not None, depth, unread_maybe) in done:
             return
-        done.add((raw, home, via is not None, depth))
+        done.add((raw, home, via is not None, depth, unread_maybe))
         loc = user_checkout.locate(raw, checkout, tree)
         judged = via is not None or user_checkout.changes(raw, loc, checkout)
         label = user_checkout.shown(where, checkout)
@@ -1298,7 +1302,8 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
             # (git_path()), so a byte that is no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check
             # there with a traceback.
             key, newline, raw_value = entry.partition(b"\n")
-            if not (key == b"include.path" or (key.startswith(b"includeif.") and key.endswith(b".path"))):
+            if_key = key.startswith(b"includeif.") and key.endswith(b".path")
+            if not (key == b"include.path" or if_key):
                 continue
             if not newline:
                 if judged:
@@ -1324,13 +1329,17 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                     raise FailClosed(f"{label} includes {value!r}, which git expands from the directory it is "
                                      "installed in, and how could not be asked of git: whether it names a file "
                                      "of the commit cannot be told")
-                if names_a_user(value) and refused and not judged:
-                    # git said it would not expand it (no such user to git; any other failure leaves `refused`
-                    # empty, R39-F1), in a file the commit does not change:
-                    # git leaves the include unread where its includeIf condition does not hold, and where it reads
-                    # it git cannot run at all, this check's own git in the checkout included. Refused, an include
-                    # under a condition that does not hold failed every commit closed, though git reads the file
-                    # (break test of a03f4bb, H4's fix)
+                if names_a_user(value) and refused and not judged and (unread_maybe or if_key):
+                    # git said it would not expand it (any other failure leaves `refused` empty, R39-F1), in a file
+                    # the commit does not change that git may leave unread (an includeIf, this entry's or one on the
+                    # way, or a file this check's own git does not read): git leaves the include unread where that
+                    # condition does not hold, and where it reads it git cannot run at all, this check's own git in
+                    # the checkout included. Refused, an include under a condition that does not hold failed every
+                    # commit closed, though git reads the file (break test of a03f4bb, H4's fix). Where git reads
+                    # the include wherever it reads the file, and this check's own git, which ran, reads that file,
+                    # that git did expand it: git's words then tell of a lookup that failed (getpwnam() finds no
+                    # entry, also where the name service errs), not of no such user, and it fails closed below
+                    # (break test of 43b032e, H3)
                     continue
                 if names_a_user(value):
                     # the same for that user's home: git did not name it here (no such user to git, in a file the
@@ -1342,9 +1351,14 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 if judged:
                     raise FailClosed(f"{label} includes {value!r}, which git cannot expand")
                 continue
-            visit(target, home, depth + 1, label.rstrip(",") if judged else None, False)
+            visit(target, home, depth + 1, label.rstrip(",") if judged else None, False, unread_maybe or if_key)
 
     repository = repository_config_files(checkout, git_env())
+    # the files this check's own git, which has just run in the checkout, reads (git_env(), as the first of
+    # readings()); one that only another reading names may be left unread by git
+    own = git_env()
+    own_builtin = builtin_system_config(own)
+    own_files = {*git_config_files(own), *repository, *([own_builtin] if own_builtin is not None else [])}
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
         genv = git_env(env)
         home = genv.get("HOME")
@@ -1355,12 +1369,12 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         # one, the system file's visit is the one kept, as git dies there first.
         builtin = builtin_system_config(genv)
         if builtin is not None:
-            visit(builtin, home, 0, None, False)
+            visit(builtin, home, 0, None, False, builtin not in own_files)
         system = git_system_file(genv)
         for name in git_config_files(genv):
-            visit(name, home, 0, None, name != system)
+            visit(name, home, 0, None, name != system, name not in own_files)
         for name in repository:
-            visit(name, home, 0, None, False)
+            visit(name, home, 0, None, False, False)
     return read
 
 
