@@ -1858,7 +1858,12 @@ class CredentialHygiene(unittest.TestCase):
         do_git_config_sequence(), handle_path_include()). The commit's .gitconfig linked to an unreadable file was
         refused (exit 2) where git runs, and a relative GIT_CONFIG_SYSTEM the commit leads through a directory
         this user may not search was passed where every git command dies. Each case is compared with git in a
-        repository holding the same link; then the same files, readable and malformed, are read and refused."""
+        repository holding the same link; then the same files, readable and malformed, are read and refused.
+        Break test of a03f4bb, H2: a link the commit holds is refused before its target is read, readable or not
+        (a checkout with core.symlinks=false holds it as a file of its target's text), so the commit's run now fails
+        closed on each such link, stricter than git, which is still asked as the reference. The same links held by
+        the checkout itself, which the commit's run leaves to the run on the user's checkout, are judged there as
+        git judges them, with this user's real permissions."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1894,8 +1899,13 @@ class CredentialHygiene(unittest.TestCase):
                                 os.symlink(held, where / name)
                             else:
                                 (where / name).write_text(held, encoding="utf-8")
+                    linked = [name for name, held in holds.items() if isinstance(held, Path)]
+                    empty = tmp / f"tree-none-{n}"
+                    empty.mkdir()
                     for mode, readable in ((0, False), (0o755 if refuse.is_dir() else 0o644, True)):
                         refuse.chmod(mode)
+                        git_dies = what.startswith("system file") or what == "include"
+                        judged = 0 if not readable and not git_dies else 2       # as git judges it
                         with self.subTest(what=what, readable=readable):
                             done = subprocess.run(
                                 [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
@@ -1904,16 +1914,47 @@ class CredentialHygiene(unittest.TestCase):
                             git = subprocess.run(["git", "-C", str(mirror), "config", "--list"],
                                                  capture_output=True, text=True, timeout=60,
                                                  env={**env, **extra, "HOME": str(mirror)})
-                            git_dies = what.startswith("system file") or what == "include"
-                            expected = 0 if not readable and not git_dies else 2
-                            self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
-                            self.assertEqual(git.returncode, 0 if expected == 0 else 128, git.stdout + git.stderr)
-                            if expected:
+                            self.assertEqual(git.returncode, 0 if judged == 0 else 128, git.stdout + git.stderr)
+                            self.assertEqual(done.returncode, 2 if linked else judged, done.stdout + done.stderr)
+                            if linked or judged:
                                 self.assertIn("FAIL-CLOSED", done.stderr)
+                            for name in linked:
+                                self.assertIn(f"{checkout / name} is a link in the commit", done.stderr)
+                        if not linked:
+                            continue
+                        # the same links, the checkout's own: the commit holds none there
+                        for name in linked:
+                            (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+                            os.symlink(holds[name], checkout / name)
+                        try:
+                            with self.subTest(what=what, readable=readable, links="the checkout's own"):
+                                git = subprocess.run(["git", "-C", str(checkout), "config", "--list"],
+                                                     capture_output=True, text=True, timeout=60,
+                                                     env={**env, **extra, "HOME": str(checkout)})
+                                self.assertEqual(git.returncode, 0 if judged == 0 else 128, git.stdout + git.stderr)
+                                own = subprocess.run(
+                                    [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                     "--user-checkout", str(checkout)],
+                                    cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **extra})
+                                self.assertEqual(own.returncode, judged, own.stdout + own.stderr)
+                                if judged:
+                                    self.assertIn("FAIL-CLOSED", own.stderr)
+                                left = subprocess.run(
+                                    [sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                     "--user-checkout", str(checkout), "--committed-tree", str(empty)],
+                                    cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **extra})
+                                # the commit's run reads none of them; where git cannot run in the checkout,
+                                # neither can its own git, and it fails closed there too
+                                self.assertEqual(left.returncode, judged, left.stdout + left.stderr)
+                                self.assertNotIn("is a link in the commit", left.stdout + left.stderr)
+                        finally:
+                            for name in linked:
+                                os.unlink(checkout / name)
                     refuse.chmod(0o755 if refuse.is_dir() else 0o644)
                 # the system file git is built with, standing in as in C33 (only `git config --system` and git var
                 # are given its path): a link from it into the checkout, whose `sys` the commit leads to the
-                # directory this user may not search. git dies there, as on GIT_CONFIG_SYSTEM's file above.
+                # directory this user may not search. git dies there, as on GIT_CONFIG_SYSTEM's file above; the
+                # commit's link is refused before what it leads to is read (H2), readable or not.
                 home, tree = tmp / "builtin-home", tmp / "tree-builtin"
                 home.mkdir()
                 tree.mkdir()
@@ -1942,8 +1983,7 @@ class CredentialHygiene(unittest.TestCase):
                                 self.assertRaises(cch.FailClosed) as refused:
                             cch.committed_git_config(tree, checkout)
                         self.assertIn(str(builtin), str(refused.exception))
-                        self.assertIn("cannot be read as git config" if readable else os.strerror(errno.EACCES),
-                                      str(refused.exception))
+                        self.assertIn(f"{checkout / 'sys'} is a link in the commit", str(refused.exception))
             finally:
                 secret.chmod(0o644)
                 locked.chmod(0o755)
