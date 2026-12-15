@@ -11838,3 +11838,25 @@ test('GPT review of #193, round 46 (R46-1): a qualification date or a request ti
     `now 31 September: exit 2 invalid request: now must be ${RANGE}`
   ]);
 });
+
+// a deadline-per-task-hours that is not a whole number of milliseconds made the capped deadline a fraction of a
+// millisecond after now: Gate 4 read it as open, the deadline was written truncated (equal to now), and decide refused its
+// own Brief. The cap is a whole millisecond, the one written, before any comparison
+test('GPT review of #193, round 46 (R46-2): a capped deadline is compared at the millisecond it is written with', () => {
+  const read = [];
+  for (const hours of [0.0000001, 0.001, 1.0000001]) {
+    const path = policyWith((p) => { p.accounting.strict['deadline-per-task-hours'] = hours; });
+    try {
+      const d = run(req({ taskId: 'r462', candidates: ['cc-opus-high'] }), { traceDir: tmp(), policyPath: path }).decision;
+      const c = d.candidates['cc-opus-high'];
+      read.push(`hours ${hours}: ${d.route}, deadline ${d.deadline}${d['deadline-capped'] ? ' (capped)' : ''}${c.eligible ? '' : `; gate ${c['first-failing-gate']}: ${c.reason}`}`);
+    } catch (e) {
+      read.push(`hours ${hours}: exit ${e.code} ${e.message}`);
+    }
+  }
+  assert.deepEqual(read, [
+    `hours 1e-7: blocked, deadline ${NOW} (capped); gate 4: deadline expired: now ${NOW} not strictly before ${NOW}`,
+    'hours 0.001: delegate, deadline 2026-10-17T19:00:03.600Z (capped)',
+    'hours 1.0000001: delegate, deadline 2026-10-17T20:00:00Z (capped)'
+  ]);
+});

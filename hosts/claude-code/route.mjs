@@ -2739,7 +2739,10 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   assertClock(st, req.now, req.taskId);
   const nowMs = isoMs(req.now);
   const startMs = st.startMs === null ? nowMs : Math.min(st.startMs, nowMs);
-  const capMs = startMs + policy.accounting.strict['deadline-per-task-hours'] * 3600000;
+  // a whole millisecond, the one isoOf writes: an hours value that is not a whole number of milliseconds made the cap a
+  // fraction after now, which Gate 4 read as open and the Brief, written truncated, as reached (GPT review of #193, round
+  // 46: R46-2). Down, so the cap is never later than the policy allows
+  const capMs = Math.floor(startMs + policy.accounting.strict['deadline-per-task-hours'] * 3600000);
   const reqDeadlineMs = isoMs(req.deadline);
   // the cap is used only before the request's deadline, and after the task's start: both are times isoMs read, so the
   // capped deadline isoOf writes is one too (R45-5)
