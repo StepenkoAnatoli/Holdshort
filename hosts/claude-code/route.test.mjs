@@ -11666,3 +11666,39 @@ test('GPT review of #193, round 45 (R45-2): a headroom proposal is at most 2^53 
     `9007199254740000: ${suffix(9007199254740000, 9007199254740000)}`
   ]);
 });
+
+// GPT review of #193, round 45 (R45-3): a ledger record's profile was checked only as a non-empty string, and its
+// readers took the profile id as the text before the first comma (tupleId), which reads the whole string when there is
+// none: an outcome record whose profile a hand edit left as "(cc-opus-high, broken" or "cc-opus-high" was read, and
+// rate counted it as an accepted outcome of cc-opus-high. route.mjs writes a profile as a whole identity tuple (six
+// fields, TUPLE) or null, and a record that names one in any other form is now not a LedgerRecord (exit 4), as the
+// reader of a previous result's owner already refuses a malformed tuple. A whole tuple is read as before
+test('GPT review of #193, round 45 (R45-3): a ledger record names its profile by a whole identity tuple or null, so no reader takes an id from a malformed one', () => {
+  const read = [];
+  const cases = [['outcome', '(cc-opus-high, broken'], ['outcome', 'cc-opus-high'], ['outcome', '(cc-opus-high)'],
+    ['outcome', `${OPUS_TUPLE} `], ['dispatch', '(cc-opus-high, broken'], ['outcome', OPUS_TUPLE]];
+  for (const [kind, profile] of cases) {
+    const trace = tmp();
+    const d = run(req({ taskId: 'r453' }), { traceDir: trace });
+    dispatch('r453', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    recordOutcome(withTokens({ 'task-id': 'r453', outcome: 'accepted', 'original-brief-fingerprint': d.briefFingerprint }, 1000), { traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    const path = join(trace, 'ledger.jsonl');
+    writeFileSync(path, readFileSync(path, 'utf8').split('\n').map((l) => {
+      if (!l) return l;
+      const r = JSON.parse(l);
+      return r.kind === kind ? JSON.stringify({ ...r, profile }) : l;
+    }).join('\n'));
+    const r = cli(['rate', '--trace', trace, '--now', NOW]);
+    const counted = () => JSON.stringify(JSON.parse(readFileSync(join(trace, 'qualification-stats.json'), 'utf8')).stats['cc-opus-high'] ?? null);
+    read.push(`${kind} profile ${JSON.stringify(profile)}: rate exit ${r.code}${r.code ? ` ${r.stderr.trim()}` : `; cc-opus-high counted ${counted()}`}`);
+  }
+  const refused = (line) => `rate exit 4 route.mjs: ledger line ${line} is not a §10.5 LedgerRecord (profile); refusing to read or append`;
+  assert.deepEqual(read, [
+    `outcome profile "(cc-opus-high, broken": ${refused(3)}`,
+    `outcome profile "cc-opus-high": ${refused(3)}`,
+    `outcome profile "(cc-opus-high)": ${refused(3)}`,
+    `outcome profile ${JSON.stringify(`${OPUS_TUPLE} `)}: ${refused(3)}`,
+    `dispatch profile "(cc-opus-high, broken": ${refused(2)}`,
+    `outcome profile ${JSON.stringify(OPUS_TUPLE)}: rate exit 0; cc-opus-high counted {"review":{"accepted":1,"blocked":0,"cancelled":0,"cost-overrun":0,"deviations":0,"escalated":0,"partial":0,"verification-failed":0}}`
+  ]);
+});

@@ -79,8 +79,14 @@ Run every command from the repository root. Node 24 must be on `PATH`.
 5. **Record the outcome** when the unit ends, from observed evidence, never from the agent's self-report:
    `node docs/orchestration/smartrouter/route.mjs outcome <outcome.json>`. This takes a §10.3 Outcome. Its
    `original-brief-fingerprint` must be the decision's, `actual-spend` is `null` in this host, and `owner-profile`
-   is the profile id or its exact identity tuple: anything else, a truncated tuple say, is refused (exit 2), as the
-   task's next request would refuse it as its previous result, and a typed reference reads it the same way. The adapter adds `actual-spend-basis: "estimate-only"` to the
+   is a policy profile id or a whole identity tuple (six fields) whose id is a policy profile's: anything else, a
+   truncated tuple say, is refused (exit 2). The task's next request reads its previous result's owner in the same two
+   forms, and a typed reference reads it the same way, so every Outcome `outcome` stores is one the next request reads.
+   The converse does not hold, by design: the request also reads the whole tuple of a profile the policy no longer has
+   (a previous result is history, recorded under an earlier policy), while `outcome` records a new Outcome only for a
+   current profile (exit 2, `is not a policy profile`). A ledger record names its profile by a whole identity tuple, or
+   `null` for a blocked decision; a record that names it in any other form is not read (exit 4), so no reader takes a
+   profile id from the text before a comma of a malformed one. The adapter adds `actual-spend-basis: "estimate-only"` to the
    stored copy when the Outcome has none or a `null` one (Holdshort Item 4). A supplied `"estimate-only"` is kept, and
    any other basis is refused (exit 2), because upstream `conform_spec.py` refuses it. Put the unit's total tokens in the additive
    `evidence.actual-tokens` (an integer from 0 to 2^53 - 1, the largest a double holds exactly, or `null` when unknown). The outcome record carries it as `tokens`, and

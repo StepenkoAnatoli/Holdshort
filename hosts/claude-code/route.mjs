@@ -753,7 +753,11 @@ function tupleId(tuple) {
 // a policy profile id as given, or the id of a whole identity tuple (TUPLE, which a tuple of an earlier model or effort
 // also is); null for anything else. outcome read it with tupleId alone, which reads a truncated tuple,
 // "(cc-opus-high, claude-code-workflow-subagent", as cc-opus-high: such an Outcome was stored, and the task's next request
-// then refused it as its previous result, whose owner the request check reads as a profile id or a whole tuple
+// then refused it as its previous result, whose owner the request check reads as a profile id or a whole tuple.
+// Reading an owner is not authorising it (GPT review of #193, round 45: R45-3): the request check accepts the whole tuple
+// of a profile the policy no longer has (a previous result is history, recorded under an earlier policy), while outcome
+// records a new Outcome only for an owner that names a current policy profile. Every Outcome outcome stores is one the
+// next request reads; a previous result the request reads need not be one outcome would store today
 function ownerIdOf(owner, isProfileId) {
   if (typeof owner !== 'string') return null;
   if (isProfileId(owner)) return owner;
@@ -834,7 +838,11 @@ function validateLedgerRecord(r) {
   if (!isInt(r.seq, 1)) return 'seq';
   if (!KINDS.includes(r.kind)) return 'kind';
   if (isoMs(r.ts) === null) return 'ts';
-  if (!(r.profile === null || isStr(r.profile))) return 'profile';
+  // a profile is null or a whole identity tuple, the forms route.mjs writes (GPT review of #193, round 45: R45-3): its
+  // readers take the id as the text before the first comma (tupleId) and the same-profile key from the rest (sameKey),
+  // so "(cc-opus-high, broken" and "cc-opus-high" were read as cc-opus-high, and rate counted such an outcome as its own.
+  // Every profile route.mjs writes is profileTuple's, which loadPolicy checks against TUPLE, or null (a blocked decision)
+  if (!(r.profile === null || (isStr(r.profile) && TUPLE.test(r.profile)))) return 'profile';
   const c = r.counters;
   if (!c || !isInt(c['calls-used']) || !isInt(c['calls-limit']) || c['calls-used'] > c['calls-limit']) return 'counters.calls';
   if (!isInt(c['repairs-used']) || !isInt(c['repairs-allowed']) || c['repairs-used'] > c['repairs-allowed']) return 'counters.repairs';
@@ -3087,7 +3095,8 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
   const policy = loadPolicy(policyPath);
-  // read as the request check reads a previous result's owner (R44-2), so an Outcome stored here can be one
+  // read as the request check reads a previous result's owner (R44-2), so an Outcome stored here can be one; it must also
+  // name a current policy profile (below), which the request check does not ask of a previous result (R45-3)
   const ownerId = ownerIdOf(o['owner-profile'], (id) => policy.profiles.some((p) => p.id === id));
   if (ownerId === null) throw invalid(`owner-profile ${redactText(String(o['owner-profile']))} is neither a policy profile id nor an identity tuple (the forms the task's next request reads a previous result's owner in)`);
   const pr = policy.profiles.find((p) => p.id === ownerId);
