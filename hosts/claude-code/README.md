@@ -2072,7 +2072,7 @@ bounds, so a coefficient below about `5.6e-305` is refused, and be at most `1e6`
 more than the whole window, which no pair of readings can show.
 
 **Learning the coefficients.** `rate` pairs consecutive readings. For each pair with no reset of the window between
-them (same `resets-at`, not passed by the later reading), it computes
+them (the same `resets-at` instant, however each reading writes it, not passed by the later reading), it computes
 `observed = (u2 - u1) / (T / 1e6)`, where `T` sums the `tokens` of the outcome records with `ts` in `(ts1, ts2]`
 (one outcome per dispatch). A pair is skipped and counted under `skipped` when any outcome in it has unknown tokens,
 when `T` is past 2^53 - 1 (`inexact-tokens`: each count is at most that, their sum need not be, and a double does not

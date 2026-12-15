@@ -3216,7 +3216,9 @@ function usageLearning(cfg, readings, records) {
       const b = readings[i];
       const ra = ownValue(a.windows, name);
       const rb = ownValue(b.windows, name);
-      if (!ra || !rb || ra['resets-at'] !== rb['resets-at'] || isoMs(ra['resets-at']) <= isoMs(b.ts)) { skipped.reset += 1; continue; }
+      // one window when the two resets-at are one instant, however each is written: '2026-10-17T23:00:00Z' and
+      // '2026-10-18T00:00:00+01:00' were skipped as a reset (GPT review of #193, round 46: R46-3)
+      if (!ra || !rb || isoMs(ra['resets-at']) !== isoMs(rb['resets-at']) || isoMs(ra['resets-at']) <= isoMs(b.ts)) { skipped.reset += 1; continue; }
       if (inFlightAt(isoMs(a.ts)) || inFlightAt(isoMs(b.ts))) { skipped.spanning += 1; continue; }
       const inside = outs.filter((o) => o.ms > isoMs(a.ts) && o.ms <= isoMs(b.ts));
       if (inside.some((o) => o.tokens === null)) { skipped['unknown-tokens'] += 1; continue; }

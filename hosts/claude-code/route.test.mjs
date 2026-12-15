@@ -11860,3 +11860,25 @@ test('GPT review of #193, round 46 (R46-2): a capped deadline is compared at the
     'hours 1.0000001: delegate, deadline 2026-10-17T20:00:00Z (capped)'
   ]);
 });
+
+// two readings of one window were paired only when their resets-at strings were equal, so one reset instant written with
+// another offset ('2026-10-17T23:00:00Z', '2026-10-18T00:00:00+01:00') was skipped as a reset, and its observation lost.
+// The instants are compared
+test('GPT review of #193, round 46 (R46-3): rate pairs two readings whose resets-at are one instant written differently', () => {
+  const read = [];
+  for (const [label, second] of [['same text', FIVE_RESET], ['same instant, +01:00', '2026-10-18T00:00:00+01:00'], ['same instant, .000Z', '2026-10-17T23:00:00.000Z'], ['another instant', '2026-10-17T23:00:01Z']]) {
+    const trace = tmp();
+    readingAt(trace, at(0), 0.2, 0.05);
+    unitAt(trace, 'r463', at(30), 100000);
+    readingAt(trace, at(60), 0.4, 0.06, second);
+    const r = rateOn(trace);
+    const u = r.stats.usage.five_hour;
+    read.push(`${label}: observed [${u.observed.map((o) => o.coefficient).join(', ')}], skipped as reset ${u.skipped.reset}; proposals ${r.usageProposals.filter((p) => p.window === 'five_hour').map((p) => `${p.direction} ${p.from} -> ${p.to}`).join(', ') || 'none'}`);
+  }
+  assert.deepEqual(read, [
+    'same text: observed [2], skipped as reset 0; proposals up 0.24 -> 2',
+    'same instant, +01:00: observed [2], skipped as reset 0; proposals up 0.24 -> 2',
+    'same instant, .000Z: observed [2], skipped as reset 0; proposals up 0.24 -> 2',
+    'another instant: observed [], skipped as reset 1; proposals none'
+  ]);
+});
