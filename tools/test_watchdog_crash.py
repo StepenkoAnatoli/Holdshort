@@ -1891,6 +1891,66 @@ def remove_recording_hook(hook: dict) -> None:
             os.close(hook.pop("lock"))
 
 
+def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
+    """PROC (this runner's own direct child, its stdout and stderr piped, in bytes) waited for at most LIMIT s, with
+    what it writes read meanwhile; past LIMIT, still running, it is sent SIGKILL and waited for at most AFTER_KILL s
+    more: no wait here is unbounded, and its pipes are never read to their end (the caller closes them, each on its
+    own). Returns (out, err, hung, held, unended): what it wrote by then; HUNG, LIMIT where it did not end within it;
+    HELD (HELD_WHY) where it ended but its pipes were still held at LIMIT, by something it started; UNENDED, naming WHO,
+    where its SIGKILL was refused, or it was not seen to end within AFTER_KILL s of it. B3's runner's bounds (b3_reap,
+    GPT's fiftieth review, F2), shared with the recording hook's probe (its seventy-third review, F3)."""
+    hung = held = unended = None
+    try:
+        out, err = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired as e:
+        out, err = e.stdout or b"", e.stderr or b""
+        if proc.poll() is None:
+            hung = limit
+            try:
+                proc.kill()  # this runner's own direct child
+            except OSError as refused:
+                unended = (f"{who} did not end within {hung} s, and its SIGKILL was refused "
+                           f"({refused!r}): it and what it held may run on")
+            else:
+                try:
+                    proc.wait(timeout=after_kill)
+                except subprocess.TimeoutExpired:
+                    unended = (f"{who} did not end within {hung} s, nor within {after_kill} s of its "
+                               "SIGKILL: it and what it held may run on")
+        else:
+            held = held_why
+    return out, err, hung, held, unended
+
+
+def ready_line(stream, seconds: float, who: str) -> bytes:
+    """The first line STREAM (a pipe from this runner's own child) gives, read with a deadline of SECONDS: never a
+    blocking read. Where none comes within it, or the pipe ends first, an AssertionError naming WHO. B4's read of its
+    launcher's marker (GPT's sixth review of #179), shared with the hook's lock-owner test (its seventy-third review,
+    F3: that test read its owner's first line with no bound)."""
+    import select
+    out = stream.fileno()
+    os.set_blocking(out, False)
+    ready = select.poll()
+    ready.register(out, select.POLLIN)
+    line, deadline = b"", time.monotonic() + seconds
+    while b"\n" not in line:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise AssertionError(f"{who} did not say ready within {seconds} s: {line!r}")
+        if ready.poll(left * 1000):
+            chunk = os.read(out, 64)
+            if not chunk:
+                raise AssertionError(f"{who} ended before it said ready: {line!r}")
+            line += chunk
+    return line.split(b"\n")[0]
+
+
+# The recording hook's probe: its bound, and its bound after a SIGKILL (end_bounded); and the lock-owner test's bound
+# for its owner's first line (ready_line). This file's tests of those bounds make them short
+HOOK_PROBE_BOUNDS = (60.0, 10.0)
+LOCK_OWNER_READY = 30.0
+
+
 def install_recording_hook(python: str, hook: dict) -> None:
     """The recording hook installed for PYTHON into HOOK: {"variable": ..., "value": ...} to add to the environment of a
     process to record (with HOLDSHORT_RECORD naming its script), and its files and lock ("pth", "hook", "lock_path",
@@ -1917,13 +1977,22 @@ def install_recording_hook(python: str, hook: dict) -> None:
         env = dict(os.environ, HOLDSHORT_RECORD=json.dumps({os.path.realpath(probe): {"calls": log}}),
                    **{variable: files["hook"]})
         launched = [*LAUNCH_ROLES["keeper"], probe]
-        proc = subprocess.Popen([python, *launched], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        try:
-            _, err = proc.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()  # this run's own unreaped child
-            proc.communicate()
-            raise
+        proc = subprocess.Popen([python, *launched], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        try:  # bounded, and its pipes closed without waiting for their end (GPT's seventy-third review, F3: a
+            # descendant holding them made the wait after the kill unbounded)
+            _, err, hung, held, unended = end_bounded(
+                proc, *HOOK_PROBE_BOUNDS, "the hook's probe",
+                "the hook's probe's pipes were still held once it ended: something it started runs on")
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if hung or held or unended:
+            raise AssertionError(f"the probe of the recording hook in {python} did not end as it must: "
+                                 f"{unended or held or f'it did not end within {hung} s'}")
+        err = err.decode(errors="replace")
         lines = Path(log).read_text().splitlines() if os.path.exists(log) else []
     finally:
         shutil.rmtree(where)
@@ -6588,26 +6657,9 @@ class GroupIdReuse(unittest.TestCase):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,), env=env)
             finally:
                 os.close(report_w)
-            hung = held = unended = None
-            try:
-                out, err = reaper.communicate(timeout=limit + 30)
-            except subprocess.TimeoutExpired as e:
-                out, err = e.stdout or b"", e.stderr or b""
-                if reaper.poll() is None:
-                    hung = limit + 30
-                    try:
-                        reaper.kill()  # this runner's own direct child
-                    except OSError as refused:
-                        unended = (f"B3's reaper did not end within {hung} s, and its SIGKILL was refused "
-                                   f"({refused!r}): it and what it held may run on")
-                    else:
-                        try:
-                            reaper.wait(timeout=after_kill)
-                        except subprocess.TimeoutExpired:
-                            unended = (f"B3's reaper did not end within {hung} s, nor within {after_kill} s of its "
-                                       "SIGKILL: it and what it held may run on")
-                else:
-                    held = "case()'s pipes were still held once B3's reaper ended: something the case left runs on"
+            out, err, hung, held, unended = end_bounded(
+                reaper, limit + 30, after_kill, "B3's reaper",
+                "case()'s pipes were still held once B3's reaper ended: something the case left runs on")
             raw = self.b3_drain(report_r)
             text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
             return self.b3_reaper_report(raw, reaper.returncode, hung, held, unended), text(out) + text(err)
@@ -7854,9 +7906,9 @@ class GroupIdReuse(unittest.TestCase):
                           "print(json.dumps(m.remove_left_hooks(sys.argv[3])))\n")
         args = [str(ROOT / "tools"), str(Path(__file__).resolve()), str(site_dir)]
         owner = subprocess.Popen([sys.executable, "-c", owner_code, *args], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, text=True)
-        try:
-            files = json.loads(owner.stdout.readline())
+                                 stdout=subprocess.PIPE)
+        try:  # its first line read with a deadline (GPT's seventy-third review, F3: a readline with no bound)
+            files = json.loads(ready_line(owner.stdout, LOCK_OWNER_READY, "the hook's owner"))
             self.assertEqual(sorted(files), ["hook", "lock", "pth"], files)
 
             def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
@@ -7882,15 +7934,105 @@ class GroupIdReuse(unittest.TestCase):
             if not _shutil.which("unshare"):
                 with self.subTest(sweeper="in a PID namespace of its own"):
                     self.no_pid_namespace("unshare is missing")
-        finally:
-            owner.kill()  # this test's own unreaped child
-            owner.wait(timeout=30)
-            owner.stdin.close()
-            owner.stdout.close()
+        finally:  # this test's own unreaped child: SIGKILL, a bounded wait, and its pipes closed, each on its own
+            try:
+                if owner.poll() is None:
+                    owner.kill()
+                owner.wait(timeout=30)
+            finally:
+                for pipe in (owner.stdin, owner.stdout):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         with self.subTest(sweeper="once the owner has ended"):
             removed, failed = sweep("as it is")
             self.assertEqual((removed, failed), ([os.path.basename(files["lock"])], {}))
             self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), "a sweep removed what it did not own")
+
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_the_hook_probe_and_the_hook_owner_are_waited_for_only_within_their_bounds(self):
+        """GPT's seventy-third review, F3: two waits added with the lock-owned hook defeated their bounds. The hook's
+        probe, past its bound, was killed and then waited for with no bound until its pipes ended, which a descendant
+        holding them could put off indefinitely; and the lock-owner test read its owner's first line with no bound.
+        Both now use the bounds this file already has: the probe is ended within HOOK_PROBE_BOUNDS by B3's runner's
+        end_bounded (its pipes closed, never read to their end), and the owner's line is read with a deadline, as B4b
+        reads its launcher's (ready_line). Here, with those bounds made short, each must end within them, failing: the
+        probe of a hook (RECORD_HOOK stood in for, in an interpreter of this test's own) whose run leaves a descendant
+        holding the probe's pipes, once where the probe then ends and once where it hangs; and the lock-owner test,
+        run here, whose owner (stood in for) never says it is ready. Each descendant and stand-in ends once released,
+        or after 60 s."""
+        import threading
+        from unittest import mock
+        where = self.dir / "bounds"
+        made_venv = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
+                                   capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
+        python = str(where / "venv" / "bin" / "python")
+        release = where / "release"
+        holder = ("import os, subprocess, sys\n"  # a descendant that holds the probe's stdout and stderr (inherited)
+                  "subprocess.Popen([sys.executable, '-c', 'import os, sys, time\\n"
+                  "until = time.monotonic() + 60\\n"
+                  "while not os.path.exists(sys.argv[1]) and time.monotonic() < until:\\n"
+                  "    time.sleep(0.05)\\n', RELEASE])\n")
+        record = ("import json\n"  # the probe's own record, as the recorder writes it: the probe is otherwise sound
+                  "for _e in json.loads(os.environ.get('HOLDSHORT_RECORD') or '{}').values():\n"
+                  "    open(_e['calls'], 'a').write(json.dumps({'argv': [sys.executable, *sys.orig_argv[1:]],\n"
+                  "                                            'pid': os.getpid(), 'sitecustomize': None}) + '\\n')\n")
+        bounds = (2.0, 2.0)
+        rows = {"the probe ends; a descendant holds its pipes": (holder + record, "still held once it ended"),
+                "the probe hangs; a descendant holds its pipes": (holder + "import time\ntime.sleep(60)\n",
+                                                                  "it did not end within 2.0 s")}
+        for row, (stand_in, said) in rows.items():
+            with self.subTest(row=row):
+                release.unlink(missing_ok=True)
+                hook: dict = {}
+                done: list = []
+
+                def install(hook=hook, done=done):
+                    try:
+                        install_recording_hook(python, hook)
+                        done.append("it passed")
+                    except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as e:
+                        done.append(repr(e))
+                patches = {"RECORD_HOOK": stand_in.replace("RELEASE", repr(str(release))), "HOOK_PROBE_BOUNDS": bounds}
+                with mock.patch.dict(globals(), patches):
+                    worker = threading.Thread(target=install, daemon=True)
+                    started = time.monotonic()
+                    worker.start()
+                    worker.join(sum(bounds) + 10)
+                took = time.monotonic() - started
+                release.touch()  # the descendant ends now
+                worker.join(120)  # only where the wait outlived its bounds: then this row fails, below
+                remove_recording_hook(hook)
+                self.assertLess(took, sum(bounds) + 10, f"the probe was waited for past its bounds: {done}")
+                self.assertEqual(len(done), 1, done)
+                self.assertIn(said, done[0], done)
+        with self.subTest(row="the hook's owner never says it is ready"):
+            real_popen, silent = subprocess.Popen, []
+
+            def popen(argv, *args, **kwargs):  # the owner stood in for: it never prints its line
+                if isinstance(argv, list) and len(argv) > 2 and "claim_hook" in str(argv[2]):
+                    silent.append(real_popen([sys.executable, "-c", "import time; time.sleep(60)"], *args, **kwargs))
+                    return silent[-1]
+                return real_popen(argv, *args, **kwargs)
+            result, done = unittest.TestResult(), []
+            test = GroupIdReuse("test_a_recording_hook_is_removed_only_once_its_owner_has_ended")
+            with mock.patch.object(subprocess, "Popen", popen), mock.patch.dict(globals(), {"LOCK_OWNER_READY": 2.0}):
+                worker = threading.Thread(target=lambda: done.append(test.run(result)), daemon=True)
+                started = time.monotonic()
+                worker.start()
+                worker.join(2.0 + 40)
+            took = time.monotonic() - started
+            for proc in silent:  # this test's own children, ended whatever the run did
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=30)
+            worker.join(120)
+            self.assertLess(took, 2.0 + 40, "the owner's first line was waited for past its bound")
+            self.assertEqual((len(silent), len(result.failures), len(result.errors), len(result.skipped)), (1, 1, 0, 0),
+                             (result.failures, result.errors))
+            self.assertIn("the hook's owner did not say ready within 2.0 s", result.failures[0][1])
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_recording_hook_starts_after_the_whole_startup(self):
@@ -8463,21 +8605,8 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
             cleanup.callback(launcher.wait, timeout=30)
             cleanup.callback(end_launcher, launcher)
             lifeline.launched()
-            out = launcher.stdout.fileno()  # the marker, read with a deadline: never a blocking read
-            os.set_blocking(out, False)
-            ready = select.poll()
-            ready.register(out, select.POLLIN)
-            line, deadline = b"", time.monotonic() + 30
-            while b"\n" not in line:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    self.fail(f"the namespace's pid 1 did not say ready within 30 s: {line!r}")
-                if ready.poll(left * 1000):
-                    chunk = os.read(out, 64)
-                    if not chunk:
-                        self.fail(f"the namespace's pid 1 ended before it said ready: {line!r}")
-                    line += chunk
-            self.assertEqual(line.split(b"\n")[0], b"ready")
+            # the marker, read with a deadline: never a blocking read
+            self.assertEqual(ready_line(launcher.stdout, 30, "the namespace's pid 1"), b"ready")
 
             def child_of(parent: int, parent_fd: int | None) -> int:
                 """A pidfd for the one child of `parent`, shown to be its child while `parent` is unreaped: the scan
