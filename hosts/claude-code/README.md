@@ -1849,7 +1849,9 @@ writes the policy.
 - It proposes a **`headroom-tested` raise** when an accepted outcome (the latest per dispatch) completed more tokens
   than its profile's current value:
   `PROPOSAL profiles.<id>.headroom-tested: <current> -> <tokens rounded up to the next thousand> (accepted outcome <task> completed <tokens> tokens); not applied — the lead ratifies by editing host-policy.json`.
-  One proposal per profile, from its largest accepted run; unknown tokens propose nothing. It never moves a route:
+  One proposal per profile, from its largest accepted run; unknown tokens propose nothing. The rounded value is at most
+  2^53 - 1, the largest count a double holds exactly: a run of 2^53 - 1 tokens proposes 9007199254740991, not
+  9007199254741000, which `decide` would read as no tested headroom once ratified. It never moves a route:
   `decide` routes by `headroom-tested` as it stands. (The first sr-policy-3 decision was blocked on a stale
   headroom that nothing proposed: `cc-opus-high` had completed 770527 tokens at 514000.) The proposals are written
   under `headroom-proposals` in `qualification-stats.json`.

@@ -2433,7 +2433,11 @@ function learn(policy, records, catMap, reference = () => null) {
 // headroom-tested is the largest completed run, rounded up to the next thousand, never lowered: an accepted outcome
 // (one per dispatch, the latest) whose recorded tokens exceed the profile's current value proposes the raise to them,
 // rounded up. Unknown tokens (null) and other outcome values propose nothing. One proposal per profile, from its largest
-// accepted run; never applied (deliverable F of sr-policy-3: the stale cc-opus-high headroom blocked its seq-1 decision)
+// accepted run; never applied (deliverable F of sr-policy-3: the stale cc-opus-high headroom blocked its seq-1 decision).
+// The rounded value is at most 2^53 - 1 (GPT review of #193, round 45: R45-2): a run of 2^53 - 1 tokens rounded up to
+// 9007199254741000, which Gate 2 reads as no tested headroom, so ratifying the proposal blocked the profile. The run's
+// tokens are a count, at most 2^53 - 1, so the capped value still covers them
+const headroomTarget = (tokens) => Math.min(Math.ceil(tokens / 1000) * 1000, Number.MAX_SAFE_INTEGER);
 function headroomProposals(policy, records) {
   const best = new Map();
   for (const r of latestOutcomes(records)) {
@@ -2441,7 +2445,7 @@ function headroomProposals(policy, records) {
     const pr = policy.profiles.find((p) => p.id === tupleId(r.profile));
     if (!pr || !isInt(pr['headroom-tested']) || !(r.tokens > pr['headroom-tested'])) continue;
     const prev = best.get(pr.id);
-    if (!prev || r.tokens > prev.tokens) best.set(pr.id, { profile: pr.id, from: pr['headroom-tested'], to: Math.ceil(r.tokens / 1000) * 1000, tokens: r.tokens, task: r['task-id'] });
+    if (!prev || r.tokens > prev.tokens) best.set(pr.id, { profile: pr.id, from: pr['headroom-tested'], to: headroomTarget(r.tokens), tokens: r.tokens, task: r['task-id'] });
   }
   return [...best.values()].sort((a, b) => (a.profile < b.profile ? -1 : 1));
 }

@@ -11636,3 +11636,33 @@ test('GPT review of #193, round 45 (R45-1): the tokens dispatched and not in the
     `${MAX - 2} + 2: dispatch exit 3 route.mjs: usage check refused ${OPUS.id} (decision seq 1, usage-tokens TOKENS): usage tokens to project, TOKENS with ${MAX} dispatched and not in the reading, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`
   ].map((x) => x.replaceAll('TOKENS', String(tokens))));
 });
+
+// GPT review of #193, round 45 (R45-2): rate proposed raising headroom-tested to the largest accepted run rounded up to
+// the next thousand, unchecked: a run of 2^53 - 1 tokens proposed 9007199254741000, past 2^53 - 1, and a policy that
+// ratified it read the profile's context headroom as untested, so Gate 2 blocked every task on it. A proposal is now at
+// most 2^53 - 1, which a run's tokens never pass, so the ratified headroom still covers the run. A run whose rounding
+// stays within 2^53 - 1 is proposed as before
+test('GPT review of #193, round 45 (R45-2): a headroom proposal is at most 2^53 - 1, so ratifying it never leaves the profile untested', () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+  const read = [];
+  for (const tokens of [MAX, MAX - 990, MAX - 991]) {
+    const trace = tmp();
+    const d = run(req({ taskId: 'r452' }), { traceDir: trace });
+    dispatch('r452', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    recordOutcome(withTokens({ 'task-id': 'r452', outcome: 'accepted', 'original-brief-fingerprint': d.briefFingerprint }, tokens), { traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    const r = rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    assert.equal(r.headroomProposals.length, 1, String(tokens));
+    const [h] = r.headroomProposals;
+    const line = r.text.split('\n').filter((l) => l.startsWith('PROPOSAL profiles.'));
+    const ratified = policyWith((p) => { p.profiles.find((x) => x.id === 'cc-opus-high')['headroom-tested'] = h.to; });
+    const next = run(req({ taskId: 'r452-next', candidates: ['cc-opus-high'] }), { traceDir: tmp(), policyPath: ratified }).decision;
+    const chosen = next.route === 'blocked' ? `blocked (${next.candidates['cc-opus-high'].reason})` : `${next.route} to ${next.profile}`;
+    read.push(`${tokens}: ${line.join(' | ')}; to is a safe integer: ${Number.isSafeInteger(h.to)}; ratified, the next decision on cc-opus-high: ${chosen}`);
+  }
+  const suffix = (tokens, to) => `PROPOSAL profiles.cc-opus-high.headroom-tested: 514000 -> ${to} (accepted outcome r452 completed ${tokens} tokens); ${HEADROOM_SUFFIX}; to is a safe integer: true; ratified, the next decision on cc-opus-high: delegate to cc-opus-high`;
+  assert.deepEqual(read, [
+    `9007199254740991: ${suffix(9007199254740991, 9007199254740991)}`,
+    `9007199254740001: ${suffix(9007199254740001, 9007199254740991)}`,
+    `9007199254740000: ${suffix(9007199254740000, 9007199254740000)}`
+  ]);
+});
