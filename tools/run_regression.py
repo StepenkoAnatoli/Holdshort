@@ -230,13 +230,25 @@ LOCAL_STATE_ARGS = {
 }
 
 
+# Git for Windows prints every path as UTF-8 (it converts each to UTF-16 to use it)
+GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
+
+
 def _git_path(cwd: Path, *args: str) -> Path | None:
     """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there.
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
     output is read as bytes, and only git's own line ending comes off: a path may end in
-    spaces, a newline or a carriage return, which text mode would turn into a newline."""
+    spaces, a newline or a carriage return, which text mode would turn into a newline.
+
+    With Git for Windows the bytes are read as strict UTF-8, as git prints them, and a path
+    that is no UTF-8 is None (GPT review of af27f30, R35-F2): os.fsdecode() follows Python's
+    file system encoding, which PYTHONLEGACYWINDOWSFSENCODING makes the ANSI code page's with
+    `replace`. With code page 1252 the git directories `<x>/\u00ca` and `<x>/\u00da` were read
+    as `<x>/\u00c3\u0160` and `<x>/\u00c3\u0161`, which Windows' paths take for one, so an
+    unrelated checkout was taken for one of the gate's repository; and a checkout whose path is
+    not ASCII was refused."""
     try:
         done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
                               capture_output=True, env=check_env(), timeout=60)
@@ -245,7 +257,14 @@ def _git_path(cwd: Path, *args: str) -> Path | None:
     out = done.stdout[:-1] if done.stdout.endswith(b"\n") else done.stdout
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
-    return Path(os.fsdecode(out)).resolve() if done.returncode == 0 and out else None
+    if done.returncode != 0 or not out:
+        return None
+    if not GIT_NAMES_ARE_UTF8:
+        return Path(os.fsdecode(out)).resolve()
+    try:
+        return Path(out.decode("utf-8")).resolve()
+    except UnicodeDecodeError:
+        return None
 
 
 def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:

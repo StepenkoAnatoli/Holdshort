@@ -52,7 +52,9 @@ Pins:
     before any check runs (an unrelated directory holds no state, so both copies would pass),
     and the real checkers, given the added arguments, fail on bad state in the named checkout.
     A checkout's path is read from git whole: on POSIX, one that ends in spaces, a newline or
-    a carriage return is accepted, linked worktrees of it included;
+    a carriage return is accepted, linked worktrees of it included; with Git for Windows it is
+    read as UTF-8, as git prints it, whatever Python's file system encoding is (GPT review of
+    af27f30, R35-F2);
   * the checks that audit the user's machine through a home directory (credential_hygiene,
     app_db_secrets) run twice with --local-state-root, in place of their plain run, both in the
     gate's checkout with the gate's environment: on the committed tree (--committed-tree, the
@@ -97,7 +99,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePath
 from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
@@ -545,6 +547,81 @@ class LocalState(unittest.TestCase):
                     with self.assertRaises(ValueError) as caught:
                         gate.local_state_root(str(value), main)
                     self.assertIn(gate.LOCAL_STATE_OPTION, str(caught.exception))
+
+    def test_git_s_paths_are_read_as_git_for_windows_prints_them_whatever_python_s_encoding(self):
+        """GPT review of af27f30, R35-F2: with Git for Windows the gate read the paths git prints with
+        os.fsdecode(), which follows Python's file system encoding: PYTHONLEGACYWINDOWSFSENCODING makes
+        it the ANSI code page's, with `replace`. Read so, the git directories `<x>/\u00ca/repo.git` and
+        `<x>/\u00da/repo.git` of two unrelated repositories are `<x>/\u00c3\u0160/repo.git` and
+        `<x>/\u00c3\u0161/repo.git`, one path to Windows' pathlib, which compares paths case folded, so
+        the gate took the other repository's checkout for one of its own; and a checkout of its own
+        whose path is not ASCII (`caf\u00e9`) was refused, its top read as `caf\u00c3\u00a9`. Python's
+        encoding is put in at the gate's `os` (fsdecode() code page 1252's, with `replace`), Windows'
+        comparison, off Windows, at its Path (case folded as PureWindowsPath folds it), and the gate is
+        told git's paths are Git for Windows' (GIT_NAMES_ARE_UTF8); the same calls with Python's own
+        decoding refuse the other checkout and accept the own one, so the decoding is what decides. Off
+        Windows, where a name may be no UTF-8, such a path is None with the flag and read without it."""
+        real_os = gate.os
+
+        class Legacy:
+            """os, with fsdecode() code page 1252's with `replace` for bytes, as PYTHONLEGACYWINDOWSFSENCODING
+            makes it on a Western European Windows; everything else the real one."""
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            @staticmethod
+            def fsdecode(value):
+                return value.decode("cp1252", "replace") if isinstance(value, bytes) else real_os.fspath(value)
+
+        class Caseless(type(Path())):
+            """Path, compared as Windows' pathlib compares paths: case folded (str.lower())."""
+            def __eq__(self, other):
+                return isinstance(other, PurePath) and str(self).lower() == str(other).lower()
+
+            def __hash__(self):
+                return hash(str(self).lower())
+
+        legacy, windows_path = Legacy(), Path if sys.platform == "win32" else Caseless
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            mine, theirs = tmp / "mine", tmp / "theirs"
+            for checkout, held in ((mine, "\u00ca"), (theirs, "\u00da")):
+                (tmp / held).mkdir()
+                _git("init", "-q", f"--separate-git-dir={tmp / held / 'repo.git'}", str(checkout), cwd=tmp)
+                _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=checkout)
+            own, linked = tmp / "caf\u00e9" / "checkout", tmp / "linked"
+            own.parent.mkdir()
+            _git("init", "-q", str(own), cwd=tmp)
+            _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=own)
+            _git("worktree", "add", "-q", "--detach", str(linked), cwd=own)
+            read = [windows_path(legacy.fsdecode(str(tmp / held / "repo.git").encode("utf-8")))
+                    for held in ("\u00ca", "\u00da")]
+            self.assertNotEqual(str(read[0]), str(read[1]))
+            self.assertEqual(read[0], read[1], "precondition: the two git directories are read as one")
+            misread = Path(legacy.fsdecode(str(own).encode("utf-8")))
+            self.assertFalse(os.path.lexists(misread.parent), "precondition: the top misread is nowhere")
+            # control: Python's own decoding
+            with self.assertRaises(ValueError):
+                gate.local_state_root(str(theirs), mine)
+            self.assertEqual(gate.local_state_root(str(own), linked), own)
+            with mock.patch.object(gate, "GIT_NAMES_ARE_UTF8", True, create=True), \
+                    mock.patch.object(gate, "os", legacy):
+                with mock.patch.object(gate, "Path", windows_path):
+                    with self.assertRaises(ValueError) as caught:
+                        gate.local_state_root(str(theirs), mine)
+                    self.assertIn("is not a checkout of the repository", str(caught.exception))
+                self.assertEqual(gate.local_state_root(str(own), linked), own)
+            if sys.platform != "win32":
+                odd = Path(os.fsdecode(os.fsencode(tmp) + b"/odd\xe9"))
+                try:
+                    odd.mkdir()
+                except OSError:  # macOS's APFS refuses a name that is no UTF-8
+                    return
+                _git("init", "-q", str(odd), cwd=tmp)
+                self.assertEqual(gate._git_path(odd, "--show-toplevel"), odd)
+                with mock.patch.object(gate, "GIT_NAMES_ARE_UTF8", True, create=True):
+                    self.assertIsNone(gate._git_path(odd, "--show-toplevel"))
 
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run
