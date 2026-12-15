@@ -3702,5 +3702,89 @@ class CredentialHygiene(unittest.TestCase):
             self.assertEqual(own.returncode, 1, own.stdout + own.stderr)  # the run on the checkout follows it
             self.assertIn("stale-plaintext-credential", own.stdout)
 
+    # C65 ------------------------------------------------------------------
+    def test_c65_a_remote_url_below_an_includeif_fails_closed_where_hasconfig_is_read(self):
+        """Break test of 43b032e, H1: git (2.36 and later), meeting a key under an includeIf
+        hasconfig:remote.*.url: condition, reads its whole configuration again for its remote URLs and dies on a
+        remote.<name>.url in any file an includeIf includes there, directly or not ("remote URLs cannot be
+        configured in file directly or indirectly included by includeIf.hasconfig:remote.*.url"), whether that
+        include's condition is hasconfig or another that holds. committed_git_config() read each file alone
+        (--no-includes) and passed it clean: the commit's .gitconfig and its include, and the shape a gate meets,
+        the checkout's own .git/config (not in the commit) including ../team-c65.cfg, which the commit adds with a
+        remote URL while the working tree has none. Each fails closed now, as does the commit's hasconfig key that
+        makes git refuse a remote URL the checkout's unchanged config already had below a gitdir include. Git is
+        the oracle where it knows hasconfig (2.36 and later); an older git ignores the condition and runs, and the
+        check is the stricter there, as for every condition. Controls, which git reads: a plain include, a gitdir
+        include with no hasconfig key read, remote.url with no name, a pushurl, and a remote's other key."""
+        version = subprocess.run(["git", "version"], capture_output=True, text=True, timeout=60).stdout
+        numbers = re.match(r"git version (\d+)\.(\d+)", version)
+        knows = numbers is not None and (int(numbers.group(1)), int(numbers.group(2))) >= (2, 36)
+        cond = '[includeIf "hasconfig:remote.*.url:https://h.invalid/**"]\n\tpath = {}\n'
+        here = '[includeIf "gitdir:@CHECKOUT@/"]\n\tpath = {}\n'        # holds: the checkout's own .git
+        elsewhere = cond.format("none-c65.cfg")                             # no such file: git reads nothing
+        url = '[remote "r"]\n\turl = https://other.invalid/c65\n'
+        cases = (
+            # (case, the commit's files (a name under .git/ is the checkout's own, not the commit's), the checkout's
+            # .git/config addition, refused)
+            ("the commit's .gitconfig includes it", {".gitconfig": cond.format("inc-c65.cfg"), "inc-c65.cfg": url},
+             "", True),
+            ("included through a plain include below it",
+             {".gitconfig": cond.format("inc-c65.cfg"), "inc-c65.cfg": "[include]\n\tpath = inc2-c65.cfg\n",
+              "inc2-c65.cfg": '[remote "a.b"]\n\turl\n'}, "", True),
+            ("the checkout's .git/config includes the commit's file", {"team-c65.cfg": url},
+             cond.format("../team-c65.cfg"), True),
+            ("a gitdir include, with a hasconfig include elsewhere",
+             {".gitconfig": here.format("inc-c65.cfg") + elsewhere, "inc-c65.cfg": url}, "", True),
+            ("a gitdir include, with a hasconfig key that is no include",
+             {".gitconfig": here.format("inc-c65.cfg") + '[includeIf "hasconfig:remote.*.url:x"]\n\tnote = c65\n',
+              "inc-c65.cfg": url}, "", True),
+            ("the commit's hasconfig include, the checkout's unchanged remote URL below a gitdir include",
+             {".gitconfig": elsewhere, ".git/url-c65.cfg": url}, here.format("url-c65.cfg"), True),
+            ("control: a plain include", {".gitconfig": "[include]\n\tpath = inc-c65.cfg\n" + elsewhere,
+                                          "inc-c65.cfg": url}, "", False),
+            ("control: a gitdir include, no hasconfig key read",
+             {".gitconfig": here.format("inc-c65.cfg"), "inc-c65.cfg": url}, "", False),
+            ("control: remote.url with no name",
+             {".gitconfig": cond.format("inc-c65.cfg"), "inc-c65.cfg": "[remote]\n\turl = https://x.invalid/c65\n"},
+             "", False),
+            ("control: a pushurl", {".gitconfig": cond.format("inc-c65.cfg"),
+                                    "inc-c65.cfg": url.replace("url =", "pushurl =")}, "", False),
+            ("control: a remote's other key", {"team-c65.cfg": '[remote "r"]\n\tfetch = +refs/*:refs/*\n'},
+             cond.format("../team-c65.cfg"), False),
+        )
+        for case, files, local, refused in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = self._link_case(tmp)
+                own = {name: text for name, text in files.items() if name.startswith(".git/")}
+                files = {name: text for name, text in files.items() if name not in own}
+                with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write(local.replace("@CHECKOUT@", checkout.as_posix()))
+                for name, text in own.items():
+                    (checkout / name).write_text(text, encoding="utf-8")
+                for name, text in files.items():
+                    (tree / name).write_text(text.replace("@CHECKOUT@", checkout.as_posix()), encoding="utf-8")
+                git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
+                before = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                        env=git_home)
+                self.assertEqual(before.returncode, 0, f"precondition: git runs without the commit ({before.stderr!r})")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                for name in files:                  # the commit in the checkout: what git does with it
+                    (checkout / name).write_bytes((tree / name).read_bytes())
+                after = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                       env=git_home)
+                if refused:
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn("where an includeIf includes it, and", said)
+                    self.assertIn("has an includeIf hasconfig:remote.*.url: key", said)
+                    self.assertNotIn("other.invalid", said)          # a key is named, never its value
+                    if knows:
+                        self.assertEqual(after.returncode, 128, f"git refuses it ({after.stderr!r})")
+                        self.assertIn(b"remote URLs cannot be configured", after.stderr)
+                else:
+                    self.assertEqual(after.returncode, 0, f"git reads it ({after.stderr!r})")
+                    self.assertEqual(done, 0, said)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

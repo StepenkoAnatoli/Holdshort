@@ -102,7 +102,8 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     their include.path and includeIf.*.path entries name, followed as git follows them, is
     looked up the same way: one the commit changes, or that one the commit changes includes,
     fails closed where git would refuse it (not a file, not parseable, includes nested too
-    deep). Stricter than the stash-based hook: every includeIf condition is taken as met, and a
+    deep, a remote URL below an includeIf where an includeIf hasconfig:remote.*.url: is read).
+    Stricter than the stash-based hook: every includeIf condition is taken as met, and a
     location the commit leads outside what it holds (a directory the working tree has as
     something else), where the working tree does not lead, fails closed
     (user_checkout.elsewhere()): what is there cannot be judged as the commit's.
@@ -1233,7 +1234,9 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     met), each looked up as the stash-based hook's checkout held it (user_checkout.locate()). A file the commit
     changes (user_checkout.changes()), or that a file the commit changes includes, fails closed where git would
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
-    a lookup error, includes nested deeper than git follows. A %(prefix)/ or ~user/ include whose expansion cannot
+    a lookup error, includes nested deeper than git follows, a remote.<name>.url in a file an includeIf includes
+    (directly or not) where any file read has an includeIf hasconfig:remote.*.url: key, one of the two the commit's
+    (over every reading, as every condition is taken as met). A %(prefix)/ or ~user/ include whose expansion cannot
     be asked of git (git_expanded()), and on Windows an include path that is no UTF-8, fail closed in any file,
     changed or not; a ~user/ include git would not expand is skipped in a file the commit does not change that git
     may leave unread (an includeIf on the way to it, its own entry's or one that includes the file, or a file this
@@ -1244,18 +1247,28 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The rest is
     the machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
-    done: set[tuple[str, str | None, bool, int, bool]] = set()
+    done: set[tuple[str, str | None, bool, int, bool, bool]] = set()
 
-    def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool, unread_maybe: bool) -> None:
+    # git (2.36 and later), meeting a key under an includeIf hasconfig:remote.*.url: condition, reads the whole
+    # configuration again for its remote URLs, every hasconfig condition taken as met and the others as they hold,
+    # and dies on a remote.<name>.url in any file an includeIf includes there, directly or not (config.c
+    # include_by_remote_url(), forbid_remote_url()): (where, judged) of each file with such a key, and (where, key,
+    # judged) of each remote URL below an includeIf
+    remote_ifs: list[tuple[str, bool]] = []
+    urls_below_if: list[tuple[str, str, bool]] = []
+
+    def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool, unread_maybe: bool,
+              below_if: bool = False) -> None:
         # the name as git reads it, the lookup's and the visit's identity: a trailing slash or a last `.` requires a
         # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown.
         # `unread_maybe`: git may leave this file unread, an includeIf lying on the way to it, or the file one this
-        # check reads where its own git, which ran, does not (another of readings())
+        # check reads where its own git, which ran, does not (another of readings()). `below_if`: an includeIf lies
+        # on the way to it
         raw = user_checkout.raw_path(name, checkout)
         where = Path(raw)
-        if (raw, home, via is not None, depth, unread_maybe) in done:
+        if (raw, home, via is not None, depth, unread_maybe, below_if) in done:
             return
-        done.add((raw, home, via is not None, depth, unread_maybe))
+        done.add((raw, home, via is not None, depth, unread_maybe, below_if))
         loc = user_checkout.locate(raw, checkout, tree)
         judged = via is not None or user_checkout.changes(raw, loc, checkout)
         label = user_checkout.shown(where, checkout)
@@ -1302,6 +1315,11 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
             # (git_path()), so a byte that is no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check
             # there with a traceback.
             key, newline, raw_value = entry.partition(b"\n")
+            # this check read each file alone and passed a remote URL there clean (break test of 43b032e, H1)
+            if key.startswith(b"includeif.hasconfig:remote.*.url:"):
+                remote_ifs.append((label, judged))
+            if below_if and key.startswith(b"remote.") and key.endswith(b".url") and len(key) > len(b"remote.url"):
+                urls_below_if.append((label, decode(key), judged))
             if_key = key.startswith(b"includeif.") and key.endswith(b".path")
             if not (key == b"include.path" or if_key):
                 continue
@@ -1351,7 +1369,8 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 if judged:
                     raise FailClosed(f"{label} includes {value!r}, which git cannot expand")
                 continue
-            visit(target, home, depth + 1, label.rstrip(",") if judged else None, False, unread_maybe or if_key)
+            visit(target, home, depth + 1, label.rstrip(",") if judged else None, False, unread_maybe or if_key,
+                  below_if or if_key)
 
     repository = repository_config_files(checkout, git_env())
     # the files this check's own git, which has just run in the checkout, reads (git_env(), as the first of
@@ -1375,6 +1394,13 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
             visit(name, home, 0, None, name != system, name not in own_files)
         for name in repository:
             visit(name, home, 0, None, False, False)
+    judged_ifs = [where for where, judged in remote_ifs if judged]
+    judged_urls = [(where, key) for where, key, judged in urls_below_if if judged]
+    if remote_ifs and urls_below_if and (judged_ifs or judged_urls):
+        where, key = judged_urls[0] if judged_urls else urls_below_if[0][:2]
+        raise FailClosed(f"{where} sets {key}, where an includeIf includes it, and "
+                         f"{judged_ifs[0] if judged_ifs else remote_ifs[0][0]} has an includeIf "
+                         "hasconfig:remote.*.url: key: git then refuses a remote URL there and does not run")
     return read
 
 
