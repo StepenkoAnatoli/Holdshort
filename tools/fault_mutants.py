@@ -5303,7 +5303,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     for a command after "--" (the keeper's), the same for that command's script. Real paths: the matcher never
     resolves a name in its own directory. The names each program and script is reached by (routes, script_routes)
     are walked as the kernel walks them, through the working directory as given (cwd=, a link in it included), not
-    its real path (GPT on 7f43e1a, F2)."""
+    its real path (GPT on 7f43e1a, F2); a bare name's, every PATH candidate's up to the one found, or all of them
+    when none is (GPT on 9449a74, F2)."""
     import shutil
     given_cwd = os.fsdecode(cwd) if cwd is not None else None
     where = os.path.realpath(given_cwd if given_cwd is not None else os.getcwd())
@@ -5339,7 +5340,13 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             search = f"a PATH entry that is not absolute ({relative[0]!r})"
             return None
         found = shutil.which(name, path=os.pathsep.join(entries))
-        through(_walk(found), routes, route_ids)
+        for entry in entries:  # every candidate the lookup tries, in order, up to the one it finds (all of them when
+            candidate = os.path.join(entry, name)  # it finds none): an earlier one's absence, or its not being an
+            through(_walk(candidate), routes, route_ids)  # executable file, is what made the found one win, and the
+            if found is not None and candidate == found:  # absence of all of them is an absence (GPT on 9449a74, F2)
+                break
+        else:
+            through(_walk(found), routes, route_ids)
         return os.path.realpath(found) if found else None
     program = resolve(executable if executable is not None else (argv[0] if argv else None))
     named = resolve(argv[0] if argv else None)  # the program the command itself names, resolved the same way (F4)

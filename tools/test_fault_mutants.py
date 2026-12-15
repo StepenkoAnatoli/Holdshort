@@ -6866,6 +6866,56 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r45_f2_every_path_candidate_the_lookup_tries_is_a_dependency_of_its_launch(self):
+        """GPT on 9449a74, F2: with PATH=early:late and only late/prog, a launch recorded late/prog's route alone; a
+        link to another program created at early/prog after the snapshot, before the child's own lookup, makes the
+        child run early/prog, and no check saw it; a wholly absent lookup (an UNSTARTABLE forwarded name) recorded no
+        route at all. Now every candidate the lookup tries, in order, up to the one found (all of them when none is),
+        is walked and recorded: creating (a link, a file), replacing, or chmod'ing an earlier candidate during the
+        launch is refused, and so is creating a candidate of an absent name (a script whose interpreter is missing
+        still makes the keeper's start fail with ENOENT). Controls: a later candidate than the one found, an
+        unrelated directory, and an earlier candidate changed before the launch began."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            dirs = {name: os.path.join(td, name) for name in ("early", "late", "later", "else")}
+            for d in dirs.values():
+                os.mkdir(d)
+            Path(dirs["late"], "prog").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(Path(dirs["late"], "prog"), 0o755)
+            path = os.pathsep.join(dirs[n] for n in ("early", "late", "later"))
+            found = tool._launch_identity(None, ["prog"], td, {"PATH": path})
+            absent = tool._launch_identity(None, ["holdshort-x"], td, {"PATH": path})
+            early, later = os.path.join(dirs["early"], "prog"), os.path.join(dirs["later"], "prog")
+            base = {"event": "os.symlink", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11,
+                    "path": early, "resolved": early, "absolute": early, "source": PY}
+
+            def refused(ident, *records):
+                r = dict(k, routes=ident["routes"], route_ids=ident.get("route_ids", []))
+                got = tool.audit_problems([r, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertTrue(refused(found, *completed(base, at=12)))  # GPT's: a link created at the earlier candidate
+            opened = dict(base, event="open", source=None)
+            self.assertTrue(refused(found, *completed(opened, at=12)))  # a file created there
+            self.assertTrue(refused(found, *completed(dict(base, event="os.rename", source="/x",
+                                                           source_names=["/x", "/x"]), at=12)))  # a replacement
+            mode = {k_: v for k_, v in dict(base, event="os.chmod", kind="recorded", change=True, target=early,
+                                            names=[early], ids=[[4, 44]]).items() if k_ not in ("path", "resolved",
+                                                                                                 "absolute", "source")}
+            self.assertTrue(refused(found, *completed(mode, at=12)))  # chmod +x of an earlier candidate
+            self.assertFalse(refused(found, *completed(dict(base, path=later, resolved=later, absolute=later),
+                                                       at=12)))  # control: a later candidate than the one found
+            elsewhere = os.path.join(dirs["else"], "prog")
+            self.assertFalse(refused(found, *completed(dict(base, path=elsewhere, resolved=elsewhere,
+                                                            absolute=elsewhere), at=12)))  # control: unrelated
+            self.assertFalse(refused(found, *completed(dict(base, t=5), at=6)))  # control: before the launch
+            shebang = os.path.join(dirs["later"], "holdshort-x")
+            self.assertTrue(refused(absent, *completed(dict(opened, path=shebang, resolved=shebang,
+                                                            absolute=shebang), at=12)))  # an absence's candidate
+
     def test_r45_f1_a_change_through_a_descriptor_of_a_walked_directory_is_matched_by_its_identity(self):
         """GPT on 9449a74, F1: os.fchmod of a descriptor of the directory holding the keeper's script, during its
         launch, records no name and the directory's identity, which the check compared only with the programs' and the
