@@ -8438,8 +8438,12 @@ class GroupIdReuse(unittest.TestCase):
         reads its launcher's (ready_line). Here, with those bounds made short, each must end within them, failing: the
         probe of a hook (RECORD_HOOK stood in for, in an interpreter of this test's own) whose run leaves a descendant
         holding the probe's pipes, once where the probe then ends and once where it hangs; and the lock-owner test,
-        run here, whose owner (stood in for) never says it is ready. Each descendant and stand-in ends once released,
-        or after 60 s."""
+        run here, whose owner (stood in for) never says it is ready. What holds the probe's pipes is this test's own
+        child (a holder, given them by the probe over a socket), released by the end of a pipe it reads, and after each
+        row shown ended and reaped within a bound; it ends even when stopped across that end (GPT's seventy-fourth
+        review, F5: a descendant of the probe's, released by a file the next row removed, could run on). Each worker
+        must have ended by its last bounded join."""
+        import socket
         import threading
         from unittest import mock
         where = self.dir / "bounds"
@@ -8447,45 +8451,117 @@ class GroupIdReuse(unittest.TestCase):
                                    capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
         python = str(where / "venv" / "bin" / "python")
-        release = where / "release"
-        holder = ("import os, subprocess, sys\n"  # a descendant that holds the probe's stdout and stderr (inherited)
-                  "subprocess.Popen([sys.executable, '-c', 'import os, sys, time\\n"
-                  "until = time.monotonic() + 60\\n"
-                  "while not os.path.exists(sys.argv[1]) and time.monotonic() < until:\\n"
-                  "    time.sleep(0.05)\\n', RELEASE])\n")
-        record = ("import json\n"  # the probe's own record, as the recorder writes it: the probe is otherwise sound
+        # The process that holds the probe's pipes is this test's own child, never the probe's: a holder started here
+        # takes the probe's stdout and stderr from it over a socket of its own (SCM_RIGHTS), says so, and keeps them
+        # until the pipe this test holds to its stdin ends, which it reads to its end: an end it cannot miss, however
+        # late it reads (GPT's seventy-fourth review, F5: the probe's own descendant polled a release file, which the
+        # next row removed, and one descheduled across both ran on, owned by nobody). After each row the holder is
+        # released, waited for within a bound (killed if it is not seen to end, and the row fails), and shown reaped
+        holder_code = ("import socket, sys\n"
+                       "server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                       "server.bind(sys.argv[1])\n"
+                       "server.listen(1)\n"
+                       "server.settimeout(60)\n"
+                       "print('listening', flush=True)\n"
+                       "conn, _ = server.accept()\n"
+                       "msg, fds, flags, addr = socket.recv_fds(conn, 16, 2)\n"
+                       "conn.sendall(b'k')  # the probe goes on only once its pipes are held here\n"
+                       "print('holding', len(fds), flush=True)\n"
+                       "sys.stdin.buffer.read()\n")
+        # the probe hands its stdout and stderr to the holder, and waits until it has them; once in the probe (in a
+        # venv, site reads its site-packages twice, so the hook's .pth line runs twice, and so does this)
+        handed = ("import os, socket\n"
+                  "if not os.environ.get('HOLDSHORT_HANDED'):\n"
+                  "    os.environ['HOLDSHORT_HANDED'] = '1'\n"
+                  "    _s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                  "    _s.connect(SOCKET)\n"
+                  "    socket.send_fds(_s, [b'x'], [1, 2])\n"
+                  "    _s.recv(1)\n"
+                  "    _s.close()\n")
+        record = ("import json, os, sys\n"  # the probe's own record, as the recorder writes it: it is otherwise sound
                   "for _e in json.loads(os.environ.get('HOLDSHORT_RECORD') or '{}').values():\n"
                   "    open(_e['calls'], 'a').write(json.dumps({'argv': [sys.executable, *sys.orig_argv[1:]],\n"
                   "                                            'pid': os.getpid(), 'sitecustomize': None}) + '\\n')\n")
         bounds = (2.0, 2.0)
-        rows = {"the probe ends; a descendant holds its pipes": (holder + record, "still held once it ended"),
-                "the probe hangs; a descendant holds its pipes": (holder + "import time\ntime.sleep(60)\n",
-                                                                  "it did not end within 2.0 s")}
+        rows = {"the probe ends; another process holds its pipes": (handed + record, "still held once it ended"),
+                "the probe hangs; another process holds its pipes": (handed + "import time\ntime.sleep(60)\n",
+                                                                     "it did not end within 2.0 s")}
         for row, (stand_in, said) in rows.items():
             with self.subTest(row=row):
-                release.unlink(missing_ok=True)
+                socket_path = where / f"holder-{len(os.listdir(where))}.sock"
+                holder = subprocess.Popen([sys.executable, "-c", holder_code, str(socket_path)], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE)
                 hook: dict = {}
                 done: list = []
+                worker = None
+                try:
+                    self.assertEqual(ready_line(holder.stdout, 30, "the holder"), b"listening")
 
-                def install(hook=hook, done=done):
+                    def install(hook=hook, done=done):
+                        try:
+                            install_recording_hook(python, hook)
+                            done.append("it passed")
+                        except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as e:
+                            done.append(repr(e))
+                    patches = {"RECORD_HOOK": stand_in.replace("SOCKET", repr(str(socket_path))),
+                               "HOOK_PROBE_BOUNDS": bounds}
+                    with mock.patch.dict(globals(), patches):
+                        worker = threading.Thread(target=install, daemon=True)
+                        started = time.monotonic()
+                        worker.start()
+                        worker.join(sum(bounds) + 10)
+                    took = time.monotonic() - started
+                    held = ready_line(holder.stdout, 10, "the holder")  # it took the probe's pipes: the row ran
+                finally:  # the holder released (its stdin's end), then waited for within a bound, or killed: this
+                    # test's own child, shown reaped; the worker given its last bounded join
+                    holder.stdin.close()
                     try:
-                        install_recording_hook(python, hook)
-                        done.append("it passed")
-                    except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as e:
-                        done.append(repr(e))
-                patches = {"RECORD_HOOK": stand_in.replace("RELEASE", repr(str(release))), "HOOK_PROBE_BOUNDS": bounds}
-                with mock.patch.dict(globals(), patches):
-                    worker = threading.Thread(target=install, daemon=True)
-                    started = time.monotonic()
-                    worker.start()
-                    worker.join(sum(bounds) + 10)
-                took = time.monotonic() - started
-                release.touch()  # the descendant ends now
-                worker.join(120)  # only where the wait outlived its bounds: then this row fails, below
-                remove_recording_hook(hook)
+                        holder.wait(timeout=10)
+                        released = True
+                    except subprocess.TimeoutExpired:
+                        released = False
+                        holder.kill()
+                        holder.wait(timeout=10)
+                    holder.stdout.close()
+                    if worker is not None:
+                        worker.join(120)
+                self.assertTrue(released, "the holder did not end once released")
+                self.assertIsNotNone(holder.returncode, "the holder was not reaped")
+                self.assertFalse(worker.is_alive(), "the install was still running after its last bounded wait")
+                remove_recording_hook(hook)  # only once nothing else can touch it
+                self.assertEqual(held, b"holding 2", held)
                 self.assertLess(took, sum(bounds) + 10, f"the probe was waited for past its bounds: {done}")
                 self.assertEqual(len(done), 1, done)
                 self.assertIn(said, done[0], done)
+        with self.subTest(row="the holder, stopped across its release"):  # the release cannot be missed: a holder
+            # stopped (SIGSTOP, this test's own child) while its stdin's end comes, and then continued, still ends
+            socket_path = where / "holder-stopped.sock"
+            holder = subprocess.Popen([sys.executable, "-c", holder_code, str(socket_path)], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE)
+            try:
+                self.assertEqual(ready_line(holder.stdout, 30, "the holder"), b"listening")
+                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    client.connect(str(socket_path))
+                    socket.send_fds(client, [b"x"], [1, 2])
+                    client.settimeout(10)
+                    self.assertEqual(client.recv(1), b"k")
+                finally:
+                    client.close()
+                self.assertEqual(ready_line(holder.stdout, 10, "the holder"), b"holding 2")
+                holder.send_signal(signal.SIGSTOP)
+                holder.stdin.close()
+                time.sleep(0.2)
+                holder.send_signal(signal.SIGCONT)
+                holder.wait(timeout=10)
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=10)
+                if not holder.stdin.closed:
+                    holder.stdin.close()
+                holder.stdout.close()
+            self.assertEqual(holder.returncode, 0, "the holder did not end on its release's end")
         with self.subTest(row="the hook's owner never says it is ready"):
             real_popen, silent = subprocess.Popen, []
 
@@ -8502,11 +8578,13 @@ class GroupIdReuse(unittest.TestCase):
                 worker.start()
                 worker.join(2.0 + 40)
             took = time.monotonic() - started
-            for proc in silent:  # this test's own children, ended whatever the run did
+            for proc in silent:  # this test's own children, ended whatever the run did, and shown reaped
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=30)
             worker.join(120)
+            self.assertFalse(worker.is_alive(), "the lock-owner test was still running after its last bounded wait")
+            self.assertTrue(all(proc.returncode is not None for proc in silent), silent)
             self.assertLess(took, 2.0 + 40, "the owner's first line was waited for past its bound")
             self.assertEqual((len(silent), len(result.failures), len(result.errors), len(result.skipped)), (1, 1, 0, 0),
                              (result.failures, result.errors))
