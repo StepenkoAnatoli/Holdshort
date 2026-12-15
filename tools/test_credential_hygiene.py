@@ -3079,7 +3079,7 @@ class CredentialHygiene(unittest.TestCase):
     # C58 ------------------------------------------------------------------
     def test_c58_a_prefix_include_git_cannot_be_asked_about_fails_closed_in_any_file(self):
         """GPT review of 7e8cebe, R32-F1: where the check could not ask git how it expands a %(prefix)/ include
-        (prefix_expanded(): git did not run, timed out or failed), the include was refused only in a file the
+        (git_expanded(): git did not run, timed out or failed), the include was refused only in a file the
         commit changes. The checkout's own .gitconfig, which the commit does not change, includes the commit's
         malformed .inc by `%(prefix)/<checkout>/.inc`: git, with the commit in the checkout, dies there, and the
         commit's run passed clean. The failure is given at the check's `subprocess`, for the expansion's call
@@ -3285,6 +3285,79 @@ class CredentialHygiene(unittest.TestCase):
             for raw in (b"inc\xed\xa0\x80.cfg", b"inc\xe9.cfg"):   # an encoded surrogate; a byte that is no UTF-8
                 with self.subTest(raw=raw), self.assertRaises(UnicodeDecodeError):
                     cch.git_path(raw)
+
+
+    def test_c62_a_tilde_user_include_is_expanded_as_git_expands_it(self):
+        """Break test of a03f4bb, H4: include_target() expanded ~user/ with Python's pwd module and, where pwd could
+        not name the user, skipped the include in a file the commit does not change, though git looks the user up
+        itself (getpwnam()) and Python's pwd need not see the users git sees (a Python built against another C
+        library than the system git, whose name service differs). The checkout's own .gitconfig, which the commit
+        does not change, includes `~<user>/../<checkout>/inc.cfg`, and the commit holds inc.cfg malformed: git, with
+        the commit in the checkout, dies there. With pwd unable to name the user the commit's run passed clean;
+        ~user/ is now asked of git, as %(prefix)/ is (git_expanded()), and where git cannot be asked the include
+        fails closed in any file. Skipped on Windows, where neither Python nor Git for Windows expands ~user/."""
+        if sys.platform == "win32":
+            self.skipTest("Git for Windows does not expand ~user/ (no getpwnam())")
+        import pwd
+        try:
+            me = pwd.getpwuid(os.getuid())
+        except KeyError:
+            self.skipTest("this user has no entry git could look up")
+        if not os.path.isdir(me.pw_dir):
+            self.skipTest(f"this user's home {me.pw_dir} is no directory, so no path leads on from it")
+        real = cch.subprocess
+
+        class Failing:
+            """subprocess, with the run that asks git to expand a path (`--type=path`) failing."""
+            def __init__(self):
+                self.asked = 0
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def run(self, args, *more, **kwargs):
+                if "--type=path" not in args:
+                    return real.run(args, *more, **kwargs)
+                self.asked += 1
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "git")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            tree.mkdir()
+            inc = checkout / "inc.cfg"
+            include = (f"~{me.pw_name}/" + "../" * len(Path(me.pw_dir).parts)
+                       + inc.relative_to(inc.anchor).as_posix())
+            (checkout / ".gitconfig").write_text(f"[include]\n\tpath = {include}\n", encoding="utf-8")
+            inc.write_text("[user]\n\tname = ok\n", encoding="utf-8")
+            (tree / "inc.cfg").write_text("[unclosed\n", encoding="utf-8")
+            git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
+            git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                 env=git_home)
+            self.assertEqual(git.returncode, 0, f"precondition: git reads the include ({git.stderr!r})")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)             # control: the include is followed to the commit's inc.cfg
+            self.assertIn("cannot be read as git config", said)
+            with mock.patch.object(pwd, "getpwnam", side_effect=KeyError(me.pw_name)):
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)             # Python's pwd unable to name the user decides nothing
+            self.assertIn("cannot be read as git config", said)
+            failing = Failing()
+            with mock.patch.object(cch, "subprocess", failing):
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)             # git cannot be asked: refused, in a file the commit
+            self.assertTrue(failing.asked, "precondition: the check asked git to expand the include")
+            self.assertIn("FAIL-CLOSED", said)          # does not change
+            self.assertIn("which git expands from that user's home", said)
+            inc.write_bytes((tree / "inc.cfg").read_bytes())                # the commit's file in the checkout
+            git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                 env=git_home)
+            self.assertEqual(git.returncode, 128, f"precondition: git opens the commit's file ({git.stderr!r})")
 
 
 if __name__ == "__main__":
