@@ -6242,6 +6242,19 @@ IDS = {"program_id": PYID, "named_id": PYID, "python_id": PYID}
 KEEPER_ARGS = ["6", "7", '"C.UTF-8"']  # production's REPORT, CONTROL, LC_CTYPE (GPT on ea76fca, F1)
 
 
+def completed(wr: dict, at: float = 6) -> list:
+    """A write record and its completion at `at` (GPT on 7cc1cbf, F1): a synchronous write's verified completion for
+    an open, else the wrapped namespace call's return (done)."""
+    if wr.get("event") == "open":
+        token = "c-" + str(id(wr))
+        return [dict(wr, write=token, sync="Path.write_text"),
+                {"event": "written", "resolved": wr.get("resolved"), "write": token, "sync": "Path.write_text",
+                 "sha": "-", "file_id": [9, 99], "nlink": 1, "pid": wr.get("pid"), "proc": wr.get("proc"), "t": at}]
+    token = "o-" + str(id(wr))
+    return [dict(wr, op=token), {"event": "done", "op": token, "file_id": [9, 98], "pid": wr.get("pid"),
+                                 "proc": wr.get("proc"), "t": at}]
+
+
 def keeper_reports(w: dict, *lines: dict, spawn: str = "s1") -> list:
     """The verified keeper's report lines, in order, as the hooked supervisor received them, under the keeper launch's
     own token (GPT on ea76fca, F1)."""
@@ -6902,8 +6915,9 @@ class Matcher(unittest.TestCase):
         """GPT on ea76fca, F4: the verified keeper launched at t=10 (its interpreter, its script, the forwarded
         interpreter by a hard link /w/python); a write onto the keeper's script after its digest, a rename onto it, a
         write through another name of it (its identity), a write onto the forwarded program's path or its identity:
-        each refused (its launch-time snapshot is no proof of what ran). Control: the same writes before the launch.
-        The hook records every write's file identity, whatever its suffix, and the script's identity at launch."""
+        each refused (its launch-time snapshot is no proof of what ran). Control: the same writes before the launch,
+        each with its completion (GPT on 7cc1cbf, F1: a write with none stays live). The hook records every write's
+        file identity, whatever its suffix, and the script's identity at launch."""
         import inspect
         preds, w = world()
         with tempfile.TemporaryDirectory() as td:
@@ -6924,10 +6938,87 @@ class Matcher(unittest.TestCase):
                 return any("a program it relies on" in p for p in got)
             for wr in writes:
                 self.assertTrue(refused(wr), wr)
-                self.assertFalse(refused(dict(wr, t=5)), wr)  # control: before the launch
+                self.assertFalse(refused(*completed(dict(wr, t=5))), wr)  # control: before the launch, and ended
             got = tool._launch_identity(None, [sys.executable, script, "--", "x"], td, None)
             self.assertEqual(got["script_id"], tool._file_id(script))
         self.assertIn('rec["file_id"], err = _ident(rec["resolved"])', inspect.getsource(tool._audit_event))
+
+    def test_r43_f1_a_write_reaching_a_relied_on_program_is_live_until_it_is_known_to_have_ended(self):
+        """GPT on 7cc1cbf, F1: a descriptor opened on the keeper's script for writing before the launch (an O_RDWR
+        open at t=5, no completion) can be written through after the launch's snapshot, with no other event: it is
+        live to the run's end, and refused. A synchronous write before the launch with its verified completion is
+        the control; an unverified completion, or one after the launch began, is no end. The launch's interval
+        begins before its identity and digest reads (begins=9, its record at t=10): a write between them is inside.
+        A rename of a directory above the script, of a name a link on the way passes through, a link whose source is
+        the script, a rename whose destination has the script's identity after it, or a move of the script or of a
+        directory above it: refused; each completed before the launch, of another file, or a copy (it only reads its
+        source): the controls. The hook records the launch's start before its reads,
+        the names it is reached by, and a wrapped rename's return with its destination's identity."""
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            tool = load_tool()
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9, script_id=[3, 33],
+                     script_routes=["/w/link/host_keeper.py"])
+            script = k["script"]
+            base = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 5}
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            held = dict(base, path=script, resolved=script, absolute=script, file_id=[3, 33])
+            self.assertTrue(refused(held))  # GPT's: opened before, written through after, no completion
+            ended = completed(dict(held), at=6)
+            self.assertFalse(refused(*ended))  # control: its verified completion before the launch
+            self.assertTrue(refused(ended[0], dict(ended[1], file_id=None)))  # an unverified completion: live
+            self.assertTrue(refused(ended[0], dict(ended[1], t=9.5)))  # ended after the launch began
+            self.assertTrue(refused(*completed(dict(held, t=9.2), at=9.5)))  # during the launch's own reads
+            moved = dict(base, event="os.rename", path=td, resolved=os.path.realpath(td), absolute=td,
+                         source="/tmp/elsewhere")
+            self.assertTrue(refused(moved))  # a directory above the script, never known to have ended
+            self.assertFalse(refused(*completed(moved)))  # control: its return before the launch
+            via = dict(base, event="os.rename", path="/w/link", resolved="/w/real", absolute="/w/link",
+                       source="/tmp/other", t=11)
+            self.assertTrue(refused(*completed(via, at=12)))  # a name a link on the way leads through
+            self.assertTrue(refused(*completed(dict(via, path="/w/q", resolved="/w/q", absolute="/w/q",
+                                                    event="os.link", source="/w/s", source_id=[3, 33]), at=12)))
+            other = dict(via, path="/w/q", resolved="/w/q", absolute="/w/q")
+            renamed = completed(other, at=12)
+            self.assertTrue(refused(renamed[0], dict(renamed[1], file_id=[3, 33])))  # its destination: the script
+            self.assertFalse(refused(*renamed))  # control: another file, after
+            copied = dict(other, event="shutil.copyfile", source=script, source_id=[3, 33])
+            self.assertFalse(refused(*completed(copied, at=12)))  # control: a copy only reads its source
+            self.assertFalse(refused(*completed(dict(copied, event="shutil.copytree", source=td), at=12)))  # control
+            self.assertTrue(refused(*completed(dict(copied, event="shutil.move"), at=12)))  # a move takes it away
+            self.assertTrue(refused(*completed(dict(copied, event="shutil.move", source=td, source_id=None), at=12)))
+        with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                open({td!r} + '/a.txt', 'w').close()
+                os.symlink(sys.executable, {td!r} + '/py')
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os, subprocess\\n"
+                             "os.rename({td!r} + '/a.txt', {td!r} + '/b.txt')\\n"
+                             "subprocess.run([{td!r} + '/py', '-c', 'pass'], check=True)\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            st = os.stat(Path(td, "b.txt"))
+            moved = [r for r in records if r.get("event") == "os.rename"]
+            self.assertEqual(len(moved), 1, records)
+            ends = [r for r in records if r.get("event") == "done" and r.get("op") == moved[0].get("op")]
+            self.assertEqual([r.get("file_id") for r in ends], [[st.st_dev, st.st_ino]], records)
+            self.assertLess(moved[0]["t"], ends[0]["t"])
+            launch = [r for r in records if r.get("event") == "subprocess.Popen" and r.get("kind") == "launch"]
+            self.assertEqual(len(launch), 1, records)
+            self.assertLess(launch[0]["begins"], launch[0]["t"])
+            self.assertIn(td + "/py", launch[0]["routes"])
+            self.assertIn(os.path.realpath(sys.executable), launch[0]["routes"])
 
     def test_r42_f5_a_write_of_any_name_or_an_unknown_file_overlapping_a_copy_edit_refuses_it(self):
         """GPT on ea76fca, F5: a second writer opens a hard link alias.txt of the edited copy, unlinks it (the copy has

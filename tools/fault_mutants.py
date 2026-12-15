@@ -4180,27 +4180,93 @@ def _audit_sync(real, how: str):
             else:
                 _SYNC[me] = outer
         path = os.path.realpath(self)
-        if path.endswith(".py"):
-            _AUDIT["busy"].add(me)  # its own read of the file: no event
-            try:  # one descriptor: its identity, its link count and its bytes are one object's; the path must
-                fd = os.open(path, os.O_RDONLY)  # still name it after (GPT on ea76fca, F6)
-                try:
-                    st = os.fstat(fd)
-                    same = slot[2] is not None and [st.st_dev, st.st_ino] == slot[2]  # the file the write opened
-                    sha = _fd_sha(fd)
-                    after = os.stat(path)
-                    same = same and [after.st_dev, after.st_ino] == slot[2] and after.st_nlink == st.st_nlink
-                finally:
-                    os.close(fd)
-                _audit_record({"event": "written", "resolved": path, "write": token, "sync": how, "sha": sha,
-                               "file_id": slot[2] if same else None,  # else unverified: refused
-                               "nlink": st.st_nlink})  # its other names, if any, at completion (GPT on ebcdba2, F4)
-            except OSError:
-                pass  # no completion: the copy-edit is refused
+        # whatever its suffix: its completion ends the write (GPT on 7cc1cbf, F1)
+        _AUDIT["busy"].add(me)  # its own read of the file: no event
+        try:  # one descriptor: its identity, its link count and its bytes are one object's; the path must
+            fd = os.open(path, os.O_RDONLY)  # still name it after (GPT on ea76fca, F6)
+            try:
+                st = os.fstat(fd)
+                same = slot[2] is not None and [st.st_dev, st.st_ino] == slot[2]  # the file the write opened
+                sha = _fd_sha(fd)
+                after = os.stat(path)
+                same = same and [after.st_dev, after.st_ino] == slot[2] and after.st_nlink == st.st_nlink
             finally:
-                _AUDIT["busy"].discard(me)
+                os.close(fd)
+            _audit_record({"event": "written", "resolved": path, "write": token, "sync": how, "sha": sha,
+                           "file_id": slot[2] if same else None,  # else unverified: refused
+                           "nlink": st.st_nlink})  # its other names, if any, at completion (GPT on ebcdba2, F4)
+        except OSError:
+            pass  # no completion: the copy-edit is refused
+        finally:
+            _AUDIT["busy"].discard(me)
         return out
     return write
+
+
+_OPS: dict[int, list] = {}  # a thread inside a wrapped namespace or truncating call (OPS_CALLS): [its token]
+OPS_CALLS = {(os, "rename"): 1, (os, "replace"): 1, (os, "link"): 1, (os, "symlink"): 1, (os, "truncate"): 0,
+             (shutil, "copyfile"): 1, (shutil, "copy"): 1, (shutil, "copy2"): 1, (shutil, "copytree"): 1,
+             (shutil, "move"): 1}  # each: the index of the name it creates, replaces or cuts
+OPS_EVENTS = ("os.rename", "os.link", "os.symlink", "os.truncate", "shutil.copyfile", "shutil.copytree",
+              "shutil.move")  # their audit events (os.replace raises os.rename; shutil.copy and copy2, copyfile)
+
+
+def _audit_op(real, k: int):
+    """A namespace or truncating call (OPS_CALLS) as the hook installs it: the call's judged write event carries
+    this call's token, and once the call has returned (or raised), a "done" record under that token says when, with
+    the identity its destination name then has (lstat: the name itself). That is the write's completion: a write
+    with none stays live to the run's end (GPT on 7cc1cbf, F1). Inside an outer wrapped call, the outer call's."""
+    def op(*args, **kwargs):
+        me = threading.get_ident()
+        if not _AUDIT or me in _OPS:
+            return real(*args, **kwargs)
+        slot = _OPS[me] = [None]
+        try:
+            out = real(*args, **kwargs)
+        except BaseException as e:
+            _OPS.pop(me, None)
+            if slot[0] is not None:
+                try:
+                    _audit_record({"event": "done", "op": slot[0], "failed": type(e).__name__})
+                except Exception:
+                    pass  # no completion: the write stays live
+            raise
+        _OPS.pop(me, None)
+        if slot[0] is not None:
+            dest = out if isinstance(out, (str, bytes, os.PathLike)) else (
+                args[k] if len(args) > k else kwargs.get("dst", kwargs.get("path")))
+            rec = {"event": "done", "op": slot[0]}
+            try:
+                st = os.lstat(dest)
+                rec["file_id"] = [st.st_dev, st.st_ino]
+            except (OSError, TypeError, ValueError) as e:
+                rec["file_id"], rec["file_id_error"] = None, type(e).__name__
+            try:
+                _audit_record(rec)
+            except Exception:
+                pass  # no completion: the write stays live
+        return out
+    return op
+
+
+def _route(path: str | None) -> list:
+    """The absolute names a path is reached by: the path, each name a symbolic link on the way leads to, and the
+    last (its real path), so a rename or link of any of them, or of a directory above one, reaches it (GPT on
+    7cc1cbf, F1)."""
+    if path is None:
+        return []
+    names, p = [], os.path.abspath(os.fsdecode(path))
+    for _ in range(40):
+        names.append(p)
+        parts = p.split(os.sep)
+        for i in range(2, len(parts) + 1):
+            prefix = os.sep.join(parts[:i])
+            if os.path.islink(prefix):
+                p = os.path.normpath(os.path.join(os.path.dirname(prefix), os.readlink(prefix), *parts[i:]))
+                break
+        else:
+            break
+    return names
 
 
 def _audit_sync_open(real):
@@ -4475,7 +4541,8 @@ def _audit_event(event, args):
         return
     c, filename, line, inside, at_frame = _audit_where(frame)
     if event == "subprocess.Popen" and c not in ("test", "code"):
-        _audit_record({"event": event, "kind": "elsewhere", "class": c, "argv": _audit_argv(args[1]),
+        _audit_record({"event": event, "kind": "elsewhere", "begins": time.monotonic_ns(),  # before its reads (F1)
+                       "class": c, "argv": _audit_argv(args[1]),
                        "executable": os.fsdecode(args[0]) if args[0] is not None else None, "python": sys.executable,
                        "python_id": _AUDIT.get("python_id"),
                        "unhooked": _audit_unhooked(args[3]), "spawn": _AUDIT["spawning"].get(threading.get_ident()),
@@ -4536,15 +4603,19 @@ def _audit_event(event, args):
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
+                rec["absolute"] = os.path.abspath(rec["path"])  # the name it acts on, its last link unfollowed (F1)
                 sync = _SYNC.get(threading.get_ident())
                 rec["file_id"], err = _ident(rec["resolved"])  # the file its path names as it opens, if any,
                 if err:  # whatever its suffix (GPT on ebcdba2, F4; on ea76fca, F4)
                     rec["file_id_error"] = err
-                if rec["resolved"].endswith(".py") and sync is not None and event == "open":  # inside a synchronous
-                    rec["write"], rec["sync"] = sync[0], sync[1]  # write: its call's token; completed at its return
+                if sync is not None and event == "open":  # inside a synchronous write, whatever its suffix (F1):
+                    rec["write"], rec["sync"] = sync[0], sync[1]  # its call's token; completed at its return
                 elif rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
                     rec["write"] = os.urandom(6).hex()  # bound to this write: its token (GPT on c53d5cc, F3)
                     _WRITTEN.setdefault(id(at_frame), set()).add((rec["resolved"], rec["write"]))
+            op = _OPS.get(threading.get_ident())  # the wrapped call this event is the act of: its return is the
+            if op is not None and op[0] is None and event in OPS_EVENTS:  # write's completion (GPT on 7cc1cbf, F1)
+                op[0] = rec["op"] = os.urandom(6).hex()
             if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
                 rec["source"] = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else None
                 rec["source_id"], err = _ident(rec["source"])  # the file it links, moves or copies (F5)
@@ -4559,6 +4630,7 @@ def _audit_event(event, args):
                 rec["python_id"] = _AUDIT.get("python_id")
                 rec["spawn"] = _AUDIT["spawning"].get(threading.get_ident())
                 rec["tests"] = _audit_frames(frame)
+                rec["begins"] = time.monotonic_ns()  # before its identity and digest reads (GPT on 7cc1cbf, F1)
                 rec.update(_launch_identity(args[0], rec["argv"], args[2], args[3]))
             else:
                 rec["argv"] = [repr(a)[:200] for a in args[:2]]
@@ -4784,7 +4856,7 @@ def _audit_reaped(real):
 
 
 _AUDIT_WRAPPERS = {_audit_execute_child.__code__, _audit_sync(None, "").__code__,
-                   _audit_sync_open(None).__code__}  # the hook's own frames
+                   _audit_sync_open(None).__code__, _audit_op(None, 0).__code__}  # the hook's own frames
 
 
 def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None = None):
@@ -4820,6 +4892,8 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     for name in SYNC_WRITES:  # the synchronous writes: their completion is their own (GPT on dd618a0, F3)
         setattr(pathlib.Path, name, _audit_sync(getattr(pathlib.Path, name), "Path." + name))
     pathlib.Path.open = _audit_sync_open(pathlib.Path.open)  # their file, by identity (GPT on ebcdba2, F4)
+    for (module, name), k in OPS_CALLS.items():  # their completion (GPT on 7cc1cbf, F1)
+        setattr(module, name, _audit_op(getattr(module, name), k))
     sys.addaudithook(_audit_hook)
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
@@ -4940,12 +5014,16 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     where = os.path.realpath(os.fsdecode(cwd) if cwd is not None else os.getcwd())
     search = None  # why a name's PATH search is not one this function models (GPT on c53d5cc, F2): refused
 
+    routes: list = []  # every name each program is reached by (_route): what a rename can change (F1)
+    script_routes: list = []  # the same for the script: relied on only where it runs unhooked (the keeper's)
+
     def resolve(name):
         nonlocal search
         if name is None:
             return None
         name = os.fsdecode(name)
         if os.sep in name or (os.altsep and os.altsep in name):
+            routes.extend(_route(os.path.join(where, name)))
             return os.path.realpath(os.path.join(where, name))
         if env is not None and not any(k in env for k in ("PATH", b"PATH")):
             search = "the child's environment has no PATH (it would search the platform's default)"
@@ -4956,6 +5034,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             search = f"a PATH entry that is not absolute ({relative[0]!r})"
             return None
         found = shutil.which(name, path=os.pathsep.join(entries))
+        routes.extend(_route(found))
         return os.path.realpath(found) if found else None
     program = resolve(executable if executable is not None else (argv[0] if argv else None))
     named = resolve(argv[0] if argv else None)  # the program the command itself names, resolved the same way (F4)
@@ -4969,6 +5048,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
 
     def script(command):
         operand = _script_operand(command)
+        script_routes.extend(_route(os.path.join(where, operand)) if operand else [])
         return os.path.realpath(os.path.join(where, operand)) if operand else None
     out["script"] = script(argv)
     out["script_sha"] = _file_sha(out["script"])
@@ -4985,6 +5065,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         out["forward_missing"] = out.get("forward_lookup") == "absent" and err is None
         if search is not None:
             out["search"] = search
+    out["routes"], out["script_routes"] = sorted(set(routes)), sorted(set(script_routes))
     return out
 
 
@@ -5097,6 +5178,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     starts: dict[tuple, list] = {}  # (the launching process's token, the launch's token): its children's starts
     exits: dict[tuple, dict] = {}  # (the reaping process's token, the launch's token): its exit status (F1)
     written: dict[tuple, dict] = {}  # (process token, write token): that write's digest once its statement was done
+    returned: dict[tuple, dict] = {}  # (process token, op token): a wrapped namespace call's return (F1)
 
     def head_shas() -> dict:  # the repository's .py files as they were before the run (prove()), else read now
         if head is None and not shas:
@@ -5120,6 +5202,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             exits[(r.get("proc"), r.get("spawn"))] = r
         elif ev == "written":  # one write's completion, by its process and its token (GPT on c53d5cc, F3)
             written.setdefault((r.get("proc"), r.get("write")), r)
+        elif ev == "done" and r.get("op"):  # a namespace or truncating call's return, by its token (F1)
+            returned.setdefault((r.get("proc"), r.get("op")), r)
         elif ev == "starting":  # began installing the hook; a handshake follows unless it stopped before its code
             starts.setdefault((r.get("parent"), r.get("spawn")), []).append(r)
         elif ev == "cpython.run_module":
@@ -5227,25 +5311,51 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                                     "other than the program its launch recorded: refused (GPT on ebcdba2, F3)")
     every_write = [w for found in writes.values() for w in found]
 
+    def finished(w: dict) -> float | None:
+        """When w is known to have ended: its synchronous write's verified completion, or its wrapped namespace
+        call's return (returned); else None: it stays live to the run's end, as an open descriptor can be written at any
+        time (GPT on 7cc1cbf, F1)."""
+        end = written.get((w.get("proc"), w.get("write"))) if w.get("write") and w.get("sync") else None
+        if end is not None and end.get("sync") == w["sync"] and end.get("file_id") is not None:
+            return end.get("t")
+        end = returned.get((w.get("proc"), w.get("op"))) if w.get("op") else None
+        return end.get("t") if end is not None else None
+
     def unstable(r: dict, s: dict | None) -> str | None:
-        """A traced write, rename or link reaching a program this launch relies on, by its path or its identity,
-        from the launch (when its identities and digest were taken) to its end (its exit, else the run's end): the
-        program that runs and the one its command names, the forwarded command's program, and the verified keeper's
-        own script. Its launch-time snapshot is then no evidence of what ran (GPT on ea76fca, F4)."""
+        """A traced write, rename or link reaching a program this launch relies on, from the launch's start (taken
+        before its identities and digest were read) to its end (its exit, else the run's end), a write being live from
+        its open to its completion (finished: else to the run's end): the program that runs and the one its command
+        names, the forwarded command's program, and the verified keeper's own script. It reaches one by a name it is
+        reached by (its real path, or a name a link on the way leads to: routes; the keeper's script's, script_routes),
+        by a directory above such a name (a namespace change), or by its identity: the write's destination's, before
+        and after, and a rename's, a move's or a link's source's (a rename or a move also by its source's name; a copy
+        only reads its source). Its launch-time snapshot is then no evidence of what ran (GPT on ea76fca, F4; on
+        7cc1cbf, F1)."""
         keeper = _keeper_launch(r, root, head_shas())
         paths = {p for p in (r.get("program"), r.get("named"), r.get("forward_program"),
-                             r.get("script") if keeper else None) if p}
+                             r.get("script") if keeper else None) if p} | set(r.get("routes") or ()) | set(
+            r.get("script_routes") or () if keeper else ())
         ids = {tuple(i) for i in (r.get("program_id"), r.get("named_id"), r.get("forward_program_id"),
                                   r.get("script_id") if keeper else None) if i}
         end = exits.get((s.get("proc"), s.get("spawn"))) if s else None
-        lo, hi = r.get("t", float("-inf")), (end or {}).get("t", float("inf"))
+        lo, hi = r.get("begins", r.get("t", float("-inf"))), (end or {}).get("t", float("inf"))
         for w in every_write:
-            t = w.get("t")
-            if t is not None and not lo <= t <= hi:
+            t, over = w.get("t"), finished(w)
+            if t is not None and t > hi or over is not None and over < lo:
                 continue
-            source = os.path.realpath(w["source"]) if isinstance(w.get("source"), str) else None
-            if w.get("resolved") in paths or source in paths or tuple(w.get("file_id") or ()) in ids:
+            names = {w.get("resolved"), w.get("absolute")}
+            moving = w.get("event") in ("os.rename", "shutil.move")  # takes its source's name away; a copy or a
+            if moving and isinstance(w.get("source"), str):  # link only reads its source (a link's alias: by identity)
+                names |= {os.path.realpath(w["source"]), os.path.abspath(w["source"])}
+            read = ({tuple(w["source_id"])} if w.get("source_id") and w.get("event") not in (
+                "os.rename", "shutil.move", "os.link") else set())  # a copy's source: read, never changed
+            names.discard(None)
+            spaced = w.get("event") != "open"  # a namespace change reaches what lies under a directory it moves
+            if names & paths or spaced and any(p.startswith(n.rstrip(os.sep) + os.sep) for n in names for p in paths):
                 return f"{w.get('event')} of {w.get('resolved')}"
+            after = (returned.get((w.get("proc"), w.get("op"))) if w.get("op") else None) or {}
+            if ({tuple(i) for i in (w.get("file_id"), w.get("source_id"), after.get("file_id")) if i} - read) & ids:
+                return f"{w.get('event')} of {w.get('resolved')} (by its identity)"
         return None
     for proc, found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake
         if len(found) > 1:
