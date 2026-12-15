@@ -2732,8 +2732,10 @@ class CredentialHygiene(unittest.TestCase):
         directory is on a file system _MODELED_FILE_SYSTEMS does not name, or one whose type cannot be told, the
         lookup is refused wherever the commit holds another name there, and is not where it holds none: FAT's
         too, whose short names need not have a `~` (GPT review of bc185f2, R28-F1), and an overlay's, whose
-        layers are file systems of their own (R28-F4), and exFAT's on Linux and macOS, whose names the driver maps
-        by a character set its mount options choose (GPT review of 45a286d, R29-F1). The type
+        layers are file systems of their own (R28-F4), and exFAT's on Linux, whose names the driver maps by the
+        character set its `iocharset` mount option names (GPT review of 45a286d, R29-F1), and on macOS, which
+        reports exFAT under the same name and whose driver's naming is not established, so it is left out with it
+        (GPT review of e8c1576, R30-F1). The type
         is given at user_checkout's `_file_system`, the symbol _no_other_spelling() calls, which asks it of the
         deepest directory the checkout itself has on the way (the commit's checkout makes the rest there); a
         directory on the way whose lookup fails for another reason than that nothing is there refuses the lookup
@@ -2767,7 +2769,7 @@ class CredentialHygiene(unittest.TestCase):
                                 ("overlay", "a file system of type 'overlay'"),
                                 # GPT review of 45a286d, R29-F1: Linux's exFAT driver maps names by its
                                 # `iocharset` mount option's character set, which need not be UTF-8 (macOS
-                                # names exFAT the same)
+                                # names exFAT the same, and how its driver names is not established: R30-F1)
                                 ("exfat", "a file system of type 'exfat'"),
                                 (OSError(errno.EIO, "not told"), "a file system whose type cannot be told")):
                 with self.subTest(found=found), mock.patch.object(uc, "_file_system", told(found)):
