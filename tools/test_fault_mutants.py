@@ -6987,6 +6987,67 @@ class Matcher(unittest.TestCase):
             linked = [r for r in records if r.get("event") == "os.link"]
             self.assertEqual([r.get("source_id") for r in linked], [[st.st_dev, st.st_ino]], linked)
 
+    def test_r42_f6_a_completion_is_one_objects_identity_and_bytes(self):
+        """GPT on ea76fca, F6: between the completion's identity check and its digest, another file is renamed over
+        the written path (a deterministic interposition at the digest step). The completion must never pair the
+        written file's identity with the replacement's bytes: it is unverified (no identity), and so refused. A
+        rename onto the path whose event comes before the edit's open stays unresolved: refused (a pin)."""
+        import pathlib
+        from unittest import mock
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as td:
+            path, other = Path(td) / "copy.py", Path(td) / "other.py"
+            other.write_text("REPLACED = 1\n", encoding="utf-8")
+            audit = os.open(os.path.join(td, "audit.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            step = "_fd_sha" if hasattr(tool, "_fd_sha") else "_file_sha"  # the digest step, at either version
+            real = getattr(tool, step)
+
+            def interposed(*args):
+                os.rename(other, path)  # another file over the path, after the identity was taken
+                return real(*args)
+            saved = dict(tool._AUDIT)
+            try:
+                tool._AUDIT.update(fd=audit, proc="p", busy=set())
+                write = tool._audit_sync(pathlib.Path.write_text, "Path.write_text")
+                with mock.patch.object(pathlib.Path, "open", tool._audit_sync_open(pathlib.Path.open)), \
+                        mock.patch.object(tool, step, interposed):
+                    write(path, "EDITED = 1\n")
+            finally:
+                tool._AUDIT.clear()
+                tool._AUDIT.update(saved)
+                os.close(audit)
+            done = [json.loads(x) for x in Path(td, "audit.jsonl").read_text().splitlines()]
+        self.assertEqual(len(done), 1, done)
+        edited, replaced = (hashlib.sha256(t.encode()).hexdigest() for t in ("EDITED = 1\n", "REPLACED = 1\n"))
+        self.assertFalse(done[0]["file_id"] is not None and done[0]["sha"] == replaced, done)  # never mismatched
+        self.assertIsNone(done[0]["file_id"], done)  # unverified
+        self.assertEqual(done[0]["sha"], edited)  # the bytes of the file it wrote, read through its descriptor
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy = "/elsewhere/copy/hosts/grok/brief_route.py"
+        case = w["launch"]["case"]
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text="EDITED = 1\n", t=22)
+        a_open = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "case": case, "t": 20,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55]}
+        a_done = {"event": "written", "resolved": copy, "sha": edited, "pid": 100, "proc": "p", "case": case, "t": 21,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
+        moved = dict(a_open, event="os.rename", t=19, source="/elsewhere/new.py", source_id=[7, 77], file_id=None)
+        for k in ("write", "sync"):
+            moved.pop(k)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
+
+            def flagged(*records):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                return any(copy in p for p in got)
+            self.assertTrue(flagged(moved, a_open, a_done))  # an unresolved rename onto it: refused
+            self.assertTrue(flagged(a_open, dict(a_done, file_id=None)))  # an unverified completion: refused
+            self.assertFalse(flagged(a_open, a_done))  # control
+
     def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
         """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
         handshake in a distinct descendant naming that launch's token, no main code for the descendant, and an end

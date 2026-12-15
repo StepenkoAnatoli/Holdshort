@@ -4182,14 +4182,21 @@ def _audit_sync(real, how: str):
         path = os.path.realpath(self)
         if path.endswith(".py"):
             _AUDIT["busy"].add(me)  # its own read of the file: no event
-            try:
-                st = os.stat(path)
-                same = slot[2] is not None and [st.st_dev, st.st_ino] == slot[2]  # the path still names that file
-                _audit_record({"event": "written", "resolved": path, "write": token, "sync": how,
-                               "sha": _file_sha(path), "file_id": slot[2] if same else None,
+            try:  # one descriptor: its identity, its link count and its bytes are one object's; the path must
+                fd = os.open(path, os.O_RDONLY)  # still name it after (GPT on ea76fca, F6)
+                try:
+                    st = os.fstat(fd)
+                    same = slot[2] is not None and [st.st_dev, st.st_ino] == slot[2]  # the file the write opened
+                    sha = _fd_sha(fd)
+                    after = os.stat(path)
+                    same = same and [after.st_dev, after.st_ino] == slot[2] and after.st_nlink == st.st_nlink
+                finally:
+                    os.close(fd)
+                _audit_record({"event": "written", "resolved": path, "write": token, "sync": how, "sha": sha,
+                               "file_id": slot[2] if same else None,  # else unverified: refused
                                "nlink": st.st_nlink})  # its other names, if any, at completion (GPT on ebcdba2, F4)
             except OSError:
-                pass
+                pass  # no completion: the copy-edit is refused
             finally:
                 _AUDIT["busy"].discard(me)
         return out
@@ -4902,6 +4909,18 @@ def _lookup(name: str, where: str, entries: list) -> tuple:
     return None, "absent"
 
 
+def _fd_sha(fd: int) -> str:
+    """The sha256 of the bytes an open descriptor reads, from its start (the file it names, whatever its path names
+    now: GPT on ea76fca, F6)."""
+    h, at = hashlib.sha256(), 0
+    while True:
+        chunk = os.pread(fd, 1 << 16, at)
+        if not chunk:
+            return h.hexdigest()
+        h.update(chunk)
+        at += len(chunk)
+
+
 def _file_sha(path: str | None) -> str | None:
     try:
         with open(path, "rb") as f:
@@ -5308,7 +5327,9 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     def overlapping(w: dict, done: dict, path: str) -> bool:
         """Another write of path, or of the file w wrote by any name (its identity, from the open file: GPT on
         ebcdba2, F4), whose interval meets w's (its open to its completion): opened no later than w's completion,
-        and not completed, synchronously, before w's open (GPT on dd618a0, F3)."""
+        and not completed, synchronously, before w's open (GPT on dd618a0, F3). A rename, link, move or copy has no
+        completion of its own (its event comes before it acts): it stays unresolved, and overlaps every later write it
+        reaches (GPT on ea76fca, F6)."""
         same = by_file.get(tuple(done["file_id"]), []) if done.get("file_id") else []
         seen: set = set()
         for x in writes.get(path, []) + same + unknown:  # by path, by identity, and any write of an unknown one,
