@@ -3627,9 +3627,15 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("stale-plaintext-credential", control.stdout)
             own = self._user_run(tmp, env, checkout)
             self.assertEqual(own.returncode, 0, f"the working tree has none\n{own.stdout}{own.stderr}")
-            git("-c", "core.symlinks=true", "checkout-index", "-a", f"--prefix={tree.as_posix()}/")
+            made = subprocess.run(["git", "-C", str(checkout), "-c", "core.symlinks=true", "checkout-index", "-a",
+                                   f"--prefix={tree.as_posix()}/"], capture_output=True, env=env, timeout=60)
+            if made.returncode != 0:
+                # git, asked for a link symlink() cannot make here, says "unable to create symlink", exits 1 and
+                # writes no file: no link here, as for the cases below; check=True made it an error (break test of
+                # 43b032e, H5)
+                self.skipTest(f"no link here: git could not make one ({made.stderr.decode(errors='replace').strip()})")
             if not os.path.islink(tree / ".git-credentials"):
-                # a git that cannot make a link here writes the target's text as a file, as main's view holds it
+                # a git that wrote no link and said nothing: the target's text as a file, as main's view holds it
                 done, said = self._run_committed(tmp, env, checkout, tree)
                 self.assertEqual(done, 1, said)
                 self.assertNotIn(FAKE_PAT, said)
