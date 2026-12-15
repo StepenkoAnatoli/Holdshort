@@ -12215,3 +12215,29 @@ test('GPT review of #193, round 47 (R47-5): usage proposals compare the observed
     'three of 1e-310 against 1e-300: shown 0, 0, 0 (max 0); no proposal'
   ]);
 });
+
+// R47-6: the Brief's cash is the bound rounded up to its four decimals, never to the nearest: one token at the fixture's
+// $20 per million output tokens is $0.00002 of work, which the nearest $0.0001 made a Brief of $0; a speculative pair
+// of two tokens ($0.00004 + $0.0001) made a shared budget of $0.0001. The candidates' bounds stay shown to the nearest
+test('GPT review of #193, round 47 (R47-6): a positive cash bound is never written into the Brief or a speculative budget as less', () => {
+  const policy = loadPolicy(policyWith((p) => { p.economics['delegate-overhead-tokens'] = 0; }));
+  const read = [];
+  const cash = (label, over) => {
+    const d = computeDecision(req({ taskId: 'r476', ...over }), policy, []);
+    const c = d.candidates[d.profile];
+    read.push(`${label}: ${d.route} ${d.profile}; bounds work ${c['work-bound-usd']} review ${c['review-bound-usd']} overhead ${c['overhead-bound-usd']} all-in ${d['all-in-bound-usd']}; Brief cash ${d.brief.allowance.cash}${d['speculative-set'] ? `; shared budget ${d['speculative-set']['shared-budget'].cash}` : ''}`);
+  };
+  cash('one token, cc-opus-high', { estimatedTokens: 1, candidates: ['cc-opus-high'] });
+  cash('two tokens, speculative', { estimatedTokens: 2, uncertainty: 'high', hostOptIns: { speculative: true } });
+  // controls: a bound the nearest already rounds up is kept, and one on the four decimals is written as it is
+  cash('three tokens, cc-opus-high', { estimatedTokens: 3, candidates: ['cc-opus-high'] });
+  cash('five tokens, cc-opus-high', { estimatedTokens: 5, candidates: ['cc-opus-high'] });
+  cash('12345 tokens, cc-opus-high', { estimatedTokens: 12345, candidates: ['cc-opus-high'] });
+  assert.deepEqual(read, [
+    'one token, cc-opus-high: delegate cc-opus-high; bounds work 0 review 0 overhead 0 all-in 0; Brief cash 0.0001',
+    'two tokens, speculative: speculative cc-opus-high; bounds work 0 review 0 overhead 0 all-in 0.0002; Brief cash 0.0002; shared budget 0.0002',
+    'three tokens, cc-opus-high: delegate cc-opus-high; bounds work 0.0001 review 0 overhead 0 all-in 0.0001; Brief cash 0.0001',
+    'five tokens, cc-opus-high: delegate cc-opus-high; bounds work 0.0001 review 0 overhead 0 all-in 0.0001; Brief cash 0.0001',
+    '12345 tokens, cc-opus-high: delegate cc-opus-high; bounds work 0.2469 review 0 overhead 0 all-in 0.2469; Brief cash 0.2469'
+  ]);
+});

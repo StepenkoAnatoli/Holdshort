@@ -124,6 +124,17 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function briefFingerprint(brief) { return sha256(canonicalJson(brief)); }
 const round4 = (x) => Math.round(x * 1e4) / 1e4;
 const round6 = (x) => Math.round(x * 1e6) / 1e6;
+// a cash bound written into a Brief or a speculative set's shared budget (a speculative decision's all-in-bound-usd):
+// the computed amount rounded up to the four decimals those carry, never to the nearest, so a positive bound is never
+// handed on as less, $0 included. A candidate's bounds, and a direct or delegate decision's all-in-bound-usd, stay
+// shown to the nearest $0.0001 (GPT review of #193, round 47: R47-6). Where a double has no four decimals left (above
+// about $9e11) the computed amount is kept as it is
+const ceil4 = (x) => {
+  const r = round4(x);
+  if (r >= x) return r;
+  const up = round4(r + 1e-4);
+  return up >= x ? up : x;
+};
 const usd = (x) => `$${x.toFixed(2)}`;
 const isStr = (v) => typeof v === 'string' && v.length > 0;
 const isStrArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
@@ -2854,7 +2865,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
       chosen = set[0];
       specSet = {
         candidates: set.map((r) => ({ profile: r.id, weight: 1.0 })), 'max-parallel': set.length,
-        'shared-budget': { cash: round4(set.reduce((s, r) => s + r._allIn, 0)), calls: set.length, 'cash-basis': 'estimate-only' },
+        'shared-budget': { cash: ceil4(set.reduce((s, r) => s + r._allIn, 0)), calls: set.length, 'cash-basis': 'estimate-only' },
         'cancel-policy': 'first-success', 'winner-owns': true
       };
       validateSpeculativeSet(specSet, { callsRemaining: slots });
@@ -2898,7 +2909,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
       'non-goals': nonGoals,
       isolation,
       'branch-hint': branchHint(req.unit),
-      allowance: { cash: route === 'speculative' ? specSet['shared-budget'].cash : chosen['all-in-bound-usd'], calls: st.callsLimit - st.callsUsed, deadline: deadlineIso, 'cash-basis': 'estimate-only' },
+      allowance: { cash: route === 'speculative' ? specSet['shared-budget'].cash : ceil4(chosen._allIn), calls: st.callsLimit - st.callsUsed, deadline: deadlineIso, 'cash-basis': 'estimate-only' },
       attempts: st.repairsAllowed - st.repairsUsed - repair,
       'stop-triggers': [
         `verification failure -> outcome record, then a fresh decision; at most ${st.repairsAllowed} same-profile repair per task`,
