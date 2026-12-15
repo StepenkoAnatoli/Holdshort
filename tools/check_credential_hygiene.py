@@ -1104,7 +1104,7 @@ def committed_locations(tree: Path, checkout: Path) -> dict[str, list[tuple[Path
 MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before it refuses to run
 
 
-def git_expanded(value: str) -> str | None:
+def git_expanded(value: str, refused: list[str] | None = None) -> str | None:
     """`value`, an include path that begins with %(prefix)/ or ~user/, as the git that runs expands it, asked of
     git itself (`git config --type=path --default`, reading /dev/null, an absolute path, which Git for Windows
     opens as its `nul`). %(prefix)/: the directory git is installed in joined with the rest, or the rest alone
@@ -1113,13 +1113,18 @@ def git_expanded(value: str) -> str | None:
     (include_target() then takes it from the including file's directory, as that git does). ~user/: that user's
     home as git looks the user up (getpwnam()), which Python's pwd module may not see as git does (break test of
     a03f4bb, H4). None where git cannot expand it, or cannot run: the include is then refused in every file
-    (committed_git_config()), as where it leads cannot be told."""
+    (committed_git_config()), as where it leads cannot be told, but for a ~user/ one git ran and would not expand
+    in a file the commit does not change. `refused`, where given, then gets what git said."""
     try:
         proc = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", value, "-z",
                                "--get", "holdshort.include"], env=git_env(), capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0 or not proc.stdout.endswith(b"\0"):
+    if proc.returncode != 0:
+        if refused is not None:
+            refused.append(f"exit {proc.returncode}: {decode(proc.stderr).strip()[:200]}")
+        return None
+    if not proc.stdout.endswith(b"\0"):
         return None
     try:
         return git_path(proc.stdout[:-1])
@@ -1132,20 +1137,21 @@ def names_a_user(value: str) -> bool:
     return value.startswith("~") and value[1:2] not in ("", "/")
 
 
-def include_target(value: str, including: str, home: str | None) -> str | None:
+def include_target(value: str, including: str, home: str | None, refused: list[str] | None = None) -> str | None:
     """Where git looks for the file an include.path or includeIf.*.path `value` names, in the file git names
     `including` (config.c handle_path_include(), path.c interpolate_path()): ~/ is HOME, ~user/ that user's
     home, %(prefix)/ the directory git is installed in, both as git expands them (git_expanded()), a relative path is
     taken from the including file's directory as git names it, and one that begins with a separator is kept as it
-    is, on every Python version (git takes it for absolute). None where git cannot expand it. %(prefix)/ was taken
-    for a place no checkout holds and its include left unread, where `%(prefix)/../..` or `%(prefix)//` leads
-    anywhere: a commit's .gitconfig that included the commit's own file so, one git cannot read, passed clean
-    (break test of a7ec5f9, H1)."""
+    is, on every Python version (git takes it for absolute). None where git cannot expand it (`refused` then gets
+    what git said, where git ran and would not: git_expanded()). %(prefix)/ was taken for a place no checkout
+    holds and its include left unread, where `%(prefix)/../..` or `%(prefix)//` leads anywhere: a commit's
+    .gitconfig that included the commit's own file so, one git cannot read, passed clean (break test of a7ec5f9,
+    H1)."""
     if value.startswith("%(prefix)/") or names_a_user(value):
         # a ~user/ include was expanded with Python's pwd module, and skipped in a file the commit does not change
         # where pwd could not name the user, though git, which looks the user up itself, followed it to the
         # commit's own malformed file (break test of a03f4bb, H4)
-        expanded = git_expanded(value)
+        expanded = git_expanded(value, refused)
         if expanded is None:
             return None
         value = expanded
@@ -1200,10 +1206,12 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
     a lookup error, includes nested deeper than git follows. A %(prefix)/ or ~user/ include whose expansion cannot
     be asked of git (git_expanded()), and on Windows an include path that is no UTF-8, fail closed in any file,
-    changed or not. One that is not there is skipped, as git skips it, and so is a global or XDG file this user may
-    not read (EACCES, access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the
-    system file, the repository's and every include with no such allowance, and dies, so there EACCES fails closed.
-    The rest is the machine's: the --user-checkout run's git reads it."""
+    changed or not; a ~user/ include git would not expand (no such user to git) is skipped in a file the commit does
+    not change, as git leaves it unread where its condition does not hold and cannot run where it reads it. One that
+    is not there is skipped, as git skips it, and so is a global or XDG file this user may not read (EACCES,
+    access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the system file,
+    the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The rest is
+    the machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
     done: set[tuple[str, str | None, bool, int]] = set()
 
@@ -1277,7 +1285,8 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 raise FailClosed(f"{label} includes {decode(raw_value)!r}, a path that is no UTF-8, which this "
                                  "check does not model on Windows: whether it names a file of the commit cannot "
                                  "be told") from None
-            target = include_target(value, name, home)
+            refused: list[str] = []
+            target = include_target(value, name, home, refused)
             if target is None:
                 if value.startswith("%(prefix)/"):
                     # git expands it, where this check could not ask git how (git_expanded()): whether it names a
@@ -1286,10 +1295,17 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                     raise FailClosed(f"{label} includes {value!r}, which git expands from the directory it is "
                                      "installed in, and how could not be asked of git: whether it names a file "
                                      "of the commit cannot be told")
+                if names_a_user(value) and refused and not judged:
+                    # git ran and would not expand it (no such user to git), in a file the commit does not change:
+                    # git leaves the include unread where its includeIf condition does not hold, and where it reads
+                    # it git cannot run at all, this check's own git in the checkout included. Refused, an include
+                    # under a condition that does not hold failed every commit closed, though git reads the file
+                    # (break test of a03f4bb, H4's fix)
+                    continue
                 if names_a_user(value):
-                    # the same for that user's home: git did not name it here (no such user to git, or git could
-                    # not be asked), and git, which then refuses the file, may run where it can (break test of
-                    # a03f4bb, H4)
+                    # the same for that user's home: git did not name it here (no such user to git, in a file the
+                    # commit changes, or git could not be asked), and git, which then refuses the file, may run
+                    # where it can (break test of a03f4bb, H4)
                     raise FailClosed(f"{label} includes {value!r}, which git expands from that user's home, and "
                                      "git did not expand it here: whether it names a file of the commit cannot be "
                                      "told")

@@ -3359,6 +3359,67 @@ class CredentialHygiene(unittest.TestCase):
                                  env=git_home)
             self.assertEqual(git.returncode, 128, f"precondition: git opens the commit's file ({git.stderr!r})")
 
+    def test_c63_a_tilde_user_include_git_will_not_expand_is_judged_as_git_judges_it(self):
+        """Break test of a03f4bb, H4's fix, on every platform (C62 is skipped on Windows): the fix refused a ~user/
+        include git would not expand (no such user to git) in any file. In a file the commit does not change, under
+        an includeIf whose condition does not hold, git leaves it unread and reads the file, so every commit failed
+        closed where git runs (a03f4bb passed it clean). Such an include is now skipped in an unchanged file, as git
+        skips it; where git reads it, git cannot run at all, and the check, whose own git in the checkout cannot run
+        either, fails closed. Git is the oracle for each case. Still refused: the same include where git could not
+        be asked (as for %(prefix)/, R32-F1), and in a file the commit changes."""
+        real = cch.subprocess
+
+        class Failing:
+            """subprocess, with the run that asks git to expand a path (`--type=path`) failing."""
+            def __init__(self):
+                self.asked = 0
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def run(self, args, *more, **kwargs):
+                if "--type=path" not in args:
+                    return real.run(args, *more, **kwargs)
+                self.asked += 1
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "git")
+
+        include = "~holdshort-no-such-user-c63/inc.cfg"
+        unmatched = f'[includeIf "gitdir:/holdshort-no-such-dir-c63/"]\n\tpath = {include}\n'
+        for case, body in (("unmatched condition", unmatched), ("read", f"[include]\n\tpath = {include}\n"),
+                           ("not asked", unmatched), ("the commit's", unmatched)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env = env_for(tmp)
+                env.pop("USERPROFILE")
+                env["HOME"] = str(tmp / "caller-home")
+                (tmp / "caller-home").mkdir()
+                checkout, tree = tmp / "checkout", tmp / "tree"
+                subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                tree.mkdir()
+                (tree if case == "the commit's" else checkout).joinpath(".gitconfig").write_text(body,
+                                                                                                  encoding="utf-8")
+                git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
+                git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                     env=git_home)
+                if case == "unmatched condition":
+                    self.assertEqual(git.returncode, 0, f"precondition: git reads the file ({git.stderr!r})")
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertEqual(done, 0, said)     # as git: the include is left unread
+                elif case == "read":
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertEqual(done, 2 if git.returncode else 0, f"git exit {git.returncode}: {said}")
+                elif case == "not asked":
+                    failing = Failing()
+                    with mock.patch.object(cch, "subprocess", failing):
+                        done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertTrue(failing.asked, "precondition: the check asked git to expand the include")
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("which git expands from that user's home", said)
+                else:
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertEqual(done, 2, said)
+                    self.assertIn(include, said)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
