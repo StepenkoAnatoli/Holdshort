@@ -12183,3 +12183,35 @@ test('GPT review of #193, round 47 (R47-4): a profile qualifies from its qualifi
     'dispatch under the later qualification: exit 3 route.mjs: pre-dispatch recheck refused cc-opus-high (decision seq 1): gate 2: missing or stale capability fingerprint (qualified-at 2026-10-18 not reached); changed, expired or revoked evidence invalidates the route (gates.md pre-dispatch binding); decide again'
   ]);
 });
+
+// rate compared each observed coefficient with the current one after rounding it to 6 decimals, so an observation more
+// than 10 % above the current (0.2640001 against 0.24) read as 0.264, exactly 10 %, and proposed nothing; one far above a
+// small current (4.9e-7 against 1e-7) read as 0; and three just under 90 % (0.2159999 against 0.24) read as 0.216, not
+// under it. The thresholds read the coefficients unrounded; the stats still show them at 6 decimals
+test('GPT review of #193, round 47 (R47-5): usage proposals compare the observed coefficients unrounded', () => {
+  const read = [];
+  const learnt = (label, five, policyPath = USAGE_POLICY_PATH) => {
+    const trace = tmp();
+    readingAt(trace, at(0), 0, 0.05);
+    for (let n = 1; n < five.length; n += 1) {
+      unitAt(trace, `r475-${n}`, at(30 * n - 15), 1000000);
+      readingAt(trace, at(30 * n), five[n], 0.05 + 0.06 * n);
+    }
+    const r = rate({ traceDir: trace, policyPath, now: at(600) });
+    const u = r.stats.usage.five_hour;
+    read.push(`${label}: shown ${u.observed.map((o) => o.coefficient).join(', ')} (max ${u['max-observed']}); ${r.usageProposals.map((p) => `${p.window} ${p.from} -> ${p.to} ${p.direction}`).join('; ') || 'no proposal'}`);
+  };
+  learnt('0.2640001 against 0.24', [0, 0.2640001]);
+  learnt('4.9e-7 against 1e-7', [0, 4.9e-7], usagePolicy((u) => { u.windows.five_hour['utilization-per-mtok'] = 1e-7; }));
+  learnt('three of 0.2159999 against 0.24', [0, 0.2159999, 0.4319998, 0.6479997]);
+  learnt('0.264 against 0.24 (exactly 10 %)', [0, 0.264]);
+  // a downward proposal is one validatePolicy accepts (R44-1): 1e-310 gives no finite headroom, so none is made
+  learnt('three of 1e-310 against 1e-300', [0, 1e-310, 2e-310, 3e-310], usagePolicy((u) => { u.windows.five_hour['utilization-per-mtok'] = 1e-300; }));
+  assert.deepEqual(read, [
+    '0.2640001 against 0.24: shown 0.264 (max 0.264); five_hour 0.24 -> 0.2640001 up',
+    '4.9e-7 against 1e-7: shown 0 (max 0); five_hour 1e-7 -> 4.9e-7 up',
+    'three of 0.2159999 against 0.24: shown 0.216, 0.216, 0.216 (max 0.216); five_hour 0.24 -> 0.2159999 down',
+    '0.264 against 0.24 (exactly 10 %): shown 0.264 (max 0.264); no proposal',
+    'three of 1e-310 against 1e-300: shown 0, 0, 0 (max 0); no proposal'
+  ]);
+});

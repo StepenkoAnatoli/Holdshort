@@ -2098,7 +2098,10 @@ cost). `qualification-stats.json` gets
 prints `PROPOSAL usage-windows.windows.<w>.utilization-per-mtok: <current> -> <max-observed>` when the maximum
 observed exceeds the current by more than 10 % (upward at once: the conservative direction). It proposes a lower
 value only when the last three observations are all below 90 % of the current, and then proposes the highest of
-those three (downward slowly), and never a value <= 0, which the policy refuses. The lead ratifies by editing the policy, as for every other proposal.
+those three (downward slowly), and never a value the policy refuses (<= 0, or so small its headroom is not a finite
+number). The stats show each coefficient at 6 decimals; the thresholds read them unrounded, and a proposal carries
+one to 12 significant digits (GPT review of #193, round 47: R47-5: at 6 decimals, 0.2640001 against 0.24 read as
+0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0). The lead ratifies by editing the policy, as for every other proposal.
 
 **`ratified-at`.** Each window may carry `ratified-at` (ISO-8601): the time the lead last ratified its
 coefficient. `rate` considers only observations whose later reading is after it for the upward maximum and

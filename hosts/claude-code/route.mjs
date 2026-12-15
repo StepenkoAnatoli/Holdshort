@@ -3248,6 +3248,9 @@ function statusLocked(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_
 // and counted.
 // Proposals: upward at once when the max observed exceeds the current by more than 10 % (the conservative direction);
 // downward only when the last three observations are all below 90 % of the current, to the highest of the three.
+const proposable = (c) => Number(c.toPrecision(12));
+// a coefficient validatePolicy accepts (R44-1): above 0, its headroom 1 / c finite at 4 decimals, at most 1e6
+const coefficientValid = (c) => c > 0 && Number.isFinite(round4(1 / c)) && c <= 1e6;
 function usageLearning(cfg, readings, records) {
   const outs = latestOutcomes(records).map((r) => ({ ms: isoMs(r.ts), tokens: isInt(r.tokens) ? r.tokens : null }));
   // a unit's tokens are recorded whole at its outcome, so a pair of readings says what they cost only when
@@ -3260,6 +3263,7 @@ function usageLearning(cfg, readings, records) {
   const proposals = [];
   for (const [name, w] of Object.entries(cfg.windows)) {
     const observed = [];
+    const exact = new Map();
     const skipped = { reset: 0, spanning: 0, 'unknown-tokens': 0, 'inexact-tokens': 0, 'zero-tokens': 0, 'negative-delta': 0 };
     for (let i = 1; i < readings.length; i += 1) {
       const a = readings[i - 1];
@@ -3281,7 +3285,10 @@ function usageLearning(cfg, readings, records) {
       // utilization that fell under one resets-at (a rolling window shedding old usage, or a mistaken paste) says
       // nothing about what the tokens cost: skipped and counted, never a negative coefficient (SW-3)
       if (delta < 0) { skipped['negative-delta'] += 1; continue; }
-      observed.push({ from: a.ts, to: b.ts, delta: round6(delta), tokens, coefficient: round6(delta / (tokens / 1e6)) });
+      // shown at 6 decimals, compared unrounded (GPT review of #193, round 47: R47-5)
+      const o = { from: a.ts, to: b.ts, delta: round6(delta), tokens, coefficient: round6(delta / (tokens / 1e6)) };
+      observed.push(o);
+      exact.set(o, delta / (tokens / 1e6));
     }
     const current = w['utilization-per-mtok'];
     // only observations after the last ratification bear on the current coefficient: the all-history maximum
@@ -3291,11 +3298,17 @@ function usageLearning(cfg, readings, records) {
     const max = considered.length ? Math.max(...considered.map((o) => o.coefficient)) : null;
     setOwn(usage, name, { observed, considered: considered.length, 'ratified-at': w['ratified-at'] ?? null, 'max-observed': max, current, skipped });
     const last = considered.slice(-3);
-    if (max !== null && max > current * 1.1) {
-      proposals.push({ window: name, from: current, to: max, direction: 'up', reason: 'max observed exceeds the current by more than 10 %; upward at once' });
-    } else if (last.length === 3 && last.every((o) => o.coefficient < current * 0.9) && Math.max(...last.map((o) => o.coefficient)) > 0) {
-      // validatePolicy refuses a coefficient <= 0, so none is ever proposed (SW-3)
-      proposals.push({ window: name, from: current, to: Math.max(...last.map((o) => o.coefficient)), direction: 'down', reason: 'the last three observations are all below 90 % of the current; downward slowly' });
+    // the thresholds read the coefficients unrounded, and a proposal carries one to 12 significant digits, which drops
+    // the subtraction's noise (0.6 - 0.41 is 0.18999999999999995) and keeps what a reading can show (R47-5): at 6
+    // decimals, 0.2640001 against 0.24 read as 0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0
+    const topExact = considered.length ? Math.max(...considered.map((o) => exact.get(o))) : null;
+    const lastExact = last.length ? Math.max(...last.map((o) => exact.get(o))) : null;
+    if (topExact !== null && topExact > current * 1.1 && proposable(topExact) > current) {
+      proposals.push({ window: name, from: current, to: proposable(topExact), direction: 'up', reason: 'max observed exceeds the current by more than 10 %; upward at once' });
+    } else if (last.length === 3 && last.every((o) => exact.get(o) < current * 0.9) && proposable(lastExact) > 0 && proposable(lastExact) < current && coefficientValid(proposable(lastExact))) {
+      // validatePolicy refuses a coefficient <= 0, or one so small its headroom is not finite, so none is ever proposed
+      // (SW-3, R44-1)
+      proposals.push({ window: name, from: current, to: proposable(lastExact), direction: 'down', reason: 'the last three observations are all below 90 % of the current; downward slowly' });
     }
   }
   return { usage, proposals };
