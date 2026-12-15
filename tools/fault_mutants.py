@@ -4531,7 +4531,9 @@ def _audit_event(event, args):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
                 sync = _SYNC.get(threading.get_ident())
                 if rec["resolved"].endswith(".py"):  # the file its path names as it opens, if any (F4)
-                    rec["file_id"] = _file_id(rec["resolved"])
+                    rec["file_id"], err = _ident(rec["resolved"])
+                    if err:
+                        rec["file_id_error"] = err
                 if rec["resolved"].endswith(".py") and sync is not None and event == "open":  # inside a synchronous
                     rec["write"], rec["sync"] = sync[0], sync[1]  # write: its call's token; completed at its return
                 elif rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
@@ -4794,7 +4796,7 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
         fd=os.open(os.path.join(out_dir, f"audit-{os.getpid()}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                    0o600),
         root=os.path.realpath(root), files=frozenset(files), child=child, busy=set(), classes={}, seen=set(),
-        python_id=_file_id(os.path.realpath(sys.executable)),  # the tracing interpreter, by identity (F2)
+        python_id=_ident(os.path.realpath(sys.executable))[0],  # the tracing interpreter, by identity (F2)
         proc=proc or os.urandom(8).hex(),
         main=None, site=os.path.join(out_dir, "site"),
         stdlib=tuple({os.path.realpath(paths[k]) + os.sep for k in ("stdlib", "platstdlib")}),
@@ -4813,7 +4815,7 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
                        "ppid": os.getppid(), "hooked": True, "argv": list(getattr(sys, "orig_argv", [])),
-                       "exe_id": _file_id("/proc/self/exe")})  # the image this process runs, as the kernel has it
+                       "exe_id": _ident("/proc/self/exe")[0]})  # the image this process runs, as the kernel has it
         # (Linux, the proof's platform; elsewhere none, and the matcher refuses: GPT on ebcdba2, F3)
 
 
@@ -4859,12 +4861,43 @@ def _script_operand(argv: list) -> str | None:
 
 def _file_id(path: str | None) -> list | None:
     """A file's identity (st_dev, st_ino), taken now: what a launch's program is, whatever spelling named it and
-    wherever the matcher runs (GPT on dd618a0, F2). None when there is no such file."""
+    wherever the matcher runs (GPT on dd618a0, F2). None when there is no such file (no path, ENOENT, ENOTDIR); any
+    other failure is raised, never taken for an absence (GPT on ea76fca, F3)."""
+    if path is None:
+        return None
     try:
         st = os.stat(path)
-    except (OSError, TypeError, ValueError):
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return [st.st_dev, st.st_ino]
+
+
+def _ident(path: str | None) -> tuple:
+    """(_file_id(path), None), or (None, the error's name) when the identity is unknown: recorded as such (F3)."""
+    try:
+        return _file_id(path), None
+    except (OSError, ValueError) as e:
+        return None, type(e).__name__
+
+
+def _lookup(name: str, where: str, entries: list) -> tuple:
+    """(the real path of the program a child given name would run, "found"), or (None, "absent") when every
+    candidate (the one path, or name in each of the child's absolute PATH entries) is missing (ENOENT, ENOTDIR): a
+    positive absence; or (None, "unknown"): a candidate present but not an executable file, or any other error (GPT on
+    ea76fca, F3)."""
+    import stat
+    path = os.sep in name or (os.altsep and os.altsep in name)
+    for c in [os.path.join(where, name)] if path else [os.path.join(e, name) for e in entries]:
+        try:
+            st = os.stat(c)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            return None, "unknown"
+        if stat.S_ISREG(st.st_mode) and os.access(c, os.X_OK):
+            return os.path.realpath(c), "found"
+        return None, "unknown"
+    return None, "absent"
 
 
 def _file_sha(path: str | None) -> str | None:
@@ -4905,8 +4938,11 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         return os.path.realpath(found) if found else None
     program = resolve(executable if executable is not None else (argv[0] if argv else None))
     named = resolve(argv[0] if argv else None)  # the program the command itself names, resolved the same way (F4)
-    out = {"cwd": where, "program": program, "named": named, "program_id": _file_id(program),
-           "named_id": _file_id(named)}  # what each is, by identity, as the launch was made (GPT on dd618a0, F2)
+    (program_id, e1), (named_id, e2) = _ident(program), _ident(named)
+    out = {"cwd": where, "program": program, "named": named, "program_id": program_id,
+           "named_id": named_id}  # what each is, by identity, as the launch was made (GPT on dd618a0, F2)
+    if e1 or e2:
+        out["identity_error"] = e1 or e2  # unknown, not absent: refused (F3)
     if search is not None:
         out["search"] = search
 
@@ -4920,8 +4956,11 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         out["forward_script"] = script(given)
         out["forward_sha"] = _file_sha(out["forward_script"])
         out["forward_program"] = resolve(given[0] if given else None)  # the forwarded command's program, as the
-        out["forward_program_id"] = _file_id(out["forward_program"])  # child that runs it finds it (F2); none
-        out["forward_missing"] = bool(given) and out["forward_program_id"] is None  # found: the lookup's own result
+        out["forward_program_id"], err = _ident(out["forward_program"])  # child that runs it finds it (F2)
+        if given and search is None and out["forward_program_id"] is None:  # none: the lookup's own verdict, a
+            out["forward_lookup"] = _lookup(os.fsdecode(given[0]), where,  # positive absence only when every
+                                            os.get_exec_path(env))[1]  # candidate is missing (GPT on ea76fca, F3)
+        out["forward_missing"] = out.get("forward_lookup") == "absent" and err is None
         if search is not None:
             out["search"] = search
     return out
@@ -5613,6 +5652,14 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                     problems.append(f"AUDIT	{r.get('case', '-')}	{place} of {str(argv)[:120]}: a repository "
                                     f"program given a command of no Python program ({str(given)[:60]}) that no line "
                                     "it was reached from judges (the coordinator on F2/F3, F12)")
+                elif given and handed["program_id"] is None:  # a judged UNSTARTABLE name its lookup found absent:
+                    out = keeper_outcome(s) or {}  # and the keeper's own report that it could not start that very
+                    err = out.get("error") or {}  # command (GPT on ea76fca, F3)
+                    if (err.get("error"), err.get("errno"), err.get("filename")) != ("FileNotFoundError", 2, given[0]):
+                        problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(argv)[:120]}: a forwarded "
+                                        f"UNSTARTABLE command ({str(given)[:60]}) with no report of the keeper's that "
+                                        "it failed to start (FileNotFoundError, ENOENT, for that command): a snapshot "
+                                        "of its absence is no evidence it never ran: refused (GPT on ea76fca, F3)")
             elif n != 1:
                 problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a Python child "
                                 f"(pid {s.get('child')}) that recorded {n} startup handshakes, not one: its effects "

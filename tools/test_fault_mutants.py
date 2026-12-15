@@ -6863,6 +6863,41 @@ class Matcher(unittest.TestCase):
             got = self.problems(preds, [w["launch"], w["spawn"], w["shake"], dict(end, status=status)])
             self.assertEqual(any("recorded no main code" in p for p in got), flagged, (status, got))
 
+    def test_r42_f3_an_unstartable_command_needs_a_positive_absence_and_the_keepers_failure_report(self):
+        """GPT on ea76fca, F3: the judged UNSTARTABLE name on the child's absolute PATH as a file that is not
+        executable (it could be made executable before the keeper's start): the lookup's verdict is unknown, not
+        absent; any error but ENOENT or ENOTDIR is unknown too. At the matcher, a forwarded UNSTARTABLE command found
+        absent is accepted only on the keeper's own report that it could not start that command (FileNotFoundError,
+        errno 2): none, another errno, another error, another command, or another launch's report: refused."""
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "bin").mkdir()
+            present = Path(td) / "bin" / "holdshort-x"
+            present.write_text("#!/bin/sh\n", encoding="utf-8")
+            present.chmod(0o644)  # not executable: which() skips it, yet it is there
+            got = tool._launch_identity(None, [sys.executable, "k.py", "--", "holdshort-x"], td,
+                                        {"PATH": str(Path(td) / "bin")})
+            self.assertEqual((got.get("forward_lookup"), got["forward_missing"]), ("unknown", False))
+            present.unlink()
+            got = tool._launch_identity(None, [sys.executable, "k.py", "--", "holdshort-x"], td,
+                                        {"PATH": str(Path(td) / "bin")})
+            self.assertEqual((got.get("forward_lookup"), got["forward_missing"]), ("absent", True))  # control
+        self.assertEqual(tool._ident("/" + "a" * 300), (None, "OSError"))  # ENAMETOOLONG: unknown, not absent
+        preds, w = world()
+        preds["tools/fx.py"]["lines"].append(("launch", 11, 11, ("unstartable", "holdshort-x")))
+        right = {"error": "FileNotFoundError", "errno": 2, "strerror": "No such file", "filename": "holdshort-x"}
+        with tempfile.TemporaryDirectory() as td:
+            k = dict(self.keeper(td, w, ["holdshort-x"], 11), forward_missing=True, forward_lookup="absent")
+
+            def refused(*reports):
+                got = load_tool().audit_problems([k, w["spawn"], *reports], preds, td)[0]
+                return any("with no report of the keeper's that it failed to start" in p for p in got)
+            self.assertTrue(refused())  # no report
+            for wrong in (dict(right, errno=13), dict(right, error="PermissionError"), dict(right, filename="other")):
+                self.assertTrue(refused(*keeper_reports(w, {"keeper": 101}, wrong)), wrong)
+            self.assertTrue(refused(*keeper_reports(w, {"keeper": 101}, right, spawn="s9")))  # another launch's
+            self.assertFalse(refused(*keeper_reports(w, {"keeper": 101}, right)))  # control
+
     def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
         """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
         handshake in a distinct descendant naming that launch's token, no main code for the descendant, and an end
@@ -6915,8 +6950,11 @@ class Matcher(unittest.TestCase):
             k.pop("forward_missing")  # (c): no identity, and no lookup's finding recorded
             got = load_tool().audit_problems([k, w["spawn"]], preds, td)[0]
             self.assertTrue(any("whose program's identity was not recorded" in p for p in got), got)
-            self.assertEqual(load_tool().audit_problems([dict(k, forward_missing=True), w["spawn"]], preds, td)[0],
-                             [])  # control: the lookup found no such program, and the name is judged UNSTARTABLE
+            failed = keeper_reports(w, {"keeper": 101}, {"error": "FileNotFoundError", "errno": 2,
+                                                         "strerror": "No such file", "filename": "holdshort-x"})
+            self.assertEqual(load_tool().audit_problems([dict(k, forward_missing=True), w["spawn"], *failed], preds,
+                                                        td)[0], [])  # control: the lookup found no such program, the
+            # name is judged UNSTARTABLE, and the keeper reported it could not start it (GPT on ea76fca, F3)
             got = load_tool()._launch_identity(None, [sys.executable, "k.py", "--", "holdshort-no-such-xyz"], td,
                                                {"PATH": td})
             self.assertEqual((got["forward_program_id"], got["forward_missing"]), (None, True))
@@ -6939,7 +6977,7 @@ class Matcher(unittest.TestCase):
             self.assertNotEqual(got["program"], got["named"])
             self.assertEqual(got["program_id"], got["named_id"])  # one file under two names
         self.assertEqual(tool._file_id("/proc/self/exe"), tool._file_id(os.path.realpath(sys.executable)))
-        self.assertIn('_file_id("/proc/self/exe")', inspect.getsource(tool.audit_install))
+        self.assertIn('"/proc/self/exe"', inspect.getsource(tool.audit_install))
         preds, w = world()
         pin = {"/a/tool": "fixture"}
         linked = dict(w["launch"], kind="elsewhere", argv=["/b/tool"], executable="/a/tool", program="/a/tool",
