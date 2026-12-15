@@ -4503,7 +4503,9 @@ def _audit_record(rec: dict):
     rec["t"] = time.monotonic_ns()  # one clock for every process: writes ordered before a child's start (F3)
     rec["pid"], rec["proc"] = os.getpid(), _AUDIT["proc"]  # a process: its pid and its hook's own token (a pid
     rec["case"] = _case()  # can be reused) and the case of this thread, a child's from its launch (F5)
-    os.write(_AUDIT["fd"], (json.dumps(rec, default=repr) + "\n").encode("utf-8"))
+    line = (json.dumps(rec, default=repr) + "\n").encode("utf-8")
+    if os.write(_AUDIT["fd"], line) != len(line):  # a short or empty write is no record (GPT on 7cc1cbf, F2)
+        raise OSError(f"an audit record written short (of {len(line)} bytes)")
 
 
 def _audit_hook(event, args):
@@ -4803,38 +4805,102 @@ def _keeper_form(argv) -> bool:
 def _keeper_observe(names: dict) -> None:
     """Observe, without changing, the keeper's reports as host_execution (the module whose globals names are) reads
     them: _KeeperRun.__init__ binds a run's report reader to the keeper's Popen, and so to that launch's token;
-    _Reports.next returns each report line, parsed. The wrappers call the original first and return its value, or let
-    its exception through, unchanged; only then, and only for a reader bound to a recorded keeper launch, each report
-    is recorded with its order, under that launch's token. A recording failure is swallowed and leaves no evidence:
-    that launch is flagged (GPT on ea76fca, F1, F2, F3; the coordinator's option R)."""
+    _Reports.next returns each report line, parsed; _Reports.close ends the reader. The wrappers call the original
+    first and return its value, or let its exception through, unchanged. Only then, and only for a reader bound to a
+    recorded keeper launch, every read is recorded under that launch's token: its outcome (a report, a timeout
+    (None), empty ({}: the keeper's end or an unreadable line, with the reader's end flag), or an exception) and its
+    seq, the count of reads recorded so far, taken only once its record was written whole. At close, a closing
+    record says how many reads there were and how many were recorded: a missing closing record, or a count that does
+    not match, leaves that launch's observation incomplete (flagged where its evidence is needed). A recording failure
+    is swallowed and leaves no evidence (GPT on ea76fca, F1, F2, F3; the coordinator's option R; GPT on 7cc1cbf,
+    F2)."""
     run, reader = names.get("_KeeperRun"), names.get("_Reports")
     if not (isinstance(run, type) and isinstance(reader, type)) or id(reader) in _OBSERVED:
         return
-    real_init, real_next = run.__init__, reader.next
+    real_init, real_next, real_close = run.__init__, reader.next, reader.close
 
     def __init__(self, keeper, control, reports, *args, **kwargs):
         real_init(self, keeper, control, reports, *args, **kwargs)
         try:
             token = getattr(keeper, "_holdshort_spawn", None)
             if token is not None and token in _AUDIT.get("keepers", ()):
-                _KEEPER_RUNS[reports] = [token, 0]
+                _KEEPER_RUNS[reports] = [token, 0, 0, False]  # token, recorded, reads, closed
+        except Exception:
+            pass
+
+    def observed(self, fields: dict) -> None:
+        try:
+            slot = _KEEPER_RUNS.get(self)
+            if slot is None or slot[3]:
+                return
+            slot[2] += 1
+            _audit_record({"event": "keeper_read", "spawn": slot[0], "seq": slot[1] + 1, **fields})
+            slot[1] += 1  # only once its record is written whole
         except Exception:
             pass
 
     def next(self, *args, **kwargs):
-        out = real_next(self, *args, **kwargs)
         try:
-            slot = _KEEPER_RUNS.get(self)
-            if slot is not None and isinstance(out, dict) and out:
-                slot[1] += 1
-                _audit_record({"event": "keeper_report", "spawn": slot[0], "seq": slot[1], "report": out})
-        except Exception:
-            pass
+            out = real_next(self, *args, **kwargs)
+        except BaseException as e:
+            observed(self, {"outcome": "raised", "error": type(e).__name__})
+            raise
+        if out is None:
+            observed(self, {"outcome": "timeout"})
+        elif isinstance(out, dict) and out:
+            observed(self, {"outcome": "report", "report": out})
+        elif isinstance(out, dict):
+            observed(self, {"outcome": "empty", "eof": bool(getattr(self, "_eof", None))})
+        else:
+            observed(self, {"outcome": "other", "value": repr(out)[:80]})
         return out
+
+    def close(self, *args, **kwargs):
+        try:
+            return real_close(self, *args, **kwargs)
+        finally:
+            try:
+                slot = _KEEPER_RUNS.get(self)
+                if slot is not None and not slot[3]:
+                    slot[3] = True
+                    _audit_record({"event": "keeper_observed", "spawn": slot[0], "reads": slot[2],
+                                   "recorded": slot[1]})
+            except Exception:
+                pass
     functools.update_wrapper(__init__, real_init)
     functools.update_wrapper(next, real_next)
+    functools.update_wrapper(close, real_close)
     _OBSERVED.update({id(run), id(reader)})
-    run.__init__, reader.next = __init__, next
+    run.__init__, reader.next, reader.close = __init__, next, close
+
+
+KEEPER_CLEANUPS = ("verified", "not-verified", "failed", "none-left")  # host_execution's VERIFIED, NOT_VERIFIED,
+# FAILED and NONE_LEFT (tools/host_execution.py:145-148): the cleanup reports _keeper_cleanup accepts (:1258-1262)
+
+
+def _keeper_line(line) -> str | None:
+    """The kind of one keeper report, by its exact shape and types as tools/host_keeper.py writes it (:92, :168,
+    :176, :189, :211, :214), or None for any other (GPT on 7cc1cbf, F2)."""
+    if not isinstance(line, dict):
+        return None
+    keys = set(line)
+
+    def num(v) -> bool:
+        return type(v) is int
+    if keys == {"keeper"} and num(line["keeper"]):
+        return "hello"
+    if keys == {"error", "errno", "strerror", "filename"} and isinstance(line["error"], str) and num(
+            line["errno"]) and isinstance(line["strerror"], (str, type(None))) and isinstance(
+            line["filename"], (str, type(None))):
+        return "error"
+    if keys == {"pid"} and num(line["pid"]):
+        return "pid"
+    if keys == {"exit"} and num(line["exit"]):
+        return "exit"
+    if (keys == {"cleanup", "detail", "exit"} and line["cleanup"] in KEEPER_CLEANUPS
+            and isinstance(line["detail"], str) and (line["exit"] is None or num(line["exit"]))):
+        return "cleanup"
+    return None
 
 
 def _audit_reaped(real):
@@ -5226,38 +5292,49 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         if r.get("kind") == "write" and r.get("resolved"):
             writes.setdefault(r["resolved"], []).append(r)
     launches = {(s.get("proc"), s.get("spawn")): s for s in spawns.values() if s.get("ok")}
-    reports: dict[tuple, list] = {}  # (the launching process's token, the keeper launch's token): its reports (F1)
+    reports: dict[tuple, list] = {}  # (the launching process's token, the keeper launch's token): its reads (F1)
+    observed: dict[tuple, list] = {}  # the same: its closing records (GPT on 7cc1cbf, F2)
     for r in audit:
-        if r.get("event") == "keeper_report" and isinstance(r.get("report"), dict):
+        if r.get("event") == "keeper_read":
             reports.setdefault((r.get("proc"), r.get("spawn")), []).append(r)
+        elif r.get("event") == "keeper_observed":
+            observed.setdefault((r.get("proc"), r.get("spawn")), []).append(r)
 
     def keeper_outcome(s: dict | None) -> dict | None:
-        """What the verified keeper reported for this launch of it, read as host_execution reads it, when its reports
-        are one coherent sequence (GPT on ea76fca, F1, F2, F3; the coordinator's option R): its hello naming its own
-        pid (the launch's child), then either its error starting the command (which ends it), or the command's pid,
-        then at most one exit report and at most one cleanup report, whose exits agree. {"error": report} or {"pid",
-        "exit"}; None for anything else (no reports, a gap, a duplicate, another order, a crash, a missing end)."""
+        """What the verified keeper reported for this launch of it, read as host_execution reads it (_supervise,
+        _keeper_cleanup), when its observation is complete and coherent (GPT on ea76fca, F1, F2, F3; the
+        coordinator's option R; GPT on 7cc1cbf, F2): one closing record whose counts of reads and of reads recorded
+        both equal the reads recorded, numbered 1 to n; every report of production's exact shape (_keeper_line); and
+        the reads in production's order: the hello naming the keeper's own pid (the launch's child), then either its
+        error starting the command (the last read), or the command's pid, then an exit report or a timeout, then, for
+        a cleanup (after a timeout always), at most one exit report and the cleanup report, the last read; at most one
+        exit report in all, and the exits given agree. {"error": report} or {"pid", "exit"}; None for anything else
+        (no reads, a gap, a duplicate, a lost record, another order, an empty read, a crash, a missing end)."""
         if s is None:
             return None
-        found = sorted(reports.get((s.get("proc"), s.get("spawn")), []), key=lambda r: r.get("seq", 0))
-        lines = [r["report"] for r in found]
-        if [r.get("seq") for r in found] != list(range(1, len(found) + 1)) or len(lines) < 2:
+        key = (s.get("proc"), s.get("spawn"))
+        found = sorted(reports.get(key, []), key=lambda r: r.get("seq", 0))
+        ends, n = observed.get(key, []), len(found)
+        if [r.get("seq") for r in found] != list(range(1, n + 1)) or len(ends) != 1 or n < 2:
             return None
-        if set(lines[0]) != {"keeper"} or lines[0]["keeper"] != s.get("child"):
+        if ends[0].get("reads") != n or ends[0].get("recorded") != n:
+            return None  # a read whose record was lost, the last one's included
+        kinds = [_keeper_line(r.get("report")) if r.get("outcome") == "report" else r.get("outcome") for r in found]
+        lines = [r.get("report") for r in found]
+        if kinds[0] != "hello" or lines[0]["keeper"] != s.get("child"):
             return None
-        if isinstance(lines[1].get("error"), str):
-            return {"error": lines[1]} if len(lines) == 2 else None
-        if set(lines[1]) != {"pid"} or type(lines[1]["pid"]) is not int:
+        if kinds[1] == "error":
+            return {"error": lines[1]} if n == 2 else None
+        if kinds[1] != "pid" or n < 3 or kinds[2] not in ("exit", "timeout"):
             return None
-        exits = []
-        for k, line in enumerate(lines[2:]):
-            if set(line) == {"exit"} and k == 0 and type(line["exit"]) is int:
-                exits.append(line["exit"])
-            elif set(line) == {"cleanup", "detail", "exit"} and k == len(lines) - 3:
-                exits.append(line["exit"])
-            else:
-                return None
-        if not exits or type(exits[-1]) is not int or len(set(exits)) != 1:
+        rest = kinds[3:]
+        if kinds[2] == "timeout" and rest not in (["cleanup"], ["exit", "cleanup"]):
+            return None
+        if kinds[2] == "exit" and rest not in ([], ["cleanup"]):
+            return None
+        exits = [line["exit"] for kind, line in zip(kinds, lines) if kind in ("exit", "cleanup")
+                 and type(line["exit"]) is int]
+        if not exits or len(set(exits)) != 1:
             return None
         return {"pid": lines[1]["pid"], "exit": exits[-1]}
 

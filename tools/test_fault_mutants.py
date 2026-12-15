@@ -6255,17 +6255,25 @@ def completed(wr: dict, at: float = 6) -> list:
                                  "proc": wr.get("proc"), "t": at}]
 
 
-def keeper_reports(w: dict, *lines: dict, spawn: str = "s1") -> list:
-    """The verified keeper's report lines, in order, as the hooked supervisor received them, under the keeper launch's
-    own token (GPT on ea76fca, F1)."""
-    return [{"event": "keeper_report", "spawn": spawn, "seq": k, "report": line, "pid": 100, "proc": "p",
-             "case": w["launch"]["case"]} for k, line in enumerate(lines, 1)]
+def keeper_reports(w: dict, *lines: dict | None, spawn: str = "s1", closed: bool = True) -> list:
+    """The hooked supervisor's reads of the verified keeper's reports, in order, under the keeper launch's own token
+    (GPT on ea76fca, F1): each a report, or a timeout (None); then the reader's closing record, every read recorded
+    (GPT on 7cc1cbf, F2)."""
+    case = w["launch"]["case"]
+    out = [{"event": "keeper_read", "spawn": spawn, "seq": k, "pid": 100, "proc": "p", "case": case,
+            **({"outcome": "timeout"} if line is None else {"outcome": "report", "report": line})}
+           for k, line in enumerate(lines, 1)]
+    if closed:
+        out.append({"event": "keeper_observed", "spawn": spawn, "reads": len(lines), "recorded": len(lines),
+                    "pid": 100, "proc": "p", "case": case})
+    return out
 
 
 def keeper_killed(w: dict, status: int = -15, child: int = 102, spawn: str = "s1") -> list:
-    """The keeper's reports of a run its supervisor ended at the timeout: hello (the keeper is the launch's child, pid
-    101), the command's pid, and the cleanup report with the command's reaped status."""
-    return keeper_reports(w, {"keeper": 101}, {"pid": child},
+    """The keeper's reports of a run its supervisor ended at the timeout, as host_execution reads them: hello (the
+    keeper is the launch's child, pid 101), the command's pid, the timeout, and the cleanup report with the command's
+    reaped status."""
+    return keeper_reports(w, {"keeper": 101}, {"pid": child}, None,
                           {"cleanup": "verified", "detail": "", "exit": status}, spawn=spawn)
 
 
@@ -6768,6 +6776,9 @@ class Matcher(unittest.TestCase):
                     raise item
                 return item
 
+            def close(self):
+                self.closed = True
+
         class KeeperRun:
             def __init__(self, keeper, control, reports, out, err, grace_s):
                 if control == "bad":
@@ -6796,6 +6807,7 @@ class Matcher(unittest.TestCase):
                 reader = Reports(script)
                 KeeperRun(keeper, 7, reader, None, None, 1.0)
                 self.assertEqual(outcomes(reader), plain)  # the same returns and exceptions
+                reader.close()
                 with self.assertRaises(ValueError):
                     KeeperRun(keeper, "bad", Reports([]), None, None, 1.0)  # the same exception
                 unbound = Reports(script)
@@ -6805,8 +6817,11 @@ class Matcher(unittest.TestCase):
                 tool._AUDIT.update(saved)
                 os.close(fd)
             recorded = [json.loads(x) for x in Path(td, "audit.jsonl").read_text().splitlines()]
-        self.assertEqual([(r["spawn"], r["seq"], r["report"]) for r in recorded],
-                         [("k1", 1, {"keeper": 101}), ("k1", 2, {"pid": 102})])
+        self.assertEqual([(r["spawn"], r.get("seq"), r.get("outcome"), r.get("report")) for r in recorded],
+                         [("k1", 1, "report", {"keeper": 101}), ("k1", 2, "timeout", None), ("k1", 3, "empty", None),
+                          ("k1", 4, "empty", None), ("k1", 5, "report", {"pid": 102}), ("k1", 6, "raised", None),
+                          ("k1", None, None, None)])  # every read (GPT on 7cc1cbf, F2), then the closing record
+        self.assertEqual((recorded[-1]["reads"], recorded[-1]["recorded"]), (6, 6))
         keeper_argv = [PY, "-E", "-s", "/t/tools/host_keeper.py", *KEEPER_ARGS, "--", PY, "-c", "pass"]
         self.assertTrue(tool._keeper_form(keeper_argv))
         for other in ([PY, "-E", "-s", "/t/tools/launcher.py", *KEEPER_ARGS, "--", PY],
@@ -6821,10 +6836,9 @@ class Matcher(unittest.TestCase):
                 got = load_tool().audit_problems([k, w["spawn"], start, *reports], preds, td)[0]
                 return any("no report of the keeper's shows it killed" in p for p in got)
             ends = ({"keeper": 101}, {"pid": 102})
-            hello, pid = keeper_reports(w, *ends)
-            self.assertTrue(flagged(hello, pid))  # killed before its exit report
+            self.assertTrue(flagged(*keeper_reports(w, *ends)))  # killed before its exit report
             done = keeper_killed(w)
-            self.assertTrue(flagged(dict(done[1], seq=1), dict(done[0], seq=2), done[2]))  # the pid before the hello
+            self.assertTrue(flagged(dict(done[1], seq=1), dict(done[0], seq=2), *done[2:]))  # the pid before the hello
             self.assertTrue(flagged(dict(done[1], seq=1), *done[1:]))  # duplicated
             self.assertTrue(flagged(*keeper_killed(w, 0)))  # a start-only child reported exiting 0
             gone, clean = {"exit": -15}, {"cleanup": "verified", "detail": "", "exit": -15}
@@ -6833,6 +6847,111 @@ class Matcher(unittest.TestCase):
                          [gone, clean, clean], [clean, gone]):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
+
+    def test_r43_f2_the_keepers_observation_is_complete_or_its_launch_is_flagged(self):
+        """GPT on 7cc1cbf, F2: next() returns the hello, the pid, an exit report (-15), then a cleanup report whose exit
+        is -9; the record of that last report fails to be written. The supervisor saw the disagreement; the old
+        observer's records (1, 2, 3) read as a coherent killed child. Now every read is recorded, its seq taken only
+        once written, and the reader's close records how many reads there were: 4 reads, 3 recorded: flagged. A
+        record written short, or not at all (a zero-byte write), raises. Each report is checked against production's
+        exact shapes and host_execution's cleanup vocabulary, and the reads against production's order: an unknown
+        cleanup, a detail that is no string, an exit that is a bool, an extra key, an empty read, an exception, a
+        timeout before the hello, no closing record, a count that does not match, the pid's read lost: each flagged.
+        Controls: the timeout row's own reads; an exit and nothing more; an exit then an agreeing cleanup."""
+        import importlib.util
+        import types
+        from unittest import mock
+        tool = load_tool()
+
+        class Reports:
+            def __init__(self, script):
+                self.script = list(script)
+
+            def next(self, until):
+                return self.script.pop(0)
+
+            def close(self):
+                pass
+
+        class KeeperRun:
+            def __init__(self, keeper, control, reports, out, err, grace_s):
+                self.keeper, self.reports = keeper, reports
+
+        script = [{"keeper": 101}, {"pid": 102}, {"exit": -15}, {"cleanup": "verified", "detail": "", "exit": -9}]
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "audit.jsonl")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            saved, real = dict(tool._AUDIT), tool._audit_record
+            calls = []
+
+            def failing(rec):  # the record of the last report is not written
+                calls.append(rec)
+                if rec.get("report", {}).get("cleanup"):
+                    raise OSError("no space left")
+                return real(rec)
+            try:
+                tool._AUDIT.update(fd=fd, proc="p", keepers={"s1"})
+                tool._keeper_observe({"_KeeperRun": KeeperRun, "_Reports": Reports})
+                reader = Reports(script)
+                KeeperRun(types.SimpleNamespace(_holdshort_spawn="s1"), 7, reader, None, None, 1.0)
+                with mock.patch.object(tool, "_audit_record", failing):
+                    got = [reader.next(1.0) for _ in script]
+                    if hasattr(reader, "close"):
+                        reader.close()
+                self.assertEqual(got, script)  # the supervisor's reads, unchanged
+            finally:
+                tool._AUDIT.clear()
+                tool._AUDIT.update(saved)
+                os.close(fd)
+            recorded = [dict(json.loads(x), case=world()[1]["launch"]["case"])
+                        for x in Path(path).read_text().splitlines()]
+        preds, w = world()
+        start = {"event": "starting", "pid": 102, "ppid": 101, "proc": "g", "parent": "p", "spawn": "s1"}
+        with tempfile.TemporaryDirectory() as td:
+            k = self.keeper(td, w, [PY, "-c", "pass"])
+
+            def flagged(*reads):
+                got = load_tool().audit_problems([k, w["spawn"], start, *reads], preds, td)[0]
+                return any("no report of the keeper's shows it killed" in p for p in got)
+            self.assertTrue(flagged(*recorded))  # GPT's: the last report's record lost
+            hello, pid, clean = {"keeper": 101}, {"pid": 102}, {"cleanup": "verified", "detail": "", "exit": -15}
+            self.assertFalse(flagged(*keeper_reports(w, hello, pid, None, clean)))  # control: the timeout row's
+            self.assertFalse(flagged(*keeper_reports(w, hello, pid, {"exit": -9})))  # control: an exit, no cleanup
+            self.assertFalse(flagged(*keeper_reports(w, hello, pid, {"exit": -9}, dict(clean, exit=-9))))  # control
+            for bad in (dict(clean, cleanup="done"), dict(clean, detail=None), dict(clean, exit=True),
+                        dict(clean, extra=1), {"cleanup": "verified", "exit": -15}):
+                self.assertTrue(flagged(*keeper_reports(w, hello, pid, None, bad)), bad)
+            reads = keeper_reports(w, hello, pid, None, clean)
+            empty = dict(reads[2], outcome="empty", eof=True)
+            raised = dict(reads[2], outcome="raised", error="OSError")
+            self.assertTrue(flagged(*reads[:2], empty, *reads[3:]))  # an empty read where the timeout was
+            self.assertTrue(flagged(*reads[:2], raised, *reads[3:]))
+            self.assertTrue(flagged(*keeper_reports(w, None, hello, pid, None, clean)))  # a timeout before the hello
+            self.assertTrue(flagged(*reads[:-1]))  # no closing record
+            self.assertTrue(flagged(*reads[:-1], dict(reads[-1], reads=5)))  # a read whose record was lost
+            self.assertTrue(flagged(reads[0], *[dict(r, seq=r["seq"] - 1) for r in reads[2:4]], reads[-1]))
+            fail = keeper_reports(w, hello, {"error": "FileNotFoundError", "errno": "2", "strerror": "x",
+                                             "filename": "y"})
+            self.assertEqual(tool._keeper_line(fail[1]["report"]), None)  # an errno that is no int
+        with tempfile.TemporaryDirectory() as td:
+            fd = os.open(os.path.join(td, "audit.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            saved = dict(tool._AUDIT)
+            try:
+                tool._AUDIT.update(fd=fd, proc="p")
+                with mock.patch.object(tool.os, "write", lambda fd, data: 0), self.assertRaises(OSError):
+                    tool._audit_record({"event": "x"})  # a zero-byte write: no record
+            finally:
+                tool._AUDIT.clear()
+                tool._AUDIT.update(saved)
+                os.close(fd)
+        spec = importlib.util.spec_from_file_location("he_vocabulary", TOOLS / "host_execution.py")
+        he = importlib.util.module_from_spec(spec)
+        sys.modules["he_vocabulary"] = he  # its dataclasses look their module up
+        try:
+            spec.loader.exec_module(he)
+        finally:
+            sys.modules.pop("he_vocabulary", None)
+        self.assertEqual(tool.KEEPER_CLEANUPS, (he.VERIFIED, he.NOT_VERIFIED, he.FAILED, he.NONE_LEFT))
 
     def test_r42_f2_a_childs_whole_startup_is_guarded_and_its_end_must_show_no_code_ran(self):
         """GPT on ea76fca, F2: os.close after the starting record raises (a real child, its descriptor closed
