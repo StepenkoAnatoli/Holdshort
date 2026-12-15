@@ -45,7 +45,9 @@ a path a test chose is production's, and its own acts cover what tests make it d
 inventory accepted at that line (a write of a name it gives, a launch of a command it judged, an import of a module it
 resolves; no exec or compile), and every child must run a repository file or a script the inventory judges at the
 launch that started it; anything else, an event the hook neither judges nor pins included, is a proof failure
-(audit_problems()). Deletes, chmods and the like are counted per test, never judged (AUDIT_RECORDED).
+(audit_problems()). Deletes, chmods and the like are counted per test, never judged against the inventory
+(AUDIT_RECORDED); a removal and a mode or owner change are also checked against every launch's relied-on programs and
+the names walked to them (NAME_CHANGES).
 """
 from __future__ import annotations
 
@@ -4221,6 +4223,13 @@ _OPS: dict[int, list] = {}  # a thread inside a wrapped namespace or truncating 
 OPS_CALLS = {(os, "rename"): 1, (os, "replace"): 1, (os, "link"): 1, (os, "symlink"): 1, (os, "truncate"): 0,
              (shutil, "copyfile"): 1, (shutil, "copy"): 1, (shutil, "copy2"): 1, (shutil, "copytree"): 1,
              (shutil, "move"): 1}  # each: the index of the name it creates, replaces or cuts
+NAME_CHANGES = {  # event: the index of the name it removes, or whose mode or owner it changes: a launch's relied-on
+    "os.remove": 0, "os.rmdir": 0, "shutil.rmtree": 0,  # names and programs can change by these (GPT on 7f43e1a, F4)
+    "os.chmod": 0, "os.chown": 0, "shutil.chown": 0, "shutil.copymode": 1, "shutil.copystat": 1}
+CHANGES_ATOMIC = ("os.remove", "os.rmdir", "os.chmod", "os.chown")  # one system call: raised, it changed nothing
+OPS_CALLS.update({(os, name): 0 for name in ("remove", "unlink", "rmdir", "chmod", "fchmod", "lchmod", "chown",
+                                             "fchown", "lchown") if hasattr(os, name)})  # their completion (F4)
+OPS_CALLS.update({(shutil, "rmtree"): 0, (shutil, "chown"): 0, (shutil, "copymode"): 1, (shutil, "copystat"): 1})
 OPS_EVENTS = ("os.rename", "os.link", "os.symlink", "os.truncate", "shutil.copyfile", "shutil.copytree",
               "shutil.move")  # their audit events (os.replace raises os.rename; shutil.copy and copy2, copyfile)
 
@@ -4229,7 +4238,8 @@ def _audit_op(real, k: int):
     """A namespace or truncating call (OPS_CALLS) as the hook installs it: the call's judged write event carries
     this call's token, and once the call has returned (or raised), a "done" record under that token says when, with
     the identity its destination name then has (lstat: the name itself). That is the write's completion: a write
-    with none stays live to the run's end (GPT on 7cc1cbf, F1). Inside an outer wrapped call, the outer call's."""
+    with none stays live to the run's end (GPT on 7cc1cbf, F1). Inside an outer wrapped call, the outer call's. A
+    removal or a mode or owner change (NAME_CHANGES) is completed the same way (GPT on 7f43e1a, F4)."""
     def op(*args, **kwargs):
         me = threading.get_ident()
         if not _AUDIT or me in _OPS:
@@ -4260,6 +4270,7 @@ def _audit_op(real, k: int):
             except Exception:
                 pass  # no completion: the write stays live
         return out
+    op.__dict__.update(getattr(real, "__dict__", {}))  # what the call carries (shutil.rmtree.avoids_symlink_attacks)
     return op
 
 
@@ -4307,6 +4318,43 @@ def _entry(path: str) -> str:
     if tail in ("", ".", ".."):
         return os.path.realpath(path)
     return os.path.join(os.path.realpath(head or os.curdir), tail)
+
+
+def _name_change(event: str, args) -> dict:
+    """What a removal or a mode or owner change (NAME_CHANGES) acts on, taken in the process that makes it, before the
+    call (GPT on 7f43e1a, F4): its target's names (its directory entry, its last name unfollowed, and its real path:
+    _entry, realpath) and identities (lstat of the one, stat of the other), or, for a descriptor (fchmod, fchown), the
+    identity of the file it names (fstat). "unknown" when they cannot be established: a name relative to a directory
+    descriptor, a target of another type, an error other than its absence."""
+    out: dict = {"change": True}
+    target = args[NAME_CHANGES[event]]
+    dir_fd = args[-1] if event in ("os.remove", "os.rmdir", "os.chmod", "os.chown", "shutil.rmtree") else None
+    if isinstance(target, int):
+        try:
+            st = os.fstat(target)
+            out.update(names=[], ids=[[st.st_dev, st.st_ino]])
+        except OSError as e:
+            out["unknown"] = type(e).__name__
+        return out
+    if isinstance(dir_fd, int) and dir_fd != -1:
+        out["unknown"] = "dir_fd"
+        return out
+    if not isinstance(target, (str, bytes, os.PathLike)):
+        out["unknown"] = type(target).__name__
+        return out
+    path = os.fsdecode(target)
+    entry, real = _entry(path), os.path.realpath(path)
+    ids = []
+    for look, name in ((os.lstat, entry), (os.stat, real)):
+        try:
+            st = look(name)
+            ids.append([st.st_dev, st.st_ino])
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as e:
+            out["unknown"] = type(e).__name__
+    out.update(target=path, names=sorted({entry, real}), ids=ids)
+    return out
 
 
 _OPENS: dict[int, list] = {}  # a thread inside a wrapped open (builtins.open, io.open, os.open): [its token]
@@ -4424,8 +4472,9 @@ def _tracer(out=None):
 # a path the test chose is production's, never checked here; its own acts cover what tests make it do). A test
 # effect is checked against what the static inventory accepted at its line (audit_problems()): a write, a launch, an
 # import, an exec or compile. Deletes, removes, truncates, chmods and the like are recorded and counted only
-# (AUDIT_RECORDED): none creates code that runs or a name the inventory reads. Every other event from a test frame
-# fails closed unless AUDIT_IGNORED pins it with its reason.
+# (AUDIT_RECORDED): none creates code that runs or a name the inventory reads; a removal and a mode or owner change
+# are also checked against every launch's relied-on names (NAME_CHANGES, GPT on 7f43e1a, F4). Every other event from
+# a test frame fails closed unless AUDIT_IGNORED pins it with its reason.
 AUDIT_JUDGED = {  # event: (kind, the index of the path it creates or replaces, for a write)
     "open": ("write", 0), "os.rename": ("write", 1), "os.link": ("write", 1), "os.symlink": ("write", 1),
     "shutil.copyfile": ("write", 1), "shutil.copytree": ("write", 1), "shutil.move": ("write", 1),
@@ -4437,17 +4486,18 @@ AUDIT_JUDGED = {  # event: (kind, the index of the path it creates or replaces, 
     "import": ("import", None), "exec": ("exec", None), "compile": ("exec", None),
 }
 AUDIT_RECORDED = {  # event: why it is counted, never judged
-    "os.remove": "removes a name: nothing it leaves can run or be read as a written name",
-    "os.rmdir": "removes an empty directory",
-    "shutil.rmtree": "removes a tree",
-    "os.chmod": "changes a mode, never a name or content",
-    "os.chown": "changes an owner, never a name or content",
-    "shutil.chown": "changes an owner, never a name or content",
+    "os.remove": "removes a name, writes none (checked against every launch's names: NAME_CHANGES)",
+    "os.rmdir": "removes an empty directory (checked against every launch's names: NAME_CHANGES)",
+    "shutil.rmtree": "removes a tree (checked against every launch's names: NAME_CHANGES)",
+    "os.chmod": "changes a mode, never a name or content (checked against every launch's: NAME_CHANGES)",
+    "os.chown": "changes an owner, never a name or content (checked against every launch's: NAME_CHANGES)",
+    "shutil.chown": "changes an owner, never a name or content (checked against every launch's: NAME_CHANGES)",
     "os.utime": "changes times, never a name or content",
     "os.mkdir": "creates a directory: no code, and a file in it is judged where it is written",
     "tempfile.mkdtemp": "creates a directory: no code, and a file in it is judged where it is written",
     "os.mkfifo": "never raised (CPython audits no mkfifo or mknod): a fifo's name is judged statically only",
-    "shutil.copymode": "copies a mode", "shutil.copystat": "copies a mode and times",
+    "shutil.copymode": "copies a mode (checked against every launch's: NAME_CHANGES)",
+    "shutil.copystat": "copies a mode and times (checked against every launch's: NAME_CHANGES)",
     "os.kill": "signals a process a test started: no name, no content, no code",
     "os.killpg": "signals a process group a test started: no name, no content, no code",
     "signal.pthread_kill": "signals a thread: no name, no content, no code",
@@ -4662,13 +4712,20 @@ def _audit_event(event, args):
             _audit_record({"event": event, "kind": "import", "class": c, "file": filename, "line": line,
                            **_import_fields(args)})
         return  # the reads, compiles and loads of the import itself, and what a standard module's body does
+    change = None  # a removal, or a mode or owner change: its own call, never a step of another shutil call (that
+    if event in NAME_CHANGES and all(f == ("shutil", event[len("shutil."):]) for f in inside  # call's event covers
+                                     if f[0] == "shutil"):  # its steps: copytree's copystat, move's rmtree), F4
+        change = _name_change(event, args)
+        op = _OPS.get(threading.get_ident())  # the wrapped call this is the act of: its return, its completion
+        if op is not None and op[0] is None:
+            op[0] = change["op"] = os.urandom(6).hex()
     outer = inside[-1] if inside else None
     if outer and (outer[0] == "shutil" and outer[1] in AUDIT_SHUTIL and not (
             event == "shutil." + outer[1] or outer[1] in ("copy", "copy2") and event == "shutil.copyfile")
             or outer[0] == "tempfile" and event not in ("tempfile.mkstemp", "tempfile.mkdtemp")
             or outer[0] == "subprocess" and event != "subprocess.Popen"):  # its pipes and os.devnull
         _audit_record({"event": event, "kind": "within", "within": f"{outer[0]}.{outer[1]}", "class": c,
-                       "file": filename, "line": line})
+                       "file": filename, "line": line, **(change or {})})  # tempfile's own removal: checked (F4)
         return  # one step of the shutil, tempfile or subprocess call the test made: that call's event is judged
     if c == "code":
         _audit_code(filename)
@@ -4751,6 +4808,7 @@ def _audit_event(event, args):
         _audit_record(rec)
     elif event in AUDIT_RECORDED:
         rec["kind"] = "recorded"
+        rec.update(change or {})
         _audit_record(rec)
     else:
         rec.update(kind="unknown", args=repr(args)[:200])
@@ -5070,6 +5128,9 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     accessor = getattr(pathlib, "_NormalAccessor", None)  # Python 3.10: pathlib's own reference to io.open
     if accessor is not None and getattr(accessor, "open", None) is not None:
         accessor.open = staticmethod(builtins.open)
+    for name in ("unlink", "rmdir", "chmod", "lchmod", "rename", "replace", "link", "symlink"):  # its references to
+        if accessor is not None and getattr(accessor, name, None) is not None and hasattr(os, name):  # the wrapped
+            setattr(accessor, name, staticmethod(getattr(os, name)))  # calls: their completion (GPT on 7f43e1a, F4)
     sys.addaudithook(_audit_hook)
     _AUDIT["challenge"] = os.urandom(8).hex()  # sys.addaudithook can return without adding the hook (an existing
     sys.audit("holdshort.challenge", _AUDIT["challenge"])  # hook raising RuntimeError on its event): no answer from
@@ -5553,6 +5614,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                     problems.append(f"AUDIT\t{h.get('case', '-')}\ta child (pid {h.get('pid')}) running an image "
                                     "other than the program its launch recorded: refused (GPT on ebcdba2, F3)")
     every_write = [w for found in writes.values() for w in found]
+    changes = [r for r in audit if r.get("change")]  # removals, mode and owner changes (GPT on 7f43e1a, F4)
 
     def finished(w: dict) -> float | None:
         """When w is known to have ended: its synchronous write's verified completion, or its wrapped namespace
@@ -5569,9 +5631,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         return end.get("t") if end is not None else None
 
     def unstable(r: dict, s: dict | None) -> str | None:
-        """A traced write, rename or link reaching a program this launch relies on, from the launch's start (taken
-        before its identities and digest were read) to its end (its exit, else the run's end), a write being live from
-        its open to its completion (finished: else to the run's end): the program that runs and the one its command
+        """A traced write, rename or link, or a removal or a mode or owner change (NAME_CHANGES: its names, an ancestor
+        of one, its identities, GPT on 7f43e1a, F4), reaching a program this launch relies on, from the launch's start
+        (taken before its identities and digest were read) to its end (its exit, else the run's end), a write being live
+        from its open to its completion (finished: else to the run's end): the program that runs and the one its command
         names, the forwarded command's program, and the verified keeper's own script. It reaches one by a name it is
         reached by (its real path, or a name the kernel's walk to it passes through, GPT on 7f43e1a, F2: routes; the
         keeper's script's, script_routes), by a directory above such a name (a namespace change), or by its identity:
@@ -5607,6 +5670,21 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 return f"{w.get('event')} of {w.get('resolved')} (its file not established)"
             if (({tuple(i) for i in (w.get("file_id"), w.get("source_id")) if i} | known) - read) & ids:
                 return f"{w.get('event')} of {w.get('resolved')} (by its identity)"
+        for c in changes:  # a removal, or a mode or owner change, of a name walked or a program (GPT on 7f43e1a, F4)
+            t, over = c.get("t"), finished(c)
+            if t is not None and t > hi or over is not None and over < lo:
+                continue
+            end = returned.get((c.get("proc"), c.get("op"))) if c.get("op") else None
+            if end is not None and end.get("failed") and c.get("event") in CHANGES_ATOMIC:
+                continue  # one system call that raised: nothing changed
+            what = f"{c.get('event')} of {c.get('target', 'a descriptor')}"
+            if c.get("unknown") or end is not None and end.get("failed"):  # its target not known, or a tree's
+                return f"{what} (its target not established)"  # removal that raised part way
+            names = set(c.get("names") or ())
+            if names & paths or any(p.startswith(n.rstrip(os.sep) + os.sep) for n in names for p in paths):
+                return what
+            if {tuple(i) for i in c.get("ids") or ()} & ids:
+                return f"{what} (by its identity)"
         return None
     for proc, found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake
         if len(found) > 1:

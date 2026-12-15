@@ -6866,6 +6866,87 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r44_f4_a_removal_or_mode_change_of_a_relied_on_name_is_a_namespace_change(self):
+        """GPT on 7f43e1a, F4: a removal (os.remove, os.unlink, os.rmdir, shutil.rmtree) was recorded only, so an
+        os.remove of a link the keeper's route passes through (/w/link/host_keeper.py) during its launch never reached
+        the check; a mode change can change a program's lookup. Now a removal and a mode or owner change (os.chmod,
+        fchmod, chown, shutil.chown, copymode, copystat: NAME_CHANGES) carry their target's names and identities,
+        taken in the process that makes them, and their wrapped call's return: inside a launch's interval, by a name
+        walked to a relied-on program, a directory above one, or its identity, they are refused; a target not
+        established (a directory descriptor), or a tree's removal that raised part way, too. Controls: each completed
+        before the launch began; another file; a removal that raised (one system call: nothing removed). The real
+        hook records each with its names, identities and completion, tempfile's own removal of its directory too, and
+        none for a step of another shutil call (copytree's copystat: that call's own event covers it)."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9, script_id=[3, 33],
+                     script_routes=["/w", "/w/link", "/w/real", "/w/real/host_keeper.py"])
+            script = k["script"]
+            base = {"event": "os.remove", "kind": "recorded", "change": True, "class": "test", "file": "tools/fx.py",
+                    "line": 12, "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None,
+                    "t": 11, "target": "/w/link", "names": ["/w/link", "/w/real"], "ids": [[4, 44]]}
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            removed = completed(base, at=12)
+            self.assertTrue(refused(*removed))  # GPT's: the link the route passes through, removed during it
+            self.assertFalse(refused(*completed(dict(base, t=5), at=6)))  # control: removed before it began
+            self.assertTrue(refused(base))  # never known to have returned: live to the run's end
+            self.assertFalse(refused(removed[0], dict(removed[1], failed="PermissionError")))  # control: it raised
+            other = dict(base, target="/w/other", names=["/w/other"], ids=[[4, 45]])
+            self.assertFalse(refused(*completed(other, at=12)))  # control: another file
+            tree = dict(base, event="shutil.rmtree", target=td, names=[td], ids=[[4, 46]])
+            self.assertTrue(refused(*completed(tree, at=12)))  # a directory above the keeper's script
+            partial = completed(dict(tree, names=["/x"]), at=12)
+            self.assertTrue(refused(partial[0], dict(partial[1], failed="OSError")))  # raised part way: unknown
+            mode = dict(base, event="os.chmod", target=script, names=[script], ids=[[3, 33]])
+            self.assertTrue(refused(*completed(mode, at=12)))  # the keeper's script's mode, during the launch
+            self.assertFalse(refused(*completed(dict(mode, t=5), at=6)))  # control: before it began
+            self.assertTrue(refused(*completed(dict(mode, names=[], target=None, ids=[[3, 33]]), at=12)))  # fchmod
+            self.assertTrue(refused(*completed(dict(mode, names=[], ids=[], unknown="dir_fd"), at=12)))
+        with tempfile.TemporaryDirectory() as raw:  # the real hook, in a child process
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            for sub in ("trace", "d", "t/u", "e"):
+                (Path(td) / sub).mkdir(parents=True)
+            for name in ("a", "b", "c"):
+                Path(td, name).write_text("", encoding="utf-8")
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                os.chdir({td!r})
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os, pathlib, shutil, tempfile\\n"
+                             "os.remove('a')\\n"
+                             "pathlib.Path('b').unlink()\\n"
+                             "os.rmdir('d')\\n"
+                             "shutil.rmtree('t')\\n"
+                             "os.chmod('c', 0o600)\\n"
+                             "fd = os.open('c', os.O_RDONLY)\\n"
+                             "os.fchmod(fd, 0o600)\\n"
+                             "os.close(fd)\\n"
+                             "with tempfile.TemporaryDirectory(dir='.') as x:\\n"
+                             "    pass\\n"
+                             "shutil.copytree('e', 'f')\\n", "<string>", "exec"))
+                """)
+            st = os.stat(Path(td, "c"))
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            changes = [r for r in records if r.get("change")]
+            self.assertEqual([r["event"] for r in changes], ["os.remove", "os.remove", "os.rmdir", "shutil.rmtree",
+                                                             "os.chmod", "os.chmod", "shutil.rmtree"], records)
+            # (copytree's own copystat of 'f' is a step of the copy, which its own event covers: no change record)
+            self.assertEqual([r.get("names") for r in changes[:5]],
+                             [[os.path.join(td, n)] for n in ("a", "b", "d", "t", "c")], records)
+            self.assertEqual(changes[5].get("ids"), [[st.st_dev, st.st_ino]])  # fchmod: its descriptor's file
+            self.assertEqual(changes[6].get("kind"), "within")  # tempfile's own removal of its directory
+            ends = {r.get("op") for r in records if r.get("event") == "done"}
+            self.assertTrue(all(r.get("op") in ends for r in changes), records)  # each completed
+
     def test_r44_f3_a_moves_source_is_named_by_the_process_that_moved_it(self):
         """GPT on 7f43e1a, F3: a process whose working directory is the tree renames "tools" to an unrelated name while
         a keeper launch relies on <tree>/tools/host_keeper.py; the matcher, in another directory, expanded "tools" in
