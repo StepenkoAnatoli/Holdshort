@@ -286,7 +286,9 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     # One git directory only where the resolved names are one string: on Windows Path's equality folds case, while
     # NTFS lets a directory be case sensitive, so `<x>/Repo.git` and `<x>/repo.git` of two repositories were one
     # (GPT review of 47e8324, R36-F1). There resolve() gives an existing directory's name as the file system
-    # holds it, so one directory gives one string; on POSIX the comparison is the one Path made.
+    # holds it where it can; where one directory still gives two strings (another name for its volume or share,
+    # a resolution that fails, as resolve() does not require one), the checkout is refused, never taken for
+    # another's (GPT review of 57a5f91, R37-F2). On POSIX the comparison is the one Path made.
     if mine is None or theirs is None or str(theirs) != str(mine):
         raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not a checkout of the repository "
                          f"the gate runs in ({gate_checkout})")
