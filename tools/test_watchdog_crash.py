@@ -1965,6 +1965,23 @@ def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     return out, err, hung, held, unended
 
 
+def close_pipes(proc) -> None:
+    """PROC's stdout and stderr pipes closed, each on its own (an error ignored), and never waited on. On Windows,
+    communicate(timeout) reads each pipe in a thread of its own (Popen's stdout_thread and stderr_thread), which reads
+    it to its end and then closes it, and holds the pipe's lock while it reads: where such a thread still runs (the
+    child, or something it started, still holds the pipe), a close here would wait for that end, without bound, so
+    that pipe is left to its thread (GPT's seventy-fourth review, F4: no unbounded wait on Windows either). Elsewhere
+    communicate reads in the calling thread, and every pipe is closed here."""
+    for pipe, reader in ((proc.stdout, getattr(proc, "stdout_thread", None)),
+                         (proc.stderr, getattr(proc, "stderr_thread", None))):
+        if pipe is None or (reader is not None and reader.is_alive()):
+            continue
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
 def ready_line(stream, seconds: float, who: str) -> bytes:
     """The first line STREAM (a pipe from this runner's own child) gives, read with a deadline of SECONDS: never a
     blocking read. Where none comes within it, or the pipe ends first, an AssertionError naming WHO. B4's read of its
@@ -1994,7 +2011,8 @@ def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeou
     (GPT's seventy-fourth review, F4: past its timeout, subprocess.run kills its child and then waits for it with no
     bound, and its Popen's context manager waits again on exit; on Windows its cleanup can read to the pipes' end): no
     context manager; end_bounded's communicate(timeout=TIMEOUT), then a kill (SIGKILL; TerminateProcess on Windows)
-    and a wait of AFTER_KILL s; its pipes closed each on its own, never read to their end after the deadline. A child
+    and a wait of AFTER_KILL s; its pipes never read to their end after the deadline, and closed by close_pipes, which
+    never waits (a pipe Windows' communicate still reads in a thread of its own is left to that thread). A child
     that did not end within TIMEOUT (killed), whose kill was refused or that was not seen to end within AFTER_KILL s of
     it, or that ended with its pipes still held (by something it started), is an AssertionError naming it, and the run
     fails. Otherwise its CompletedProcess, its output decoded where TEXT as text=True decodes it (the locale's encoding,
@@ -2010,11 +2028,7 @@ def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeou
             proc, timeout, after_kill, f"`{shown}`", f"`{shown}` ended, but its pipes were still held: something it "
                                                     "started runs on")
     finally:
-        for pipe in (proc.stdout, proc.stderr):
-            try:
-                pipe.close()
-            except OSError:
-                pass
+        close_pipes(proc)
     if hung or held or unended:
         raise AssertionError(unended or held or f"`{shown}` did not end within {hung} s (killed)")
     if text:
@@ -2068,11 +2082,7 @@ def install_recording_hook(python: str, hook: dict) -> None:
                 proc, *HOOK_PROBE_BOUNDS, "the hook's probe",
                 "the hook's probe's pipes were still held once it ended: something it started runs on")
         finally:
-            for pipe in (proc.stdout, proc.stderr):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+            close_pipes(proc)
         if hung or held or unended:
             raise AssertionError(f"the probe of the recording hook in {python} did not end as it must: "
                                  f"{unended or held or f'it did not end within {hung} s'}")
@@ -6965,13 +6975,13 @@ class GroupIdReuse(unittest.TestCase):
             text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
             return self.b3_reaper_report(raw, reaper.returncode, hung, held, unended), text(out) + text(err)
         finally:  # each close on its own, so that one refused leaves no other open (the class audit of GPT's
-            # fifty-second review, F2)
-            for close in [lambda: os.close(report_r)] + [pipe.close for pipe in (
-                    (reaper.stdout, reaper.stderr) if reaper is not None else ()) if pipe is not None]:
-                try:
-                    close()
-                except OSError:
-                    pass
+            # fifty-second review, F2); the reaper's pipes by close_pipes, which never waits
+            try:
+                os.close(report_r)
+            except OSError:
+                pass
+            if reaper is not None:
+                close_pipes(reaper)
 
     @staticmethod
     def b3_drain(fd: int, cap: int = 1 << 20) -> bytes:
@@ -8649,15 +8659,39 @@ class GroupIdReuse(unittest.TestCase):
         a child that ends at once (its CompletedProcess, its output decoded; CalledProcessError where checked and it
         ended with 3); a child past its timeout, which its kill ends (named, and killed); a child its kill does not end
         (Popen.kill stood in for, doing nothing, for an uninterruptible process), named as not seen to end; and a child
-        that ends at once, leaving a descendant that holds its pipes (named). Each child is this test's own (each Popen
-        recorded), ended and reaped after its row within a bound, and checked; the descendant, released by the end of
-        a pipe this test holds (it reads it to its end), is shown ended through a pidfd pinned while it runs."""
+        that ends at once, leaving a descendant that holds its pipes (named); and that last child under Windows'
+        communicate (Popen.communicate stood in for by Lib/subprocess.py's Windows _communicate: a thread per pipe,
+        reading it to its end and then closing it), where a close of a pipe its thread still reads would wait for that
+        end (close_pipes leaves it to the thread, which must close it once the descendant is released). Each row runs
+        in a thread of its own, joined within those bounds and 5 s more, so a run that never returns fails its row.
+        Each child is this test's own (each Popen recorded), ended and reaped after its row within a bound, and
+        checked; the descendant, released by the end of a pipe this test holds (it reads it to its end), is shown ended
+        through a pidfd pinned while it runs."""
         from unittest import mock
         if not hasattr(os, "pidfd_open"):
             self.pidfds_unusable("this Python has no pidfd_open, by which the descendant is shown ended")
         import contextlib
         import select
+        import threading
         real_popen, children = subprocess.Popen, []
+
+        def windows_communicate(proc, input=None, timeout=None):  # Popen._communicate on Windows (Lib/subprocess.py)
+            def reader(fh, buffer):  # its _readerthread: the pipe read to its end, then closed
+                buffer.append(fh.read())
+                fh.close()
+            if not hasattr(proc, "stdout_thread"):
+                proc.stdout_buff, proc.stderr_buff = [], []
+                proc.stdout_thread = threading.Thread(target=reader, args=(proc.stdout, proc.stdout_buff), daemon=True)
+                proc.stderr_thread = threading.Thread(target=reader, args=(proc.stderr, proc.stderr_buff), daemon=True)
+                proc.stdout_thread.start()
+                proc.stderr_thread.start()
+            deadline = time.monotonic() + timeout
+            for thread in (proc.stdout_thread, proc.stderr_thread):  # joined within the timeout, else left reading
+                thread.join(max(0.0, deadline - time.monotonic()))
+                if thread.is_alive():
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            return proc.stdout_buff[0], proc.stderr_buff[0]
 
         def recording_popen(*args, **kwargs):
             children.append(real_popen(*args, **kwargs))
@@ -8671,6 +8705,9 @@ class GroupIdReuse(unittest.TestCase):
             except (AssertionError, subprocess.SubprocessError) as e:
                 answer = e
             return answer, time.monotonic() - started
+
+        def into(result, argv, kwargs):  # run's answer, from a thread of its own
+            result.append(run(argv, **kwargs))
         holder = ("import subprocess, sys\n"  # its descendant holds its stdout and stderr, and reads stdin to its end
                   "d = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read()'])\n"
                   "open(sys.argv[1], 'w').write(str(d.pid))\n")
@@ -8682,21 +8719,31 @@ class GroupIdReuse(unittest.TestCase):
                 ("its kill does nothing", [sys.executable, "-c", "import time; time.sleep(30)"], {},
                  ("AssertionError", "nor within 1.0 s of its SIGKILL")),
                 ("a descendant holds its pipes", [sys.executable, "-c", holder, str(self.dir / "descendant.pid")], {},
+                 ("AssertionError", "ended, but its pipes were still held")),
+                ("Windows' communicate, a descendant holds its pipes",
+                 [sys.executable, "-c", holder, str(self.dir / "descendant-w.pid")], {},
                  ("AssertionError", "ended, but its pipes were still held")))
         for row, argv, kwargs, failure in rows:
             with self.subTest(row=row):
                 children.clear()
-                release_r = release_w = pidfd = None
+                release_r = release_w = pidfd = worker = None
+                holds = row.endswith("a descendant holds its pipes")
                 try:
                     with contextlib.ExitStack() as stack:
                         if row == "its kill does nothing":
                             stack.enter_context(mock.patch.object(real_popen, "kill", lambda proc: None))
-                        if row == "a descendant holds its pipes":
+                        if row.startswith("Windows' communicate"):
+                            stack.enter_context(mock.patch.object(real_popen, "communicate", windows_communicate))
+                        if holds:
                             release_r, release_w = os.pipe()
                             kwargs = dict(kwargs, stdin=release_r)
-                        answer, took = run(argv, **kwargs)
-                    if row == "a descendant holds its pipes":  # pinned while it runs (blocked on the pipe)
-                        pidfd = os.pidfd_open(int((self.dir / "descendant.pid").read_text()))
+                        result: list = []
+                        worker = threading.Thread(target=into, args=(result, argv, kwargs), daemon=True)
+                        worker.start()
+                        worker.join(2.0 + 3.0 + 5.0)
+                        answer, took = result[0] if result else ("it had not returned", float("inf"))
+                    if holds:  # pinned while it runs (blocked on the pipe)
+                        pidfd = os.pidfd_open(int(Path(argv[-1]).read_text()))
                     self.assertLess(took, 2.0 + 3.0, f"run_bounded took {took:.1f} s: {answer!r}")
                     if failure is None:
                         self.assertEqual((type(answer).__name__, answer.returncode, answer.stdout), ("CompletedProcess", 0, "ran\n"))
@@ -8720,6 +8767,14 @@ class GroupIdReuse(unittest.TestCase):
                             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                         os.close(pidfd)
                         self.assertTrue(gone, "the descendant did not end once released")
+                    readers = [getattr(c, name, None) for c in children for name in ("stdout_thread", "stderr_thread")]
+                    for thread in [worker, *readers]:  # each joined within a bound once the descendant is released
+                        if thread is not None:
+                            thread.join(10)
+                self.assertFalse(worker.is_alive(), "run_bounded had not returned 10 s after the descendant's release")
+                if row.startswith("Windows' communicate"):  # each pipe left to its reader, which closed it at its end
+                    self.assertTrue(all(r is not None and not r.is_alive() for r in readers), readers)
+                    self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
                 self.assertTrue(children and all(c.returncode is not None for c in children), children)
                 if row in ("past its timeout", "its kill does nothing"):
                     self.assertEqual(children[0].returncode, -int(signal.SIGKILL))
