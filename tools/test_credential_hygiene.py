@@ -3792,5 +3792,24 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(after.returncode, 0, f"git reads it ({after.stderr!r})")
                     self.assertEqual(done, 0, said)
 
+    def test_c66_the_help_and_elsewhere_name_the_refusal_of_the_commit_s_links(self):
+        """Break test of 43b032e, H2: since a03f4bb's H2 a link the commit holds is refused wherever a lookup meets
+        it (C64), but --committed-tree's help still said the commit was looked up "links followed, wherever they
+        lead", and user_checkout.elsewhere() named "a link" on the way as a cause to stage differently. The help
+        names the refusal, and elsewhere() names no link."""
+        out = subprocess.run([sys.executable, str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
+                             env={**os.environ, "COLUMNS": "100"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        text = " ".join(out.stdout.split())
+        self.assertNotIn("wherever they lead", text)
+        self.assertIn("a link the commit holds, at a location or on the way to one, fails closed, its target "
+                      "unread; other links followed", text)
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td).resolve()
+            said = cch.user_checkout.elsewhere(checkout / ".gitconfig", types.SimpleNamespace(path=Path(td).parent),
+                                               checkout)
+        self.assertIn("a directory the working tree has as something else", said)
+        self.assertNotIn("link", said)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

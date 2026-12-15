@@ -1572,9 +1572,10 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--committed-tree", type=Path, default=None,
                     help="audit the commit checked out in this directory: every location the "
                          "--user-checkout run reads, looked up as that checkout (default: this "
-                         "directory) held it with this commit in it (links followed, wherever they "
-                         "lead); a location the commit does not change is left to that run. No "
-                         "baseline entry covers a credential the commit holds")
+                         "directory) held it with this commit in it (a link the commit holds, at a "
+                         "location or on the way to one, fails closed, its target unread; other "
+                         "links followed); a location the commit does not change is left to that "
+                         "run. No baseline entry covers a credential the commit holds")
     args = ap.parse_args(argv)
     if args.committed_tree is not None and any(
             v is not None for v in (args.store_listing, args.gh_config_dir, args.credentials_file,

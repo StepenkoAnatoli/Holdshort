@@ -911,11 +911,12 @@ def files_below(location: str | os.PathLike, checkout: Path, tree: Path, pattern
 def elsewhere(where: Path, loc: Location, checkout: Path) -> str:
     """Why a check refuses a location the commit leads somewhere it does not hold (committed() with a holder
     other than "commit"): what the commit holds on the way makes the hook's checkout read another place than
-    the working tree does, and what is there is not the commit's to judge."""
+    the working tree does, and what is there is not the commit's to judge. A link the commit holds is refused
+    before this (locate()), so it is no cause to name here, as the message did (break test of 43b032e, H2)."""
     return (f"the commit leads {shown(where, checkout)} to {loc.path}, which it does not hold, where the working "
-            "tree does not lead there: an entry on the way (a link, or a directory the working tree has as "
-            "something else) is staged differently from the working tree; stage it as the working tree has it, "
-            "or the working tree as the commit has it")
+            "tree does not lead there: an entry on the way (a directory the working tree has as something else) "
+            "is staged differently from the working tree; stage it as the working tree has it, or the working "
+            "tree as the commit has it")
 
 
 def unresolved(path: str | os.PathLike, e: OSError) -> OSError | None:

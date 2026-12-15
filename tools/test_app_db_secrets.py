@@ -86,6 +86,8 @@ Invariants under test (each one is a real failure mode, not decoration):
        target is never shown: a checkout with core.symlinks=false holds the link as a file of its target's text. A
        link the commit holds below an app root whose name is no store's is not read, as Path.rglob() does not read
        it, and a link of the checkout's own is still followed
+  A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
+       still said links were followed "wherever they lead"
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -1287,6 +1289,18 @@ class AppDbSecrets(unittest.TestCase):
                 self.assertEqual(left.returncode, 0, "the checkout's own, read by the run on the user's checkout\n"
                                  + left.stdout + left.stderr)
 
+
+    def test_a29_the_help_names_the_refusal_of_the_commit_s_links(self):
+        """Break test of 43b032e, H2: since a03f4bb's H2 a link the commit holds is refused wherever the lookup
+        meets it (A28), but --committed-tree's help still said the commit was looked up "links followed, wherever
+        they lead". It names the refusal."""
+        out = subprocess.run([sys.executable, str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
+                             env={**os.environ, "COLUMNS": "100"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        text = " ".join(out.stdout.split())
+        self.assertNotIn("wherever they lead", text)
+        self.assertIn("a link the commit holds, wherever the lookup meets it, fails closed, its target unread; "
+                      "other links followed", text)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

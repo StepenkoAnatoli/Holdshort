@@ -319,8 +319,9 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--committed-tree", type=Path, default=None,
                     help="scan the commit checked out in this directory: every store below each app "
                          "root the --user-checkout run considers, looked up as that checkout (default: "
-                         "this directory) held it with this commit in it (links followed, wherever "
-                         "they lead); a store the commit does not change is left to that run where "
+                         "this directory) held it with this commit in it (a link the commit holds, "
+                         "wherever the lookup meets it, fails closed, its target unread; other links "
+                         "followed); a store the commit does not change is left to that run where "
                          "that run's own scan reads it, and scanned here otherwise")
     args = ap.parse_args(argv)
     if args.committed_tree is not None and args.db_dir is not None:
