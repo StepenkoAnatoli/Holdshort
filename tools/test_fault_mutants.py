@@ -6875,7 +6875,12 @@ class Matcher(unittest.TestCase):
         proved is refused. And os.mkdir (os.makedirs' steps, Path.mkdir, tempfile's own, a directory descriptor's)
         is a change: a new directory at a name a launch's walk passes through, during the launch, is refused. The
         PATH candidate through a missing component and "..": its creation, refused; a disjoint directory, or one made
-        before the launch began, is not (the controls); the same operand through existing directories is proved."""
+        before the launch began, is not (the controls); the same operand through existing directories is proved. GPT
+        on 313010f, F2: the walk is now the kernel's own (openat with O_PATH, step by step), checked against the raw
+        lookup (os.stat of the raw path, unprivileged): a trailing "/" or a component after a file (ENOTDIR), a
+        missing component before the last (ENOENT), a link loop (ELOOP), a directory that cannot be searched followed
+        by ".." (EACCES): each unproved; a last component absent is a recorded absence; every path the kernel reaches
+        is proved, its object the walk's last step. A keeper launch given its script with a trailing "/": refused."""
         tool = load_tool()
         preds, w = world()
         with tempfile.TemporaryDirectory() as raw:
@@ -6939,6 +6944,60 @@ class Matcher(unittest.TestCase):
                              [[os.path.join(td, n)] for n in ("a", "b", "b/c", "d", temp[0], "x/e")], records)
             ends = {r.get("op") for r in records if r.get("event") == "done"}
             self.assertTrue(all(r.get("op") in ends for r in made), records)  # each completed
+
+        with tempfile.TemporaryDirectory() as raw:  # GPT on 313010f, F2: the walk is the kernel's, checked against it
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            os.chmod(td, 0o755)
+            (Path(td) / "tools" / "sub").mkdir()
+            (Path(td) / "shut").mkdir()
+            os.chmod(Path(td, "shut"), 0o600)  # no search permission for anyone, its owner included (unprivileged)
+            os.symlink("sub", Path(td, "tools", "link"))
+            os.symlink("loop", Path(td, "loop"))
+            cases = ["tools/host_keeper.py", "tools/host_keeper.py/", "tools/host_keeper.py/.", "tools/link/..",
+                     "tools/host_keeper.py/../host_keeper.py", "tools/missing/../host_keeper.py", "tools/absent.py",
+                     "tools/link/../host_keeper.py", "loop/x", "loop", "shut/../tools/host_keeper.py"]
+            probe = textwrap.dedent(f"""
+                import importlib.util, json, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                if os.geteuid() == 0:  # the kernel's search permission binds only an unprivileged walk
+                    os.setgid(65534)
+                    os.setuid(65534)
+                out = {{}}
+                for case in {cases!r}:
+                    path = os.path.join({td!r}, case)
+                    try:
+                        st = os.stat(path)
+                        raw = [st.st_dev, st.st_ino]
+                    except OSError as e:
+                        raw = e.errno
+                    walked = fm._walk(path)
+                    out[case] = [raw, walked[-1], walked[0], walked[1], walked[2] if len(walked) == 4 else []]
+                print(json.dumps(out))
+                """)
+            got = json.loads(subprocess.run([sys.executable, "-I", "-c", probe], check=True, timeout=60,
+                                            capture_output=True, text=True).stdout)
+            import errno
+            for case, (raw, proved, names, dirs, files) in got.items():
+                with self.subTest(case=case):
+                    if isinstance(raw, list):  # the kernel reaches it: proved, its object the walk's last step
+                        self.assertTrue(proved)
+                        self.assertIn(raw, dirs + files)
+                    elif raw == errno.ENOENT and case == "tools/absent.py":  # a last component absent: an absence
+                        self.assertTrue(proved)
+                        self.assertEqual(names[-1], os.path.join(td, "tools", "absent.py"))
+                    else:  # ENOTDIR, ENOENT before the last, ELOOP, EACCES: no proof
+                        self.assertFalse(proved, (case, raw))
+            self.assertEqual(got["shut/../tools/host_keeper.py"][0], errno.EACCES)  # unprivileged, as GPT asked
+            self.assertEqual(got["tools/host_keeper.py/"][0], errno.ENOTDIR)
+            self.assertEqual(got["loop/x"][0], errno.ELOOP)
+            ident = tool._launch_identity(None, [PY, "-E", "-s", "tools/host_keeper.py/", *KEEPER_ARGS, "--", PY,
+                                                 "-c", "pass"], td, None)
+            self.assertIn("script", ident.get("unproved", []))  # the launch's reachability, not its realpath's digest
+            self.assertTrue(refused(dict(k, unproved=ident.get("unproved", []),
+                                         script_routes=ident["script_routes"])))  # GPT's trailing slash: refused
 
     def test_r45_f2_every_path_candidate_the_lookup_tries_is_a_dependency_of_its_launch(self):
         """GPT on 9449a74, F2: with PATH=early:late and only late/prog, a launch recorded late/prog's route alone; a

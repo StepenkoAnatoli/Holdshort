@@ -4276,73 +4276,87 @@ def _audit_op(real, k: int):
 
 
 def _walk(path: str | None) -> tuple:
-    """(names, directories, files, proved): a path walked as the kernel walks it (GPT on 7f43e1a, F2): from this
-    process's working directory (its real path) or the root, one component at a time, each named in the directory
-    reached so far (its real path): a symbolic link's own name, then its target's components in its place, so a ".."
-    after a link applies to the directory the link led to, never to the name before it. Every name walked is listed:
-    each directory, each link, the last; a rename, a removal or a mode change of any of them, or of a directory above
-    one, can change what the path reaches. The names of the directories above the start are not listed: they are above
-    every name that is. The identities (st_dev, st_ino) are those of every directory the walk passes through, the start
-    directory and each directory above it included (GPT on 9449a74, F1): a change made through a descriptor (fchmod,
-    fchown) names no path, only its object, and is matched by these; a link is matched by its name, and the last
-    component, a program or a script, by its own identity. A file written is never compared with them: a directory's
-    identity equal to a file's is that number reused. The identities of every other object the walk passes through (a
-    link, an earlier PATH candidate's file, the program or script it reaches) are kept apart, as files (GPT on 313010f,
-    F1). Past 40 links (ELOOP for the kernel), the names walked so far. Proved: every component the walk passes through
-    to reach another exists and is a directory (or a link leading on), as the kernel needs it; a missing component
-    followed by "..", which realpath walks lexically past, is no proof that the path can be reached (GPT on 9449a74,
-    F3). The last component may be absent."""
+    """(names, directories, files, proved): a path walked by the kernel itself (GPT on 313010f, F2), one component at a
+    time from this process's working directory or the root: each component opened with openat(the directory reached,
+    component, O_PATH | O_NOFOLLOW), so the kernel's own search permission and type checks apply at each step; a
+    symbolic link is read and its target's components walked in its place (a ".." after a link applies to the
+    directory the link led to); "." and ".." are opened through the kernel too (openat(dirfd, "..") fails where the
+    directory reached cannot be searched); a component followed by anything, a trailing "/" included, must be a
+    directory. Every name walked is listed, each named in the directory reached so far (its real path), the last
+    included, whether or not it exists: a rename, a removal, a creation or a mode change of any of them, or of a
+    directory above one, can change what the path reaches. The identities (st_dev, st_ino) of each step, by fstat of
+    the descriptor the kernel opened: directories (the start directory included) apart from every other object (a
+    link, an earlier PATH candidate's file, the program or script reached: files); a file written is never compared
+    with the directories (a directory's identity equal to a file's is that number reused). Proved: every step opened;
+    a last component that does not exist (ENOENT) is a recorded absence, still proved; any other failure (ENOENT
+    before the last component, ENOTDIR, EACCES, ELOOP past 40 links, any error) is unproved, and the walk stops
+    there."""
     if path is None:
         return [], [], [], True
     p = os.fsdecode(path)
-    here = os.sep if os.path.isabs(p) else os.getcwd()
-    names, ids, files, hops, proved = [], [], [], 0, True
-    above = here
-    while True:  # the start directory, and each directory above it
-        try:
-            st = os.stat(above)
-            ids.append([st.st_dev, st.st_ino])
-        except OSError:
-            pass
-        if os.path.dirname(above) == above:
-            break
-        above = os.path.dirname(above)
-    pending = p.split(os.sep)
-    while pending:
-        part = pending.pop(0)
-        if part in ("", "."):
-            continue
-        if part == "..":
-            here = os.path.dirname(here)
-            continue
-        name = os.path.join(here, part)
-        names.append(name)
-        more = any(x != "" for x in pending)  # a component follows: this one must be traversed
-        try:
-            st = os.lstat(name)
-        except OSError:  # no such name: the walk goes on through it, unproved if it must traverse it
-            proved = proved and not more
+    names, dirs, files, proved, hops, held = [], [], [], True, 0, []
+
+    def keep(fd: int) -> tuple:
+        held.append(fd)
+        st = os.fstat(fd)
+        return fd, [st.st_dev, st.st_ino], st.st_mode
+    try:
+        if os.path.isabs(p):
+            here, (at, ident, _) = os.sep, keep(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))
+        else:
+            here, (at, ident, _) = os.getcwd(), keep(os.open(os.curdir, os.O_PATH | os.O_DIRECTORY))
+        dirs.append(ident)
+        pending = p.split(os.sep)
+        while pending:
+            part = pending.pop(0)
+            if part == "":
+                continue
+            if part in (".", ".."):
+                try:
+                    at, ident, _ = keep(os.open(part, os.O_PATH | os.O_DIRECTORY, dir_fd=at))
+                except OSError:
+                    proved = False
+                    break
+                if part == "..":
+                    here = os.path.dirname(here)
+                    dirs.append(ident)
+                continue
+            name = os.path.join(here, part)
+            names.append(name)
+            try:
+                fd, ident, mode = keep(os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=at))
+            except FileNotFoundError:
+                proved = proved and not pending  # the last component absent: a recorded absence; before it: no proof
+                break
+            except OSError:
+                proved = False
+                break
+            if stat.S_ISLNK(mode):
+                files.append(ident)
+                hops += 1
+                if hops > 40:
+                    proved = False
+                    break
+                target = os.readlink(part, dir_fd=at)
+                if os.path.isabs(target):
+                    here, (at, ident, _) = os.sep, keep(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))
+                pending = target.split(os.sep) + pending
+                continue
+            if stat.S_ISDIR(mode):
+                dirs.append(ident)
+                here, at = name, fd
+                continue
+            files.append(ident)
+            if pending:  # a component, or a trailing "/", follows a file: ENOTDIR
+                proved = False
+                break
             here = name
-            continue
-        (ids if stat.S_ISDIR(st.st_mode) else files).append([st.st_dev, st.st_ino])
-        if not stat.S_ISLNK(st.st_mode):
-            proved = proved and not (more and not stat.S_ISDIR(st.st_mode))
-            here = name
-            continue
-        hops += 1
-        if hops > 40:
-            proved = False
-            break
-        try:
-            target = os.readlink(name)
-        except OSError:
-            proved = False
-            here = name
-            continue
-        if os.path.isabs(target):
-            here = os.sep
-        pending = target.split(os.sep) + pending
-    return names, ids, files, proved
+    except OSError:
+        proved = False
+    finally:
+        for fd in held:
+            os.close(fd)
+    return names, dirs, files, proved
 
 
 def _route(path: str | None) -> list:
