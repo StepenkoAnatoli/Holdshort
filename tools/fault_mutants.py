@@ -4719,6 +4719,14 @@ def _audit_event(event, args):
                 rec["source_id"], err = _ident(rec["source"])  # the file it links, moves or copies (F5)
                 if err:
                     rec["source_id_error"] = err
+                if event in ("os.rename", "shutil.move", "os.link"):  # the names it takes away or links, here, in
+                    try:  # this process, before the call: never resolved later or elsewhere (GPT on 7f43e1a, F3)
+                        rec["source_names"] = [_entry(rec["source"]), os.path.realpath(rec["source"])]
+                    except (TypeError, ValueError, OSError) as e:
+                        rec["source_names_error"] = type(e).__name__  # none: its source is unknown
+            if event in ("os.rename", "os.link", "os.symlink") and any(
+                    isinstance(a, int) and a != -1 for a in args[2:]):  # a name relative to a directory descriptor
+                rec["dir_fd"] = True  # is not one this process's directory gives: unknown (GPT on 7f43e1a, F3)
         elif kind == "launch":
             if event == "subprocess.Popen":
                 rec["argv"] = _audit_argv(args[1])
@@ -5494,7 +5502,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         if x.get("event") == "tempfile.mkstemp":
             return set()
         after = returned.get((proc, x.get("op"))) if x.get("op") else None
-        if after is None or x.get("source_id_error") or x.get("file_id_error"):
+        if after is None or x.get("source_id_error") or x.get("file_id_error") or x.get("dir_fd"):
             return None
         if after.get("failed"):
             return set() if x.get("event") in ("os.rename", "os.link", "os.symlink", "os.truncate") else None
@@ -5585,9 +5593,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if known == set() and w.get("event") != "tempfile.mkstemp":
                 continue  # a call that raised having changed nothing (an open: only by its flags, F1)
             names = {w.get("resolved"), w.get("absolute")}
-            moving = w.get("event") in ("os.rename", "shutil.move")  # takes its source's name away; a copy or a
-            if moving and isinstance(w.get("source"), str):  # link only reads its source (a link's alias: by identity)
-                names |= {os.path.realpath(w["source"]), os.path.abspath(w["source"])}
+            if w.get("event") in ("os.rename", "shutil.move"):  # takes its source's name away; a copy or a link only
+                if not w.get("source_names"):  # reads its source (a link's alias: by identity). Its names as the
+                    return f"{w.get('event')} of {w.get('source')} (its source's names not recorded)"  # process that
+                names |= set(w["source_names"])  # moved it had them, never resolved here (GPT on 7f43e1a, F3)
             read = ({tuple(w["source_id"])} if w.get("source_id") and w.get("event") not in (
                 "os.rename", "shutil.move", "os.link") else set())  # a copy's source: read, never changed
             names.discard(None)

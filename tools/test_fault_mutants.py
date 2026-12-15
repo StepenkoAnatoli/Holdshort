@@ -6866,6 +6866,57 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r44_f3_a_moves_source_is_named_by_the_process_that_moved_it(self):
+        """GPT on 7f43e1a, F3: a process whose working directory is the tree renames "tools" to an unrelated name while
+        a keeper launch relies on <tree>/tools/host_keeper.py; the matcher, in another directory, expanded "tools" in
+        its own, and the move of a relied-on name was accepted. Now the hook records a rename's, a move's and a link's
+        source names (its directory entry and its real path) in the process that made the call, before it; the matcher
+        compares those, and a move whose source names are not recorded is unknown: refused. Control: the same move
+        completed before the launch began. A name relative to a directory descriptor (src_dir_fd, dst_dir_fd, dir_fd)
+        is unknown too."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            base = {"event": "os.rename", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11,
+                    "path": "/unrelated/dest", "resolved": "/unrelated/dest", "absolute": "/unrelated/dest",
+                    "source": "tools", "source_id": [8, 88], "source_names": [os.path.join(td, "tools")] * 2}
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertNotEqual(os.path.realpath("tools"), os.path.join(td, "tools"))  # the matcher is elsewhere
+            self.assertTrue(refused(*completed(base, at=12)))  # GPT's: a relative source, moved during the launch
+            self.assertFalse(refused(*completed(dict(base, t=5), at=6)))  # control: before the launch began
+            self.assertTrue(refused(*completed({x: v for x, v in base.items() if x != "source_names"}, at=12)))
+            self.assertTrue(refused(*completed(dict(base, source_names=["/a"] * 2, path="/b", resolved="/b",
+                                                    absolute="/b", source_id=[8, 89], dir_fd=True), at=12)))
+        with tempfile.TemporaryDirectory() as raw:  # the real hook, in a child process
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            for sub in ("trace", "work/tools", "elsewhere"):
+                (Path(td) / sub).mkdir(parents=True)
+            Path(td, "y").write_text("", encoding="utf-8")
+            os.symlink(os.path.join(td, "elsewhere"), Path(td, "work", "ln"))
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                os.chdir({td!r} + '/work')
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os\\n"
+                             "os.rename('tools', {td!r} + '/dest')\\n"
+                             "os.rename('ln/../y', {td!r} + '/z')\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            moves = [r for r in records if r.get("event") == "os.rename"]
+            self.assertEqual([r.get("source_names") for r in moves],
+                             [[os.path.join(td, "work", "tools")] * 2, [os.path.join(td, "y")] * 2], records)
+
     def test_r44_f2_a_route_is_walked_as_the_kernel_walks_it(self):
         """GPT on 7f43e1a, F2: with outer/link -> ../tools/sub, the operand outer/link/../host_keeper.py reaches
         tools/host_keeper.py (the ".." applies to the directory the link led to), but the walk normalized ".." first
@@ -7235,11 +7286,11 @@ class Matcher(unittest.TestCase):
             self.assertTrue(refused(raised, failed))  # GPT on 7f43e1a, F1: an open that raised having truncated
             self.assertFalse(refused(dict(raised, destroys=False), dict(failed, failed="FileNotFoundError")))  # control
             moved = dict(base, event="os.rename", path=td, resolved=os.path.realpath(td), absolute=td,
-                         source="/tmp/elsewhere")
+                         source="/tmp/elsewhere", source_names=["/tmp/elsewhere"] * 2)
             self.assertTrue(refused(moved))  # a directory above the script, never known to have ended
             self.assertFalse(refused(*completed(moved)))  # control: its return before the launch
             via = dict(base, event="os.rename", path="/w/link", resolved="/w/real", absolute="/w/link",
-                       source="/tmp/other", t=11)
+                       source="/tmp/other", source_names=["/tmp/other"] * 2, t=11)
             self.assertTrue(refused(*completed(via, at=12)))  # a name a link on the way leads through
             self.assertTrue(refused(*completed(dict(via, path="/w/q", resolved="/w/q", absolute="/w/q",
                                                     event="os.link", source="/w/s", source_id=[3, 33]), at=12)))
@@ -7250,8 +7301,10 @@ class Matcher(unittest.TestCase):
             copied = dict(other, event="shutil.copyfile", source=script, source_id=[3, 33])
             self.assertFalse(refused(*completed(copied, at=12)))  # control: a copy only reads its source
             self.assertFalse(refused(*completed(dict(copied, event="shutil.copytree", source=td), at=12)))  # control
-            self.assertTrue(refused(*completed(dict(copied, event="shutil.move"), at=12)))  # a move takes it away
-            self.assertTrue(refused(*completed(dict(copied, event="shutil.move", source=td, source_id=None), at=12)))
+            self.assertTrue(refused(*completed(dict(copied, event="shutil.move", source_names=[script] * 2),
+                                               at=12)))  # a move takes it away
+            self.assertTrue(refused(*completed(dict(copied, event="shutil.move", source=td, source_id=None,
+                                                    source_names=[td] * 2), at=12)))
         with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
             out = Path(td) / "trace"
             out.mkdir()
