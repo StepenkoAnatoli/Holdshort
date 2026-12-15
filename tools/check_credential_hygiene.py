@@ -1120,7 +1120,10 @@ MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before i
 # git's words, untranslated and with no trace before them (git_words_env()), where it will not expand a ~user/ path,
 # which it shows as git_shown() does (config.c git_config_pathname() die()s so, interpolate_path() having found no such
 # user): its whole stderr then, at exit 128. Seen so with git 2.43; C63 asks each git CI runs, whose refusal must be
-# told by these words
+# told by these words. Matched exactly, and never loosened to match more: a refusal whose words differ is none this
+# check saw git make, and the include fails closed, not skipped (GPT review of 43b032e, R40-F1). So it is where git
+# 2.43 cuts its message, at 4096 bytes, for a path near that long (C67, which follows each git CI runs); and it
+# would be with a git that ends the line with CRLF, or words or an encoding of the path other than these
 UNEXPANDED_USER = b"fatal: failed to expand user dir in: '%s'\n"
 
 

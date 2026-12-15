@@ -3811,5 +3811,38 @@ class CredentialHygiene(unittest.TestCase):
         self.assertIn("a directory the working tree has as something else", said)
         self.assertNotIn("link", said)
 
+    def test_c67_git_s_refusal_is_told_by_its_exact_words_or_the_include_fails_closed(self):
+        """GPT review of 43b032e, R40-F1: git's refusal to expand a ~user/ path is told by its exact words
+        (UNEXPANDED_USER), and a refusal whose words differ fails closed, never skipped. Git 2.43 cuts its message at
+        4096 bytes, so for a path near that long its words differ: the include, in a file the commit does not change
+        below an includeIf whose condition does not hold (which git leaves unread, git config --list exiting 0),
+        then fails closed, where the same include with a short path is skipped as git skips it. Git is the oracle:
+        a git whose words for the long path are whole has it skipped too."""
+        for case, rest in (("short", "inc.cfg"), ("near git's message limit", "a" * 4100)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = self._link_case(tmp)
+                include = f"~holdshort-no-such-user-c67/{rest}"
+                (checkout / ".gitconfig").write_text(
+                    f'[includeIf "gitdir:/holdshort-no-such-dir-c67/"]\n\tpath = {include}\n', encoding="utf-8")
+                git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
+                git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                     env=git_home)
+                self.assertEqual(git.returncode, 0, f"precondition: git reads the file ({git.stderr!r})")
+                asked = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", include,
+                                        "-z", "--get", "holdshort.include"], capture_output=True, timeout=60,
+                                       env=cch.git_words_env(env))
+                self.assertEqual((asked.returncode, asked.stdout), (128, b""), f"precondition: git refuses ({asked!r})")
+                whole = asked.stderr == cch.UNEXPANDED_USER % cch.git_shown(os.fsencode(include))
+                if case == "short":
+                    self.assertTrue(whole, f"precondition: git's words for a short path ({asked.stderr!r})")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                if whole:
+                    self.assertEqual(done, 0, said)             # git's own refusal: left unread, as git leaves it
+                else:
+                    self.assertLess(len(asked.stderr), len(include))    # cut: the path is not all there
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("which git expands from that user's home", said)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
