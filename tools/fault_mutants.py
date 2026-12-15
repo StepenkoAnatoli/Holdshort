@@ -4530,10 +4530,9 @@ def _audit_event(event, args):
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
                 sync = _SYNC.get(threading.get_ident())
-                if rec["resolved"].endswith(".py"):  # the file its path names as it opens, if any (F4)
-                    rec["file_id"], err = _ident(rec["resolved"])
-                    if err:
-                        rec["file_id_error"] = err
+                rec["file_id"], err = _ident(rec["resolved"])  # the file its path names as it opens, if any,
+                if err:  # whatever its suffix (GPT on ebcdba2, F4; on ea76fca, F4)
+                    rec["file_id_error"] = err
                 if rec["resolved"].endswith(".py") and sync is not None and event == "open":  # inside a synchronous
                     rec["write"], rec["sync"] = sync[0], sync[1]  # write: its call's token; completed at its return
                 elif rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
@@ -4951,6 +4950,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         return os.path.realpath(os.path.join(where, operand)) if operand else None
     out["script"] = script(argv)
     out["script_sha"] = _file_sha(out["script"])
+    out["script_id"] = _ident(out["script"])[0]  # its identity then: what a later write could reach (F4)
     if "--" in argv:
         given = argv[argv.index("--") + 1:]
         out["forward_script"] = script(given)
@@ -5201,7 +5201,28 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                 if want is not None and list(h["exe_id"]) != list(want):
                     problems.append(f"AUDIT\t{h.get('case', '-')}\ta child (pid {h.get('pid')}) running an image "
                                     "other than the program its launch recorded: refused (GPT on ebcdba2, F3)")
-    written_dirs = {d for w in writes.values() for r in w for d in (r["resolved"], os.path.dirname(r["resolved"]))}
+    every_write = [w for found in writes.values() for w in found]
+
+    def unstable(r: dict, s: dict | None) -> str | None:
+        """A traced write, rename or link reaching a program this launch relies on, by its path or its identity,
+        from the launch (when its identities and digest were taken) to its end (its exit, else the run's end): the
+        program that runs and the one its command names, the forwarded command's program, and the verified keeper's
+        own script. Its launch-time snapshot is then no evidence of what ran (GPT on ea76fca, F4)."""
+        keeper = _keeper_launch(r, root, head_shas())
+        paths = {p for p in (r.get("program"), r.get("named"), r.get("forward_program"),
+                             r.get("script") if keeper else None) if p}
+        ids = {tuple(i) for i in (r.get("program_id"), r.get("named_id"), r.get("forward_program_id"),
+                                  r.get("script_id") if keeper else None) if i}
+        end = exits.get((s.get("proc"), s.get("spawn"))) if s else None
+        lo, hi = r.get("t", float("-inf")), (end or {}).get("t", float("inf"))
+        for w in every_write:
+            t = w.get("t")
+            if t is not None and not lo <= t <= hi:
+                continue
+            source = os.path.realpath(w["source"]) if isinstance(w.get("source"), str) else None
+            if w.get("resolved") in paths or source in paths or tuple(w.get("file_id") or ()) in ids:
+                return f"{w.get('event')} of {w.get('resolved')}"
+        return None
     for proc, found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake
         if len(found) > 1:
             problems.append(f"AUDIT\t{found[0].get('case', '-')}\ta child (pid {found[0].get('pid')}) that recorded "
@@ -5565,12 +5586,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             refused.add(id(r))  # empty attribution included), the code under test's too (GPT on c53d5cc, F4)
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: "
                             f"{program_problem(r)}")
-        program = r.get("program") or ""
-        if s is not None and s.get("ok") and any(program == d or program.startswith(d.rstrip(os.sep) + os.sep)
-                                                 for d in written_dirs):  # a launch-time snapshot of a file the
-            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program in a "
-                            "directory the run writes: its launch-time identity is no proof of what ran (an unhooked "
-                            "child's identity is that snapshot alone): refused (GPT on ebcdba2, F3)")  # run can change
+        moved = unstable(r, s) if s is not None and s.get("ok") else None
+        if moved:  # a launch-time snapshot the run changed: no proof of what ran (GPT on ebcdba2, F3; on ea76fca, F4)
+            problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a program it "
+                            f"relies on (the program, the one its command names, the forwarded program, the keeper's "
+                            f"script) was reached by a traced write during the launch ({moved[:100]}): its launch-time "
+                            "identity is no proof of what ran: refused (GPT on ea76fca, F4)")
         if s is None:
             problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]} whose start the "
                             "hook did not record (GPT on eeed58f, F2)")

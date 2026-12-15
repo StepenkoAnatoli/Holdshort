@@ -6898,6 +6898,37 @@ class Matcher(unittest.TestCase):
             self.assertTrue(refused(*keeper_reports(w, {"keeper": 101}, right, spawn="s9")))  # another launch's
             self.assertFalse(refused(*keeper_reports(w, {"keeper": 101}, right)))  # control
 
+    def test_r42_f4_a_program_a_launch_relies_on_stays_unwritten_through_the_launch(self):
+        """GPT on ea76fca, F4: the verified keeper launched at t=10 (its interpreter, its script, the forwarded
+        interpreter by a hard link /w/python); a write onto the keeper's script after its digest, a rename onto it, a
+        write through another name of it (its identity), a write onto the forwarded program's path or its identity:
+        each refused (its launch-time snapshot is no proof of what ran). Control: the same writes before the launch.
+        The hook records every write's file identity, whatever its suffix, and the script's identity at launch."""
+        import inspect
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            tool = load_tool()
+            k = dict(self.keeper(td, w, ["/w/python", "-c", "pass"]), t=10, script_id=[3, 33],
+                     forward_program="/w/python", forward_program_id=PYID)
+            script = k["script"]
+            base = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11}
+            writes = [dict(base, path=script, resolved=script),
+                      dict(base, event="os.rename", path=script, resolved=script, source="/tmp/evil.py"),
+                      dict(base, path="/tmp/alias.py", resolved="/tmp/alias.py", file_id=[3, 33]),
+                      dict(base, path="/w/python", resolved="/w/python"),
+                      dict(base, path="/w/other", resolved="/w/other", file_id=PYID)]
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            for wr in writes:
+                self.assertTrue(refused(wr), wr)
+                self.assertFalse(refused(dict(wr, t=5)), wr)  # control: before the launch
+            got = tool._launch_identity(None, [sys.executable, script, "--", "x"], td, None)
+            self.assertEqual(got["script_id"], tool._file_id(script))
+        self.assertIn('rec["file_id"], err = _ident(rec["resolved"])', inspect.getsource(tool._audit_event))
+
     def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
         """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
         handshake in a distinct descendant naming that launch's token, no main code for the descendant, and an end
@@ -6994,11 +7025,11 @@ class Matcher(unittest.TestCase):
         self.assertTrue(any("running an image other than the program its launch recorded" in p for p in got), got)
         self.assertEqual(self.problems(preds, w.values()), [])  # control: the image its launch recorded
         wrote = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
-                 "path": "/usr/bin/x", "resolved": "/usr/bin/x", "pid": 100, "proc": "p", "case": w["launch"]["case"],
+                 "path": PY, "resolved": PY, "pid": 100, "proc": "p", "case": w["launch"]["case"],
                  "inside": [], "caller": None, "t": 0}
         got = self.problems(preds, [wrote, dict(w["launch"], program="/usr/bin/python3-fixture"),
                                     *[r for k, r in w.items() if k != "launch"]])
-        self.assertTrue(any("a program in a directory the run writes" in p for p in got), got)
+        self.assertTrue(any("a program it relies on" in p for p in got), got)  # its own file, written (F4 since)
 
     def test_r41_f4_overlapping_writes_are_grouped_by_the_files_identity(self):
         """GPT on ebcdba2, F4: two judged synchronous writes reaching one file by two names (a hard link), their
