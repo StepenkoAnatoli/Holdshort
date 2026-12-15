@@ -4264,23 +4264,49 @@ def _audit_op(real, k: int):
 
 
 def _route(path: str | None) -> list:
-    """The absolute names a path is reached by: the path, each name a symbolic link on the way leads to, and the
-    last (its real path), so a rename or link of any of them, or of a directory above one, reaches it (GPT on
-    7cc1cbf, F1)."""
+    """The names a path is reached by, walked as the kernel walks it (GPT on 7f43e1a, F2): from this process's working
+    directory (its real path) or the root, one component at a time, each named in the directory reached so far (its
+    real path): a symbolic link's own name, then its target's components in its place, so a ".." after a link applies
+    to the directory the link led to, never to the name before it. Every name walked is listed: each directory, each
+    link, the last; a rename, a removal or a mode change of any of them, or of a directory above one, can change what
+    the path reaches. The names of the directories above this process's working directory are not listed: they are
+    above every name that is. Past 40 links (ELOOP for the kernel), the names walked so far."""
     if path is None:
         return []
-    names, p = [], os.path.abspath(os.fsdecode(path))
-    for _ in range(40):
-        names.append(p)
-        parts = p.split(os.sep)
-        for i in range(2, len(parts) + 1):
-            prefix = os.sep.join(parts[:i])
-            if os.path.islink(prefix):
-                p = os.path.normpath(os.path.join(os.path.dirname(prefix), os.readlink(prefix), *parts[i:]))
-                break
-        else:
+    p = os.fsdecode(path)
+    here = os.sep if os.path.isabs(p) else os.getcwd()
+    pending, names, hops = p.split(os.sep), [], 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            here = os.path.dirname(here)
+            continue
+        name = os.path.join(here, part)
+        names.append(name)
+        try:
+            target = os.readlink(name)
+        except OSError:  # no link (or no such name): the walk goes on through it
+            here = name
+            continue
+        hops += 1
+        if hops > 40:
             break
+        if os.path.isabs(target):
+            here = os.sep
+        pending = target.split(os.sep) + pending
     return names
+
+
+def _entry(path: str) -> str:
+    """The directory entry a call on path acts on (its last name unfollowed), named as the kernel reaches it: the real
+    path of its directory, then its last name (GPT on 7f43e1a, F2); never a lexical normalization, which takes a ".."
+    after a link to the wrong directory. A path ending in "", "." or "..": its real path."""
+    head, tail = os.path.split(os.fsdecode(path))
+    if tail in ("", ".", ".."):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(head or os.curdir), tail)
 
 
 _OPENS: dict[int, list] = {}  # a thread inside a wrapped open (builtins.open, io.open, os.open): [its token]
@@ -4671,7 +4697,8 @@ def _audit_event(event, args):
             rec["path"] = os.fsdecode(args[k]) if isinstance(args[k], (str, bytes, os.PathLike)) else repr(args[k])
             if isinstance(args[k], (str, bytes, os.PathLike)):
                 rec["resolved"] = os.path.realpath(rec["path"])  # where it lands, from this process's directory
-                rec["absolute"] = os.path.abspath(rec["path"])  # the name it acts on, its last link unfollowed (F1)
+                rec["absolute"] = _entry(rec["path"])  # the name it acts on, its last link unfollowed (F1), its
+                # directory reached as the kernel reaches it (GPT on 7f43e1a, F2)
                 sync = _SYNC.get(threading.get_ident())
                 rec["file_id"], err = _ident(rec["resolved"])  # the file its path names as it opens, if any,
                 if err:  # whatever its suffix (GPT on ebcdba2, F4; on ea76fca, F4)
@@ -5167,12 +5194,19 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     path with a separator resolved in that directory, a bare name on the PATH the child is given); the script it is
     told to run (its operand resolved in that directory, as the child resolves it) and that file's sha256 then; and,
     for a command after "--" (the keeper's), the same for that command's script. Real paths: the matcher never
-    resolves a name in its own directory."""
+    resolves a name in its own directory. The names each program and script is reached by (routes, script_routes)
+    are walked as the kernel walks them, through the working directory as given (cwd=, a link in it included), not
+    its real path (GPT on 7f43e1a, F2)."""
     import shutil
-    where = os.path.realpath(os.fsdecode(cwd) if cwd is not None else os.getcwd())
+    given_cwd = os.fsdecode(cwd) if cwd is not None else None
+    where = os.path.realpath(given_cwd if given_cwd is not None else os.getcwd())
+
+    def walk(name: str) -> list:  # the names a child given this working directory reaches name by
+        return _route(os.path.join(given_cwd, name) if given_cwd is not None else name)
     search = None  # why a name's PATH search is not one this function models (GPT on c53d5cc, F2): refused
 
-    routes: list = []  # every name each program is reached by (_route): what a rename can change (F1)
+    routes: list = []  # the names the kernel's walk to each program passes through (_route): what a rename can
+    # change (GPT on 7cc1cbf, F1; walked in the kernel's order, GPT on 7f43e1a, F2)
     script_routes: list = []  # the same for the script: relied on only where it runs unhooked (the keeper's)
 
     def resolve(name):
@@ -5181,7 +5215,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             return None
         name = os.fsdecode(name)
         if os.sep in name or (os.altsep and os.altsep in name):
-            routes.extend(_route(os.path.join(where, name)))
+            routes.extend(walk(name))
             return os.path.realpath(os.path.join(where, name))
         if env is not None and not any(k in env for k in ("PATH", b"PATH")):
             search = "the child's environment has no PATH (it would search the platform's default)"
@@ -5206,7 +5240,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
 
     def script(command):
         operand = _script_operand(command)
-        script_routes.extend(_route(os.path.join(where, operand)) if operand else [])
+        script_routes.extend(walk(operand) if operand else [])
         return os.path.realpath(os.path.join(where, operand)) if operand else None
     out["script"] = script(argv)
     out["script_sha"] = _file_sha(out["script"])
@@ -5531,11 +5565,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         before its identities and digest were read) to its end (its exit, else the run's end), a write being live from
         its open to its completion (finished: else to the run's end): the program that runs and the one its command
         names, the forwarded command's program, and the verified keeper's own script. It reaches one by a name it is
-        reached by (its real path, or a name a link on the way leads to: routes; the keeper's script's, script_routes),
-        by a directory above such a name (a namespace change), or by its identity: the write's destination's, before
-        and after, and a rename's, a move's or a link's source's (a rename or a move also by its source's name; a copy
-        only reads its source). Its launch-time snapshot is then no evidence of what ran (GPT on ea76fca, F4; on
-        7cc1cbf, F1)."""
+        reached by (its real path, or a name the kernel's walk to it passes through, GPT on 7f43e1a, F2: routes; the
+        keeper's script's, script_routes), by a directory above such a name (a namespace change), or by its identity:
+        the write's destination's, before and after, and a rename's, a move's or a link's source's (a rename or a move
+        also by its source's name; a copy only reads its source). Its launch-time snapshot is then no evidence of what
+        ran (GPT on ea76fca, F4; on 7cc1cbf, F1)."""
         keeper = _keeper_launch(r, root, head_shas())
         paths = {p for p in (r.get("program"), r.get("named"), r.get("forward_program"),
                              r.get("script") if keeper else None) if p} | set(r.get("routes") or ()) | set(

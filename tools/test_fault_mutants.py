@@ -6866,6 +6866,47 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r44_f2_a_route_is_walked_as_the_kernel_walks_it(self):
+        """GPT on 7f43e1a, F2: with outer/link -> ../tools/sub, the operand outer/link/../host_keeper.py reaches
+        tools/host_keeper.py (the ".." applies to the directory the link led to), but the walk normalized ".." first
+        and recorded only outer/host_keeper.py: replacing outer/link during the keeper's launch redirected the operand
+        and no check saw it. Now each component is walked as the kernel walks it, and every name walked is listed:
+        outer/link among them; a working directory given as a link is walked as given, its link listed; a call's
+        directory entry (_entry) is named the same way. The matcher: a rename onto outer/link inside the launch's
+        interval is refused; completed before the launch began, it is not (the control)."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)  # its script: tools/host_keeper.py
+            (Path(td) / "tools" / "sub").mkdir()
+            (Path(td) / "outer").mkdir()
+            os.symlink("../tools/sub", Path(td, "outer", "link"))
+            os.symlink("tools", Path(td, "lnk"))
+            script, link = os.path.join(td, "tools", "host_keeper.py"), os.path.join(td, "outer", "link")
+            got = tool._route(os.path.join(td, "outer", "link", "..", "host_keeper.py"))
+            self.assertIn(link, got)  # GPT's: the link the operand passes through
+            self.assertEqual(got[-1], script)  # where the kernel arrives
+            self.assertNotIn(os.path.join(td, "outer", "host_keeper.py"), got)  # never the lexical name
+            self.assertEqual(tool._entry(os.path.join(link, "..", "x")), os.path.join(td, "tools", "x"))
+            ident = tool._launch_identity(None, [PY, "-E", "-s", "outer/link/../host_keeper.py", *KEEPER_ARGS, "--",
+                                                 PY, "-c", "pass"], td, None)
+            self.assertEqual(ident["script"], script)
+            self.assertIn(link, ident["script_routes"])
+            given = tool._launch_identity(None, [PY, "host_keeper.py"], os.path.join(td, "lnk"), None)
+            self.assertIn(os.path.join(td, "lnk"), given["script_routes"])  # the working directory, as given
+            k["script_routes"] = ident["script_routes"]
+            base = {"event": "os.rename", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11,
+                    "path": link, "resolved": os.path.realpath(link), "absolute": link,
+                    "source": os.path.join(td, "new"), "source_names": [os.path.join(td, "new")] * 2}
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertTrue(refused(*completed(base, at=12)))  # GPT's: the link replaced during the launch
+            self.assertFalse(refused(*completed(dict(base, t=5), at=6)))  # control: replaced before it began
+
     def test_r44_f1_a_writable_open_that_raised_may_have_changed_its_file(self):
         """GPT on 7f43e1a, F1: open(p, "w", buffering=0) truncates p, then refuses unbuffered text (ValueError): the
         open raised having changed the file, and the matcher took "failed" for nothing changed. Now an open that
