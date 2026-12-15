@@ -4877,6 +4877,7 @@ class Constants(unittest.TestCase):
 @unittest.skipIf(WINDOWS, "process groups are POSIX")
 class GroupIdReuse(unittest.TestCase):
     b3_signalling_case = B3_SIGNALLING_CASE  # B3's teardown test's stand-in case; another in this file's test of it
+    b3_reaper_source = B3_REAPER  # and the reaper it runs that case under; another in this file's test of it
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="wd-reuse-"))
@@ -6227,7 +6228,7 @@ class GroupIdReuse(unittest.TestCase):
                         continue
                     started = time.monotonic()
                     reaper, output = self.b3_reap([sys.executable, "-c", stand_in, str(int(number)), str(wait)],
-                                                  limit=limit, popen=launcher(defaults))
+                                                  limit=limit, popen=launcher(defaults), source=self.b3_reaper_source)
                     self.b3_skip_unavailable(reaper)
                     sleeper = int(output.split()[0])
                     said = [e["result"] for e in self.b3_case_results(output)]
@@ -6245,19 +6246,32 @@ class GroupIdReuse(unittest.TestCase):
                                           reaper.get("refused")), (0, None, [], {}), output)
                         self.pidfds_unusable(f"B3's stand-in case could not signal its reaper through a pidfd here: "
                                              f"{refusal}")
-                    if not number:  # no signal asked: the case, past the reaper's limit, ended there
-                        self.assertEqual(said, ["none: no signal asked"], output)
-                        self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, limit < wait),
-                                         (inherited, reaper))
-                    elif error:  # sent, and taken by the reaper: the error it raised there
-                        self.assertEqual(said[:1], ["sending"], output)
-                        self.assertIn(error, reaper.get("error") or "", (inherited, reaper))
-                    else:  # the control, a reaper that keeps the signal ignored: its case must have sent it, said so,
-                        # and ended on its own with 0, the reaper raising nothing (GPT's seventy-third review, F5: a
-                        # case that sent nothing, or ended otherwise, passed)
-                        self.assertEqual(said, ["sending", "signalled"], output)
-                        self.assertEqual((reaper.get("case"), reaper.get("error"), reaper.get("stalled"),
-                                          reaper.get("unresolved")), (0, None, False, None), (inherited, reaper))
+                    # Then each row's own outcome, each part on its own, so that each fails with its own reason
+                    # (GPT's seventy-fourth review, F3: a refused cleanup kill, recovered, and a refusal said after
+                    # "sending", passed): the case's transcript; the reaper's error, that alone; its teardown clean (no
+                    # cleanup error, no kill refused, and nothing unresolved but that error: no outer timeout, no held
+                    # pipes); and how the case ended
+                    allowed = {"none": [["none: no signal asked"]], "error": [["sending"], ["sending", "signalled"]],
+                               "control": [["sending", "signalled"]]}["none" if not number else "error" if error
+                                                                      else "control"]
+                    expected = {"KeyboardInterrupt": "KeyboardInterrupt()",
+                                "SystemExit": f"SystemExit('ended by signal {int(signal.SIGTERM)}')"}.get(error)
+                    clean = {"cleanup_errors": reaper.get("cleanup_errors"), "refused": reaper.get("refused"),
+                             "unresolved": reaper.get("unresolved")}
+                    self.assertIn(said, allowed, f"the stand-in case's transcript is not one this row allows: {output}")
+                    self.assertEqual(reaper.get("error"), expected,
+                                     f"the reaper's error is not only the one this row expects: {reaper}")
+                    self.assertEqual(clean, {"cleanup_errors": [], "refused": {},
+                                             "unresolved": f"B3's reaper failed: {expected}" if expected else None},
+                                     f"the reaper's teardown is not shown clean: {reaper}")
+                    if not number:  # no signal asked: the case, past the reaper's limit, ended there by its kill
+                        self.assertEqual((reaper.get("case"), reaper.get("stalled")), (-int(signal.SIGKILL), True),
+                                         f"the case did not end as this row expects: {reaper}")
+                    elif not error:  # the control, a reaper that keeps the signal ignored: its case, having sent it,
+                        # ended on its own with 0 (GPT's seventy-third review, F5: a case that sent nothing, or ended
+                        # otherwise, passed)
+                        self.assertEqual((reaper.get("case"), reaper.get("stalled")), (0, False),
+                                         f"the case did not end as this row expects: {reaper}")
             finally:
                 for number, handler in saved.items():
                     signal.signal(number, handler)
@@ -7183,7 +7197,8 @@ class GroupIdReuse(unittest.TestCase):
         if self.b3_case_refusal(said) is not None and ended == 0:  # its end and the teardown, shown
             self.pidfds_unusable(f"B3's stand-in case could not pin its parent here: {said[0]}")
         rejected = f"rejected: its parent ({adopter['self']}) is not shown to be the reaper that started it"
-        self.assertEqual((said, ended), ([rejected], 0), output)
+        self.assertEqual((said, ended), ([rejected], 0),
+                         f"B3's adopted case did not say it rejected its parent and end with 0: {output}")
 
     @staticmethod
     def b3_last_report(stdout) -> dict:
@@ -8914,7 +8929,13 @@ class GroupIdReuse(unittest.TestCase):
         outcome rests on this runner's real pidfd calls (the adopted row as it is, the send refusals, the control row's
         defects) take it from a probe of those calls here (a pidfd_open, then a pidfd_send_signal of signal 0, of a
         disposable child of this test's): where they are refused (EPERM, ENOSYS), those rows must skip, or fail with the
-        flag; the rows whose stand-in decides their outcome keep it."""
+        flag; the rows whose stand-in decides their outcome keep it. GPT's seventy-fourth review, F3: B3's teardown
+        test passed with a cleanup kill refused and then recovered, with a refusal said after "sending", and with an
+        error other than the one its row expects; it now checks, each on its own and with its own message, the case's
+        transcript, the reaper's error (that alone), its teardown clean, and how the case ended. Each failing row here
+        must now fail for its own reason (its message): B3's reaper's own stand-ins (a prelude in the reaper) refuse
+        its first kill of its case once, refuse its teardown's first kill once in the no-signal row, or raise another
+        error for SIGINT; the case's say a refusal, or an error, before its real send."""
         from unittest import mock
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call B3's stand-in case needs")
@@ -8948,20 +8969,62 @@ class GroupIdReuse(unittest.TestCase):
                         "def _send(fd, sig, *args, **kwargs):\n"
                         "    raise OSError(errno.ERRNO, os.strerror(errno.ERRNO) + ' (a stand-in)')\n"
                         "signal.pidfd_send_signal = _send\n")
+        said_first = ("import json, os, signal\n"  # a line said before the real send, which then goes through
+                      "_send = signal.pidfd_send_signal\n"
+                      "def _said_then_sent(fd, sig, *args, **kwargs):\n"
+                      "    print(json.dumps({'case': os.getpid(), 'result': SAID}), flush=True)\n"
+                      "    return _send(fd, sig, *args, **kwargs)\n"
+                      "signal.pidfd_send_signal = _said_then_sent\n")
         control_only = "import sys\nif sys.argv[2:] == ['3']:  # the control row's case: it waits 3 s\n    ACT\n"
+        # B3's reaper's own stand-ins (a prelude in the reaper): its first kill of its case refused, once (the
+        # cleanup after an interrupt); in the no-signal row only (its limit, 2 s), its teardown's first kill refused,
+        # once (its second os.kill: the first ends the case at the limit); SIGINT raising another error
+        kill_refused_once = ("import errno, subprocess\n"
+                             "_kill, _once = subprocess.Popen.kill, []\n"
+                             "def _refused_once(proc):\n"
+                             "    if not _once:\n"
+                             "        _once.append(1)\n"
+                             "        raise PermissionError(errno.EPERM, 'Operation not permitted (once: a stand-in)')\n"
+                             "    return _kill(proc)\n"
+                             "subprocess.Popen.kill = _refused_once\n")
+        teardown_kill_refused_once = ("import errno, os, sys\n"
+                                      "if sys.argv[2] == '2':\n"
+                                      "    _oskill, _kills = os.kill, []\n"
+                                      "    def _second_refused(pid, number):\n"
+                                      "        _kills.append(pid)\n"
+                                      "        if len(_kills) == 2:\n"
+                                      "            raise PermissionError(errno.EPERM, 'Operation not permitted (once)')\n"
+                                      "        return _oskill(pid, number)\n"
+                                      "    os.kill = _second_refused\n")
+        other_error = ("import signal\n"
+                       "def _other(number, frame):\n"
+                       "    raise RuntimeError('raised in place of KeyboardInterrupt (a stand-in)')\n"
+                       "signal.signal(signal.SIGINT, _other)\n")
         opened, sent = "refused: os.pidfd_open of its parent ({})", "refused: signal.pidfd_send_signal to its parent ({})"
-        # (the test, what is given it, its outcome, the reason a skip names, whether this runner's real calls decide it)
+        transcript, error_only = "the stand-in case's transcript is not one this row allows", \
+            "the reaper's error is not only the one this row expects"
+        teardown, ended = "the reaper's teardown is not shown clean", "the case did not end as this row expects"
+        adopted_said = "B3's adopted case did not say it rejected its parent and end with 0"
+        # (the test, what is given it, its outcome, what its skip or failure must say, whether this runner's real
+        # pidfd calls decide it); "teardown-reaper" gives B3's teardown test a prelude in its reaper, not its case
         rows = [("adopted", "", "pass", None, True),
                 ("adopted", "; its open refused (EPERM)", "skip", opened.format("EPERM"), False),
-                ("adopted", "; its open answers EBADF", "fail", None, False),
-                ("adopted", "; it raises once adopted", "fail", None, False),
+                ("adopted", "; its open answers EBADF", "fail", adopted_said, False),
+                ("adopted", "; it raises once adopted", "fail", adopted_said, False),
                 ("teardown", open_answers.replace("ERRNO", "EPERM"), "skip", opened.format("EPERM"), False),
-                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail", None, False),
+                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail", transcript, False),
                 ("teardown", send_answers.replace("ERRNO", "EPERM"), "skip", sent.format("EPERM"), True),
                 ("teardown", send_answers.replace("ERRNO", "ENOSYS"), "skip", sent.format("ENOSYS"), True),
-                ("teardown", control_only.replace("ACT", "sys.argv[1] = '0'  # it sends nothing"), "fail", None, True),
+                ("teardown", control_only.replace("ACT", "sys.argv[1] = '0'  # it sends nothing"), "fail", transcript,
+                 True),
                 ("teardown", control_only.replace("ACT", "import time\n    time.sleep = lambda seconds: sys.exit(3)"),
-                 "fail", None, True)]
+                 "fail", ended, True),
+                ("teardown", said_first.replace("SAID", repr(sent.format("EPERM"))), "fail", transcript, True),
+                ("teardown", said_first.replace("SAID", repr("error: OSError(9, 'Bad file descriptor') (a stand-in)")),
+                 "fail", transcript, True),
+                ("teardown-reaper", kill_refused_once, "fail", teardown, True),
+                ("teardown-reaper", teardown_kill_refused_once, "fail", teardown, True),
+                ("teardown-reaper", other_error, "fail", error_only, True)]
         for test, given, outcome, reason, real in rows:
             if real and refused_here:  # this runner's own pidfd calls refused: the row's prerequisite, unmet
                 outcome, reason = "skip", "refused: "
@@ -8972,9 +9035,13 @@ class GroupIdReuse(unittest.TestCase):
                             def runTest(inner, variant=given):
                                 inner.b3_case_adopted(variant, prefix)
                         run = Run()
-                    else:
+                    elif test == "teardown":
                         class Run(GroupIdReuse):
                             b3_signalling_case = given + B3_SIGNALLING_CASE
+                        run = Run("test_b3_reaper_tears_down_whatever_ends_its_wait")
+                    else:
+                        class Run(GroupIdReuse):
+                            b3_reaper_source = given + B3_REAPER
                         run = Run("test_b3_reaper_tears_down_whatever_ends_its_wait")
                     env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_SECCOMP"}
                     if strict:
@@ -8985,7 +9052,7 @@ class GroupIdReuse(unittest.TestCase):
                     seen = (len(result.failures), len(result.errors), len(result.skipped))
                     wanted = {"pass": (0, 0, 0), "skip": (1, 0, 0) if strict else (0, 0, 1), "fail": (1, 0, 0)}[outcome]
                     self.assertEqual(seen, wanted, (result.failures, result.errors, result.skipped))
-                    if outcome == "skip":
+                    if outcome != "pass":  # each skip or failure for its own reason
                         self.assertIn(reason, (result.failures or result.skipped)[0][1])
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
