@@ -5329,7 +5329,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     resolves a name in its own directory. The names each program and script is reached by (routes, script_routes)
     are walked as the kernel walks them, through the working directory as given (cwd=, a link in it included), not
     its real path (GPT on 7f43e1a, F2); a bare name's, every PATH candidate's up to the one found, or all of them
-    when none is (GPT on 9449a74, F2)."""
+    when none is (GPT on 9449a74, F2); and the working directory itself, given or inherited, always, whatever the
+    operands' spelling (GPT on 313010f, F3)."""
     import shutil
     given_cwd = os.fsdecode(cwd) if cwd is not None else None
     where = os.path.realpath(given_cwd if given_cwd is not None else os.getcwd())
@@ -5351,6 +5352,10 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         names.extend(walked[0])
         ids.extend(walked[1])
         files.extend(walked[2])
+    here = _walk(os.path.join(given_cwd if given_cwd is not None else os.getcwd(), ""))  # the working directory, as
+    through(here, routes, route_ids, route_files)  # given (or this process's), walked to a directory, always: a
+    if not here[3]:  # dependency of the launch whatever its operands' spelling (GPT on 313010f, F3)
+        unproved.append("cwd")
 
     def resolve(name, kind: str):
         nonlocal search
@@ -5748,7 +5753,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                                                                if keeper else set())  # the directories walked (F1)
         files = {tuple(i) for i in r.get("route_files") or ()} | (  # every other object walked: links, earlier
             {tuple(i) for i in r.get("script_route_files") or ()} if keeper else set())  # candidates (313010f, F1)
-        not_proved = set(r.get("unproved") or ()) & ({"program", "named", "forward_program"} | (
+        not_proved = set(r.get("unproved") or ()) & ({"cwd", "program", "named", "forward_program"} | (
             {"script"} if keeper else set()))
         if not_proved:  # a missing component on the way: its real path is no evidence it can be reached (F3)
             return f"the {min(not_proved)}'s name has a component that does not exist or is no directory at the launch"

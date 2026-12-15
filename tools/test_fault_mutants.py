@@ -6866,6 +6866,53 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r46_f3_the_working_directory_is_a_dependency_whatever_the_operands_spelling(self):
+        """GPT on 313010f, F3: with an absolute interpreter, keeper script and forwarded command, joining discarded the
+        given working directory, so it was never walked; a bare name searched only through absolute PATH entries never
+        walked it either; an overlapping removal or descriptor mode change of that directory was not matched. Now the
+        working directory, given or inherited, is walked to a directory for every launch: its names and its
+        directories' identities are the launch's dependencies, and an invalid one leaves the launch unproved. A real
+        separate working directory and all absolute operands: its removal, and an fchmod of it by descriptor, during
+        the launch are refused; a disjoint directory, and a change completed before the launch began, are not; an
+        invalid explicit working directory is refused; the inherited one is walked too."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            wd, other = os.path.join(td, "wd"), os.path.join(td, "other")
+            os.mkdir(wd)
+            os.mkdir(other)
+            argv = [PY, "-E", "-s", k["script"], *KEEPER_ARGS, "--", PY, "-c", "pass"]
+            ident = tool._launch_identity(PY, argv, wd, None)
+            self.assertNotIn("unproved", ident)
+            r = dict(k, routes=ident["routes"], route_ids=ident.get("route_ids", []),
+                     route_files=ident.get("route_files", []), script_routes=ident["script_routes"])
+            base = {"event": "os.rmdir", "kind": "recorded", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11}
+
+            def refused(launch, *records):
+                got = tool.audit_problems([launch, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+
+            def change(event, target):
+                return dict(base, event=event, **tool._name_change(event, (target, -1) if event == "os.rmdir" else
+                                                                    (target, 0o700, -1)))
+            self.assertTrue(refused(r, *completed(change("os.rmdir", wd), at=12)))  # GPT's: its working directory
+            fd = os.open(wd, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                by_fd = change("os.chmod", fd)
+            finally:
+                os.close(fd)
+            self.assertTrue(refused(r, *completed(by_fd, at=12)))  # by descriptor: its identity
+            self.assertFalse(refused(r, *completed(change("os.rmdir", other), at=12)))  # control: a disjoint one
+            self.assertFalse(refused(r, *completed(dict(by_fd, t=5), at=6)))  # control: before the launch began
+            invalid = tool._launch_identity(PY, argv, os.path.join(td, "gone"), None)
+            self.assertIn("cwd", invalid.get("unproved", []))
+            self.assertTrue(refused(dict(r, unproved=invalid.get("unproved", []))))  # an invalid working directory
+            inherited = tool._launch_identity(PY, argv, None, None)
+            self.assertIn(os.getcwd(), inherited["routes"])  # the inherited one, walked as well
+
     def test_r45_f3_a_walk_through_a_missing_component_proves_nothing_and_a_new_directory_is_a_change(self):
         """GPT on 9449a74, F3: with tools/host_keeper.py present and tools/missing absent, the operand
         tools/missing/../host_keeper.py cannot be reached, yet realpath resolves it to the keeper, whose digest the
