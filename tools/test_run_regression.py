@@ -740,6 +740,33 @@ class LocalState(unittest.TestCase):
                     self.assertNotIn("is not the top of a git checkout", str(caught.exception))
                     self.assertNotIn("is not a checkout of the repository", str(caught.exception))
 
+    def test_git_s_words_are_kept_whole_where_it_gives_no_answer(self):
+        """GPT review of f536b68, R39-F2: the refusal kept the first line git wrote alone, so where git warned
+        before its fatal line, the warning was given as the cause and the cause was not shown. Every line is now
+        kept, at most GIT_SAID_MAX characters of them, their start and their end, git's fatal line among them. git
+        answers at the gate's subprocess.run, once with one warning before its fatal line and once with many."""
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            many = "".join(f"warning: line {n} of what git wrote first, {'x' * 60}\n" for n in range(60))
+            for case, stderr in (("one warning", "warning: what git wrote first\n"), ("many warnings", many)):
+                with self.subTest(case=case):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, 128, b"",
+                                                               (stderr + "fatal: the cause git gave\n").encode())
+                        return real_run(cmd, **kwargs)
+
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        with self.assertRaises(ValueError) as caught:
+                            gate.local_state_root(str(own), own)
+                    refused = str(caught.exception)
+                    self.assertIn("fatal: the cause git gave", refused)
+                    self.assertIn("git could not tell whether it is the top", refused)
+                    self.assertIn("warning: ", refused)         # its start too
+                    self.assertLess(len(refused), gate.GIT_SAID_MAX + len(str(own)) + 200)
+
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run
         with tempfile.TemporaryDirectory() as tmp:
