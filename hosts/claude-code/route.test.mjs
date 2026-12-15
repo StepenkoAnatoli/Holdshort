@@ -11957,3 +11957,51 @@ test('GPT review of #193, round 46 (R46-5): an identity tuple whose field starts
     `policy model "claude-opus-5-5 ": 2 invalid policy: profile cc-opus-high's identity tuple ${OPUS_TUPLE.replace(OPUS.model, `${OPUS.model} `)} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis, or start or end with white space)`
   ]);
 });
+
+// a ledger record's task-id was checked only as a non-empty string, though route.mjs writes only ids TASK_ID admits and
+// its readers key maps by it, and its brief-fingerprint was matched with a regex that coerces its argument, so a list
+// holding one fingerprint passed. The policy's revision was matched the same way. Each is checked for its type and form
+test('GPT review of #193, round 46 (R46-6): a ledger record\'s task-id is one TASK_ID admits, and a value matched by a pattern is a string first', () => {
+  const read = [];
+  // a task-id is changed on every record of the task (one record alone breaks the task's seq and is refused for that)
+  const cases = [['every', { 'task-id': 'r466 ' }], ['every', { 'task-id': '__proto__' }], ['every', { 'task-id': '../r466' }],
+    ['decision', (r) => ({ 'brief-fingerprint': [r['brief-fingerprint']] })], ['decision', () => ({ 'brief-fingerprint': null })], ['every', { 'task-id': 'r466.b' }]];
+  for (const [kind, set] of cases) {
+    const trace = tmp();
+    const d = run(req({ taskId: 'r466' }), { traceDir: trace });
+    dispatch('r466', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    recordOutcome(withTokens({ 'task-id': 'r466', outcome: 'accepted', 'original-brief-fingerprint': d.briefFingerprint }, 1000), { traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    const path = join(trace, 'ledger.jsonl');
+    let edit = '';
+    writeFileSync(path, readFileSync(path, 'utf8').split('\n').map((l) => {
+      if (!l || (kind !== 'every' && JSON.parse(l).kind !== kind)) return l;
+      const r = JSON.parse(l);
+      const change = typeof set === 'function' ? set(r) : set;
+      edit = JSON.stringify(change).replace(/[0-9a-f]{64}/, '<fp>');
+      return JSON.stringify({ ...r, ...change });
+    }).join('\n'));
+    const r = cli(['rate', '--trace', trace, '--now', NOW]);
+    read.push(`${kind} ${edit}: rate exit ${r.code}${r.code ? ` ${r.stderr.trim()}` : ''}`);
+  }
+  // the fixture is host-policy-1, which keeps the upstream block's old name, smartrouter
+  for (const [label, set] of [['["host-policy-1"]', { 'policy-revision': ['host-policy-1'] }], ['42', { 'policy-revision': 42 }], ['"host-policy-10"', { 'policy-revision': 'host-policy-10' }]]) {
+    try {
+      loadPolicy(policyWith((p) => Object.assign(p, set)));
+      read.push(`policy-revision ${label}: loaded`);
+    } catch (e) {
+      read.push(`policy-revision ${label}: ${e.code} ${e.message}`);
+    }
+  }
+  const refused = (line, field) => `rate exit 4 route.mjs: ledger line ${line} is not a §10.5 LedgerRecord (${field}); refusing to read or append`;
+  assert.deepEqual(read, [
+    `every {"task-id":"r466 "}: ${refused(1, 'task-id')}`,
+    `every {"task-id":"__proto__"}: ${refused(1, 'task-id')}`,
+    `every {"task-id":"../r466"}: ${refused(1, 'task-id')}`,
+    `decision {"brief-fingerprint":["<fp>"]}: ${refused(1, 'brief-fingerprint')}`,
+    'decision {"brief-fingerprint":null}: rate exit 0',
+    'every {"task-id":"r466.b"}: rate exit 0',
+    'policy-revision ["host-policy-1"]: 2 invalid policy: policy-revision must be a string when present; got ["host-policy-1"]',
+    'policy-revision 42: 2 invalid policy: policy-revision must be a string when present; got 42',
+    'policy-revision "host-policy-10": 2 invalid policy: the upstream block is named smartrouter; rename it holdshort (ADR-0003; only the archived host-policy-1..5, and host-policy-6 as its frozen copy under trace/policies/, keep the old name)'
+  ]);
+});

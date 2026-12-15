@@ -381,7 +381,7 @@ export const ARCHIVED_CONTENT_SHA256 = Object.freeze({
   'host-policy-9': ['4395af836ab63f4337aad7f827cd4037061ecdf5916a44e5eb84a7cb08e9e1b6', '6f75a91d7c30c7615e9b74dc4d4d85d5f211147de2d17fe32ccca0624914892f']
 });
 const ARCHIVED_TEXT_RULE = new WeakSet();
-const archivedContent = (p) => ARCHIVED_REVISION.test(p['policy-revision'] ?? '') && p['verification-contracts'] === undefined && ARCHIVED_CONTENT_SHA256[p['policy-revision']].includes(sha256(canonicalJson(p)));
+const archivedContent = (p) => isStr(p['policy-revision']) && ARCHIVED_REVISION.test(p['policy-revision']) && p['verification-contracts'] === undefined && ARCHIVED_CONTENT_SHA256[p['policy-revision']].includes(sha256(canonicalJson(p)));
 // whether Gate 3 reads a loaded policy by the archived text rule: loaded from <root>/trace/policies/, and its content
 // now is the frozen content. The content is checked at each call, since a caller may edit the loaded object (break
 // test of #193: H12)
@@ -509,6 +509,9 @@ function validatePolicy(p, baseDir, frozen = false) {
   // host-policy-6, the revision live at the rename, but only as its frozen copy under <root>/trace/policies/ (the next
   // revision pins that copy to the bytes its decisions were bound to). Any other policy carrying the old key has not
   // migrated and would bind `holdshort: null` into every decision without a word
+  // a string, when present: it is matched by patterns that coerce their argument, so ["host-policy-1"] was read as an
+  // archived revision (GPT review of #193, round 46: R46-6)
+  if (p['policy-revision'] != null && typeof p['policy-revision'] !== 'string') fail(`policy-revision must be a string when present; got ${JSON.stringify(p['policy-revision'])}`);
   const revision = p['policy-revision'] ?? '';
   if (p.smartrouter !== undefined && !/^host-policy-[1-5]$/.test(revision) && !(frozen && revision === 'host-policy-6')) fail('the upstream block is named smartrouter; rename it holdshort (ADR-0003; only the archived host-policy-1..5, and host-policy-6 as its frozen copy under trace/policies/, keep the old name)');
   const a = p.authorization;
@@ -858,7 +861,9 @@ function validateSpeculativeSet(s, { callsRemaining }) {
 
 function validateLedgerRecord(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return 'not an object';
-  if (!isStr(r['task-id'])) return 'task-id';
+  // a task-id is one TASK_ID admits, the only ids route.mjs writes (GPT review of #193, round 46: R46-6): its readers key
+  // maps by it and name files after it, and a hand-edited "__proto__", "../t" or "t " was read as a task
+  if (!isStr(r['task-id']) || !TASK_ID.test(r['task-id'])) return 'task-id';
   if (!isInt(r.seq, 1)) return 'seq';
   if (!KINDS.includes(r.kind)) return 'kind';
   if (isoMs(r.ts) === null) return 'ts';
@@ -872,7 +877,8 @@ function validateLedgerRecord(r) {
   if (!isInt(c['repairs-used']) || !isInt(c['repairs-allowed']) || c['repairs-used'] > c['repairs-allowed']) return 'counters.repairs';
   for (const k of ['cash-spent', 'cash-cap']) if (!(c[k] === null || typeof c[k] === 'number')) return `counters.${k}`;
   if (!(r.deadline === null || isoMs(r.deadline) !== null)) return 'deadline';
-  if (!(r['brief-fingerprint'] === null || FINGERPRINT.test(r['brief-fingerprint']))) return 'brief-fingerprint';
+  // a string first: RegExp.prototype.test coerces its argument, so a list holding one fingerprint matched (R46-6)
+  if (!(r['brief-fingerprint'] === null || (isStr(r['brief-fingerprint']) && FINGERPRINT.test(r['brief-fingerprint'])))) return 'brief-fingerprint';
   if (typeof r.detail !== 'string') return 'detail';
   if (!(r['outcome-ref'] === null || isStr(r['outcome-ref']))) return 'outcome-ref';
   // a reference to another record of the task, where a record gives one (records written before decision-seq was added

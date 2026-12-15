@@ -87,7 +87,9 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    (a previous result is history, recorded under an earlier policy), while `outcome` records a new Outcome only for a
    current profile (exit 2, `is not a policy profile`). A ledger record names its profile by a whole identity tuple, or
    `null` for a blocked decision; a record that names it in any other form is not read (exit 4), so no reader takes a
-   profile id from the text before a comma of a malformed one. The adapter adds `actual-spend-basis: "estimate-only"` to the
+   profile id from the text before a comma of a malformed one. It names its task by an id `taskId` admits
+   (`[A-Za-z0-9][A-Za-z0-9._-]*`, at most 128 characters) and its `brief-fingerprint` as 64 hex digits or `null`; a
+   hand-edited `__proto__`, `../t`, `t ` or a list holding a fingerprint is not read either (exit 4). The adapter adds `actual-spend-basis: "estimate-only"` to the
    stored copy when the Outcome has none or a `null` one (Holdshort Item 4). A supplied `"estimate-only"` is kept, and
    any other basis is refused (exit 2), because upstream `conform_spec.py` refuses it. Put the unit's total tokens in the additive
    `evidence.actual-tokens` (an integer from 0 to 2^53 - 1, the largest a double holds exactly, or `null` when unknown). The outcome record carries it as `tokens`, and
