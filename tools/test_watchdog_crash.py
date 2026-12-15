@@ -3881,8 +3881,8 @@ if fd is not None:
         os.close(fd)
 if why is not None:
     note('command-kill', 'none: ' + why)
-    g.kill()  # its own unreaped child
-    g.wait()
+    g.kill()  # its own unreaped child: SIGKILL, then a bounded wait (one not seen to end raises, and this ends with 1)
+    g.wait(timeout=10)
     sys.exit(0)
 time.sleep(60)
 '''
@@ -4011,16 +4011,15 @@ if _row == 'no pidfd_open':
 _ppids = {'parent lost before the pin': [_parent], 'parent lost during the wait': [_parent, _parent]}.get(_row)
 if _ppids is not None:
     os.getppid = lambda: _ppids.pop(0) if _ppids else 1
-def _end_children():
+def _end_children():  # each its own unreaped child: SIGKILL, then a bounded wait (one not seen to end raises)
     for p in _popens:
         if p.poll() is None:
             p.kill()
-            p.wait()
+            p.wait(timeout=10)
 atexit.register(_end_children)  # its own children, however it ends
 def _end(*_):  # its own children ended, then it ends
     _end_children()
     sys.exit(0)
-signal.signal(signal.SIGTERM, _end)
 _sleep = time.sleep
 time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
 """
@@ -8517,10 +8516,10 @@ class GroupIdReuse(unittest.TestCase):
         recorder = SIGNAL_RECORDER
         # the stand-in keeper, named as production's: it starts the command (what follows "--"), writes the
         # supervisor's mark of its pid (by rename, as ACK_REPORT does) unless told not, and, told to leave, exits at
-        # once; else on SIGTERM it ends its own unreaped child (SIGTERM, which the command answers by ending its own
-        # children, then SIGKILL), so a run that outlasts its bound is ended by signals to this test's own child and
-        # that child's own, never by a pid read from a file
-        stand_in_keeper = ("import os, signal, subprocess, sys\n"
+        # once; else it ends as its command ends. Its wait for the command is bounded by the stand-in adopter's: its
+        # bound, then B3's teardown, which ends both (the class sweep of GPT's seventy-third review: the SIGTERM path
+        # it had, with a wait after its SIGKILL that had no bound, is gone with the test's SIGTERM)
+        stand_in_keeper = ("import os, subprocess, sys\n"
                            "how, cmd = os.environ['STAND_IN_KEEPER'], sys.argv[sys.argv.index('--') + 1:]\n"
                            "p = subprocess.Popen(cmd, env=dict(os.environ, HELD_PARENT=str(os.getpid())))\n"
                            "if how != 'no mark':\n"
@@ -8529,16 +8528,6 @@ class GroupIdReuse(unittest.TestCase):
                            "    os.rename(mark + '.part', mark)\n"
                            "if how == 'leave':\n"
                            "    os._exit(0)\n"
-                           "def end(*_):\n"
-                           "    if p.poll() is None:\n"
-                           "        p.terminate()\n"
-                           "        try:\n"
-                           "            p.wait(timeout=20)\n"
-                           "        except subprocess.TimeoutExpired:\n"
-                           "            p.kill()\n"
-                           "            p.wait()\n"
-                           "    sys.exit(1)\n"
-                           "signal.signal(signal.SIGTERM, end)\n"
                            "sys.exit(p.wait())\n")
         # Every row's tree runs under the stand-in adopter (stand_in_adopter: B3_ADOPTER, a subreaper of its own, this
         # runner's setting never touched), bounded by B3's runner and torn down by B3's own teardown, in a pid namespace
