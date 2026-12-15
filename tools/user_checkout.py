@@ -651,7 +651,14 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                 return Location("present", where, holder, "link", used)
             if not todo and final_link is None:
                 final_link = (where, holder)
-            raw_target = os.readlink(where)
+            try:
+                raw_target = os.readlink(where)
+            except OSError as e:
+                # the commit's link, whose target the commit's tree will not give: refused as the commit's, where the
+                # error escaped locate() (GPT review of 7e8cebe, R32-F3); the machine's is raised as it was
+                if holder == "commit":
+                    raise _unread(e, where) from e
+                raise
             if WINDOWS:             # joined by name to the directory that holds the link, then walked from its root
                 try:
                     full = windows_full(raw_target, str(cur if pos is None else entered.joinpath(*pos)), verbatim=True)

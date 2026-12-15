@@ -2930,7 +2930,8 @@ class CredentialHygiene(unittest.TestCase):
         said the commit changed nothing there, the location was left to the run on the user's checkout, and the
         commit's run passed clean with the commit's credentials file or key file unread. The error is given at
         user_checkout's `os` (lstat() of the commit's entry, or listdir() of the commit's directory that holds it),
-        the seam the walk calls; the same run without it flags the file, so the error is what decides."""
+        the seam the walk calls; the same run without it flags the file, so the error is what decides. readlink() of
+        a link the commit holds escaped locate() as an OSError where it failed (GPT review of 7e8cebe, R32-F3)."""
         uc = cch.user_checkout
         real_os = uc.os
 
@@ -2952,19 +2953,23 @@ class CredentialHygiene(unittest.TestCase):
                 return failing
 
         # (looked up, where the error is given, call, error, the control's finding): lstat() of an entry on the
-        # way, or listdir() of the commit's directory that holds it, which _no_other_spelling() reads first
+        # way, or listdir() of the commit's directory that holds it, which _no_other_spelling() reads first, or
+        # readlink() of the commit's credentials file where it is a link
         store, key = "commit:store-file:github.com", "commit:plaintext-file:router-key-file"
         cases = (
             (".git-credentials", ".git-credentials", "lstat", errno.EIO, store),
             (".git-credentials", ".git-credentials", "lstat", errno.EACCES, store),
             (".git-credentials", ".git-credentials", "lstat", errno.EMFILE, store),
             (".git-credentials", "", "listdir", errno.EIO, store),
+            (".git-credentials", ".git-credentials", "readlink", errno.EIO, store),
             (".secrets/holdshort", ".secrets", "lstat", errno.EIO, key),
             (".secrets/holdshort", ".secrets", "listdir", errno.EIO, key),
         )
         for looked_up, failing_at, call, code, says in cases:
             with self.subTest(looked_up=looked_up, call=call, at=failing_at, error=errno.errorcode[code]), \
                     tempfile.TemporaryDirectory() as td:
+                if call == "readlink" and sys.platform == "win32":
+                    self.skipTest("the commit's link is made here as a POSIX symbolic link")
                 tmp = Path(td).resolve()
                 if says == key:
                     env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
@@ -2976,7 +2981,10 @@ class CredentialHygiene(unittest.TestCase):
                     checkout, tree = tmp / "checkout", tmp / "tree"
                     subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
                     tree.mkdir()
-                    (tree / looked_up).write_text(f"https://someone:{FAKE_PAT}@github.com\n", encoding="utf-8")
+                    held = "real-creds" if call == "readlink" else looked_up
+                    (tree / held).write_text(f"https://someone:{FAKE_PAT}@github.com\n", encoding="utf-8")
+                    if held != looked_up:                   # the commit's credentials file is a link to it
+                        os.symlink(held, tree / looked_up)
                 done, said = self._run_committed(tmp, env, checkout, tree)
                 self.assertEqual(done, 1, said)                 # control: the commit's file is flagged
                 self.assertIn(f"committed-credential: {says}", said)
