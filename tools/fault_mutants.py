@@ -68,6 +68,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 import tokenize
 import traceback
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -4689,6 +4690,68 @@ def _audit_execute_child(self, *args, **kwargs):
         _AUDIT["spawning"].pop(me, None)
     self._holdshort_spawn = token  # its exit is recorded under this launch's token, never a pid alone (GPT on c53d5cc,
     _audit_record({"event": "spawn", "spawn": token, "ok": True, "child": self.pid})  # F1)
+    try:  # the keeper's launch: its reports, as host_execution reads them, are observed (GPT on ea76fca, F1)
+        if _keeper_form(_audit_argv(args[0]) if args else None):
+            _AUDIT.setdefault("keepers", set()).add(token)
+            frame = sys._getframe(1)
+            while frame is not None:
+                if str(frame.f_globals.get("__file__", "")).replace(os.sep, "/").endswith("/tools/host_execution.py"):
+                    _keeper_observe(frame.f_globals)
+                    break
+                frame = frame.f_back
+    except Exception:
+        pass
+
+
+_KEEPER_RUNS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # a keeper run's report reader: [its keeper
+# launch's token, the reports recorded so far] (GPT on ea76fca, F1; the coordinator's option R)
+_OBSERVED: set = set()  # the host_execution classes whose methods the hook observes (each wrapped once)
+
+
+def _keeper_form(argv) -> bool:
+    """argv in the keeper's launch form, as production makes it: <python> -E -s <tree>/tools/host_keeper.py REPORT
+    CONTROL LC_CTYPE -- <command> (host_execution's keeper launch). The matcher verifies the rest (the interpreter's
+    and the script's identity and bytes: _keeper_launch); this only picks the launches whose reports are observed."""
+    argv = [os.fsdecode(a) if isinstance(a, (bytes, os.PathLike)) else a for a in (argv or [])]
+    return (len(argv) >= 9 and argv[1:3] == ["-E", "-s"] and isinstance(argv[3], str) and argv[7] == "--"
+            and argv[3].replace(os.sep, "/").endswith("/" + KEEPER))
+
+
+def _keeper_observe(names: dict) -> None:
+    """Observe, without changing, the keeper's reports as host_execution (the module whose globals names are) reads
+    them: _KeeperRun.__init__ binds a run's report reader to the keeper's Popen, and so to that launch's token;
+    _Reports.next returns each report line, parsed. The wrappers call the original first and return its value, or let
+    its exception through, unchanged; only then, and only for a reader bound to a recorded keeper launch, each report
+    is recorded with its order, under that launch's token. A recording failure is swallowed and leaves no evidence:
+    that launch is flagged (GPT on ea76fca, F1, F2, F3; the coordinator's option R)."""
+    run, reader = names.get("_KeeperRun"), names.get("_Reports")
+    if not (isinstance(run, type) and isinstance(reader, type)) or id(reader) in _OBSERVED:
+        return
+    real_init, real_next = run.__init__, reader.next
+
+    def __init__(self, keeper, control, reports, *args, **kwargs):
+        real_init(self, keeper, control, reports, *args, **kwargs)
+        try:
+            token = getattr(keeper, "_holdshort_spawn", None)
+            if token is not None and token in _AUDIT.get("keepers", ()):
+                _KEEPER_RUNS[reports] = [token, 0]
+        except Exception:
+            pass
+
+    def next(self, *args, **kwargs):
+        out = real_next(self, *args, **kwargs)
+        try:
+            slot = _KEEPER_RUNS.get(self)
+            if slot is not None and isinstance(out, dict) and out:
+                slot[1] += 1
+                _audit_record({"event": "keeper_report", "spawn": slot[0], "seq": slot[1], "report": out})
+        except Exception:
+            pass
+        return out
+    functools.update_wrapper(__init__, real_init)
+    functools.update_wrapper(next, real_next)
+    _OBSERVED.update({id(run), id(reader)})
+    run.__init__, reader.next = __init__, next
 
 
 def _audit_reaped(real):
@@ -4864,6 +4927,23 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     return out
 
 
+KEEPER = "tools/host_keeper.py"  # the one repository program the code under test runs without the hook (GPT on
+# ea76fca, F1): production's form, `python -E -s <tree>/tools/host_keeper.py REPORT CONTROL LC_CTYPE -- <command>`
+
+
+def _keeper_launch(x: dict | None, root: str, head: dict) -> bool:
+    """A launch that is the verified keeper, exactly: the code under test's (class "repo") launch of the tracing
+    interpreter (by identity) with -E -s, of KEEPER under the traced tree with the head's bytes as the launch was
+    made, with its three arguments, "--" and a command. No other repository program is trusted to start or reap a
+    command for the matcher (GPT on ea76fca, F1)."""
+    argv = (x or {}).get("argv") or []
+    if not x or x.get("kind") != "elsewhere" or not _python_program(x) or len(argv) < 9:
+        return False
+    if argv[1:3] != ["-E", "-s"] or argv[7] != "--" or not _repo_program(x, root, head):
+        return False
+    return os.path.relpath(x["script"], os.path.realpath(root)).replace(os.sep, "/") == KEEPER
+
+
 def _repo_program(r: dict, root: str, head: dict) -> bool:
     """A launch made in a production frame (class "repo") of a repository program whose bytes, as the launch was made,
     are that file's at the head under proof (head: path -> sha256, taken before the run; never a path suffix): the
@@ -5001,6 +5081,47 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         if r.get("kind") == "write" and r.get("resolved"):
             writes.setdefault(r["resolved"], []).append(r)
     launches = {(s.get("proc"), s.get("spawn")): s for s in spawns.values() if s.get("ok")}
+    reports: dict[tuple, list] = {}  # (the launching process's token, the keeper launch's token): its reports (F1)
+    for r in audit:
+        if r.get("event") == "keeper_report" and isinstance(r.get("report"), dict):
+            reports.setdefault((r.get("proc"), r.get("spawn")), []).append(r)
+
+    def keeper_outcome(s: dict | None) -> dict | None:
+        """What the verified keeper reported for this launch of it, read as host_execution reads it, when its reports
+        are one coherent sequence (GPT on ea76fca, F1, F2, F3; the coordinator's option R): its hello naming its own
+        pid (the launch's child), then either its error starting the command (which ends it), or the command's pid,
+        then at most one exit report and at most one cleanup report, whose exits agree. {"error": report} or {"pid",
+        "exit"}; None for anything else (no reports, a gap, a duplicate, another order, a crash, a missing end)."""
+        if s is None:
+            return None
+        found = sorted(reports.get((s.get("proc"), s.get("spawn")), []), key=lambda r: r.get("seq", 0))
+        lines = [r["report"] for r in found]
+        if [r.get("seq") for r in found] != list(range(1, len(found) + 1)) or len(lines) < 2:
+            return None
+        if set(lines[0]) != {"keeper"} or lines[0]["keeper"] != s.get("child"):
+            return None
+        if isinstance(lines[1].get("error"), str):
+            return {"error": lines[1]} if len(lines) == 2 else None
+        if set(lines[1]) != {"pid"} or type(lines[1]["pid"]) is not int:
+            return None
+        exits = []
+        for k, line in enumerate(lines[2:]):
+            if set(line) == {"exit"} and k == 0 and type(line["exit"]) is int:
+                exits.append(line["exit"])
+            elif set(line) == {"cleanup", "detail", "exit"} and k == len(lines) - 3:
+                exits.append(line["exit"])
+            else:
+                return None
+        if not exits or type(exits[-1]) is not int or len(set(exits)) != 1:
+            return None
+        return {"pid": lines[1]["pid"], "exit": exits[-1]}
+
+    def keeper_exit(s: dict | None) -> int | None:
+        """The verified keeper's own report of its command's reaped status for this keeper launch, from a coherent
+        sequence: the forwarded child's end as the process that reaped it saw it (GPT on ea76fca, F1). None when it
+        reported none (a keeper killed before its report: flagged)."""
+        out = keeper_outcome(s)
+        return out["exit"] if out and "exit" in out else None
     by_file: dict[tuple, list] = {}  # a file's identity: the writes that reached it, by any name (GPT on ebcdba2, F4)
     for found in writes.values():
         for x in found:
@@ -5025,7 +5146,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             ok = x is not None and image is not None and list(image) == list(x.get("program_id") or [])
             return (s, "direct") if ok else (None, None)  # (GPT on ebcdba2, F3)
         if (s.get("child") == h.get("ppid") and x is not None and x.get("kind") == "elsewhere"
-                and "--" in (x.get("argv") or []) and _repo_program(x, root, head_shas())
+                and _keeper_launch(x, root, head_shas())
                 and image is not None and list(image) == list(x.get("forward_program_id") or [])):
             return s, "keeper"
         return None, None
@@ -5059,7 +5180,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         x = popen_of(s)
         if how == "direct":
             return (x, x.get("argv"), None) if x is not None else (None, None, "no launch record of its start")
-        if x is not None and x.get("kind") == "elsewhere" and _repo_program(x, root, head_shas()):
+        if _keeper_launch(x, root, head_shas()):  # the verified keeper alone (GPT on ea76fca, F1)
             argv = x.get("argv") or []
             return x, (argv[argv.index("--") + 1:] if "--" in argv else None), None
         return None, None, "no launch started it"
@@ -5162,7 +5283,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             p = popen_of(s)
             if how == "direct":
                 return p
-            if p is not None and p.get("kind") == "elsewhere" and _repo_program(p, root, head_shas()):
+            if _keeper_launch(p, root, head_shas()):
                 return p
         return None
 
@@ -5448,7 +5569,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                     problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a Python "
                                     f"child (pid {s.get('child')}) stopped before its code ran, with no exit status "
                                     "recorded: no evidence it ended there (GPT on f8771df, F1)")
-            elif n == 0 and r.get("kind") == "elsewhere" and _repo_program(r, root, head_shas()):
+            elif n == 0 and _keeper_launch(r, root, head_shas()):  # the verified keeper alone (F1)
                 counts.setdefault(test, {}).setdefault("repository program started without the hook", 0)
                 counts[test]["repository program started without the hook"] += 1
                 argv = r.get("argv") or []
@@ -5471,11 +5592,16 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                     started = {x.get("proc") for x in starts.get((r.get("proc"), s.get("spawn")), [])  # writes both,
                                if x.get("ppid") == s.get("child")}  # under its own token: F1)
                     shown = len(hooked | started)
-                    if shown == 1 and not hooked and (s.get("proc"), s.get("spawn")) not in exits:
+                    status = keeper_exit(s)
+                    pids = {x.get("pid") for x in starts.get((r.get("proc"), s.get("spawn")), [])
+                            if x.get("ppid") == s.get("child")}  # its reported pid is its own start's (a check only)
+                    if status is not None and pids != {keeper_outcome(s)["pid"]}:
+                        status = None
+                    if shown == 1 and not hooked and (status is None or status >= 0):
                         problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(argv)[:120]}: its Python "
-                                        "child stopped before its code ran, and the program's exit was not recorded: "
-                                        "no evidence the child ended there (GPT on f8771df, F1; the keeper reaps it "
-                                        "unhooked, so its own exit is the evidence)")
+                                        "child stopped before its code ran, and no report of the keeper's shows it "
+                                        f"killed there (its reaped status: {status}); the keeper's own exit is no "
+                                        "evidence of its child's end (GPT on ea76fca, F1)")
                     if shown != 1:
                         problems.append(f"AUDIT	{r.get('case', '-')}	{place} of {str(argv)[:120]}: a repository "
                                         f"program given a Python command whose child shows {shown} hooked starts, "
@@ -5497,8 +5623,12 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         test = h.get("case", "-").split(" ")[0]  # main code (GPT on dd618a0, F1). An indirect end closes only the
         argv = (x or {}).get("argv") or []  # keeper's judged forwarded command: the child's own argv is the one
         ran = argv if how == "direct" else argv[argv.index("--") + 1:] if "--" in argv else None  # the launch gave
+        ended = ((s.get("proc"), s.get("spawn")) in exits if how == "direct" else  # (GPT on ebcdba2, F1): through
+                 (keeper_exit(s) is not None and keeper_exit(s) < 0 and keeper_outcome(s)["pid"] == h.get("pid"))
+                 ) if s is not None else False  # the keeper, its
+        # report of its child killed, never the keeper's own exit (GPT on ea76fca, F1)
         if (s is not None and x is not None and x.get("case") == h.get("case") and h.get("argv") == ran
-                and (s.get("proc"), s.get("spawn")) in exits):  # (GPT on ebcdba2, F1)
+                and ended):
             counts.setdefault(test, {}).setdefault("Python child stopped after its handshake, before its code", 0)
             counts[test]["Python child stopped after its handshake, before its code"] += 1
             continue

@@ -6239,6 +6239,21 @@ PY = "/usr/bin/python3-fixture"
 NAMED = os.path.realpath(PY)  # argv[0]'s identity as the hook takes it at the launch (GPT on c53d5cc, F2)
 PYID = [1, 4242]  # the fixture interpreter's identity (st_dev, st_ino), as the hook records it (GPT on dd618a0, F2)
 IDS = {"program_id": PYID, "named_id": PYID, "python_id": PYID}
+KEEPER_ARGS = ["6", "7", '"C.UTF-8"']  # production's REPORT, CONTROL, LC_CTYPE (GPT on ea76fca, F1)
+
+
+def keeper_reports(w: dict, *lines: dict, spawn: str = "s1") -> list:
+    """The verified keeper's report lines, in order, as the hooked supervisor received them, under the keeper launch's
+    own token (GPT on ea76fca, F1)."""
+    return [{"event": "keeper_report", "spawn": spawn, "seq": k, "report": line, "pid": 100, "proc": "p",
+             "case": w["launch"]["case"]} for k, line in enumerate(lines, 1)]
+
+
+def keeper_killed(w: dict, status: int = -15, child: int = 102, spawn: str = "s1") -> list:
+    """The keeper's reports of a run its supervisor ended at the timeout: hello (the keeper is the launch's child, pid
+    101), the command's pid, and the cleanup report with the command's reaped status."""
+    return keeper_reports(w, {"keeper": 101}, {"pid": child},
+                          {"cleanup": "verified", "detail": "", "exit": status}, spawn=spawn)
 
 
 def world(case="tools.fx.T.test_a"):
@@ -6315,15 +6330,17 @@ class Matcher(unittest.TestCase):
         preds, w = world()
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "tools").mkdir()
-            (Path(td) / "tools" / "keeper.py").write_text("pass\n", encoding="utf-8")
+            (Path(td) / "tools" / "host_keeper.py").write_text("pass\n", encoding="utf-8")
             base = dict(w["launch"], kind="elsewhere", script_sha=hashlib.sha256(b"pass\n").hexdigest(),
                         **{"class": "repo"})
-            keeper = str(Path(td) / "tools" / "keeper.py")
+            keeper = str(Path(td) / "tools" / "host_keeper.py")
             for path, sha, flagged in ((keeper, base["script_sha"], False), ("/elsewhere/keeper.py", None, True),
                                        (keeper, hashlib.sha256(b"edited").hexdigest(), True)):  # other bytes
-                r = dict(base, argv=[PY, "-E", "-s", path, "6"], script_sha=sha, script=path)
+                r = dict(base, argv=[PY, "-E", "-s", path, *KEEPER_ARGS, "--", PY, "-c", "pass"], script_sha=sha,
+                         script=path, forward_program_id=PYID, tests=[["test", "tools/fx.py", 10]])
+                kid = [dict(w["shake"], ppid=101, pid=102), dict(w["main"], pid=102)]  # the keeper's child, hooked
                 tool = load_tool()
-                got = tool.audit_problems([r, w["spawn"]], preds, td)[0]
+                got = tool.audit_problems([r, w["spawn"], *kid], preds, td)[0]
                 self.assertEqual(bool(got), flagged, got)
 
     def test_r36_f2_a_child_stopped_while_installing_the_hook_ran_none_of_its_code(self):
@@ -6341,9 +6358,10 @@ class Matcher(unittest.TestCase):
         preds, w = world()
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "tools").mkdir()
-            keeper = str(Path(td) / "tools" / "keeper.py")
+            keeper = str(Path(td) / "tools" / "host_keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
-            launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
+            launch = dict(w["launch"], kind="elsewhere",
+                          argv=[PY, "-E", "-s", keeper, *KEEPER_ARGS, "--", PY, "-c", "pass"],
                           script_sha=hashlib.sha256(b"pass\n").hexdigest(), script=keeper, forward_program_id=PYID,
                           tests=[["test", "tools/fx.py", 10]], **{"class": "repo"})  # reached from the judging line
             child = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) ran the command: pid 102
@@ -6560,9 +6578,10 @@ class Matcher(unittest.TestCase):
         preds, w = world()
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "tools").mkdir()
-            keeper = str(Path(td) / "tools" / "keeper.py")
+            keeper = str(Path(td) / "tools" / "host_keeper.py")
             Path(keeper).write_text("pass\n", encoding="utf-8")
-            launch = dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", keeper, "--", PY, "-c", "pass"],
+            launch = dict(w["launch"], kind="elsewhere",
+                          argv=[PY, "-E", "-s", keeper, *KEEPER_ARGS, "--", PY, "-c", "pass"],
                           script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", 10]],
                           script=keeper, forward_program_id=PYID, **{"class": "repo"})
             shake = dict(w["shake"], ppid=101, pid=102)  # the keeper (pid 101) kept the parent's token, not its own
@@ -6577,10 +6596,10 @@ class Matcher(unittest.TestCase):
         """The keeper (a repository program the code under test started without the hook, its bytes the head's),
         reached from tools/fx.py:line, given a command after "--"."""
         (Path(td) / "tools").mkdir(exist_ok=True)
-        path = str(Path(td) / "tools" / "keeper.py")
+        path = str(Path(td) / "tools" / "host_keeper.py")
         Path(path).write_text("pass\n", encoding="utf-8")
         operand = tool_operand(given)
-        return dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", path, "--", *given],
+        return dict(w["launch"], kind="elsewhere", argv=[PY, "-E", "-s", path, *KEEPER_ARGS, "--", *given],
                     script_sha=hashlib.sha256(b"pass\n").hexdigest(), tests=[["test", "tools/fx.py", line]],
                     script=path, forward_script=operand, forward_program_id=PYID if given[:1] == [PY] else None,
                     forward_missing=given[:1] != [PY], **{"class": "repo"})  # no other program found (F2)
@@ -6612,11 +6631,12 @@ class Matcher(unittest.TestCase):
     def test_r37_f12_a_child_running_a_repository_file_runs_the_heads_bytes(self):
         preds, w = world()
         with tempfile.TemporaryDirectory() as td:
-            k = self.keeper(td, w, [PY, str(Path(td) / "tools" / "keeper.py")])
+            k = self.keeper(td, w, [PY, str(Path(td) / "tools" / "host_keeper.py")])
             shake = dict(w["shake"], ppid=101, pid=102)
             for text, flagged in (("pass\n", False), ("print('edited')\n", True)):
-                main = dict(w["main"], pid=102, event="cpython.run_file", main=str(Path(td) / "tools" / "keeper.py"),
-                            text=text, argv=[PY, str(Path(td) / "tools" / "keeper.py")])
+                main = dict(w["main"], pid=102, event="cpython.run_file",
+                            main=str(Path(td) / "tools" / "host_keeper.py"),
+                            text=text, argv=[PY, str(Path(td) / "tools" / "host_keeper.py")])
                 got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
                 self.assertEqual(any("whose bytes are not that file's at the head" in p for p in got), flagged, got)
 
@@ -6649,8 +6669,12 @@ class Matcher(unittest.TestCase):
             ended = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p",
                      "case": k2["case"]}
             stopped = tool.audit_problems([k2, w["spawn"], start], preds, td)[0]
-            self.assertTrue(any("the program's exit was not recorded" in p for p in stopped), stopped)
-            self.assertEqual(tool.audit_problems([k2, w["spawn"], start, ended], preds, td)[0], [])  # control
+            self.assertTrue(any("no report of the keeper's shows it killed" in p for p in stopped), stopped)
+            self.assertTrue(any("no report of the keeper's shows it killed" in p for p in
+                                tool.audit_problems([k2, w["spawn"], start, ended], preds, td)[0]))  # the keeper's
+            # own exit is no evidence of its child's end (GPT on ea76fca, F1); control: its report of its child killed
+            self.assertEqual(tool.audit_problems([k2, w["spawn"], start, *keeper_killed(w, -15)], preds,
+                                                 td)[0], [])
         bad = dict(w["main"], argv=[PY, "-c", "pass", "extra"])  # a direct child: not the command its launch gave
         found = self.problems(preds, [w["launch"], w["spawn"], w["shake"], bad])
         self.assertTrue(any("where its launch gave" in p for p in found), found)
@@ -6680,8 +6704,122 @@ class Matcher(unittest.TestCase):
             self.assertEqual(tool.audit_problems([k, w["spawn"], shake, main], preds, td)[0], [])  # control
             got = tool.audit_problems([k, w["spawn"], shake], preds, td)[0]  # through the keeper: hooked, nothing
             self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
-            self.assertEqual(tool.audit_problems([k, w["spawn"], shake, dict(ended, case=k["case"])], preds, td)[0],
+            self.assertEqual(tool.audit_problems([k, w["spawn"], shake, *keeper_killed(w, -9)], preds, td)[0],
                              [])  # control: the keeper's end, its launch's token
+
+    def test_r42_f1_only_the_verified_keeper_and_its_report_close_a_forwarded_child(self):
+        """GPT on ea76fca, F1: another repository script at the head's bytes, launched with "--" and the same
+        forwarded Python command, whose child completes its handshake, runs no main code, and is closed only by that
+        script's exit: flagged (only tools/host_keeper.py, in production's form, is the keeper). The keeper itself,
+        killed before its cleanup (its exit recorded, no report of its child's end): flagged; host_keeper.py in
+        another argv form: no keeper. Control: the keeper's own report of its child killed."""
+        preds, w = world()
+        grand = dict(w["shake"], ppid=101, pid=102, proc="g")  # the forwarded command's child, hooked, no main code
+        end = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p",
+               "case": w["launch"]["case"]}  # the intermediate's own end
+        with tempfile.TemporaryDirectory() as td:
+            tool = load_tool()
+            k = self.keeper(td, w, [PY, "-c", "pass"])
+            other = str(Path(td) / "tools" / "launcher.py")
+            Path(other).write_text("pass\n", encoding="utf-8")  # a head file too, but not the keeper
+            imposter = dict(k, argv=[PY, "-E", "-s", other, *KEEPER_ARGS, "--", PY, "-c", "pass"], script=other)
+            got = tool.audit_problems([imposter, w["spawn"], grand, end], preds, td)[0]
+            self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+            got = tool.audit_problems([k, w["spawn"], grand, end], preds, td)[0]  # killed before its cleanup
+            self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+            short = dict(k, argv=[PY, "-E", "-s", k["script"], "--", PY, "-c", "pass"])  # not production's form
+            got = tool.audit_problems([short, w["spawn"], grand, *keeper_killed(w, -9)], preds, td)[0]
+            self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
+            self.assertEqual(tool.audit_problems([k, w["spawn"], grand, *keeper_killed(w, -9)], preds,
+                                                 td)[0], [])  # control: the keeper's report of its child killed
+
+    def test_r42_f1_the_keepers_reports_are_observed_without_change_and_read_in_order(self):
+        """The coordinator's option R (GPT on ea76fca, F1): the hook observes host_execution's _KeeperRun and
+        _Reports for the keeper's launch only. The wrappers return what the originals return (a report, None, {} at
+        EOF or for a malformed line) and raise what they raise, and record a run's reports only once its reader is
+        bound to a recorded keeper launch. Only production's keeper form is observed. The matcher reads a launch's
+        reports as one coherent sequence: a keeper killed before its exit report, reports out of order or duplicated,
+        a start-only child reported exiting 0, an exit report and a cleanup report that disagree, two exit reports,
+        two cleanup reports, and a cleanup before an exit are each flagged. Controls: the coherent sequence; an exit
+        report then a cleanup report that agree (production sends both: host_keeper.py:189, :211, :214)."""
+        import types
+        tool = load_tool()
+
+        class Reports:
+            def __init__(self, script):
+                self.script = list(script)
+
+            def next(self, until):
+                item = self.script.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        class KeeperRun:
+            def __init__(self, keeper, control, reports, out, err, grace_s):
+                if control == "bad":
+                    raise ValueError("bad control")
+                self.keeper, self.reports = keeper, reports
+
+        script = [{"keeper": 101}, None, {}, {}, {"pid": 102}, OSError(5, "io")]
+
+        def outcomes(reader):
+            got = []
+            for _ in script:
+                try:
+                    got.append(("ok", reader.next(1.0)))
+                except BaseException as e:
+                    got.append(("raised", type(e), e.args))
+            return got
+        plain = outcomes(Reports(script))
+        with tempfile.TemporaryDirectory() as td:
+            fd = os.open(os.path.join(td, "audit.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            saved = dict(tool._AUDIT)
+            try:
+                tool._AUDIT.update(fd=fd, proc="p", keepers={"k1"})
+                names = {"_KeeperRun": KeeperRun, "_Reports": Reports}
+                tool._keeper_observe(names)
+                keeper = types.SimpleNamespace(_holdshort_spawn="k1")
+                reader = Reports(script)
+                KeeperRun(keeper, 7, reader, None, None, 1.0)
+                self.assertEqual(outcomes(reader), plain)  # the same returns and exceptions
+                with self.assertRaises(ValueError):
+                    KeeperRun(keeper, "bad", Reports([]), None, None, 1.0)  # the same exception
+                unbound = Reports(script)
+                self.assertEqual(outcomes(unbound), plain)  # not a keeper's: nothing recorded
+            finally:
+                tool._AUDIT.clear()
+                tool._AUDIT.update(saved)
+                os.close(fd)
+            recorded = [json.loads(x) for x in Path(td, "audit.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["spawn"], r["seq"], r["report"]) for r in recorded],
+                         [("k1", 1, {"keeper": 101}), ("k1", 2, {"pid": 102})])
+        keeper_argv = [PY, "-E", "-s", "/t/tools/host_keeper.py", *KEEPER_ARGS, "--", PY, "-c", "pass"]
+        self.assertTrue(tool._keeper_form(keeper_argv))
+        for other in ([PY, "-E", "-s", "/t/tools/launcher.py", *KEEPER_ARGS, "--", PY],
+                      [PY, "-E", "-s", "/t/tools/host_keeper.py", "--", PY, "-c", "pass"], [PY, "-c", "pass"]):
+            self.assertFalse(tool._keeper_form(other), other)  # no observer for any other launch
+        preds, w = world()
+        start = {"event": "starting", "pid": 102, "ppid": 101, "proc": "g", "parent": "p", "spawn": "s1"}
+        with tempfile.TemporaryDirectory() as td:
+            k = self.keeper(td, w, [PY, "-c", "pass"])
+
+            def flagged(*reports):
+                got = load_tool().audit_problems([k, w["spawn"], start, *reports], preds, td)[0]
+                return any("no report of the keeper's shows it killed" in p for p in got)
+            ends = ({"keeper": 101}, {"pid": 102})
+            hello, pid = keeper_reports(w, *ends)
+            self.assertTrue(flagged(hello, pid))  # killed before its exit report
+            done = keeper_killed(w)
+            self.assertTrue(flagged(dict(done[1], seq=1), dict(done[0], seq=2), done[2]))  # the pid before the hello
+            self.assertTrue(flagged(dict(done[1], seq=1), *done[1:]))  # duplicated
+            self.assertTrue(flagged(*keeper_killed(w, 0)))  # a start-only child reported exiting 0
+            gone, clean = {"exit": -15}, {"cleanup": "verified", "detail": "", "exit": -15}
+            self.assertFalse(flagged(*keeper_reports(w, *ends, gone, clean)))  # control: both, agreeing
+            for tail in ([gone, dict(clean, exit=-9)], [gone, gone], [clean, clean], [gone, gone, clean],
+                         [gone, clean, clean], [clean, gone]):
+                self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
+            self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
     def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
         """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
@@ -6700,7 +6838,8 @@ class Matcher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             k = self.keeper(td, w, [PY, "-c", "pass"])
             tool = load_tool()
-            self.assertEqual(tool.audit_problems([k, w["spawn"], grand, end], preds, td)[0], [])  # control: keeper
+            self.assertEqual(tool.audit_problems([k, w["spawn"], grand, *keeper_killed(w, -9)], preds, td)[0],
+                             [])  # control: the keeper's report of its child killed (GPT on ea76fca, F1)
             other = dict(grand, argv=[PY, "-c", "print(9)"])  # not the command the keeper was handed
             got = tool.audit_problems([k, w["spawn"], other, end], preds, td)[0]
             self.assertTrue(any("completed its startup handshake but recorded no main code" in p for p in got), got)
@@ -6926,14 +7065,14 @@ class Matcher(unittest.TestCase):
         preds, w = world()
         with tempfile.TemporaryDirectory() as td:
             k = self.keeper(td, w, [PY, "-c", "pass"])
-            k["argv"][3] = "tools/keeper.py"  # relative: resolved in its recorded directory, not the matcher's
+            k["argv"][3] = "tools/host_keeper.py"  # relative: resolved in its recorded directory, not the matcher's
             kid = [dict(w["shake"], ppid=101, pid=102), dict(w["main"], pid=102)]  # the command's child
             self.assertEqual(load_tool().audit_problems([k, w["spawn"], *kid], preds, td)[0], [])
             other = str(Path(td) / "tools" / "other.py")
             Path(other).write_text("pass\n", encoding="utf-8")
             k = self.keeper(td, w, [PY, other])
             shake = dict(w["shake"], ppid=101, pid=102)
-            ran = str(Path(td) / "tools" / "keeper.py")  # a head file, its argv as given: not the file named
+            ran = str(Path(td) / "tools" / "host_keeper.py")  # a head file, its argv as given: not the file named
             main = dict(w["main"], pid=102, event="cpython.run_file", main=ran, text="pass\n", argv=[PY, other])
             got = load_tool().audit_problems([k, w["spawn"], shake, main], preds, td)[0]
             self.assertTrue(any("not the file its launch named" in p for p in got), got)
