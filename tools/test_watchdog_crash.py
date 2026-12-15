@@ -1598,13 +1598,16 @@ def record_pidfd_calls(log=None):
 # host_keeper.py, so its command line was not production's), with this runner's own interpreter (GPT's seventy-first
 # review, F2: recording_hook(), below). Only in a process whose script (its argv[0], as a real path) is named in
 # HOLDSHORT_RECORD (a JSON map the test sets; -E keeps it, its name not being PYTHON*) does it do anything, and only once
-# Python's whole startup is done: its .pth line, read while site reads that directory, only adds an audit hook, and the
-# hook starts recording at the first cpython.run_file event, which Python raises once site has read every site
-# directory's .pth files and imported sitecustomize, and usercustomize where site enables it, just before the script
-# runs (GPT's seventy-second review, F2: the hook ran sitecustomize itself from its .pth, before any later site
-# directory had been read, and a later startup hook could replace its wrappers). So the startup runs exactly as an
-# unrecorded one, in its own order. It takes that script's entry out of the variable, so nothing this process starts
-# inherits it, and records into the entry's files, each a JSON line at a time:
+# Python's whole startup is done: its .pth line (RECORD_PTH), read while site reads that directory, imports nothing (os
+# and sys, which it names, are site's own, loaded already) and only adds an audit hook; at the first cpython.run_file
+# event, which Python raises once site has read every site directory's .pth files and imported sitecustomize, and
+# usercustomize where site enables it, just before the script runs, that hook, where HOLDSHORT_RECORD is set, reads this
+# file and runs it (RECORD_BOOT), and only then is anything else imported (GPT's seventy-second review, F2: the hook ran
+# sitecustomize itself from its .pth, before any later site directory had been read, and a later startup hook could
+# replace its wrappers; its seventy-third, F1: this file, json and signal with it, was still run from the .pth, so a
+# later .pth or sitecustomize found modules loaded that an unrecorded startup had not). So the startup runs exactly as
+# an unrecorded one, in its own order, with the same modules. It takes that script's entry out of the variable, so
+# nothing this process starts inherits it, and records into the entry's files, each a JSON line at a time:
 # - "calls": first {"api", "argv", "pid", "sitecustomize"} (whether this Python has the two pidfd calls; this process's
 #   command line, from /proc/self/cmdline; its pid; the sitecustomize its Python ran, as a real path, or None), then
 #   every pidfd call this process makes, each as it is made (PIDFD_RECORD: each call passed through unchanged);
@@ -1687,12 +1690,7 @@ def start(script):
                 note(entry["kills"], {"kill": _name, "fd": fd, "calls": calls[before:], "outcome": outcome})
                 return outcome
             setattr(he, name, kill)
-STARTED = []
-def after_startup(event, args):  # the first script Python runs, once its whole startup is done; once
-    if event == "cpython.run_file" and not STARTED:
-        STARTED.append(args[0])
-        start(args[0])
-sys.addaudithook(after_startup)
+start(SCRIPT)  # the script Python runs, given by the .pth line's audit hook (install_recording_hook)
 """
 # the cases (REUSE) whose keeper is recorded: case() gives them the recording hook's variable (Linux)
 KEEPER_RECORDED_CASES = ("keeper-killed", "keeper-autoreaped")
@@ -1744,10 +1742,11 @@ def startup_sitecustomize(python: str, role: str) -> str | None:
 # or an "unavailable" taken as production's). They now run this runner's own interpreter (sys.executable), exactly as
 # production starts them, with production's flags, environment and startup: there is no second interpreter to compare.
 # The hook is a .pth file in this interpreter's own site-packages (read at every start, -E -s included), written for
-# this run alone and removed at its exit. Its one line does nothing unless the process's environment has this run's own
-# variable, HOLDSHORT_RECORD_HOOK_<token> (-E keeps it, its name not being PYTHON*), whose value is the hook's file
-# (RECORD_HOOK, beside it), which it then runs; the hook itself does nothing but in a process that HOLDSHORT_RECORD
-# names. Every other process of this interpreter, another run's included, finds no such variable. The run's three files
+# this run alone and removed at its exit. Its one line (RECORD_PTH) does nothing unless the process's environment has
+# this run's own variable, HOLDSHORT_RECORD_HOOK_<token> (-E keeps it, its name not being PYTHON*), whose value is the
+# hook's file (RECORD_HOOK, beside it); then it only adds an audit hook, which at the script's start, and only where
+# HOLDSHORT_RECORD is set, runs that file (RECORD_BOOT), which records only in a process that HOLDSHORT_RECORD names.
+# Every other process of this interpreter, another run's included, finds no such variable. The run's three files
 # (zzzz_holdshort_record_<token>.lock, .pth and .hook; the token random) sort after any other .pth, and are owned by the
 # lock: the run holds it locked (flock) for its whole life, made under a temporary name, locked, and only then renamed
 # into place, so that no sweep finds it unlocked while its owner lives. A run killed before its exit leaves them, and a
@@ -1759,6 +1758,16 @@ def startup_sitecustomize(python: str, role: str) -> str | None:
 # a process of this interpreter started -E -s not recorded through the installed hook included, they fail, whatever
 # the flag (GPT's seventy-second review, F4). They never run another interpreter.
 RECORD_LOCK = re.compile(r"zzzz_holdshort_record_([0-9a-f]{16})\.lock")
+# The .pth line, which site runs while it reads that directory: with this run's variable set, an audit hook and nothing
+# else (os and sys are site's own, loaded already: nothing is imported), which, at the first cpython.run_file and only
+# where HOLDSHORT_RECORD is set, runs RECORD_BOOT with the hook's file (HOOK) and the script's path (SCRIPT); once
+RECORD_PTH = ("import os, sys; (_hook := os.environ.get({variable})) and sys.addaudithook(lambda event, args, "
+              "_hook=_hook, _done=[], _os=os: event == 'cpython.run_file' and not _done and not _done.append(1) and "
+              "'HOLDSHORT_RECORD' in _os.environ and exec({boot}, {{'__name__': 'holdshort_record', 'HOOK': _hook, "
+              "'SCRIPT': args[0]}}))\n")
+RECORD_BOOT = ("with open(HOOK, 'rb') as f:  # its file closed before it runs\n"
+               "    code = compile(f.read(), HOOK, 'exec')\n"
+               "exec(code, globals())\n")
 RECORDINGS: dict[str, dict] = {}  # each interpreter's hook once asked for: variable, value (its file), pth, hook,
 # lock_path, lock (its descriptor); or unavailable, or failed
 RECORDING: dict = RECORDINGS.setdefault(sys.executable, {})  # this runner's own
@@ -1890,8 +1899,7 @@ def install_recording_hook(python: str, hook: dict) -> None:
     variable = f"HOLDSHORT_RECORD_HOOK_{RECORD_LOCK.fullmatch(os.path.basename(files['lock']))[1]}"
     with made(f"its .pth {files['pth']}", lambda: open(files["pth"], "x")) as out:
         hook.update(variable=variable, value=files["hook"], pth=files["pth"])
-        out.write(f"import os; (_hook := os.environ.get({variable!r})) and "
-                  f"exec(compile(open(_hook).read(), _hook, 'exec'), {{'__name__': 'holdshort_record'}})\n")
+        out.write(RECORD_PTH.format(variable=repr(variable), boot=repr(RECORD_BOOT)))
     where = tempfile.mkdtemp(prefix="holdshort-record-probe-")
     try:
         probe, log = os.path.join(where, "probe.py"), os.path.join(where, "probe.jsonl")
@@ -7645,13 +7653,10 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
         python = str(where / "venv" / "bin" / "python")
         site_dir = recording_site(python)
-        at_run = ("import json, os, sys\n"
-                  "def _at_run(event, args):\n"
-                  "    if event == 'cpython.run_file':\n"
-                  "        ACT\n"
-                  "sys.addaudithook(_at_run)\n")
+        at_run = ("import json, os, sys\n"  # RECORD_HOOK's stand-in, run where it runs: at the script's start
+                  "ACT\n")
         write = ("for _e in json.loads(os.environ.get('HOLDSHORT_RECORD') or '{}').values():\n"
-                 "            open(_e['calls'], 'a').write(LINE + '\\n')")
+                 "    open(_e['calls'], 'a').write(LINE + '\\n')")
         rows = {"no record": "",
                 "a line that is not JSON": at_run.replace("ACT", write.replace("LINE", repr("{not json"))),
                 "another command line": at_run.replace("ACT", write.replace("LINE", repr(json.dumps(
@@ -7784,11 +7789,15 @@ class GroupIdReuse(unittest.TestCase):
         the system site-packages, so that site reads its own site-packages, then the base's) holds, in its own
         site-packages, this test's own recording hook (install_recording_hook), a sitecustomize that decides once, at its
         import, whether a module of a later directory can be imported, and, sorted after the hook's .pth, a .pth naming
-        that later directory. A script of this test's prints the startup state it finds (that decision, the
-        sitecustomize's file, sys.path, whether usercustomize was imported) and then opens a pidfd of itself. Started
-        in each launch role (the keeper's -E -s, the watchdog's no flags), recorded (the hook's variable, and
-        HOLDSHORT_RECORD naming it) and not, both must print the same state, the later module seen, and the recorded
-        one's record must hold the script's own pidfd_open: the recorder is still in place when the script runs."""
+        that later directory and one that keeps the names of the modules loaded when site reads it. A script of this
+        test's prints the startup state it finds (that decision, the sitecustomize's file, sys.path, whether
+        usercustomize was imported, and the modules loaded when that later .pth was read and when the sitecustomize was
+        imported) and then opens a pidfd of itself. Started in each launch role (the keeper's -E -s, the watchdog's no
+        flags), recorded (the hook's variable, and HOLDSHORT_RECORD naming it) and not, both must print the same state,
+        the later module seen, and the recorded one's record must hold the script's own pidfd_open: the recorder is
+        still in place when the script runs (GPT's seventy-third review, F1: the hook's file, json and signal with it,
+        was run from its .pth, so the later .pth and the sitecustomize found modules loaded that an unrecorded startup
+        had not)."""
         if not hasattr(os, "pidfd_open"):
             self.pidfds_unusable("this Python has no pidfd_open, by which the recorder is shown in place")
         where = self.dir / "startup"
@@ -7801,17 +7810,22 @@ class GroupIdReuse(unittest.TestCase):
         site_dir = Path(recording_site(python))
         self.assertTrue(str(site_dir).startswith(os.path.realpath(where / "venv")), site_dir)
         (later / "holdshort_later_marker.py").write_text("")
-        (site_dir / "sitecustomize.py").write_text("try:\n"
+        (site_dir / "sitecustomize.py").write_text("import sys\n"
+                                                   "MODULES = sorted(sys.modules)\n"
+                                                   "try:\n"
                                                    "    import holdshort_later_marker\n"
                                                    "    DECISION = 'the later module was seen'\n"
                                                    "except ImportError:\n"
                                                    "    DECISION = 'the later module was missing'\n")
         (site_dir / "zzzzzz_later.pth").write_text(f"{later}\n")  # read after the hook's zzzz_ .pth
+        (site_dir / "zzzzzz_modules.pth").write_text("import sys; sys.holdshort_later_pth = sorted(sys.modules)\n")
         script.write_text("import json, os, sys\n"
                           "custom = sys.modules.get('sitecustomize')\n"
                           "state = {'decision': getattr(custom, 'DECISION', None),\n"
                           "         'sitecustomize': getattr(custom, '__file__', None), 'path': sys.path,\n"
-                          "         'usercustomize': 'usercustomize' in sys.modules}\n"
+                          "         'usercustomize': 'usercustomize' in sys.modules,\n"
+                          "         'later_pth_modules': getattr(sys, 'holdshort_later_pth', None),\n"
+                          "         'sitecustomize_modules': getattr(custom, 'MODULES', None)}\n"
                           "print(json.dumps(state), flush=True)\n"
                           "try:\n"
                           "    os.close(os.pidfd_open(os.getpid()))\n"
@@ -7846,8 +7860,13 @@ class GroupIdReuse(unittest.TestCase):
                                           env=env, check=False)
                     self.assertEqual(done.returncode, 0, (how, done.stderr))
                     states[how] = json.loads(done.stdout.strip().splitlines()[-1])
+                for key in ("later_pth_modules", "sitecustomize_modules"):  # named, before the whole state
+                    differ = sorted(set(states["recorded"][key] or ()) ^ set(states["unrecorded"][key] or ()))
+                    self.assertEqual(differ, [], f"{key}: the modules loaded differed when recorded: {differ}")
                 self.assertEqual(states["recorded"], states["unrecorded"], "the recorded launch's startup differed")
                 self.assertEqual(states["unrecorded"]["decision"], "the later module was seen", states)
+                self.assertTrue(states["unrecorded"]["later_pth_modules"] and states["unrecorded"]["sitecustomize_modules"],
+                                f"the later .pth or the sitecustomize did not keep the modules it found: {states}")
                 record = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
                 self.assertTrue(record, f"the recorded launch was not recorded: {states}")
                 self.assertEqual(record[0]["sitecustomize"], os.path.realpath(site_dir / "sitecustomize.py"), record)
