@@ -6866,6 +6866,51 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r44_f1_a_writable_open_that_raised_may_have_changed_its_file(self):
+        """GPT on 7f43e1a, F1: open(p, "w", buffering=0) truncates p, then refuses unbuffered text (ValueError): the
+        open raised having changed the file, and the matcher took "failed" for nothing changed. Now an open that
+        raised is known to have changed nothing only when its flags neither truncate nor create (its event's
+        "destroys", false); any other is unknown: it reaches every program of a launch whose interval it meets. Its
+        raising is its end (no descriptor is left). The real hook, on an existing hard link of a script: the bytes
+        changed, the open's record destroys, its "opened" record failed; that write during the keeper's launch is
+        refused, before it is not. Control: an "r+" open of a missing name (it neither truncates nor creates)."""
+        with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
+            out = Path(td) / "trace"
+            out.mkdir()
+            p, q = Path(td, "p.py"), Path(td, "q.py")
+            p.write_bytes(b"print(1)\n")
+            os.link(p, q)
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("try:\\n    open({str(q)!r}, 'w', buffering=0)\\nexcept ValueError:\\n    pass\\n"
+                             "try:\\n    open({td!r} + '/missing.py', 'r+')\\nexcept FileNotFoundError:\\n"
+                             "    pass\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            self.assertEqual(p.read_bytes(), b"")  # GPT's: the open truncated the file, then raised
+            opens = [r for r in records if r.get("event") == "open" and r.get("kind") == "write"]
+            self.assertEqual([r.get("destroys") for r in opens], [True, False], records)
+            failed = {r.get("open"): r for r in records if r.get("event") == "opened"}
+            self.assertEqual([failed[r["open"]].get("failed") for r in opens], ["ValueError", "FileNotFoundError"])
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            tool = load_tool()
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+
+            def refused(x, at):
+                o = failed[x["open"]]
+                got = tool.audit_problems([k, w["spawn"], dict(x, t=at, proc="p", pid=100, case=w["launch"]["case"]),
+                                           dict(o, t=at + 0.1, proc="p", pid=100)], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertTrue(refused(opens[0], 11))  # GPT's, during the keeper's launch: its file not established
+            self.assertFalse(refused(opens[0], 5))  # control: it raised, and so ended, before the launch began
+            self.assertFalse(refused(opens[1], 11))  # control: its flags neither truncate nor create
+
     def test_r43_f2_the_keepers_observation_is_complete_or_its_launch_is_flagged(self):
         """GPT on 7cc1cbf, F2: next() returns the hello, the pid, an exit report (-15), then a cleanup report whose exit
         is -9; the record of that last report fails to be written. The supervisor saw the disagreement; the old
@@ -7144,6 +7189,10 @@ class Matcher(unittest.TestCase):
             self.assertTrue(refused(ended[0], dict(ended[1], file_id=None)))  # an unverified completion: live
             self.assertTrue(refused(ended[0], dict(ended[1], t=9.5)))  # ended after the launch began
             self.assertTrue(refused(*completed(dict(held, t=9.2), at=9.5)))  # during the launch's own reads
+            raised = dict(held, t=11, open="or", destroys=True)
+            failed = {"event": "opened", "open": "or", "failed": "ValueError", "pid": 100, "proc": "p", "t": 11.1}
+            self.assertTrue(refused(raised, failed))  # GPT on 7f43e1a, F1: an open that raised having truncated
+            self.assertFalse(refused(dict(raised, destroys=False), dict(failed, failed="FileNotFoundError")))  # control
             moved = dict(base, event="os.rename", path=td, resolved=os.path.realpath(td), absolute=td,
                          source="/tmp/elsewhere")
             self.assertTrue(refused(moved))  # a directory above the script, never known to have ended
@@ -7242,7 +7291,10 @@ class Matcher(unittest.TestCase):
             self.assertTrue(flagged(b_open))  # no identity established: unknown
             self.assertTrue(flagged(dict(b_open, file_id=None)))  # an absent name's snapshot, nothing after: unknown
             self.assertFalse(flagged(b_open, dict(b_opened, file_id=[9, 99])))  # control: it names another file
-            self.assertFalse(flagged(b_open, dict(b_opened, failed="FileNotFoundError")))  # control: nothing opened
+            self.assertTrue(flagged(dict(b_open, destroys=True), dict(b_opened, failed="ValueError")))  # it may have
+            # truncated its file before it raised (GPT on 7f43e1a, F1)
+            self.assertFalse(flagged(dict(b_open, destroys=False), dict(b_opened, failed="FileNotFoundError")))
+            # control: its flags neither truncate nor create, and it raised: nothing changed
         with tempfile.TemporaryDirectory() as td:
             k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
             base = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
@@ -7255,6 +7307,9 @@ class Matcher(unittest.TestCase):
             self.assertTrue(refused(base))  # unknown, during the keeper's launch
             self.assertFalse(refused(base, {"event": "opened", "open": "oc", "file_id": [9, 99], "pid": 100,
                                             "proc": "p", "t": 11.1}))  # control: another file
+            raised = {"event": "opened", "open": "oc", "failed": "ValueError", "pid": 100, "proc": "p", "t": 11.1}
+            self.assertTrue(refused(dict(base, destroys=True), raised))  # raised, may have truncated (7f43e1a, F1)
+            self.assertFalse(refused(dict(base, destroys=False), raised))  # control: neither truncates nor creates
         with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
             out = Path(td) / "trace"
             for sub in ("trace", "cwd", "other"):

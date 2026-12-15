@@ -4290,8 +4290,12 @@ def _audit_opened(real):
     """builtins.open, io.open or os.open as the hook installs it: a judged write's open event inside the call carries
     this call's token, and once the call has returned, an "opened" record under that token gives the identity
     (st_dev, st_ino) of the file it opened, by fstat of the descriptor itself: the object written, whatever the name
-    or the directory it was reached by (a dir_fd, an opener); a call that raised opened nothing ("failed"). A write
-    with no such record has no identity established: unknown (GPT on 7cc1cbf, F4)."""
+    or the directory it was reached by (a dir_fd, an opener). A call that raised ("failed") returned no descriptor,
+    but that is no proof it changed nothing: the open itself can truncate or create the file before the call fails
+    (open(p, "w", buffering=0) truncates p, then refuses unbuffered text: ValueError). Only an open whose flags
+    neither truncate nor create (its event's "destroys", false) is known to have changed nothing when it raised;
+    any other is unknown (GPT on 7f43e1a, F1). A write with no such record has no identity established: unknown (GPT
+    on 7cc1cbf, F4)."""
     def opened(*args, **kwargs):
         me = threading.get_ident()
         if not _AUDIT or me in _OPENS:
@@ -4656,6 +4660,8 @@ def _audit_event(event, args):
                 rec.update(kind="recorded", why="a descriptor opened earlier (its own open was judged there)")
                 _audit_record(rec)
                 return
+            rec["destroys"] = not isinstance(flags, int) or bool(flags & (os.O_TRUNC | os.O_CREAT))  # what opening
+            # alone can do to the file: truncate it, or create it (GPT on 7f43e1a, F1); unknown flags: both
         rec["kind"] = kind
         if kind == "write" and isinstance(args[k], int):  # os.ftruncate's descriptor, say: judged where it was opened
             rec.update(kind="recorded", why="a descriptor opened earlier (its own open was judged there)")
@@ -5438,14 +5444,16 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         open's, the file its descriptor names (opened); a namespace or truncating call's, its source's and its
         destination name's once it returned (done); a mkstemp's, a new file (created exclusively). None when not
         established: unknown, never a known other file (no record, an error, an identity not read, a non-atomic copy
-        that raised). The empty set for a call that raised having changed nothing (an open, a rename, a link)."""
+        that raised, an open that raised whose flags truncate or create: it may have done so before it failed, GPT on
+        7f43e1a, F1). The empty set for a call that raised having changed nothing: an open whose flags neither
+        truncate nor create (its event's "destroys", false), a rename, a link."""
         proc = x.get("proc")
         if x.get("event") == "open":
             o = opened_by.get((proc, x.get("open"))) if x.get("open") else None
             if o is None:
                 return None
             if o.get("failed"):
-                return set()
+                return set() if x.get("destroys") is False else None
             if not o.get("file_id"):
                 return None
             return {tuple(o["file_id"])} | ({tuple(x["file_id"])} if x.get("file_id") else set())
@@ -5506,10 +5514,14 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
 
     def finished(w: dict) -> float | None:
         """When w is known to have ended: its synchronous write's verified completion, or its wrapped namespace
-        call's return (returned); else None: it stays live to the run's end, as an open descriptor can be written at any
-        time (GPT on 7cc1cbf, F1)."""
+        call's return (returned), or its wrapped open's raising (opened, failed: no descriptor is left to write
+        through, GPT on 7f43e1a, F1); else None: it stays live to the run's end, as an open descriptor can be written
+        at any time (GPT on 7cc1cbf, F1)."""
         end = written.get((w.get("proc"), w.get("write"))) if w.get("write") and w.get("sync") else None
         if end is not None and end.get("sync") == w["sync"] and end.get("file_id") is not None:
+            return end.get("t")
+        end = opened_by.get((w.get("proc"), w.get("open"))) if w.get("open") else None
+        if end is not None and end.get("failed"):
             return end.get("t")
         end = returned.get((w.get("proc"), w.get("op"))) if w.get("op") else None
         return end.get("t") if end is not None else None
@@ -5537,7 +5549,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if t is not None and t > hi or over is not None and over < lo:
                 continue
             if known == set() and w.get("event") != "tempfile.mkstemp":
-                continue  # a call that raised having changed nothing
+                continue  # a call that raised having changed nothing (an open: only by its flags, F1)
             names = {w.get("resolved"), w.get("absolute")}
             moving = w.get("event") in ("os.rename", "shutil.move")  # takes its source's name away; a copy or a
             if moving and isinstance(w.get("source"), str):  # link only reads its source (a link's alias: by identity)
