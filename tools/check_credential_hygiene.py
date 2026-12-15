@@ -106,7 +106,13 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     Stricter than the stash-based hook: every includeIf condition is taken as met, and a
     location the commit leads outside what it holds (a directory the working tree has as
     something else), where the working tree does not lead, fails closed
-    (user_checkout.elsewhere()): what is there cannot be judged as the commit's.
+    (user_checkout.elsewhere()): what is there cannot be judged as the commit's. A git config
+    file the commit holds that git reads by its path in CHECKOUT, not through HOME (the
+    repository's config and what it includes by a relative path, an absolute, ~user/ or
+    %(prefix)/ include, a file a variable names), fails closed where the working tree holds it
+    differently or not at all: git in the hook's checkout of the commit, another directory,
+    reads the working tree's file there, so the gate did not run on the commit's. Staging only
+    part of such a file is refused so.
 
 Output discipline: target names, hosts, usernames and helper names only — never a
 secret. hosts.yml `oauth_token` is inspected only as "present or placeholder", the
@@ -1247,10 +1253,14 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     fails closed, as that git read it, and git's words then tell of a lookup that failed. One that
     is not there is skipped, as git skips it, and so is a global or XDG file this user may not read (EACCES,
     access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the system file,
-    the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The rest is
-    the machine's: the --user-checkout run's git reads it."""
+    the repository's and every include with no such allowance, and dies, so there EACCES fails closed. A file the
+    commit holds that git reads by its path in the checkout, not through HOME (visit()'s `literal`), fails closed,
+    once the rest has passed, where the working tree holds it differently or not at all (working_tree_differs()):
+    git in the hook's checkout of the commit, another directory with HOME at its root, reads that path in the
+    working tree, so the gate ran with the working tree's file and never read the commit's. The rest is the
+    machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
-    done: set[tuple[str, str | None, bool, int, bool, bool]] = set()
+    done: set[tuple[str, str | None, bool, int, bool, bool, bool]] = set()
 
     # git (2.36 and later), meeting a key under an includeIf hasconfig:remote.*.url: condition, reads the whole
     # configuration again for its remote URLs, every hasconfig condition taken as met and the others as they hold,
@@ -1259,19 +1269,24 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     # judged) of each remote URL below an includeIf
     remote_ifs: list[tuple[str, bool]] = []
     urls_below_if: list[tuple[str, str, bool]] = []
+    # (label, how) of each file the commit holds that git reads by a path into the checkout, not through HOME, where
+    # the working tree holds it differently or not at all (working_tree_differs())
+    unseen: list[tuple[str, str]] = []
 
     def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool, unread_maybe: bool,
-              below_if: bool = False) -> None:
+              below_if: bool = False, literal: bool = True) -> None:
         # the name as git reads it, the lookup's and the visit's identity: a trailing slash or a last `.` requires a
         # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown.
         # `unread_maybe`: git may leave this file unread, an includeIf lying on the way to it, or the file one this
         # check reads where its own git, which ran, does not (another of readings()). `below_if`: an includeIf lies
-        # on the way to it
+        # on the way to it. `literal`: git reaches it by a path into the checkout, not through HOME (the hook's
+        # checkout of the commit is HOME there, and holds the commit's file): the repository's config and what it
+        # includes by a relative path, an absolute, ~user/ or %(prefix)/ include, a file a variable names
         raw = user_checkout.raw_path(name, checkout)
         where = Path(raw)
-        if (raw, home, via is not None, depth, unread_maybe, below_if) in done:
+        if (raw, home, via is not None, depth, unread_maybe, below_if, literal) in done:
             return
-        done.add((raw, home, via is not None, depth, unread_maybe, below_if))
+        done.add((raw, home, via is not None, depth, unread_maybe, below_if, literal))
         loc = user_checkout.locate(raw, checkout, tree)
         judged = via is not None or user_checkout.changes(raw, loc, checkout)
         label = user_checkout.shown(where, checkout)
@@ -1313,6 +1328,14 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
             return
         if judged:
             read.append(label.rstrip(","))
+        if literal and loc.holder == "commit":
+            # git in the hook's checkout of the commit, another directory, reads this path in the working tree: the
+            # gate's checks ran with the working tree's file, and the commit's, which git there never read, passed
+            # whatever its values (a core.abbrev git refuses at use), and broke git once checked out (break test of
+            # 43b032e, the semantic values the reviewer named)
+            how = working_tree_differs(loc.path, raw)
+            if how is not None:
+                unseen.append((label, how))
         for entry in proc.stdout.split(b"\0"):
             # On the bytes: an entry is any bytes git read, and a name is UTF-8 alone with Git for Windows
             # (git_path()), so a byte that is no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check
@@ -1340,6 +1363,16 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 raise FailClosed(f"{label} includes {decode(raw_value)!r}, a path that is no UTF-8, which this "
                                  "check does not model on Windows: whether it names a file of the commit cannot "
                                  "be told") from None
+            # ~ and ~/ are HOME's; ~user/, %(prefix)/ and an absolute or rooted path are no HOME's; a relative path is
+            # the including file's, as git takes it from that file's directory
+            if names_a_user(value) or value.startswith("%(prefix)/"):
+                by_path = True
+            elif value.startswith("~"):
+                by_path = False
+            elif os.path.isabs(value) or value[:1] in (os.sep, os.altsep or os.sep):
+                by_path = True
+            else:
+                by_path = literal
             refused: list[str] = []
             target = include_target(value, name, home, refused)
             if target is None:
@@ -1373,7 +1406,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                     raise FailClosed(f"{label} includes {value!r}, which git cannot expand")
                 continue
             visit(target, home, depth + 1, label.rstrip(",") if judged else None, False, unread_maybe or if_key,
-                  below_if or if_key)
+                  below_if or if_key, by_path)
 
     repository = repository_config_files(checkout, git_env())
     # the files this check's own git, which has just run in the checkout, reads (git_env(), as the first of
@@ -1393,8 +1426,16 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         if builtin is not None:
             visit(builtin, home, 0, None, False, builtin not in own_files)
         system = git_system_file(genv)
+        # the global and XDG files at their default places in HOME, which the hook's checkout of the commit is;
+        # a file a variable names (GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME, GIT_CONFIG_SYSTEM) is read by its path
+        in_home = set()
+        if "GIT_CONFIG_GLOBAL" not in genv and home is not None:
+            in_home.add(home + "/.gitconfig")
+            if not genv.get("XDG_CONFIG_HOME"):
+                in_home.add(home + "/.config/git/config")
         for name in git_config_files(genv):
-            visit(name, home, 0, None, name != system, name not in own_files)
+            visit(name, home, 0, None, name != system, name not in own_files, False,
+                  name == system or name not in in_home)
         for name in repository:
             visit(name, home, 0, None, False, False)
     judged_ifs = [where for where, judged in remote_ifs if judged]
@@ -1404,7 +1445,38 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         raise FailClosed(f"{where} sets {key}, where an includeIf includes it, and "
                          f"{judged_ifs[0] if judged_ifs else remote_ifs[0][0]} has an includeIf "
                          "hasconfig:remote.*.url: key: git then refuses a remote URL there and does not run")
+    if unseen:
+        where, how = unseen[0]
+        raise FailClosed(f"{where} is read by git by its path in the checkout, not through HOME, and the working "
+                         f"tree {how}: git in the hook's checkout of the commit, another directory, reads the "
+                         "working tree's file there, so the checks did not run on the commit's; stage it as the "
+                         "working tree has it, or make the working tree hold what the commit does")
     return read
+
+
+def working_tree_differs(committed: Path, raw: str) -> str | None:
+    """How the working tree's file at `raw`, the one git reads by that path, differs from the commit's at
+    `committed`: None where both are regular files of the same bytes. A lookup that fails, or ends at anything but
+    a regular file (opened without blocking, so a FIFO there stops nothing), holds no file there for git to read
+    as the commit's; a read that fails cannot tell, and is taken as a difference."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(raw, flags)
+    except OSError:
+        return "holds no file there"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "holds no file there"
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            here = f.read()
+        there = committed.read_bytes()
+    except OSError as e:
+        return f"could not be compared with the commit ({e.strerror or e})"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None if here == there else "holds it differently from the commit"
 
 
 def committed_findings(tree: Path, checkout: Path) -> tuple[list[Finding], list[str]]:

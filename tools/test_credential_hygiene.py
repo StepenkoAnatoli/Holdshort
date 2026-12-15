@@ -1123,6 +1123,11 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(broken.returncode, 2, broken.stdout + broken.stderr)
                 self.assertIn("cannot be read as git config", broken.stderr)
                 (tree / "conf" / "frag").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                # git in the hook's checkout of the commit reads the working tree's fragment by that path (C68)
+                unseen = committed(tree)
+                self.assertEqual(unseen.returncode, 2, unseen.stdout + unseen.stderr)
+                self.assertIn("conf/frag in the commit is read by git by its path in the checkout", unseen.stderr)
+                (tree / "conf" / "frag").write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
                 fine = committed(tree)
                 self.assertEqual(fine.returncode, 0, fine.stdout + fine.stderr)
                 self.assertIn("conf/frag in the commit", fine.stdout)
@@ -1472,6 +1477,13 @@ class CredentialHygiene(unittest.TestCase):
                         self.assertIn("cannot be read as git config", str(refused.exception))
                         self.assertIn(str(builtin), str(refused.exception))
                         (tree / "sys.cfg").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                        # git in the hook's checkout of the commit reads the working tree's file through the link
+                        # (C68): refused while the working tree holds it otherwise, read once it holds the commit's
+                        with self.assertRaises(cch.FailClosed) as unseen:
+                            committed()
+                        self.assertIn("holds no file there" if working == "not there"
+                                      else "holds it differently from the commit", str(unseen.exception))
+                        (checkout / "sys.cfg").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
                         self.assertEqual([r for r in committed() if "in the commit" in r],
                                          [f"{builtin} in the commit"])
 
@@ -3721,7 +3733,9 @@ class CredentialHygiene(unittest.TestCase):
         makes git refuse a remote URL the checkout's unchanged config already had below a gitdir include. Git is
         the oracle where it knows hasconfig (2.36 and later); an older git ignores the condition and runs, and the
         check is the stricter there, as for every condition. Controls, which git reads: a plain include, a gitdir
-        include with no hasconfig key read, remote.url with no name, a pushurl, and a remote's other key."""
+        include with no hasconfig key read, remote.url with no name, a pushurl, and a remote's other key, in a file
+        the working tree holds as the commit does (git in the hook's checkout of the commit reads the working
+        tree's file by that path: C68)."""
         version = subprocess.run(["git", "version"], capture_output=True, text=True, timeout=60).stdout
         numbers = re.match(r"git version (\d+)\.(\d+)", version)
         knows = numbers is not None and (int(numbers.group(1)), int(numbers.group(2))) >= (2, 36)
@@ -3770,6 +3784,8 @@ class CredentialHygiene(unittest.TestCase):
                     (checkout / name).write_text(text, encoding="utf-8")
                 for name, text in files.items():
                     (tree / name).write_text(text.replace("@CHECKOUT@", checkout.as_posix()), encoding="utf-8")
+                    if case == "control: a remote's other key":
+                        (checkout / name).write_bytes((tree / name).read_bytes())
                 git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
                 before = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
                                         env=git_home)
@@ -3843,6 +3859,87 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertLess(len(asked.stderr), len(include))    # cut: the path is not all there
                     self.assertEqual(done, 2, said)
                     self.assertIn("which git expands from that user's home", said)
+
+    def test_c68_a_config_file_git_reads_from_the_working_tree_is_held_there_as_the_commit_holds_it(self):
+        """Break test of 43b032e, the semantic values the reviewer named: the hook checks the commit out in another
+        directory, with HOME at its root, and git there reads the repository's own config, which names its includes
+        by a path into the user's checkout: git reads the working tree's file there, never the commit's. The commit
+        staged a value git refuses at use (core.abbrev = foo) in a file .git/config includes while the working tree
+        held a good one: the gate's git ran clean on the working tree's, this check read the commit's as parseable,
+        the commit was made, and once checked out git refused to run. A config file the commit holds that git reads
+        by its path in the checkout, not through HOME, fails closed where the working tree holds it differently or
+        not at all: .git/config's relative include, one nested in it, an absolute include from the commit's
+        .gitconfig, GIT_CONFIG_GLOBAL and XDG_CONFIG_HOME naming files in the checkout. Git is the oracle for the
+        first: in a linked worktree holding the commit's file, with HOME there, git runs on the working tree's file,
+        and in the checkout with the commit's it refuses. Controls, read through HOME, which the hook's checkout of
+        the commit is: the commit's .gitconfig, a relative include from it, a ~/ include from .git/config; and
+        .git/config's include where the working tree holds the commit's bytes."""
+        good, bad, other = "[core]\n\tabbrev = 12\n", "[core]\n\tabbrev = foo\n", "[core]\n\tabbrev = 9\n"
+        cases = (
+            # (case, .git/config addition, the commit's files, the working tree's files, environment, refused)
+            (".git/config's relative include", "[include]\n\tpath = ../team-c68.cfg\n", {"team-c68.cfg": bad},
+             {"team-c68.cfg": good}, {}, "team-c68.cfg in the commit"),
+            ("the working tree holds no file there", "[include]\n\tpath = ../team-c68.cfg\n",
+             {"team-c68.cfg": good}, {}, {}, "team-c68.cfg in the commit"),
+            ("a relative include nested in it", "[include]\n\tpath = ../team-c68.cfg\n",
+             {"team-c68.cfg": "[include]\n\tpath = more-c68.cfg\n", "more-c68.cfg": bad},
+             {"team-c68.cfg": "[include]\n\tpath = more-c68.cfg\n", "more-c68.cfg": good}, {},
+             "more-c68.cfg in the commit"),
+            ("an absolute include from the commit's .gitconfig", "",
+             {".gitconfig": "[include]\n\tpath = @CHECKOUT@/abs-c68.cfg\n", "abs-c68.cfg": other},
+             {"abs-c68.cfg": good}, {}, "abs-c68.cfg in the commit"),
+            ("GIT_CONFIG_GLOBAL names a file in the checkout", "", {"global-c68.cfg": other},
+             {"global-c68.cfg": good}, {"GIT_CONFIG_GLOBAL": "@CHECKOUT@/global-c68.cfg"},
+             "global-c68.cfg in the commit"),
+            ("XDG_CONFIG_HOME names a directory in the checkout", "", {"xdg-c68/git/config": other},
+             {"xdg-c68/git/config": good}, {"XDG_CONFIG_HOME": "@CHECKOUT@/xdg-c68"}, "config in the commit"),
+            ("control: the working tree holds the commit's bytes", "[include]\n\tpath = ../team-c68.cfg\n",
+             {"team-c68.cfg": other}, {"team-c68.cfg": other}, {}, None),
+            ("control: the commit's .gitconfig", "", {".gitconfig": other}, {".gitconfig": good}, {}, None),
+            ("control: a relative include from the commit's .gitconfig", "",
+             {".gitconfig": "[include]\n\tpath = rel-c68.cfg\n", "rel-c68.cfg": other}, {"rel-c68.cfg": good}, {},
+             None),
+            ("control: a ~/ include from .git/config", "[include]\n\tpath = ~/home-c68.cfg\n",
+             {"home-c68.cfg": other}, {"home-c68.cfg": good}, {}, None),
+        )
+        for case, local, committed, working, extra, refused in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = self._link_case(tmp)
+                at = checkout.as_posix()
+                env.update({name: value.replace("@CHECKOUT@", at) for name, value in extra.items()})
+                with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write(local)
+                for where, files in ((tree, committed), (checkout, working)):
+                    for name, text in files.items():
+                        (where / name).parent.mkdir(parents=True, exist_ok=True)
+                        (where / name).write_text(text.replace("@CHECKOUT@", at), encoding="utf-8")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                if refused is None:
+                    self.assertEqual(done, 0, said)
+                    continue
+                self.assertEqual(done, 2, said)
+                self.assertRegex(said, re.escape(refused) + r"(, which [^,]+ includes,)? is read by git by its "
+                                       r"path in the checkout, not through HOME")
+                self.assertIn("holds no file there" if not working else "holds it differently from the commit", said)
+                self.assertNotIn("abbrev", said)                    # the file is named, never what it holds
+                if committed.get("team-c68.cfg") != bad:
+                    continue
+                # git, as in the hook: a linked worktree holding the commit's file, HOME there
+                git = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}}
+                subprocess.run(["git", "-C", str(checkout), "-c", "user.name=c68", "-c", "user.email=c68@invalid",
+                                "commit", "-q", "--allow-empty", "-m", "c68"], env=git, check=True, timeout=60)
+                subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach", str(tmp / "wt")],
+                               env=git, check=True, timeout=60)
+                (tmp / "wt" / "team-c68.cfg").write_text(bad, encoding="utf-8")
+                gate = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tmp / "wt", capture_output=True,
+                                      timeout=60, env={**git, "HOME": str(tmp / "wt")})
+                self.assertEqual(gate.returncode, 0, f"git in the worktree reads the working tree's ({gate.stderr!r})")
+                (checkout / "team-c68.cfg").write_text(bad, encoding="utf-8")
+                after = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=checkout, capture_output=True,
+                                       timeout=60, env={**git, "HOME": str(checkout)})
+                self.assertEqual(after.returncode, 128, f"git refuses the commit's value ({after.stderr!r})")
+                self.assertIn(b"core.abbrev", after.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

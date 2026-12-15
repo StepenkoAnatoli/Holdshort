@@ -1243,7 +1243,9 @@ class HomeChecks(unittest.TestCase):
 
     def test_git_config_includes_are_followed_into_the_commit(self):
         """GPT review of c96bda5, F2: a file a config file git reads includes is read as git reads it, and the
-        commit's copy checked. The working tree's fragment is valid, the commit's is not."""
+        commit's copy checked. The working tree's fragment is valid, the commit's is not. A valid copy the working
+        tree holds otherwise fails closed where git reads it by a path into the checkout, not through ~/ (break test
+        of 43b032e: git in the hook's checkout of the commit reads the working tree's there)."""
         frag = Path(f"{_REL}conf") / "frag"
         (self.user / frag).parent.mkdir()
         (self.user / frag).write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
@@ -1271,6 +1273,12 @@ class HomeChecks(unittest.TestCase):
                     self.assertEqual((committed, user), (2, 0), out)
                     self.assertIn("cannot be read as git config", out)
                     (tree / frag).write_text("[core]\n\tabbrev = 9\n", encoding="utf-8")
+                    # git in the hook's checkout of the commit reads the working tree's fragment by a path into
+                    # the checkout, so the commit's, held otherwise, fails closed; through ~/ (that checkout) it is
+                    # the commit's git reads (break test of 43b032e, C68)
+                    unseen = 0 if label.startswith("through ~/") else 2
+                    self.assertEqual(self.runs("credential_hygiene", env, tree)[:2], (unseen, 0))
+                    (tree / frag).write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
                     self.assertEqual(self.runs("credential_hygiene", env, tree)[:2], (0, 0))
                 finally:
                     if global_file is None:
