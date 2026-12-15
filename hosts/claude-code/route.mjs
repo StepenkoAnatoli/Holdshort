@@ -2130,9 +2130,9 @@ function headroomMtok(name, w, u, since = 0) {
 // taken keeps consuming after it, so it counts at its full usage-tokens (an over-count of the part the reading
 // already holds, the safe direction) until a reading taken at or after its outcome. `exclude` drops the dispatches a
 // decision's own sum already covers (the other members of a speculative set). A dispatch with no usage-tokens
-// (recorded with the feature off) is unknown.
+// (recorded with the feature off) is unknown. A total past 2^53 - 1 is inexact (below).
 function dispatchedSince(records, reading, nowMs, exclude = () => false) {
-  const since = { tokens: 0, after: 0, inFlight: 0, unknown: null };
+  const since = { tokens: 0, after: 0, inFlight: 0, unknown: null, inexact: false };
   if (!reading) return since;
   const fromMs = isoMs(reading.ts);
   const closedBy = (d) => records.some((o) => o.kind === 'outcome' && o['task-id'] === d['task-id'] && o.seq > d.seq
@@ -2147,8 +2147,14 @@ function dispatchedSince(records, reading, nowMs, exclude = () => false) {
     since.tokens += r['usage-tokens'];
     if (after) since.after += r['usage-tokens']; else since.inFlight += r['usage-tokens'];
   }
+  // each usage-tokens is a count, their sum need not be (GPT review of #193, round 45: R45-1): 2^53 - 1 and 2 summed to
+  // 9007199254740992, which usage printed and a blocked decision wrote as the count dispatched and not in the reading.
+  // The addends are not negative, so the double holding the sum is past 2^53 - 1 exactly when the sum is, and after and
+  // inFlight are parts of it: past it, none of the three is written, printed or projected
+  since.inexact = !Number.isSafeInteger(since.tokens);
   return since;
 }
+const INEXACT_SINCE = 'the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly';
 
 const unknownReason = (reading, d) => (d.inFlight
   ? `usage reading ${reading.ts} does not hold dispatch seq ${d.seq} of ${d['task-id']} (in flight since ${d.ts}, no outcome before the reading), whose usage-tokens are unknown; record its outcome, then ${USAGE_REFRESH}`
@@ -2168,6 +2174,7 @@ function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0,
     if (!(nowMs < isoMs(r['resets-at']))) return { reason: `usage window ${name} reset at ${r['resets-at']} after the reading; ${USAGE_REFRESH}` };
   }
   if (since.unknown) return { reason: unknownReason(reading, since.unknown) };
+  if (since.inexact) return { reason: `usage reading ${reading.ts}: ${INEXACT_SINCE}; they cannot be projected; ${USAGE_REFRESH}` };
   // each count is a safe integer, their sum need not be (R44-3): a total past 2^53 - 1 is not held exactly, so it is not
   // projected, and a decision never records it as its usage-tokens
   if (!Number.isSafeInteger(since.tokens + tokens)) return { reason: `usage tokens to project, ${tokens}${since.tokens ? ` with ${since.tokens} dispatched and not in the reading` : ''}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected` };
@@ -2195,9 +2202,9 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   for (const [name, w] of Object.entries(cfg.windows)) {
     const r = ownValue(reading.windows, name);
     if (!r) continue;
-    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(ownValue(chosenProjected, name)) : null, 'headroom-mtok': headroomMtok(name, w, r.utilization, since.tokens) });
+    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(ownValue(chosenProjected, name)) : null, 'headroom-mtok': since.inexact ? null : headroomMtok(name, w, r.utilization, since.tokens) });
   }
-  return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown ? null : since.tokens, windows };
+  return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown || since.inexact ? null : since.tokens, windows };
 }
 
 export function usageSummary(opts = {}) {
@@ -2215,12 +2222,14 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   const lines = [`latest usage reading ${r.ts} (age ${minutesOf(age)} min, max ${max})${age > max * 60000 ? `: stale; ${USAGE_REFRESH}` : ''}`];
   const since = dispatchedSince(readLedger(traceDir), r, nowMs);
   if (since.unknown) lines.push(`  dispatched and not in the reading: unknown (${unknownReason(r, since.unknown)})`);
+  else if (since.inexact) lines.push('  dispatched and not in the reading: past 2^53 - 1 tokens, which a double does not hold exactly; not counted, and no headroom is computed');
   else if (since.tokens) lines.push(`  dispatched and not in the reading: ${since.tokens} tokens (${since.after} since the reading, ${since.inFlight} in flight from before it)`);
   const minus = since.tokens ? ` - ${round6(since.tokens / 1e6)} dispatched and not in the reading` : '';
   for (const [name, w] of Object.entries(cfg.windows)) {
     const x = ownValue(r.windows, name);
     if (!x) { lines.push(`  ${name}: not in the reading; ${USAGE_REFRESH}`); continue; }
     if (!(nowMs < isoMs(x['resets-at']))) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}: reset since the reading; ${USAGE_REFRESH}`); continue; }
+    if (since.inexact) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom not computed (the tokens dispatched and not in the reading total past 2^53 - 1)`); continue; }
     lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom ${headroomMtok(name, w, x.utilization, since.tokens)} Mtok ((${w['stop-at']} - ${w['lead-reserve']} - ${x.utilization}) / ${w['utilization-per-mtok']}${minus})`);
   }
   return { reading: r, text: `${lines.join('\n')}\n` };

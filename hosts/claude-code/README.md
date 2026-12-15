@@ -1996,6 +1996,11 @@ that runs longer than `reading-max-age-minutes` therefore stays in the accountin
 staleness rule forces. seven_day admits (0.90 - 0.10 - 0.05) / 0.015 = 50 Mtok. `route.mjs usage` with no file
 prints `dispatched and not in the reading: N tokens (A since the reading, B in flight from before it)` and
 subtracts N from each window's headroom.
+When N would pass 2^53 - 1, the largest count a double holds exactly, it is not a count: `usage` prints
+`dispatched and not in the reading: past 2^53 - 1 tokens, which a double does not hold exactly; not counted, and no headroom is computed`
+and each window's line `headroom not computed`, the decision file writes `dispatched-not-in-reading-tokens` and each `headroom-mtok` as
+`null`, and the decision is blocked and the dispatch refused (exit 3) with
+`usage reading <ts>: the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly; they cannot be projected; refresh with route.mjs usage`.
 
 What the gate cannot see is the lead's own work, which is never dispatched. The `lead-reserve` is the margin for
 that alone, and on this host it is the larger cost: run 2 measured about 0.40 of five_hour per hour of active lead

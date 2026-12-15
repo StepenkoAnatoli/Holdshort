@@ -11591,3 +11591,48 @@ test('GPT review of #193, round 44 (R44-4): a resetsAt in epoch seconds past the
     'resetsAt 253402300799: recorded 9999-12-31T23:59:59Z; usage then exit 0'
   ]);
 });
+
+// GPT review of #193, round 45 (R45-1): dispatchedSince summed the usage-tokens of the dispatches a reading does not
+// hold without checking the sum. Each was a count (R44-3), but two of 2^53 - 1 and 2 summed to 9007199254740992, not
+// 9007199254740993: usage printed it as the count dispatched and not in the reading, and a decision blocked by the
+// R44-3 check recorded it as its dispatched-not-in-reading-tokens. A total past 2^53 - 1 is now not written or printed
+// as a count: Gate 4 and the dispatch recheck block on it, the decision writes it and each window's headroom as null,
+// and usage says it is not counted. A total of exactly 2^53 - 1 is still a count
+test('GPT review of #193, round 45 (R45-1): the tokens dispatched and not in the reading are never written or printed as a count once their sum passes 2^53 - 1', () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+  const read = [];
+  let tokens = null;
+  for (const [a, b] of [[MAX, 2], [MAX - 2, 2]]) {
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW), NOW).code, 0);
+    for (const [i, m] of [[1, 1], [2, 2]]) {
+      tokens = decideOn(req({ taskId: `r451-${i}`, candidates: [OPUS.id], now: at(m) }), trace).decision['usage-tokens'];
+      dispatch(`r451-${i}`, OPUS.id, { projectStop: CLEAR, traceDir: trace, policyPath: USAGE_POLICY_PATH, now: at(m) });
+    }
+    // decided before the edit, dispatched after it: the dispatch recheck reads the same total
+    decideOn(req({ taskId: 'r451-4', candidates: [OPUS.id], now: at(2) }), trace);
+    // two dispatches after the reading, of a and b tokens (a hand edit: each is a count)
+    const ledger = join(trace, 'ledger.jsonl');
+    let k = 0;
+    writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => {
+      if (!l.trim() || JSON.parse(l).kind !== 'dispatch') return l;
+      k += 1;
+      return l.replace(/"usage-tokens":\d+/, `"usage-tokens":${k === 1 ? a : b}`);
+    }).join('\n'));
+    const text = route.usageSummary({ traceDir: trace, policyPath: USAGE_POLICY_PATH, now: at(3) }).text;
+    read.push(`${a} + ${b}: usage | ${text.split('\n').filter((l) => /dispatched|five_hour/.test(l)).map((l) => l.trim()).join(' | ')}`);
+    const d = decideOn(req({ taskId: 'r451-3', candidates: [OPUS.id], now: at(3) }), trace);
+    const u = JSON.parse(readFileSync(join(trace, 'decisions', 'r451-3-1.json'), 'utf8')).decision.usage;
+    read.push(`${a} + ${b}: decide ${d.decision.route}, dispatched-not-in-reading-tokens ${u['dispatched-not-in-reading-tokens']}, headroom-mtok ${u.windows.five_hour['headroom-mtok']} and ${u.windows.seven_day['headroom-mtok']}; ${d.decision.candidates[OPUS.id].reason}`);
+    const r = cli(['dispatch', 'r451-4', OPUS.id, '--trace', trace, '--now', at(3), '--policy', USAGE_POLICY_PATH, '--project-stop', CLEAR_JSON]);
+    read.push(`${a} + ${b}: dispatch exit ${r.code} ${(r.stderr || r.stdout).split('\n')[0]}`);
+  }
+  assert.deepEqual(read, [
+    `${MAX} + 2: usage | dispatched and not in the reading: past 2^53 - 1 tokens, which a double does not hold exactly; not counted, and no headroom is computed | five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom not computed (the tokens dispatched and not in the reading total past 2^53 - 1) | seven_day: utilization 0.05, resets 2026-10-23T19:00:00Z, headroom not computed (the tokens dispatched and not in the reading total past 2^53 - 1)`,
+    `${MAX} + 2: decide blocked, dispatched-not-in-reading-tokens null, headroom-mtok null and null; usage reading 2026-10-17T19:00:00Z: the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly; they cannot be projected; refresh with route.mjs usage`,
+    `${MAX} + 2: dispatch exit 3 route.mjs: usage check refused ${OPUS.id} (decision seq 1, usage-tokens TOKENS): usage reading 2026-10-17T19:00:00Z: the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly; they cannot be projected; refresh with route.mjs usage`,
+    `${MAX - 2} + 2: usage | dispatched and not in the reading: ${MAX} tokens (${MAX} since the reading, 0 in flight from before it) | five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom -9007199252.0327 Mtok ((0.9 - 0.05 - 0.2) / 0.24 - ${MAX / 1e6} dispatched and not in the reading) | seven_day: utilization 0.05, resets 2026-10-23T19:00:00Z, headroom -9007199241.4077 Mtok ((0.9 - 0.05 - 0.05) / 0.06 - ${MAX / 1e6} dispatched and not in the reading)`,
+    `${MAX - 2} + 2: decide blocked, dispatched-not-in-reading-tokens ${MAX}, headroom-mtok -9007199252.0327 and -9007199241.4077; usage tokens to project, TOKENS with ${MAX} dispatched and not in the reading, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`,
+    `${MAX - 2} + 2: dispatch exit 3 route.mjs: usage check refused ${OPUS.id} (decision seq 1, usage-tokens TOKENS): usage tokens to project, TOKENS with ${MAX} dispatched and not in the reading, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`
+  ].map((x) => x.replaceAll('TOKENS', String(tokens))));
+});
