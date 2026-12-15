@@ -54,7 +54,8 @@ Pins:
     A checkout's path is read from git whole: on POSIX, one that ends in spaces, a newline or
     a carriage return is accepted, linked worktrees of it included; with Git for Windows it is
     read as UTF-8, as git prints it, whatever Python's file system encoding is (GPT review of
-    af27f30, R35-F2);
+    af27f30, R35-F2), and two git directories are one only where their resolved names are
+    (GPT review of 47e8324, R36-F1);
   * the checks that audit the user's machine through a home directory (credential_hygiene,
     app_db_secrets) run twice with --local-state-root, in place of their plain run, both in the
     gate's checkout with the gate's environment: on the committed tree (--committed-tree, the
@@ -397,6 +398,15 @@ def _git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=60)
 
 
+class CaseFolded(type(Path())):
+    """This platform's Path, compared as Windows' pathlib compares paths: case folded (str.lower())."""
+    def __eq__(self, other):
+        return isinstance(other, PurePath) and str(self).lower() == str(other).lower()
+
+    def __hash__(self):
+        return hash(str(self).lower())
+
+
 class Inventory(unittest.TestCase):
     """OUTSIDE_THE_TREE (GPT review of b8a9f7b): every file a check of the gate runs that reads
     the environment, the home directory or the working directory is listed, with what the gate
@@ -573,15 +583,7 @@ class LocalState(unittest.TestCase):
             def fsdecode(value):
                 return value.decode("cp1252", "replace") if isinstance(value, bytes) else real_os.fspath(value)
 
-        class Caseless(type(Path())):
-            """Path, compared as Windows' pathlib compares paths: case folded (str.lower())."""
-            def __eq__(self, other):
-                return isinstance(other, PurePath) and str(self).lower() == str(other).lower()
-
-            def __hash__(self):
-                return hash(str(self).lower())
-
-        legacy, windows_path = Legacy(), Path if sys.platform == "win32" else Caseless
+        legacy, windows_path = Legacy(), Path if sys.platform == "win32" else CaseFolded
         identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
@@ -622,6 +624,39 @@ class LocalState(unittest.TestCase):
                 self.assertEqual(gate._git_path(odd, "--show-toplevel"), odd)
                 with mock.patch.object(gate, "GIT_NAMES_ARE_UTF8", True, create=True):
                     self.assertIsNone(gate._git_path(odd, "--show-toplevel"))
+
+    def test_two_git_directories_are_one_only_where_their_names_are(self):
+        """GPT review of 47e8324, R36-F1: the gate took two git directories for one where Path called them
+        equal, and Windows' pathlib compares paths case folded, while NTFS lets a directory be case sensitive
+        (`fsutil file setCaseSensitiveInfo`): the git directories `<x>/Repo.git` and `<x>/repo.git` of two
+        unrelated repositories were one to the gate, which took the other repository's checkout for one of
+        its own. Windows' comparison is put in at the gate's Path (case folded, as PureWindowsPath folds it);
+        the same call with this platform's Path refuses the other checkout, and with the stand-in a checkout
+        and its linked worktree are still taken for one repository's. Skipped where this file system cannot
+        hold both names (Windows and macOS by default)."""
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            (tmp / "gits").mkdir()
+            mine, theirs, linked = tmp / "mine", tmp / "theirs", tmp / "linked"
+            for checkout, name in ((mine, "Repo.git"), (theirs, "repo.git")):
+                git_dir = tmp / "gits" / name
+                if os.path.lexists(git_dir):
+                    self.skipTest("this file system takes Repo.git and repo.git for one name")
+                _git("init", "-q", f"--separate-git-dir={git_dir}", str(checkout), cwd=tmp)
+                _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=checkout)
+            _git("worktree", "add", "-q", "--detach", str(linked), cwd=mine)
+            self.assertEqual(sorted(p.name for p in (tmp / "gits").iterdir()), ["Repo.git", "repo.git"])
+            self.assertEqual(CaseFolded(tmp / "gits" / "Repo.git"), CaseFolded(tmp / "gits" / "repo.git"),
+                             "precondition: Windows' comparison takes the two names for one")
+            with self.assertRaises(ValueError):             # control: this platform's comparison
+                gate.local_state_root(str(theirs), mine)
+            with mock.patch.object(gate, "Path", CaseFolded):
+                with self.assertRaises(ValueError) as caught:
+                    gate.local_state_root(str(theirs), mine)
+                self.assertIn("is not a checkout of the repository", str(caught.exception))
+                self.assertEqual(gate.local_state_root(str(mine), linked), mine)
+                self.assertEqual(gate.local_state_root(str(linked), mine), linked)
 
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run
