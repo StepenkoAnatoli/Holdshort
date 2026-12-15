@@ -3165,17 +3165,18 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("cannot be read in the commit's tree", said)
 
     def test_c60_an_include_path_that_is_no_utf8_fails_closed_in_any_file(self):
-        """GPT review of 6654efa, R33-F1: Windows' os.fsdecode() is strict UTF-8, and an include path holding a byte
-        that is no UTF-8 was refused only in a file the commit changes; in any other it was skipped, its target never
-        looked up. Git for Windows takes such a byte for the character of that code point, so the checkout's own
-        .gitconfig, which the commit does not change, can include `inc<0xE9>.cfg` and git open the commit's
-        `inc\u00e9.cfg`: where that is malformed git dies there, and the commit's run passed clean. Whether such a
-        path names a file of the commit cannot be told, so it fails closed in any file.
-        Strict: the check's os.fsdecode() made strict UTF-8 as Windows' is (a stand-in at the check's `os`), on every
-        platform; the same include spelled in UTF-8 reads the commit's malformed file and fails closed, so the byte is
-        what decides. Git: the run as this platform's Python reads it, against git itself with the commit's files in
-        the checkout and the checkout its home (the stash-based hook's view): where git dies, the run fails closed,
-        and on Windows it fails closed whatever git does."""
+        """GPT review of 6654efa, R33-F1: Windows' os.fsdecode() (UTF-8 with `surrogatepass`) cannot decode a byte that
+        is no UTF-8, such as E9, and an include path holding one was refused only in a file the commit changes; in any
+        other it was skipped, its target never looked up. Git for Windows takes such a byte for the character of that
+        code point, so the checkout's own .gitconfig, which the commit does not change, can include `inc<0xE9>.cfg` and
+        git open the commit's `inc\u00e9.cfg`: where that is malformed git dies there, and the commit's run passed
+        clean. Whether such a path names a file of the commit cannot be told, so it fails closed in any file.
+        Strict: the check's os.fsdecode() made strict UTF-8, the check's own policy for git's names on Windows
+        (git_path(); GPT review of af27f30, R35-F1), by a stand-in at the check's `os`, on every platform; the same
+        include spelled in UTF-8 reads the commit's malformed file and fails closed, so the byte is what decides. Git:
+        the run as this platform's Python reads it, against git itself with the commit's files in the checkout and the
+        checkout its home (the stash-based hook's view): where git dies, the run fails closed, and on Windows it fails
+        closed whatever git does."""
         real_os = cch.os
         held = "inc\u00e9.cfg"
 
