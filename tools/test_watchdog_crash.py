@@ -4478,6 +4478,12 @@ def adopt(argv):
             except BaseException as e:
                 report["cleanup_errors"].append(repr(e))
             report["reaped"] = waited.get("reaped", []) + report["reaped"]
+            # what its waiting was refused kept too: a refused wait, or a /proc entry not read, while it waited
+            # (GPT's seventy-fifth review, F3, its class: only what it reaped was kept)
+            if waited.get("wait_refused"):
+                report["wait_refused"] = f"while it waited: {waited['wait_refused']}" + (
+                    f"; in its teardown: {report['wait_refused']}" if report.get("wait_refused") else "")
+            report["unreadable"] = {**waited.get("unreadable", {}), **report.get("unreadable", {})}
             report["case"] = report["statuses"].get(str(report["child"]))
     except BaseException as e:  # reported, so that the runner fails on it
         report["error"] = repr(e)
@@ -4499,6 +4505,15 @@ if __name__ == "__main__":
         signal.signal(signal.SIGTERM, ended)
     adopt(sys.argv)
 '''
+
+# Each field of a B3 reaper's report (B3_REAPER's, or the stand-in adopter's, B3_ADOPTER's) that says how its cleanup
+# went, with its clean value: its teardown's (B3_REAPER.teardown: no_children, pending, refused, unreadable,
+# wait_refused, and echild, reported only where no_children is false), its own cleanup of its case (cleanup_errors), and
+# that it ran and reported (started, unstarted, unavailable). What it reaped (reaped, statuses), its error, its case's
+# end (case) and stalled are each test's own to check (GroupIdReuse.b3_unclean; GPT's seventy-fifth review, F3: a
+# teardown test that named the fields it checked omitted wait_refused)
+B3_CLEAN = (("started", True), ("unstarted", None), ("unavailable", None), ("cleanup_errors", []), ("no_children", True),
+            ("pending", []), ("refused", {}), ("unreadable", {}), ("wait_refused", None), ("echild", None))
 
 # The probes a test runs before its cases, each in a process of its own, under the case's prefix. Each answers by one
 # protocol (GroupIdReuse.probe_answer): its whole stdout is one line, "NAME ok" or "NAME unavailable: <why>", the latter only
@@ -5802,6 +5817,24 @@ class GroupIdReuse(unittest.TestCase):
                                                                     "refused": {}}))
         self.assertIn("kills were refused: {11: 'x'}", self.b3_unresolved(
             {"case": 0, "reaped": [11], "pending": [], "refused": {11: "x"}, "no_children": True}))
+        # a wait refused once, then ECHILD and a census naming none: no child left, but a cleanup refused all the same,
+        # recovered or not (GPT's seventy-fifth review, F3: it was taken for a clean teardown)
+        refused_once = []
+
+        def wait_refused_once(pid, flags):
+            if not refused_once:
+                refused_once.append(pid)
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            raise ChildProcessError(errno.ECHILD, "No child processes")
+        now = [0.0]
+        result = ns["teardown"](10.0, kill=lambda pid, sig: None, waitpid=wait_refused_once, census=lambda: ([], {}),
+                                clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual((result["no_children"], refused_once), (True, [-1]), result)
+        self.assertIn("PermissionError", result["wait_refused"] or "", result)
+        self.assertIn("none of B3's reaper's children is left, but its wait was refused: PermissionError",
+                      unresolved(result) or "", result)
+        self.assertEqual(self.b3_unclean(dict(result, started=True, cleanup_errors=[])),  # as the reaper's main adds them
+                         {"wait_refused": result["wait_refused"]})
         for report, text in (({}, "reported nothing after it started its case (it ended with 1)"),
                              ({"error": "OSError(12)"}, "failed: OSError")):
             self.assertIn(text, self.b3_unresolved(report, 1))
@@ -6256,26 +6289,26 @@ class GroupIdReuse(unittest.TestCase):
                         # unmet prerequisite, once the case is shown to have ended with 0 and the teardown clean,
                         # nothing refused: a skip, or a failure with HOLDSHORT_REQUIRE_SECCOMP=1 (GPT's seventy-third
                         # review, F5; its seventy-fourth, F2: a send refused, after "sending", failed the row)
-                        self.assertEqual((reaper.get("case"), reaper.get("unresolved"), reaper.get("cleanup_errors"),
-                                          reaper.get("refused")), (0, None, [], {}), output)
+                        self.assertEqual((reaper.get("case"), reaper.get("unresolved"), self.b3_unclean(reaper)),
+                                         (0, None, {}), output)
                         self.pidfds_unusable(f"B3's stand-in case could not signal its reaper through a pidfd here: "
                                              f"{refusal}")
                     # Then each row's own outcome, each part on its own, so that each fails with its own reason
                     # (GPT's seventy-fourth review, F3: a refused cleanup kill, recovered, and a refusal said after
-                    # "sending", passed): the case's transcript; the reaper's error, that alone; its teardown clean (no
-                    # cleanup error, no kill refused, and nothing unresolved but that error: no outer timeout, no held
-                    # pipes); and how the case ended
+                    # "sending", passed): the case's transcript; the reaper's error, that alone; its teardown clean
+                    # (every field B3_CLEAN names, b3_unclean, as on the prerequisite's path above: GPT's seventy-fifth
+                    # review, F3, a refused wait, recovered, passed; and nothing unresolved but that error: no outer
+                    # timeout, no held pipes); and how the case ended
                     allowed = {"none": [["none: no signal asked"]], "error": [["sending"], ["sending", "signalled"]],
                                "control": [["sending", "signalled"]]}["none" if not number else "error" if error
                                                                       else "control"]
                     expected = {"KeyboardInterrupt": "KeyboardInterrupt()",
                                 "SystemExit": f"SystemExit('ended by signal {int(signal.SIGTERM)}')"}.get(error)
-                    clean = {"cleanup_errors": reaper.get("cleanup_errors"), "refused": reaper.get("refused"),
-                             "unresolved": reaper.get("unresolved")}
+                    clean = {"unclean": self.b3_unclean(reaper), "unresolved": reaper.get("unresolved")}
                     self.assertIn(said, allowed, f"the stand-in case's transcript is not one this row allows: {output}")
                     self.assertEqual(reaper.get("error"), expected,
                                      f"the reaper's error is not only the one this row expects: {reaper}")
-                    self.assertEqual(clean, {"cleanup_errors": [], "refused": {},
+                    self.assertEqual(clean, {"unclean": {},
                                              "unresolved": f"B3's reaper failed: {expected}" if expected else None},
                                      f"the reaper's teardown is not shown clean: {reaper}")
                     if not number:  # no signal asked: the case, past the reaper's limit, ended there by its kill
@@ -7034,10 +7067,16 @@ class GroupIdReuse(unittest.TestCase):
         return report
 
     @staticmethod
+    def b3_unclean(report: dict) -> dict:
+        """Each field of B3_CLEAN that REPORT does not show clean, with its value, or {} where every one is: a field
+        the report lacks is not clean, unless its clean value is None (echild, wait_refused)."""
+        return {key: report.get(key) for key, clean in B3_CLEAN if report.get(key) != clean}
+
+    @staticmethod
     def b3_unresolved(report: dict, returncode: int | None = None) -> str | None:
         """Why B3's reaper's REPORT, sent after it started its case, does not show its teardown complete, or None. It is
         complete only when the reaper's waitpid answered ECHILD and a census after it named no child (no_children), with
-        no kill refused: a pending list empty is no proof, since /proc names only what it lists and lets the reaper read
+        no kill and no wait refused: a pending list empty is no proof, since /proc names only what it lists and lets the reaper read
         (GPT's fiftieth review, F1), nor is ECHILD that /proc contradicts (the break test of 1a06ad7, H3)."""
         cleanup = report.get("cleanup_errors") or []
         if report.get("error"):
@@ -7047,8 +7086,11 @@ class GroupIdReuse(unittest.TestCase):
         if cleanup:  # a refused kill or wait of its case, or a teardown that raised (GPT's fifty-second review, F1)
             return f"B3's reaper's cleanup was refused: {cleanup}"
         refused = report.get("refused") or {}
-        if report.get("no_children") is True:
-            return f"none of B3's reaper's children is left, but kills were refused: {refused}" if refused else None
+        if report.get("no_children") is True:  # none left; but a refused kill or wait is a cleanup refused all the
+            # same, recovered or not (GPT's seventy-fifth review, F3: a wait refused once, then ECHILD, was clean)
+            refusals = ([f"kills were refused: {refused}"] if refused else []) + (
+                [f"its wait was refused: {report['wait_refused']}"] if report.get("wait_refused") else [])
+            return ("none of B3's reaper's children is left, but " + "; and ".join(refusals)) if refusals else None
         named, unreadable = report.get("pending") or [], report.get("unreadable") or {}
         if report.get("echild"):  # the kernel's ECHILD, and /proc did not agree (the break test of 1a06ad7, H3)
             return ("B3's reaper's wait answered ECHILD, but /proc did not agree by its 10 s deadline: "
@@ -7137,19 +7179,21 @@ class GroupIdReuse(unittest.TestCase):
         return () if refused else CASE_NS
 
     def stand_in_adopter(self, case: list, prefix: tuple[str, ...], env: dict,
-                         limit: float = 40.0) -> tuple[dict, str]:
+                         limit: float = 40.0, source: str = B3_ADOPTER) -> tuple[dict, str]:
         """CASE run under the stand-in adopter (B3_ADOPTER), under PREFIX, through B3's runner (b3_reap: its outer
         bound, its bounded wait after a SIGKILL, its pipes never read to their end): (the adopter's report, the
         output). The adopter reaps what it is given until none is left or LIMIT s, then ends and reaps what is left,
         bounded (B3's teardown). A run whose teardown is unresolved, that never started, or that left a child fails;
         an adopter that cannot become a subreaper, or tell its children apart, is the test's unmet prerequisite
         (pidfds_unusable: a skip, or a failure with HOLDSHORT_REQUIRE_SECCOMP=1), once its run is shown clean
-        (b3_skip_unavailable) (GPT's seventy-third review, F6)."""
+        (b3_skip_unavailable) (GPT's seventy-third review, F6). A run is clean only where every field B3_CLEAN names is
+        (b3_unclean): a refused wait, recovered, too (GPT's seventy-fifth review, F3). SOURCE: B3_ADOPTER, or it with a
+        prelude of a test's."""
         popen = (lambda argv, **kwargs: subprocess.Popen([*prefix, *argv], **kwargs)) if prefix else subprocess.Popen
-        report, output = self.b3_reap(case, limit=limit, env=env, source=B3_ADOPTER, popen=popen)
+        report, output = self.b3_reap(case, limit=limit, env=env, source=source, popen=popen)
         self.b3_skip_unavailable(report, cannot=self.pidfds_unusable)
-        self.assertEqual((report.get("unresolved"), report.get("unstarted"), report.get("no_children")),
-                         (None, None, True), f"the stand-in adopter's run is not shown clean: {report} {output}")
+        self.assertEqual((report.get("unresolved"), self.b3_unclean(report)), (None, {}),
+                         f"the stand-in adopter's run is not shown clean: {report} {output}")
         return report, output
 
     @staticmethod
@@ -9048,6 +9092,56 @@ class GroupIdReuse(unittest.TestCase):
                          {n: -int(signal.SIGKILL) for n in levels}, adopter)
         self.assertLess(took, 2.0 + 10 + 15, adopter)
 
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_the_stand_in_adopter_shows_a_refused_wait_in_either_of_its_phases(self):
+        """GPT's seventy-fifth review, F3, its class: B3's teardown test passed with its reaper's wait refused once and
+        then recovered; and the stand-in adopter (B3_ADOPTER) kept nothing of its waiting phase but what it reaped,
+        while stand_in_adopter checked only that its run was resolved, started, and left no child. The adopter now
+        keeps its waiting's refused wait and unreadable entries too, and stand_in_adopter requires every field B3_CLEAN
+        names clean (b3_unclean). Here the adopter, given a child that ends after 0.5 s, has its waitpid(-1) refused
+        once (a prelude in it): while it waits (its first such call), or in its teardown (the first after one answered
+        ECHILD, which ends its wait). Each must fail stand_in_adopter, the adopter's report naming that refused wait
+        and nothing else unclean; with nothing refused, it passes, the child's end (0) kept."""
+        refused_once = ("import errno, os\n"
+                        "_waitpid, _calls = os.waitpid, []\n"
+                        "def _refused_once(pid, flags):\n"
+                        "    if pid == -1 and WHEN and 'refused' not in _calls:\n"
+                        "        _calls.append('refused')\n"
+                        "        raise PermissionError(errno.EPERM, 'Operation not permitted (once: a stand-in)')\n"
+                        "    try:\n"
+                        "        return _waitpid(pid, flags)\n"
+                        "    except ChildProcessError:\n"
+                        "        _calls.append('echild')\n"
+                        "        raise\n"
+                        "os.waitpid = _refused_once\n")
+        case = [sys.executable, "-c", "import time; time.sleep(0.5)"]
+        for row, prelude, said in (("nothing refused", "", None),
+                                   ("refused while it waits", refused_once.replace("WHEN", "True"),
+                                    "while it waited: PermissionError"),
+                                   ("refused in its teardown", refused_once.replace("WHEN", "'echild' in _calls"),
+                                    "PermissionError")):
+            with self.subTest(row=row):
+                seen, real = [], self.b3_reap
+
+                def reap(*args, seen=seen, real=real, **kwargs):  # the adopter's report, as b3_reap reads it
+                    seen.append(real(*args, **kwargs))
+                    return seen[-1]
+                self.b3_reap = reap
+                try:
+                    if said is None:
+                        report, _ = self.stand_in_adopter(case, (), dict(os.environ), limit=10.0,
+                                                          source=prelude + B3_ADOPTER)
+                        self.assertEqual(report["statuses"].get(str(report["child"])), 0, report)
+                        continue
+                    with self.assertRaises(AssertionError) as raised:
+                        self.stand_in_adopter(case, (), dict(os.environ), limit=10.0, source=prelude + B3_ADOPTER)
+                finally:
+                    del self.b3_reap
+                report = seen[0][0]
+                self.assertIn("the stand-in adopter's run is not shown clean", str(raised.exception))
+                self.assertTrue(str(report.get("wait_refused")).startswith(said), report)
+                self.assertEqual(self.b3_unclean(report), {"wait_refused": report["wait_refused"]}, report)
+
     @unittest.skipUnless(LINUX, "pidfds and the subreaper are Linux")
     def test_b3s_stand_in_case_passes_only_on_what_it_says_it_did(self):
         """GPT's seventy-third review, F5: B3's stand-in case (B3_SIGNALLING_CASE) ended silently on every way out but
@@ -9082,7 +9176,10 @@ class GroupIdReuse(unittest.TestCase):
         or the open and the send (every row that B3's teardown test reaches only past its SIGINT row, its first, whose
         case sends: the control row's defects, the reaper's stand-ins). Where what a row needs is refused here, it
         must skip (fail with the flag), naming that refusal; otherwise its own outcome. The rows whose case says a line
-        before its send now also say it before a refused open, so that they fail whatever is refused here."""
+        before its send now also say it before a refused open, so that they fail whatever is refused here. GPT's
+        seventy-fifth review, F3: B3's teardown test passed with its reaper's wait refused once in its teardown, then
+        ECHILD: a refused cleanup, recovered, that nothing checked. A row of the reaper's own (its first waitpid(-1)
+        refused once, in the no-signal row) must now fail, "the reaper's teardown is not shown clean"."""
         from unittest import mock
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call B3's stand-in case needs")
@@ -9158,6 +9255,15 @@ class GroupIdReuse(unittest.TestCase):
                                       "            raise PermissionError(errno.EPERM, 'Operation not permitted (once)')\n"
                                       "        return _oskill(pid, number)\n"
                                       "    os.kill = _second_refused\n")
+        wait_refused_once = ("import errno, os, sys\n"  # the no-signal row's teardown: its first waitpid(-1) refused
+                             "if sys.argv[2] == '2':\n"
+                             "    _waitpid, _once = os.waitpid, []\n"
+                             "    def _refused_once(pid, flags):\n"
+                             "        if pid == -1 and not _once:\n"
+                             "            _once.append(1)\n"
+                             "            raise PermissionError(errno.EPERM, 'Operation not permitted (once: a stand-in)')\n"
+                             "        return _waitpid(pid, flags)\n"
+                             "    os.waitpid = _refused_once\n")
         other_error = ("import signal\n"
                        "def _other(number, frame):\n"
                        "    raise RuntimeError('raised in place of KeyboardInterrupt (a stand-in)')\n"
@@ -9187,6 +9293,7 @@ class GroupIdReuse(unittest.TestCase):
                  "fail", transcript, None),
                 ("teardown-reaper", kill_refused_once, "fail", teardown, "send"),
                 ("teardown-reaper", teardown_kill_refused_once, "fail", teardown, "send"),
+                ("teardown-reaper", wait_refused_once, "fail", teardown, "send"),
                 ("teardown-reaper", other_error, "fail", error_only, "send")]
         for test, given, outcome, reason, needs in rows:
             if needs and here["open"]:  # what the row needs of this runner's, refused here: its unmet prerequisite
