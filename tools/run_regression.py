@@ -232,15 +232,19 @@ LOCAL_STATE_ARGS = {
 
 # Git for Windows prints every path as UTF-8 (it converts each to UTF-16 to use it)
 GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
-# the most of git's words a refusal repeats: their start and their end, where git's fatal line is
+# the most of git's words a refusal repeats, the cut between their start and their end counted: git's fatal and
+# error lines first
 GIT_SAID_MAX = 1000
+GIT_SAID_CUT = " … "
 
 
 def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | None:
     """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there; `why`, where given, then
-    gets what failed, in git's own words where git said it (break test of a03f4bb, H3): every line git wrote, at
-    most GIT_SAID_MAX characters of them, their start and their end. The first line alone was kept, which a warning
-    before git's fatal line hid (GPT review of f536b68, R39-F2).
+    gets what failed, in git's own words where git said it (break test of a03f4bb, H3): every line git wrote, its
+    fatal and error lines first and the rest in git's order, at most GIT_SAID_MAX characters, the cut included:
+    their start and their end. The first line alone was kept, which a warning before git's fatal line hid (GPT
+    review of f536b68, R39-F2); then the cut came on top of GIT_SAID_MAX, and a fatal line with as much after it
+    as the end kept fell in the cut (GPT review of 43b032e, R40-F2).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -269,9 +273,13 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
     if done.returncode != 0:
-        said = "; ".join(line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip())
+        lines = [line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+        cause = [line.startswith(("fatal:", "error:")) for line in lines]
+        said = "; ".join([line for line, first in zip(lines, cause) if first]
+                         + [line for line, first in zip(lines, cause) if not first])
         if len(said) > GIT_SAID_MAX:
-            said = f"{said[:GIT_SAID_MAX // 4]} … {said[-(GIT_SAID_MAX * 3 // 4):]}"
+            keep = GIT_SAID_MAX - len(GIT_SAID_CUT)
+            said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]
         return failed(f"git exited {done.returncode}" + (f": {said}" if said else ""))
     if not out:
         return failed("git printed no path")

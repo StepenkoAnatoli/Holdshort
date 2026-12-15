@@ -767,6 +767,51 @@ class LocalState(unittest.TestCase):
                     self.assertIn("warning: ", refused)         # its start too
                     self.assertLess(len(refused), gate.GIT_SAID_MAX + len(str(own)) + 200)
 
+    def test_git_s_cause_comes_first_and_the_cut_stays_within_git_said_max(self):
+        """GPT review of 43b032e, R40-F2: the words _git_path() kept were GIT_SAID_MAX characters and the cut
+        between their start and their end on top (1003), and a fatal line with more after it than the end kept fell
+        in the cut. git's fatal and error lines now come first, the rest in git's order, and the cut is counted.
+        git answers at the gate's subprocess.run."""
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            warnings = "".join(f"warning: line {n} of what git wrote first, {'x' * 60}\n" for n in range(60))
+            hints = "".join(f"hint: line {n} of what git wrote after, {'y' * 60}\n" for n in range(60))
+            fatal = "fatal: the cause git gave\n"
+            cases = (
+                # (case, git's stderr, what the words kept begin with)
+                ("many warnings, then the cause", warnings + fatal, "fatal: the cause git gave; warning: line 0 "),
+                ("the cause between warnings and hints", warnings + fatal + hints,
+                 "fatal: the cause git gave; warning: line 0 "),
+                ("an error, the cause, then hints", "error: what git refused\n" + fatal + hints,
+                 "error: what git refused; fatal: the cause git gave; hint: line 0 "),
+                ("few lines, kept whole", "warning: w\n" + fatal + "hint: h\n",
+                 "fatal: the cause git gave; warning: w; hint: h"),
+            )
+            for case, stderr, begins in cases:
+                with self.subTest(case=case):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, 128, b"", stderr.encode())
+                        return real_run(cmd, **kwargs)
+
+                    why: list[str] = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                    self.assertEqual(len(why), 1, why)
+                    exited, said = why[0].split(": ", 1)
+                    self.assertEqual(exited, "git exited 128")
+                    self.assertTrue(said.startswith(begins), said[:200])
+                    whole = len(stderr.splitlines()) < 10
+                    if whole:
+                        self.assertEqual(said, begins)
+                    else:
+                        self.assertEqual(len(said), gate.GIT_SAID_MAX, said)
+                        self.assertEqual(said.count(gate.GIT_SAID_CUT), 1, said)
+                        rest = [line for line in stderr.splitlines() if not line.startswith(("fatal:", "error:"))]
+                        self.assertTrue(said.endswith(rest[-1]), said[-200:])     # git's last other line
+
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run
         with tempfile.TemporaryDirectory() as tmp:
