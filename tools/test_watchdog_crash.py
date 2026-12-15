@@ -2044,6 +2044,73 @@ def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeou
 HOOK_PROBE_BOUNDS = (60.0, 10.0)
 LOCK_OWNER_READY = 30.0
 
+# A pipe holder (run as `python -c PIPE_HOLDER SOCKET [stop]`), a test's own direct child: it listens on the Unix socket
+# SOCKET (its accept bounded at 60 s) and says "listening"; takes the descriptors a process hands it there (SCM_RIGHTS),
+# answers with a byte, and says "holding N"; then keeps them until its stdin, a pipe its test holds, reaches its end,
+# which it reads to its end: an end it cannot miss, however late it reads. With "stop", it stops itself (SIGSTOP) once
+# it holds them, before it reads. HAND_PIPES, run in a process, hands it that process's stdout and stderr and waits
+# until it has them (SOCKET replaced). GPT's seventy-fourth review, F5: the hook probe's own descendant held its pipes,
+# released by a file the next row removed; its seventy-fifth, F2 and F4: run_bounded's regression did the same, its
+# descendant pinned through a pidfd, which errored where pidfd_open is refused and outlived the test where it was
+# stopped and pidfd_send_signal was refused
+PIPE_HOLDER = ("import os, signal, socket, sys\n"
+               "server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+               "server.bind(sys.argv[1])\n"
+               "server.listen(1)\n"
+               "server.settimeout(60)\n"
+               "print('listening', flush=True)\n"
+               "conn, _ = server.accept()\n"
+               "msg, fds, flags, addr = socket.recv_fds(conn, 16, 2)\n"
+               "conn.sendall(b'k')  # the process goes on only once its pipes are held here\n"
+               "print('holding', len(fds), flush=True)\n"
+               "if sys.argv[2:] == ['stop']:\n"
+               "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+               "sys.stdin.buffer.read()\n")
+HAND_PIPES = ("import socket\n"
+              "_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+              "_s.connect(SOCKET)\n"
+              "socket.send_fds(_s, [b'x'], [1, 2])\n"
+              "_s.recv(1)\n"
+              "_s.close()\n")
+
+
+def start_pipe_holder(socket_path, stop: bool = False) -> subprocess.Popen:
+    """A PIPE_HOLDER on SOCKET_PATH (with STOP, one that stops itself once it holds what it is given), this runner's own
+    direct child, its stdin and stdout piped. Its caller reads its "listening" (ready_line) and ends it with
+    end_pipe_holder, in a finally."""
+    return subprocess.Popen([sys.executable, "-c", PIPE_HOLDER, str(socket_path), *(["stop"] if stop else [])],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def end_pipe_holder(holder: subprocess.Popen) -> tuple[bool, list[str]]:
+    """HOLDER (start_pipe_holder) released, by its stdin's end, and waited for within 10 s; where it is not seen to end
+    then, killed (SIGKILL: its own unreaped child, which ends it stopped too) and waited for within 10 s more; its stdout
+    closed. Each step on its own, so that one that fails leaves the others to run (GPT's seventy-fifth review, F4).
+    Returns (whether it ended on its release, each step that failed); its caller asserts both, and its returncode."""
+    problems: list[str] = []
+    released = False
+    try:
+        holder.stdin.close()
+    except OSError as e:
+        problems.append(f"its stdin's close: {e!r}")
+    try:
+        holder.wait(timeout=10)
+        released = True
+    except subprocess.TimeoutExpired:
+        try:
+            holder.kill()
+        except OSError as e:
+            problems.append(f"its SIGKILL: {e!r}")
+        try:
+            holder.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            problems.append("it was not seen to end within 10 s of its SIGKILL")
+    try:
+        holder.stdout.close()
+    except OSError as e:
+        problems.append(f"its stdout's close: {e!r}")
+    return released, problems
+
 
 def install_recording_hook(python: str, hook: dict) -> None:
     """The recording hook installed for PYTHON into HOOK: {"variable": ..., "value": ...} to add to the environment of a
@@ -8515,17 +8582,8 @@ class GroupIdReuse(unittest.TestCase):
         # late it reads (GPT's seventy-fourth review, F5: the probe's own descendant polled a release file, which the
         # next row removed, and one descheduled across both ran on, owned by nobody). After each row the holder is
         # released, waited for within a bound (killed if it is not seen to end, and the row fails), and shown reaped
-        holder_code = ("import socket, sys\n"
-                       "server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-                       "server.bind(sys.argv[1])\n"
-                       "server.listen(1)\n"
-                       "server.settimeout(60)\n"
-                       "print('listening', flush=True)\n"
-                       "conn, _ = server.accept()\n"
-                       "msg, fds, flags, addr = socket.recv_fds(conn, 16, 2)\n"
-                       "conn.sendall(b'k')  # the probe goes on only once its pipes are held here\n"
-                       "print('holding', len(fds), flush=True)\n"
-                       "sys.stdin.buffer.read()\n")
+        # (PIPE_HOLDER, start_pipe_holder, end_pipe_holder: shared with run_bounded's regression since GPT's
+        # seventy-fifth review, F2 and F4, each step of its ending on its own)
         # the probe hands its stdout and stderr to the holder, and waits until it has them; once in the probe (in a
         # venv, site reads its site-packages twice, so the hook's .pth line runs twice, and so does this)
         handed = ("import os, socket\n"
@@ -8547,8 +8605,7 @@ class GroupIdReuse(unittest.TestCase):
         for row, (stand_in, said) in rows.items():
             with self.subTest(row=row):
                 socket_path = where / f"holder-{len(os.listdir(where))}.sock"
-                holder = subprocess.Popen([sys.executable, "-c", holder_code, str(socket_path)], stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE)
+                holder = start_pipe_holder(socket_path)
                 hook: dict = {}
                 done: list = []
                 worker = None
@@ -8571,19 +8628,12 @@ class GroupIdReuse(unittest.TestCase):
                     took = time.monotonic() - started
                     held = ready_line(holder.stdout, 10, "the holder")  # it took the probe's pipes: the row ran
                 finally:  # the holder released (its stdin's end), then waited for within a bound, or killed: this
-                    # test's own child, shown reaped; the worker given its last bounded join
-                    holder.stdin.close()
-                    try:
-                        holder.wait(timeout=10)
-                        released = True
-                    except subprocess.TimeoutExpired:
-                        released = False
-                        holder.kill()
-                        holder.wait(timeout=10)
-                    holder.stdout.close()
+                    # test's own child, shown reaped, each step on its own (end_pipe_holder); the worker given its last
+                    # bounded join
+                    released, problems = end_pipe_holder(holder)
                     if worker is not None:
                         worker.join(120)
-                self.assertTrue(released, "the holder did not end once released")
+                self.assertEqual((released, problems), (True, []), "the holder did not end once released")
                 self.assertIsNotNone(holder.returncode, "the holder was not reaped")
                 self.assertFalse(worker.is_alive(), "the install was still running after its last bounded wait")
                 remove_recording_hook(hook)  # only once nothing else can touch it
@@ -8594,8 +8644,7 @@ class GroupIdReuse(unittest.TestCase):
         with self.subTest(row="the holder, stopped across its release"):  # the release cannot be missed: a holder
             # stopped (SIGSTOP, this test's own child) while its stdin's end comes, and then continued, still ends
             socket_path = where / "holder-stopped.sock"
-            holder = subprocess.Popen([sys.executable, "-c", holder_code, str(socket_path)], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE)
+            holder = start_pipe_holder(socket_path)
             try:
                 self.assertEqual(ready_line(holder.stdout, 30, "the holder"), b"listening")
                 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -8613,13 +8662,9 @@ class GroupIdReuse(unittest.TestCase):
                 holder.send_signal(signal.SIGCONT)
                 holder.wait(timeout=10)
             finally:
-                if holder.poll() is None:
-                    holder.kill()
-                    holder.wait(timeout=10)
-                if not holder.stdin.closed:
-                    holder.stdin.close()
-                holder.stdout.close()
-            self.assertEqual(holder.returncode, 0, "the holder did not end on its release's end")
+                released, problems = end_pipe_holder(holder)
+            self.assertEqual((holder.returncode, released, problems), (0, True, []),
+                             "the holder did not end on its release's end")
         with self.subTest(row="the hook's owner never says it is ready"):
             real_popen, silent = subprocess.Popen, []
 
@@ -8693,7 +8738,7 @@ class GroupIdReuse(unittest.TestCase):
                                      (1, 0, 0) if expected == "fail" else (0, 0, 1), namespace_row)
                     self.assertIn("in a PID namespace of its own", namespace_row[0][0], namespace_row)
 
-    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    @unittest.skipUnless(LINUX, "this file's pipe holder is tried on Linux")
     def test_run_bounded_ends_within_its_bounds_whatever_its_child_does(self):
         """GPT's seventy-fourth review, F4: the runner's own subprocess.run calls in this PR's code were taken for
         bounded, but past its timeout subprocess.run kills its child and then waits for it with no bound, so a child
@@ -8702,21 +8747,25 @@ class GroupIdReuse(unittest.TestCase):
         Here, with a timeout and an AFTER_KILL of 1 s, every row must return within those 2 s and a margin of 3 s:
         a child that ends at once (its CompletedProcess, its output decoded; CalledProcessError where checked and it
         ended with 3); a child past its timeout, which its kill ends (named, and killed); a child its kill does not end
-        (Popen.kill stood in for, doing nothing, for an uninterruptible process), named as not seen to end; and a child
-        that ends at once, leaving a descendant that holds its pipes (named); and that last child under Windows'
-        communicate (Popen.communicate stood in for by Lib/subprocess.py's Windows _communicate: a thread per pipe,
-        reading it to its end and then closing it), where a close of a pipe its thread still reads would wait for that
-        end (close_pipes leaves it to the thread, which must close it once the descendant is released). Each row runs
-        in a thread of its own, joined within those bounds and 5 s more, so a run that never returns fails its row.
-        Each child is this test's own (each Popen recorded), ended and reaped after its row within a bound, and
-        checked; the descendant, released by the end of a pipe this test holds (it reads it to its end), is shown ended
-        through a pidfd pinned while it runs."""
-        from unittest import mock
-        if not hasattr(os, "pidfd_open"):
-            self.pidfds_unusable("this Python has no pidfd_open, by which the descendant is shown ended")
+        (Popen.kill stood in for, doing nothing, for an uninterruptible process), named as not seen to end; a child
+        that ends at once, its pipes held by another process (named); and that child under Windows' communicate
+        (Popen.communicate stood in for by Lib/subprocess.py's Windows _communicate: a thread per pipe, reading it to
+        its end and then closing it), where a close of a pipe its thread still reads would wait for that end
+        (close_pipes leaves it to the thread, which must close it once the pipe is released). Each row runs in a thread
+        of its own, joined within those bounds and 5 s more, so a run that never returns fails its row. GPT's
+        seventy-fifth review, F2 and F4: what held the child's pipes was its own descendant, pinned by a pidfd, so the
+        test errored where pidfd_open is refused, and a descendant stopped before its release, with pidfd_send_signal
+        refused, outlived the test, owned by nobody. What holds them is now this test's own direct child, a pipe holder
+        (PIPE_HOLDER, as in the hook probe's test), given them by the child over a socket (HAND_PIPES); no pidfd is
+        used, and the four rows without a holder need nothing but run_bounded. After each row, each step on its own:
+        the holder released by its stdin's end, or killed, and reaped (end_pipe_holder); each child of run_bounded's
+        (each Popen recorded) killed if it runs and reaped, within a bound; the row's thread and the Windows reader
+        threads each joined within a bound, all before the row's checks. A holder that stops itself before it reads
+        must be ended by its SIGKILL and reaped, within those bounds, the row saying so; the others must end on their
+        release, with 0."""
         import contextlib
-        import select
         import threading
+        from unittest import mock
         real_popen, children = subprocess.Popen, []
 
         def windows_communicate(proc, input=None, timeout=None):  # Popen._communicate on Windows (Lib/subprocess.py)
@@ -8752,74 +8801,80 @@ class GroupIdReuse(unittest.TestCase):
 
         def into(result, argv, kwargs):  # run's answer, from a thread of its own
             result.append(run(argv, **kwargs))
-        holder = ("import subprocess, sys\n"  # its descendant holds its stdout and stderr, and reads stdin to its end
-                  "d = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read()'])\n"
-                  "open(sys.argv[1], 'w').write(str(d.pid))\n")
-        rows = (("it ends at once", [sys.executable, "-c", "print('ran')"], {"text": True}, None),
+        where = self.dir / "run-bounded"
+        where.mkdir(exist_ok=True)
+        held = ("AssertionError", "ended, but its pipes were still held")
+        # (the row, the child, run_bounded's arguments, its failure or None, its holder: None, "holds", or "stops")
+        rows = (("it ends at once", [sys.executable, "-c", "print('ran')"], {"text": True}, None, None),
                 ("checked, it ends with 3", [sys.executable, "-c", "raise SystemExit(3)"], {"check": True},
-                 ("CalledProcessError", "returned non-zero exit status 3")),
+                 ("CalledProcessError", "returned non-zero exit status 3"), None),
                 ("past its timeout", [sys.executable, "-c", "import time; time.sleep(30)"], {},
-                 ("AssertionError", "did not end within 1.0 s (killed)")),
+                 ("AssertionError", "did not end within 1.0 s (killed)"), None),
                 ("its kill does nothing", [sys.executable, "-c", "import time; time.sleep(30)"], {},
-                 ("AssertionError", "nor within 1.0 s of its SIGKILL")),
-                ("a descendant holds its pipes", [sys.executable, "-c", holder, str(self.dir / "descendant.pid")], {},
-                 ("AssertionError", "ended, but its pipes were still held")),
-                ("Windows' communicate, a descendant holds its pipes",
-                 [sys.executable, "-c", holder, str(self.dir / "descendant-w.pid")], {},
-                 ("AssertionError", "ended, but its pipes were still held")))
-        for row, argv, kwargs, failure in rows:
+                 ("AssertionError", "nor within 1.0 s of its SIGKILL"), None),
+                ("a holder holds its pipes", None, {}, held, "holds"),
+                ("Windows' communicate, a holder holds its pipes", None, {}, held, "holds"),
+                ("a holder holds its pipes, and stops itself before its release", None, {}, held, "stops"))
+        for row, argv, kwargs, failure, holding in rows:
             with self.subTest(row=row):
                 children.clear()
-                release_r = release_w = pidfd = worker = None
-                holds = row.endswith("a descendant holds its pipes")
+                holder = worker = None
+                released, problems, readers = None, [], []
                 try:
                     with contextlib.ExitStack() as stack:
                         if row == "its kill does nothing":
                             stack.enter_context(mock.patch.object(real_popen, "kill", lambda proc: None))
                         if row.startswith("Windows' communicate"):
                             stack.enter_context(mock.patch.object(real_popen, "communicate", windows_communicate))
-                        if holds:
-                            release_r, release_w = os.pipe()
-                            kwargs = dict(kwargs, stdin=release_r)
+                        if holding:  # the child hands its stdout and stderr to this test's own holder, and ends
+                            socket_path = where / f"holder-{len(os.listdir(where))}.sock"
+                            holder = start_pipe_holder(socket_path, stop=holding == "stops")
+                            self.assertEqual(ready_line(holder.stdout, 30, "the holder"), b"listening")
+                            argv = [sys.executable, "-c", HAND_PIPES.replace("SOCKET", repr(str(socket_path)))]
                         result: list = []
                         worker = threading.Thread(target=into, args=(result, argv, kwargs), daemon=True)
                         worker.start()
                         worker.join(2.0 + 3.0 + 5.0)
                         answer, took = result[0] if result else ("it had not returned", float("inf"))
-                    if holds:  # pinned while it runs (blocked on the pipe)
-                        pidfd = os.pidfd_open(int(Path(argv[-1]).read_text()))
+                    if holding:  # it took the child's pipes: the row ran
+                        self.assertEqual(ready_line(holder.stdout, 10, "the holder"), b"holding 2")
                     self.assertLess(took, 2.0 + 3.0, f"run_bounded took {took:.1f} s: {answer!r}")
                     if failure is None:
                         self.assertEqual((type(answer).__name__, answer.returncode, answer.stdout), ("CompletedProcess", 0, "ran\n"))
                     else:
                         self.assertEqual(type(answer).__name__, failure[0], repr(answer))
                         self.assertIn(failure[1], str(answer))
-                finally:  # each child this test's own: ended and reaped within a bound; the descendant released by
-                    # the pipe's end, and shown ended through its pidfd (or ended through it, and the row fails)
+                finally:  # each step on its own: the holder ended (end_pipe_holder); each child of run_bounded's, this
+                    # test's own, killed if it runs and reaped within a bound; the row's thread and the reader threads
+                    # each joined within a bound
+                    if holder is not None:
+                        released, problems = end_pipe_holder(holder)
                     for child in children:
                         if child.poll() is None:
-                            child.kill()
-                        child.wait(timeout=10)
-                    for fd in (release_w, release_r):
-                        if fd is not None:
-                            os.close(fd)
-                    if pidfd is not None:
-                        ended = select.poll()
-                        ended.register(pidfd, select.POLLIN)
-                        gone = bool(ended.poll(10000))
-                        if not gone:
-                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                        os.close(pidfd)
-                        self.assertTrue(gone, "the descendant did not end once released")
-                    readers = [getattr(c, name, None) for c in children for name in ("stdout_thread", "stderr_thread")]
-                    for thread in [worker, *readers]:  # each joined within a bound once the descendant is released
+                            try:
+                                child.kill()
+                            except OSError as e:
+                                problems.append(f"a child's SIGKILL: {e!r}")
+                        try:
+                            child.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            problems.append("a child was not seen to end within 10 s")
+                    readers = [thread for c in children for thread in (getattr(c, "stdout_thread", None),
+                                                                     getattr(c, "stderr_thread", None)) if thread]
+                    for thread in [worker, *readers]:
                         if thread is not None:
                             thread.join(10)
-                self.assertFalse(worker.is_alive(), "run_bounded had not returned 10 s after the descendant's release")
-                if row.startswith("Windows' communicate"):  # each pipe left to its reader, which closed it at its end
-                    self.assertTrue(all(r is not None and not r.is_alive() for r in readers), readers)
-                    self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
+                self.assertEqual(problems, [], "this row's processes were not all ended as they must be")
+                self.assertFalse(worker.is_alive(), "run_bounded had not returned 10 s after the holder's end")
                 self.assertTrue(children and all(c.returncode is not None for c in children), children)
+                if holding == "stops":  # never released (stopped): ended by its SIGKILL, and reaped, within its bounds
+                    self.assertEqual((released, holder.returncode), (False, -int(signal.SIGKILL)),
+                                     "the stopped holder was not ended by its SIGKILL and reaped")
+                elif holding:
+                    self.assertEqual((released, holder.returncode), (True, 0), "the holder did not end once released")
+                if row.startswith("Windows' communicate"):  # each pipe left to its reader, which closed it at its end
+                    self.assertTrue(readers and all(not r.is_alive() for r in readers), readers)
+                    self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
                 if row in ("past its timeout", "its kill does nothing"):
                     self.assertEqual(children[0].returncode, -int(signal.SIGKILL))
 
