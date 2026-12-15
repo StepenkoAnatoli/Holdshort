@@ -1703,9 +1703,11 @@ class CredentialHygiene(unittest.TestCase):
             # What os.fsdecode() gives for b"\xff.cfg" on POSIX; on Windows (UTF-16 names) the same lone surrogate is a
             # name the filesystem takes, and git config holds its UTF-8 form (os.fsencode()'s there)
             name = "\udcff.cfg"
-            # Git for Windows reads a path as UTF-8, which this one is not, and cannot open the file: there the check
-            # fails closed on the include either way, the name still shown escaped (the Windows CI job, 8a41240:
-            # "cannot be read as git config (exit 128): fatal: unable to read config file ...: No such file")
+            # Git for Windows reads a path as UTF-8, which this one is not, and cannot open the file (the Windows CI
+            # job, 8a41240: "fatal: unable to read config file ...: No such file"): there the check reads git's names
+            # as strict UTF-8 too, so the include fails closed as a path that is no UTF-8, shown as decode() shows it,
+            # where Python's `surrogatepass` gave the name above, which git does not open (GPT review of eb1f342,
+            # R34-F1)
             readable = 2 if sys.platform == "win32" else 0
             for n, (body, expected) in enumerate((("[core]\n\tabbrev = 9\n", readable), ("[unclosed\n", 2))):
                 with self.subTest(expected=expected):
@@ -1723,7 +1725,11 @@ class CredentialHygiene(unittest.TestCase):
                          str(checkout), "--committed-tree", str(tree)],
                         cwd=machine, capture_output=True, text=True, errors="surrogateescape", timeout=120, env=env)
                     self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
-                    self.assertIn("\\udcff.cfg in the commit", done.stdout if expected == 0 else done.stderr)
+                    if sys.platform == "win32":
+                        self.assertIn(".gitconfig in the commit includes", done.stderr)
+                        self.assertIn("a path that is no UTF-8", done.stderr)
+                    else:
+                        self.assertIn("\\udcff.cfg in the commit", done.stdout if expected == 0 else done.stderr)
                     self.assertNotIn("Traceback", done.stderr)
 
     # C37 ------------------------------------------------------------------
