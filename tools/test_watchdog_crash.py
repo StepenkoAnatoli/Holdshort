@@ -1872,13 +1872,23 @@ def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
     return removed, failed
 
 
+HOOK_FILES = ("pth", "hook", "lock_path")  # what a hook names until it is removed (remove_recording_hook), in order
+
+
 def remove_recording_hook(hook: dict) -> None:
-    """HOOK removed: its .pth, its hook file, then its lock, still held, which is then released. An error is raised."""
-    for kind in ("pth", "hook", "lock_path"):
-        if hook.get(kind):
-            Path(hook[kind]).unlink(missing_ok=True)
-    if hook.get("lock") is not None:
-        os.close(hook.pop("lock"))
+    """HOOK removed: its .pth, its hook file, then its lock, still held, each named in HOOK until it is gone; its lock's
+    descriptor is closed whatever happens (finally), which releases the lock. The first file that cannot be removed
+    stops the removal there, and its error is raised: that file, those after it and the lock file stay named in HOOK,
+    so that a later call can remove them, as can a later run's sweep (remove_left_hooks) once the lock is released
+    (GPT's seventy-third review, F2: a failed removal lost both the paths and the descriptor, which was never closed)."""
+    try:
+        for kind in HOOK_FILES:
+            if hook.get(kind):
+                Path(hook[kind]).unlink(missing_ok=True)
+                del hook[kind]
+    finally:
+        if hook.get("lock") is not None:
+            os.close(hook.pop("lock"))
 
 
 def install_recording_hook(python: str, hook: dict) -> None:
@@ -1936,7 +1946,12 @@ def recording_hook(python: str = sys.executable) -> dict:
     """This run's recording hook in PYTHON (this runner's own interpreter, but in this file's own tests), installed on
     first use (install_recording_hook) and removed at this run's exit; or {"unavailable": why} where its files cannot be
     made there (HookUnavailable), or {"failed": why} where anything else went wrong, the probe of the installed hook
-    included."""
+    included. A refusal whose files cannot then all be removed is {"failed": why} too, never unavailable: files are
+    left. Where removing them failed, HOOK still names those left ("pth", "hook", "lock_path"), for the run's teardown
+    (tearDownModule), which removes every hook this run installed before its result is final and fails it on any
+    left (GPT's seventy-third review, F2: such a refusal skipped, and the paths and the lock's descriptor were dropped
+    from HOOK; the removal ran only at exit, where its failure changed nothing). atexit removes them only as a last
+    resort, for a run that ends before its teardown."""
     import atexit
     hook = RECORDINGS.setdefault(python, {})
     if hook:
@@ -1951,10 +1966,30 @@ def recording_hook(python: str = sys.executable) -> dict:
         try:
             remove_recording_hook(hook)
         except OSError as left:
-            why += f"; and its files could not be removed: {left!r}"
-        hook.clear()
+            kind = "failed"
+            why += (f"; and its files could not all be removed ({left!r}): left "
+                    f"{[hook[k] for k in HOOK_FILES if hook.get(k)]}")
+        for key in ("variable", "value"):  # nothing is recorded through it
+            hook.pop(key, None)
         hook[kind] = why
     return hook
+
+
+def tearDownModule():
+    """Every recording hook this run installed, removed before the run's result is final (unittest runs this after
+    the module's last test, and an error here fails the run), and checked: a removal that fails, or a file still named,
+    fails it (GPT's seventy-third review, F2). Each hook is tried, whatever another left."""
+    left = {}
+    for python, hook in RECORDINGS.items():
+        try:
+            remove_recording_hook(hook)
+        except OSError as e:
+            left[python] = repr(e)
+        named = [hook[k] for k in HOOK_FILES if hook.get(k)]
+        if named or hook.get("lock") is not None:
+            left[python] = f"{left.get(python, '')} left: {named}, lock {hook.get('lock')}"
+    if left:
+        raise AssertionError(f"recording hooks of this run could not be removed: {left}")
 
 
 def record_env(test: unittest.TestCase, python: str = sys.executable) -> dict[str, str]:
@@ -7645,7 +7680,9 @@ class GroupIdReuse(unittest.TestCase):
         interpreter (record_env) must then fail, with HOLDSHORT_REQUIRE_SECCOMP=1 and without it. A record naming the
         Python.app a macOS framework build's python execs into, with this runner's platform answered as macOS, is
         accepted (the probe's own pid and arguments: C8 had skipped on macOS since fb214b4 on the command line alone). And where the hook's lock cannot be made
-        (claim_hook stood in for, refused with EROFS), it skips, or fails with the flag: the one unmet prerequisite."""
+        (claim_hook stood in for, refused with EROFS), it skips, or fails with the flag: the one unmet prerequisite.
+        But a refusal after which the hook's files cannot all be removed fails, whatever the flag, and the run's
+        teardown fails on any hook it cannot remove (GPT's seventy-third review, F2)."""
         from unittest import mock
         where = self.dir / "probe-defects"
         made_venv = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
@@ -7708,6 +7745,80 @@ class GroupIdReuse(unittest.TestCase):
                             self.assertIn("was not shown working", result.failures[0][1], hook)
                     self.assertEqual([n for n in os.listdir(site_dir) if n.startswith("zzzz_holdshort_record_")], [],
                                      "the hook's files were left after it failed")
+        # GPT's seventy-third review, F2: a refusal whose cleanup then fails. The hook's lock is claimed and its hook
+        # file written; its .pth is refused (EROFS), and so is the removal of its hook file. That is a failure in both
+        # modes, never a skip: the lock's descriptor is closed, and the files left stay named, so that they can be
+        # removed once removing them works again
+        import builtins
+        real_unlink, real_claim = Path.unlink, claim_hook
+
+        def refused_pth(path, mode="r", *args, **kwargs):
+            if str(path).endswith(".pth"):
+                raise OSError(errno.EROFS, "Read-only file system (a stand-in)")
+            return builtins.open(path, mode, *args, **kwargs)
+
+        def refused_unlink(path, missing_ok=False):
+            if str(path).endswith(".hook"):
+                raise OSError(errno.EROFS, "Read-only file system (a stand-in)")
+            return real_unlink(path, missing_ok=missing_ok)
+        self.maxDiff = None  # each row's whole observation, shown
+        for strict in (False, True):
+            with self.subTest(row="its .pth refused, then its hook file's removal", strict=strict):
+                RECORDINGS.pop(python, None)
+                claimed: list = []
+
+                def claim(site: str, claimed=claimed):
+                    claimed.append(real_claim(site))
+                    return claimed[-1]
+                env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_SECCOMP"}
+                if strict:
+                    env["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
+                result = unittest.TestResult()
+                with mock.patch.dict(globals(), {"open": refused_pth, "claim_hook": claim}), \
+                        mock.patch.object(Path, "unlink", refused_unlink), mock.patch.dict(os.environ, env, clear=True):
+                    Records().run(result)
+                hook = RECORDINGS.pop(python, {})
+                self.assertEqual(len(claimed), 1, claimed)
+                (files, fd), = claimed
+                try:
+                    held = os.readlink(f"/proc/self/fd/{fd}")
+                except OSError:  # closed
+                    held = None
+                seen = {"failed": len(result.failures), "skipped": len(result.skipped), "errors": len(result.errors),
+                        "said why": any("could not all be removed" in text for _, text in result.failures),
+                        "descriptor still open": held == files["lock"], "descriptor kept": "lock" in hook,
+                        "still named": {k: hook.get(k) for k in HOOK_FILES},
+                        "left": [os.path.exists(files[k]) for k in ("pth", "hook", "lock")]}
+                self.assertEqual(seen, {"failed": 1, "skipped": 0, "errors": 0, "said why": True,
+                                        "descriptor still open": False, "descriptor kept": False,
+                                        "still named": {"pth": None, "hook": files["hook"], "lock_path": files["lock"]},
+                                        "left": [False, True, True]}, (hook, result.failures, result.skipped))
+                remove_recording_hook(hook)  # what it names, removed now that removing works
+                self.assertEqual([n for n in os.listdir(site_dir) if n.startswith("zzzz_holdshort_record_")], [])
+        # and the run's own teardown (tearDownModule), which every hook goes through before the run's result is final:
+        # a hook it cannot remove (its .pth a directory here, which unlink refuses, EISDIR) fails it, naming what is
+        # left, with the lock's descriptor closed; every hook is tried. This runner's own hooks are not touched
+        with self.subTest(row="the run's teardown, with a hook it cannot remove"):
+            stuck, lock = self.dir / "stuck.pth", self.dir / "stuck.lock"
+            stuck.mkdir()
+            fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o644)
+            hooks = {"stuck": {"pth": str(stuck), "hook": str(self.dir / "stuck.hook"), "lock_path": str(lock),
+                               "lock": fd},
+                     "removable": {"pth": str(self.dir / "gone.pth"), "lock_path": str(self.dir / "gone.lock")}}
+            for f in ("gone.pth", "gone.lock"):
+                (self.dir / f).write_text("")
+            with mock.patch.dict(RECORDINGS, hooks, clear=True), self.assertRaises(AssertionError) as raised:
+                tearDownModule()
+            self.assertIn("stuck", str(raised.exception))
+            self.assertIn(str(stuck), str(raised.exception))
+            self.assertNotIn("removable", str(raised.exception))
+            try:
+                held = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:  # closed
+                held = None
+            self.assertNotEqual(held, str(lock), "the teardown left the lock's descriptor open")
+            self.assertFalse((self.dir / "gone.pth").exists() or (self.dir / "gone.lock").exists())
+            self.assertEqual(hooks["stuck"].get("pth"), str(stuck), hooks)
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_a_recording_hook_is_removed_only_once_its_owner_has_ended(self):
