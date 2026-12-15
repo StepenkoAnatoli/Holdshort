@@ -1786,6 +1786,71 @@ HOOK_REFUSALS = (errno.EROFS, errno.EACCES, errno.EPERM)
 MAC_FRAMEWORK_APP = "/Python.app/Contents/MacOS/Python"  # what a macOS framework build's python execs into
 
 
+# Errors close(2) gives only once it has released the descriptor (on Linux, EINTR and EIO among them): a retry could
+# close a number another open reused meanwhile, so none is retried, and the descriptor is no longer this runner's.
+# EBADF is a descriptor that was not open. Any other error is a refusal before close(2) ran
+CLOSE_RELEASED = frozenset(getattr(errno, name) for name in ("EINTR", "EIO", "ENOSPC", "EDQUOT") if hasattr(errno, name))
+# Descriptors whose closes were refused where they were opened, and that no record of their owner's keeps (close_all):
+# closed again by the run's teardown (tearDownModule), which fails the run, naming each, where one still cannot be
+UNCLOSED: list = []
+
+
+def close_owned(owned: list, close=os.close) -> list[str]:
+    """Each descriptor in OWNED (its owner's record: a descriptor's number, or a file object) closed, each on its own,
+    and taken out of OWNED only once its close is known to have taken effect (GPT's seventy-seventh review, F2: a close
+    refused before close(2) ran, as a seccomp filter's EPERM, or a stand-in that raises, refuses it, was taken for a
+    close, and the descriptor, still open, was forgotten, or its error ignored). A close that returns, or that fails
+    with an error close(2) gives only once it has released the descriptor (CLOSE_RELEASED: never retried), takes it
+    out; so does EBADF (not open: closed elsewhere, or never this runner's); any other error leaves it in OWNED, still
+    open, for a later call. A file object forgets its descriptor whatever its close answers (FileIO), so one refused is
+    replaced in OWNED by its descriptor's number; one closed already is taken out. Returns each failure, of whatever
+    kind: none is silent. CLOSE closes a number: os.close, or a stand-in in this file's tests."""
+    problems: list[str] = []
+    for entry in list(owned):
+        number = isinstance(entry, int)
+        if not number and entry.closed:
+            owned.remove(entry)
+            continue
+        fd = entry if number else entry.fileno()
+        try:
+            if number:
+                close(fd)
+            else:
+                entry.close()
+        except OSError as e:
+            if e.errno == errno.EBADF:
+                owned.remove(entry)
+                problems.append(f"descriptor {fd} was not open ({e!r})")
+            elif e.errno in CLOSE_RELEASED:
+                owned.remove(entry)
+                problems.append(f"descriptor {fd} was closed, with an error ({e!r})")
+            else:
+                owned[owned.index(entry)] = fd
+                problems.append(f"descriptor {fd}'s close was refused ({e!r}): it is still open")
+        else:
+            owned.remove(entry)
+    return problems
+
+
+def close_all(owned: list, close=os.close) -> list[str]:
+    """Each descriptor in OWNED closed (close_owned), those refused tried once more; one still open then is kept in
+    UNCLOSED, for the run's teardown, and OWNED is emptied. Returns every failure, a refusal its retry closed among
+    them: its caller fails, or reports, on any."""
+    problems = close_owned(owned, close)
+    if owned:
+        problems += close_owned(owned, close)
+    UNCLOSED.extend(owned)
+    owned.clear()
+    return problems
+
+
+def close_or_fail(owned: list, who: str) -> None:
+    """OWNED closed (close_all); an AssertionError naming WHO and each failure, where any close failed."""
+    unclosed = close_all(owned)
+    if unclosed:
+        raise AssertionError(f"{who} could not be closed as it must be: {unclosed}")
+
+
 class HookUnavailable(Exception):
     """A recording hook's file could not be made: an errno of HOOK_REFUSALS."""
 
@@ -1850,11 +1915,9 @@ def claim_hook(site_dir: str) -> tuple[dict[str, str], int]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.rename(part, files["lock"])
         except BaseException as refused:
-            left = []
-            try:  # each step of the rollback on its own: the descriptor closed whatever the removal does
-                os.close(fd)
-            except OSError as e:
-                left.append(f"its descriptor: {e!r}")
+            # each step of the rollback on its own: the descriptor closed whatever the removal does (close_all: one
+            # still open is kept for the run's teardown, GPT's seventy-seventh review, F2)
+            left = [f"its descriptor: {problem}" for problem in close_all([fd])]
             try:
                 Path(part).unlink(missing_ok=True)
             except OSError as e:
@@ -1908,8 +1971,10 @@ def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
                 removed.append(name)
             except OSError as e:
                 failed[name] = repr(e)
-        finally:
-            os.close(fd)
+        finally:  # its descriptor closed (close_all), a failure named with the file's (GPT's seventy-seventh, F2)
+            unclosed = close_all([fd])
+            if unclosed:
+                failed[name] = "; ".join([*filter(None, [failed.get(name)]), *unclosed])
     return removed, failed
 
 
@@ -1923,7 +1988,11 @@ def remove_recording_hook(hook: dict) -> None:
     descriptor is closed whatever happens (finally), which releases the lock. The first file that cannot be removed
     stops the removal there, and its error is raised: that file, those after it and the lock file stay named in HOOK,
     so that a later call can remove them, as can a later run's sweep (remove_left_hooks) once the lock is released
-    (GPT's seventy-third review, F2: a failed removal lost both the paths and the descriptor, which was never closed)."""
+    (GPT's seventy-third review, F2: a failed removal lost both the paths and the descriptor, which was never closed).
+    The lock's descriptor stays named in HOOK until its close is known to have taken effect (close_owned), and a
+    failure of that close is raised once the files are removed (GPT's seventy-seventh review, F2: it was taken out of
+    HOOK before its close, which a refusal then lost)."""
+    unclosed: list[str] = []
     try:
         for kind in HOOK_FILES:
             if hook.get(kind):
@@ -1931,7 +2000,12 @@ def remove_recording_hook(hook: dict) -> None:
                 del hook[kind]
     finally:
         if hook.get("lock") is not None:
-            os.close(hook.pop("lock"))
+            owned = [hook["lock"]]
+            unclosed = close_owned(owned)
+            if not owned:
+                del hook["lock"]
+    if unclosed:
+        raise OSError(f"a recording hook's lock descriptor: {'; '.join(unclosed)}")
 
 
 def kill_and_reap(proc, after_kill: float) -> list[str]:
@@ -1992,21 +2066,18 @@ def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     return out, err, hung, held, f"{first}; then {'; '.join(problems)}: {tail}"
 
 
-def close_pipes(proc) -> None:
-    """PROC's stdout and stderr pipes closed, each on its own (an error ignored), and never waited on. On Windows,
+def close_pipes(proc) -> list[str]:
+    """PROC's stdout and stderr pipes closed (close_all: each on its own, a refused close tried once more, one still
+    open then kept for the run's teardown), and never waited on. Returns each close's failure: none is ignored (GPT's
+    seventy-seventh review, F2: every error here was, so a pipe left open was never named). On Windows,
     communicate(timeout) reads each pipe in a thread of its own (Popen's stdout_thread and stderr_thread), which reads
     it to its end and then closes it, and holds the pipe's lock while it reads: where such a thread still runs (the
     child, or something it started, still holds the pipe), a close here would wait for that end, without bound, so
     that pipe is left to its thread (GPT's seventy-fourth review, F4: no unbounded wait on Windows either). Elsewhere
     communicate reads in the calling thread, and every pipe is closed here."""
-    for pipe, reader in ((proc.stdout, getattr(proc, "stdout_thread", None)),
-                         (proc.stderr, getattr(proc, "stderr_thread", None))):
-        if pipe is None or (reader is not None and reader.is_alive()):
-            continue
-        try:
-            pipe.close()
-        except OSError:
-            pass
+    return close_all([pipe for pipe, reader in ((proc.stdout, getattr(proc, "stdout_thread", None)),
+                                                (proc.stderr, getattr(proc, "stderr_thread", None)))
+                      if pipe is not None and not (reader is not None and reader.is_alive())])
 
 
 def restore_handlers(saved: dict) -> list[str]:
@@ -2054,8 +2125,9 @@ def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeou
     never waits (a pipe Windows' communicate still reads in a thread of its own is left to that thread). A child
     that did not end within TIMEOUT (killed), whose kill was refused or that was not seen to end within AFTER_KILL s of
     it, or that ended with its pipes still held (by something it started), is an AssertionError naming it, and the run
-    fails. Otherwise its CompletedProcess, its output decoded where TEXT as text=True decodes it (the locale's encoding,
-    universal newlines), and, where CHECK, CalledProcessError for a status but 0. The same on every platform."""
+    fails; so is a pipe of its whose close failed (close_pipes: GPT's seventy-seventh review, F2). Otherwise its
+    CompletedProcess, its output decoded where TEXT as text=True decodes it (the locale's encoding, universal
+    newlines), and, where CHECK, CalledProcessError for a status but 0. The same on every platform."""
     if not capture_output:
         raise ValueError("run_bounded captures its child's output")
     import io
@@ -2067,9 +2139,11 @@ def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeou
             proc, timeout, after_kill, f"`{shown}`", f"`{shown}` ended, but its pipes were still held: something it "
                                                     "started runs on")
     finally:
-        close_pipes(proc)
-    if hung or held or unended:
-        raise AssertionError(unended or held or f"`{shown}` did not end within {hung} s (killed)")
+        unclosed = close_pipes(proc)
+    failed = [unended or held or (f"`{shown}` did not end within {hung} s (killed)" if hung else None)]
+    failed = [*filter(None, failed), *(f"`{shown}`'s pipe: {problem}" for problem in unclosed)]
+    if failed:
+        raise AssertionError("; ".join(failed))
     if text:
         out, err = (io.TextIOWrapper(io.BytesIO(data)).read() for data in (out, err))
     done = subprocess.CompletedProcess(args, proc.returncode, out, err)
@@ -2105,15 +2179,9 @@ def holding_pipes(held: list, launch):
 
 
 def release_pipes(held: list) -> list[str]:
-    """Each duplicate in HELD (holding_pipes) closed, each on its own, HELD emptied: each close's failure returned."""
-    problems: list[str] = []
-    while held:
-        fd = held.pop()
-        try:
-            os.close(fd)
-        except OSError as e:
-            problems.append(f"a held pipe's close: {e!r}")
-    return problems
+    """Each descriptor in HELD (holding_pipes) closed (close_all: one refused is kept until a close of it takes effect,
+    GPT's seventy-seventh review, F2), HELD emptied: each close's failure returned."""
+    return close_all(held)
 
 
 def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
@@ -2121,8 +2189,8 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
     another (GPT's seventy-sixth review, F1: a wait that raised PermissionError skipped the kill, the bounded reap and
     the closes after it). Where RELEASE, a wait of RELEASE s for it to end on its own; then kill_and_reap (10 s): while
     it is not seen to end, SIGKILL and a wait of 10 s, twice at most, so that a refused kill or a wait that failed (its
-    timeout, or an error) still leads to another kill and a bounded reap; then each of its pipes closed, but one that communicate's
-    reader thread still reads (Windows, as close_pipes leaves it). Every failure is collected, never raised, and one not
+    timeout, or an error) still leads to another kill and a bounded reap; then each of its pipes closed (close_all), but one that
+    communicate's reader thread still reads (Windows, as close_pipes leaves it). Every failure is collected, never raised, and one not
     reaped is named too. Returns (whether it ended within its release, each step that failed); its caller asserts
     both, and its returncode."""
     problems: list[str] = []
@@ -2136,14 +2204,10 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
         except OSError as e:
             problems.append(f"its wait for its release failed ({e!r})")
     problems += kill_and_reap(proc, 10.0)
-    for pipe, reader in ((proc.stdin, None), (proc.stdout, getattr(proc, "stdout_thread", None)),
-                         (proc.stderr, getattr(proc, "stderr_thread", None))):
-        if pipe is None or (reader is not None and reader.is_alive()):
-            continue
-        try:
-            pipe.close()
-        except OSError as e:
-            problems.append(f"its pipe's close: {e!r}")
+    problems += close_all([pipe for pipe, reader in ((proc.stdin, None),
+                                                     (proc.stdout, getattr(proc, "stdout_thread", None)),
+                                                     (proc.stderr, getattr(proc, "stderr_thread", None)))
+                           if pipe is not None and not (reader is not None and reader.is_alive())])
     return released, problems
 
 
@@ -2184,10 +2248,12 @@ def install_recording_hook(python: str, hook: dict) -> None:
                 proc, *HOOK_PROBE_BOUNDS, "the hook's probe",
                 "the hook's probe's pipes were still held once it ended: something it started runs on")
         finally:
-            close_pipes(proc)
-        if hung or held or unended:
+            unclosed = close_pipes(proc)  # each failure named (GPT's seventy-seventh review, F2)
+        failed = [unended or held or (f"it did not end within {hung} s" if hung else None)]
+        failed = [*filter(None, failed), *(f"its pipe: {problem}" for problem in unclosed)]
+        if failed:
             raise AssertionError(f"the probe of the recording hook in {python} did not end as it must: "
-                                 f"{unended or held or f'it did not end within {hung} s'}")
+                                 f"{'; '.join(failed)}")
         err = err.decode(errors="replace")
         lines = Path(log).read_text().splitlines() if os.path.exists(log) else []
     finally:
@@ -2253,8 +2319,13 @@ def tearDownModule():
         named = [hook[k] for k in HOOK_FILES if hook.get(k)]
         if named or hook.get("lock") is not None:
             left[python] = f"{left.get(python, '')} left: {named}, lock {hook.get('lock')}"
+    # and each descriptor whose close was refused where it was opened (close_all), closed now, or named (GPT's
+    # seventy-seventh review, F2)
+    unclosed = close_owned(UNCLOSED)
+    if unclosed or UNCLOSED:
+        left["descriptors"] = f"{unclosed}; still open: {UNCLOSED}"
     if left:
-        raise AssertionError(f"recording hooks of this run could not be removed: {left}")
+        raise AssertionError(f"recording hooks or descriptors of this run could not be removed or closed: {left}")
 
 
 def record_env(test: unittest.TestCase, python: str = sys.executable) -> dict[str, str]:
@@ -4937,28 +5008,34 @@ class Lifeline:
     Nothing here names a process by its pid, or signals one: no pidfd, no pid number."""
 
     def __init__(self) -> None:
-        import contextlib
         # each pipe's ends closed again should a later one not be made (EMFILE: GPT's seventy-first review, F5, the
-        # first ones were left open, with no Lifeline to end them); kept only once all three are made
-        with contextlib.ExitStack() as made:
+        # first ones were left open, with no Lifeline to end them), by close_all, each failure raised (its
+        # seventy-seventh, F2); kept only once all three are made
+        made: list[int] = []
+        try:
             pipes = []
             for _ in range(3):
                 pipe = os.pipe()
-                for fd in pipe:
-                    made.callback(os.close, fd)
+                made.extend(pipe)
                 pipes.append(pipe)
-            made.pop_all()
+        except BaseException as refused:
+            unclosed = close_all(made)
+            if unclosed:
+                raise AssertionError(f"Lifeline(): {refused!r}, and its descriptors' closes failed: {unclosed}") \
+                    from refused
+            raise
         (self.life_r, self.life_w), (self.init_r, self.init_w), (self.all_r, self.all_w) = pipes
         self.given = (self.life_r, self.init_w, self.all_w)  # the namespace's: passed to its launcher (pass_fds)
         self.kept = True  # whether this runner still holds its copies of them
+        self.unclosed: list[str] = []  # each close's failure (close_all), which end() reports
         self.outcome: list[str] | None = None  # end()'s, once it has run
 
     def launched(self) -> None:
-        """This runner's copies of the namespace's ends closed (after its launch, or before an end that had none)."""
+        """This runner's copies of the namespace's ends closed (after its launch, or before an end that had none), by
+        close_all, each failure kept for end() to report."""
         if self.kept:
             self.kept = False
-            for fd in self.given:
-                os.close(fd)
+            self.unclosed += close_all(list(self.given))
 
     @staticmethod
     def held(fd: int) -> bool:
@@ -4974,13 +5051,14 @@ class Lifeline:
 
     def end(self, seconds: float = 10.0) -> list[str]:
         """LIFE's write end closed; then, within SECONDS, an end of file on INIT and ALL: those still held then (a
-        process of the namespace that outlived its lifeline), or []. Then this runner's ends are closed; a second
+        process of the namespace that outlived its lifeline), or []. Then this runner's ends are closed; each close
+        by close_all, and each close's failure is named in the answer too (GPT's seventy-seventh review, F2). A second
         call answers as the first did."""
         if self.outcome is not None:
             return self.outcome
         self.launched()
         if self.life_w is not None:
-            os.close(self.life_w)
+            self.unclosed += close_all([self.life_w])
             self.life_w = None
         left = {"the namespace's pid 1": self.init_r, "the namespace's pid 1 or its descendant": self.all_r}
         deadline = time.monotonic() + seconds
@@ -4989,15 +5067,108 @@ class Lifeline:
             if not left or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
-        for fd in (self.init_r, self.all_r):
-            os.close(fd)
-        self.outcome = sorted(left)
+        self.unclosed += close_all([self.init_r, self.all_r])
+        self.outcome = [*sorted(left), *(f"a lifeline's descriptor: {problem}" for problem in self.unclosed)]
         return self.outcome
 
 
 class Constants(unittest.TestCase):
     """Checks that need no process: they run on every platform, and whatever this runner's /proc shows (GPT's sixty-
     fifth review: a skip meant for the tests that read pids in /proc also skipped this one)."""
+
+    def test_a_close_refused_before_it_ran_leaves_its_descriptor_owned_and_named(self):
+        """GPT's seventy-seventh review, F2: a close refused before close(2) ran (EPERM from a seccomp filter, or a
+        stand-in that raises before it calls os.close) was taken for a close: the descriptor, still open, was taken out
+        of its owner's record first, or its error ignored. close_owned keeps it, names it, and a later call closes it;
+        an error close(2) gives once it has released the descriptor (EINTR) takes it out, named, never retried; EBADF
+        takes it out, named; a file object refused (which forgets its descriptor, as FileIO does) leaves its
+        descriptor's number in the record; one closed already is taken out; close_all tries a refusal once more, and
+        keeps one still open for the run's teardown (UNCLOSED); close_pipes returns what close_all names."""
+        import types
+
+        def is_open(fd: int) -> bool:
+            try:
+                os.fstat(fd)
+            except OSError as e:
+                self.assertEqual(e.errno, errno.EBADF, fd)
+                return False
+            return True
+        calls: list[int] = []
+
+        def refused_once(fd: int) -> None:  # its first call refused before any close(2), as a seccomp filter refuses it
+            calls.append(fd)
+            if len(calls) == 1:
+                raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+            os.close(fd)
+
+        def interrupted(fd: int) -> None:  # close(2) ran, and released the descriptor, then answered EINTR (Linux)
+            calls.append(fd)
+            os.close(fd)
+            raise InterruptedError(errno.EINTR, "Interrupted system call (a stand-in)")
+
+        def not_open(fd: int) -> None:  # EBADF, here for a descriptor the test still holds, which it closes itself
+            raise OSError(errno.EBADF, "Bad file descriptor (a stand-in)")
+
+        def refused(fd: int) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+
+        class Refusing:  # a file object whose close is refused before close(2) runs, and that forgets its descriptor
+            # all the same, as FileIO does
+            def __init__(self, fd: int) -> None:
+                self.fd, self.closed = fd, False
+
+            def fileno(self) -> int:
+                return self.fd
+
+            def close(self) -> None:
+                self.closed = True
+                raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+        before = list(UNCLOSED)
+        r, w = os.pipe()
+        try:
+            owned = [r, w]
+            problems = close_owned(owned, refused_once)
+            self.assertEqual((owned, len(problems), is_open(r), is_open(w)), ([r], 1, True, False), problems)
+            self.assertIn(f"descriptor {r}'s close was refused (PermissionError(1, ", problems[0])
+            self.assertEqual((close_owned(owned, refused_once), owned, is_open(r), calls), ([], [], False, [r, w, r]))
+        finally:
+            self.assertEqual(close_all(owned), [])
+        r, w = os.pipe()
+        calls.clear()
+        owned = [r]
+        problems = close_owned(owned, interrupted)
+        self.assertEqual((owned, calls, is_open(r)), ([], [r], False), "a close that answered EINTR was retried")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"descriptor {r} was closed, with an error (InterruptedError({errno.EINTR}, ", problems[0])
+        owned = [w]
+        problems = close_owned(owned, not_open)
+        self.assertEqual((owned, len(problems), is_open(w)), ([], 1, True), problems)
+        self.assertIn(f"descriptor {w} was not open (OSError({errno.EBADF}, ", problems[0])
+        self.assertEqual(close_all([w]), [])
+        r, w = os.pipe()
+        try:
+            owned = [Refusing(r)]
+            problems = close_owned(owned)
+            self.assertEqual((owned, len(problems), is_open(r)), ([r], 1, True), problems)
+            self.assertIn(f"descriptor {r}'s close was refused (PermissionError(1, ", problems[0])
+            problems = close_all(owned, refused)  # refused twice: kept for the run's teardown
+            self.assertEqual((owned, UNCLOSED, len(problems), is_open(r)), ([], [*before, r], 2, True), problems)
+        finally:
+            if r in UNCLOSED:
+                UNCLOSED.remove(r)
+            self.assertEqual(close_all([r]), [])
+        with open(w, "wb", buffering=0) as f:  # a file object closed already, by its own close
+            pass
+        owned = [f]
+        self.assertEqual((close_owned(owned), owned), ([], []))
+        r, w = os.pipe()
+        try:
+            proc = types.SimpleNamespace(stdout=Refusing(r), stderr=None)
+            problems = close_pipes(proc)  # refused once, then closed by close_all's retry: named all the same
+            self.assertEqual((len(problems), is_open(r), UNCLOSED), (1, False, before), problems)
+            self.assertIn(f"descriptor {r}'s close was refused (PermissionError(1, ", problems[0])
+        finally:
+            self.assertEqual(close_all([w]), [])
 
     def test_the_group_flag_is_the_kernels_value(self):
         """Production's PIDFD_SIGNAL_PROCESS_GROUP is the kernel's (include/uapi/linux/pidfd.h: 1 << 2). The tests that
@@ -6013,18 +6184,26 @@ class GroupIdReuse(unittest.TestCase):
         started, torn = [], []
         # observed by a record, not by self.fail, which main's catch-all would record and return (H4)
         ns["teardown"] = lambda *args, **kwargs: torn.append(args) or {}
-        ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                         set_blocking=os.set_blocking)
         read_end, write_end = os.pipe()
-        os.close(read_end)  # its write refused: EPIPE (Python ignores SIGPIPE)
+        theirs = [write_end]  # main's report descriptor: the test's to close until main's own close of it takes effect
+
+        def close(fd, theirs=theirs):  # main's close, through close_owned: one that took effect is no longer the test's
+            closing = [fd]
+            failed = close_owned(closing)
+            if not closing and fd in theirs:
+                theirs.remove(fd)
+            if failed:
+                raise OSError(errno.EIO, "; ".join(failed))
+        ns["os"] = types.SimpleNamespace(write=os.write, close=close, strerror=os.strerror, WNOHANG=os.WNOHANG,
+                                         set_blocking=os.set_blocking)
+        self.assertEqual(close_all([read_end]), [])  # its write refused: EPIPE (Python ignores SIGPIPE)
         try:
             report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0),
                                 popen=lambda argv: started.append(argv))
-        finally:
-            try:
-                os.close(write_end)  # main closes its report descriptor: this is for a main that did not get there
-            except OSError:
-                pass
+        finally:  # a report descriptor main did not get to close, closed here (close_all: GPT's seventy-seventh review,
+            # F2; a close of a number main had closed already could have closed another's)
+            unclosed = close_all(theirs)
+        self.assertEqual(unclosed, [], "main's report descriptor could not be closed")
         self.assertEqual((started, torn), ([], []), "the case started, or a teardown ran, though the first record was "
                                                     "refused")
         self.assertIn("BrokenPipeError", report["error"] or "")
@@ -6085,6 +6264,9 @@ class GroupIdReuse(unittest.TestCase):
         class Pipe:
             def __init__(self):
                 self.closed = False
+
+            def fileno(self):  # close_owned takes it before the close, which here never fails: no real descriptor
+                return -1
 
             def close(self):
                 self.closed = True
@@ -6353,10 +6535,7 @@ class GroupIdReuse(unittest.TestCase):
             finally:  # each step on its own, each failure collected (the audit of GPT's seventy-sixth review, F1; its
                 # seventy-seventh: a refused restore of the first handler skipped the second)
                 unrestored = restore_handlers(saved)  # the reaper ignores both once its wait ends; not this runner
-                try:
-                    os.close(read_end)
-                except OSError as e:
-                    unrestored.append(f"its read end: {e!r}")
+                unrestored += [f"its read end: {problem}" for problem in close_all([read_end])]
             self.assertEqual(unrestored, [], "this runner's handlers or descriptor were not restored")
             self.assertEqual((case.killed, len(torn), report["error"], report["cleanup_errors"], report["no_children"]),
                              (killed, 1, error, cleanup, True), (ends, refuse, report))
@@ -7121,26 +7300,31 @@ class GroupIdReuse(unittest.TestCase):
         of this runner's is closed. The report is read by b3_reaper_report."""
         report_r, report_w = os.pipe()
         reaper = None
+        unclosed: list[str] = []
         try:
             try:
                 reaper = popen([sys.executable, "-I", "-c", source, str(report_w), str(limit), *case],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,), env=env)
             finally:
-                os.close(report_w)
+                unclosed += close_all([report_w])
             out, err, hung, held, unended = end_bounded(
                 reaper, limit + 30, after_kill, "B3's reaper",
                 "case()'s pipes were still held once B3's reaper ended: something the case left runs on")
             raw = self.b3_drain(report_r)
             text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
-            return self.b3_reaper_report(raw, reaper.returncode, hung, held, unended), text(out) + text(err)
+            report = self.b3_reaper_report(raw, reaper.returncode, hung, held, unended)
+            output = text(out) + text(err)
         finally:  # each close on its own, so that one refused leaves no other open (the class audit of GPT's
-            # fifty-second review, F2); the reaper's pipes by close_pipes, which never waits
-            try:
-                os.close(report_r)
-            except OSError:
-                pass
+            # fifty-second review, F2), each by close_all, its failure collected; the reaper's pipes by close_pipes,
+            # which never waits
+            unclosed += close_all([report_r])
             if reaper is not None:
-                close_pipes(reaper)
+                unclosed += close_pipes(reaper)
+        if unclosed:  # a descriptor of the runner's not shown closed: B3's teardown is not shown complete (GPT's
+            # seventy-seventh review, F2: each close's failure was ignored)
+            report["unresolved"] = "; ".join([*filter(None, [report.get("unresolved")]),
+                                              f"B3's runner's descriptors: {'; '.join(unclosed)}"])
+        return report, output
 
     @staticmethod
     def b3_drain(fd: int, cap: int = 1 << 20) -> bytes:
@@ -8505,6 +8689,7 @@ class GroupIdReuse(unittest.TestCase):
                         count.append(fd)
                         raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable (a stand-in)")
                     return real_flock(fd, operation)
+                unclosed: list[str] = []
                 with mock.patch.object(fcntl, "flock", swept_first):
                     try:
                         files, fd = claim_hook(str(claims))
@@ -8512,9 +8697,9 @@ class GroupIdReuse(unittest.TestCase):
                         said = type(e).__name__
                     else:
                         said = "claimed"
-                        os.close(fd)
+                        unclosed = close_all([fd])
                         Path(files["lock"]).unlink()
-                self.assertEqual((said, len(count), os.listdir(claims)), (outcome, taken, []))
+                self.assertEqual((said, len(count), os.listdir(claims), unclosed), (outcome, taken, [], []))
         # and the run's own teardown (tearDownModule), which every hook goes through before the run's result is final:
         # a hook it cannot remove (its .pth a directory here, which unlink refuses, EISDIR) fails it, naming what is
         # left, with the lock's descriptor closed; every hook is tried. This runner's own hooks are not touched
@@ -8796,6 +8981,54 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual((len(result.failures), len(result.errors), len(result.skipped)),
                                      (1, 0, 0) if expected == "fail" else (0, 0, 1), namespace_row)
                     self.assertIn("in a PID namespace of its own", namespace_row[0][0], namespace_row)
+
+    @unittest.skipIf(WINDOWS, "communicate reads its pipes in threads of its own on Windows")
+    def test_run_bounded_names_a_pipe_whose_close_was_refused(self):
+        """GPT's seventy-seventh review, F2: close_pipes ignored every close's error, so run_bounded's caller never saw
+        a pipe left open. Here run_bounded's child, past its timeout, has its stdout's close refused before close(2)
+        runs (a file object that then forgets its descriptor, as FileIO does), on a pipe of the test's own: run_bounded
+        must fail naming that refusal, with the descriptor closed by close_all's retry, nothing kept for the run's
+        teardown, and the child killed and reaped."""
+        from unittest import mock
+        real_popen, children, ours = subprocess.Popen, [], []
+
+        class Refusing:  # the child's stdout as run_bounded reads it: a pipe of the test's, whose close is refused
+            def __init__(self, fd: int) -> None:
+                self.fd, self.closed = fd, False
+
+            def fileno(self) -> int:
+                return self.fd
+
+            def close(self) -> None:
+                self.closed = True
+                raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            children.append(proc)
+            self.assertEqual(close_all([proc.stdout]), [])  # its own stdout pipe, never read: it writes nothing
+            r, w = os.pipe()
+            ours.extend((r, w))  # the write end held: no end of file before the timeout
+            proc.stdout = Refusing(r)
+            return proc
+        before = list(UNCLOSED)
+        try:
+            with mock.patch.object(subprocess, "Popen", popen), self.assertRaises(AssertionError) as said:
+                run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1.0, after_kill=10.0)
+            try:
+                os.fstat(ours[0])
+                closed = False
+            except OSError as e:
+                closed = e.errno == errno.EBADF
+            text = str(said.exception)
+            self.assertIn("did not end within 1.0 s (killed)", text)
+            self.assertIn(f"'s pipe: descriptor {ours[0]}'s close was refused (PermissionError(1, ", text)
+            self.assertEqual((closed, UNCLOSED, [c.returncode for c in children]),
+                             (True, before, [-int(signal.SIGKILL)]), text)
+        finally:  # each step on its own: the test's child ended (end_child), the write end closed
+            ended = [problem for child in children for problem in end_child(child)[1]]
+            ended += close_all(ours[1:])
+        self.assertEqual(ended, [], "the test's child or pipe was not ended as it must be")
 
     @unittest.skipUnless(LINUX, "this test's stand-ins for a held pipe and a refused wait are tried on Linux")
     def test_run_bounded_ends_within_its_bounds_whatever_its_child_does(self):
@@ -9362,6 +9595,7 @@ class GroupIdReuse(unittest.TestCase):
                    "print('ready', flush=True)\n"
                    "time.sleep(30)\n")
         probe = subprocess.Popen([sys.executable, "-c", ignores], stdout=subprocess.PIPE)
+        unclosed: list[str] = []
         try:
             self.assertEqual(ready_line(probe.stdout, 30, "the capability probe's child"), b"ready")
             try:
@@ -9380,10 +9614,10 @@ class GroupIdReuse(unittest.TestCase):
                                 raise
                             here[name] = errno.errorcode[e.errno]
                 finally:
-                    os.close(fd)
+                    unclosed = close_all([fd])  # each failure named (GPT's seventy-seventh review, F2)
         finally:  # this test's own child: killed, and reaped within a bound, each step on its own (end_child)
             _, ended = end_child(probe)
-        self.assertEqual(ended, [], "the capability probe's child was not ended as it must be")
+        self.assertEqual(ended + unclosed, [], "the capability probe's child or its pidfd was not ended as it must be")
         open_answers = ("import errno, os\n"
                         "def _open(pid, flags=0):\n"
                         "    raise OSError(errno.ERRNO, os.strerror(errno.ERRNO) + ' (a stand-in)')\n"
@@ -9636,7 +9870,7 @@ class GroupIdReuse(unittest.TestCase):
         """A namespace's Lifeline ended (its pid 1's pipe closed), and every process of it shown ended within 10 s."""
         left = lifeline.end(10)
         if left:
-            self.fail(f"{' and '.join(left)} outlived the namespace's lifeline by 10 s")
+            self.fail(f"the namespace's lifeline did not end as it must (by 10 s): {' and '.join(left)}")
 
     def b4_namespace_ends(self, prefix: tuple[str, ...], pidfd_open=None, read_stat=None,
                           seen: dict | None = None, lifeline: Lifeline | None = None) -> None:
@@ -9752,12 +9986,13 @@ class GroupIdReuse(unittest.TestCase):
                             self.fail(f"the child {pid} of {parent} could not be shown its child after its open: "
                                       f"{unknown}")
                         if after is not None and after[1:] == (parent, found[2]) and unreaped:
-                            cleanup.callback(os.close, fd)  # from here on the ExitStack closes it
+                            # from here on the ExitStack closes it (close_or_fail: GPT's seventy-seventh review, F2)
+                            cleanup.callback(close_or_fail, [fd], "a pidfd of the namespace's")
                             return fd
                     except BaseException:
-                        os.close(fd)
+                        close_or_fail([fd], "a pidfd of the namespace's")
                         raise
-                    os.close(fd)
+                    close_or_fail([fd], "a pidfd of the namespace's")
                 self.fail(f"no child of {parent} found")
 
             def hold(fd: int) -> None:
