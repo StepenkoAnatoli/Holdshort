@@ -1758,6 +1758,8 @@ def startup_sitecustomize(python: str, role: str) -> str | None:
 # a process of this interpreter started -E -s not recorded through the installed hook included, they fail, whatever
 # the flag (GPT's seventy-second review, F4). They never run another interpreter.
 RECORD_LOCK = re.compile(r"zzzz_holdshort_record_([0-9a-f]{16})\.lock")
+PART_NAME = ".holdshort_record_{token}.part"  # a claim's temporary lock file, until its rename (claim_hook)
+RECORD_PART = re.compile(r"\.holdshort_record_([0-9a-f]{16})\.part")
 # The .pth line, which site runs while it reads that directory: with this run's variable set, an audit hook and nothing
 # else (os and sys are site's own, loaded already: nothing is imported), which, at the first cpython.run_file and only
 # where HOLDSHORT_RECORD is set, runs RECORD_BOOT with the hook's file (HOOK) and the script's path (SCRIPT); once
@@ -1814,35 +1816,66 @@ def hook_files(site_dir: str, token: str) -> dict[str, str]:
     return {kind: os.path.join(site_dir, f"zzzz_holdshort_record_{token}.{kind}") for kind in ("lock", "pth", "hook")}
 
 
+class HookLeft(AssertionError):
+    """A claim of a recording hook's lock refused, whose rollback then failed (claim_hook): its temporary lock file,
+    PART, may be left, and is named here. Never an unmet prerequisite: a failure (recording_hook)."""
+
+    def __init__(self, message: str, part: str):
+        super().__init__(message)
+        self.part = part
+
+
 def claim_hook(site_dir: str) -> tuple[dict[str, str], int]:
     """A new recording hook's files in SITE_DIR (hook_files), claimed for this process: their lock made under a
-    temporary name, locked (flock, without waiting: it is new), and only then renamed into place, so that a sweep
-    (remove_left_hooks) never finds it unlocked while this process holds the descriptor returned, which it keeps open
-    until its hook is removed (remove_recording_hook). Neither the .pth nor the hook is written yet."""
+    temporary name (PART_NAME), locked (flock, without waiting: it is new), and only then renamed into place, so that a
+    sweep (remove_left_hooks) never finds it unlocked while this process holds the descriptor returned, which it keeps
+    open until its hook is removed (remove_recording_hook). Neither the .pth nor the hook is written yet. A refused
+    creation leaves nothing. A refused lock or rename is rolled back, each step on its own: the descriptor closed and the
+    temporary file removed; the refusal is then raised as it came (made(): HookUnavailable for EROFS, EACCES or EPERM).
+    A rollback that fails is HookLeft, naming the temporary file, never a refusal (GPT's seventy-fourth review, F1: it
+    was the refusal, so a run that left its temporary file skipped, and nothing named the file). A lock already taken,
+    or a rename that finds the temporary file gone, is a sweep of another run's that took the new file for a dead
+    claim's in the instant before it was locked: the claim starts again under a new name, three times at most."""
     import fcntl
     import secrets
-    token = secrets.token_hex(8)
-    files, part = hook_files(site_dir, token), os.path.join(site_dir, f".holdshort_record_{token}.part")
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.rename(part, files["lock"])
-    except BaseException:
-        os.close(fd)
-        Path(part).unlink(missing_ok=True)
-        raise
-    return files, fd
+    for attempt in range(3):
+        token = secrets.token_hex(8)
+        files, part = hook_files(site_dir, token), os.path.join(site_dir, PART_NAME.format(token=token))
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.rename(part, files["lock"])
+        except BaseException as refused:
+            left = []
+            try:  # each step of the rollback on its own: the descriptor closed whatever the removal does
+                os.close(fd)
+            except OSError as e:
+                left.append(f"its descriptor: {e!r}")
+            try:
+                Path(part).unlink(missing_ok=True)
+            except OSError as e:
+                left.append(f"{part}: {e!r}")
+            if left:
+                raise HookLeft(f"the claim of {part} was refused ({refused!r}), and its rollback failed: {left}",
+                               part) from refused
+            if attempt == 2 or not isinstance(refused, (BlockingIOError, FileNotFoundError)):
+                raise
+            continue
+        return files, fd
+    raise AssertionError("claim_hook: three attempts, none returned or raised")
 
 
 def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
     """The files of each recording hook in SITE_DIR whose owner has ended, removed: those whose lock this process can
     take at once (flock, without waiting), which only the owner's end releases; one whose lock is held is left, wherever
-    its owner runs. Returns (the locks removed, {lock: why} for those not removed). Nothing is signalled, and no pid is
-    read."""
+    its owner runs. So is a claim's temporary lock file (PART_NAME), by the same rule: one this process can lock is a
+    dead claim's, and is removed; one held is a claim under way, and is left (GPT's seventy-fourth review, F1: a claim
+    killed or failed before its rename left it, and nothing removed it). Returns (the locks and temporary files
+    removed, {name: why} for those not removed). Nothing is signalled, and no pid is read."""
     import fcntl
     removed, failed = [], {}
     for name in sorted(os.listdir(site_dir)):
-        named = RECORD_LOCK.fullmatch(name)
+        named = RECORD_LOCK.fullmatch(name) or RECORD_PART.fullmatch(name)
         if not named:
             continue
         try:
@@ -1860,10 +1893,14 @@ def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
             except OSError as e:
                 failed[name] = repr(e)
                 continue
-            files = hook_files(site_dir, named[1])
+            if RECORD_LOCK.fullmatch(name):
+                files = hook_files(site_dir, named[1])
+                paths = [files["pth"], files["hook"], files["lock"]]  # the lock last, still held
+            else:  # a dead claim's temporary lock file
+                paths = [os.path.join(site_dir, name)]
             try:
-                for kind in ("pth", "hook", "lock"):  # the lock last, still held
-                    Path(files[kind]).unlink(missing_ok=True)
+                for path in paths:
+                    Path(path).unlink(missing_ok=True)
                 removed.append(name)
             except OSError as e:
                 failed[name] = repr(e)
@@ -1872,7 +1909,9 @@ def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
     return removed, failed
 
 
-HOOK_FILES = ("pth", "hook", "lock_path")  # what a hook names until it is removed (remove_recording_hook), in order
+# what a hook names until it is removed (remove_recording_hook), in order: a claim's temporary lock file left by a
+# failed rollback (claim_hook), its .pth, its hook file, its lock
+HOOK_FILES = ("part", "pth", "hook", "lock_path")
 
 
 def remove_recording_hook(hook: dict) -> None:
@@ -1963,7 +2002,11 @@ def install_recording_hook(python: str, hook: dict) -> None:
     _, failed = remove_left_hooks(site_dir)
     if failed:
         sys.stderr.write(f"recording hooks left in {site_dir} that could not be removed: {failed}\n")
-    files, hook["lock"] = made(f"its lock in {site_dir}", lambda: claim_hook(site_dir))
+    try:
+        files, hook["lock"] = made(f"its lock in {site_dir}", lambda: claim_hook(site_dir))
+    except HookLeft as left:  # its temporary lock file named, for the removal and the run's teardown (tearDownModule)
+        hook["part"] = left.part
+        raise
     hook.update(lock_path=files["lock"], hook=files["hook"])
     made(f"its hook {files['hook']}", lambda: Path(files["hook"]).write_text(RECORD_HOOK))
     variable = f"HOLDSHORT_RECORD_HOOK_{RECORD_LOCK.fullmatch(os.path.basename(files['lock']))[1]}"
@@ -8118,10 +8161,95 @@ class GroupIdReuse(unittest.TestCase):
                         "left": [os.path.exists(files[k]) for k in ("pth", "hook", "lock")]}
                 self.assertEqual(seen, {"failed": 1, "skipped": 0, "errors": 0, "said why": True,
                                         "descriptor still open": False, "descriptor kept": False,
-                                        "still named": {"pth": None, "hook": files["hook"], "lock_path": files["lock"]},
+                                        "still named": {"part": None, "pth": None, "hook": files["hook"],
+                                                        "lock_path": files["lock"]},
                                         "left": [False, True, True]}, (hook, result.failures, result.skipped))
                 remove_recording_hook(hook)  # what it names, removed now that removing works
                 self.assertEqual([n for n in os.listdir(site_dir) if n.startswith("zzzz_holdshort_record_")], [])
+        # GPT's seventy-fourth review, F1: a claim refused at its rename (EPERM), whose rollback is refused too (the
+        # temporary lock file's removal, EROFS), fails in both modes: its descriptor closed, the temporary file named
+        # (for the removal and the run's teardown) and left. A claim refused at its rename whose rollback works is the
+        # unmet prerequisite: a skip, or a failure with the flag; its descriptor closed, nothing named or left
+        import contextlib
+        real_rename, real_os_open = os.rename, os.open
+
+        def refused_rename(src, dst, *args, **kwargs):
+            if str(src).endswith(".part"):
+                raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def refused_part_unlink(path, missing_ok=False):
+            if str(path).endswith(".part"):
+                raise OSError(errno.EROFS, "Read-only file system (a stand-in)")
+            return real_unlink(path, missing_ok=missing_ok)
+        for row, unlink in (("its rename refused, then its temporary file's removal", refused_part_unlink),
+                            ("its rename refused, its temporary file removed", None)):
+            for strict in (False, True):
+                with self.subTest(row=row, strict=strict):
+                    RECORDINGS.pop(python, None)
+                    opened: list = []
+
+                    def recording_open(path, flags, *args, opened=opened, **kwargs):
+                        fd = real_os_open(path, flags, *args, **kwargs)
+                        if str(path).endswith(".part"):
+                            opened.append((str(path), fd))
+                        return fd
+                    env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_SECCOMP"}
+                    if strict:
+                        env["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
+                    result = unittest.TestResult()
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(mock.patch.object(os, "rename", refused_rename))
+                        stack.enter_context(mock.patch.object(os, "open", recording_open))
+                        if unlink is not None:
+                            stack.enter_context(mock.patch.object(Path, "unlink", unlink))
+                        stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+                        Records().run(result)
+                    hook = RECORDINGS.pop(python, {})
+                    self.assertEqual(len(opened), 1, opened)
+                    (part, fd), = opened
+                    try:
+                        held = os.readlink(f"/proc/self/fd/{fd}")
+                    except OSError:  # closed
+                        held = None
+                    texts = [text for _, text in (*result.failures, *result.skipped)]
+                    seen = {"failed": len(result.failures), "skipped": len(result.skipped), "errors": len(result.errors),
+                            "descriptor still open": held == part, "named": hook.get("part"), "left": os.path.exists(part),
+                            "said why": any(("its rollback failed" if unlink else "cannot be made") in t for t in texts)}
+                    if unlink is not None:
+                        wanted = {"failed": 1, "skipped": 0, "named": part, "left": True}
+                    else:
+                        wanted = {"failed": int(strict), "skipped": int(not strict), "named": None, "left": False}
+                    self.assertEqual(seen, {**wanted, "errors": 0, "descriptor still open": False, "said why": True},
+                                     (hook, result.failures, result.skipped, result.errors))
+                    remove_recording_hook(hook)  # what it names, removed now that removing works
+                    self.assertEqual([n for n in os.listdir(site_dir) if "holdshort_record_" in n], [])
+        # and a sweep of another run's that locked the new temporary file first (remove_left_hooks took it for a dead
+        # claim's): the claim starts again under a new name, the first temporary file gone; taken three times, the
+        # claim fails with that answer (BlockingIOError: no refusal, so "failed")
+        import fcntl
+        real_flock = fcntl.flock
+        for taken, outcome in ((1, "claimed"), (3, "BlockingIOError")):
+            with self.subTest(row=f"its temporary file locked first by a sweep, {taken} time(s)"):
+                claims = self.dir / f"claims-{taken}"
+                claims.mkdir()
+                count: list = []
+
+                def swept_first(fd, operation, count=count, taken=taken):
+                    if len(count) < taken:
+                        count.append(fd)
+                        raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable (a stand-in)")
+                    return real_flock(fd, operation)
+                with mock.patch.object(fcntl, "flock", swept_first):
+                    try:
+                        files, fd = claim_hook(str(claims))
+                    except BlockingIOError as e:
+                        said = type(e).__name__
+                    else:
+                        said = "claimed"
+                        os.close(fd)
+                        Path(files["lock"]).unlink()
+                self.assertEqual((said, len(count), os.listdir(claims)), (outcome, taken, []))
         # and the run's own teardown (tearDownModule), which every hook goes through before the run's result is final:
         # a hook it cannot remove (its .pth a directory here, which unlink refuses, EISDIR) fails it, naming what is
         # left, with the lock's descriptor closed; every hook is tried. This runner's own hooks are not touched
@@ -8158,22 +8286,29 @@ class GroupIdReuse(unittest.TestCase):
         runner, another, sweeps it: as it is, with the owner hidden from its PID view (a stand-in: its own_start, by
         which a sweep read a pid, answers that no such process runs), and from a PID namespace of its own (unshare, where
         one can be made). The owner's files must all be left. Once the owner has ended (killed: this test's own unreaped
-        child), a sweep removes them all, and only them: another .pth, a .pth without a lock, and a lock's temporary
-        name (a claim not yet in place) are left."""
+        child), a sweep removes them all, and only them: another .pth and a .pth without a lock are left. A claim's
+        temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds (a dead claim's)
+        is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep while the owner
+        runs, and removed once it has ended."""
         import shutil as _shutil
         site_dir = self.dir / "shared-site-packages"
         site_dir.mkdir()
-        others = ("zzzz_another.pth", "zzzz_holdshort_record_123_456_00.pth", f".holdshort_record_{'1' * 16}.part")
-        for name in others:
+        others = ("zzzz_another.pth", "zzzz_holdshort_record_123_456_00.pth")
+        dead_claim = PART_NAME.format(token="1" * 16)
+        for name in (*others, dead_claim):
             (site_dir / name).write_text("")
         load = ("import importlib.util, json, sys\n"
                 "sys.path.insert(0, sys.argv[1])\n"
                 "spec = importlib.util.spec_from_file_location('holdshort_hooks', sys.argv[2])\n"
                 "m = importlib.util.module_from_spec(spec)\n"
                 "spec.loader.exec_module(m)\n")
-        owner_code = load + ("files, fd = m.claim_hook(sys.argv[3])\n"
+        owner_code = load + ("import fcntl, os\n"
+                             "files, fd = m.claim_hook(sys.argv[3])\n"
                              "for kind in ('pth', 'hook'):\n"
                              "    open(files[kind], 'x').close()\n"
+                             "files['part'] = os.path.join(sys.argv[3], m.PART_NAME.format(token='2' * 16))\n"
+                             "held = os.open(files['part'], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)\n"
+                             "fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a claim of its own under way\n"
                              "print(json.dumps(files), flush=True)\n"
                              "sys.stdin.read()\n")
         sweeper = load + ("if sys.argv[4] == 'hidden':\n"
@@ -8184,7 +8319,7 @@ class GroupIdReuse(unittest.TestCase):
                                  stdout=subprocess.PIPE)
         try:  # its first line read with a deadline (GPT's seventy-third review, F3: a readline with no bound)
             files = json.loads(ready_line(owner.stdout, LOCK_OWNER_READY, "the hook's owner"))
-            self.assertEqual(sorted(files), ["hook", "lock", "pth"], files)
+            self.assertEqual(sorted(files), ["hook", "lock", "part", "pth"], files)
 
             def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
                 done = subprocess.run([*prefix, sys.executable, "-c", sweeper, *args, how], capture_output=True,
@@ -8202,7 +8337,8 @@ class GroupIdReuse(unittest.TestCase):
                         # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third
                         # review, F4: any exit but 0 of `unshare ... true` skipped this row)
                         self.need_namespace(prefix, self.no_pid_namespace)
-                    self.assertEqual(sweep(how, prefix), ([], {}), how)
+                    # the dead claim's temporary file removed by the first sweep (the first row), nothing else
+                    self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
                     self.assertTrue(all(os.path.exists(f) for f in files.values()),
                                     f"a live owner's hook was removed by a sweep {how}: {os.listdir(site_dir)}")
             if not _shutil.which("unshare"):
@@ -8221,7 +8357,7 @@ class GroupIdReuse(unittest.TestCase):
                         pass
         with self.subTest(sweeper="once the owner has ended"):
             removed, failed = sweep("as it is")
-            self.assertEqual((removed, failed), ([os.path.basename(files["lock"])], {}))
+            self.assertEqual((removed, failed), ([os.path.basename(files["part"]), os.path.basename(files["lock"])], {}))
             self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), "a sweep removed what it did not own")
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
