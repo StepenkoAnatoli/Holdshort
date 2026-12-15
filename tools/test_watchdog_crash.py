@@ -1605,8 +1605,12 @@ def record_pidfd_calls(log=None):
 # file and runs it (RECORD_BOOT), and only then is anything else imported (GPT's seventy-second review, F2: the hook ran
 # sitecustomize itself from its .pth, before any later site directory had been read, and a later startup hook could
 # replace its wrappers; its seventy-third, F1: this file, json and signal with it, was still run from the .pth, so a
-# later .pth or sitecustomize found modules loaded that an unrecorded startup had not). So the startup runs exactly as
-# an unrecorded one, in its own order, with the same modules. It takes that script's entry out of the variable, so
+# later .pth or sitecustomize found modules loaded that an unrecorded startup had not). So site reads the same
+# directories, runs the same .pth lines and imports the same sitecustomize (and usercustomize), in the same order,
+# with the same modules loaded at each later .pth and at the sitecustomize (what the startup test checks); the one
+# difference is the audit hook the .pth line adds, whose registration (sys.addaudithook raises an audit event of its
+# own) an audit hook added by an earlier .pth can see (GPT's seventy-fourth review, a note). It takes that script's
+# entry out of the variable, so
 # nothing this process starts inherits it, and records into the entry's files, each a JSON line at a time:
 # - "calls": first {"api", "argv", "pid", "sitecustomize"} (whether this Python has the two pidfd calls; this process's
 #   command line, from /proc/self/cmdline; its pid; the sitecustomize its Python ran, as a real path, or None), then
