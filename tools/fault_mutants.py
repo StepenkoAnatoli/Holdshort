@@ -4509,6 +4509,10 @@ def _audit_record(rec: dict):
 
 
 def _audit_hook(event, args):
+    if event == "holdshort.challenge":  # audit_install's: the hook answers only once it is in place (F3)
+        if _AUDIT and args and args[0] == _AUDIT.get("challenge"):
+            _AUDIT["answered"] = args[0]
+        return
     if event in AUDIT_IGNORED or not _AUDIT:
         return
     me = threading.get_ident()
@@ -4961,6 +4965,10 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     for (module, name), k in OPS_CALLS.items():  # their completion (GPT on 7cc1cbf, F1)
         setattr(module, name, _audit_op(getattr(module, name), k))
     sys.addaudithook(_audit_hook)
+    _AUDIT["challenge"] = os.urandom(8).hex()  # sys.addaudithook can return without adding the hook (an existing
+    sys.audit("holdshort.challenge", _AUDIT["challenge"])  # hook raising RuntimeError on its event): no answer from
+    if _AUDIT.get("answered") != _AUDIT["challenge"]:  # the hook in place, no handshake, no start (GPT on 7cc1cbf, F3)
+        raise RuntimeError("the audit hook did not answer its challenge: it is not in place")
     if child:
         _audit_record({"event": "handshake", "parent": parent, "spawn": launch if child else None,
                        "ppid": os.getppid(), "hooked": True, "argv": list(getattr(sys, "orig_argv", [])),

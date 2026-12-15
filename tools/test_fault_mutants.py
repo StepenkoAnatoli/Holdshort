@@ -6953,6 +6953,40 @@ class Matcher(unittest.TestCase):
             sys.modules.pop("he_vocabulary", None)
         self.assertEqual(tool.KEEPER_CLEANUPS, (he.VERIFIED, he.NOT_VERIFIED, he.FAILED, he.NONE_LEFT))
 
+    def test_r43_f3_a_hook_not_put_in_place_fails_the_childs_startup(self):
+        """GPT on 7cc1cbf, F3: an audit hook already in place that raises RuntimeError on sys.addaudithook makes
+        CPython's sys.addaudithook return normally without adding the hook. The old startup then recorded its
+        handshake (hooked) and the child's code ran unobserved: it wrote a marker and was killed by a signal, and a
+        handshake with no main code and a signal's end closed as no code run. Now the installed hook must answer a
+        challenge (a nonce, raised as an audit event) before the handshake is written or startup returns: unanswered,
+        the child exits HOOK_FAILED and none of its code runs. Control: with no such hook, the child runs."""
+        import signal
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td) / "site"
+            site.mkdir()
+            inject = textwrap.dedent("""
+                import sys as _s
+                def _refuse(event, args):
+                    if event == "sys.addaudithook":
+                        raise RuntimeError("no more hooks")
+                _s.addaudithook(_refuse)
+                """)
+            marker = Path(td) / "ran.txt"
+            code = (f"open({str(marker)!r}, 'w').write('ran'); import os, signal; "
+                    "os.kill(os.getpid(), signal.SIGKILL)")
+            env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
+            env.update(HOLDSHORT_ACT_TRACE=td, PYTHONPATH=str(site), HOLDSHORT_ACT_ROOT=str(TOOLS.parent),
+                       HOLDSHORT_ACT_FILES="")
+            for prelude, expected in ((inject, (97, False)), ("", (-signal.SIGKILL, True))):
+                marker.unlink(missing_ok=True)
+                (site / "sitecustomize.py").write_text(prelude + tool.SITECUSTOMIZE, encoding="utf-8")
+                child = subprocess.run([sys.executable, "-c", code], env=env, timeout=120, capture_output=True)
+                self.assertEqual((child.returncode, marker.exists()), expected, child.stderr[-400:])
+            shakes = [line for f in Path(td).glob("audit-*.jsonl") for line in f.read_text().splitlines()
+                      if '"handshake"' in line]
+            self.assertEqual(len(shakes), 1, shakes)  # the control's alone: no handshake without an answer
+
     def test_r42_f2_a_childs_whole_startup_is_guarded_and_its_end_must_show_no_code_ran(self):
         """GPT on ea76fca, F2: os.close after the starting record raises (a real child, its descriptor closed
         first): site would swallow it and run the child's code unhooked; the whole startup is guarded, so it exits
