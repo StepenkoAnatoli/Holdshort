@@ -138,15 +138,18 @@ const PROJECT_STOP_USAGE = '--project-stop \'{"redSuite":false,"gateOff":false,"
 // the times isoOf writes in the four-digit form isoMs reads back: from year 0000 to 9999 in UTC
 const FIRST_ISO_MS = Date.parse('0000-01-01T00:00:00Z');
 const LAST_ISO_MS = Date.parse('9999-12-31T23:59:59.999Z');
-const ISO_TIME = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC';
+const ISO_TIME = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond';
 // a time is read only inside that range (GPT review of #193, round 45: R45-5): an offset moves a four-digit-year time
 // past it in UTC ("9999-12-31T23:00:00-02:00" is 10000-01-01T01:00:00Z), where isoOf writes "+010000-..." or
 // "-000001-...", which isoMs does not read back, so a deadline decide capped from such a now was refused by its own
 // ledger check. Inside the range, every time written from one read is one isoMs reads.
 // And its date is a calendar day (GPT review of #193, round 46: R46-1): Date.parse rolls an impossible day over
-// ("2026-11-31T12:00:00Z" is 2026-12-01T12:00:00Z), so a time on a day that does not exist was read as another one
+// ("2026-11-31T12:00:00Z" is 2026-12-01T12:00:00Z), so a time on a day that does not exist was read as another one.
+// And no digit past the millisecond is other than 0 (GPT review of #193, round 47: R47-2): Date.parse drops those digits,
+// so ".0001Z" and ".0009Z", two instants, were read as one, and "9999-12-31T23:59:59.9999Z", after the last time read,
+// passed the range check
 function isoMs(v) {
-  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return null;
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3}0*)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return null;
   const [y, m, d] = [v.slice(0, 4), v.slice(5, 7), v.slice(8, 10)].map(Number);
   const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
   if (m < 1 || m > 12 || d < 1 || d > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]) return null;

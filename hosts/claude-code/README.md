@@ -112,7 +112,10 @@ Every time the adapter reads (`now`, `deadline`, `--now`, a reading's `resets-at
 write back in the same four-digit form; an offset can move a four-digit year outside them
 (`9999-12-31T23:00:00-02:00` is 10000-01-01T01:00:00Z), and such a time is refused (exit 2, or exit 4 in a trace
 file), so a deadline capped from `now` is always one the ledger can hold. Its date is a calendar day:
-`2026-11-31T12:00:00Z` is refused, not read as 2026-12-01 as JavaScript's `Date.parse` reads it.
+`2026-11-31T12:00:00Z` is refused, not read as 2026-12-01 as JavaScript's `Date.parse` reads it. It is read to the
+millisecond, so a digit past the millisecond must be 0 (`.100000` is read, `.0001` is refused): `Date.parse` drops those
+digits, which made two instants one, and `9999-12-31T23:59:59.9999Z` a time inside the range. A `resetsAt` in epoch
+seconds is the exception: it is read at the millisecond `usage` writes it with, the fraction of one dropped.
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,

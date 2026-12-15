@@ -6136,7 +6136,7 @@ test('SW-5: a window\'s ratified-at marks the last ratified coefficient; rate co
   const bad = policyWithUsage((u) => { u.windows.five_hour['ratified-at'] = 'yesterday'; });
   const r = cli(['rate', '--trace', trace, '--policy', bad, '--now', at(600)]);
   assert.equal(r.code, 2, r.stdout);
-  assert.match(r.stderr, /usage-windows\.windows\.five_hour\.ratified-at must be ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59\.999Z in UTC, when present/);
+  assert.match(r.stderr, /usage-windows\.windows\.five_hour\.ratified-at must be ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59\.999Z in UTC, with no nonzero digit past the millisecond, when present/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -11734,7 +11734,7 @@ test('GPT review of #193, round 45 (R45-4): a reading window\'s time is checked,
   }
   assert.deepEqual(read, [
     // recorded as given with R45-4 alone; since R45-5 the time is after the last one read (10000-01-01T00:59:59Z in UTC)
-    'ISO past 9999 in UTC: exit 2 route.mjs: invalid usage reading: five_hour resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC)',
+    'ISO past 9999 in UTC: exit 2 route.mjs: invalid usage reading: five_hour resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond)',
     'ISO more than a window out: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-19T19:00:00Z is more than one window length (18000 s) after the reading ts 2026-10-17T19:00:00Z',
     'ISO with an offset: recorded 2026-10-17T22:00:00+01:00; usage then exit 0',
     'epoch seconds beside an ISO: recorded 2026-10-17T22:00:00Z; usage then exit 0'
@@ -11768,7 +11768,7 @@ test('GPT review of #193, round 45 (R45-5): every time read is from 0000-01-01T0
     const r = cli(['usage', writeJson({ windows: { five_hour: { utilization: 0.2, resetsAt }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }), '--trace', t, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
     read.push(`resetsAt ${resetsAt}: exit ${r.code}${r.code ? ` ${r.stderr.split('\n')[0]}` : `; recorded ${JSON.parse(readFileSync(join(t, 'usage.jsonl'), 'utf8')).windows.five_hour['resets-at']}`}`);
   }
-  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC';
+  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond';
   assert.deepEqual(read, [
     `now and deadline past 9999 in UTC: exit 2 invalid request: deadline must be ${RANGE}`,
     `now before 0000 in UTC: exit 2 invalid request: now must be ${RANGE}`,
@@ -11819,8 +11819,8 @@ test('GPT review of #193, round 46 (R46-1): a qualification date or a request ti
       read.push(`${label}: exit ${e.code} ${e.message}`);
     }
   }
-  const DAY = 'a calendar day (YYYY-MM-DD) or ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, or null (unqualified)';
-  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC';
+  const DAY = 'a calendar day (YYYY-MM-DD) or ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond, or null (unqualified)';
+  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond';
   assert.deepEqual(read, [
     `expires month 13: invalid policy: profile cc-opus-high expires must be ${DAY}; got "2026-13-01"`,
     `expires 30 February: invalid policy: profile cc-opus-high expires must be ${DAY}; got "2027-02-30"`,
@@ -12027,5 +12027,44 @@ test('GPT review of #193, round 47 (R47-1): the deadline cap is never later than
     'hours 8.333333333333333e-7: delegate, deadline 2026-10-17T19:00:00.002Z (capped)',
     'hours 0.3: delegate, deadline 2026-10-17T19:18:00Z (capped)',
     `hours 1e+300: delegate, deadline ${DEADLINE}`
+  ]);
+});
+
+// a time was read with any number of fraction digits, and Date.parse drops every digit past the millisecond, so
+// "...T23:00:00.0001Z" and "...T23:00:00.0009Z", two instants, were read as one (a reset compared at the precision written
+// was not), and "9999-12-31T23:59:59.9999Z", after the last time read, passed the range check. A digit past the
+// millisecond must be 0 (trailing zeros, as Python writes ".100000", still read)
+test('GPT review of #193, round 47 (R47-2): a time with a nonzero digit past the millisecond is refused, never read as another', () => {
+  const read = [];
+  for (const [label, now, deadline] of [
+    ['now .0001', '2026-10-17T19:00:00.0001Z', DEADLINE],
+    ['deadline .9999 in 9999', '9999-12-31T20:00:00Z', '9999-12-31T23:59:59.9999Z'],
+    ['now .100000', '2026-10-17T19:00:00.100000Z', DEADLINE]
+  ]) {
+    try {
+      const d = run(req({ taskId: 'r472', now, deadline }), { traceDir: tmp(), policyPath: POLICY_PATH }).decision;
+      read.push(`${label}: decided, deadline ${d.deadline}${d['deadline-capped'] ? ' (capped)' : ''}`);
+    } catch (e) {
+      read.push(`${label}: exit ${e.code} ${e.message}`);
+    }
+  }
+  const t = tmp();
+  for (const [now, at] of [[NOW, '2026-10-17T23:00:00.0009Z'], ['2026-10-17T19:01:00Z', '2026-10-17T23:00:00.000Z']]) {
+    const r = cli(['usage', writeJson({ windows: { five_hour: { utilization: 0.2, 'resets-at': at }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }), '--trace', t, '--now', now, '--policy', USAGE_POLICY_PATH]);
+    read.push(`usage resets-at ${at}: exit ${r.code}${r.code ? ` ${r.stderr.split('\n')[0]}` : ''}`);
+  }
+  // a usage.jsonl edited to hold such a time is refused where it is read
+  const file = join(t, 'usage.jsonl');
+  writeFileSync(file, readFileSync(file, 'utf8').replace('2026-10-17T23:00:00.000Z', '2026-10-17T23:00:00.0001Z'));
+  const again = cli(['usage', '--trace', t, '--now', '2026-10-17T19:01:00Z', '--policy', USAGE_POLICY_PATH]);
+  read.push(`usage.jsonl resets-at .0001: exit ${again.code} ${(again.stderr || again.stdout).split('\n')[0].replace(t, '<trace>')}`);
+  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond';
+  assert.deepEqual(read, [
+    `now .0001: exit 2 invalid request: now must be ${RANGE}`,
+    `deadline .9999 in 9999: exit 2 invalid request: deadline must be ${RANGE}`,
+    `now .100000: decided, deadline ${DEADLINE}`,
+    `usage resets-at 2026-10-17T23:00:00.0009Z: exit 2 route.mjs: invalid usage reading: five_hour resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${RANGE})`,
+    'usage resets-at 2026-10-17T23:00:00.000Z: exit 0',
+    'usage.jsonl resets-at .0001: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (<trace>/usage.jsonl)'
   ]);
 });
