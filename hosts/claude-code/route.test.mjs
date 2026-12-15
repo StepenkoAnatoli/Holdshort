@@ -8255,13 +8255,14 @@ test('E1: an unresolvable reference is an invalid policy (exit 2, naming the pro
   cannot('cc-opus-high', 'outcome: ref-y fix@T2 accepted 2026-10-18 (trace/outcomes/ref-y-3.json)', `${esc('trace/outcomes/ref-y-3.json is not an Outcome (invalid Outcome (spec-v2 §10.3): ')}.+\\)`);
   writeFileSync(join(REF_TRACE, 'outcomes', 'ref-z-3.json'), '{ not json');
   cannot('cc-opus-high', 'outcome: ref-z fix@T2 accepted 2026-10-18 (trace/outcomes/ref-z-3.json)', esc('trace/outcomes/ref-z-3.json is not JSON'));
-  // an accepted Outcome with no outcome record behind it and no ts of its own has no recorded time; with no decision
-  // file, no category
+  // an accepted Outcome with no outcome record behind it is refused, with a ts of its own or without (GPT review of #193,
+  // round 47: R47-3; before, one without a ts had no recorded time, and one with a ts was refused only for having no
+  // decision file. The R47-3 test reaches the decision-file reason with a record)
   const orphan = { ...JSON.parse(readFileSync(join(REF_TRACE, 'outcomes', 'ref-t2-3.json'), 'utf8')), 'task-id': 'ref-o' };
   writeFileSync(join(REF_TRACE, 'outcomes', 'ref-o-3.json'), JSON.stringify(orphan));
-  cannot('cc-opus-high', 'outcome: ref-o fix@T2 accepted 2026-10-18 (trace/outcomes/ref-o-3.json)', `${esc('trace/outcomes/ref-o-3.json has no recorded time (no ts in the Outcome, no outcome record ref-o seq 3 in ')}.+${esc('ledger.jsonl)')}`);
+  cannot('cc-opus-high', 'outcome: ref-o fix@T2 accepted 2026-10-18 (trace/outcomes/ref-o-3.json)', `${esc('trace/outcomes/ref-o-3.json has no outcome record ref-o seq 3 in ')}.+${esc('ledger.jsonl: a reference names an Outcome the host recorded')}`);
   writeFileSync(join(REF_TRACE, 'outcomes', 'ref-o-3.json'), JSON.stringify({ ...orphan, ts: '2026-10-18T03:00:00Z' }));
-  cannot('cc-opus-high', 'outcome: ref-o fix@T2 accepted 2026-10-18 (trace/outcomes/ref-o-3.json)', `${esc('no decision file for ref-o in ')}.+decisions`);
+  cannot('cc-opus-high', 'outcome: ref-o fix@T2 accepted 2026-10-18 (trace/outcomes/ref-o-3.json)', `${esc('trace/outcomes/ref-o-3.json has no outcome record ref-o seq 3 in ')}.+${esc('ledger.jsonl: a reference names an Outcome the host recorded')}`);
   for (const f of ['ref-x-3.json', 'ref-y-3.json', 'ref-z-3.json', 'ref-o-3.json']) rmSync(join(REF_TRACE, 'outcomes', f));
 });
 
@@ -12066,5 +12067,67 @@ test('GPT review of #193, round 47 (R47-2): a time with a nonzero digit past the
     `usage resets-at 2026-10-17T23:00:00.0009Z: exit 2 route.mjs: invalid usage reading: five_hour resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${RANGE})`,
     'usage resets-at 2026-10-17T23:00:00.000Z: exit 0',
     'usage.jsonl resets-at .0001: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (<trace>/usage.jsonl)'
+  ]);
+});
+
+// a reference's Outcome file was resolved without the outcome record it names: an Outcome file written into outcomes/
+// with no ledger record (ref-t2-99.json, a copy with a ts) qualified the profile, and an Outcome file that disagreed with
+// its record (another result, owner or Brief fingerprint, a ts that is not a time) was read as the file says. The record
+// must exist, answer a dispatch of the referencing profile, and agree with the file
+test('GPT review of #193, round 47 (R47-3): a reference\'s Outcome is backed by its outcome record and that record\'s dispatch, and agrees with them', () => {
+  refStore();
+  const store = tmp();
+  cpSync(REF_TRACE, join(store, 'trace'), { recursive: true });
+  const out = (name) => join(store, 'trace', 'outcomes', name);
+  const t2 = JSON.parse(readFileSync(out('ref-t2-3.json'), 'utf8'));
+  const read = [];
+  const check = (label, id, line, prepare) => {
+    const keep = prepare?.();
+    try {
+      read.push(`${label}: loads ${loadPolicy(withLine(id, line, store))['policy-revision']}`);
+    } catch (e) {
+      read.push(`${label}: exit ${e.code} ${e.message.replace(`profile ${id} evidence '${line}' cannot be resolved: `, '').replace(store, '<store>')}`);
+    }
+    keep?.();
+  };
+  const edit = (file, change) => () => {
+    const was = readFileSync(file, 'utf8');
+    writeFileSync(file, change(was));
+    return () => writeFileSync(file, was);
+  };
+  const outcomeAs = (set) => edit(out('ref-t2-3.json'), () => JSON.stringify({ ...t2, ...set }));
+  check('the record\'s own Outcome', 'cc-opus-high', REF_T2);
+  writeFileSync(out('ref-t2-99.json'), JSON.stringify({ ...t2, ts: '2026-10-18T03:00:00Z' }));
+  check('no outcome record (ref-t2 seq 99)', 'cc-opus-high', 'outcome: ref-t2 fix@T2 accepted 2026-10-18 (trace/outcomes/ref-t2-99.json)');
+  check('the record says verification-failed', 'cc-opus-high', 'outcome: ref-fail fix@T2 accepted 2026-10-18 (trace/outcomes/ref-fail-3.json)',
+    edit(out('ref-fail-3.json'), (s) => JSON.stringify({ ...JSON.parse(s), outcome: 'accepted' })));
+  check('the record is of another profile', 'cc-haiku-high', 'outcome: ref-t2 fix@T2 accepted 2026-10-18 (trace/outcomes/ref-t2-3.json)', outcomeAs({ 'owner-profile': 'cc-haiku-high' }));
+  check('another Brief fingerprint', 'cc-opus-high', REF_T2, outcomeAs({ 'original-brief-fingerprint': 'f'.repeat(64) }));
+  check('a ts that is not a time', 'cc-opus-high', REF_T2, outcomeAs({ ts: 'yesterday' }));
+  check('a ts of another day', 'cc-opus-high', REF_T2, outcomeAs({ ts: '2026-10-19T01:00:00Z' }));
+  const ledger = join(store, 'trace', 'ledger.jsonl');
+  check('the record answers no dispatch', 'cc-opus-high', REF_T2, edit(ledger, (s) => s.split('\n').map((l) => {
+    if (!l) return l;
+    const r = JSON.parse(l);
+    return r['task-id'] === 'ref-t2' && r.kind === 'outcome' ? JSON.stringify({ ...r, 'dispatch-seq': 1 }) : l;
+  }).join('\n')));
+  // a decision file removed from the store: the task has no category
+  const decision = join(store, 'trace', 'decisions', 'ref-t2-1.json');
+  check('no decision file', 'cc-opus-high', REF_T2, () => {
+    const was = readFileSync(decision);
+    rmSync(decision);
+    return () => writeFileSync(decision, was);
+  });
+  const LEDGER = '<store>/trace/ledger.jsonl';
+  assert.deepEqual(read, [
+    "the record's own Outcome: loads host-policy-5",
+    `no outcome record (ref-t2 seq 99): exit 2 invalid policy: trace/outcomes/ref-t2-99.json has no outcome record ref-t2 seq 99 in ${LEDGER}: a reference names an Outcome the host recorded`,
+    'the record says verification-failed: exit 2 invalid policy: trace/outcomes/ref-fail-3.json records outcome accepted, but its outcome record ref-fail seq 3 records verification-failed',
+    'the record is of another profile: exit 2 invalid policy: trace/outcomes/ref-t2-3.json is an outcome of cc-haiku-high, but its outcome record ref-t2 seq 3 is of cc-opus-high',
+    'another Brief fingerprint: exit 2 invalid policy: trace/outcomes/ref-t2-3.json names another original-brief-fingerprint than its outcome record ref-t2 seq 3 records',
+    'a ts that is not a time: exit 2 invalid policy: trace/outcomes/ref-t2-3.json has a ts that is not ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond',
+    'a ts of another day: exit 2 invalid policy: trace/outcomes/ref-t2-3.json was recorded 2026-10-19T01:00:00Z, not on 2026-10-18',
+    `the record answers no dispatch: exit 2 invalid policy: trace/outcomes/ref-t2-3.json's outcome record ref-t2 seq 3 answers dispatch seq 1, which is not a dispatch of cc-opus-high in ${LEDGER}`,
+    'no decision file: exit 2 invalid policy: no decision file for ref-t2 in <store>/trace/decisions'
   ]);
 });

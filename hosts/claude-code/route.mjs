@@ -466,7 +466,11 @@ function storeOf(stores, dir) {
 // the latest outcome record of its dispatch (F2), be an Outcome of that task, owned by the referencing profile, `accepted`,
 // recorded on the date (its own ts, else its outcome record's), and the task decided in the reference's category; the
 // tier must be the decision's when the decision carries one, and a tier declared on a pre-tier decision must be the
-// host's stated reading ('would be T<k> by the table')
+// host's stated reading ('would be T<k> by the table').
+// The outcome record the path names must exist, answer a dispatch of the referencing profile, and agree with the file
+// (GPT review of #193, round 47: R47-3): an Outcome file written into outcomes/ with no record behind it qualified the
+// profile, and one that disagreed with its record (another result, owner or Brief fingerprint) was read as the file says;
+// a ts that is not a time was passed over for the record's. Values from the file are not printed: it is not the policy
 function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   const file = resolve(baseDir, ref.path);
   // inside() follows the links of a file it found, which can be removed before it does: that is named with the error's
@@ -492,19 +496,27 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   const store = storeOf(stores, dir);
   if (store.error) return `the outcome store ${dir} is unreadable (${store.error})`;
   const rec = store.records.find((r) => r.kind === 'outcome' && r['task-id'] === ref.task && r.seq === ref.seq);
+  const named = `its outcome record ${ref.task} seq ${ref.seq}`;
+  if (!rec) return `${ref.path} has no outcome record ${ref.task} seq ${ref.seq} in ${ledgerPath(dir)}: a reference names an Outcome the host recorded`;
   // one outcome per dispatch (spec-v2 §10.5, decision-trace.md §4), the rule rate counts by (latestOutcomes): a later
   // outcome record for the same dispatch supersedes this one, whatever its value (F2)
-  const last = rec && latestOutcomes(store.records).find((r) => outcomeKey(r) === outcomeKey(rec));
+  const last = latestOutcomes(store.records).find((r) => outcomeKey(r) === outcomeKey(rec));
   if (last && last !== rec) return `${ref.path} is superseded by outcome record ${ref.task} seq ${last.seq} (${outcomeValue(last) ?? last.detail}) for the same dispatch (seq ${rec['dispatch-seq']})`;
-  const ts = isoMs(o.ts) !== null ? o.ts : rec?.ts;
-  if (isoMs(ts) === null) return `${ref.path} has no recorded time (no ts in the Outcome, no outcome record ${ref.task} seq ${ref.seq} in ${ledgerPath(dir)})`;
+  // the record holds what outcome derived from the file it wrote: its result, its owner's tuple, its fingerprint when it
+  // was one, and the dispatch it answers (R47-3)
+  if (outcomeValue(rec) !== o.outcome) return `${ref.path} records outcome ${o.outcome}, but ${named} records ${outcomeValue(rec) ?? 'none'}`;
+  if (tupleId(rec.profile) !== owner) return `${ref.path} is an outcome of ${owner}, but ${named} is of ${tupleId(rec.profile) ?? 'no profile'}`;
+  if ((FINGERPRINT.test(o['original-brief-fingerprint']) ? o['original-brief-fingerprint'] : null) !== rec['brief-fingerprint']) return `${ref.path} names another original-brief-fingerprint than ${named} records`;
+  const disp = store.records.find((r) => r.kind === 'dispatch' && r['task-id'] === ref.task && r.seq === rec['dispatch-seq']);
+  if (!disp || tupleId(disp.profile) !== owner) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} answers dispatch seq ${rec['dispatch-seq'] ?? 'none'}, which is not a dispatch of ${owner} in ${ledgerPath(dir)}`;
+  if (o.ts != null && isoMs(o.ts) === null) return `${ref.path} has a ts that is not ${ISO_TIME}`;
+  const ts = o.ts ?? rec.ts;
   if (isoOf(isoMs(ts)).slice(0, 10) !== ref.date) return `${ref.path} was recorded ${ts}, not on ${ref.date}`;
   const m = store.catMap[ref.task];
   if (!m) return `no decision file for ${ref.task} in ${join(dir, 'decisions')}`;
   if (m.category !== ref.category) return `${ref.task} was decided as ${m.category}, not ${ref.category}`;
   // the tier of the decision the outcome's dispatch was made under (as learn() counts it), else the task's latest
-  const disp = rec && store.records.find((r) => r.kind === 'dispatch' && r['task-id'] === ref.task && r.seq === rec['dispatch-seq']);
-  const declared = disp && Object.hasOwn(m.declared, disp['decision-seq']) ? m.declared[disp['decision-seq']] : m.latestDeclared;
+  const declared = Object.hasOwn(m.declared, disp['decision-seq']) ? m.declared[disp['decision-seq']] : m.latestDeclared;
   const tier = ref.tier ?? 'T1';
   if (declared) {
     if (declared !== tier) return `${ref.task} was decided at ${declared}, not ${tier}`;

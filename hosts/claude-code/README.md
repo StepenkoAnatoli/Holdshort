@@ -620,8 +620,12 @@ and then **resolved**: the file must lie inside the policy file's directory (F1)
 that task, be `accepted`, be owned by the referencing profile, be the **latest outcome record of its dispatch** (one
 outcome per dispatch, spec-v2 §10.5 and decision-trace.md §4, the rule `rate` counts by: a later outcome record for
 the same dispatch supersedes it whatever its value, and the reference is refused as `<path> is superseded by outcome
-record <task> seq <n> (<value>) for the same dispatch (seq <d>)`; F2), have been recorded on that day (the Outcome's own `ts`, else its outcome record `<task> seq
-<seq>` in the store's `ledger.jsonl`; this host's Outcomes carry no `ts`), and the task must have been decided in that
+record <task> seq <n> (<value>) for the same dispatch (seq <d>)`; F2), be **backed by its outcome record** `<task> seq
+<seq>` in the store's `ledger.jsonl` (that record must exist, answer a dispatch of the referencing profile, and agree
+with the file on its result, its owner and its `original-brief-fingerprint`: an Outcome file written into `outcomes/`
+with no record behind it, or edited after `outcome` wrote it, is refused; GPT review of #193, round 47: R47-3), have
+been recorded on that day (the Outcome's own `ts`, which must then be a time the adapter reads, else its outcome
+record's; this host's Outcomes carry no `ts`), and the task must have been decided in that
 category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
