@@ -1425,9 +1425,10 @@ class GroupIdReuse(unittest.TestCase):
 
 
 # What each CleanupFixes probe runs first, in a child process of its own: host_execution imported from the tree's tools
-# (sys.argv[1]), and its helpers. A probe's own children are this probe's, and are ended before it exits, whatever
-# happens: each is registered as soon as it exists (a reader in its probe's try, a zombie in its probe's list before
-# anything is asked of it), then ended by dispose() or reap() in a finally
+# (sys.argv[1]), and its helpers. A probe's own children are this probe's, and are collected before it exits, whatever
+# happens: each is registered as soon as it exists (a reader right before its probe's try, a zombie in its probe's list
+# before anything is asked of it), then collected in that try's finally by teardown(), which runs each cleanup step
+# (dispose(), reap()) whatever the others met, none of which needs a signal to succeed
 CLEANUP_PROBE = '''
 import errno, fcntl, json, os, signal, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
@@ -1447,20 +1448,28 @@ def reader():  # a live child of this process's own, which ends at the end of it
     return subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 
 
-def ended(child):  # CHILD's end within 10 s (its exit status), or None; then it is ended for certain (dispose())
+def ended(child):  # CHILD's exit status within 10 s, or None: observed only (its probe's teardown collects it)
     try:
         return child.wait(timeout=10)
     except subprocess.TimeoutExpired:
         return None
-    finally:
-        dispose(child)
 
 
-def dispose(child):  # CHILD, a reader, ended for certain, whatever happened: killed by pid while unreaped (a child of
-    if child.returncode is None:  # this process's own, so its pid names it until reaped), waited for, its stdin closed
-        child.kill()
+def dispose(child):  # CHILD, a reader of this process's own, collected where it can be, each step whatever the others
+    denied = None    # met: its stdin closed (it ends at that end), SIGKILL tried while unreaped (by pid: its pid names
+    try:             # it until then), its status awaited for 10 s; an error only if it is still uncollected then
+        child.stdin.close()
+    except OSError as e:
+        denied = e
+    if child.returncode is None:
+        try:
+            child.kill()
+        except OSError as e:
+            denied = e
+    try:
         child.wait(timeout=10)
-    child.stdin.close()
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"the reader {child.pid} was not collected within 10 s ({denied!r})") from denied
 
 
 def is_open(fd):  # whether FD is an open descriptor of this process
@@ -1497,14 +1506,43 @@ def left(pid):  # whether PID was still an ended, unreaped child of this process
     return True
 
 
-def reap(pids):  # the end of this process's forked children, whatever happened: each is an unreaped child of this
-    for pid in pids:  # process's until reaped here, so its pid names it and no other process
+def collected(pid):  # whether PID, a forked child of this process's, is reaped now (here, or before)
+    try:
+        return os.waitpid(pid, os.WNOHANG)[0] == pid
+    except ChildProcessError:
+        return True
+
+
+def reap(pids):  # each of this process's forked children collected where it can be, whatever happened to the others:
+    left_over = []  # SIGKILL tried while unreaped (by pid: its pid names it until then), its status polled for 10 s;
+    for pid in pids:  # an error, once all are tried, for any still uncollected
+        if collected(pid):
+            continue
+        denied = None
         try:
-            if os.waitpid(pid, os.WNOHANG)[0] == 0:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
+            os.kill(pid, signal.SIGKILL)
+        except OSError as e:
+            denied = e
+        deadline = time.monotonic() + 10
+        while not collected(pid):
+            if time.monotonic() >= deadline:
+                left_over.append([pid, repr(denied)])
+                break
+            time.sleep(0.01)
+    if left_over:
+        raise RuntimeError(f"children not collected within 10 s: {left_over}")
+
+
+def teardown(failed, *steps):  # each cleanup STEP run whatever the others met. With the probe's body FAILED, their
+    errors = []                # errors are printed and the body's own error goes on; else the first is raised
+    for step in steps:
+        try:
+            step()
+        except Exception as e:
+            errors.append(e)
+            print("teardown:", repr(e), file=sys.stderr)
+    if errors and not failed:
+        raise errors[0]
 '''
 
 
@@ -1611,13 +1649,14 @@ def sweep(child):  # a sweep with the command reaped: whether it found the live 
     return child.pid in he._signal_descendants(signal.SIGKILL, types.SimpleNamespace(pid=-1, returncode=0))
 
 
-child = reader()
+child, failed = reader(), True
 try:
     out["listed"] = listed(child.pid)
     out["sweep"] = calls(lambda: sweep(child))
-    out["ended"] = ended(child)
+    out["ended"] = ended(child)  # the sweep's effect, as observed before the teardown
+    failed = False
 finally:
-    dispose(child)
+    teardown(failed, lambda: dispose(child))
 print(json.dumps(out))
 ''')
         self.assertEqual(r["standard descriptors open"], [True, True, True], r)
@@ -1659,7 +1698,7 @@ print(json.dumps(out))
     def test_b2_a_child_that_took_the_reaped_commands_pid_is_reaped(self):
         r = self.probe('''
 he._subreaper = True  # the keeper's state: _cleanup_after_exit's path on Linux
-out, zombies = {}, []
+out, zombies, failed = {}, [], True
 try:
     # a sweep, the command's status not yet collected: the zombie with its pid is the command's, left to its Popen
     zombie(zombies)
@@ -1677,8 +1716,9 @@ try:
     except Exception as e:  # said, as the answer: the row fails on it
         cleanup = repr(e)
     out["cleanup"] = [cleanup, left(zombies[-1])]
+    failed = False
 finally:
-    reap(zombies)
+    teardown(failed, lambda: reap(zombies))
 print(json.dumps(out))
 ''')
         self.assertEqual(r["uncollected"], [[], True], f"the command's own zombie was reaped before its Popen: {r}")
@@ -1706,7 +1746,7 @@ def sweep(sig, command):  # the sweep's answer, and the pidfd calls made during 
     return [he._signal_descendants(sig, command), list(calls)]
 os.pidfd_open, signal.pidfd_send_signal = opened, sent
 reaped = types.SimpleNamespace(pid=-1, returncode=0)  # the command reaped
-out, child = {}, None
+out, child, failed = {}, None, True
 try:
     out["no child"] = sweep(signal.SIGTERM, reaped)
     # a zombie child only, not the command's: nothing live, so no pidfd call; the sweep reaps it
@@ -1720,10 +1760,9 @@ try:
     out["listed"] = listed(child.pid)
     live, made = sweep(signal.SIGKILL, reaped)
     out["a live child"] = [child.pid in live, made, ended(child)]
+    failed = False
 finally:
-    reap(zombies)
-    if child is not None:
-        dispose(child)
+    teardown(failed, lambda: reap(zombies), lambda: child is not None and dispose(child))
 print(json.dumps(out))
 ''')
         self.assertEqual(r["no child"], [[], []], f"a sweep with no child made a pidfd call: {r}")
