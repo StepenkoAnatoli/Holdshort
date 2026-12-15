@@ -6929,6 +6929,64 @@ class Matcher(unittest.TestCase):
             self.assertEqual(got["script_id"], tool._file_id(script))
         self.assertIn('rec["file_id"], err = _ident(rec["resolved"])', inspect.getsource(tool._audit_event))
 
+    def test_r42_f5_a_write_of_any_name_or_an_unknown_file_overlapping_a_copy_edit_refuses_it(self):
+        """GPT on ea76fca, F5: a second writer opens a hard link alias.txt of the edited copy, unlinks it (the copy has
+        one link at completion) and writes through its descriptor during the edit. Its record, as the old hook made
+        it, carries no file identity: refused (an unknown file could be the copy); the alias recorded with the copy's
+        identity: refused. Control: a write of another, known file. The real hook records the alias's open with the
+        copy's identity, whatever its suffix, the descriptor held across the unlink."""
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy, alias = "/elsewhere/copy/hosts/grok/brief_route.py", "/elsewhere/alias.txt"
+        x = "EDITED = 1\n"
+        sha = hashlib.sha256(x.encode()).hexdigest()
+        case = w["launch"]["case"]
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=x, t=22)
+        a_open = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "case": case, "t": 20,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55]}
+        a_done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "case": case, "t": 21,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
+        b_open = {k: v for k, v in dict(a_open, path=alias, resolved=alias, t=20.5).items()
+                  if k not in ("file_id", "write", "sync")}  # as the old hook recorded a non-.py write
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
+
+            def flagged(*records):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                return any(copy in p for p in got)
+            self.assertTrue(flagged(a_open, b_open, a_done))  # an unknown file, overlapping
+            self.assertTrue(flagged(a_open, dict(b_open, file_id=[5, 55]), a_done))  # the copy by another name
+            self.assertFalse(flagged(a_open, dict(b_open, file_id=[9, 99]), a_done))  # control: another file
+        with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                open({td!r} + '/copy.py', 'w').close()
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os\\n"
+                             "os.link({td!r} + '/copy.py', {td!r} + '/alias.txt')\\n"
+                             "f = open({td!r} + '/alias.txt', 'w')\\n"
+                             "os.unlink({td!r} + '/alias.txt')\\n"
+                             "f.write('B = 2\\\\n')\\n"
+                             "f.close()\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            st = os.stat(Path(td, "copy.py"))
+            opened = [r for r in records
+                      if r.get("event") == "open" and str(r.get("resolved", "")).endswith("alias.txt")]
+            self.assertEqual([r.get("file_id") for r in opened], [[st.st_dev, st.st_ino]], opened)
+            linked = [r for r in records if r.get("event") == "os.link"]
+            self.assertEqual([r.get("source_id") for r in linked], [[st.st_dev, st.st_ino]], linked)
+
     def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
         """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
         handshake in a distinct descendant naming that launch's token, no main code for the descendant, and an end

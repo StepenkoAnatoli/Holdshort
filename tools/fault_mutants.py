@@ -4540,6 +4540,9 @@ def _audit_event(event, args):
                     _WRITTEN.setdefault(id(at_frame), set()).add((rec["resolved"], rec["write"]))
             if event in ("shutil.copyfile", "shutil.move", "shutil.copytree", "os.link", "os.symlink", "os.rename"):
                 rec["source"] = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes, os.PathLike)) else None
+                rec["source_id"], err = _ident(rec["source"])  # the file it links, moves or copies (F5)
+                if err:
+                    rec["source_id_error"] = err
         elif kind == "launch":
             if event == "subprocess.Popen":
                 rec["argv"] = _audit_argv(args[1])
@@ -5165,8 +5168,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     for found in writes.values():
         for x in found:
             done = written.get((x.get("proc"), x.get("write"))) if x.get("write") else None
-            for ident in {tuple(i) for i in (x.get("file_id"), (done or {}).get("file_id")) if i}:
+            for ident in {tuple(i) for i in (x.get("file_id"), x.get("source_id"), (done or {}).get("file_id")) if i}:
                 by_file.setdefault(ident, []).append(x)
+    unknown = [x for found in writes.values() for x in found  # a write whose file is not known: it could be any
+               if "file_id" not in x or x.get("file_id_error") or x.get("source_id_error")]  # (GPT on ea76fca, F5)
 
     def launch_of(h: dict) -> tuple:
         """(the spawn record of the launch that started the process whose startup record h is, "direct" or
@@ -5305,7 +5310,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         ebcdba2, F4), whose interval meets w's (its open to its completion): opened no later than w's completion,
         and not completed, synchronously, before w's open (GPT on dd618a0, F3)."""
         same = by_file.get(tuple(done["file_id"]), []) if done.get("file_id") else []
-        for x in writes.get(path, []) + [x for x in same if x.get("resolved") != path]:
+        seen: set = set()
+        for x in writes.get(path, []) + same + unknown:  # by path, by identity, and any write of an unknown one,
+            if id(x) in seen:  # which could reach it, whatever its name or suffix (GPT on ea76fca, F5)
+                continue
+            seen.add(id(x))
             if x is w or x.get("t") is None or x["t"] > done["t"]:
                 continue
             end = written.get((x.get("proc"), x.get("write"))) if x.get("write") and x.get("sync") else None
