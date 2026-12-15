@@ -2192,6 +2192,13 @@ function dispatchedSince(records, reading, nowMs, exclude = () => false) {
   return since;
 }
 const INEXACT_SINCE = 'the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly';
+// a sum of named counts: { total, text }, the total when it is a count, else null and the operands, never the double
+// that holds a sum past 2^53 - 1, which need not be the sum (GPT review of #193, round 46: R46-4). The operands are not
+// negative, so the double is past 2^53 - 1 exactly when the sum is
+function countSum(parts) {
+  const total = parts.reduce((sum, [, n]) => sum + n, 0);
+  return Number.isSafeInteger(total) ? { total, text: String(total) } : { total: null, text: parts.map(([name, n]) => `${name} ${n}`).join(' + ') };
+}
 
 const unknownReason = (reading, d) => (d.inFlight
   ? `usage reading ${reading.ts} does not hold dispatch seq ${d.seq} of ${d['task-id']} (in flight since ${d.ts}, no outcome before the reading), whose usage-tokens are unknown; record its outcome, then ${USAGE_REFRESH}`
@@ -2199,8 +2206,9 @@ const unknownReason = (reading, d) => (d.inFlight
 
 // Gate 4's usage steps, in order: (1) a fresh reading, (2) no window reset since it, (3) every window's projection
 // within stop-at - lead-reserve, counting the tokens dispatched and not in the reading. Returns { reason } on the first
-// failure, else each window's projection and the binding one
-function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0, unknown: null }) {
+// failure, else each window's projection and the binding one. `tokens` is a countSum: its total, or the operands of a
+// sum that is not a count
+function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, since = { tokens: 0, unknown: null }) {
   if (!reading) return { reason: 'usage reading missing' };
   const age = nowMs - isoMs(reading.ts);
   if (age > cfg['reading-max-age-minutes'] * 60000) return { reason: `usage reading stale: age ${minutesOf(age)} min > ${cfg['reading-max-age-minutes']}; ${USAGE_REFRESH}` };
@@ -2214,7 +2222,7 @@ function usageWalk(cfg, reading, nowMs, tokens, deadlineMs, since = { tokens: 0,
   if (since.inexact) return { reason: `usage reading ${reading.ts}: ${INEXACT_SINCE}; they cannot be projected; ${USAGE_REFRESH}` };
   // each count is a safe integer, their sum need not be (R44-3): a total past 2^53 - 1 is not held exactly, so it is not
   // projected, and a decision never records it as its usage-tokens
-  if (!Number.isSafeInteger(since.tokens + tokens)) return { reason: `usage tokens to project, ${tokens}${since.tokens ? ` with ${since.tokens} dispatched and not in the reading` : ''}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected` };
+  if (tokens === null || !Number.isSafeInteger(since.tokens + tokens)) return { reason: `usage tokens to project, ${text}${since.tokens ? ` with ${since.tokens} dispatched and not in the reading` : ''}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected` };
   const projected = {};
   let binding = null;
   for (const [name, w] of Object.entries(cfg.windows)) {
@@ -2642,18 +2650,18 @@ function gate4(ctx, pr, id, kind, out) {
     const tokens = usageTokens(ctx, kind);
     const u = usageWalk(ctx.usage.cfg, ctx.usage.reading, ctx.nowMs, tokens, ctx.deadlineMs, ctx.usage.since);
     if (u.reason) return u.reason;
-    out.usage = { tokens, projected: u.projected };
+    out.usage = { tokens: tokens.total, projected: u.projected };
     out.note += `; usage window ${u.binding.name} binds: projected ${round4(u.binding.projected)} <= ${round4(u.binding.limit)}`;
   }
   return null;
 }
 
 // the tokens Gate 4 projects: the work for direct; work + the required reviewer's (the review median) + the brief
-// overhead for a delegate - the same count the cash bound uses
+// overhead for a delegate - the same count the cash bound uses. A countSum: each is a count, their sum need not be (R46-4)
 function usageTokens(ctx, kind) {
-  if (kind === 'direct') return ctx.tokens;
+  if (kind === 'direct') return countSum([['work', ctx.tokens]]);
   const review = ctx.reviewer ? ctx.policy.categories.review['median-tokens'] : 0;
-  return ctx.tokens + review + ctx.policy.economics['delegate-overhead-tokens'];
+  return countSum([['work', ctx.tokens], ['review', review], ['brief overhead', ctx.policy.economics['delegate-overhead-tokens']]]);
 }
 
 function gate5(ctx, pr, id, kind) {
@@ -2794,10 +2802,11 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
     const speculate = optIns.speculative && req.uncertainty === 'high' && delegates.length >= 2 && slots >= 2;
     const set = delegates.slice(0, 2);
     if (speculate && ctx.usage) {
-      const sum = set.reduce((s, r) => s + r._usage.tokens, 0);
+      // each member's tokens are a count, their sum need not be (R46-4): past 2^53 - 1 the reason names the members
+      const sum = countSum(set.map((r) => [r.id, r._usage.tokens]));
       const u = usageWalk(ctx.usage.cfg, ctx.usage.reading, nowMs, sum, deadlineMs, ctx.usage.since);
-      if (u.reason) specMiss = `the set's summed usage projection, ${sum} tokens, does not fit: ${u.reason}`;
-      else specUsage = { tokens: sum, projected: u.projected };
+      if (u.reason) specMiss = `the set's summed usage projection${sum.total === null ? '' : `, ${sum.total} tokens,`} does not fit: ${u.reason}`;
+      else specUsage = { tokens: sum.total, projected: u.projected };
     }
     if (speculate && !specMiss) {
       route = 'speculative';
@@ -3110,7 +3119,7 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
     const reading = latestReading(readings, isoMs(now));
     // the decision's own sum covers the other members of its speculative set; every other dispatch the reading does not hold counts
     const since = dispatchedSince(records, reading, isoMs(now), (r) => r['task-id'] === taskId && r['decision-seq'] === dec.seq);
-    const u = usageWalk(policy['usage-windows'], reading, isoMs(now), dec['usage-tokens'], isoMs(dec.deadline), since);
+    const u = usageWalk(policy['usage-windows'], reading, isoMs(now), countSum([['decision', dec['usage-tokens']]]), isoMs(dec.deadline), since);
     if (u.reason) throw refused(`usage check refused ${profileId} (decision seq ${dec.seq}, usage-tokens ${dec['usage-tokens']}): ${u.reason}`);
   }
   recheck({ traceDir, policy, records, readings, taskId, dec, route, profileId, now, projectStop, deviation: !asDecided });

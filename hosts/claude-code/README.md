@@ -2022,6 +2022,11 @@ When N would pass 2^53 - 1, the largest count a double holds exactly, it is not 
 and each window's line `headroom not computed`, the decision file writes `dispatched-not-in-reading-tokens` and each `headroom-mtok` as
 `null`, and the decision is blocked and the dispatch refused (exit 3) with
 `usage reading <ts>: the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly; they cannot be projected; refresh with route.mjs usage`.
+The tokens a decision projects are a sum too (work + review + brief overhead; a speculative set's members), and one past
+2^53 - 1 is named by its operands, never printed as a total: a candidate is refused with `usage tokens to project, work
+9007199254740989 + review 0 + brief overhead 4, total past 2^53 - 1, which a double does not hold exactly; they cannot be
+projected`, and a speculative set that does not fit says `the set's summed usage projection does not fit: usage tokens to
+project, <member> <tokens> + <member> <tokens>, total past 2^53 - 1, ...`.
 
 What the gate cannot see is the lead's own work, which is never dispatched. The `lead-reserve` is the margin for
 that alone, and on this host it is the larger cost: run 2 measured about 0.40 of five_hour per hour of active lead

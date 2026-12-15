@@ -11551,7 +11551,7 @@ test('GPT review of #193, round 44 (R44-3): token counts are safe integers, and 
     notCount(1e308), notCount(MAX + 3), `actual-tokens ${MAX}: valid`,
     'learning: observed [], skipped {"reset":0,"spanning":0,"unknown-tokens":0,"inexact-tokens":1,"zero-tokens":0,"negative-delta":0}',
     `estimatedTokens ${MAX + 3}: 2 invalid request: estimatedTokens`,
-    `usage tokens past 2^53 - 1: blocked, usage-tokens null; ${OPUS.id}: usage tokens to project, ${MAX - 1 + USAGE_POLICY.economics['delegate-overhead-tokens']}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`,
+    `usage tokens past 2^53 - 1: blocked, usage-tokens null; ${OPUS.id}: usage tokens to project, work ${MAX - 1} + review 0 + brief overhead ${USAGE_POLICY.economics['delegate-overhead-tokens']}, total past 2^53 - 1, which a double does not hold exactly; they cannot be projected`,
     'decision usage-tokens 1.5: exit 4 route.mjs: decision seq 1 of r443d records usage-tokens 1.5, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck',
     `decision usage-tokens ${MAX + 3}: exit 4 route.mjs: decision seq 1 of r443d records usage-tokens ${MAX + 3}, which is not a count (an integer from 0 to 2^53 - 1); refusing to dispatch without the usage recheck`
   ]);
@@ -11880,5 +11880,30 @@ test('GPT review of #193, round 46 (R46-3): rate pairs two readings whose resets
     'same instant, +01:00: observed [2], skipped as reset 0; proposals up 0.24 -> 2',
     'same instant, .000Z: observed [2], skipped as reset 0; proposals up 0.24 -> 2',
     'another instant: observed [], skipped as reset 1; proposals none'
+  ]);
+});
+
+// Gate 4's usage tokens are a sum of counts (work + review + brief overhead; a speculative set's members), which need
+// not be one: past 2^53 - 1 the double printed in the reason was not the sum (9007199254740989 + 0 + 4 was printed as
+// 9007199254740992). The reason names the operands, never a total past 2^53 - 1
+test('GPT review of #193, round 46 (R46-4): a usage-token sum past 2^53 - 1 is named by its operands, never printed as a total', () => {
+  const read = [];
+  const p = JSON.parse(JSON.stringify(USAGE_POLICY));
+  for (const w of Object.values(p['usage-windows'].windows)) w['utilization-per-mtok'] = 1e-20;
+  for (const pr of p.profiles) pr['headroom-tested'] = Number.MAX_SAFE_INTEGER;
+  p.economics['delegate-overhead-tokens'] = 4;
+  const path = archivedPath(tmp());
+  writeFileSync(path, policyJson(p));
+  const t = tmp();
+  usageCli(t, rateLimitInfo(NOW), NOW, path);
+  const one = decideOn(req({ taskId: 'r464a', candidates: [OPUS.id], estimatedTokens: 9007199254740989 }), t, path);
+  read.push(`one candidate: ${one.decision.route}; ${OPUS.id}: ${one.decision.candidates[OPUS.id].reason}`);
+  const spec = decideOn(req({ taskId: 'r464b', estimatedTokens: 2 ** 52 + 1, uncertainty: 'high', hostOptIns: { speculative: true } }), t, path);
+  read.push(`speculative pair: ${spec.decision.route}, usage-tokens ${spec.decision['usage-tokens']}; ${spec.decision.uncertainty.find((u) => u.startsWith('uncertainty high'))}`);
+  const members = spec.decision['eligible-ordered'].slice(0, 2);
+  const TAIL = 'total past 2^53 - 1, which a double does not hold exactly; they cannot be projected';
+  assert.deepEqual(read, [
+    `one candidate: blocked; ${OPUS.id}: usage tokens to project, work 9007199254740989 + review 0 + brief overhead 4, ${TAIL}`,
+    `speculative pair: delegate, usage-tokens ${2 ** 52 + 5}; uncertainty high; speculative not used (the set's summed usage projection does not fit: usage tokens to project, ${members.map((m) => `${m} ${2 ** 52 + 5}`).join(' + ')}, ${TAIL})`
   ]);
 });
