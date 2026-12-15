@@ -27,7 +27,8 @@ Invariants under test (each one is a real failure mode, not decoration):
        the machine run's alone
   A13. (GPT review of c96bda5, F4 and F1) an app root FREEBUFF_APP_DB_DIR names that the commit
        holds as a link that leads nowhere, or reaches through one, fails CLOSED: it is not
-       "absent"; and `link/../app` is looked up through the commit's link, `..` after it
+       "absent"; and `link/../app` is looked up through a link of the checkout's own, `..` after
+       it, while through a link the commit holds it fails CLOSED (break test of a03f4bb, H2)
   A14. (GPT review of 21880ae, F5) the default app root that is there but is not a directory
        (a file, a link that leads nowhere, a loop) fails CLOSED, in the commit and on the
        machine; nothing there is SKIP
@@ -80,6 +81,11 @@ Invariants under test (each one is a real failure mode, not decoration):
   A27. (break test of 08f6ac5, H1) an app root the commit holds under another case (`Data/app` where
        FREEBUFF_APP_DB_DIR names `data/app`) fails CLOSED: the commit is looked up by exact name, and with the checkout
        on a file system that matches names without regard to case the run read SKIP over a store the commit holds
+  A28. (break test of a03f4bb, H2) an app root or a store the commit holds as a link, or reaches through one, fails
+       CLOSED in the commit's run, even where the link resolves to a store of the commit's own, and the link's
+       target is never shown: a checkout with core.symlinks=false holds the link as a file of its target's text. A
+       link the commit holds below an app root whose name is no store's is not read, as Path.rglob() does not read
+       it, and a link of the checkout's own is still followed
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -367,7 +373,10 @@ class AppDbSecrets(unittest.TestCase):
     def test_a13_an_app_root_that_is_there_but_no_directory_is_refused(self):
         """GPT review of c96bda5, F4: FREEBUFF_APP_DB_DIR naming, in the commit, a link that leads nowhere (or a
         path through one) is not "absent": the machine's run refuses it, and so does the commit's. And F1: the
-        root is looked up through the commit's links, `..` after them."""
+        root is looked up through links, `..` after them. Break test of a03f4bb, H2: a link the commit holds is
+        refused wherever the lookup meets it (a checkout with core.symlinks=false holds it as a file of its
+        target's text), so these name it, never its target, and `link/../app` through the commit's link fails
+        closed, where through a link of the checkout's own it is still looked up, `..` after it."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             checkout, machine = tmp / "checkout", tmp / "machine"
@@ -383,39 +392,53 @@ class AppDbSecrets(unittest.TestCase):
                     cwd=machine, capture_output=True, text=True, timeout=120,
                     env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
 
-            for n, (label, make, says) in enumerate((
-                    ("a link that leads nowhere", lambda t: os.symlink("nowhere", t / "data" / "app"),
-                     "a link that leads nowhere"),
-                    ("a path through one", lambda t: (os.rmdir(t / "data"), os.symlink("nowhere", t / "data")),
-                     "not there"))):
+            for n, (label, make, link) in enumerate((
+                    ("a link that leads nowhere", lambda t: os.symlink("nowhere-a13", t / "data" / "app"),
+                     Path("data") / "app"),
+                    ("a path through one", lambda t: (os.rmdir(t / "data"), os.symlink("nowhere-a13", t / "data")),
+                     Path("data")))):
                 with self.subTest(app_root=label):
                     tree = tmp / f"tree-{n}"
                     (tree / "data").mkdir(parents=True)
                     make(tree)
                     done = committed(tree)
-                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-                    self.assertIn(f"FREEBUFF_APP_DB_DIR names data/app, which in the commit is {says}",
-                                  done.stdout + done.stderr)
+                    said = done.stdout + done.stderr
+                    self.assertEqual(done.returncode, 2, said)
+                    self.assertIn("FREEBUFF_APP_DB_DIR names data/app, which in the commit is not readable (not "
+                                  f"modeled: {checkout / link} is a link in the commit", said)
+                    self.assertNotIn("nowhere-a13", said)
             tree = tmp / "tree-links"
             (tree / "sub" / "deep").mkdir(parents=True)
             os.symlink(Path("sub") / "deep", tree / "link")
             make_app(tree / "sub" / "app", {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
             (tree / "app").write_text("the name without the link\n", encoding="utf-8")
-            hit = committed(tree, str(Path("link") / ".." / "app"))
+            up = str(Path("link") / ".." / "app")
+            hit = committed(tree, up)
+            os.unlink(tree / "link")                    # the same link, the checkout's own: the commit holds none
+            os.symlink(Path("sub") / "deep", checkout / "link")
+            own = committed(tree, up)
             if sys.platform == "win32":
                 # Windows takes `..` by name before any lookup (GetFullPathNameW; user_checkout.locate(), Windows
                 # mode): `link/../app` is `app` whatever `link` is, the file the commit holds there (the Windows CI
                 # job, 27d563d).
-                self.assertEqual(hit.returncode, 2, hit.stdout + hit.stderr)
-                self.assertIn("which in the commit is a file, not a directory", hit.stdout + hit.stderr)
+                for done in (hit, own):
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn("which in the commit is a file, not a directory", done.stdout + done.stderr)
             else:
-                self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
-                self.assertIn("anthropic-key", hit.stdout)
+                said = hit.stdout + hit.stderr
+                self.assertEqual(hit.returncode, 2, said)
+                self.assertIn(f"not modeled: {checkout / 'link'} is a link in the commit", said)
+                self.assertNotIn("anthropic-key", said)
+                self.assertNotIn(str(Path("sub") / "deep"), said)
+                self.assertEqual(own.returncode, 1, own.stdout + own.stderr)
+                self.assertIn("anthropic-key", own.stdout)
 
     def test_a14_a_default_app_root_that_is_there_but_no_directory_is_refused(self):
         """GPT review of 21880ae, F5: the default <home>/.config/freebuff-desktop that is a file, a link that leads
         nowhere, or a loop is not "absent", in the commit or on the machine: whether it holds a store cannot be
-        told. Nothing there at all is still SKIP."""
+        told. Nothing there at all is still SKIP. Break test of a03f4bb, H2: a link the commit holds there, one
+        that leads nowhere or a loop, is refused as a link of the commit's, before its target is read (a checkout
+        with core.symlinks=false holds it as a file of its target's text); the machine's is still followed."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             checkout, machine = tmp / "checkout", tmp / "machine"
@@ -431,17 +454,19 @@ class AppDbSecrets(unittest.TestCase):
 
             empty = tmp / "tree-none"
             empty.mkdir()
-            makes = (("a file", lambda f: f.write_text("not a directory\n", encoding="utf-8"), "a file"),
-                     ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), "a link that leads nowhere"),
-                     ("a loop", lambda f: os.symlink("freebuff-desktop", f), "not readable"))
-            for n, (label, make, says) in enumerate(makes):
+            held = f"not readable (not modeled: {checkout / '.config' / 'freebuff-desktop'} is a link in the commit"
+            makes = (("a file", lambda f: f.write_text("not a directory\n", encoding="utf-8"), "a file", "a file"),
+                     ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), held,
+                      "a link that leads nowhere"),
+                     ("a loop", lambda f: os.symlink("freebuff-desktop", f), held, "not readable"))
+            for n, (label, make, commit_says, says) in enumerate(makes):
                 with self.subTest(commit=label):
                     tree = tmp / f"tree-{n}"
                     (tree / ".config").mkdir(parents=True)
                     make(tree / ".config" / "freebuff-desktop")
                     done = run("--committed-tree", str(tree))
                     self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-                    self.assertIn(f"the app root .config/freebuff-desktop in the commit is {says}", done.stderr)
+                    self.assertIn(f"the app root .config/freebuff-desktop in the commit is {commit_says}", done.stderr)
                     self.assertEqual(run().returncode, 0, "the working tree has none: nothing on the machine")
                 with self.subTest(machine=label):
                     make(checkout / ".config" / "freebuff-desktop")
@@ -1176,6 +1201,91 @@ class AppDbSecrets(unittest.TestCase):
             self.assertIn("FAIL-CLOSED", said)
             self.assertIn("not modeled: the commit holds 'Data' in", said)
             self.assertNotIn(FAKE_ANTHROPIC, said)
+
+    # A28 ------------------------------------------------------------------
+    def test_a28_an_app_store_link_the_commit_holds_is_refused(self):
+        """Break test of a03f4bb, H2: a checkout with core.symlinks=false holds a link the commit holds as a file
+        of the link's target text, so what the hook's checkout holds at an app root or a store the commit holds as
+        a link, or reaches through one, cannot be told. The commit's run fails closed there, where it followed the
+        link: even one that resolves to a store of the commit's own, read through it, and never shows the target.
+        A link the commit holds below an app root under a name that is no store's is not read, as Path.rglob()
+        does not read it, and a link of the checkout's own is still followed (the run on the user's checkout reads
+        the store it leads to)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def run(*extra, **more):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **more})
+
+            def store(at: Path, data: bytes) -> None:
+                at.parent.mkdir(parents=True, exist_ok=True)
+                at.write_bytes(data)
+
+            leak = b"x " + FAKE.encode()
+            p1 = Path(".config") / "freebuff-desktop" / "projects" / "p1"
+            cases = (
+                # (label, app root FREEBUFF_APP_DB_DIR names or None, the link the commit holds, its target, a store
+                # the target leads to, the message's start)
+                ("the default root, resolving", None, Path(".config") / "freebuff-desktop", "real-a28",
+                 Path(".config") / "real-a28" / "projects" / "p1" / "desktop-v2.db",
+                 "the app root .config/freebuff-desktop in the commit is not readable (not modeled: "),
+                ("a root FREEBUFF_APP_DB_DIR names, resolving", "data/app", Path("data") / "app", "real-a28",
+                 Path("data") / "real-a28" / "projects" / "p1" / "desktop-v2.db",
+                 "FREEBUFF_APP_DB_DIR names data/app, which in the commit is not readable (not modeled: "),
+                ("a link on the way to the default root", None, Path(".config"), "conf-a28",
+                 Path("conf-a28") / "freebuff-desktop" / "projects" / "p1" / "desktop-v2.db",
+                 "the app root .config/freebuff-desktop in the commit is not readable (not modeled: "),
+                ("a store, resolving", None, p1 / "desktop-v2.db", str(Path("..") / ".." / ".." / "real-a28.db"),
+                 Path(".config") / "real-a28.db",
+                 f"{p1.as_posix()}/desktop-v2.db in the commit is not readable (not modeled: "),
+                ("a store, leading nowhere", None, p1 / "desktop-v2.db", "nowhere-a28", None,
+                 f"{p1.as_posix()}/desktop-v2.db in the commit is not readable (not modeled: "),
+            )
+            for n, (label, root, link, target, leads, says) in enumerate(cases):
+                with self.subTest(link=label):
+                    tree = tmp / f"tree-{n}"
+                    (tree / link).parent.mkdir(parents=True, exist_ok=True)
+                    if leads is not None:
+                        store(tree / leads, leak)
+                    os.symlink(target, tree / link, target_is_directory=link.name != "desktop-v2.db")
+                    more = {} if root is None else {"FREEBUFF_APP_DB_DIR": root}
+                    done = run("--committed-tree", str(tree), **more)
+                    said = done.stdout + done.stderr
+                    self.assertEqual(done.returncode, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn(says, said)
+                    self.assertIn(f"{checkout / link} is a link in the commit", said)
+                    for hidden in ("real-a28", "conf-a28", "nowhere-a28", "github-pat", FAKE):
+                        self.assertNotIn(hidden, said)
+            with self.subTest(link="no store's name, below an app root"):
+                tree = tmp / "tree-beside"
+                store(tree / p1 / "desktop-v2.db", b"nothing here")
+                os.symlink("nowhere-a28", tree / p1 / "notes-a28")
+                os.symlink("p1", tree / p1.parent / "p2", target_is_directory=True)
+                done = run("--committed-tree", str(tree))
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("is clean (1 store(s))", done.stdout)
+            with self.subTest(link="the checkout's own"):
+                elsewhere = tmp / "elsewhere-a28"
+                store(elsewhere / "projects" / "p1" / "desktop-v2.db", leak)
+                (checkout / ".config").mkdir()
+                os.symlink(elsewhere, checkout / ".config" / "freebuff-desktop", target_is_directory=True)
+                empty = tmp / "tree-none"
+                empty.mkdir()
+                mine = run()
+                self.assertEqual(mine.returncode, 1, mine.stdout + mine.stderr)
+                self.assertIn("github-pat", mine.stdout)
+                self.assertNotIn(FAKE, mine.stdout + mine.stderr)
+                left = run("--committed-tree", str(empty))
+                self.assertEqual(left.returncode, 0, "the checkout's own, read by the run on the user's checkout\n"
+                                 + left.stdout + left.stderr)
 
 
 if __name__ == "__main__":

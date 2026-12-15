@@ -1064,7 +1064,10 @@ class PackRoots(unittest.TestCase):
         self.assertEqual(self.candidates("packs"), [Path("packs") / tail], "without --user-checkout, as before")
 
     def test_the_commit_s_links_are_followed_as_the_filesystem_follows_them(self):
-        """GPT review of c96bda5, F1: `link/../packs` is the parent of where the commit's link leads, not `packs`."""
+        """GPT review of c96bda5, F1: `link/../packs` is the parent of where a link leads, not `packs`. Break test
+        of a03f4bb, H2: through a link the commit holds, which a checkout with core.symlinks=false holds as a file
+        of its target's text, the copy cannot be read, and the link's target is not shown; through a link of the
+        checkout's own it is looked up, `..` after it."""
         tail = Path("host") / "p" / "manifest.json"
         (self.tree / "sub" / "deep").mkdir(parents=True)
         os.symlink(Path("sub") / "deep", self.tree / "link")
@@ -1072,8 +1075,16 @@ class PackRoots(unittest.TestCase):
                            (self.tree / "packs", "the commit's, by the name alone\n")):
             (root / tail).parent.mkdir(parents=True)
             (root / tail).write_text(text, encoding="utf-8")
-        self.assertEqual(self.candidates(str(Path("link") / ".." / "packs"), checkout=self.user)[0],
-                         self.tree / "sub" / "packs" / tail)
+        up = str(Path("link") / ".." / "packs")
+        self.check.USER_CHECKOUT = self.user
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": up}):
+            where, found = self.check.manifest_candidates("host", "p")[1]
+        self.assertEqual(where, self.tree / "link")
+        self.assertIn(f"not modeled: {self.user / 'link'} is a link in the commit", found)
+        self.assertNotIn(str(Path("sub") / "deep"), found)
+        os.unlink(self.tree / "link")
+        os.symlink(Path("sub") / "deep", self.user / "link")      # the checkout's own: the commit holds none
+        self.assertEqual(self.candidates(up, checkout=self.user)[0], self.tree / "sub" / "packs" / tail)
 
     def manifest_at(self, root: Path, raw: bytes) -> None:
         where = root / "packs" / "host" / "p" / "manifest.json"
@@ -1106,17 +1117,19 @@ class PackRoots(unittest.TestCase):
         """GPT review of 21880ae, F4: "no links declared" needs the pack to be in no root. A copy of the manifest
         that is there but cannot be read (a loop, a link that leads nowhere, a directory), in the commit or in the
         working tree, is not absence: with no copy matching, the check fails, naming it. A matching copy elsewhere
-        is still used."""
+        is still used. Break test of a03f4bb, H2: a link the commit holds there is refused as one, before its
+        target is read."""
         good = b'{"checkout": {"links": ["a"]}}\n'
         sha = self.check.text_hash(good)
         where = Path("packs") / "host" / "p" / "manifest.json"
         absent = mock.patch.object(self.check, "manifest_at_revision", return_value=("absent", None, None))
         with absent:
             self.assertEqual(self.links(sha), (None, None), "precondition: nothing anywhere is absence")
-        for label, make, says in (
-                ("a loop", lambda f: os.symlink("manifest.json", f), "not readable"),
-                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), "a link that leads nowhere"),
-                ("a directory", lambda f: f.mkdir(), "a directory")):
+        held = f"not readable (not modeled: {self.user / where} is a link in the commit"
+        for label, make, says, commit_says in (
+                ("a loop", lambda f: os.symlink("manifest.json", f), "not readable", held),
+                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), "a link that leads nowhere", held),
+                ("a directory", lambda f: f.mkdir(), "a directory", "a directory")):
             for side in (self.tree, self.user):
                 with self.subTest(copy=label, side=side.name):
                     (side / where).parent.mkdir(parents=True)
@@ -1126,7 +1139,7 @@ class PackRoots(unittest.TestCase):
                             links, why = self.links(sha)
                         self.assertIsNone(links)
                         self.assertIn("cannot be read", why)
-                        self.assertIn(says, why)
+                        self.assertIn(commit_says if side == self.tree else says, why)
                         other = self.user if side == self.tree else self.tree
                         (other / where).parent.mkdir(parents=True)
                         (other / where).write_bytes(good)

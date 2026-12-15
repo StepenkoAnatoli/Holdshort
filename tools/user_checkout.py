@@ -19,8 +19,10 @@ What the old HOME showed is split in two, and each check reads both:
     audit), looked up as the filesystem would look it up in the stash-based hook's checkout
     (locate()): component by component, each entry below the checkout the commit's (the
     committed tree) or, where the commit has none, the checkout's own (untracked, ignored, its
-    .git); a link followed with the target the commit gives it; `..` after the links before it;
-    the checkout entered by any name that reaches its directory and left by `..` above it.
+    .git); a link the commit holds refused wherever the lookup would go through it or read it,
+    as a checkout with core.symlinks=false holds it as a file of its target's text, and any
+    other link followed; `..` after the links before it; the checkout entered by any name that
+    reaches its directory and left by `..` above it.
     What the commit changes there (committed(), changes()) is read; a location where it changes
     nothing (outside the checkout, untracked, or where the working tree's own lookup succeeds and
     ends at the same entry: device and inode, never the names alone) is the machine's. A
@@ -534,11 +536,16 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
     """Look `location` up as the filesystem would in the user's checkout with the commit in it (the stash-based
     hook's view): component by component from the root, each entry below the checkout taken from `tree` (the
     commit) and, where the commit has none, from `checkout` itself (its untracked and ignored files, its .git).
-    A link is followed with its own target as the commit holds it; `..` is taken after the links before it, so
-    `link/..` is the link target's parent; the checkout is entered wherever the walk reaches its directory, by any
-    name (a link to it, /var for /private/var, another case), and left by `..` above it; anything else is the
-    machine's, as it is. A relative `location` is taken from `checkout`. With follow=False a last link is not
-    followed: it is "present", of kind "link". A trailing slash or a last `.` component, in `location` given as a
+    A link the commit holds is refused (an "error" whose message begins with NOT_MODELED) wherever the lookup
+    would go through it or end at it, its target never read: a checkout with core.symlinks=false holds it as a
+    regular file of its target's text, which git lets be anything (`git add` of a file over a link keeps the link's
+    mode), so which entry a checkout of the commit holds there cannot be told (break test of a03f4bb, H2). Any
+    other link (the checkout's own, the machine's) is followed with its own target; `..` is taken after the links
+    before it, so `link/..` is the link target's parent; the checkout is entered wherever the walk reaches its
+    directory, by any name (a link to it, /var for /private/var, another case), and left by `..` above it; anything
+    else is the machine's, as it is. A relative `location` is taken from `checkout`. With follow=False a last link,
+    the commit's too, is not followed: it is "present", of kind "link" (a walk lists it, and a later lookup that
+    reads it refuses it). A trailing slash or a last `.` component, in `location` given as a
     string or in a link's target, requires a directory there, as the filesystem requires one (_wants_dir()).
     On Windows (WINDOWS), `..` is taken by name, as Windows takes it: `location` is made absolute and normal first
     (windows_full()), and a link's relative target is joined by name to the directory that holds the link, as the
@@ -649,16 +656,21 @@ def locate(location: str | os.PathLike, checkout: Path, tree: Path, follow: bool
                 return Location("error", where, holder, used_commit=used, error=os.strerror(errno.ELOOP))
             if not todo and not follow:
                 return Location("present", where, holder, "link", used)
+            if holder == "commit":
+                # A checkout with core.symlinks=false holds the commit's link as a file of its target's text, and
+                # git can store any text there (`git add` of a file over a link keeps mode 120000): the walk followed
+                # the link, which led nowhere, while that checkout held the credential line itself (break test of
+                # a03f4bb, H2). Which entry a checkout of the commit holds here cannot be told, so the link is
+                # refused wherever a lookup would go through it or read it; its target is never read nor shown.
+                return Location("error", where, "commit", used_commit=True,
+                                error=f"{NOT_MODELED}: {checkout.joinpath(*pos, name)} is a link in the commit, "
+                                      "which a checkout with core.symlinks=false holds as a file of the link's "
+                                      "target text: what a checkout of the commit holds there cannot be told")
             if not todo and final_link is None:
                 final_link = (where, holder)
-            try:
-                raw_target = os.readlink(where)
-            except OSError as e:
-                # the commit's link, whose target the commit's tree will not give: refused as the commit's, where the
-                # error escaped locate() (GPT review of 7e8cebe, R32-F3); the machine's is raised as it was
-                if holder == "commit":
-                    raise _unread(e, where) from e
-                raise
+            # the checkout's own link or the machine's: the commit's is refused above, before its target is read, so
+            # a readlink() error on one (GPT review of 7e8cebe, R32-F3) is no longer met
+            raw_target = os.readlink(where)
             if WINDOWS:             # joined by name to the directory that holds the link, then walked from its root
                 try:
                     full = windows_full(raw_target, str(cur if pos is None else entered.joinpath(*pos)), verbatim=True)

@@ -50,12 +50,15 @@ user's checkout):
     USERPROFILE names another, and without FREEBUFF_APP_DB_DIR, so the default
     <home>/.config/freebuff-desktop is always read) is looked up as the filesystem
     would in CHECKOUT with the commit in it (tools/user_checkout.py locate(): the
-    commit's entries and links, `..` after them, CHECKOUT by any name). Every one that
+    commit's entries, a link the commit holds refused wherever the lookup meets it, as a
+    checkout with core.symlinks=false holds it as a file of its target's text, other links
+    followed, `..` after them, CHECKOUT by any name). Every one that
     is a directory there, whether the commit changes it or not, is listed as that
     checkout held it (the commit's entries and the checkout's own), and each store
     below it is decided on its own: one the commit changes (an entry of the commit on
     its way, and the working tree's lookup does not end at the same entry) is
-    scanned, wherever the commit's links lead; one it does not change is left to the
+    scanned, and one the commit holds as a link, or reaches through one, fails closed;
+    one it does not change is left to the
     --user-checkout run only where that run's own scan lists it (the root it selects,
     walked as it walks it), and is scanned here otherwise: that run may read another
     root (the commit can make another default root the first directory, and

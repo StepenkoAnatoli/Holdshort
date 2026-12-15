@@ -80,15 +80,18 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     its default place in that home whatever the environment names, so a variable can add places
     but never take the commit's default ones out: user_checkout.readings()) is looked up as the
     filesystem would in CHECKOUT with the commit in it (user_checkout.locate(): the commit's
-    entries and links, `..` after them, CHECKOUT by any name), and read where the commit changes
+    entries, a link the commit holds on the way or at the end refused, as a checkout with
+    core.symlinks=false holds it as a file of its target's text, other links followed, `..`
+    after them, CHECKOUT by any name), and read where the commit changes
     what is there: an entry of the commit is on the way, and the working tree's own lookup does
     not succeed and end at the same file or directory (user_checkout.changes()). The rest is the
     machine's, which the --user-checkout run reads; the OS store is not read. Read in the
     commit: the legacy custody folder, in any form, fails closed; .git-credentials lines, inline
     hosts.yml tokens and .secrets/holdshort entry names are committed-credential findings,
     whatever helper is configured; a .git-credentials, hosts.yml or .secrets/holdshort the
-    commit holds as the wrong kind of entry fails closed, while one that is not there (missing,
-    or a link that leads nowhere) is not read, as git and gh do not read it. Every git config
+    commit holds as the wrong kind of entry, or as a link or through one, fails closed (its
+    target never read nor shown), while one that is not there (missing, or a link of the
+    machine's that leads nowhere) is not read, as git and gh do not read it. Every git config
     file git reads in CHECKOUT (the global, XDG and system files as git chooses them,
     GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built with, at the
     path git names for it whatever the machine's copy holds, empty or not there included (where
@@ -100,8 +103,8 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
     looked up the same way: one the commit changes, or that one the commit changes includes,
     fails closed where git would refuse it (not a file, not parseable, includes nested too
     deep). Stricter than the stash-based hook: every includeIf condition is taken as met, and a
-    location the commit leads outside what it holds (through a link, or a directory the working
-    tree has as something else), where the working tree does not lead, fails closed
+    location the commit leads outside what it holds (a directory the working tree has as
+    something else), where the working tree does not lead, fails closed
     (user_checkout.elsewhere()): what is there cannot be judged as the commit's.
 
 Output discipline: target names, hosts, usernames and helper names only — never a

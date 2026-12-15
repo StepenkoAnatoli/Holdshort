@@ -1215,7 +1215,13 @@ class HomeChecks(unittest.TestCase):
                     f.write_text(f"[include]\n\tpath = {(self.tmp / 'outside-broken').as_posix()}\n",
                                  encoding="utf-8")), 2),
                 ("a directory in the commit", lambda f: f.mkdir(), 2),
-                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), 0),
+                # break test of a03f4bb, H2: a link the commit holds is refused, before its target is read, where git
+                # skipped one that leads nowhere: a checkout with core.symlinks=false holds it as a file of its
+                # target's text, which git reads
+                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), 2),
+                ("a link to a valid file", lambda f: (
+                    (f.parent / "valid").write_text("[core]\n\tabbrev = 9\n", encoding="utf-8"),
+                    os.symlink("valid", f)), 2),
                 ("not in the commit", lambda f: None, 0))):
             with self.subTest(commit=label):
                 tree = self.tree(f"nested-{n}")
@@ -1242,9 +1248,10 @@ class HomeChecks(unittest.TestCase):
                 committed, user, out = self.runs("credential_hygiene", env, tree)
                 self.assertEqual((committed, user), (committed_exit, user_exit), out)
 
-    def test_a_path_is_followed_through_the_commit_s_links(self):
-        """GPT review of c96bda5, F1: `link/../app` names the directory beside where the commit's link leads,
-        and a link the commit holds is followed with the commit's target."""
+    def test_a_path_is_followed_through_the_links_the_commit_does_not_hold(self):
+        """GPT review of c96bda5, F1: `link/../app` names the directory beside where a link leads. Break test of
+        a03f4bb, H2: a link the commit holds is refused, even one the working tree holds alike (a checkout with
+        core.symlinks=false holds it as a file of its target's text), and the checkout's own link is followed."""
         (self.user / f"{_REL}app").mkdir()                     # the working tree's: clean
         env = {**self.base, "FREEBUFF_APP_DB_DIR": f"{_REL}link/../{_REL}app"}
         tree = self.tree("links")
@@ -1263,19 +1270,24 @@ class HomeChecks(unittest.TestCase):
             self.assertEqual((committed, user), (2, 0), out)
             self.assertIn("which in the commit is a file, not a directory", out)
             return
+        self.assertEqual((committed, user), (2, 0), out)
+        self.assertIn(f"{self.user / f'{_REL}link'} is a link in the commit", out)
+        os.unlink(tree / f"{_REL}link")                 # the checkout's own link alone: followed, `..` after it
+        committed, user, out = self.runs("app_db_secrets", env, tree)
         self.assertEqual((committed, user), (1, 0), out)
         self.assertIn(str(tree / "sub" / f"{_REL}app"), out)
-        for n, (label, make) in enumerate((
-                ("a link that leads nowhere", lambda t: os.symlink("nowhere", t / "sub" / f"{_REL}app")),
-                ("a file", lambda t: (t / "sub" / f"{_REL}app").write_text("x\n", encoding="utf-8")))):
+        for n, (label, make, says) in enumerate((
+                ("a link the commit holds, leading nowhere",
+                 lambda t: os.symlink("nowhere", t / "sub" / f"{_REL}app"), "is a link in the commit"),
+                ("a file", lambda t: (t / "sub" / f"{_REL}app").write_text("x\n", encoding="utf-8"),
+                 "not a directory"))):
             with self.subTest(app_root=label):
                 tree = self.tree(f"links-{n}")
                 (tree / "sub" / "deep").mkdir(parents=True)
-                os.symlink(Path("sub") / "deep", tree / f"{_REL}link")
                 make(tree)
                 committed, user, out = self.runs("app_db_secrets", env, tree)
                 self.assertEqual((committed, user), (2, 0), out)
-                self.assertIn("not a directory", out)
+                self.assertIn(says, out)
 
     def test_a_place_the_working_tree_cannot_reach_is_not_the_same_place(self):
         """GPT review of 21880ae, F2: GH_CONFIG_DIR=a/../gh, with `a` a directory in the commit and a file in the
@@ -1542,9 +1554,16 @@ def isolates_at_load(source: str) -> bool:
 class Locate(unittest.TestCase):
     """tools/user_checkout.py locate(): a path as the filesystem resolves it in the user's checkout with the
     commit in it, the stash-based hook's view (GPT review of c96bda5, F1). The commit's entries come from the
-    committed tree, each link with the target the commit gives it; `..` comes after the links before it; the
-    checkout is entered by any name for it; an entry the commit lacks is the checkout's own (untracked, ignored,
-    its .git)."""
+    committed tree, a link the commit holds refused wherever the lookup meets it, before its target is read (break
+    test of a03f4bb, H2: a checkout with core.symlinks=false holds it as a file of its target's text); `..` comes
+    after the links before it; the checkout is entered by any name for it; an entry the commit lacks is the
+    checkout's own (untracked, ignored, its .git), and a link of the checkout's own is followed."""
+
+    def refused(self, found, link):
+        """`found` is the refusal of the link the commit holds at `link`, its target unread."""
+        self.assertEqual((found.state, found.holder, found.used_commit), ("error", "commit", True))
+        self.assertTrue(found.error.startswith(self.uc.NOT_MODELED), found.error)
+        self.assertIn(f"{self.user / link} is a link in the commit", found.error)
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
@@ -1559,10 +1578,11 @@ class Locate(unittest.TestCase):
     def at(self, rel):
         return self.uc.locate(self.user / rel, self.user, self.commit)
 
-    def test_dot_dot_follows_the_commit_s_link_before_it(self):
-        # GPT's case: `link` -> sub/deep, so `link/../target` is sub/target, not the checkout's target.
-        # The working tree's link leads elsewhere: the commit's target is the one followed. Windows takes `..` by
-        # name before the lookup (GPT review of 7133cc0, R20-F2): there `link/../target` is the commit's `target`.
+    def test_dot_dot_follows_the_link_before_it(self):
+        # GPT's case: `link` -> sub/deep, so `link/../target` is sub/target, not the checkout's target. Windows takes
+        # `..` by name before the lookup (GPT review of 7133cc0, R20-F2): there `link/../target` is the commit's
+        # `target`. The commit's link is refused, whatever the working tree's (break test of a03f4bb, H2); the
+        # checkout's own is followed.
         for root in (self.commit, self.user):
             (root / "sub" / "deep").mkdir(parents=True)
             (root / "elsewhere").mkdir()
@@ -1577,6 +1597,12 @@ class Locate(unittest.TestCase):
                              ("present", self.commit / "target", "commit", "file"))
             self.assertEqual(self.at(Path("link") / "..").path, self.commit)
             return
+        self.refused(found, "link")
+        self.refused(self.at(Path("link") / ".."), "link")
+        os.unlink(self.commit / "link")
+        os.unlink(self.user / "link")
+        os.symlink(Path("sub") / "deep", self.user / "link")      # the checkout's own: the commit holds none
+        found = self.at(Path("link") / ".." / "target")
         self.assertEqual((found.state, found.path, found.holder, found.kind),
                          ("present", self.commit / "sub" / "target", "commit", "dir"))
         self.assertEqual(self.at(Path("link") / "..").path, self.commit / "sub")
@@ -1595,18 +1621,21 @@ class Locate(unittest.TestCase):
                 found = self.uc.locate(name, self.tmp / "alias", self.commit)
                 self.assertEqual((found.path, found.holder), (self.commit / "x", "commit"))
         (self.tmp / "outside").mkdir()
-        os.symlink(Path("..") / "outside", self.commit / "up")         # the commit leads out of the checkout
+        os.symlink(Path("..") / "outside", self.user / "up")           # the checkout's own leads out of it
         out = self.at("up")
         self.assertEqual((out.state, out.path, out.holder), ("present", self.tmp / "outside", "machine"))
-        self.assertIsNotNone(self.uc.committed(self.user / "up", self.user, self.commit),
-                             "the working tree has no such link: the commit changes what is read there")
-        os.symlink(Path("..") / "outside", self.user / "up")
         self.assertIsNone(self.uc.committed(self.user / "up", self.user, self.commit),
-                          "the working tree leads there too: the run on the user's checkout reads it")
-        os.symlink(self.user / "sub", self.commit / "absolute")        # an absolute link back into the checkout
+                          "the commit holds no such link: the run on the user's checkout reads it")
+        os.symlink(Path("..") / "outside", self.commit / "up")         # the commit's, the same: refused (H2)
+        self.refused(self.at("up"), "up")
+        self.assertIsNotNone(self.uc.committed(self.user / "up", self.user, self.commit),
+                             "a link the commit holds is refused even where the working tree holds it alike")
+        os.symlink(self.user / "sub", self.user / "absolute")          # an absolute link back into the checkout
         (self.commit / "sub").mkdir()
         (self.commit / "sub" / "y").write_text("y\n", encoding="utf-8")
         self.assertEqual(self.at(Path("absolute") / "y").path, self.commit / "sub" / "y")
+        os.symlink(self.user / "sub", self.commit / "absolute")
+        self.refused(self.at(Path("absolute") / "y"), "absolute")
 
     def test_what_the_commit_lacks_is_the_checkout_s_own(self):
         (self.user / "ignored").mkdir()
@@ -1635,31 +1664,49 @@ class Locate(unittest.TestCase):
         self.assertEqual(self.at(Path("d") / "h").state, "missing")
 
     def test_absent_dangling_wrong_type_and_loops_are_told_apart(self):
+        # the checkout's own links, which are followed; the commit's are refused (break test of a03f4bb, H2), and a
+        # last one is still listed, unfollowed, as a link
         (self.commit / "file").write_text("f\n", encoding="utf-8")
-        os.symlink("nowhere", self.commit / "dangling")
-        os.symlink("loop-b", self.commit / "loop-a")
-        os.symlink("loop-a", self.commit / "loop-b")
-        os.symlink("nowhere", self.commit / "dangling-dir")
-        for rel, state in (("absent", "missing"), (Path("file") / "x", "missing"), ("dangling", "dangling"),
-                           (Path("dangling-dir") / "x", "missing"), ("loop-a", "error"), ("file", "present")):
-            with self.subTest(rel=str(rel)):
-                self.assertEqual(self.at(rel).state, state)
-        self.assertEqual(self.at("dangling").path, self.commit / "dangling")
-        self.assertEqual(self.uc.locate(self.user / "dangling", self.user, self.commit, follow=False).kind, "link")
+        for holder in (self.user, self.commit):
+            os.symlink("nowhere", holder / "dangling")
+            os.symlink("loop-b", holder / "loop-a")
+            os.symlink("loop-a", holder / "loop-b")
+            os.symlink("nowhere", holder / "dangling-dir")
+            for rel, state in (("absent", "missing"), (Path("file") / "x", "missing"), ("dangling", "dangling"),
+                               (Path("dangling-dir") / "x", "missing"), ("loop-a", "error"), ("file", "present")):
+                with self.subTest(holder=holder.name, rel=str(rel)):
+                    found = self.at(rel)
+                    if holder == self.commit and str(rel) not in ("absent", "file", str(Path("file") / "x")):
+                        self.refused(found, Path(rel).parts[0])
+                    else:
+                        self.assertEqual(found.state, state)
+            unfollowed = self.uc.locate(self.user / "dangling", self.user, self.commit, follow=False)
+            self.assertEqual((unfollowed.state, unfollowed.kind), ("present", "link"))
+        self.assertEqual(self.uc.locate(self.user / "dangling", self.user, self.commit, follow=False).path,
+                         self.commit / "dangling")
+        os.unlink(self.commit / "dangling")
+        self.assertEqual(self.at("dangling").path, self.user / "dangling")
 
     @unittest.skipIf(sys.platform == "win32", "the links are POSIX links")
     def test_a_trailing_slash_or_a_last_dot_requires_a_directory(self):
-        """GPT review of fe30970, F2: Path() drops a trailing slash and a last `.`, so the commit's link to `plain/`
-        or `plain/.`, with `plain` a file, was found as that file; the filesystem refuses both (ENOTDIR), and git
+        """GPT review of fe30970, F2: Path() drops a trailing slash and a last `.`, so a link to `plain/` or
+        `plain/.`, with `plain` a file, was found as that file; the filesystem refuses both (ENOTDIR), and git
         skips such a config file. A directory passes either way. The same for a location given as a string. Each
-        relative link is also looked up by the filesystem itself, in the commit's directory, which holds it."""
-        (self.commit / "plain").write_text("not config\n", encoding="utf-8")
-        (self.commit / "dir").mkdir()
+        relative link is also looked up by the filesystem itself, in the checkout, which holds it beside a copy of
+        what the commit holds. The links are the checkout's own: the commit's are refused, before their target is
+        read (break test of a03f4bb, H2)."""
+        for root in (self.commit, self.user):
+            (root / "plain").write_text("not config\n", encoding="utf-8")
+            (root / "dir").mkdir()
+        for spelled in ("plain/", "dir"):
+            with self.subTest(the_commit_s=spelled):
+                os.symlink(spelled, self.commit / f"held-{spelled.strip('/')}")
+                self.refused(self.at(f"held-{spelled.strip('/')}"), f"held-{spelled.strip('/')}")
         for n, target in enumerate(("plain/", "plain/.", "plain//", "dir/", "dir/.", "dir/./", "plain", "dir")):
             wants = "dir" if target.startswith("dir") else "file" if target == "plain" else None
             for spelled in (target, f"{self.user}/{target}"):
                 with self.subTest(target=spelled):
-                    link = self.commit / f"link-{n}-{len(spelled)}"
+                    link = self.user / f"link-{n}-{len(spelled)}"
                     os.symlink(spelled, link)
                     found = self.at(link.name)
                     if wants is None:

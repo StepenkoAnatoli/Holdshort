@@ -984,8 +984,10 @@ class CredentialHygiene(unittest.TestCase):
 
     # C27 ------------------------------------------------------------------
     def test_c27_there_but_not_readable_is_not_absent(self):
-        """GPT review of c96bda5, F4: what is not there (missing, or a link that leads nowhere) is skipped as
-        gh and git skip it; what is there but is not a file (a directory) fails closed, as they would."""
+        """GPT review of c96bda5, F4: what is not there is skipped as gh and git skip it; what is there but is not a
+        file (a directory) fails closed, as they would. A link the commit holds there, even one that leads nowhere,
+        fails closed too: a checkout with core.symlinks=false holds it as a file of its target's text (break test of
+        a03f4bb, H2; C64)."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1004,12 +1006,13 @@ class CredentialHygiene(unittest.TestCase):
 
             for n, (rel, make, expected, says) in enumerate((
                     (".gitconfig", lambda f: f.mkdir(), 2, "git cannot read it as config"),
-                    (".gitconfig", lambda f: os.symlink("nowhere", f), 0, ""),
+                    (".gitconfig", lambda f: os.symlink("nowhere", f), 2, "is a link in the commit"),
                     (".config/gh/hosts.yml", lambda f: f.mkdir(), 2, "not a file gh can read"),
-                    (".config/gh/hosts.yml", lambda f: os.symlink("nowhere", f), 0, ""),
+                    (".config/gh/hosts.yml", lambda f: os.symlink("nowhere", f), 2, "is a link in the commit"),
                     (".git-credentials", lambda f: f.mkdir(), 2, "not a file git's credential store can read"),
-                    (".git-credentials", lambda f: os.symlink("nowhere", f), 0, ""),
-                    (".secrets/smart-router", lambda f: os.symlink("nowhere", f), 2, "legacy custody folder"),
+                    (".git-credentials", lambda f: os.symlink("nowhere", f), 2, "is a link in the commit"),
+                    (".secrets/smart-router", lambda f: f.mkdir(), 2, "legacy custody folder"),
+                    (".secrets/smart-router", lambda f: os.symlink("nowhere", f), 2, "is a link in the commit"),
                     (".secrets/holdshort", lambda f: f.write_text("x\n", encoding="utf-8"), 2,
                      "exists but is not a directory"))):
                 with self.subTest(rel=rel, expected=expected):
@@ -1029,9 +1032,12 @@ class CredentialHygiene(unittest.TestCase):
 
     # C28 ------------------------------------------------------------------
     def test_c28_a_place_the_commit_leads_elsewhere_fails_closed(self):
-        """A link in the commit that leads a location outside the commit, where the working tree leads elsewhere:
-        what is there is the machine's, which the commit's run cannot judge as the commit's and the run on the
-        checkout does not read, so the commit's run refuses (user_checkout.elsewhere())."""
+        """A link in the commit that leads a location outside the commit: what is there is the machine's, which the
+        commit's run cannot judge as the commit's. The commit's run refused it where the working tree leads
+        elsewhere (user_checkout.elsewhere()), and left it to the run on the checkout where the working tree held
+        the same link. A link the commit holds is now refused wherever a lookup meets it, the same link in the
+        working tree or not, its target never shown: a checkout with core.symlinks=false holds it as a file of its
+        target's text (break test of a03f4bb, H2; C64)."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1061,14 +1067,17 @@ class CredentialHygiene(unittest.TestCase):
                     os.symlink(target, tree / rel)
                     done = committed(tree)
                     self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-                    self.assertIn(f"the commit leads {rel}", done.stderr)
+                    self.assertIn(f"{rel} is a link in the commit", done.stderr)
                     self.assertNotIn("not-a-real-token", done.stdout + done.stderr)
+                    self.assertNotIn(str(target), done.stdout + done.stderr)
                 with self.subTest(rel=rel, working_tree="the same link"):
                     (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
                     os.symlink(target, checkout / rel)
                     try:
                         done = committed(tree)
-                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn(f"{rel} is a link in the commit", done.stderr)
+                        self.assertNotIn(str(target), done.stdout + done.stderr)
                     finally:
                         os.unlink(checkout / rel)
 
@@ -1467,7 +1476,9 @@ class CredentialHygiene(unittest.TestCase):
         F1, an include of `plain.txt/` before one of plain.txt made the second a repeat of the first (the visit's
         identity was the Path), so plain.txt was never read; F2, a relative GIT_CONFIG_GLOBAL lost its suffix when
         taken from the checkout, and a relative GIT_CONFIG_SYSTEM was taken from it before git's normalization.
-        GPT review of 8d198f8, F1: that normalization, where it fails, leaves bytes, not characters."""
+        GPT review of 8d198f8, F1: that normalization, where it fails, leaves bytes, not characters. The commit's
+        .gitconfig as a link, to whatever target, is now refused before its target is read (break test of a03f4bb,
+        H2; C64): a checkout with core.symlinks=false holds it as a file of its target's text."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
@@ -1477,7 +1488,7 @@ class CredentialHygiene(unittest.TestCase):
             checkout, machine = tmp / "checkout", tmp / "machine"
             subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
             machine.mkdir()
-            for n, (target, expected) in enumerate((("plain.txt/", 0), ("plain.txt/.", 0), ("plain.txt", 2),
+            for n, (target, expected) in enumerate((("plain.txt/", 2), ("plain.txt/.", 2), ("plain.txt", 2),
                                                     ("conf/", 2), ("conf/.", 2))):
                 with self.subTest(target=target):
                     tree = tmp / f"tree-{n}"
@@ -1489,8 +1500,7 @@ class CredentialHygiene(unittest.TestCase):
                          str(checkout), "--committed-tree", str(tree)],
                         cwd=machine, capture_output=True, text=True, timeout=120, env=env)
                     self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
-                    if expected:
-                        self.assertIn(".gitconfig", done.stderr)
+                    self.assertIn(".gitconfig is a link in the commit", done.stderr)
             # a config file's name from the environment, as git reads it: GIT_CONFIG_GLOBAL naming plain.txt/
             tree = tmp / "tree-plain"
             tree.mkdir()
@@ -2937,7 +2947,9 @@ class CredentialHygiene(unittest.TestCase):
         commit's run passed clean with the commit's credentials file or key file unread. The error is given at
         user_checkout's `os` (lstat() of the commit's entry, or listdir() of the commit's directory that holds it),
         the seam the walk calls; the same run without it flags the file, so the error is what decides. readlink() of
-        a link the commit holds escaped locate() as an OSError where it failed (GPT review of 7e8cebe, R32-F3)."""
+        a link the commit holds escaped locate() as an OSError where it failed (GPT review of 7e8cebe, R32-F3); such
+        a link is now refused before its target is read, and C64 asserts readlink() is never asked of it (break
+        test of a03f4bb, H2)."""
         uc = cch.user_checkout
         real_os = uc.os
 
@@ -2959,23 +2971,19 @@ class CredentialHygiene(unittest.TestCase):
                 return failing
 
         # (looked up, where the error is given, call, error, the control's finding): lstat() of an entry on the
-        # way, or listdir() of the commit's directory that holds it, which _no_other_spelling() reads first, or
-        # readlink() of the commit's credentials file where it is a link
+        # way, or listdir() of the commit's directory that holds it, which _no_other_spelling() reads first
         store, key = "commit:store-file:github.com", "commit:plaintext-file:router-key-file"
         cases = (
             (".git-credentials", ".git-credentials", "lstat", errno.EIO, store),
             (".git-credentials", ".git-credentials", "lstat", errno.EACCES, store),
             (".git-credentials", ".git-credentials", "lstat", errno.EMFILE, store),
             (".git-credentials", "", "listdir", errno.EIO, store),
-            (".git-credentials", ".git-credentials", "readlink", errno.EIO, store),
             (".secrets/holdshort", ".secrets", "lstat", errno.EIO, key),
             (".secrets/holdshort", ".secrets", "listdir", errno.EIO, key),
         )
         for looked_up, failing_at, call, code, says in cases:
             with self.subTest(looked_up=looked_up, call=call, at=failing_at, error=errno.errorcode[code]), \
                     tempfile.TemporaryDirectory() as td:
-                if call == "readlink" and sys.platform == "win32":
-                    self.skipTest("the commit's link is made here as a POSIX symbolic link")
                 tmp = Path(td).resolve()
                 if says == key:
                     env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
@@ -2987,10 +2995,7 @@ class CredentialHygiene(unittest.TestCase):
                     checkout, tree = tmp / "checkout", tmp / "tree"
                     subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
                     tree.mkdir()
-                    held = "real-creds" if call == "readlink" else looked_up
-                    (tree / held).write_text(f"https://someone:{FAKE_PAT}@github.com\n", encoding="utf-8")
-                    if held != looked_up:                   # the commit's credentials file is a link to it
-                        os.symlink(held, tree / looked_up)
+                    (tree / looked_up).write_text(f"https://someone:{FAKE_PAT}@github.com\n", encoding="utf-8")
                 done, said = self._run_committed(tmp, env, checkout, tree)
                 self.assertEqual(done, 1, said)                 # control: the commit's file is flagged
                 self.assertIn(f"committed-credential: {says}", said)
@@ -3420,6 +3425,160 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(done, 2, said)
                     self.assertIn(include, said)
 
+
+    # C64 ------------------------------------------------------------------
+    def _link_case(self, tmp: Path) -> tuple[dict, Path, Path]:
+        """An empty checkout (a repository of its own) and an empty committed tree beside it."""
+        env = env_for(tmp)
+        env.pop("USERPROFILE")
+        env["HOME"] = str(tmp / "caller-home")
+        (tmp / "caller-home").mkdir()
+        checkout, tree = tmp / "checkout", tmp / "tree"
+        subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+        tree.mkdir()
+        return env, checkout, tree
+
+    def _user_run(self, tmp: Path, env: dict, checkout: Path) -> subprocess.CompletedProcess:
+        """The run on the user's checkout alone, as the gate makes it."""
+        return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                               "--user-checkout", str(checkout)], capture_output=True, text=True, timeout=120,
+                              env=env)
+
+    def _refused_unread(self, tmp: Path, env: dict, checkout: Path, tree: Path, link: str, *hidden: str):
+        """The commit's run refuses the commit's link `link` (exit 2) without asking readlink() of it, and shows
+        none of `hidden` (its target, what is behind it)."""
+        real = os.readlink
+        asked = []
+
+        def readlink(path, *args, **kwargs):
+            if os.path.normpath(os.fspath(path)).startswith(os.path.normpath(str(tree))):
+                asked.append(os.fspath(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", readlink):
+            done, said = self._run_committed(tmp, env, checkout, tree)
+        self.assertEqual(done, 2, said)
+        self.assertIn("FAIL-CLOSED", said)
+        self.assertIn(f"{link} is a link in the commit", said)
+        self.assertEqual(asked, [], "the target of a link the commit holds is never read")
+        for text in (FAKE_PAT, *hidden):
+            self.assertNotIn(text, said)
+
+    def test_c64_a_link_the_commit_holds_is_refused_wherever_a_lookup_meets_it(self):
+        """Break test of a03f4bb, H2: a checkout with core.symlinks=false (Git for Windows' usual setting; any
+        checkout may set it) holds a link the commit holds as a regular file of the link's target text, and git
+        stores any text there: `git add` of a file over a link entry keeps mode 120000. The gate's worktree holds
+        the link itself (core.symlinks=true), and locate() followed it: the commit's `.git-credentials`, a link
+        whose target text was a credential, led nowhere and was not read, and with the working tree's file deleted
+        and the deletion not staged, neither run read it; main's stash-based hook read that checkout's file and
+        flagged the credential. A link the commit holds is now refused wherever a lookup would go through it or
+        read it, on every platform, its target never read nor shown: at the end of the lookup or on the way, the
+        same link in the working tree or not, leading nowhere or somewhere, and in git config includes, direct,
+        nested and conditional. A link entry of the commit's secrets directory is flagged by name, as any entry
+        there is, and a link of the checkout's own (untracked) or the machine's is followed as before."""
+        line = f"https://someone:{FAKE_PAT}@example.invalid"
+        hosts = f"github.com:\n    oauth_token: {FAKE_PAT}\n"
+        with self.subTest(case="H2: core.symlinks=false, the credential staged as the link's target"), \
+                tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._link_case(tmp)
+            tree.rmdir()
+
+            def git(*args, data=None):
+                return subprocess.run(["git", "-C", str(checkout), *args], input=data, capture_output=True,
+                                      env=env, check=True, timeout=60).stdout
+
+            git("config", "core.symlinks", "false")
+            blob = git("hash-object", "-w", "--stdin", data=b"../shared/credentials").decode().strip()
+            git("update-index", "--add", "--cacheinfo", f"120000,{blob},.git-credentials")
+            (checkout / ".git-credentials").write_bytes(line.encode())
+            git("add", ".git-credentials")
+            self.assertEqual(git("ls-files", "-s", ".git-credentials").split()[0], b"120000",
+                             "precondition: git keeps the link's mode")
+            self.assertEqual(git("cat-file", "-p", ":.git-credentials"), line.encode(),
+                             "precondition: the credential line is the link's target")
+            (checkout / ".git-credentials").unlink()                # deleted, the deletion not staged
+            main = tmp / "main-view"                                # what the stash-based hook's checkout held
+            git("-c", "core.symlinks=false", "checkout-index", "-a", f"--prefix={main.as_posix()}/")
+            control = self._user_run(tmp, env, main)
+            self.assertEqual(control.returncode, 1, control.stdout + control.stderr)
+            self.assertIn("stale-plaintext-credential", control.stdout)
+            own = self._user_run(tmp, env, checkout)
+            self.assertEqual(own.returncode, 0, f"the working tree has none\n{own.stdout}{own.stderr}")
+            git("-c", "core.symlinks=true", "checkout-index", "-a", f"--prefix={tree.as_posix()}/")
+            if not os.path.islink(tree / ".git-credentials"):
+                # a git that cannot make a link here writes the target's text as a file, as main's view holds it
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 1, said)
+                self.assertNotIn(FAKE_PAT, said)
+            else:
+                self._refused_unread(tmp, env, checkout, tree, ".git-credentials", "shared/credentials")
+        cases = (
+            # (case, the commit's entries: name -> a link's target or a file's text, the working tree's, refused)
+            ("core.symlinks=true, the same link in the working tree", {".git-credentials": ("link", line)},
+             {".git-credentials": ("link", line)}, ".git-credentials"),
+            ("a link that leads nowhere", {".git-credentials": ("link", "nowhere-c64")}, {}, ".git-credentials"),
+            ("a link to the commit's own file", {".git-credentials": ("link", "real-c64"), "real-c64": ("file", line)},
+             {}, ".git-credentials"),
+            ("a link on the way to hosts.yml",
+             {".config": ("link", "conf-c64"), "conf-c64/gh/hosts.yml": ("file", hosts)},
+             {}, ".config"),
+            ("a link on the way to the secrets dir", {".secrets": ("link", "s-c64"),
+                                                      "s-c64/holdshort/key-c64": ("file", "x\n")}, {}, ".secrets"),
+            ("the secrets dir as a link", {".secrets/holdshort": ("link", "keys-c64"), "keys-c64/key": ("file", "x\n")},
+             {}, ".secrets/holdshort"),
+            ("a direct include", {"inc-c64.cfg": ("link", "plain-c64.cfg"), "plain-c64.cfg": ("file", "[core]\n")},
+             {".gitconfig": ("file", "[include]\n\tpath = inc-c64.cfg\n")}, "inc-c64.cfg"),
+            ("a nested include", {"a-c64.cfg": ("file", "[include]\n\tpath = inc-c64.cfg\n"),
+                                  "inc-c64.cfg": ("link", "plain-c64.cfg"), "plain-c64.cfg": ("file", "[core]\n")},
+             {".gitconfig": ("file", "[include]\n\tpath = a-c64.cfg\n")}, "inc-c64.cfg"),
+            ("a conditional include", {"inc-c64.cfg": ("link", "plain-c64.cfg"), "plain-c64.cfg": ("file", "[core]\n")},
+             {".gitconfig": ("file", '[includeIf "gitdir:/holdshort-no-such-dir-c64/"]\n\tpath = inc-c64.cfg\n')},
+             "inc-c64.cfg"),
+        )
+        for case, commit, working, refused in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = self._link_case(tmp)
+                for root, entries in ((tree, commit), (checkout, working)):
+                    for name, (kind, content) in entries.items():
+                        (root / name).parent.mkdir(parents=True, exist_ok=True)
+                        if kind == "file":
+                            (root / name).write_text(content, encoding="utf-8")
+                            continue
+                        try:
+                            os.symlink(content, root / name)
+                        except OSError as e:
+                            self.skipTest(f"no link here: {e}")
+                hidden = [content for kind, content in commit.values() if kind == "link"]
+                self._refused_unread(tmp, env, checkout, tree, refused, *hidden)
+        with self.subTest(case="a link entry of the commit's secrets dir: flagged by name"), \
+                tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
+            try:
+                os.symlink("nowhere-c64", tree / ".secrets" / "holdshort" / "linked-key")
+            except OSError as e:
+                self.skipTest(f"no link here: {e}")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 1, said)
+            self.assertIn("committed-credential: commit:plaintext-file:linked-key", said)
+            self.assertNotIn("nowhere-c64", said)
+        with self.subTest(case="the checkout's own link, untracked: the machine's, followed"), \
+                tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = self._link_case(tmp)
+            (tmp / "outside").mkdir()
+            (tmp / "outside" / "creds").write_text(line + "\n", encoding="utf-8")
+            try:
+                os.symlink(tmp / "outside" / "creds", checkout / ".git-credentials")
+            except OSError as e:
+                self.skipTest(f"no link here: {e}")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 0, said)                 # the commit holds nothing there
+            own = self._user_run(tmp, env, checkout)
+            self.assertEqual(own.returncode, 1, own.stdout + own.stderr)  # the run on the checkout follows it
+            self.assertIn("stale-plaintext-credential", own.stdout)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

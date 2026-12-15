@@ -38,9 +38,10 @@ Pack roots: a pack's manifest is looked for in the kit's subject-pack directory,
 HOLDSHORT_CALIBRATION_PACK_ROOTS names (pack_roots()). A relative one is taken from the working directory; with
 --user-checkout CHECKOUT (the pre-commit gate passes the user's checkout, tools/run_regression.py) it is taken from
 CHECKOUT, as when the gate ran there, and each manifest under it is also looked up as the stash-based hook's checkout
-held it, with the commit in it: the commit's copy wherever it holds one, by the commit's own links (this checkout,
-under the gate, holds the commit; tools/user_checkout.py locate()). The copies of both are candidates, and the
-manifest is still the one whose hash the protocol records (manifest_candidates()).
+held it, with the commit in it: the commit's copy wherever it holds one (this checkout, under the gate, holds the
+commit; tools/user_checkout.py locate(), which refuses a link the commit holds on the way, so that copy cannot be
+read). The copies of both are candidates, and the manifest is still the one whose hash the protocol records
+(manifest_candidates()).
 
 Output, one line each:   FAIL <folder> <rule>: <text>     LIMIT <folder> <rule>: <text>
 then one summary line. Exit 0 when no folder fails (a folder with limitations and no failures passes), else 1.
@@ -612,8 +613,9 @@ def manifest_candidates(kind: str, pack: str) -> list[tuple[Path, str]]:
     what_is_at(): "file", "missing", "dir", or what else is there):
     <root>/<kind>/<pack>/manifest.json under each of pack_roots(); with USER_CHECKOUT, each one named in the
     environment also as the stash-based hook's checkout held it, the commit in it (tools/user_checkout.py locate():
-    the commit's own copy, or wherever its links lead), first, unless nothing is there. Only a copy that hashes to
-    the protocol's manifest_sha256 is used; one that is there and cannot be read is not absence (manifest_links())."""
+    the commit's own copy; one reached through a link the commit holds cannot be read), first, unless nothing is
+    there. Only a copy that hashes to the protocol's manifest_sha256 is used; one that is there and cannot be read
+    is not absence (manifest_links())."""
     out: list[tuple[Path, str]] = []
     for i, root in enumerate(pack_roots()):
         where = root / kind / pack / "manifest.json"
