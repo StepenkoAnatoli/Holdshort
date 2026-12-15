@@ -1728,7 +1728,7 @@ def startup_sitecustomize(python: str, role: str) -> str | None:
     if (python, role) not in STARTUPS:
         env = {k: v for k, v in os.environ.items()
                if k != "HOLDSHORT_RECORD" and not k.startswith("HOLDSHORT_RECORD_HOOK_")}
-        done = subprocess.run([python, *LAUNCH_ROLES[role], "-c", SITECUSTOMIZE_PROBE], capture_output=True, text=True,
+        done = run_bounded([python, *LAUNCH_ROLES[role], "-c", SITECUSTOMIZE_PROBE], capture_output=True, text=True,
                               timeout=60, env=env, check=False)
         if done.returncode != 0:
             raise AssertionError(f"the startup probe failed under {python} ({done.returncode}): {done.stderr[-2000:]}")
@@ -1800,7 +1800,7 @@ def recording_site(python: str) -> str:
     """The site-packages directory of PYTHON whose .pth files it reads at every start: its purelib where site lists it,
     else the first directory site lists that exists (asked of PYTHON itself, -I)."""
     ask = "import json, site, sysconfig; print(json.dumps([site.getsitepackages(), sysconfig.get_path('purelib')]))"
-    done = subprocess.run([python, "-I", "-c", ask], capture_output=True, text=True, timeout=60, check=False)
+    done = run_bounded([python, "-I", "-c", ask], capture_output=True, text=True, timeout=60, check=False)
     if done.returncode != 0:
         raise AssertionError(f"{python} could not name its site-packages ({done.returncode}): {done.stderr[-1000:]}")
     sites, purelib = json.loads(done.stdout.strip().splitlines()[-1])
@@ -1982,6 +1982,43 @@ def ready_line(stream, seconds: float, who: str) -> bytes:
                 raise AssertionError(f"{who} ended before it said ready: {line!r}")
             line += chunk
     return line.split(b"\n")[0]
+
+
+def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeout: float = 60.0, check: bool = False,
+                after_kill: float = 10.0, **popen_kwargs) -> subprocess.CompletedProcess:
+    """ARGS run as subprocess.run(ARGS, capture_output=True, timeout=TIMEOUT, ...) runs it, but with every wait bounded
+    (GPT's seventy-fourth review, F4: past its timeout, subprocess.run kills its child and then waits for it with no
+    bound, and its Popen's context manager waits again on exit; on Windows its cleanup can read to the pipes' end): no
+    context manager; end_bounded's communicate(timeout=TIMEOUT), then a kill (SIGKILL; TerminateProcess on Windows)
+    and a wait of AFTER_KILL s; its pipes closed each on its own, never read to their end after the deadline. A child
+    that did not end within TIMEOUT (killed), whose kill was refused or that was not seen to end within AFTER_KILL s of
+    it, or that ended with its pipes still held (by something it started), is an AssertionError naming it, and the run
+    fails. Otherwise its CompletedProcess, its output decoded where TEXT as text=True decodes it (the locale's encoding,
+    universal newlines), and, where CHECK, CalledProcessError for a status but 0. The same on every platform."""
+    if not capture_output:
+        raise ValueError("run_bounded captures its child's output")
+    import io
+    shown = " ".join(map(str, args))
+    shown = shown if len(shown) <= 120 else shown[:117] + "..."
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
+    try:
+        out, err, hung, held, unended = end_bounded(
+            proc, timeout, after_kill, f"`{shown}`", f"`{shown}` ended, but its pipes were still held: something it "
+                                                    "started runs on")
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    if hung or held or unended:
+        raise AssertionError(unended or held or f"`{shown}` did not end within {hung} s (killed)")
+    if text:
+        out, err = (io.TextIOWrapper(io.BytesIO(data)).read() for data in (out, err))
+    done = subprocess.CompletedProcess(args, proc.returncode, out, err)
+    if check:
+        done.check_returncode()
+    return done
 
 
 # The recording hook's probe: its bound, and its bound after a SIGKILL (end_bounded); and the lock-owner test's bound
@@ -4504,7 +4541,7 @@ def c_locale_env() -> dict:
 def c_errno_texts() -> frozenset:
     """Every errno's text in the C locale, as a process under c_locale_env() prints it: asked of this Python in a child
     of its own (-I -S: no startup hook can add to its output), so this runner's own locale does not decide it."""
-    ran = subprocess.run([sys.executable, "-I", "-S", "-c", ("import errno, json, os\n"
+    ran = run_bounded([sys.executable, "-I", "-S", "-c", ("import errno, json, os\n"
                                                          "print(json.dumps([os.strerror(n) for n in sorted(errno.errorcode)]))")],
                          capture_output=True, text=True, timeout=60, check=True, env=c_locale_env())
     texts = json.loads(ran.stdout)
@@ -4923,10 +4960,10 @@ class GroupIdReuse(unittest.TestCase):
         return None, f"it ended with {probe.returncode} and printed {probe.stdout[-200:]!r} and {probe.stderr[-200:]!r}"
 
     def need_probe(self, prefix: tuple[str, ...], name: str, code: str, args: tuple, unavailable: str, cannot,
-                   run=subprocess.run) -> None:
+                   run=run_bounded) -> None:
         """Probe NAME (CODE, with ARGS) run under PREFIX, in a process of its own, with every message in the C locale
         (c_locale_env): on "ok" the test goes on; on an identified refusal, CANNOT(UNAVAILABLE: why), a skip or, under
-        the test's strict flag, a failure; on anything else, a failure (probe_answer). RUN is subprocess.run, but in this
+        the test's strict flag, a failure; on anything else, a failure (probe_answer). RUN is run_bounded, but in this
         file's tests of the probes."""
         kind, why = self.probe_answer(run([*prefix, sys.executable, "-I", "-c", code, *args], capture_output=True,
                                           text=True, timeout=60, check=False, env=c_locale_env()), name)
@@ -4951,11 +4988,11 @@ class GroupIdReuse(unittest.TestCase):
         elif kind is None:
             self.fail(f"the {name} probe gave no answer it knows (neither '{name} ok' nor an identified refusal): {why}")
 
-    def need_namespace(self, prefix: tuple[str, ...], cannot, run=subprocess.run) -> None:
+    def need_namespace(self, prefix: tuple[str, ...], cannot, run=run_bounded) -> None:
         """A pid namespace of the test's own, as PREFIX makes it (PIDNS_PROBE)."""
         self.need_probe(prefix, "PIDNS", PIDNS_PROBE, (), "no pid namespace here", cannot, run)
 
-    def need_chosen_pid(self, prefix: tuple[str, ...], cannot, run=subprocess.run) -> None:
+    def need_chosen_pid(self, prefix: tuple[str, ...], cannot, run=run_bounded) -> None:
         """The next pid chosen in the pid namespace PREFIX makes (CHOOSE_PID)."""
         self.need_probe(prefix, "CHOOSE_PID", CHOOSE_PID, (), "the next pid cannot be chosen in a pid namespace here",
                         cannot, run)
@@ -4968,7 +5005,7 @@ class GroupIdReuse(unittest.TestCase):
         self.need_namespace(prefix, self.no_pid_namespace)
         self.need_chosen_pid(prefix, self.no_pid_namespace)
 
-    def need_subreaper(self, prefix: tuple[str, ...], cannot, run=subprocess.run) -> None:
+    def need_subreaper(self, prefix: tuple[str, ...], cannot, run=run_bounded) -> None:
         """B1 and B2 check production's Linux cleanup, which its keeper verifies as a child subreaper. A process started
         as their case is (PREFIX) is asked through production's own _become_subreaper (SUBREAPER_PROBE), in a child of
         its own, so this runner's setting is never touched. Where it answers with production's own reason that it
@@ -4994,7 +5031,7 @@ class GroupIdReuse(unittest.TestCase):
         if LINUX and name in KEEPER_RECORDED_CASES:
             env.update(record_env(self))
         start = [sys.executable, "-c", wrapper] if prelude else [sys.executable]
-        done = subprocess.run([*prefix, *start, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
+        done = run_bounded([*prefix, *start, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
                                str(self.dir / "tree.py"), name], capture_output=True, text=True, timeout=120, env=env)
         # a case in a pid namespace of its own (a prefix) writes that namespace's pids, which name other processes here;
         # whatever it started ends with the namespace's first process
@@ -6034,7 +6071,7 @@ class GroupIdReuse(unittest.TestCase):
                   "        if line.startswith(b'Name:')]\n"
                   "print('RENAMED', json.dumps({'before': before, 'rc': rc, 'errno': ctypes.get_errno(),\n"
                   "                  'renamed': name == [b'Name:\\t\\xffx'], 'after': own_view()}))\n")
-        ran = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60,
+        ran = run_bounded([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60,
                              check=False)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         answer = re.fullmatch(r"RENAMED (\{.*\})\n", ran.stdout)  # its whole stdout, one line (GPT's fifty-fifth review)
@@ -6496,8 +6533,8 @@ class GroupIdReuse(unittest.TestCase):
         def run_texts(argv, **kwargs):
             texts_asked.append((argv, kwargs))
             return subprocess.CompletedProcess(argv, 0, json.dumps([str(n) for n in sorted(errno.errorcode)]) + "\n", "")
-        with mock.patch.object(subprocess, "run", run_texts):
-            c_errno_texts.__wrapped__()
+        with mock.patch.dict(globals(), {"run_bounded": run_texts}):  # its runner (run_bounded: GPT's seventy-fourth
+            c_errno_texts.__wrapped__()  # review, F4)
         self.assertEqual(len(texts_asked), 1)
         argv, kwargs = texts_asked[0]
         self.assertEqual((argv[0], argv[1:3], kwargs["env"].get("LC_ALL"), "LANGUAGE" in kwargs["env"]),
@@ -6516,7 +6553,7 @@ class GroupIdReuse(unittest.TestCase):
         with mock.patch.object(os, "strerror", translated), \
                 mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de", "LC_MESSAGES": "de_DE.UTF-8"}):
             texts = c_errno_texts()
-            c_refusals = json.loads(subprocess.run(
+            c_refusals = json.loads(run_bounded(
                 [sys.executable, "-I", "-S", "-c",
                  "import errno, json, os; print(json.dumps([os.strerror(errno.EPERM), os.strerror(errno.EACCES)]))"],
                 capture_output=True, text=True, timeout=60, check=True, env=c_locale_env()).stdout)
@@ -6608,7 +6645,7 @@ class GroupIdReuse(unittest.TestCase):
                                (("os", "pidfd_open"), ("signal", "pidfd_send_signal")))}
 
         def control(prelude):  # B3_CONTROL in a child of this Python, after PRELUDE: control_answer's (kind, why)
-            ran = subprocess.run([sys.executable, "-I", "-c", f"import os, signal, sys\n{prelude}exec(sys.argv.pop(1))",
+            ran = run_bounded([sys.executable, "-I", "-c", f"import os, signal, sys\n{prelude}exec(sys.argv.pop(1))",
                                   B3_CONTROL, token], capture_output=True, text=True, timeout=60, check=False)
             return answer(ran.returncode, ran.stdout, ran.stderr, None, None, token), ran
         normalize = ("def unexpected(*args):\n"
@@ -6665,7 +6702,7 @@ class GroupIdReuse(unittest.TestCase):
             start = (f"import os, runpy, signal, sys\n{lacking}sys.argv = sys.argv[1:]\n"
                      "runpy.run_path(sys.argv[0], run_name='__main__')")
             for name, old_kernel in (("proc-ours", "0"), ("alive", "0"), ("alive", "1")):
-                done = subprocess.run([sys.executable, "-c", start, str(self.dir / "reuse.py"), str(ROOT / "tools"),
+                done = run_bounded([sys.executable, "-c", start, str(self.dir / "reuse.py"), str(ROOT / "tools"),
                                        str(self.dir), str(self.dir / "tree.py"), name],
                                       capture_output=True, text=True, timeout=120, check=False,
                                       env=dict(os.environ, OLD_KERNEL=old_kernel))
@@ -8028,7 +8065,7 @@ class GroupIdReuse(unittest.TestCase):
                     log = where / f"{role}-{row.replace(' ', '-')}.jsonl"
                     env = {k: v for k, v in os.environ.items() if not k.startswith("HOLDSHORT_RECORD")}
                     env.update(extra, HOLDSHORT_RECORD=json.dumps({os.path.realpath(named): {"calls": str(log)}}))
-                    done = subprocess.run([sys.executable, *flags, str(script)], capture_output=True, text=True,
+                    done = run_bounded([sys.executable, *flags, str(script)], capture_output=True, text=True,
                                           timeout=60, env=env, check=False)
                     self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
                     if row == "asked":
@@ -8055,7 +8092,7 @@ class GroupIdReuse(unittest.TestCase):
         teardown fails on any hook it cannot remove (GPT's seventy-third review, F2)."""
         from unittest import mock
         where = self.dir / "probe-defects"
-        made_venv = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
+        made_venv = run_bounded([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
                                    capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
         python = str(where / "venv" / "bin" / "python")
@@ -8322,7 +8359,7 @@ class GroupIdReuse(unittest.TestCase):
             self.assertEqual(sorted(files), ["hook", "lock", "part", "pth"], files)
 
             def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
-                done = subprocess.run([*prefix, sys.executable, "-c", sweeper, *args, how], capture_output=True,
+                done = run_bounded([*prefix, sys.executable, "-c", sweeper, *args, how], capture_output=True,
                                       text=True, timeout=60, check=False)
                 self.assertEqual(done.returncode, 0, (how, done.stderr))
                 removed, failed = json.loads(done.stdout.strip().splitlines()[-1])
@@ -8375,7 +8412,7 @@ class GroupIdReuse(unittest.TestCase):
         import threading
         from unittest import mock
         where = self.dir / "bounds"
-        made_venv = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
+        made_venv = run_bounded([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
                                    capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
         python = str(where / "venv" / "bin" / "python")
@@ -8455,7 +8492,7 @@ class GroupIdReuse(unittest.TestCase):
         it with HOLDSHORT_REQUIRE_PIDNS=1. The rest of the test runs as it is."""
         from unittest import mock
         prefix = ["unshare", "-rpf", "--mount-proc"]
-        real_run = subprocess.run
+        real_run = run_bounded
         refusal = "unshare: unshare failed: Operation not permitted\n"  # EPERM's text in the C locale, as need_probe asks
         rows = {"unshare answers with something else": (2, "something else\n", "", "fail"),
                 "the namespace's child fails": (1, "", "Traceback (most recent call last):\nRuntimeError: no\n", "fail"),
@@ -8476,7 +8513,7 @@ class GroupIdReuse(unittest.TestCase):
                     result = unittest.TestResult()
                     test = GroupIdReuse("test_a_recording_hook_is_removed_only_once_its_owner_has_ended")
                     # the probe's own runner (need_namespace's RUN, as this file's tests of the probes give it), and
-                    # subprocess.run for any other way of asking it
+                    # subprocess.run, by which b50f933 and earlier asked unshare itself
                     test.need_namespace = lambda p, cannot, test=test, run=run: GroupIdReuse.need_namespace(
                         test, p, cannot, run)
                     with mock.patch.object(subprocess, "run", run), mock.patch.object(shutil, "which", lambda name: name), \
@@ -8488,6 +8525,91 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual((len(result.failures), len(result.errors), len(result.skipped)),
                                      (1, 0, 0) if expected == "fail" else (0, 0, 1), namespace_row)
                     self.assertIn("in a PID namespace of its own", namespace_row[0][0], namespace_row)
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_run_bounded_ends_within_its_bounds_whatever_its_child_does(self):
+        """GPT's seventy-fourth review, F4: the runner's own subprocess.run calls in this PR's code were taken for
+        bounded, but past its timeout subprocess.run kills its child and then waits for it with no bound, so a child
+        its kill does not end (an uninterruptible one) holds the runner for ever. They now go through run_bounded,
+        end_bounded's bounds (its timeout, then a kill and a wait of AFTER_KILL s, its pipes never read to their end).
+        Here, with a timeout and an AFTER_KILL of 1 s, every row must return within those 2 s and a margin of 3 s:
+        a child that ends at once (its CompletedProcess, its output decoded; CalledProcessError where checked and it
+        ended with 3); a child past its timeout, which its kill ends (named, and killed); a child its kill does not end
+        (Popen.kill stood in for, doing nothing, for an uninterruptible process), named as not seen to end; and a child
+        that ends at once, leaving a descendant that holds its pipes (named). Each child is this test's own (each Popen
+        recorded), ended and reaped after its row within a bound, and checked; the descendant, released by the end of
+        a pipe this test holds (it reads it to its end), is shown ended through a pidfd pinned while it runs."""
+        from unittest import mock
+        if not hasattr(os, "pidfd_open"):
+            self.pidfds_unusable("this Python has no pidfd_open, by which the descendant is shown ended")
+        import contextlib
+        import select
+        real_popen, children = subprocess.Popen, []
+
+        def recording_popen(*args, **kwargs):
+            children.append(real_popen(*args, **kwargs))
+            return children[-1]
+
+        def run(argv, **kwargs):  # (its answer, or the exception it raised; the seconds it took)
+            started = time.monotonic()
+            try:
+                with mock.patch.object(subprocess, "Popen", recording_popen):
+                    answer = run_bounded(argv, timeout=1.0, after_kill=1.0, **kwargs)
+            except (AssertionError, subprocess.SubprocessError) as e:
+                answer = e
+            return answer, time.monotonic() - started
+        holder = ("import subprocess, sys\n"  # its descendant holds its stdout and stderr, and reads stdin to its end
+                  "d = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read()'])\n"
+                  "open(sys.argv[1], 'w').write(str(d.pid))\n")
+        rows = (("it ends at once", [sys.executable, "-c", "print('ran')"], {"text": True}, None),
+                ("checked, it ends with 3", [sys.executable, "-c", "raise SystemExit(3)"], {"check": True},
+                 ("CalledProcessError", "returned non-zero exit status 3")),
+                ("past its timeout", [sys.executable, "-c", "import time; time.sleep(30)"], {},
+                 ("AssertionError", "did not end within 1.0 s (killed)")),
+                ("its kill does nothing", [sys.executable, "-c", "import time; time.sleep(30)"], {},
+                 ("AssertionError", "nor within 1.0 s of its SIGKILL")),
+                ("a descendant holds its pipes", [sys.executable, "-c", holder, str(self.dir / "descendant.pid")], {},
+                 ("AssertionError", "ended, but its pipes were still held")))
+        for row, argv, kwargs, failure in rows:
+            with self.subTest(row=row):
+                children.clear()
+                release_r = release_w = pidfd = None
+                try:
+                    with contextlib.ExitStack() as stack:
+                        if row == "its kill does nothing":
+                            stack.enter_context(mock.patch.object(real_popen, "kill", lambda proc: None))
+                        if row == "a descendant holds its pipes":
+                            release_r, release_w = os.pipe()
+                            kwargs = dict(kwargs, stdin=release_r)
+                        answer, took = run(argv, **kwargs)
+                    if row == "a descendant holds its pipes":  # pinned while it runs (blocked on the pipe)
+                        pidfd = os.pidfd_open(int((self.dir / "descendant.pid").read_text()))
+                    self.assertLess(took, 2.0 + 3.0, f"run_bounded took {took:.1f} s: {answer!r}")
+                    if failure is None:
+                        self.assertEqual((type(answer).__name__, answer.returncode, answer.stdout), ("CompletedProcess", 0, "ran\n"))
+                    else:
+                        self.assertEqual(type(answer).__name__, failure[0], repr(answer))
+                        self.assertIn(failure[1], str(answer))
+                finally:  # each child this test's own: ended and reaped within a bound; the descendant released by
+                    # the pipe's end, and shown ended through its pidfd (or ended through it, and the row fails)
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=10)
+                    for fd in (release_w, release_r):
+                        if fd is not None:
+                            os.close(fd)
+                    if pidfd is not None:
+                        ended = select.poll()
+                        ended.register(pidfd, select.POLLIN)
+                        gone = bool(ended.poll(10000))
+                        if not gone:
+                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                        os.close(pidfd)
+                        self.assertTrue(gone, "the descendant did not end once released")
+                self.assertTrue(children and all(c.returncode is not None for c in children), children)
+                if row in ("past its timeout", "its kill does nothing"):
+                    self.assertEqual(children[0].returncode, -int(signal.SIGKILL))
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_recording_hook_starts_after_the_whole_startup(self):
@@ -8511,7 +8633,7 @@ class GroupIdReuse(unittest.TestCase):
         where = self.dir / "startup"
         later, script = where / "later", where / "script.py"
         later.mkdir(parents=True)
-        made = subprocess.run([sys.executable, "-m", "venv", "--without-pip", "--system-site-packages",
+        made = run_bounded([sys.executable, "-m", "venv", "--without-pip", "--system-site-packages",
                                str(where / "venv")], capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(made.returncode, 0, made.stderr)
         python = str(where / "venv" / "bin" / "python")
@@ -8543,7 +8665,7 @@ class GroupIdReuse(unittest.TestCase):
         # where this interpreter's standard library has a sitecustomize of its own, it is found first, and the venv's
         # is never imported: the order cannot be shown through it here, and the test says so (an identified reason)
         for role, flags in LAUNCH_ROLES.items():
-            done = subprocess.run([python, *flags, str(script)], capture_output=True, text=True, timeout=60, env=base,
+            done = run_bounded([python, *flags, str(script)], capture_output=True, text=True, timeout=60, env=base,
                                   check=False)
             self.assertEqual(done.returncode, 0, done.stderr)
             found = json.loads(done.stdout.strip().splitlines()[-1])["sitecustomize"]
@@ -8564,7 +8686,7 @@ class GroupIdReuse(unittest.TestCase):
                 for how, env in (("unrecorded", base),
                                  ("recorded", dict(base, HOLDSHORT_RECORD=json.dumps({os.path.realpath(script): {
                                      "calls": str(log)}}), **{hook["variable"]: hook["value"]}))):
-                    done = subprocess.run([python, *flags, str(script)], capture_output=True, text=True, timeout=60,
+                    done = run_bounded([python, *flags, str(script)], capture_output=True, text=True, timeout=60,
                                           env=env, check=False)
                     self.assertEqual(done.returncode, 0, (how, done.stderr))
                     states[how] = json.loads(done.stdout.strip().splitlines()[-1])
