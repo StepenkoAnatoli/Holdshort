@@ -590,6 +590,8 @@ function validatePolicy(p, baseDir, frozen = false) {
     for (const f of ['qualified-at', 'expires']) {
       if (pr[f] !== undefined && pr[f] !== null && dayMs(pr[f]) === null) fail(`profile ${pr.id} ${f} must be ${QUALIFICATION_DAY}; got ${JSON.stringify(pr[f])}`);
     }
+    // and the interval they bound is not empty (R47-4): a qualified-at on or after expires qualified nothing, silently
+    if (dayMs(pr['qualified-at']) !== null && dayMs(pr.expires) !== null && !(dayMs(pr['qualified-at']) < dayMs(pr.expires))) fail(`profile ${pr.id} qualified-at ${pr['qualified-at']} is not before its expires ${pr.expires}: a qualification holds from qualified-at until expires`);
     // a qualification names a category the policy has: a misspelt one would silently never qualify. An entry may carry
     // a tier (D2), and a category is held once: two entries for it (bare and tiered, or two tiers) would make the tier ambiguous
     const held = new Map();
@@ -2592,6 +2594,9 @@ function fingerprintProblem(nowMs, pr) {
   for (const f of ['qualified-at', 'expires']) {
     if (dayMs(pr[f]) === null) return `missing or stale capability fingerprint (${f} ${JSON.stringify(pr[f])} is not a calendar day or a time)`;
   }
+  // a qualification holds from qualified-at (GPT review of #193, round 47: R47-4): only its end was checked, so a profile
+  // qualified tomorrow, or in 2062 by a typo, passed Gate 2 today
+  if (nowMs < dayMs(pr['qualified-at'])) return `missing or stale capability fingerprint (qualified-at ${pr['qualified-at']} not reached)`;
   if (nowMs >= dayMs(pr.expires)) return `missing or stale capability fingerprint (expired ${pr.expires})`;
   return null;
 }

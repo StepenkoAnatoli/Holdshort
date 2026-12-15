@@ -76,6 +76,13 @@ const POLICY_TEXT = readFileSync(POLICY_PATH, 'utf8');
 const POLICY = JSON.parse(POLICY_TEXT);
 const NOW = '2026-10-17T19:00:00Z';
 const DEADLINE = '2026-10-18T06:00:00Z';
+// a clock after every qualification date of the revisions decided here (2026-10-17 to 2026-12-01): Gate 2 refuses a
+// profile before its qualified-at (GPT review of #193, round 47: R47-4), and NOW, 2026-10-17, is before most of them.
+// The same 11 hours to the deadline as NOW to DEADLINE
+const QUALIFIED_NOW = '2026-12-02T19:00:00Z';
+const QUALIFIED_DEADLINE = '2026-12-03T06:00:00Z';
+// a request moved to that clock (the stored build request, decided at 2026-10-17T18:40:00Z, re-decided under a later revision)
+const atQualifiedNow = (r) => ({ ...r, now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE });
 const OPUS = POLICY.profiles.find((x) => x.id === 'cc-opus-high');
 const OPUS_TUPLE = `(${OPUS.id}, ${POLICY.harness.id}, anthropic, ${OPUS.model}, ${OPUS.effort}, ${OPUS.config})`;
 
@@ -4479,13 +4486,13 @@ test('fresh fingerprint: an unqualified or expired profile fails Gate 2 with "mi
   assert.match(d.candidates['cc-sonnet-high'].reason, /missing or stale capability fingerprint/);
   assert.equal(d.route, 'blocked'); // never dispatched on, and never resurrected by a profile outside the list (E01)
 
-  const expired = loadPolicy(policyWith((p) => { p.profiles.find((x) => x.id === 'cc-opus-high').expires = '2026-10-01'; }));
+  const expired = loadPolicy(policyWith((p) => { p.profiles.find((x) => x.id === 'cc-opus-high').expires = '2026-10-01'; p.profiles.find((x) => x.id === 'cc-opus-high')['qualified-at'] = '2026-09-01'; }));
   const e = computeDecision(req({ candidates: ['cc-opus-high'] }), expired, []);
   assert.equal(e.candidates['cc-opus-high']['first-failing-gate'], 2);
   assert.match(e.candidates['cc-opus-high'].reason, /missing or stale capability fingerprint \(expired 2026-10-01\)/);
 
   // equality is expiry (gates.md B02a/B02b): expires on the day `now` starts
-  const edge = loadPolicy(policyWith((p) => { p.profiles.find((x) => x.id === 'cc-opus-high').expires = '2026-10-17'; }));
+  const edge = loadPolicy(policyWith((p) => { p.profiles.find((x) => x.id === 'cc-opus-high').expires = '2026-10-17'; p.profiles.find((x) => x.id === 'cc-opus-high')['qualified-at'] = '2026-09-01'; }));
   const eq = computeDecision(req({ candidates: ['cc-opus-high'], now: '2026-10-17T00:00:00Z' }), edge, []);
   assert.equal(eq.candidates['cc-opus-high']['first-failing-gate'], 2);
 });
@@ -5609,8 +5616,8 @@ const usageCli = (trace, reading, now, policy = USAGE_POLICY_PATH) => cli(['usag
 const decideOn = (r, trace, policyPath = USAGE_POLICY_PATH) => decide(r, { traceDir: trace, policyPath });
 test('P2-4: the gate walk keeps a space between every profile id and its route kind, whatever the longest id is (cc-sonnet-medium is 16 characters)', () => {
   const trace = tmp();
-  usageCli(trace, rateLimitInfo(NOW), NOW, COMMITTED_POLICY_PATH);
-  const d = decideOn(req({ taskId: 'gw-1' }), trace, COMMITTED_POLICY_PATH);
+  usageCli(trace, rateLimitInfo(QUALIFIED_NOW), QUALIFIED_NOW, COMMITTED_POLICY_PATH);
+  const d = decideOn(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, taskId: 'gw-1' }), trace, COMMITTED_POLICY_PATH);
   const walk = d.text.split('\n').filter((l) => /^ {2}cc-/.test(l));
   assert.equal(walk.length, COMMITTED_POLICY.profiles.length, `walk lines: ${walk.length}`);   // one line per policy profile
   for (const line of walk) assert.match(line, /^ {2}(\S+) +(direct|delegate) +\S/, line);
@@ -5904,7 +5911,7 @@ const STORED_BUILD = JSON.parse(readFileSync(join(goldenDir, 'hand-sr-host-build
 // under host-policy-10 the stored request's checks name the verification in prose and satisfy no contract (Gate 3), so
 // (i) gives it checks that satisfy the committed contracts; its own checks are 'host-policy-10 routing' below
 test('committed policy (i): with no reading, the stored build request (checks satisfying the committed contracts) is blocked; every candidate that reaches Gate 4 fails it with "usage reading missing"', () => {
-  const request = { ...STORED_BUILD.request, acceptanceChecks: contractChecks(COMMITTED_POLICY, STORED_BUILD.request.category) };
+  const request = { ...atQualifiedNow(STORED_BUILD.request), acceptanceChecks: contractChecks(COMMITTED_POLICY, STORED_BUILD.request.category) };
   const d = decideOn(request, tmp(), COMMITTED_POLICY_PATH);
   assert.equal(d.route, 'blocked');
   for (const [id, want] of Object.entries(STORED_BUILD.decision.candidates)) {
@@ -5925,10 +5932,10 @@ test('committed policy (i): with no reading, the stored build request (checks sa
 // 'host-policy-4 routing: the stored build request')
 test('committed policy (ii), host-policy-3 fixture: after a fresh synthetic reading, the stored build request delegates to cc-opus-high with the usage block filled', () => {
   const trace = tmp();
-  const at = STORED_BUILD.request.now;
+  const at = QUALIFIED_NOW;
   const r = usageCli(trace, rateLimitInfo(at, { five: 0.2, seven: 0.05, fiveResetMs: 4 * HOUR, sevenResetMs: 144 * HOUR }), at, HP3_POLICY_PATH);
   assert.equal(r.code, 0, r.stderr);
-  const d = decideOn(STORED_BUILD.request, trace, HP3_POLICY_PATH);
+  const d = decideOn(atQualifiedNow(STORED_BUILD.request), trace, HP3_POLICY_PATH);
   assert.equal(d.route, 'delegate');
   assert.equal(d.decision.profile, 'cc-opus-high');
   assert.equal(d.decision.usage['reading-ts'], at);
@@ -6423,7 +6430,7 @@ test('fixture: no policy fixture sits among the decisions; every trace/decisions
   const trace = tmp();
   cpSync(join(HERE, 'trace'), trace, { recursive: true });
   const before = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
-  const r = cli(['decide', writeJson(req({ taskId: 'host-policy' })), '--trace', trace, '--policy', LIVE_OFF_PATH]);
+  const r = cli(['decide', writeJson(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, taskId: 'host-policy' })), '--trace', trace, '--policy', LIVE_OFF_PATH]);
   assert.equal(r.code, 0, r.stderr);
   assert.equal(JSON.parse(readFileSync(join(trace, 'decisions', 'host-policy-1.json'), 'utf8')).request.taskId, 'host-policy');
   assert.ok(readFileSync(join(trace, 'ledger.jsonl'), 'utf8').startsWith(before), 'appended, never rewritten');
@@ -6705,7 +6712,7 @@ const HP3_TABLE = {
   'cc-fable-max': { new: [], headroom: 230000 }
 };
 const HP3_REVIEWER = 'host-declared (lead) from calibration-1 and calibration-2 grades';
-const reqFor = (policy, category, over = {}) => ({ ...req(over), category, acceptanceChecks: policy.categories[category].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' })) });
+const reqFor = (policy, category, over = {}) => ({ ...req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, ...over }), category, acceptanceChecks: policy.categories[category].verification.map((name) => ({ command: `run '${name}'`, expect: 'pass' })) });
 
 test('fixture: trace/policies/host-policy-2.json is the pre-revision policy, byte-identical to the policy the sr-policy-3 decisions were bound to', () => {
   assert.ok(existsSync(HP2_POLICY_PATH), 'the host-policy-2 fixture exists');
@@ -7000,7 +7007,8 @@ test('usage windows (host-policy-3): the coefficients ratified from run 2 (0.05,
     assert.ok(uw['coefficient-basis'].includes(part), `coefficient-basis names ${part}`);
   }
   // the gate's arithmetic: the limit is stop-at - lead-reserve, as before
-  const d = computeDecision(req({ category: 'build-core' }), loadPolicy(HP3_POLICY_PATH), [], {}, { readings: [{ ts: NOW, windows: { five_hour: { utilization: 0.6, 'resets-at': isoAt(NOW_MS + 4 * HOUR) }, seven_day: { utilization: 0.05, 'resets-at': isoAt(NOW_MS + 144 * HOUR) } } }] });
+  const q = Date.parse(QUALIFIED_NOW);
+  const d = computeDecision(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, category: 'build-core' }), loadPolicy(HP3_POLICY_PATH), [], {}, { readings: [{ ts: QUALIFIED_NOW, windows: { five_hour: { utilization: 0.6, 'resets-at': isoAt(q + 4 * HOUR) }, seven_day: { utilization: 0.05, 'resets-at': isoAt(q + 144 * HOUR) } } }] });
   assert.equal(d.route, 'delegate');
   assert.equal(d.usage.windows.five_hour.projected, 0.6273); // 0.6 + 0.545 x 0.05
   assert.equal(d.usage.windows.five_hour['headroom-mtok'], 1); // (0.9 - 0.25 - 0.6) / 0.05
@@ -7228,10 +7236,10 @@ test('host-policy-4 routing (fixture): pin-tests -> cc-haiku-low; fix -> cc-haik
 
 test('host-policy-4 routing (fixture): the stored build request, after a fresh synthetic reading, delegates to cc-opus-high with cc-sonnet-xhigh the required reviewer ($9.41, the golden\'s $11.50 less the review difference)', () => {
   const trace = tmp();
-  const at = STORED_BUILD.request.now;
+  const at = QUALIFIED_NOW;
   const r = usageCli(trace, rateLimitInfo(at, { five: 0.2, seven: 0.05, fiveResetMs: 4 * HOUR, sevenResetMs: 144 * HOUR }), at, HP4_POLICY_PATH);
   assert.equal(r.code, 0, r.stderr);
-  const d = decideOn(STORED_BUILD.request, trace, HP4_POLICY_PATH);
+  const d = decideOn(atQualifiedNow(STORED_BUILD.request), trace, HP4_POLICY_PATH);
   assert.deepEqual([d.route, d.decision.profile, d.decision['review-profile']], ['delegate', 'cc-opus-high', 'cc-sonnet-xhigh']);
   const c = d.decision.candidates['cc-opus-high'];
   assert.deepEqual([c['work-bound-usd'], c['review-bound-usd'], c['overhead-bound-usd'], c['all-in-bound-usd']], [6.32, 2.09, 1, 9.41]);
@@ -7691,7 +7699,7 @@ test('tiers D6: under an enforced policy the DifficultyTier line follows Difficu
   const rec = ledgerLines(trace)[0];
   assert.deepEqual([rec.kind, rec['difficulty-tier'], rec['brief-fingerprint']], ['decision', 'T2', briefFingerprint(file.brief)]);
   // the recheck recomputes the Brief with the field: the decision dispatches as decided
-  const disp = cli(['dispatch', 'dt-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--policy', TIERED_PATH]);
+  const disp = cli(['dispatch', 'dt-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', QUALIFIED_NOW, '--policy', TIERED_PATH]);
   assert.equal(disp.code, 0, disp.stderr);
   assert.match(disp.stdout, /dispatch as decided \(decision seq 1\)/);
   // a blocked decision carries the line and the fields too (no Brief)
@@ -7708,11 +7716,11 @@ test('tiers D6: under an enforced policy the DifficultyTier line follows Difficu
   assert.equal('difficulty-tier' in off.record, false);
   // a decision made untiered does not dispatch under the enforced policy: the recomputed Brief gains the field (the
   // README's pending-decision note), even where the route is unchanged
-  const stale = cli(['dispatch', 'dt-3', 'cc-haiku-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--policy', TIERED_PATH]);
+  const stale = cli(['dispatch', 'dt-3', 'cc-haiku-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', QUALIFIED_NOW, '--policy', TIERED_PATH]);
   assert.equal(stale.code, 3, stale.stdout);
   assert.match(stale.stderr, /pre-dispatch recheck: the Brief changed since decision seq 1; decide again \(changed: difficulty-tier\)/);
   // and under the policy it was decided by, it dispatches
-  assert.equal(cli(['dispatch', 'dt-3', 'cc-haiku-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--policy', HP4_OFF_PATH]).code, 0);
+  assert.equal(cli(['dispatch', 'dt-3', 'cc-haiku-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', QUALIFIED_NOW, '--policy', HP4_OFF_PATH]).code, 0);
 });
 
 // D6: a decision taken under an untiered revision cannot be dispatched under the enforced one (its Brief changes), so
@@ -8652,16 +8660,16 @@ test('E7: decide, dispatch, outcome, status, rate and usage all validate the pol
   const trace = tmp();
   const good = withLine('cc-opus-high', REF_T2);
   const d = decide(hp5Req('fix', { taskId: 'e7-1', difficultyTier: 'T2' }), { traceDir: trace, policyPath: good });
-  assert.equal(cli(['dispatch', 'e7-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--policy', good]).code, 0);
+  assert.equal(cli(['dispatch', 'e7-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', QUALIFIED_NOW, '--policy', good]).code, 0);
   const before = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
   const out = writeJson(outcome({ 'task-id': 'e7-1', outcome: 'accepted', 'original-brief-fingerprint': d.briefFingerprint }));
   for (const args of [
     ['decide', writeJson(hp5Req('fix', { taskId: 'e7-2', difficultyTier: 'T1' }))],
-    ['dispatch', 'e7-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--now', NOW],
-    ['outcome', out, '--now', NOW],
+    ['dispatch', 'e7-1', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--now', QUALIFIED_NOW],
+    ['outcome', out, '--now', QUALIFIED_NOW],
     ['status', 'e7-1'],
-    ['rate', '--now', NOW],
-    ['usage', '--now', NOW]
+    ['rate', '--now', QUALIFIED_NOW],
+    ['usage', '--now', QUALIFIED_NOW]
   ]) {
     const r = cli([...args, '--trace', trace, '--policy', bad]);
     assert.equal(r.code, 2, `${args[0]}: ${r.stderr}`);
@@ -9508,7 +9516,7 @@ test('host-policy-8 (review fix 6): cc-fable-max, cc-fable-high and cc-fable-med
   const r = cli(['decide', writeJson(reqFor(live, 'review', { taskId: 'hp8-hold', difficultyTier: 'T1' })), '--trace', trace, '--policy', HP8_OFF_PATH]);
   assert.equal(r.code, 0, r.stderr);
   const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
-  const dv = cli(['dispatch', 'hp8-hold', 'cc-fable-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--deviation', 'held profile', '--policy', HP8_OFF_PATH]);
+  const dv = cli(['dispatch', 'hp8-hold', 'cc-fable-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', QUALIFIED_NOW, '--deviation', 'held profile', '--policy', HP8_OFF_PATH]);
   assert.equal(dv.code, 3, dv.stdout);
   assert.match(dv.stderr, /pre-dispatch recheck refused deviation cc-fable-high \(decision seq 1\): gate 2: missing or stale capability fingerprint \(qualified-at null\)/);
   assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger);
@@ -9795,7 +9803,7 @@ test('host-policy-9 (I3-I4): cc-fable-medium and cc-fable-high are dispatchable 
   writeFileSync(join(trace, 'usage.jsonl'), '');
   assert.equal(cli(['decide', writeJson(reqFor(live, 'pin-tests', { taskId: 'hp9-max', difficultyTier: 'T1' })), '--trace', trace, '--policy', HP9_OFF_PATH]).code, 0);
   const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
-  const dv = cli(['dispatch', 'hp9-max', 'cc-fable-max', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--deviation', 'held profile', '--policy', HP9_OFF_PATH]);
+  const dv = cli(['dispatch', 'hp9-max', 'cc-fable-max', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', QUALIFIED_NOW, '--deviation', 'held profile', '--policy', HP9_OFF_PATH]);
   assert.equal(dv.code, 3, dv.stdout);
   assert.match(dv.stderr, /gate 2: missing or stale capability fingerprint \(qualified-at null\)/);
   assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger);
@@ -10012,7 +10020,7 @@ test('fixture (host-policy-10): trace/policies/host-policy-9.json is the live po
   assert.equal(raw['verification-contracts'], undefined);
   assert.equal(loadPolicy(HP9_POLICY_PATH)['policy-revision'], 'host-policy-9');
   // the text rule: the stored build request's prose checks pass Gate 3 on the copy (its candidates fail later or not at all)
-  const d = computeDecision(STORED_BUILD.request, loadPolicy(HP9_OFF_PATH), []);
+  const d = computeDecision(atQualifiedNow(STORED_BUILD.request), loadPolicy(HP9_OFF_PATH), []);
   assert.ok(Object.values(d.candidates).every((c) => !/^verification prerequisite missing/.test(c.reason ?? '')), JSON.stringify(d.candidates));
 });
 
@@ -10029,7 +10037,7 @@ test('host-policy-10: revision 9 plus "policy-revision": "host-policy-10" and th
   assert.deepEqual(Object.keys(raw.categories).filter((c) => raw.categories[c].verification.some((n) => !Object.hasOwn(HP10_CONTRACTS, n))), HP10_BLOCKED);
   const live = loadPolicy(COMMITTED_POLICY_PATH);
   assert.equal(live['policy-revision'], 'host-policy-10');
-  assert.equal(computeDecision(STORED_BUILD.request, live, []).route, 'blocked', 'the live policy is strict: not a frozen copy');
+  assert.equal(computeDecision(atQualifiedNow(STORED_BUILD.request), live, []).route, 'blocked', 'the live policy is strict: not a frozen copy');
 });
 
 test('host-policy-10 routing: a sweep of revision 9 against revision 10 (every category, tier and undeclared, every breakpoint; default candidates and each profile alone) - with checks satisfying the contracts, build-core, build-ui, build-tests and fix decide exactly as under revision 9; review, research-collect, docs-mechanical and pin-tests block at Gate 3 on their uncontracted names; prose checks alone block every category', () => {
@@ -10078,7 +10086,7 @@ test('host-policy-10 routing: a sweep of revision 9 against revision 10 (every c
   assert.deepEqual([...routes].sort(), ['build-core blocked', 'build-core direct', 'build-tests blocked', 'build-tests delegate', 'build-tests direct', 'build-ui blocked', 'build-ui delegate', 'build-ui direct', 'fix blocked', 'fix delegate', 'fix direct']);
   assert.ok(compared > 10000, `${compared} requests swept`);
   // the stored build request as written: Gate 3 names each command contract it misses, with every alternative
-  const stored = computeDecision(STORED_BUILD.request, live, []);
+  const stored = computeDecision(atQualifiedNow(STORED_BUILD.request), live, []);
   const missing = (n) => missingText(n, HP10_CONTRACTS[n]);
   assert.equal(stored.candidates['cc-opus-high'].reason, `verification prerequisite missing: ${['typecheck', 'lint', 'unit tests red-first', 'full-suite comparison vs baseline'].map(missing).join(', ')} (blocked before start)`);
   // the CLI records the revision
@@ -10089,7 +10097,7 @@ test('host-policy-10 routing: a sweep of revision 9 against revision 10 (every c
 test('host-policy-10 contracts: what satisfies them - a plain argv starting with an alternative and its exact expect; a shell operator, a wrapper, another expect or the name in prose does not', () => {
   const live = loadPolicy(LIVE_OFF_PATH);
   const rest = contractChecks(live, 'fix').slice(1);   // fix: red-first pin per finding, full-suite comparison vs baseline
-  const pin = (check) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [check, ...rest] }), live, []).route;
+  const pin = (check) => computeDecision(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, category: 'fix', difficultyTier: 'T1', acceptanceChecks: [check, ...rest] }), live, []).route;
   const expect = 'each new test red before its fix, exit 0 after';
   for (const command of ['npx vitest run tests/a.test.ts', 'node --test hosts/claude-code/route.test.mjs', 'python3 -m unittest tools/test_redact_text.py', "node --test 'a b.test.mjs'", 'python3 -m unittest tests.test_discover', 'npx vitest run discover', "node --test 'a(b).test.mjs'"]) {
     assert.equal(pin({ command, expect }), 'delegate', command);
@@ -10114,14 +10122,14 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
   ]) assert.equal(pin({ command, expect: e }), 'blocked', `${command} / ${e}`);
   // the full suite is the runner with nothing after it
   const [pinCheck, suite] = contractChecks(live, 'fix');
-  const full = (command, e = suite.expect) => computeDecision(req({ category: 'fix', difficultyTier: 'T1', acceptanceChecks: [pinCheck, { command, expect: e }] }), live, []).route;
+  const full = (command, e = suite.expect) => computeDecision(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, category: 'fix', difficultyTier: 'T1', acceptanceChecks: [pinCheck, { command, expect: e }] }), live, []).route;
   assert.deepEqual([full('python3 tools/run_regression.py'), full('npx vitest run', 'no test that passed on the baseline fails'), full('node --test', 'no test that passed on the baseline fails')], ['delegate', 'delegate', 'delegate']);
   for (const [command, e] of [['python3 tools/run_regression.py --only x', suite.expect], ['npx vitest run tests/a.test.ts', 'no test that passed on the baseline fails'], ['node --test a.test.mjs', 'no test that passed on the baseline fails']]) {
     assert.equal(full(command, e), 'blocked', command);
   }
   // typecheck and lint by script: the script alone (npm run typecheck --if-present exits 0 when there is no script)
   const build = contractChecks(live, 'build-ui');
-  const tcLive = (command) => computeDecision(req({ category: 'build-ui', acceptanceChecks: [{ command, expect: 'exit 0' }, ...build.slice(1)] }), live, []);
+  const tcLive = (command) => computeDecision(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, category: 'build-ui', acceptanceChecks: [{ command, expect: 'exit 0' }, ...build.slice(1)] }), live, []);
   assert.equal(tcLive('npm run typecheck').route, 'delegate');
   assert.equal(tcLive('npm run typecheck --if-present').route, 'blocked');
   assert.equal(tcLive('node --check --eval 1').route, 'blocked');
@@ -10129,7 +10137,7 @@ test('host-policy-10 contracts: what satisfies them - a plain argv starting with
   // eslint need an operand
   for (const c of ['node --check hosts/claude-code/route.mjs', 'python3 -m py_compile tools/check_secrets.py', 'node --check a.mjs b.mjs']) assert.equal(tcLive(c).route, 'delegate', c);
   for (const c of ['node --check', 'python3 -m py_compile', 'node --check -']) assert.equal(tcLive(c).route, 'blocked', c);
-  const lintLive = (command) => computeDecision(req({ category: 'build-ui', acceptanceChecks: [build[0], { command, expect: 'exit 0' }, ...build.slice(2)] }), live, []).route;
+  const lintLive = (command) => computeDecision(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, category: 'build-ui', acceptanceChecks: [build[0], { command, expect: 'exit 0' }, ...build.slice(2)] }), live, []).route;
   assert.equal(live.categories['build-ui'].verification[1], 'lint');
   for (const c of ['npx eslint .', 'npx eslint hosts/claude-code/route.mjs', 'npm run lint', 'python3 tools/check_secrets.py']) assert.equal(lintLive(c), 'delegate', c);
   for (const c of ['npx eslint', 'npx eslint --max-warnings=999 .', 'npm run lint --if-present', 'python3 tools/check_secrets.py x']) assert.equal(lintLive(c), 'blocked', c);
@@ -10720,7 +10728,7 @@ test('eleventh break test of #193 (H1): a task id named like an Object.prototype
   assert.equal(cli(['decide', writeJson(req({ taskId: 'constructor', category: 'fix' })), '--trace', join(d, 'trace'), '--policy', POLICY_PATH]).code, 0);
   const r = cli(['rate', '--trace', join(d, 'trace'), '--policy', policy, '--now', NOW]);
   assert.equal(r.code, 0, `rate under the policy whose references name the store: ${r.stderr}`);
-  assert.equal(cli(['decide', writeJson(req({ taskId: 'h1-ref', category: 'fix' })), '--trace', tmp(), '--policy', policy]).code, 0, 'the policy is valid');
+  assert.equal(cli(['decide', writeJson(req({ now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE, taskId: 'h1-ref', category: 'fix' })), '--trace', tmp(), '--policy', policy]).code, 0, 'the policy is valid');
 });
 
 // eleventh break test of #193 (H3): ledgerAt and usageAt read the store whole and decoded it outside readStore's refusal,
@@ -12129,5 +12137,49 @@ test('GPT review of #193, round 47 (R47-3): a reference\'s Outcome is backed by 
     'a ts of another day: exit 2 invalid policy: trace/outcomes/ref-t2-3.json was recorded 2026-10-19T01:00:00Z, not on 2026-10-18',
     `the record answers no dispatch: exit 2 invalid policy: trace/outcomes/ref-t2-3.json's outcome record ref-t2 seq 3 answers dispatch seq 1, which is not a dispatch of cc-opus-high in ${LEDGER}`,
     'no decision file: exit 2 invalid policy: no decision file for ref-t2 in <store>/trace/decisions'
+  ]);
+});
+
+// Gate 2 checked only that now is before a qualification's expires, so a profile whose qualified-at was after now (a
+// date tomorrow, or 2062 by a typo) passed it, and a qualified-at on or after expires, an empty interval, loaded. A
+// qualification holds from qualified-at (the start of that day, for a day) until expires
+test('GPT review of #193, round 47 (R47-4): a profile qualifies from its qualified-at until its expires, and that interval is not empty', () => {
+  const read = [];
+  const opus = (set) => (p) => Object.assign(p.profiles.find((x) => x.id === 'cc-opus-high'), set);
+  for (const [label, set, now] of [
+    ['qualified tomorrow', { 'qualified-at': '2026-10-18' }, NOW],
+    ['qualified in 2062', { 'qualified-at': '2062-10-17', expires: '2063-01-15' }, NOW],
+    ['qualified later today', { 'qualified-at': '2026-10-17T19:00:00.001Z' }, NOW],
+    ['qualified at now', { 'qualified-at': NOW }, NOW],
+    ['qualified today', { 'qualified-at': '2026-10-17' }, NOW],
+    ['qualified at expires', { 'qualified-at': '2027-01-15' }, NOW],
+    ['qualified after expires', { 'qualified-at': '2027-01-16' }, NOW]
+  ]) {
+    try {
+      const path = policyWith(opus(set));
+      const d = run(req({ taskId: 'r474', candidates: ['cc-opus-high'], now }), { traceDir: tmp(), policyPath: path }).decision;
+      const c = d.candidates['cc-opus-high'];
+      read.push(`${label}: ${d.route}${c.eligible ? '' : `; gate ${c['first-failing-gate']}: ${c.reason}`}`);
+    } catch (e) {
+      read.push(`${label}: exit ${e.code} ${e.message}`);
+    }
+  }
+  // the pre-dispatch recheck reads the same fingerprint: a decision made under a policy, dispatched under one that
+  // qualifies the profile later
+  const trace = tmp();
+  run(req({ taskId: 'r474-d', candidates: ['cc-opus-high'] }), { traceDir: trace, policyPath: POLICY_PATH });
+  const later = policyWith(opus({ 'qualified-at': '2026-10-18' }));
+  const disp = cli(['dispatch', 'r474-d', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', trace, '--now', NOW, '--policy', later]);
+  read.push(`dispatch under the later qualification: exit ${disp.code} ${disp.stderr.split('\n')[0]}`);
+  const empty = (q) => `exit 2 invalid policy: profile cc-opus-high qualified-at ${q} is not before its expires 2027-01-15: a qualification holds from qualified-at until expires`;
+  assert.deepEqual(read, [
+    'qualified tomorrow: blocked; gate 2: missing or stale capability fingerprint (qualified-at 2026-10-18 not reached)',
+    'qualified in 2062: blocked; gate 2: missing or stale capability fingerprint (qualified-at 2062-10-17 not reached)',
+    'qualified later today: blocked; gate 2: missing or stale capability fingerprint (qualified-at 2026-10-17T19:00:00.001Z not reached)',
+    'qualified at now: delegate',
+    'qualified today: delegate',
+    `qualified at expires: ${empty('2027-01-15')}`,
+    `qualified after expires: ${empty('2027-01-16')}`,
+    'dispatch under the later qualification: exit 3 route.mjs: pre-dispatch recheck refused cc-opus-high (decision seq 1): gate 2: missing or stale capability fingerprint (qualified-at 2026-10-18 not reached); changed, expired or revoked evidence invalidates the route (gates.md pre-dispatch binding); decide again'
   ]);
 });
