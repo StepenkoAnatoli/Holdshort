@@ -234,8 +234,9 @@ LOCAL_STATE_ARGS = {
 GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
 
 
-def _git_path(cwd: Path, *args: str) -> Path | None:
-    """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there.
+def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | None:
+    """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there; `why`, where given, then
+    gets what failed, in git's own words where git said it (break test of a03f4bb, H3).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -249,22 +250,31 @@ def _git_path(cwd: Path, *args: str) -> Path | None:
     as `<x>/\u00c3\u0160` and `<x>/\u00c3\u0161`, which Windows' paths take for one, so an
     unrelated checkout was taken for one of the gate's repository; and a checkout whose path is
     not ASCII was refused."""
+    def failed(reason: str) -> None:
+        if why is not None:
+            why.append(reason)
+
     try:
         done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
                               capture_output=True, env=check_env(), timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return failed("git gave no answer in 60 s")
+    except (OSError, subprocess.SubprocessError) as e:
+        return failed(f"git could not be run: {e}")
     out = done.stdout[:-1] if done.stdout.endswith(b"\n") else done.stdout
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
-    if done.returncode != 0 or not out:
-        return None
+    if done.returncode != 0:
+        said = [line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+        return failed(f"git exited {done.returncode}" + (f": {said[0]}" if said else ""))
+    if not out:
+        return failed("git printed no path")
     if not GIT_NAMES_ARE_UTF8:
         return Path(os.fsdecode(out)).resolve()
     try:
         return Path(out.decode("utf-8")).resolve()
     except UnicodeDecodeError:
-        return None
+        return failed("git printed a path that is no UTF-8")
 
 
 def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
@@ -276,20 +286,31 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     root = Path(value)
     if not root.is_absolute() or not root.is_dir():
         raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not an absolute path to a directory")
-    top = _git_path(root, "--show-toplevel")
+    # Where git gives no answer, the refusal says so, in git's words, and does not say what it could not tell:
+    # "is not the top of a git checkout" was given for a malformed global config (under the hook, a .gitconfig the
+    # commit holds) and for a checkout git refuses as another user's (break test of a03f4bb, H3)
+    why: list[str] = []
+    top = _git_path(root, "--show-toplevel", why=why)
+    if top is None:
+        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r}: git could not tell whether it is the top of a git "
+                         f"checkout ({why[0]})")
     # One string too: git takes core.worktree, which may name another directory than `root`, such as its sibling
     # `Repo` where `root` is `repo`, one to Windows' Path (GPT review of 57a5f91, R37-F1)
-    if top is None or str(top) != str(root.resolve()):
+    if str(top) != str(root.resolve()):
         raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not the top of a git checkout")
-    theirs = _git_path(root, "--git-common-dir")
-    mine = _git_path(gate_checkout, "--git-common-dir")
+    theirs = _git_path(root, "--git-common-dir", why=why)
+    mine = _git_path(gate_checkout, "--git-common-dir", why=why)
+    if theirs is None or mine is None:
+        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r}: git could not name the git directory of "
+                         + (f"{value!r}" if theirs is None else f"the gate's checkout ({gate_checkout})")
+                         + f" ({why[0]})")
     # One git directory only where the resolved names are one string: on Windows Path's equality folds case, while
     # NTFS lets a directory be case sensitive, so `<x>/Repo.git` and `<x>/repo.git` of two repositories were one
     # (GPT review of 47e8324, R36-F1). There resolve() gives an existing directory's name as the file system
     # holds it where it can; where one directory still gives two strings (another name for its volume or share,
     # a resolution that fails, as resolve() does not require one), the checkout is refused, never taken for
     # another's (GPT review of 57a5f91, R37-F2). On POSIX the comparison is the one Path made.
-    if mine is None or theirs is None or str(theirs) != str(mine):
+    if str(theirs) != str(mine):
         raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not a checkout of the repository "
                          f"the gate runs in ({gate_checkout})")
     return root

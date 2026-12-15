@@ -56,6 +56,7 @@ Pins:
     read as UTF-8, as git prints it, whatever Python's file system encoding is (GPT review of
     af27f30, R35-F2), and two git directories, or git's top and the named directory, are one
     only where their resolved names are (GPT review of 47e8324, R36-F1; of 57a5f91, R37-F1);
+    where git gives no answer, the refusal says so in git's words (break test of a03f4bb, H3);
   * the checks that audit the user's machine through a home directory (credential_hygiene,
     app_db_secrets) run twice with --local-state-root, in place of their plain run, both in the
     gate's checkout with the gate's environment: on the committed tree (--committed-tree, the
@@ -691,6 +692,53 @@ class LocalState(unittest.TestCase):
                             gate.local_state_root(str(named), work)
                         self.assertIn("is not the top of a git checkout", str(caught.exception))
                         self.assertEqual(gate.local_state_root(str(work), work), work)
+
+    def test_a_git_that_gives_no_answer_is_named_as_such(self):
+        """Break test of a03f4bb, H3: where git gave no path for the named directory, for any reason, the gate
+        said it "is not the top of a git checkout": with a global config git cannot read (under the hook, HOME is
+        the gate's checkout, so a .gitconfig the commit holds is that file) and for a checkout git refuses as
+        another user's. The checkout was refused, as it must be, but for a cause nobody had seen, which sent the
+        user to their checkout instead of the file. The refusal now says that git could not tell, in git's words,
+        and keeps "is not the top" for an answer that names another directory (the R37-F1 test above). The
+        failures are git's own (a malformed GIT_CONFIG_GLOBAL, which check_env() passes on as the hook's checks
+        get it) and one put in at the gate's subprocess.run: a git that gives no answer in time, for the named
+        directory and for the gate's own checkout."""
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            own, linked = tmp / "checkout", tmp / "linked"
+            _git("init", "-q", str(own), cwd=tmp)
+            _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=own)
+            _git("worktree", "add", "-q", "--detach", str(linked), cwd=own)
+            bad = tmp / "malformed-gitconfig"
+            bad.write_text("[unclosed\n", encoding="utf-8")
+            self.assertEqual(gate.local_state_root(str(own), linked), own)      # control: git answers
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(bad)}):
+                said = subprocess.run(["git", "-C", str(own), "rev-parse", "--show-toplevel"], capture_output=True,
+                                      text=True, env=gate.check_env(), timeout=60)
+                self.assertNotEqual(said.returncode, 0, "precondition: git cannot read its global config")
+                with self.assertRaises(ValueError) as caught:
+                    gate.local_state_root(str(own), linked)
+            refused = str(caught.exception)
+            self.assertIn("git could not tell whether it is the top", refused)
+            self.assertIn(str(bad), refused)            # git's own words name the file
+            self.assertNotIn("is not the top of a git checkout", refused)
+            real_run = subprocess.run
+            for slow, says in ((own, "git could not tell whether it is the top"),
+                               (linked, "git could not name the git directory of the gate's checkout")):
+                with self.subTest(no_answer_for=slow.name):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(slow)]:
+                            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+                        return real_run(cmd, **kwargs)
+
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        with self.assertRaises(ValueError) as caught:
+                            gate.local_state_root(str(own), linked)
+                    self.assertIn(says, str(caught.exception))
+                    self.assertIn("no answer in 60 s", str(caught.exception))
+                    self.assertNotIn("is not the top of a git checkout", str(caught.exception))
+                    self.assertNotIn("is not a checkout of the repository", str(caught.exception))
 
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run
