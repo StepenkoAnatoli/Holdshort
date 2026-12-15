@@ -2072,12 +2072,16 @@ function normaliseReading(raw, cfg, ts) {
     if (!isObj(e)) fail(`window ${name} (named in the policy) is missing`);
     const u = e.utilization;
     if (!(typeof u === 'number' && Number.isFinite(u) && u >= 0 && u <= 1)) fail(`${name} utilization ${JSON.stringify(u)} is not a number in [0, 1]`);
+    // the form is chosen once, and that form is checked, named and written (GPT review of #193, round 45: R45-4): the time
+    // was named and written by isoOf whenever resetsAt was a number, though read from resets-at when that number was 0 or
+    // less, so "9999-12-31T23:59:59-01:00" beside resetsAt 0 was written as "+010000-01-01T00:59:59Z", which usage.jsonl
+    // cannot be read back in (exit 4 on every later read), and a resets-at too far out was named as "0 (epoch seconds)"
     let rMs = null;
     const seconds = typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0;
     if (seconds) rMs = e.resetsAt * 1000;
     else if (isoMs(e['resets-at']) !== null) rMs = isoMs(e['resets-at']);
     if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ISO-8601)`);
-    const shown = typeof e.resetsAt === 'number' ? `${e.resetsAt} (epoch seconds)` : e['resets-at'];
+    const shown = seconds ? `${e.resetsAt} (epoch seconds)` : e['resets-at'];
     if (!(rMs > tsMs)) fail(`${name} resets-at ${rMs > 0 && rMs < 8.64e15 ? isoOf(rMs) : shown} is not strictly after the reading ts ${ts}`);
     // a rolling window resets within one window length of any moment in it (catches milliseconds pasted as seconds)
     if (rMs - tsMs > w['length-seconds'] * 1000) fail(`${name} resets-at ${shown} is more than one window length (${w['length-seconds']} s) after the reading ts ${ts}`);
@@ -2088,7 +2092,10 @@ function normaliseReading(raw, cfg, ts) {
     // here, after the window length (milliseconds pasted as seconds are still named as that). An ISO-8601 resets-at is
     // written as given, four digits already
     if (seconds && rMs > LAST_ISO_MS) fail(`${name} resetsAt ${e.resetsAt} (epoch seconds) is after ${isoOf(LAST_ISO_MS)}, the last time usage.jsonl can hold (ISO-8601 with a four-digit year)`);
-    setOwn(windows, name, { utilization: u, 'resets-at': typeof e.resetsAt === 'number' ? isoOf(rMs) : e['resets-at'] });
+    const stored = seconds ? isoOf(rMs) : e['resets-at'];
+    // what is written is what usageAt reads back (R45-4)
+    if (isoMs(stored) === null) fail(`${name} resets-at ${shown} would be written as ${stored}, which usage.jsonl cannot be read back in`);
+    setOwn(windows, name, { utilization: u, 'resets-at': stored });
   }
   return { windows, note };
 }

@@ -11702,3 +11702,40 @@ test('GPT review of #193, round 45 (R45-3): a ledger record names its profile by
     `outcome profile ${JSON.stringify(OPUS_TUPLE)}: rate exit 0; cc-opus-high counted {"review":{"accepted":1,"blocked":0,"cancelled":0,"cost-overrun":0,"deviations":0,"escalated":0,"partial":0,"verification-failed":0}}`
   ]);
 });
+
+// GPT review of #193, round 45 (R45-4): a reading's window was read in epoch seconds only when resetsAt was a number
+// above 0, but named in messages and written by isoOf whenever resetsAt was a number at all, so a resetsAt of 0 or -1
+// beside an ISO-8601 resets-at was checked as that ISO time and then written as isoOf made it: under a window of
+// 2^53 - 1 s, "9999-12-31T23:59:59-01:00" was written as "+010000-01-01T00:59:59Z", which every later read of
+// usage.jsonl refused (exit 4); a resets-at more than a window out was named as "0 (epoch seconds)"; and one with an
+// offset was rewritten in UTC. The form chosen once (epoch seconds, or ISO-8601 as given) is now the one checked, named
+// and written, and the written time must read back. resetsAt above 0 still wins over resets-at
+test('GPT review of #193, round 45 (R45-4): a reading window\'s time is checked, named and written in the one form chosen for it, and what is written reads back', () => {
+  const read = [];
+  const MAX = Number.MAX_SAFE_INTEGER;
+  const cases = [
+    ['ISO past 9999 in UTC', MAX, { resetsAt: 0, 'resets-at': '9999-12-31T23:59:59-01:00' }],
+    ['ISO more than a window out', null, { resetsAt: 0, 'resets-at': '2026-10-19T19:00:00Z' }],
+    ['ISO with an offset', null, { resetsAt: -1, 'resets-at': '2026-10-17T22:00:00+01:00' }],
+    ['epoch seconds beside an ISO', null, { resetsAt: 1792274400, 'resets-at': '2026-10-17T20:00:00Z' }]
+  ];
+  for (const [label, len, five] of cases) {
+    const path = policyWithUsage((u) => { if (len !== null) u.windows.five_hour['length-seconds'] = len; });
+    const t = tmp();
+    const r = cli(['usage', writeJson({ windows: { five_hour: { utilization: 0.2, ...five }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }), '--trace', t, '--now', NOW, '--policy', path]);
+    const first = (x) => (x.stderr || x.stdout).split('\n')[0].replace(t, '<trace>');
+    if (r.code !== 0) {
+      read.push(`${label}: exit ${r.code} ${first(r)}${existsSync(join(t, 'usage.jsonl')) ? '; usage.jsonl written' : ''}`);
+      continue;
+    }
+    const recorded = JSON.parse(readFileSync(join(t, 'usage.jsonl'), 'utf8')).windows.five_hour['resets-at'];
+    const again = cli(['usage', '--trace', t, '--now', NOW, '--policy', path]);
+    read.push(`${label}: recorded ${recorded}; usage then exit ${again.code}${again.code ? ` ${first(again)}` : ''}`);
+  }
+  assert.deepEqual(read, [
+    'ISO past 9999 in UTC: recorded 9999-12-31T23:59:59-01:00; usage then exit 0',
+    'ISO more than a window out: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-19T19:00:00Z is more than one window length (18000 s) after the reading ts 2026-10-17T19:00:00Z',
+    'ISO with an offset: recorded 2026-10-17T22:00:00+01:00; usage then exit 0',
+    'epoch seconds beside an ISO: recorded 2026-10-17T22:00:00Z; usage then exit 0'
+  ]);
+});
