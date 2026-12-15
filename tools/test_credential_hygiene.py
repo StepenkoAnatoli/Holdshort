@@ -3062,5 +3062,58 @@ class CredentialHygiene(unittest.TestCase):
                         self.assertIn("cannot be read as git config", done.stderr)
 
 
+    # C58 ------------------------------------------------------------------
+    def test_c58_a_prefix_include_git_cannot_be_asked_about_fails_closed_in_any_file(self):
+        """GPT review of 7e8cebe, R32-F1: where the check could not ask git how it expands a %(prefix)/ include
+        (prefix_expanded(): git did not run, timed out or failed), the include was refused only in a file the
+        commit changes. The checkout's own .gitconfig, which the commit does not change, includes the commit's
+        malformed .inc by `%(prefix)/<checkout>/.inc`: git, with the commit in the checkout, dies there, and the
+        commit's run passed clean. The failure is given at the check's `subprocess`, for the expansion's call
+        alone; the same run without it fails closed on the malformed .inc, so the failure is what decides."""
+        real = cch.subprocess
+
+        class Failing:
+            """subprocess, with the run that asks git to expand a path (`--type=path`) failing as `how` says."""
+            def __init__(self, how: str):
+                self.how, self.asked = how, 0
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def run(self, args, *more, **kwargs):
+                if "--type=path" not in args:
+                    return real.run(args, *more, **kwargs)
+                self.asked += 1
+                if self.how == "no git":
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "git")
+                if self.how == "timed out":
+                    raise real.TimeoutExpired(args, 60)
+                return real.CompletedProcess(args, 128, b"", b"fatal: failed\n")
+
+        for how in ("no git", "timed out", "failed"):
+            with self.subTest(expansion=how), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env = env_for(tmp)
+                env.pop("USERPROFILE")
+                env["HOME"] = str(tmp / "caller-home")
+                (tmp / "caller-home").mkdir()
+                checkout, tree = tmp / "checkout", tmp / "tree"
+                subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                tree.mkdir()
+                include = f"%(prefix)/{(checkout / '.inc').as_posix()}"
+                (checkout / ".gitconfig").write_text(f"[include]\n\tpath = {include}\n", encoding="utf-8")
+                (tree / ".inc").write_text("[unclosed\n", encoding="utf-8")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 2, said)                 # control: git expands it, and .inc is read
+                self.assertIn("cannot be read as git config", said)
+                failing = Failing(how)
+                with mock.patch.object(cch, "subprocess", failing):
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 2, said)
+                self.assertTrue(failing.asked, "precondition: the check asked git to expand the include")
+                self.assertIn("FAIL-CLOSED", said)
+                self.assertIn("how could not be asked of git", said)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

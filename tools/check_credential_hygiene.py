@@ -1084,7 +1084,8 @@ def prefix_expanded(value: str) -> str | None:
     `nul`): the directory git is installed in joined with the rest, or the rest alone where it is absolute (path.c
     interpolate_path(), exec-cmd.c system_path()), so `%(prefix)/../..` and `%(prefix)//` lead anywhere, the
     checkout too; `value` unchanged where this git does not expand %(prefix)/ (include_target() then takes it from
-    the including file's directory, as that git does). None where git cannot expand it, or cannot run."""
+    the including file's directory, as that git does). None where git cannot expand it, or cannot run: the
+    include is then refused in every file (committed_git_config()), as where it leads cannot be told."""
     try:
         proc = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", value, "-z",
                                "--get", "holdshort.include"], env=git_env(), capture_output=True, timeout=60)
@@ -1172,10 +1173,11 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     met), each looked up as the stash-based hook's checkout held it (user_checkout.locate()). A file the commit
     changes (user_checkout.changes()), or that a file the commit changes includes, fails closed where git would
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
-    a lookup error, includes nested deeper than git follows. One that is not there is skipped, as git skips it,
-    and so is a global or XDG file this user may not read (EACCES, access_refused()); git reads the system file,
-    the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The rest
-    is the machine's: the --user-checkout run's git reads it."""
+    a lookup error, includes nested deeper than git follows. A %(prefix)/ include whose expansion cannot be asked
+    of git (prefix_expanded()) fails closed in any file, changed or not. One that is not there is skipped, as git
+    skips it, and so is a global or XDG file this user may not read (EACCES, access_refused()); git reads the system
+    file, the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The
+    rest is the machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
     done: set[tuple[str, str | None, bool, int]] = set()
 
@@ -1240,6 +1242,13 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 continue
             target = include_target(value, name, home)
             if target is None:
+                if value.startswith("%(prefix)/"):
+                    # git expands it, where this check could not ask git how (prefix_expanded()): whether it names a
+                    # file of the commit cannot be told, in a file the commit changes or not, and an unchanged
+                    # file's include of the commit's own malformed one passed clean (GPT review of 7e8cebe, R32-F1)
+                    raise FailClosed(f"{label} includes {value!r}, which git expands from the directory it is "
+                                     "installed in, and how could not be asked of git: whether it names a file "
+                                     "of the commit cannot be told")
                 if judged:
                     raise FailClosed(f"{label} includes {value!r}, which git cannot expand")
                 continue
