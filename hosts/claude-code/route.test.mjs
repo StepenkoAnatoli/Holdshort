@@ -12005,3 +12005,27 @@ test('GPT review of #193, round 46 (R46-6): a ledger record\'s task-id is one TA
     'policy-revision "host-policy-10": 2 invalid policy: the upstream block is named smartrouter; rename it holdshort (ADR-0003; only the archived host-policy-1..5, and host-policy-6 as its frozen copy under trace/policies/, keep the old name)'
   ]);
 });
+
+// the cap was Math.floor(start + hours * 3600000): the sum is rounded to a double before the floor, so an hours value
+// whose milliseconds are just under a whole one (2.77775e-7 h is 0.99999 ms) was capped a millisecond after the policy's
+// deadline, and the task delegated at the start it should have been blocked at. The milliseconds are counted exactly
+// from the hours value as written, then rounded down
+test('GPT review of #193, round 47 (R47-1): the deadline cap is never later than start plus the policy\'s hours', () => {
+  const read = [];
+  for (const hours of [2.77775e-7, 8.333333333333333e-7, 0.3, 1e300]) {
+    const path = policyWith((p) => { p.accounting.strict['deadline-per-task-hours'] = hours; });
+    try {
+      const d = run(req({ taskId: 'r471', candidates: ['cc-opus-high'] }), { traceDir: tmp(), policyPath: path }).decision;
+      const c = d.candidates['cc-opus-high'];
+      read.push(`hours ${hours}: ${d.route}, deadline ${d.deadline}${d['deadline-capped'] ? ' (capped)' : ''}${c.eligible ? '' : `; gate ${c['first-failing-gate']}: ${c.reason}`}`);
+    } catch (e) {
+      read.push(`hours ${hours}: exit ${e.code} ${e.message}`);
+    }
+  }
+  assert.deepEqual(read, [
+    `hours 2.77775e-7: blocked, deadline ${NOW} (capped); gate 4: deadline expired: now ${NOW} not strictly before ${NOW}`,
+    'hours 8.333333333333333e-7: delegate, deadline 2026-10-17T19:00:00.002Z (capped)',
+    'hours 0.3: delegate, deadline 2026-10-17T19:18:00Z (capped)',
+    `hours 1e+300: delegate, deadline ${DEADLINE}`
+  ]);
+});

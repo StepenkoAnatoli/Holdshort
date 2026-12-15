@@ -162,6 +162,16 @@ function dayMs(v) {
 }
 const QUALIFICATION_DAY = `a calendar day (YYYY-MM-DD) or ${ISO_TIME}, or null (unqualified)`;
 const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
+// the whole milliseconds in a positive number of hours, rounded down, counted exactly from the number as it is written
+// (its shortest decimal form, the one a decision prints); Infinity past the range a time is read in. hours * 3600000 is
+// rounded to a double first, and a start plus it again, so a cap could fall a millisecond after the policy's deadline
+// (GPT review of #193, round 47: R47-1)
+function hoursMs(hours) {
+  const [, int, frac = '', exp = '0'] = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(hours));
+  const e = Number(exp) - frac.length;
+  const ms = e >= 0 ? BigInt(int + frac) * 3600000n * 10n ** BigInt(e) : BigInt(int + frac) * 3600000n / 10n ** BigInt(-e);
+  return ms > BigInt(LAST_ISO_MS - FIRST_ISO_MS) ? Infinity : Number(ms);
+}
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
@@ -2759,8 +2769,9 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   const startMs = st.startMs === null ? nowMs : Math.min(st.startMs, nowMs);
   // a whole millisecond, the one isoOf writes: an hours value that is not a whole number of milliseconds made the cap a
   // fraction after now, which Gate 4 read as open and the Brief, written truncated, as reached (GPT review of #193, round
-  // 46: R46-2). Down, so the cap is never later than the policy allows
-  const capMs = Math.floor(startMs + policy.accounting.strict['deadline-per-task-hours'] * 3600000);
+  // 46: R46-2). Down, and counted exactly, so the cap is never later than the policy allows (R47-1); a sum of two whole
+  // numbers inside the time range is exact
+  const capMs = startMs + hoursMs(policy.accounting.strict['deadline-per-task-hours']);
   const reqDeadlineMs = isoMs(req.deadline);
   // the cap is used only before the request's deadline, and after the task's start: both are times isoMs read, so the
   // capped deadline isoOf writes is one too (R45-5)
