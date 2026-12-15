@@ -4225,6 +4225,75 @@ if __name__ == "__main__":
 B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
 B3_REAPER = B3_REAPER.replace("#@STAT_PARSER@\n", STAT_PARSER.lstrip("\n"))  # and the same stat parser
 
+# The keeper-killer test's stand-in adopter (GPT's seventy-third review, F6: its own teardown took one census of its
+# children, killed them, then waited with no bound for every child, a descendant adopted after that census included, so
+# that one held alive held it past the test's outer wait). It is B3's reaper's own code (own_view, children, teardown,
+# hold, capped, ended) with another main: a subreaper that starts its command (argv[3:]) and reaps every child it is
+# given, each as it ends, signalling none, until none is left or LIMIT seconds (argv[2]) have passed (B3's teardown, its
+# kill a no-op); then B3's teardown proper ends and reaps whatever is left, by repeated census, each kill's answer kept,
+# bounded at 10 s. Every child's end is kept ("statuses": {pid: its exit code, or minus the signal that ended it}), and
+# its report goes to the runner's pipe (argv[1]) as B3's reaper's does, a first record before it starts its command,
+# so that B3's runner (b3_reap) reads and bounds it as it does B3's reaper
+B3_ADOPTER = B3_REAPER.replace('\nif __name__ == "__main__":\n', '\nif False:  # B3_ADOPTER runs adopt() instead\n') + r'''
+
+def adopt(argv):
+    report_fd, limit, command = int(argv[1]), float(argv[2]), argv[3:]
+    report = {"unavailable": None, "error": None, "case": None, "stalled": False, "reaped": [], "pending": [],
+              "refused": {}, "unreadable": {}, "no_children": False, "cleanup_errors": [], "statuses": {},
+              "self": os.getpid(), "child": None}
+
+    def waitpid(pid, flags):  # B3's teardown reaps through this: each child's end kept
+        got = os.waitpid(pid, flags)
+        if got[0]:
+            report["statuses"][str(got[0])] = os.waitstatus_to_exitcode(got[1])
+        return got
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            report["unavailable"] = f"the stand-in adopter cannot become a subreaper: {os.strerror(ctypes.get_errno())}"
+            return
+        why = own_view()
+        if why:
+            report["unavailable"] = f"the stand-in adopter cannot tell its children apart: {why}"
+            return
+        first = b'{"starting": true}\n'
+        if os.write(report_fd, first) != len(first):
+            raise OSError("its first record was cut short")
+        waited = {}
+        try:
+            child = subprocess.Popen(command)  # kept: a Popen dropped would poll, and could reap, its child itself
+            report["child"] = child.pid  # its own child, reaped below as every other is, its end kept
+            waited = teardown(time.monotonic() + limit, kill=lambda pid, number: None, waitpid=waitpid)
+            report["stalled"] = not waited["no_children"]
+        finally:  # whatever ended that wait, what is left is ended and reaped, SIGINT and SIGTERM ignored meanwhile
+            hold(signal.SIGINT, signal.SIGTERM)
+            try:
+                report.update(teardown(time.monotonic() + 10, waitpid=waitpid))
+            except BaseException as e:
+                report["cleanup_errors"].append(repr(e))
+            report["reaped"] = waited.get("reaped", []) + report["reaped"]
+            report["case"] = report["statuses"].get(str(report["child"]))
+    except BaseException as e:  # reported, so that the runner fails on it
+        report["error"] = repr(e)
+    finally:
+        try:  # never a wait: a report that cannot be written whole is lost, and its teardown is then unresolved
+            os.set_blocking(report_fd, False)
+            os.write(report_fd, capped(report))
+        except OSError:
+            pass
+        try:
+            os.close(report_fd)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # its children's ends kept: none released by the kernel
+    if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+        signal.signal(signal.SIGTERM, ended)
+    adopt(sys.argv)
+'''
+
 # The probes a test runs before its cases, each in a process of its own, under the case's prefix. Each answers by one
 # protocol (GroupIdReuse.probe_answer): its whole stdout is one line, "NAME ok" or "NAME unavailable: <why>", the latter only
 # for an identified refusal; any other line, or none, is no answer it gives (GPT's fifty-fifth review)
@@ -6814,6 +6883,33 @@ class GroupIdReuse(unittest.TestCase):
                 self.fail(why)
             (cannot or self.skipTest)(why)
 
+    def stand_in_prefix(self) -> tuple[str, ...]:
+        """The prefix under which the keeper-killer test's stand-in trees run: a pid namespace of their own that ends
+        with its launcher (CASE_NS, as B1 and B2 use it), where need_namespace shows one can be made here. Where it
+        answers with unshare's own refusal, or unshare is not installed, they run without it, B3's bounded teardown
+        still theirs (stand_in_adopter); any other answer fails the test (GPT's seventy-third review, F6)."""
+        if not shutil.which("unshare"):
+            return ()
+        refused: list[str] = []
+        self.need_namespace(CASE_NS, refused.append)
+        return () if refused else CASE_NS
+
+    def stand_in_adopter(self, case: list, prefix: tuple[str, ...], env: dict,
+                         limit: float = 40.0) -> tuple[dict, str]:
+        """CASE run under the stand-in adopter (B3_ADOPTER), under PREFIX, through B3's runner (b3_reap: its outer
+        bound, its bounded wait after a SIGKILL, its pipes never read to their end): (the adopter's report, the
+        output). The adopter reaps what it is given until none is left or LIMIT s, then ends and reaps what is left,
+        bounded (B3's teardown). A run whose teardown is unresolved, that never started, or that left a child fails;
+        an adopter that cannot become a subreaper, or tell its children apart, is the test's unmet prerequisite
+        (pidfds_unusable: a skip, or a failure with HOLDSHORT_REQUIRE_SECCOMP=1), once its run is shown clean
+        (b3_skip_unavailable) (GPT's seventy-third review, F6)."""
+        popen = (lambda argv, **kwargs: subprocess.Popen([*prefix, *argv], **kwargs)) if prefix else subprocess.Popen
+        report, output = self.b3_reap(case, limit=limit, env=env, source=B3_ADOPTER, popen=popen)
+        self.b3_skip_unavailable(report, cannot=self.pidfds_unusable)
+        self.assertEqual((report.get("unresolved"), report.get("unstarted"), report.get("no_children")),
+                         (None, None, True), f"the stand-in adopter's run is not shown clean: {report} {output}")
+        return report, output
+
     @staticmethod
     def b3_last_report(stdout) -> dict:
         """The last whole JSON line B3's case printed before case()'s timeout (its partial stdout, bytes or text), or
@@ -8220,10 +8316,9 @@ class GroupIdReuse(unittest.TestCase):
         - its parent lost before the pin (getppid() names another process when the open is checked): nothing is sent;
         - its parent lost during its wait (getppid() names another process after the pin): the SIGKILL still goes to
           the keeper it pinned, never to the one getppid() names then;
-        - the keeper ended before the command's first getppid(): a stand-in subreaper of this test's (never this
-          runner) starts the stand-in keeper, which starts the command and exits at once, and the command, held by
-          its prelude until it is adopted, starts only then: its parent is the adopter, which is not its keeper's
-          launch of it, and nothing is sent;
+        - the keeper ended before the command's first getppid(): the stand-in keeper starts the command and exits at
+          once, and the command, held by its prelude until it is adopted (by the stand-in adopter, below), starts only
+          then: its parent is the adopter, which is not its keeper's launch of it, and nothing is sent;
         - no mark: its keeper is pinned and confirmed, but the supervisor's mark never comes: nothing is sent;
         - the open refused (EPERM), the send refused (EPERM), and a Python without pidfd_open: nothing reaches any pid
           but its own children, and its record says why ("none: ...");
@@ -8231,7 +8326,11 @@ class GroupIdReuse(unittest.TestCase):
           ended before its first getppid(), it signals nothing (the class audit of F1).
         The rows that do not stand in for the open make the real one, of the stand-in keeper: where it is refused here
         (EPERM, ENOSYS), as a sandbox may refuse it, that row is an unmet prerequisite (skipped, or failed with
-        HOLDSHORT_REQUIRE_SECCOMP=1), once no number and nothing through a pidfd is shown signalled."""
+        HOLDSHORT_REQUIRE_SECCOMP=1), once no number and nothing through a pidfd is shown signalled. Every row runs
+        under a stand-in adopter (stand_in_adopter: B3_ADOPTER, a subreaper of its own, never this runner), bounded by
+        B3's runner and torn down by B3's own teardown, in a pid namespace of its own where one can be made; the
+        stand-in keeper is its child, and the stand-in keeper and the command must each end with 0 (GPT's seventy-third
+        review, F6: the adopter's own teardown waited for its children with no bound)."""
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call the command's pin needs")
         own_pid_view()  # the command identifies its keeper by its pid in /proc
@@ -8247,7 +8346,8 @@ if _row.endswith('gone before its first sample'):  # held until the parent that 
         sys.exit('its parent did not end within 30 s')
     _parent = os.getppid()
     with open(_log, 'a') as out:  # that it got here, adopted: a run that ended before records nothing, and fails
-        out.write(json.dumps({'call': 'adopted', 'pid': _parent, 'sig': None, 'own_child': True}) + '\n')
+        out.write(json.dumps({'call': 'adopted', 'pid': _parent, 'self': os.getpid(), 'sig': None,
+                              'own_child': True}) + '\n')
 def _note(**entry):
     with open(_log, 'a') as out:
         out.write(json.dumps(entry) + '\n')
@@ -8324,42 +8424,11 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
                            "    sys.exit(1)\n"
                            "signal.signal(signal.SIGTERM, end)\n"
                            "sys.exit(p.wait())\n")
-        # the adopter: a subreaper of its own (this runner's setting is never touched) that starts the stand-in keeper,
-        # then reaps every child it is given until it has none (ECHILD); past its bound, or on SIGTERM, it kills its own
-        # unreaped children (/proc's census of its children: only it reaps them, so each pid is still its child's)
-        subreaper = ("import ctypes, os, signal, subprocess, sys, time\n"
-                     "if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:\n"
-                     "    sys.exit(f'PR_SET_CHILD_SUBREAPER refused ({ctypes.get_errno()})')\n"
-                     "subprocess.Popen(sys.argv[1:])\n"
-                     "def own_children():\n"
-                     "    found = []\n"
-                     "    for name in os.listdir('/proc'):\n"
-                     "        try:\n"
-                     "            stat = open(f'/proc/{name}/stat').read()\n"
-                     "        except OSError:\n"
-                     "            continue\n"
-                     "        if name.isdigit() and int(stat.rpartition(')')[2].split()[1]) == os.getpid():\n"
-                     "            found.append(int(name))\n"
-                     "    return found\n"
-                     "def end(*_):\n"
-                     "    for pid in own_children():\n"
-                     "        os.kill(pid, signal.SIGKILL)\n"
-                     "    while True:\n"
-                     "        try:\n"
-                     "            os.wait()\n"
-                     "        except ChildProcessError:\n"
-                     "            sys.exit(1)\n"
-                     "signal.signal(signal.SIGTERM, end)\n"
-                     "until = time.monotonic() + 40\n"
-                     "while True:\n"
-                     "    try:\n"
-                     "        if os.waitpid(-1, os.WNOHANG)[0]:\n"
-                     "            continue\n"
-                     "    except ChildProcessError:\n"
-                     "        sys.exit(0)\n"
-                     "    if time.monotonic() > until:\n"
-                     "        end()\n"
-                     "    time.sleep(0.01)\n")
+        # Every row's tree runs under the stand-in adopter (stand_in_adopter: B3_ADOPTER, a subreaper of its own, this
+        # runner's setting never touched), bounded by B3's runner and torn down by B3's own teardown, in a pid namespace
+        # of its own where one can be made (GPT's seventy-third review, F6: the adopter's own teardown waited for its
+        # children with no bound). Its direct child is the stand-in keeper; in the adoption rows, the command is adopted
+        prefix = self.stand_in_prefix()
         keeper_dir = self.dir / "stand-in"
         keeper_dir.mkdir()
         (keeper_dir / "host_keeper.py").write_text(stand_in_keeper)
@@ -8380,20 +8449,19 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
                           sys.executable, "-c", code, str(d), "1"]
                 adopted = row == "keeper gone before its first sample"
                 how = "leave" if adopted else "no mark" if row == "no mark" else "stay"
-                parent = subprocess.Popen([sys.executable, "-c", subreaper, *launch] if adopted else launch,
-                                          env=dict(os.environ, STAND_IN_KEEPER=how, SIGNAL_LOG=str(d / "signals.jsonl")))
-                try:
-                    parent.wait(timeout=60)
-                finally:
-                    if parent.poll() is None:  # this test's own unreaped child, which ends its own (above)
-                        parent.terminate()
-                        parent.wait(timeout=60)
-                self.assertEqual(parent.returncode, 0, row)
+                adopter, _ = self.stand_in_adopter(launch, prefix, dict(os.environ, STAND_IN_KEEPER=how,
+                                                                       SIGNAL_LOG=str(d / "signals.jsonl")))
                 signals = [json.loads(line) for line in (d / "signals.jsonl").read_text().splitlines()] \
                     if (d / "signals.jsonl").exists() else []
+                # the stand-in keeper ended with 0, and so did the command: the keeper's own child, whose end it ends
+                # with, or, adopted, the adopter's
+                commands = [e["self"] for e in signals if e["call"] == "adopted"]
+                self.assertEqual([adopter["statuses"].get(str(pid)) for pid in [adopter["child"], *commands]],
+                                 [0] * (1 + len(commands)), adopter)
                 keeper = int((d / "keeper.pid").read_text())
-                # what it pinned: the stand-in keeper, this test's child; in the adoption row, the adopter
-                self.assertEqual(keeper, parent.pid, f"the command did not pin its parent: {signals}")
+                # what it pinned: the stand-in keeper, the adopter's child; in the adoption row, the adopter
+                pinned = adopter["self"] if adopted else adopter["child"]
+                self.assertEqual(keeper, pinned, f"the command did not pin its parent: {signals}")
                 numbers = [e for e in signals if e["call"] in ("kill", "killpg") and not e["own_child"]]
                 self.assertEqual(numbers, [], f"the command signalled a pid number but its own children's: {signals}")
                 sends = [e for e in signals if e["call"] == "pidfd_send_signal" and not e["own_child"]]
@@ -8405,14 +8473,14 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
                     # pidfd. Any other errno fails below (GPT's seventy-second review, F5)
                     self.assertEqual(sends, [], signals)
                     self.pidfds_unusable(f"the command's pidfd_open of its parent was refused here: {kill}")
-                said = said.format(adopter=parent.pid)
+                said = said.format(adopter=adopter["self"])
                 if adopted:
-                    self.assertEqual([e["pid"] for e in signals if e["call"] == "adopted"], [parent.pid], signals)
+                    self.assertEqual([e["pid"] for e in signals if e["call"] == "adopted"], [adopter["self"]], signals)
                     self.assertTrue(kill.startswith(said), f"{kill!r} {signals}")
                 else:
                     self.assertEqual(kill, said, signals)
                 expected = ([] if said.startswith("none: ") and row != "send refused" else
-                            [{"call": "pidfd_send_signal", "pid": parent.pid, "sig": int(signal.SIGKILL),
+                            [{"call": "pidfd_send_signal", "pid": pinned, "sig": int(signal.SIGKILL),
                               "own_child": False}])
                 self.assertEqual(sends, expected, f"the command's pidfd sends did not go to the keeper it pinned and "
                                                   f"confirmed, once: {signals}")
@@ -8429,22 +8497,40 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
                       "os._exit(0)\n")
             case = [sys.executable, "-c", recorder.replace("ROW", repr(row)) + B3_SIGNALLING_CASE,
                     str(int(signal.SIGINT)), "0"]
-            adopter = subprocess.Popen([sys.executable, "-c", subreaper, sys.executable, "-I", "-c", reaper, "0", "30",
-                                        *case], env=dict(os.environ, SIGNAL_LOG=str(d / "signals.jsonl")),
-                                       stdout=subprocess.DEVNULL)
-            try:
-                adopter.wait(timeout=60)
-            finally:
-                if adopter.poll() is None:  # this test's own unreaped child, which ends its own (above)
-                    adopter.terminate()
-                    adopter.wait(timeout=60)
-            self.assertEqual(adopter.returncode, 0, row)
+            adopter, _ = self.stand_in_adopter([sys.executable, "-I", "-c", reaper, "0", "30", *case], prefix,
+                                               dict(os.environ, SIGNAL_LOG=str(d / "signals.jsonl")))
             signals = [json.loads(line) for line in (d / "signals.jsonl").read_text().splitlines()] \
                 if (d / "signals.jsonl").exists() else []
-            self.assertEqual([e["pid"] for e in signals if e["call"] == "adopted"], [adopter.pid],
+            self.assertEqual([e["pid"] for e in signals if e["call"] == "adopted"], [adopter["self"]],
                              f"B3's case did not run, adopted: {signals}")
             self.assertEqual([e for e in signals if not e["own_child"]], [],
                              f"B3's case signalled its reaper's adopter: {signals}")
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_the_stand_in_adopter_ends_what_it_is_given_late_within_its_bounds(self):
+        """GPT's seventy-third review, F6: the keeper-killer test's stand-in adopter took one census of its children at
+        its deadline, killed them, then waited with no bound for each child: a descendant adopted only after that
+        census (its parent killed by it), held alive, held the adopter past the test's outer wait, which then raised
+        while both ran on. The adopter is now B3's reaper's own code with its own main (B3_ADOPTER), run by B3's
+        runner (stand_in_adopter, through b3_reap, which bounds it): its teardown takes a census again and again until
+        none is left, each kill's answer kept, bounded at 10 s. Here, run as it is (no namespace: its own teardown
+        alone), it is given a chain of three processes, each the child of the one before, each outliving the
+        adopter's 2 s wait and the runner's outer bound: the second and the third are adopted only once the one above
+        them has been killed. Each must be killed and reaped (SIGKILL, in its statuses), none left, within the bounds."""
+        level = ("import os, subprocess, sys, time\n"
+                 "if int(sys.argv[1]):\n"
+                 "    subprocess.Popen([sys.executable, '-c', sys.argv[2], str(int(sys.argv[1]) - 1), sys.argv[2]])\n"
+                 "print('level', sys.argv[1], os.getpid(), flush=True)\n"
+                 "time.sleep(60)\n")
+        started = time.monotonic()
+        adopter, output = self.stand_in_adopter([sys.executable, "-c", level, "2", level], (), dict(os.environ),
+                                                limit=2.0)
+        took = time.monotonic() - started
+        levels = {int(n): pid for n, pid in re.findall(r"^level (\d) (\d+)$", output, re.MULTILINE)}
+        self.assertEqual(sorted(levels), [0, 1, 2], output)
+        self.assertEqual({n: adopter["statuses"].get(pid) for n, pid in levels.items()},
+                         {n: -int(signal.SIGKILL) for n in levels}, adopter)
+        self.assertLess(took, 2.0 + 10 + 15, adopter)
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4b_fails_where_its_real_open_answers_esrch(self):
