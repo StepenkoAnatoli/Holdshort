@@ -1934,6 +1934,32 @@ def remove_recording_hook(hook: dict) -> None:
             os.close(hook.pop("lock"))
 
 
+def kill_and_reap(proc, after_kill: float) -> list[str]:
+    """PROC, this runner's own direct child, killed and reaped within bounds, each step on its own and none skipping
+    the next: while its end is unknown (its returncode None), SIGKILL (a refusal named), then a wait of AFTER_KILL s (its
+    timeout, or an error, named), twice at most (GPT's seventy-seventh review, F1: a refused kill, or a first refused
+    wait after it, returned at once and left a live child unreaped). Returns each step that failed, and "it was not
+    reaped" where it still was not; [] where it had ended, or was killed, and was reaped with nothing failing. No wait
+    here is unbounded. end_bounded, end_child and B4's launcher end a child through it."""
+    problems: list[str] = []
+    for _ in range(2):
+        if proc.returncode is not None:
+            break
+        try:
+            proc.kill()  # its own unreaped child (its returncode unknown): its pid is still its own
+        except OSError as e:
+            problems.append(f"its SIGKILL was refused ({e!r})")
+        try:
+            proc.wait(timeout=after_kill)
+        except subprocess.TimeoutExpired:
+            problems.append(f"it was not seen to end within {after_kill} s of its SIGKILL")
+        except OSError as e:
+            problems.append(f"its wait after its SIGKILL failed ({e!r})")
+    if proc.returncode is None:
+        problems.append("it was not reaped")
+    return problems
+
+
 def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     """PROC (this runner's own direct child, its stdout and stderr piped, in bytes) waited for at most LIMIT s, with
     what it writes read meanwhile; past LIMIT, still running, it is sent SIGKILL and waited for at most AFTER_KILL s
@@ -1941,7 +1967,8 @@ def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     own). Returns (out, err, hung, held, unended): what it wrote by then; HUNG, LIMIT where it did not end within it;
     HELD (HELD_WHY) where it ended but its pipes were still held at LIMIT, by something it started; UNENDED, naming WHO,
     where its SIGKILL was refused, or it was not seen to end within AFTER_KILL s of it, or its wait failed (an error:
-    it is then killed and reaped as past LIMIT, and named, GPT's seventy-sixth review, F1). B3's runner's bounds
+    it is then killed and reaped as past LIMIT, and named, GPT's seventy-sixth review, F1). Past LIMIT it is ended by
+    kill_and_reap, which never stops at a refused kill or wait (its seventy-seventh, F1). B3's runner's bounds
     (b3_reap, GPT's fiftieth review, F2), shared with the recording hook's probe (its seventy-third review, F3)."""
     hung = held = None
     out = err = b""
@@ -1957,19 +1984,12 @@ def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     except OSError as e:  # its wait failed (refused): not seen to end, so killed and reaped as past its limit, and
         # named (GPT's seventy-sixth review, F1: a failed wait skipped the kill and the bounded reap after it)
         first = f"{who}'s wait failed ({e!r})"
-    try:
-        proc.kill()  # this runner's own direct child
-    except OSError as refused:
-        return out, err, hung, held, f"{first}, and its SIGKILL was refused ({refused!r}): it and what it held may run on"
-    try:
-        proc.wait(timeout=after_kill)
-    except subprocess.TimeoutExpired:
-        return out, err, hung, held, (f"{first}, nor within {after_kill} s of its SIGKILL: it and what it held may "
-                                      "run on")
-    except OSError as e:
-        return out, err, hung, held, (f"{first}, and its wait after its SIGKILL failed ({e!r}): it and what it held "
-                                      "may run on")
-    return out, err, hung, held, (None if hung else f"{first}; it was then killed and reaped")
+    problems = kill_and_reap(proc, after_kill)  # bounded; never ends at the first refusal (its seventy-seventh, F1)
+    if not problems:
+        return out, err, hung, held, (None if hung else f"{first}; it was then ended and reaped ({proc.returncode})")
+    tail = ("it and what it held may run on" if proc.returncode is None else
+            f"it was then reaped ({proc.returncode})")
+    return out, err, hung, held, f"{first}; then {'; '.join(problems)}: {tail}"
 
 
 def close_pipes(proc) -> None:
@@ -1987,6 +2007,18 @@ def close_pipes(proc) -> None:
             pipe.close()
         except OSError:
             pass
+
+
+def restore_handlers(saved: dict) -> list[str]:
+    """Each signal handler in SAVED ({number: handler}) restored on its own: each failure returned, none skipping the
+    next (GPT's seventy-seventh review: a refused restore of the first handler skipped the second)."""
+    failed: list[str] = []
+    for number, handler in saved.items():
+        try:
+            signal.signal(number, handler)
+        except (OSError, ValueError, TypeError) as e:
+            failed.append(f"signal {int(number)}'s handler: {e!r}")
+    return failed
 
 
 def ready_line(stream, seconds: float, who: str) -> bytes:
@@ -2087,9 +2119,9 @@ def release_pipes(held: list) -> list[str]:
 def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
     """PROC, this runner's own direct child, ended and reaped, each step on its own, so that none that fails skips
     another (GPT's seventy-sixth review, F1: a wait that raised PermissionError skipped the kill, the bounded reap and
-    the closes after it). Where RELEASE, a wait of RELEASE s for it to end on its own; then, while it is not seen to end
-    (its returncode unknown), SIGKILL and a wait of 10 s, twice at most, so that a wait that failed (its timeout, or an
-    error) still leads to another kill and a bounded reap; then each of its pipes closed, but one that communicate's
+    the closes after it). Where RELEASE, a wait of RELEASE s for it to end on its own; then kill_and_reap (10 s): while
+    it is not seen to end, SIGKILL and a wait of 10 s, twice at most, so that a refused kill or a wait that failed (its
+    timeout, or an error) still leads to another kill and a bounded reap; then each of its pipes closed, but one that communicate's
     reader thread still reads (Windows, as close_pipes leaves it). Every failure is collected, never raised, and one not
     reaped is named too. Returns (whether it ended within its release, each step that failed); its caller asserts
     both, and its returncode."""
@@ -2102,20 +2134,8 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
         except subprocess.TimeoutExpired:
             pass
         except OSError as e:
-            problems.append(f"its wait for its release: {e!r}")
-    for _ in range(2):
-        if proc.returncode is not None:
-            break
-        try:
-            proc.kill()  # its own unreaped child (its returncode unknown): its pid is still its own
-        except OSError as e:
-            problems.append(f"its SIGKILL: {e!r}")
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            problems.append("it was not seen to end within 10 s of its SIGKILL")
-        except OSError as e:
-            problems.append(f"its wait after its SIGKILL: {e!r}")
+            problems.append(f"its wait for its release failed ({e!r})")
+    problems += kill_and_reap(proc, 10.0)
     for pipe, reader in ((proc.stdin, None), (proc.stdout, getattr(proc, "stdout_thread", None)),
                          (proc.stderr, getattr(proc, "stderr_thread", None))):
         if pipe is None or (reader is not None and reader.is_alive()):
@@ -2124,8 +2144,6 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
             pipe.close()
         except OSError as e:
             problems.append(f"its pipe's close: {e!r}")
-    if proc.returncode is None:
-        problems.append("it was not reaped")
     return released, problems
 
 
@@ -6106,9 +6124,9 @@ class GroupIdReuse(unittest.TestCase):
         passing = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": sigsys},
                    "timeout": ["verified", ""], "exit": ["none-left", ""]}
         for refuse, keep_writer, text in (
-                (False, False, "nor within 0.2 s of its SIGKILL"),
+                (False, False, "not seen to end within 0.2 s of its SIGKILL"),
                 (True, False, "its SIGKILL was refused (PermissionError"),
-                (False, True, "nor within 0.2 s of its SIGKILL")):
+                (False, True, "not seen to end within 0.2 s of its SIGKILL")):
             made.clear()
             before, done = fds(), []
             popen = fake(refuse, keep_writer)
@@ -6125,7 +6143,9 @@ class GroupIdReuse(unittest.TestCase):
             self.assertIn(text, reaper["unresolved"] or "", reaper)
             self.assertEqual((reaper["started"], reaper["unstarted"]), (keep_writer, None), reaper)
             self.assertEqual(output, "partial")
-            self.assertEqual(stuck.waits, [] if refuse else [0.2])
+            # two kills, each followed by a bounded wait, whatever each answered (kill_and_reap: GPT's seventy-seventh
+            # review, F1, a refused kill no longer ends the teardown before its reap)
+            self.assertEqual(stuck.waits, [0.2, 0.2])
             self.assertEqual((stuck.stdout.closed, stuck.stderr.closed), (True, True))
             self.assertEqual(fds(), before, "a descriptor of the runner's left open")
             decided, why = self.b3_verdict(passing, None, reaper)
@@ -6330,12 +6350,14 @@ class GroupIdReuse(unittest.TestCase):
             try:
                 report = ns["main"](["reaper", str(write_end), "60", "case"], prctl=lambda option, *args: (0, 0),
                                     popen=lambda argv, case=case: case, clock=clock)
-            finally:  # each step on its own (the audit of GPT's seventy-sixth review, F1)
+            finally:  # each step on its own, each failure collected (the audit of GPT's seventy-sixth review, F1; its
+                # seventy-seventh: a refused restore of the first handler skipped the second)
+                unrestored = restore_handlers(saved)  # the reaper ignores both once its wait ends; not this runner
                 try:
-                    for number, handler in saved.items():  # the reaper ignores both once its wait ends; not this runner
-                        signal.signal(number, handler)
-                finally:
                     os.close(read_end)
+                except OSError as e:
+                    unrestored.append(f"its read end: {e!r}")
+            self.assertEqual(unrestored, [], "this runner's handlers or descriptor were not restored")
             self.assertEqual((case.killed, len(torn), report["error"], report["cleanup_errors"], report["no_children"]),
                              (killed, 1, error, cleanup, True), (ends, refuse, report))
             self.assertIn(f"B3's reaper failed: {error}", self.b3_unresolved(report))
@@ -6420,12 +6442,13 @@ class GroupIdReuse(unittest.TestCase):
                         # otherwise, passed)
                         self.assertEqual((reaper.get("case"), reaper.get("stalled")), (0, False),
                                          f"the case did not end as this row expects: {reaper}")
-            finally:  # each step on its own (the audit of GPT's seventy-sixth review, F1)
+            finally:  # each restore on its own, each failure collected (GPT's seventy-seventh review)
+                unrestored = restore_handlers(saved)
                 try:
-                    for number, handler in saved.items():
-                        signal.signal(number, handler)
-                finally:
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                except (OSError, ValueError) as e:
+                    unrestored.append(f"the signal mask: {e!r}")
+            self.assertEqual(unrestored, [], "this runner's signal handlers or mask were not restored")
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_tests_skip_only_once_their_reapers_run_is_shown_clean(self):
@@ -8699,8 +8722,8 @@ class GroupIdReuse(unittest.TestCase):
         be killed and reaped (-SIGKILL), its pipes closed, and that refused wait named in what end_child returns, so
         that the row calling it fails naming it."""
         stops = "import os, signal\nprint('stopping', flush=True)\nos.kill(os.getpid(), signal.SIGSTOP)\n"
-        for row, release, said in (("its wait after its SIGKILL refused once", 0.0, "its wait after its SIGKILL: "),
-                                   ("its wait for its release refused once", 1.0, "its wait for its release: ")):
+        for row, release, said in (("its wait after its SIGKILL refused once", 0.0, "its wait after its SIGKILL failed ("),
+                                   ("its wait for its release refused once", 1.0, "its wait for its release failed (")):
             with self.subTest(row=row):
                 child = subprocess.Popen([sys.executable, "-c", stops], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 real_wait, refused = child.wait, []
@@ -8796,6 +8819,10 @@ class GroupIdReuse(unittest.TestCase):
         (release_pipes), so they are held past run_bounded's deadline and are never released on their own; no other
         process, no descriptor passing, no pidfd. A new row: its wait refused once (Popen.wait stood in for: EPERM, then
         the real wait), which run_bounded must still follow with a kill and a bounded reap, naming the refused wait.
+        GPT's seventy-seventh review, F1: past its deadline, a refused kill, or a first refused wait after it, ended
+        run_bounded's teardown at once and left a live child unreaped; it now goes through kill_and_reap. Two rows of a
+        still-running child: its first SIGKILL refused once (Popen.kill stood in for), and its first wait after its
+        SIGKILL refused once (Popen.wait): each must be ended by run_bounded's SIGKILL and reaped, the refusal named.
         After each row, each step on its own: the duplicates closed; the row's thread and the Windows reader threads
         each joined within 10 s; each child of run_bounded's (each Popen recorded) ended (end_child). Then nothing
         collected, the thread ended, every child reaped, and in the Windows row both reader threads present and ended
@@ -8839,6 +8866,16 @@ class GroupIdReuse(unittest.TestCase):
         def into(result, argv, kwargs):  # run's answer, from a thread of its own
             result.append(run(argv, **kwargs))
 
+        def refused_kill_once(refused: list):  # Popen.kill stood in for: PermissionError once, then the real kill
+            real_kill = real_popen.kill
+
+            def kill(proc):
+                if not refused:
+                    refused.append(proc.pid)
+                    raise PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+                return real_kill(proc)
+            return kill
+
         def refused_once(refused: list):  # Popen.wait stood in for: PermissionError once, then the real wait
             real_wait = real_popen.wait
 
@@ -8857,7 +8894,11 @@ class GroupIdReuse(unittest.TestCase):
                 ("past its timeout", [sys.executable, "-c", "import time; time.sleep(30)"], {},
                  ("AssertionError", "did not end within 1.0 s (killed)"), False),
                 ("its kill does nothing", [sys.executable, "-c", "import time; time.sleep(30)"], {},
-                 ("AssertionError", "nor within 1.0 s of its SIGKILL"), False),
+                 ("AssertionError", "not seen to end within 1.0 s of its SIGKILL"), False),
+                ("its first SIGKILL refused once", [sys.executable, "-c", "import time; time.sleep(30)"], {},
+                 ("AssertionError", "its SIGKILL was refused (PermissionError(1, "), False),
+                ("its first wait after its SIGKILL refused once", [sys.executable, "-c", "import time; time.sleep(30)"],
+                 {}, ("AssertionError", "its wait after its SIGKILL failed (PermissionError(1, "), False),
                 ("its wait refused once", ends, {}, ("AssertionError", "'s wait failed (PermissionError(1, "), False),
                 ("its pipes held past its deadline", ends, {}, held, True),
                 ("Windows' communicate, its pipes held past its deadline", ends, {}, held, True))
@@ -8873,7 +8914,9 @@ class GroupIdReuse(unittest.TestCase):
                     with contextlib.ExitStack() as stack:
                         if row == "its kill does nothing":
                             stack.enter_context(mock.patch.object(real_popen, "kill", lambda proc: None))
-                        if row == "its wait refused once":
+                        if row == "its first SIGKILL refused once":
+                            stack.enter_context(mock.patch.object(real_popen, "kill", refused_kill_once(refused)))
+                        if row in ("its wait refused once", "its first wait after its SIGKILL refused once"):
                             stack.enter_context(mock.patch.object(real_popen, "wait", refused_once(refused)))
                         if row.startswith("Windows' communicate"):
                             stack.enter_context(mock.patch.object(real_popen, "communicate", windows_communicate))
@@ -8885,10 +8928,11 @@ class GroupIdReuse(unittest.TestCase):
                         worker.start()
                         worker.join(2.0 + 3.0 + 5.0)
                         answer, took = result[0] if result else ("it had not returned", float("inf"))
+                        left_by_it = [c.returncode for c in children]  # before this row's own cleanup
                     if holding:
                         self.assertEqual(len(pipes), 2, "the child's stdout and stderr were not both held")
-                    if row == "its wait refused once":
-                        self.assertEqual(len(refused), 1, "the wait stand-in was not reached")
+                    if "refused once" in row:
+                        self.assertEqual(len(refused), 1, "the stand-in was not reached")
                     self.assertLess(took, 2.0 + 3.0, f"run_bounded took {took:.1f} s: {answer!r}")
                     if failure is None:
                         self.assertEqual((type(answer).__name__, answer.returncode, answer.stdout), ("CompletedProcess", 0, "ran\n"))
@@ -8913,7 +8957,10 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual([(name, thread is not None and not thread.is_alive()) for _, name, thread in readers],
                                      [("stdout_thread", True), ("stderr_thread", True)], readers)
                     self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
-                if row in ("past its timeout", "its kill does nothing"):
+                if row in ("past its timeout", "its first SIGKILL refused once",
+                           "its first wait after its SIGKILL refused once"):  # killed and reaped by run_bounded itself
+                    self.assertEqual(left_by_it, [-int(signal.SIGKILL)], "run_bounded left its child unreaped")
+                if row == "its kill does nothing":  # its kill stood in for: ended by this row's own cleanup
                     self.assertEqual(children[0].returncode, -int(signal.SIGKILL))
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
@@ -9648,14 +9695,17 @@ class GroupIdReuse(unittest.TestCase):
                 # refused kill on a failing run is shown with that failure (a fresh reader's audit of the round-67
                 # fix: it was dropped there)
 
-        def end_launcher(launcher: subprocess.Popen) -> None:
-            if launcher.poll() is None:  # this process's own child, unreaped: its pid is still its own
-                launcher.kill()
+        def end_launcher(launcher: subprocess.Popen) -> None:  # this process's own child: ended (kill_and_reap), its
+            # pipe closed, each step on its own (end_child: GPT's seventy-seventh review, F1), and shown so
+            _, problems = end_child(launcher)
+            if problems:
+                raise AssertionError(f"B4's launcher was not ended as it must be: {problems}")
 
         held: list[int] = []  # pidfds: the namespace's pid 1, then its descendant
         # Every cleanup step is an ExitStack callback, registered as soon as its resource exists; the steps run in
         # reverse order, each one even if a step after it raised, and every error raised stays visible (chained):
-        # each pidfd is signalled, then closed; then the launcher is killed, waited for (bounded) and its pipe closed;
+        # each pidfd is signalled, then closed; then the launcher is ended (end_child: killed, reaped within its
+        # bounds, its pipe closed, each step on its own);
         # last, the namespace's own lifeline ends, here where it is this run's own
         with contextlib.ExitStack() as cleanup:
             if lifeline is None:
@@ -9664,8 +9714,6 @@ class GroupIdReuse(unittest.TestCase):
             launcher = subprocess.Popen([*prefix, sys.executable, "-c", code, *map(str, lifeline.given)],
                                         stdout=subprocess.PIPE, pass_fds=lifeline.given)
             # its cleanup registered at once, before anything else can fail (GPT's seventy-first review, F5)
-            cleanup.callback(launcher.stdout.close)
-            cleanup.callback(launcher.wait, timeout=30)
             cleanup.callback(end_launcher, launcher)
             lifeline.launched()
             # the marker, read with a deadline: never a blocking read
@@ -9720,8 +9768,7 @@ class GroupIdReuse(unittest.TestCase):
                 """The launcher killed (this process's own child, unreaped: the launcher dies, as when case() times
                 out) and waited for; then the held pidfds whose processes ended within 10 s (a pidfd is readable once
                 its process has ended)."""
-                launcher.kill()
-                launcher.wait(timeout=30)
+                self.assertEqual(kill_and_reap(launcher, 30.0), [], "B4's launcher was not killed and reaped")
                 ended = select.poll()
                 for fd in held:
                     ended.register(fd, select.POLLIN)
