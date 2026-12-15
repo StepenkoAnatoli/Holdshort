@@ -2473,6 +2473,8 @@ def written_suffix(name: str) -> str:
     return suffix or name
 
 
+OPEN_KEYWORDS = ("file", "mode", "buffering", "encoding", "errors", "newline")  # open()'s that leave its file the
+# one its name gives, in this process's directory: never opener, closefd or a descriptor's dir_fd (GPT on 7cc1cbf, F4)
 CREATING_CALLS = {"os.rename": 1, "os.replace": 1, "os.link": 1, "os.symlink": 1, "os.mkfifo": 0, "os.mknod": 0,
                   "shutil.copy": 1, "shutil.copy2": 1, "shutil.copyfile": 1, "shutil.copytree": 1, "shutil.move": 1}
 CREATING_METHODS = {"rename": 0, "replace": 0, "link_to": 0, "symlink_to": None, "hardlink_to": None, "touch": None}
@@ -2510,6 +2512,12 @@ def _write_target(call: ast.Call, names: Names):
     unpacked = any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords)
     if meaning in ("open", "builtins.open", "io.open", "os.open") and unpacked:  # mode and file unreadable (GPT on
         return ("open" if meaning != "os.open" else "os.open"), None, None  # 660c1df, F1), never a read
+    if meaning in ("open", "builtins.open", "io.open") and (len(call.args) > 6 or any(
+            k.arg not in OPEN_KEYWORDS for k in call.keywords)):  # an opener, closefd: what it opens is not the
+        return "open", None, None  # file its name gives (GPT on 7cc1cbf, F4), read or written: refused
+    if meaning == "os.open" and (len(call.args) > 3 or any(k.arg not in ("path", "flags", "mode")
+                                                           for k in call.keywords)):  # dir_fd: another directory
+        return "os.open", None, None
     if meaning in ("open", "builtins.open", "io.open"):
         mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
         if mode is None:
@@ -4269,6 +4277,41 @@ def _route(path: str | None) -> list:
     return names
 
 
+_OPENS: dict[int, list] = {}  # a thread inside a wrapped open (builtins.open, io.open, os.open): [its token]
+
+
+def _audit_opened(real):
+    """builtins.open, io.open or os.open as the hook installs it: a judged write's open event inside the call carries
+    this call's token, and once the call has returned, an "opened" record under that token gives the identity
+    (st_dev, st_ino) of the file it opened, by fstat of the descriptor itself: the object written, whatever the name
+    or the directory it was reached by (a dir_fd, an opener); a call that raised opened nothing ("failed"). A write
+    with no such record has no identity established: unknown (GPT on 7cc1cbf, F4)."""
+    def opened(*args, **kwargs):
+        me = threading.get_ident()
+        if not _AUDIT or me in _OPENS:
+            return real(*args, **kwargs)
+        slot = _OPENS[me] = [None]
+        try:
+            f = real(*args, **kwargs)
+        except BaseException as e:
+            _OPENS.pop(me, None)
+            if slot[0] is not None:
+                try:
+                    _audit_record({"event": "opened", "open": slot[0], "failed": type(e).__name__})
+                except Exception:
+                    pass
+            raise
+        _OPENS.pop(me, None)
+        if slot[0] is not None:
+            try:
+                st = os.fstat(f if isinstance(f, int) else f.fileno())
+                _audit_record({"event": "opened", "open": slot[0], "file_id": [st.st_dev, st.st_ino]})
+            except Exception:
+                pass  # no identity: unknown
+        return f
+    return opened
+
+
 def _audit_sync_open(real):
     """pathlib.Path.open as the hook installs it: inside a synchronous write (SYNC_WRITES), the identity (st_dev,
     st_ino) of the file it opened, by fstat of the open file itself, bound to that write's token: the object the
@@ -4614,6 +4657,9 @@ def _audit_event(event, args):
                 rec["file_id"], err = _ident(rec["resolved"])  # the file its path names as it opens, if any,
                 if err:  # whatever its suffix (GPT on ebcdba2, F4; on ea76fca, F4)
                     rec["file_id_error"] = err
+                opening = _OPENS.get(threading.get_ident()) if event == "open" else None  # the wrapped open this
+                if opening is not None and opening[0] is None:  # is: the file it opened (GPT on 7cc1cbf, F4)
+                    opening[0] = rec["open"] = os.urandom(6).hex()
                 if sync is not None and event == "open":  # inside a synchronous write, whatever its suffix (F1):
                     rec["write"], rec["sync"] = sync[0], sync[1]  # its call's token; completed at its return
                 elif rec["resolved"].endswith(".py") and at_frame is not None:  # its bytes, once written (F3),
@@ -4926,7 +4972,8 @@ def _audit_reaped(real):
 
 
 _AUDIT_WRAPPERS = {_audit_execute_child.__code__, _audit_sync(None, "").__code__,
-                   _audit_sync_open(None).__code__, _audit_op(None, 0).__code__}  # the hook's own frames
+                   _audit_sync_open(None).__code__, _audit_op(None, 0).__code__,
+                   _audit_opened(None).__code__}  # the hook's own frames
 
 
 def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None = None):
@@ -4964,6 +5011,11 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     pathlib.Path.open = _audit_sync_open(pathlib.Path.open)  # their file, by identity (GPT on ebcdba2, F4)
     for (module, name), k in OPS_CALLS.items():  # their completion (GPT on 7cc1cbf, F1)
         setattr(module, name, _audit_op(getattr(module, name), k))
+    builtins.open = io.open = _audit_opened(io.open)  # the file each open opened, by its descriptor (F4)
+    os.open = _audit_opened(os.open)
+    accessor = getattr(pathlib, "_NormalAccessor", None)  # Python 3.10: pathlib's own reference to io.open
+    if accessor is not None and getattr(accessor, "open", None) is not None:
+        accessor.open = staticmethod(builtins.open)
     sys.addaudithook(_audit_hook)
     _AUDIT["challenge"] = os.urandom(8).hex()  # sys.addaudithook can return without adding the hook (an existing
     sys.audit("holdshort.challenge", _AUDIT["challenge"])  # hook raising RuntimeError on its event): no answer from
@@ -5253,6 +5305,7 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     exits: dict[tuple, dict] = {}  # (the reaping process's token, the launch's token): its exit status (F1)
     written: dict[tuple, dict] = {}  # (process token, write token): that write's digest once its statement was done
     returned: dict[tuple, dict] = {}  # (process token, op token): a wrapped namespace call's return (F1)
+    opened_by: dict[tuple, dict] = {}  # (process token, open token): the file a wrapped open opened (F4)
 
     def head_shas() -> dict:  # the repository's .py files as they were before the run (prove()), else read now
         if head is None and not shas:
@@ -5278,6 +5331,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             written.setdefault((r.get("proc"), r.get("write")), r)
         elif ev == "done" and r.get("op"):  # a namespace or truncating call's return, by its token (F1)
             returned.setdefault((r.get("proc"), r.get("op")), r)
+        elif ev == "opened" and r.get("open"):  # the file an open opened, by its descriptor (GPT on 7cc1cbf, F4)
+            opened_by.setdefault((r.get("proc"), r.get("open")), r)
         elif ev == "starting":  # began installing the hook; a handshake follows unless it stopped before its code
             starts.setdefault((r.get("parent"), r.get("spawn")), []).append(r)
         elif ev == "cpython.run_module":
@@ -5352,14 +5407,41 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         reported none (a keeper killed before its report: flagged)."""
         out = keeper_outcome(s)
         return out["exit"] if out and "exit" in out else None
+    def established(x: dict) -> set | None:
+        """The identities (st_dev, st_ino) a write reached, as established after it acted (GPT on 7cc1cbf, F4): an
+        open's, the file its descriptor names (opened); a namespace or truncating call's, its source's and its
+        destination name's once it returned (done); a mkstemp's, a new file (created exclusively). None when not
+        established: unknown, never a known other file (no record, an error, an identity not read, a non-atomic copy
+        that raised). The empty set for a call that raised having changed nothing (an open, a rename, a link)."""
+        proc = x.get("proc")
+        if x.get("event") == "open":
+            o = opened_by.get((proc, x.get("open"))) if x.get("open") else None
+            if o is None:
+                return None
+            if o.get("failed"):
+                return set()
+            if not o.get("file_id"):
+                return None
+            return {tuple(o["file_id"])} | ({tuple(x["file_id"])} if x.get("file_id") else set())
+        if x.get("event") == "tempfile.mkstemp":
+            return set()
+        after = returned.get((proc, x.get("op"))) if x.get("op") else None
+        if after is None or x.get("source_id_error") or x.get("file_id_error"):
+            return None
+        if after.get("failed"):
+            return set() if x.get("event") in ("os.rename", "os.link", "os.symlink", "os.truncate") else None
+        if not after.get("file_id"):
+            return None
+        return {tuple(i) for i in (x.get("file_id"), x.get("source_id"), after["file_id"]) if i}
     by_file: dict[tuple, list] = {}  # a file's identity: the writes that reached it, by any name (GPT on ebcdba2, F4)
     for found in writes.values():
         for x in found:
             done = written.get((x.get("proc"), x.get("write"))) if x.get("write") else None
-            for ident in {tuple(i) for i in (x.get("file_id"), x.get("source_id"), (done or {}).get("file_id")) if i}:
+            ids = {tuple(i) for i in (x.get("file_id"), x.get("source_id"), (done or {}).get("file_id")) if i}
+            for ident in ids | (established(x) or set()):
                 by_file.setdefault(ident, []).append(x)
-    unknown = [x for found in writes.values() for x in found  # a write whose file is not known: it could be any
-               if "file_id" not in x or x.get("file_id_error") or x.get("source_id_error")]  # (GPT on ea76fca, F5)
+    unknown = [x for found in writes.values() for x in found  # a write whose file is not established: it could be
+               if established(x) is None]  # any, whatever its name or suffix (GPT on ea76fca, F5; on 7cc1cbf, F4)
 
     def launch_of(h: dict) -> tuple:
         """(the spawn record of the launch that started the process whose startup record h is, "direct" or
@@ -5425,9 +5507,11 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         end = exits.get((s.get("proc"), s.get("spawn"))) if s else None
         lo, hi = r.get("begins", r.get("t", float("-inf"))), (end or {}).get("t", float("inf"))
         for w in every_write:
-            t, over = w.get("t"), finished(w)
+            t, over, known = w.get("t"), finished(w), established(w)
             if t is not None and t > hi or over is not None and over < lo:
                 continue
+            if known == set() and w.get("event") != "tempfile.mkstemp":
+                continue  # a call that raised having changed nothing
             names = {w.get("resolved"), w.get("absolute")}
             moving = w.get("event") in ("os.rename", "shutil.move")  # takes its source's name away; a copy or a
             if moving and isinstance(w.get("source"), str):  # link only reads its source (a link's alias: by identity)
@@ -5438,8 +5522,9 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             spaced = w.get("event") != "open"  # a namespace change reaches what lies under a directory it moves
             if names & paths or spaced and any(p.startswith(n.rstrip(os.sep) + os.sep) for n in names for p in paths):
                 return f"{w.get('event')} of {w.get('resolved')}"
-            after = (returned.get((w.get("proc"), w.get("op"))) if w.get("op") else None) or {}
-            if ({tuple(i) for i in (w.get("file_id"), w.get("source_id"), after.get("file_id")) if i} - read) & ids:
+            if known is None:  # its file not established: it could be one this launch relies on (GPT on 7cc1cbf, F4)
+                return f"{w.get('event')} of {w.get('resolved')} (its file not established)"
+            if (({tuple(i) for i in (w.get("file_id"), w.get("source_id")) if i} | known) - read) & ids:
                 return f"{w.get('event')} of {w.get('resolved')} (by its identity)"
         return None
     for proc, found in sorted(shakes.items(), key=str):  # one process, one hook, one handshake

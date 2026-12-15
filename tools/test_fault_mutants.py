@@ -6242,6 +6242,21 @@ IDS = {"program_id": PYID, "named_id": PYID, "python_id": PYID}
 KEEPER_ARGS = ["6", "7", '"C.UTF-8"']  # production's REPORT, CONTROL, LC_CTYPE (GPT on ea76fca, F1)
 
 
+def with_opens(*records: dict) -> list:
+    """The records, each open write followed by the "opened" record the hook now writes once the open returns: the
+    identity of the file its descriptor names (its recorded one, or a new file's for none). An open record marked
+    "unestablished" stands for one whose file is not established (GPT on 7cc1cbf, F4): left as it is."""
+    out = []
+    for r in records:
+        if r.get("event") == "open" and r.get("kind") == "write" and "open" not in r and not r.get("unestablished"):
+            token = "op-" + str(id(r))
+            out += [dict(r, open=token), {"event": "opened", "open": token, "file_id": r.get("file_id") or [7, id(r)],
+                                          "pid": r.get("pid"), "proc": r.get("proc"), "t": r.get("t")}]
+        else:
+            out.append({k: v for k, v in r.items() if k != "unestablished"})
+    return out
+
+
 def completed(wr: dict, at: float = 6) -> list:
     """A write record and its completion at `at` (GPT on 7cc1cbf, F1): a synchronous write's verified completion for
     an open, else the wrapped namespace call's return (done)."""
@@ -6430,7 +6445,8 @@ class Matcher(unittest.TestCase):
             head = {os.path.join("hosts", "grok", "brief_route.py"): sha["ORIGINAL = 1\n"]}  # before the run
 
             def flagged(*records, ran=main):
-                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], ran, *records], preds, td, head)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], ran, *with_opens(*records)], preds,
+                                                 td, head)[0]
                 return any(copy in p for p in got)
             self.assertFalse(flagged(write, left))  # control: its case's last write, at the line, what it left
             row = "tools.fx.T.test_a @{\"params\":[\"dict\",[[[\"str\",\"k\"],[\"int\",\"2\"]]]]}"
@@ -6468,7 +6484,8 @@ class Matcher(unittest.TestCase):
             head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
 
             def flagged(*records):
-                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *with_opens(*records)], preds,
+                                                 td, head)[0]
                 return any(copy in p for p in got)
             self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=23, write="wa")))  # B's digest
             self.assertTrue(flagged(b_open, a_open, b_done, dict(done, case=a, t=21.5, write="wa", proc="q")))
@@ -6502,7 +6519,8 @@ class Matcher(unittest.TestCase):
             head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
 
             def flagged(*records):
-                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *with_opens(*records)], preds,
+                                                 td, head)[0]
                 return any(copy in p for p in got)
             buffered = {k: v for k, v in a_open.items() if k != "sync"}
             self.assertTrue(flagged(buffered, {k: v for k, v in a_done.items() if k != "sync"}))  # buffered
@@ -7173,6 +7191,100 @@ class Matcher(unittest.TestCase):
             self.assertIn(td + "/py", launch[0]["routes"])
             self.assertIn(os.path.realpath(sys.executable), launch[0]["routes"])
 
+    def test_r43_f4_a_write_is_known_by_the_file_its_descriptor_names_else_unknown(self):
+        """GPT on 7cc1cbf, F4: os.open('alias.txt', os.O_WRONLY, dir_fd=d) reaches a hard link of the edited copy in
+        d's directory, while the hook's pathname lookup (no dir_fd in CPython's open event) finds an unrelated
+        alias.txt in this process's directory: its record carried that file's identity, and the copy-edit stood.
+        Now: the inventory refuses an open whose file is not the one its name gives in this process's directory
+        (os.open's dir_fd, open()'s opener or closefd, positional or by keyword); the hook records, once an open
+        returns, the identity of the file its descriptor names (opened), and the matcher takes a write's identity
+        from it, or from a namespace call's return; a write with neither is unknown (its snapshot of an absent name
+        included), never a known other file: it overlaps a copy-edit, and reaches a launch's programs. Controls: the
+        forms the host suites use; the descriptor naming another file; an open that raised (nothing opened)."""
+        import ast
+        tool = load_tool()
+        for src, refused in (("os.open(p, os.O_WRONLY, dir_fd=d)", True), ("os.open(p, os.O_RDONLY, dir_fd=d)", True),
+                             ("open(p, 'w', opener=o)", True), ("open(p, 'r', opener=o)", True),
+                             ("open(p, 'w', closefd=False)", True),
+                             ("open(p, 'w', -1, None, None, None, True, o)", True),
+                             ("open(p, 'w', encoding='utf-8', newline='')", False),
+                             ("os.open(p, os.O_WRONLY, 0o600)", False)):
+            tree = ast.parse("import os\n" + src)
+            got = tool._write_target(tree.body[1].value, tool.Names(tree))
+            self.assertEqual(got is not None and got[1] is None, refused, (src, got))
+        preds, w = world()
+        preds["tools/fx.py"]["lines"] += [("launch", 10, 10, ("py", frozenset({"brief_route.py"}))),
+                                          ("write", 12, 12, "*"), ("copy-edit", 12, 12, None)]
+        copy, alias = "/elsewhere/copy/hosts/grok/brief_route.py", "/elsewhere/cwd/alias.txt"
+        x = "EDITED = 1\n"
+        sha = hashlib.sha256(x.encode()).hexdigest()
+        case = w["launch"]["case"]
+        launch = dict(w["launch"], argv=[PY, copy], script=copy)
+        main = dict(w["main"], event="cpython.run_file", main=copy, argv=[PY, copy], text=x, t=22)
+        a_open = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "path": copy,
+                  "resolved": copy, "pid": 100, "proc": "p", "inside": [], "caller": None, "case": case, "t": 20,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "open": "oa"}
+        a_opened = {"event": "opened", "open": "oa", "file_id": [5, 55], "pid": 100, "proc": "p", "t": 20.1}
+        a_done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "case": case, "t": 21,
+                  "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
+        b_open = {k: v for k, v in dict(a_open, path="alias.txt", resolved=alias, t=20.5, file_id=[9, 99],
+                                        open="ob").items() if k not in ("write", "sync")}
+        b_opened = {"event": "opened", "open": "ob", "pid": 100, "proc": "p", "t": 20.6}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "hosts" / "grok").mkdir(parents=True)
+            head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
+
+            def flagged(*records):
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, a_open, a_opened, *records,
+                                                  a_done], preds, td, head)[0]
+                return any(copy in p for p in got)
+            self.assertTrue(flagged(b_open, dict(b_opened, file_id=[5, 55])))  # GPT's: its descriptor names the copy
+            self.assertTrue(flagged(b_open))  # no identity established: unknown
+            self.assertTrue(flagged(dict(b_open, file_id=None)))  # an absent name's snapshot, nothing after: unknown
+            self.assertFalse(flagged(b_open, dict(b_opened, file_id=[9, 99])))  # control: it names another file
+            self.assertFalse(flagged(b_open, dict(b_opened, failed="FileNotFoundError")))  # control: nothing opened
+        with tempfile.TemporaryDirectory() as td:
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            base = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": case, "inside": [], "caller": None, "t": 11, "path": alias,
+                    "resolved": alias, "absolute": alias, "file_id": None, "open": "oc"}
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertTrue(refused(base))  # unknown, during the keeper's launch
+            self.assertFalse(refused(base, {"event": "opened", "open": "oc", "file_id": [9, 99], "pid": 100,
+                                            "proc": "p", "t": 11.1}))  # control: another file
+        with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
+            out = Path(td) / "trace"
+            for sub in ("trace", "cwd", "other"):
+                (Path(td) / sub).mkdir()
+            Path(td, "copy.py").write_text("ORIGINAL = 1\n", encoding="utf-8")
+            Path(td, "cwd", "alias.txt").write_text("unrelated\n", encoding="utf-8")
+            os.link(Path(td, "copy.py"), Path(td, "other", "alias.txt"))
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                os.chdir({td!r} + '/cwd')
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os\\n"
+                             "d = os.open({td!r} + '/other', os.O_RDONLY)\\n"
+                             "fd = os.open('alias.txt', os.O_WRONLY, dir_fd=d)\\n"
+                             "os.close(fd)\\n"
+                             "open('new.txt', 'w').close()\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            copy_st, other_st = os.stat(Path(td, "copy.py")), os.stat(Path(td, "cwd", "alias.txt"))
+            opens = [r for r in records if r.get("event") == "open" and r.get("kind") == "write"]
+            self.assertEqual([r.get("file_id") for r in opens], [[other_st.st_dev, other_st.st_ino], None])
+            got = {r["open"]: r.get("file_id") for r in records if r.get("event") == "opened"}
+            new_st = os.stat(Path(td, "cwd", "new.txt"))
+            self.assertEqual([got.get(r.get("open")) for r in opens],
+                             [[copy_st.st_dev, copy_st.st_ino], [new_st.st_dev, new_st.st_ino]], records)
+
     def test_r42_f5_a_write_of_any_name_or_an_unknown_file_overlapping_a_copy_edit_refuses_it(self):
         """GPT on ea76fca, F5: a second writer opens a hard link alias.txt of the edited copy, unlinks it (the copy has
         one link at completion) and writes through its descriptor during the edit. Its record, as the old hook made
@@ -7193,18 +7305,19 @@ class Matcher(unittest.TestCase):
                   "write": "wa", "sync": "Path.write_text", "file_id": [5, 55]}
         a_done = {"event": "written", "resolved": copy, "sha": sha, "pid": 100, "proc": "p", "case": case, "t": 21,
                   "write": "wa", "sync": "Path.write_text", "file_id": [5, 55], "nlink": 1}
-        b_open = {k: v for k, v in dict(a_open, path=alias, resolved=alias, t=20.5).items()
+        b_open = {k: v for k, v in dict(a_open, path=alias, resolved=alias, t=20.5, unestablished=True).items()
                   if k not in ("file_id", "write", "sync")}  # as the old hook recorded a non-.py write
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "hosts" / "grok").mkdir(parents=True)
             head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
 
             def flagged(*records):
-                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *with_opens(*records)], preds,
+                                                 td, head)[0]
                 return any(copy in p for p in got)
             self.assertTrue(flagged(a_open, b_open, a_done))  # an unknown file, overlapping
-            self.assertTrue(flagged(a_open, dict(b_open, file_id=[5, 55]), a_done))  # the copy by another name
-            self.assertFalse(flagged(a_open, dict(b_open, file_id=[9, 99]), a_done))  # control: another file
+            self.assertTrue(flagged(a_open, dict(b_open, file_id=[5, 55], unestablished=False), a_done))  # the copy
+            self.assertFalse(flagged(a_open, dict(b_open, file_id=[9, 99], unestablished=False), a_done))  # control
         with tempfile.TemporaryDirectory() as td:  # the real hook, in a child process
             out = Path(td) / "trace"
             out.mkdir()
@@ -7286,7 +7399,8 @@ class Matcher(unittest.TestCase):
             head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
 
             def flagged(*records):
-                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *with_opens(*records)], preds,
+                                                 td, head)[0]
                 return any(copy in p for p in got)
             self.assertTrue(flagged(moved, a_open, a_done))  # an unresolved rename onto it: refused
             self.assertTrue(flagged(a_open, dict(a_done, file_id=None)))  # an unverified completion: refused
@@ -7421,7 +7535,8 @@ class Matcher(unittest.TestCase):
             head = {os.path.join("hosts", "grok", "brief_route.py"): hashlib.sha256(b"ORIGINAL = 1\n").hexdigest()}
 
             def flagged(*records):
-                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *records], preds, td, head)[0]
+                got = load_tool().audit_problems([launch, w["spawn"], w["shake"], main, *with_opens(*records)], preds,
+                                                 td, head)[0]
                 return any(copy in p for p in got)
             self.assertTrue(flagged(b_open, a_open, b_done, a_done))  # one file by two names, overlapping
             self.assertFalse(flagged(b_open, a_open, dict(b_done, t=19.8), a_done))  # control: B done before A
