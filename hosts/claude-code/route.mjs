@@ -31,7 +31,11 @@ const OUTCOMES = ['accepted', 'verification-failed', 'partial', 'cost-overrun', 
 const KINDS = ['decision', 'dispatch', 'outcome', 'spend', 'escalation'];
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
-const TUPLE = /^\([^,()]+(, [^,()]+){5}\)$/;
+// an identity tuple: six fields, none holding a comma or a parenthesis or starting or ending with white space (GPT review
+// of #193, round 46: R46-5). An untrimmed field was a tuple whose id tupleId read trimmed, "( cc-opus-high, ...)" as
+// cc-opus-high, and whose same-profile key (sameKey) was another than the profile's own
+const TUPLE_FIELD = '[^,()\\s](?:[^,()]*[^,()\\s])?';
+const TUPLE = new RegExp(`^\\(${TUPLE_FIELD}(?:, ${TUPLE_FIELD}){5}\\)$`);
 const EXPIRY_WARN_DAYS = 14;
 // a calibration grade in a profile's evidence: 'calibration-<run>: <category>[@T<k>] PASS|PARTIAL|FAIL (n=<count>)'.
 // PARTIAL (host-policy-3) is calibration-2's third review grade: one of the two ground-truth findings, no false blocking
@@ -550,7 +554,7 @@ function validatePolicy(p, baseDir, frozen = false) {
     // harness id, made the tuple a decision recorded one the task's next request was refused for (GPT review of #193, round
     // 43: R43-1)
     const tuple = profileTuple(p, pr);
-    if (!TUPLE.test(tuple)) fail(`profile ${pr.id}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis)`);
+    if (!TUPLE.test(tuple)) fail(`profile ${pr.id}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis, or start or end with white space)`);
     if (ids.has(pr.id)) fail(`duplicate profile ${pr.id}`);
     ids.add(pr.id);
     // Gate 2 reads a qualification's dates (fingerprintProblem): one that is not a day was never expired (GPT review of

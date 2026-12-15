@@ -11244,7 +11244,7 @@ test('GPT review of #193, round 43 (R43-1): a profile whose identity tuple a pre
       read.push(`${field} ${JSON.stringify(value)}: loads; ${e.code} ${e.message}`);
     }
   }
-  const refused = (field, value, profile, tuple) => `${field} ${JSON.stringify(value)}: 2 invalid policy: profile ${profile}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis)`;
+  const refused = (field, value, profile, tuple) => `${field} ${JSON.stringify(value)}: 2 invalid policy: profile ${profile}'s identity tuple ${tuple} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis, or start or end with white space)`;
   const rest = `${POLICY.harness.id}, anthropic, ${OPUS.model}`;
   assert.deepEqual(read, [
     'id "opus-y": decided delegate, then delegate with its tuple as the previous owner',
@@ -11905,5 +11905,55 @@ test('GPT review of #193, round 46 (R46-4): a usage-token sum past 2^53 - 1 is n
   assert.deepEqual(read, [
     `one candidate: blocked; ${OPUS.id}: usage tokens to project, work 9007199254740989 + review 0 + brief overhead 4, ${TAIL}`,
     `speculative pair: delegate, usage-tokens ${2 ** 52 + 5}; uncertainty high; speculative not used (the set's summed usage projection does not fit: usage tokens to project, ${members.map((m) => `${m} ${2 ** 52 + 5}`).join(' + ')}, ${TAIL})`
+  ]);
+});
+
+// an identity tuple's fields were checked to hold no comma or parenthesis, not to be trimmed, so "( cc-opus-high, ...)"
+// was a tuple whose id tupleId read, trimmed, as cc-opus-high, and a field with an edge space gave another same-profile
+// key (sameKey) for the same profile. No field of a tuple starts or ends with a space now, wherever one is read: a ledger
+// record's profile, an Outcome's owner-profile, a request's previous result
+test('GPT review of #193, round 46 (R46-5): an identity tuple whose field starts or ends with a space is no identity tuple', () => {
+  const read = [];
+  const spaced = [['id after "("', OPUS_TUPLE.replace('(', '( ')], ['provider after ", "', OPUS_TUPLE.replace(', anthropic', ',  anthropic')], ['config before ")"', OPUS_TUPLE.replace(/\)$/, ' )')]];
+  for (const [label, profile] of [...spaced, ['whole', OPUS_TUPLE]]) {
+    const trace = tmp();
+    const d = run(req({ taskId: 'r465' }), { traceDir: trace });
+    dispatch('r465', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    recordOutcome(withTokens({ 'task-id': 'r465', outcome: 'accepted', 'original-brief-fingerprint': d.briefFingerprint }, 1000), { traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    const path = join(trace, 'ledger.jsonl');
+    writeFileSync(path, readFileSync(path, 'utf8').split('\n').map((l) => (l && JSON.parse(l).kind === 'outcome' ? JSON.stringify({ ...JSON.parse(l), profile }) : l)).join('\n'));
+    const r = cli(['rate', '--trace', trace, '--now', NOW]);
+    read.push(`ledger profile, ${label}: rate exit ${r.code}${r.code ? ` ${r.stderr.trim()}` : ''}`);
+  }
+  for (const [label, owner] of [...spaced, ['whole', OPUS_TUPLE]]) {
+    const trace = tmp();
+    const d = run(req({ taskId: 'r465o' }), { traceDir: trace });
+    dispatch('r465o', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW });
+    const r = cli(['outcome', writeJson(outcome({ 'task-id': 'r465o', 'original-brief-fingerprint': d.briefFingerprint, 'owner-profile': owner })), '--trace', trace, '--now', NOW]);
+    read.push(`Outcome owner-profile, ${label}: outcome exit ${r.code}${r.code ? ` ${r.stderr.trim()}` : ''}`);
+    try {
+      computeDecision(req({ taskId: 'r465r', previousResult: outcome({ 'task-id': 'r465r', 'owner-profile': owner }) }), POLICY, []);
+      read.push(`previous result owner-profile, ${label}: decided`);
+    } catch (e) {
+      read.push(`previous result owner-profile, ${label}: ${e.code} ${e.message}`);
+    }
+  }
+  // a policy profile whose field ends with a space makes such a tuple: refused at load, as a comma or a parenthesis is
+  for (const [label, set] of [['effort " high"', { effort: ' high' }], ['model "claude-opus-5-5 "', { model: `${OPUS.model} ` }]]) {
+    try {
+      loadPolicy(policyWith((p) => Object.assign(p.profiles.find((x) => x.id === 'cc-opus-high'), set)));
+      read.push(`policy ${label}: loaded`);
+    } catch (e) {
+      read.push(`policy ${label}: ${e.code} ${e.message}`);
+    }
+  }
+  const ledger = (label) => `ledger profile, ${label}: rate exit 4 route.mjs: ledger line 3 is not a §10.5 LedgerRecord (profile); refusing to read or append`;
+  const owner = (label, o) => `Outcome owner-profile, ${label}: outcome exit 2 route.mjs: owner-profile ${o} is neither a policy profile id nor an identity tuple (the forms the task's next request reads a previous result's owner in)`;
+  const prev = (label) => `previous result owner-profile, ${label}: 2 invalid request: previousResult.owner-profile is neither a policy profile id nor an identity tuple`;
+  assert.deepEqual(read, [
+    ...spaced.map(([label]) => ledger(label)), 'ledger profile, whole: rate exit 0',
+    ...spaced.flatMap(([label, o]) => [owner(label, o), prev(label)]), 'Outcome owner-profile, whole: outcome exit 0', 'previous result owner-profile, whole: decided',
+    `policy effort " high": 2 invalid policy: profile cc-opus-high's identity tuple ${OPUS_TUPLE.replace(`, ${OPUS.effort}`, `,  ${OPUS.effort}`)} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis, or start or end with white space)`,
+    `policy model "claude-opus-5-5 ": 2 invalid policy: profile cc-opus-high's identity tuple ${OPUS_TUPLE.replace(OPUS.model, `${OPUS.model} `)} cannot be carried as a previous result's owner-profile (none of its six fields may hold a comma or a parenthesis, or start or end with white space)`
   ]);
 });
