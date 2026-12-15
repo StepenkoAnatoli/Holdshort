@@ -3114,6 +3114,42 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertIn("FAIL-CLOSED", said)
                 self.assertIn("how could not be asked of git", said)
 
+    def test_c59_a_global_config_of_the_commit_its_tree_will_not_open_fails_closed(self):
+        """GPT review of 7e8cebe, R32-F2: git skips a global or XDG config file this user may not read (EACCES,
+        access_refused()), and the check skipped one so where it read the commit's own, in the commit's tree: that
+        tree is the check's copy, whose refusal says nothing of the file git reads with the commit in the checkout.
+        The commit's malformed .gitconfig, which git there dies on, so passed clean. access_refused() is given
+        EACCES for the tree's file alone; the same run without it fails closed on the malformed file, so the
+        refusal is what decides."""
+        real = cch.access_refused
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            tree.mkdir()
+            (tree / ".gitconfig").write_text("[unclosed\n", encoding="utf-8")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 2, said)                 # control: the commit's .gitconfig is read
+            self.assertIn("cannot be read as git config", said)
+            asked = []
+
+            def refused(path):
+                if Path(path) == tree / ".gitconfig":
+                    asked.append(path)
+                    return True
+                return real(path)
+
+            with mock.patch.object(cch, "access_refused", refused):
+                done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertTrue(asked, "precondition: the check asked whether the commit's .gitconfig may be read")
+            self.assertEqual(done, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("cannot be read in the commit's tree", said)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1175,9 +1175,10 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
     a lookup error, includes nested deeper than git follows. A %(prefix)/ include whose expansion cannot be asked
     of git (prefix_expanded()) fails closed in any file, changed or not. One that is not there is skipped, as git
-    skips it, and so is a global or XDG file this user may not read (EACCES, access_refused()); git reads the system
-    file, the repository's and every include with no such allowance, and dies, so there EACCES fails closed. The
-    rest is the machine's: the --user-checkout run's git reads it."""
+    skips it, and so is a global or XDG file this user may not read (EACCES, access_refused()), but not one the
+    commit's tree holds, whose refusal is the tree's; git reads the system file, the repository's and every include
+    with no such allowance, and dies, so there EACCES fails closed. The rest is the machine's: the --user-checkout
+    run's git reads it."""
     read: list[str] = []
     done: set[tuple[str, str | None, bool, int]] = set()
 
@@ -1205,6 +1206,13 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 raise FailClosed(f"{label} cannot be read by git ({loc.error})")
             return
         if eacces_ok and access_refused(loc.path):
+            if loc.holder == "commit":
+                # git skips a global or XDG file this user may not read where it reads it, with the commit in the
+                # checkout; the commit's tree is this check's own copy, whose refusal says nothing of that file, and
+                # the commit's malformed .gitconfig so passed clean (GPT review of 7e8cebe, R32-F2)
+                raise FailClosed(f"{label} cannot be read in the commit's tree at {loc.path} "
+                                 f"({os.strerror(errno.EACCES)}): whether git could read it with the commit in the "
+                                 "checkout cannot be told")
             return
         if depth > MAX_INCLUDE_DEPTH:
             if judged:
