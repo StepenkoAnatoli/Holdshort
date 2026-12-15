@@ -1864,19 +1864,48 @@ def remove_dir(path: str) -> None:
     os.rmdir(path)
 
 
-def closing_through(theirs: list):
+def closing_through(theirs: list, close=os.close, failures: list | None = None):
     """A stand-in for os.close, for code under test that closes a descriptor the test gave it: each close through
-    close_owned, the descriptor taken out of THEIRS (the test's record) once that close has taken effect, a failure
-    raised (OSError). The test closes what THEIRS still holds (close_all) once that code returns, so that it never
-    closes a number the code closed already, which another open may have reused (GPT's seventy-seventh review, F2)."""
-    def close(fd: int) -> None:
-        closing = [fd]
-        failed = close_owned(closing)
-        if not closing and fd in theirs:
+    close_owned (CLOSE: os.close, or a test's stand-in), the descriptor taken out of THEIRS (the test's record) once
+    that close has taken effect, a failure raised (OSError) and kept in FAILURES. The test closes what THEIRS still
+    holds (close_all) once that code returns, so that it never closes a number the code closed already, which another
+    open may have reused (GPT's seventy-seventh review, F2)."""
+    def closing(fd: int) -> None:
+        owned = [fd]
+        failed = close_owned(owned, close)
+        if not owned and fd in theirs:
             theirs.remove(fd)
         if failed:
+            if failures is not None:
+                failures.extend(failed)
             raise OSError(errno.EIO, "; ".join(failed))
-    return close
+    return closing
+
+
+def os_closing_through(theirs: list, close=os.close, failures: list | None = None):
+    """os, for code under test (B3's reaper's main, exec'd here), with its close through closing_through(THEIRS)."""
+    import types
+    names = {name: getattr(os, name) for name in dir(os) if not name.startswith("__")}
+    return types.SimpleNamespace(**dict(names, close=closing_through(theirs, close, failures)))
+
+
+def read_to_end(fd: int, seconds: float, who: str) -> bytes:
+    """What the pipe FD gives until its end (a read of 0 bytes), each read polled with the time left of SECONDS:
+    never a read that waits for an end of file without bound (GPT's seventy-eighth review, F3: a report read after a
+    writer that could not be closed waited for ever). Where no end comes within SECONDS, an AssertionError naming WHO
+    and what was read. FD is its caller's, and is not closed here."""
+    import select
+    ready = select.poll()
+    ready.register(fd, select.POLLIN)
+    chunks, deadline = [], time.monotonic() + seconds
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or not ready.poll(left * 1000):
+            raise AssertionError(f"{who}: no end of file within {seconds} s (read so far: {b''.join(chunks)[:200]!r})")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
 
 
 def close_or_fail(owned: list, who: str) -> None:
@@ -2018,7 +2047,7 @@ def remove_left_hooks(site_dir: str) -> tuple[list[str], dict[str, str]]:
 HOOK_FILES = ("part", "pth", "hook", "lock_path")
 
 
-def remove_recording_hook(hook: dict) -> None:
+def remove_recording_hook(hook: dict, close=os.close) -> None:
     """HOOK removed: its .pth, its hook file, then its lock, still held, each named in HOOK until it is gone; its lock's
     descriptor is closed whatever happens (finally), which releases the lock. The first file that cannot be removed
     stops the removal there, and its error is raised: that file, those after it and the lock file stay named in HOOK,
@@ -2026,19 +2055,27 @@ def remove_recording_hook(hook: dict) -> None:
     (GPT's seventy-third review, F2: a failed removal lost both the paths and the descriptor, which was never closed).
     The lock's descriptor stays named in HOOK until its close is known to have taken effect (close_owned), and a
     failure of that close is raised once the files are removed (GPT's seventy-seventh review, F2: it was taken out of
-    HOOK before its close, which a refusal then lost)."""
+    HOOK before its close, which a refusal then lost); where a removal and that close both fail, both are said in one
+    OSError, chained to the removal's (its seventy-eighth). CLOSE: os.close, or a test's stand-in."""
     unclosed: list[str] = []
+    removal: OSError | None = None
     try:
         for kind in HOOK_FILES:
             if hook.get(kind):
                 Path(hook[kind]).unlink(missing_ok=True)
                 del hook[kind]
+    except OSError as e:
+        removal = e
     finally:
         if hook.get("lock") is not None:
             owned = [hook["lock"]]
-            unclosed = close_owned(owned)
+            unclosed = close_owned(owned, close)
             if not owned:
                 del hook["lock"]
+    if removal is not None and unclosed:  # both said: the first never hides the second (GPT's seventy-eighth review)
+        raise OSError(f"{removal!r}; and a recording hook's lock descriptor: {'; '.join(unclosed)}") from removal
+    if removal is not None:
+        raise removal
     if unclosed:
         raise OSError(f"a recording hook's lock descriptor: {'; '.join(unclosed)}")
 
@@ -5215,6 +5252,7 @@ class Constants(unittest.TestCase):
         takes it out, named; a file object refused (which forgets its descriptor, as FileIO does) leaves its
         descriptor's number in the record; one closed already is taken out; close_all tries a refusal once more, and
         keeps one still open for the run's teardown (UNCLOSED); close_pipes returns what close_all names."""
+        import io
         import types
 
         def is_open(fd: int) -> bool:
@@ -5255,29 +5293,38 @@ class Constants(unittest.TestCase):
                 self.closed = True
                 raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
         before = list(UNCLOSED)
-        r, w = os.pipe()
-        try:
-            owned = [r, w]
+        # each pipe's ends in a record from the moment they exist, and what is left of them closed in each segment's
+        # finally, whatever fails in it (GPT's seventy-eighth review, F4: a failed assertion left raw descriptors open)
+        owned: list = []
+        try:  # a close refused once before close(2): kept, named, open; closed by the next call
+            owned.extend(os.pipe())
+            r, w = owned
             problems = close_owned(owned, refused_once)
             self.assertEqual((owned, len(problems), is_open(r), is_open(w)), ([r], 1, True, False), problems)
             self.assertIn(f"descriptor {r}'s close was refused (PermissionError(1, ", problems[0])
             self.assertEqual((close_owned(owned, refused_once), owned, is_open(r), calls), ([], [], False, [r, w, r]))
         finally:
             self.assertEqual(close_all(owned), [])
-        r, w = os.pipe()
-        calls.clear()
-        owned = [r]
-        problems = close_owned(owned, interrupted)
-        self.assertEqual((owned, calls, is_open(r)), ([], [r], False), "a close that answered EINTR was retried")
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn(f"descriptor {r} was closed, with an error (InterruptedError({errno.EINTR}, ", problems[0])
-        owned = [w]
-        problems = close_owned(owned, not_open)
-        self.assertEqual((owned, len(problems), is_open(w)), ([], 1, True), problems)
-        self.assertIn(f"descriptor {w} was not open (OSError({errno.EBADF}, ", problems[0])
-        self.assertEqual(close_all([w]), [])
-        r, w = os.pipe()
-        try:
+        owned, rest = [], []
+        try:  # a close that ran and then answered EINTR: taken out, named, never retried; EBADF: taken out, named
+            owned.extend(os.pipe())
+            rest.append(owned.pop())
+            r, w = owned[0], rest[0]
+            calls.clear()
+            problems = close_owned(owned, interrupted)
+            self.assertEqual((owned, calls, is_open(r)), ([], [r], False), "a close that answered EINTR was retried")
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(f"descriptor {r} was closed, with an error (InterruptedError({errno.EINTR}, ", problems[0])
+            record = [w]  # a record of its own: EBADF from a stand-in, while REST still holds it open
+            problems = close_owned(record, not_open)
+            self.assertEqual((record, len(problems), is_open(w)), ([], 1, True), problems)
+            self.assertIn(f"descriptor {w} was not open (OSError({errno.EBADF}, ", problems[0])
+        finally:
+            self.assertEqual(close_all(owned) + close_all(rest), [])
+        ends: list[int] = []
+        try:  # a file object whose close is refused: its number kept, open; close_all refused twice: kept in UNCLOSED
+            ends.extend(os.pipe())
+            r = ends[0]
             owned = [Refusing(r)]
             problems = close_owned(owned)
             self.assertEqual((owned, len(problems), is_open(r)), ([r], 1, True), problems)
@@ -5285,21 +5332,32 @@ class Constants(unittest.TestCase):
             problems = close_all(owned, refused)  # refused twice: kept for the run's teardown
             self.assertEqual((owned, UNCLOSED, len(problems), is_open(r)), ([], [*before, r], 2, True), problems)
         finally:
-            if r in UNCLOSED:
-                UNCLOSED.remove(r)
-            self.assertEqual(close_all([r]), [])
-        with open(w, "wb", buffering=0) as f:  # a file object closed already, by its own close
-            pass
-        owned = [f]
-        self.assertEqual((close_owned(owned), owned), ([], []))
-        r, w = os.pipe()
-        try:
+            for fd in ends:
+                if fd in UNCLOSED:
+                    UNCLOSED.remove(fd)
+            self.assertEqual(close_all(ends), [])
+        ends = []
+        try:  # a file object closed already: taken out
+            ends.extend(os.pipe())
+            f = io.FileIO(ends[1], "wb")
+            ends.pop()  # F's now
+            self.assertEqual(close_owned([f]), [])
+            owned = [f]
+            self.assertEqual((close_owned(owned), owned), ([], []))
+        finally:
+            self.assertEqual(close_all(ends), [])
+        ends = []
+        try:  # close_pipes with stdout's close refused once: named, closed by close_all's retry, nothing in UNCLOSED
+            ends.extend(os.pipe())
+            r = ends[0]
             proc = types.SimpleNamespace(stdout=Refusing(r), stderr=None)
-            problems = close_pipes(proc)  # refused once, then closed by close_all's retry: named all the same
-            self.assertEqual((len(problems), is_open(r), UNCLOSED), (1, False, before), problems)
+            problems = close_pipes(proc)
+            if not is_open(r):
+                ends.remove(r)
+            self.assertEqual((len(problems), r in ends, UNCLOSED), (1, False, before), problems)
             self.assertIn(f"descriptor {r}'s close was refused (PermissionError(1, ", problems[0])
         finally:
-            self.assertEqual(close_all([w]), [])
+            self.assertEqual(close_all(ends), [])
 
     def test_the_group_flag_is_the_kernels_value(self):
         """Production's PIDFD_SIGNAL_PROCESS_GROUP is the kernel's (include/uapi/linux/pidfd.h: 1 << 2). The tests that
@@ -6021,7 +6079,6 @@ class GroupIdReuse(unittest.TestCase):
         # PID namespace, are never signalled; a refused PR_SET_CHILD_SUBREAPER, or another view, is an unavailable
         # prerequisite, and nothing is started (GPT's forty-ninth review, F1 and F3: the runner's sweep took any new
         # child of the runner's for B3's, in whatever /proc it read). Here /proc and the calls are the test's own
-        import types
         ns = {"__name__": "b3_reaper"}
         exec(B3_REAPER, ns)
         own_view, children = ns["own_view"], ns["children"]
@@ -6089,22 +6146,12 @@ class GroupIdReuse(unittest.TestCase):
             # what would signal: teardown, observed here by its name in the reaper's globals (its kill is bound at its
             # definition, so a stand-in for os.kill would never see one; the break test of 1a06ad7, H4)
             ns["teardown"] = lambda *args, torn=torn, **kwargs: torn.append(args) or {}
-            read_end, write_end = os.pipe()
-            f = os.fdopen(read_end, "rb")
-            theirs = [write_end]  # main's report descriptor: the test's to close until main's own close takes effect
-            ns["os"] = types.SimpleNamespace(write=os.write, close=closing_through(theirs), strerror=os.strerror,
-                                             WNOHANG=os.WNOHANG, set_blocking=os.set_blocking)
-            try:
-                report = ns["main"](["reaper", str(write_end), "5", "case"],
-                                    prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
-                                    popen=lambda argv: started.append(argv))
-            finally:  # a write end main did not get to close, closed here, so that the read below ends (close_all:
-                # GPT's seventy-seventh review, F2)
-                unclosed = close_all(theirs)
-            try:
-                sent = json.loads(f.read())
-            finally:  # the read end's close through close_all too, each failure named
-                unclosed += close_all([f])
+            # the report read only once its write end is shown closed, and within a deadline (reaper_report: GPT's
+            # seventy-eighth review, F3)
+            report, raw, unclosed = self.reaper_report(ns, lambda w, r, answers=answers, started=started: ns["main"](
+                ["reaper", str(w), "5", "case"], prctl=lambda option, *args: answers.get(option, (0, 0)),
+                popen=lambda argv: started.append(argv)))
+            sent = json.loads(raw)
             self.assertEqual(unclosed, [], "the report pipe could not be closed")
             self.assertEqual(report, sent)
             self.assertIn(expected, sent["unavailable"] or "")
@@ -6328,7 +6375,6 @@ class GroupIdReuse(unittest.TestCase):
         # fails, reports nothing or does not end leaves the teardown unresolved (the coordinator, on the reaper's
         # design). Here the reaper's own main with its write refused, its report as the runner reads it, and real
         # reapers that end before and after their first record
-        import types
         ns = {"__name__": "b3_reaper"}
         exec(B3_REAPER, ns)
         ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
@@ -6336,17 +6382,18 @@ class GroupIdReuse(unittest.TestCase):
         # observed by a record, not by self.fail, which main's catch-all would record and return (H4)
         ns["teardown"] = lambda *args, **kwargs: torn.append(args) or {}
         read_end, write_end = os.pipe()
-        theirs = [write_end]  # main's report descriptor: the test's to close until main's own close of it takes effect
-        ns["os"] = types.SimpleNamespace(write=os.write, close=closing_through(theirs), strerror=os.strerror,
-                                         WNOHANG=os.WNOHANG, set_blocking=os.set_blocking)
-        self.assertEqual(close_all([read_end]), [])  # its write refused: EPIPE (Python ignores SIGPIPE)
+        mine, theirs = [read_end], [write_end]  # each in a record from the moment it exists (GPT's seventy-eighth
+        # review, F4); the write end main's to close until its own close of it takes effect
+        unclosed: list[str] = []
         try:
+            ns["os"] = os_closing_through(theirs)
+            unclosed += close_all(mine)  # its write refused: EPIPE (Python ignores SIGPIPE)
             report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0),
                                 popen=lambda argv: started.append(argv))
-        finally:  # a report descriptor main did not get to close, closed here (close_all: GPT's seventy-seventh review,
-            # F2; a close of a number main had closed already could have closed another's)
-            unclosed = close_all(theirs)
-        self.assertEqual(unclosed, [], "main's report descriptor could not be closed")
+        finally:  # what main did not get to close, closed here (close_all: GPT's seventy-seventh review, F2; a close
+            # of a number main had closed already could have closed another's)
+            unclosed += close_all(mine) + close_all(theirs)
+        self.assertEqual(unclosed, [], "the report pipe could not be closed")
         self.assertEqual((started, torn), ([], []), "the case started, or a teardown ran, though the first record was "
                                                     "refused")
         self.assertIn("BrokenPipeError", report["error"] or "")
@@ -6492,27 +6539,27 @@ class GroupIdReuse(unittest.TestCase):
             "refused": {pid: "PermissionError(1, 'Operation not permitted')" * 5 for pid in range(1000)},
             "unreadable": {pid: "PermissionError(13, 'denied')" for pid in range(1000)}}
         ended = types.SimpleNamespace(poll=lambda: 0, returncode=0)
-        read_end, write_end = os.pipe()
         done = []
-        worker = threading.Thread(target=lambda: done.append(ns["main"](
-            ["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0), popen=lambda argv: ended)),
-            daemon=True)
-        worker.start()
-        worker.join(10)
-        if not done:
-            os.set_blocking(read_end, False)
-            while True:  # let the writer go, then fail
-                try:
-                    os.read(read_end, 65536)
-                except BlockingIOError:
-                    break
+
+        def run_main(write_end, read_end):  # in a thread of its own: a write that waits on the pipe is seen
+            worker = threading.Thread(target=lambda: done.append(ns["main"](
+                ["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0),
+                popen=lambda argv: ended)), daemon=True)
+            worker.start()
             worker.join(10)
-        f = os.fdopen(read_end, "rb")
-        try:
-            lines = f.read().splitlines()
-        finally:  # its close through close_all, each failure named (GPT's seventy-seventh review, F2)
-            unclosed = close_all([f])
-        self.assertEqual(unclosed, [], "the report pipe's read end could not be closed")
+            if not done:
+                os.set_blocking(read_end, False)
+                while True:  # let the writer go, then fail
+                    try:
+                        os.read(read_end, 65536)
+                    except BlockingIOError:
+                        break
+                worker.join(10)
+        # the report read only once its write end is shown closed, and within a deadline (reaper_report: GPT's
+        # seventy-eighth review, F3)
+        _, raw, unclosed = self.reaper_report(ns, run_main)
+        lines = raw.splitlines()
+        self.assertEqual(unclosed, [], "the report pipe could not be closed")
         self.assertTrue(done, "the reaper's report waited on a pipe nobody read")
         self.assertEqual(lines[0], b'{"starting": true}')
         sent = json.loads(lines[1])
@@ -6636,6 +6683,67 @@ class GroupIdReuse(unittest.TestCase):
         self.renamed_or_skip(rc, err, name == b"\xffleft", f"the sleeper (its stat shows {name!r})",
                              "the census's read of such a name")
 
+    @unittest.skipUnless(LINUX, "the report is read by polling its pipe")
+    def test_b3_reapers_report_is_read_only_once_its_writer_is_shown_closed(self):
+        """GPT's seventy-eighth review, F3: the own-view test closed the report's write end (close_all) and then read
+        the report to its end, so a write end whose every close was refused, kept open, held that read for ever, and
+        no failure was reached. reaper_report now reads only once the write end is shown closed, and within a deadline
+        (read_to_end). Here B3's reaper's main reports an unavailable prerequisite (its subreaper refused) and closes
+        its report's write end through a stand-in: refused once (transient: the test's own close of it takes effect,
+        and the report is read, the refusal named), and refused every time (persistent: no end of file can come;
+        reaper_report must fail at once, naming the refusals, with its read end closed, and the write end kept for the
+        run's teardown). Each in a thread of its own, joined within 15 s; the write end the persistent row kept is then
+        closed for real, and no descriptor is left."""
+        import threading
+        ns = {"__name__": "b3_reaper"}
+        exec(B3_REAPER, ns)
+        ns["own_view"], ns["proc_stat_owner"] = (lambda: None), (lambda: (0, None))
+
+        def call(write_end, read_end):  # its subreaper refused: it reports that, and closes its report descriptor
+            return ns["main"](["reaper", str(write_end), "5", "case"], popen=lambda argv: None,
+                              prctl=lambda option, *args: (-1, errno.EPERM) if option == 36 else (0, 0))
+        for row, refusals in (("refused once", 1), ("refused every time", None)):
+            with self.subTest(row=row):
+                calls: list[int] = []
+
+                def close(fd: int, calls=calls, refusals=refusals) -> None:  # before close(2), as a filter refuses it
+                    calls.append(fd)
+                    if refusals is None or len(calls) <= refusals:
+                        raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+                    os.close(fd)
+                before, fds, done = list(UNCLOSED), len(os.listdir("/proc/self/fd")), []
+
+                def run(done=done, close=close) -> None:
+                    try:
+                        done.append(self.reaper_report(ns, call, close=close, seconds=5.0))
+                    except AssertionError as e:
+                        done.append(e)
+                worker = threading.Thread(target=run, daemon=True)
+                worker.start()
+                worker.join(15)
+                kept = [fd for fd in UNCLOSED if fd not in before]
+                try:
+                    self.assertTrue(done, "reaper_report waited for an end of file that could not come")
+                    if refusals:
+                        _, sent, failures = done[0]
+                        self.assertIn("cannot become a subreaper", sent.decode())
+                        self.assertEqual(len(failures), 1, failures)
+                        self.assertIn("'s close was refused (PermissionError(1, ", failures[0])
+                        self.assertEqual(kept, [], "a write end its own retry closed was kept")
+                    else:
+                        said = str(done[0])
+                        self.assertIsInstance(done[0], AssertionError, said)
+                        self.assertIn("the report pipe's write end could not be shown closed", said)
+                        self.assertEqual(said.count("'s close was refused (PermissionError(1, "), 3, said)
+                        self.assertEqual(len(kept), 1, "the write end still open was not kept for the run's teardown")
+                finally:  # the write end kept open, closed for real: a read still waiting on it would end with it
+                    for fd in kept:
+                        UNCLOSED.remove(fd)
+                    leftover = close_all(kept)
+                    worker.join(10)
+                self.assertEqual(leftover, [])
+                self.assertEqual(len(os.listdir("/proc/self/fd")), fds, "a descriptor of the report pipe was left open")
+
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_reaper_tears_down_whatever_ends_its_wait(self):
         # Once B3's reaper has started its case, it ends the case and runs its teardown on every way out: an error or
@@ -6687,13 +6795,17 @@ class GroupIdReuse(unittest.TestCase):
                 return 1000.0 if len(calls) >= 3 else 0.0
             saved = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
             read_end, write_end = os.pipe()
+            mine, theirs = [read_end], [write_end]  # each in a record from the moment it exists; the write end main's
+            # to close (os_closing_through), one it did not close closed here (GPT's seventy-eighth review, F4)
             try:
+                ns["os"] = os_closing_through(theirs)
                 report = ns["main"](["reaper", str(write_end), "60", "case"], prctl=lambda option, *args: (0, 0),
                                     popen=lambda argv, case=case: case, clock=clock)
             finally:  # each step on its own, each failure collected (the audit of GPT's seventy-sixth review, F1; its
                 # seventy-seventh: a refused restore of the first handler skipped the second)
+                ns["os"] = os
                 unrestored = restore_handlers(saved)  # the reaper ignores both once its wait ends; not this runner
-                unrestored += [f"its read end: {problem}" for problem in close_all([read_end])]
+                unrestored += [f"its report pipe: {problem}" for problem in close_all(mine) + close_all(theirs)]
             self.assertEqual(unrestored, [], "this runner's handlers or descriptor were not restored")
             self.assertEqual((case.killed, len(torn), report["error"], report["cleanup_errors"], report["no_children"]),
                              (killed, 1, error, cleanup, True), (ends, refuse, report))
@@ -7485,6 +7597,37 @@ class GroupIdReuse(unittest.TestCase):
                                               f"B3's runner's descriptors: {'; '.join(unclosed)}"])
         return report, output
 
+    def reaper_report(self, ns: dict, call, close=os.close, seconds: float = 10.0) -> tuple:
+        """B3's reaper's main (NS: B3_REAPER exec'd here), run by CALL(write end, read end) with a report pipe of this
+        test's: (CALL's answer, what main sent, each close's failure). Each end is in a record from the moment it
+        exists: the write end is main's to close, through NS's os (os_closing_through: CLOSE, os.close or a test's
+        stand-in), and one main did not close is closed here (close_owned, tried twice); the report is read only once
+        the write end is shown closed, and then within SECONDS (read_to_end). Where it is not shown closed, no end of
+        file can come: the read end is closed, and an AssertionError names each close's failure, before any read
+        (GPT's seventy-eighth review, F3: a writer kept open after refused closes held the read for ever). The write
+        end then goes to UNCLOSED, for the run's teardown."""
+        report_r, report_w = os.pipe()
+        mine, theirs, failures = [report_r], [report_w], []
+        try:
+            ns["os"] = os_closing_through(theirs, close, failures)
+            try:
+                answer = call(report_w, report_r)
+            finally:  # a write end main did not get to close, closed here
+                failures += close_owned(theirs, close)
+                if theirs:
+                    failures += close_owned(theirs, close)
+            if theirs:
+                UNCLOSED.extend(theirs)
+                theirs.clear()
+                raise AssertionError(f"the report pipe's write end could not be shown closed, so no end of file can "
+                                     f"come: {failures}")
+            sent = read_to_end(report_r, seconds, "B3's reaper's report")
+        finally:
+            unclosed = close_all(mine)
+        if unclosed:
+            raise AssertionError(f"the report pipe's read end could not be closed: {unclosed}")
+        return answer, sent, failures
+
     @staticmethod
     def b3_drain(fd: int, cap: int = 1 << 20) -> bytes:
         """What the pipe FD holds now, read without waiting for its writer to end, which may not have been seen to:
@@ -7836,15 +7979,28 @@ class GroupIdReuse(unittest.TestCase):
         import threading
         import types
         read_all = self.reuse_def("read_all", {"os": os, "errno": errno})
-        r, w = os.pipe()
-        os.set_blocking(r, False)
-        os.write(w, b"0123456789")
-        try:
-            with self.assertRaises(BlockingIOError):  # its writer is open: no end of file yet
-                read_all(types.SimpleNamespace(fileno=lambda: r, name="the test's pipe"))
-        finally:
-            unclosed = close_all([r, w])
-        self.assertEqual(unclosed, [], "the test's pipe could not be closed")
+
+        def unended(set_blocking=os.set_blocking) -> None:  # its writer open: no end of file yet. Both ends in the
+            # test's record from the moment they exist, and every step of the setup inside the region that closes them
+            # (GPT's seventy-eighth review, F4: a refused set_blocking or write left both open)
+            ends: list[int] = []
+            try:
+                ends.extend(os.pipe())
+                set_blocking(ends[0], False)
+                os.write(ends[1], b"0123456789")
+                with self.assertRaises(BlockingIOError):
+                    read_all(types.SimpleNamespace(fileno=lambda: ends[0], name="the test's pipe"))
+            finally:
+                unclosed = close_all(ends)
+            self.assertEqual(unclosed, [], "the test's pipe could not be closed")
+        unended()
+
+        def refused(fd: int, blocking: bool) -> None:  # the setup's set_blocking refused, as a policy on fcntl refuses it
+            raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+        before = len(os.listdir("/proc/self/fd"))
+        with self.assertRaises(PermissionError):
+            unended(refused)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before, "a refused setup left a descriptor open")
         # one record a read, as a seq_file gives them: a stand-in for read_all's own os.read (reuse_def), each of its
         # reads answered with one record, then an end of file; no pipe in packet mode (GPT's seventy-seventh review,
         # F5: pipe2(O_DIRECT) was a prerequisite a sandbox can refuse, as the AF_UNIX socketpair before it was)
@@ -7871,7 +8027,15 @@ class GroupIdReuse(unittest.TestCase):
         def read_through(size: int, close_after_feed: bool, close=os.close, seconds: float = 60.0):
             # (what read_all gave or raised, whether it read an end of file, the feeder's close's failures)
             r, w = os.pipe()
-            ours, theirs = [r], [w]  # the read end the test's, the write end the feeder's
+            ours, theirs = [r], [w]  # the read end the test's, the write end the feeder's, each in its record from the
+            # moment it exists; everything after inside the region that closes them (GPT's seventy-eighth review, F4)
+            try:
+                return read_on(r, w, ours, theirs, size, close_after_feed, close, seconds)
+            finally:
+                unclosed = close_all(ours) + close_all(theirs)
+                self.assertEqual(unclosed, [], "the test's pipe could not be closed")
+
+        def read_on(r, w, ours, theirs, size, close_after_feed, close, seconds):
             eof, outcome, answered, refused = [], {}, threading.Event(), []
             deadline = time.monotonic() + seconds
 
@@ -8881,17 +9045,42 @@ class GroupIdReuse(unittest.TestCase):
         # and the run's own teardown (tearDownModule), which every hook goes through before the run's result is final:
         # a hook it cannot remove (its .pth a directory here, which unlink refuses, EISDIR) fails it, naming what is
         # left, with the lock's descriptor closed; every hook is tried. This runner's own hooks are not touched
+        with self.subTest(row="a hook whose removal and whose lock's close both fail"):  # both said (GPT's
+            # seventy-eighth review: the first hid the second)
+            stuck = self.dir / "both.pth"
+            stuck.mkdir()
+            hook = {"pth": str(stuck), "lock": None}
+            hook["lock"] = os.open(self.dir / "both.lock", os.O_WRONLY | os.O_CREAT, 0o644)
+            lock = hook["lock"]
+            try:
+                def refused(fd: int) -> None:
+                    raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+                with self.assertRaises(OSError) as raised:
+                    remove_recording_hook(hook, close=refused)
+                said = str(raised.exception)
+                self.assertIn("IsADirectoryError", said)
+                self.assertIn(f"descriptor {lock}'s close was refused (PermissionError(1, ", said)
+                self.assertEqual((hook.get("lock"), hook.get("pth")), (lock, str(stuck)), hook)
+            finally:
+                unclosed = close_all([hook.pop("lock")]) if hook.get("lock") is not None else []
+                stuck.rmdir()
+            self.assertEqual(unclosed, [])
         with self.subTest(row="the run's teardown, with a hook it cannot remove"):
             stuck, lock = self.dir / "stuck.pth", self.dir / "stuck.lock"
             stuck.mkdir()
-            fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o644)
             hooks = {"stuck": {"pth": str(stuck), "hook": str(self.dir / "stuck.hook"), "lock_path": str(lock),
-                               "lock": fd},
+                               "lock": None},
                      "removable": {"pth": str(self.dir / "gone.pth"), "lock_path": str(self.dir / "gone.lock")}}
-            for f in ("gone.pth", "gone.lock"):
-                (self.dir / f).write_text("")
-            with mock.patch.dict(RECORDINGS, hooks, clear=True), self.assertRaises(AssertionError) as raised:
-                tearDownModule()
+            # the lock in the hooks' record from the moment it exists (GPT's seventy-eighth review, F4)
+            hooks["stuck"]["lock"] = fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o644)
+            try:
+                for f in ("gone.pth", "gone.lock"):
+                    (self.dir / f).write_text("")
+                with mock.patch.dict(RECORDINGS, hooks, clear=True), self.assertRaises(AssertionError) as raised:
+                    tearDownModule()
+            finally:  # a lock the teardown did not close, closed here
+                if hooks["stuck"].get("lock") is not None:
+                    self.assertEqual(close_all([hooks["stuck"].pop("lock")]), [])
             self.assertIn("stuck", str(raised.exception))
             self.assertIn(str(stuck), str(raised.exception))
             self.assertNotIn("removable", str(raised.exception))
