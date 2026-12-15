@@ -1864,6 +1864,21 @@ def remove_dir(path: str) -> None:
     os.rmdir(path)
 
 
+def closing_through(theirs: list):
+    """A stand-in for os.close, for code under test that closes a descriptor the test gave it: each close through
+    close_owned, the descriptor taken out of THEIRS (the test's record) once that close has taken effect, a failure
+    raised (OSError). The test closes what THEIRS still holds (close_all) once that code returns, so that it never
+    closes a number the code closed already, which another open may have reused (GPT's seventy-seventh review, F2)."""
+    def close(fd: int) -> None:
+        closing = [fd]
+        failed = close_owned(closing)
+        if not closing and fd in theirs:
+            theirs.remove(fd)
+        if failed:
+            raise OSError(errno.EIO, "; ".join(failed))
+    return close
+
+
 def close_or_fail(owned: list, who: str) -> None:
     """OWNED closed (close_all); an AssertionError naming WHO and each failure, where any close failed."""
     unclosed = close_all(owned)
@@ -4514,7 +4529,9 @@ def capped(report, keep=50, size=10, chars=300):
     no wait after a deadline without a bound)."""
     out = dict(report)
     for key, cut in (("reaped", keep), ("pending", keep), ("refused", size), ("unreadable", size)):
-        value = out.get(key) or ([] if key in ("reaped", "pending") else {})
+        value = out.get(key)
+        if not isinstance(value, (list, dict)):  # missing, None or of another type: sent as it is, never as a clean
+            continue  # empty one (GPT's seventy-seventh review, F3)
         if len(value) > cut:
             out[f"{key}_count"] = len(value)
         out[key] = value[:cut] if isinstance(value, list) else {k: str(v)[:100] for k, v in list(value.items())[:cut]}
@@ -4712,7 +4729,8 @@ if __name__ == "__main__":
 # teardown test that named the fields it checked omitted wait_refused). unreadable is not here: an individual /proc
 # entry the census could not read is a diagnostic, kept in the report, once no_children holds (a genuine ECHILD and a
 # census after it naming none, teardown's own contract, which b3_unresolved accepts too); a census not taken at all
-# (unreadable "census" or "/proc") is never clean (b3_unclean) (GPT's seventy-sixth review, F3)
+# (unreadable "census" or "/proc") is never clean (b3_unclean) (GPT's seventy-sixth review, F3), nor is a report
+# whose unreadable is missing, None, not a map, or names anything but a pid (its seventy-seventh, F3)
 B3_CLEAN = (("started", True), ("unstarted", None), ("unavailable", None), ("cleanup_errors", []), ("no_children", True),
             ("pending", []), ("refused", {}), ("wait_refused", None), ("echild", None))
 
@@ -5983,18 +6001,23 @@ class GroupIdReuse(unittest.TestCase):
             # what would signal: teardown, observed here by its name in the reaper's globals (its kill is bound at its
             # definition, so a stand-in for os.kill would never see one; the break test of 1a06ad7, H4)
             ns["teardown"] = lambda *args, torn=torn, **kwargs: torn.append(args) or {}
-            ns["os"] = types.SimpleNamespace(write=os.write, close=os.close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                             set_blocking=os.set_blocking)
             read_end, write_end = os.pipe()
-            report = ns["main"](["reaper", str(write_end), "5", "case"],
-                                prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
-                                popen=lambda argv: started.append(argv))
             f = os.fdopen(read_end, "rb")
+            theirs = [write_end]  # main's report descriptor: the test's to close until main's own close takes effect
+            ns["os"] = types.SimpleNamespace(write=os.write, close=closing_through(theirs), strerror=os.strerror,
+                                             WNOHANG=os.WNOHANG, set_blocking=os.set_blocking)
+            try:
+                report = ns["main"](["reaper", str(write_end), "5", "case"],
+                                    prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
+                                    popen=lambda argv: started.append(argv))
+            finally:  # a write end main did not get to close, closed here, so that the read below ends (close_all:
+                # GPT's seventy-seventh review, F2)
+                unclosed = close_all(theirs)
             try:
                 sent = json.loads(f.read())
-            finally:  # its close through close_all, each failure named (GPT's seventy-seventh review, F2)
-                unclosed = close_all([f])
-            self.assertEqual(unclosed, [], "the report pipe's read end could not be closed")
+            finally:  # the read end's close through close_all too, each failure named
+                unclosed += close_all([f])
+            self.assertEqual(unclosed, [], "the report pipe could not be closed")
             self.assertEqual(report, sent)
             self.assertIn(expected, sent["unavailable"] or "")
             self.assertEqual((started, torn), ([], []))  # nothing started, nothing torn down or signalled
@@ -6152,6 +6175,14 @@ class GroupIdReuse(unittest.TestCase):
             self.assertEqual(self.b3_unclean({"started": True, "cleanup_errors": [], "no_children": True, "pending": [],
                                               "refused": {}, "unreadable": dict(whole, **{"9": "x"})}),
                              {"unreadable": whole})
+        # nor one whose unreadable is missing, None, not a map, or names anything but a pid; a map of pids (as the
+        # reaper keeps them, or as JSON sends them) is (GPT's seventy-seventh review, F3)
+        clean = {"started": True, "cleanup_errors": [], "no_children": True, "pending": [], "refused": {}}
+        self.assertEqual(self.b3_unclean(dict(clean, unreadable={"9": "x", 10: "y"})), {})
+        self.assertEqual(self.b3_unclean(clean), {"unreadable": None})
+        for value, unclean in ((None, None), ([], []), ("x", "x"), ({"9": "x", "nine": "y"}, {"nine": "y"}),
+                               ({"9": "x", True: "y"}, {True: "y"}), ({"0": "x", "-1": "y"}, {"0": "x", "-1": "y"})):
+            self.assertEqual(self.b3_unclean(dict(clean, unreadable=value)), {"unreadable": unclean}, value)
         for report, text in (({}, "reported nothing after it started its case (it ended with 1)"),
                              ({"error": "OSError(12)"}, "failed: OSError")):
             self.assertIn(text, self.b3_unresolved(report, 1))
@@ -6193,7 +6224,10 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(sorted(reaper["reaped"]), sorted([shell, sleeper]), reaper)
                 self.assertEqual((reaper["pending"], reaper["refused"], reaper["unresolved"]), ([], {}, None), reaper)
                 self.assertEqual((reaper["started"], reaper["unstarted"]), (True, None), reaper)
-                self.assertEqual((reaper["no_children"], reaper["unreadable"]), (True, {}), reaper)  # ECHILD seen
+                # ECHILD seen, and the report clean (b3_unclean): an individual /proc entry its census could not
+                # read, of this host's processes, which it reads too here, is a diagnostic, never asserted absent (the
+                # sweep of GPT's seventy-seventh review, F4)
+                self.assertEqual((reaper["no_children"], self.b3_unclean(reaper)), (True, {}), reaper)
                 self.assertEqual(setting(), wanted, "B3's reaper changed this runner's subreaper setting")
         finally:
             libc.prctl(36, original, 0, 0, 0)
@@ -6215,16 +6249,8 @@ class GroupIdReuse(unittest.TestCase):
         ns["teardown"] = lambda *args, **kwargs: torn.append(args) or {}
         read_end, write_end = os.pipe()
         theirs = [write_end]  # main's report descriptor: the test's to close until main's own close of it takes effect
-
-        def close(fd, theirs=theirs):  # main's close, through close_owned: one that took effect is no longer the test's
-            closing = [fd]
-            failed = close_owned(closing)
-            if not closing and fd in theirs:
-                theirs.remove(fd)
-            if failed:
-                raise OSError(errno.EIO, "; ".join(failed))
-        ns["os"] = types.SimpleNamespace(write=os.write, close=close, strerror=os.strerror, WNOHANG=os.WNOHANG,
-                                         set_blocking=os.set_blocking)
+        ns["os"] = types.SimpleNamespace(write=os.write, close=closing_through(theirs), strerror=os.strerror,
+                                         WNOHANG=os.WNOHANG, set_blocking=os.set_blocking)
         self.assertEqual(close_all([read_end]), [])  # its write refused: EPIPE (Python ignores SIGPIPE)
         try:
             report = ns["main"](["reaper", str(write_end), "5", "case"], prctl=lambda option, *args: (0, 0),
@@ -6408,6 +6434,13 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((len(sent["reaped"]), sent["reaped_count"], len(sent["refused"]), sent["refused_count"],
                           sent["unreadable_count"], sent["no_children"]), (50, 100000, 10, 1000, 1000, False))
         self.assertIn("still B3's reaper's children", self.b3_reaper_report(b"\n".join(lines), 0)["unresolved"])
+        # a map missing, None or of another type is sent as it is, never as a clean empty one (GPT's seventy-seventh
+        # review, F3), and b3_unclean names it
+        lists = {"reaped": [], "pending": [], "refused": {}}
+        self.assertNotIn("unreadable", json.loads(ns["capped"](lists)))
+        for value in (None, "x"):
+            sent = json.loads(ns["capped"](dict(lists, unreadable=value)))
+            self.assertEqual(self.b3_unclean(dict(sent, started=True, no_children=True)), {"unreadable": value}, sent)
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_b3_reaper_keeps_its_children_whatever_sigchld_it_inherits(self):
@@ -7418,13 +7451,21 @@ class GroupIdReuse(unittest.TestCase):
     @staticmethod
     def b3_unclean(report: dict) -> dict:
         """Each field of B3_CLEAN that REPORT does not show clean, with its value, or {} where every one is: a field
-        the report lacks is not clean, unless its clean value is None (echild, wait_refused). And "unreadable" where a
-        census was not taken at all (its "census" or "/proc" entry), never for an individual /proc entry, a diagnostic
-        once no_children holds (GPT's seventy-sixth review, F3)."""
+        the report lacks is not clean, unless its clean value is None (echild, wait_refused). And "unreadable", which
+        must be there, a map, each of its entries an individual /proc entry's (its key a pid), a diagnostic once
+        no_children holds (GPT's seventy-sixth review, F3): a report without it, or with it None or of another type
+        (its seventy-seventh, F3), or with an entry for a census not taken at all ("census", "/proc") or for anything
+        but a pid, is not clean, with what is not."""
         unclean = {key: report.get(key) for key, clean in B3_CLEAN if report.get(key) != clean}
-        whole = {key: why for key, why in (report.get("unreadable") or {}).items() if str(key) in ("census", "/proc")}
-        if whole:
-            unclean["unreadable"] = whole
+        unreadable = report.get("unreadable")
+        if not isinstance(unreadable, dict):
+            unclean["unreadable"] = unreadable
+        else:
+            other = {key: why for key, why in unreadable.items()
+                     if not ((isinstance(key, int) and not isinstance(key, bool) and key > 0)
+                             or (isinstance(key, str) and key.isascii() and key.isdigit() and int(key) > 0))}
+            if other:
+                unclean["unreadable"] = other
         return unclean
 
     @staticmethod
@@ -9527,7 +9568,11 @@ class GroupIdReuse(unittest.TestCase):
         and nothing else unclean; with nothing refused, it passes, the child's end (0) kept. GPT's seventy-sixth review,
         F3: an individual /proc entry the census cannot read is a diagnostic once no child is left; a row whose census
         cannot read one entry (the adopter's own) must pass, the entry kept in its report. Each row runs under
-        stand_in_prefix (a pid namespace of its own, CASE_NS, where one can be made), not beside the host's processes."""
+        stand_in_prefix (a pid namespace of its own, CASE_NS, where one can be made), not beside the host's processes.
+        GPT's seventy-seventh review, F4: that row asserted the count of every unreadable entry, so an unrelated one
+        failed it, as a capped report could. It now asserts its own entry (report["self"]) with its EACCES, or its cut
+        from a capped report, the refusal itself shown by a file the stand-in leaves, and allows any other entry; and a
+        row with no namespace of its own (prefix (), the fallback), its own entry and pid 1's unreadable, must pass."""
         refused_once = ("import errno, os\n"
                         "_waitpid, _calls = os.waitpid, []\n"
                         "def _refused_once(pid, flags):\n"
@@ -9542,15 +9587,37 @@ class GroupIdReuse(unittest.TestCase):
                         "os.waitpid = _refused_once\n")
         case = [sys.executable, "-c", "import time; time.sleep(0.5)"]
         prefix = self.stand_in_prefix()
-        own_entry_unreadable = ("import builtins, errno, os\n"  # its census cannot read one /proc entry: its own
-                               "_open, _own = builtins.open, f'/proc/{os.getpid()}/stat'\n"
-                               "def _refused(path, *args, **kwargs):\n"
-                               "    if path == _own:\n"
-                               "        raise PermissionError(errno.EACCES, 'Permission denied (a stand-in)', path)\n"
-                               "    return _open(path, *args, **kwargs)\n"
-                               "builtins.open = _refused\n")
+        marks = Path(tempfile.mkdtemp(prefix="holdshort-unreadable-"))
+        self.addCleanup(remove_dir, str(marks))
+
+        def unreadable(pids: str, key: str) -> str:  # its census cannot read the /proc/<pid>/stat of each of PIDS (an
+            # expression in the adopter: os.getpid() its own), EACCES; each refusal also leaves a file named for its
+            # pid in a directory of the row's own (KEY), so that what was refused is known whatever the report keeps
+            # (capped: each map cut to ten entries, with its full count)
+            (marks / key).mkdir()
+            return ("import builtins, errno, os\n"
+                    f"_open, _pids, _marks = builtins.open, {pids}, {str(marks / key)!r}\n"
+                    "def _refused(path, *args, **kwargs):\n"
+                    "    for pid in _pids:\n"
+                    "        if path == f'/proc/{pid}/stat':\n"
+                    "            _open(os.path.join(_marks, str(pid)), 'a').close()\n"
+                    "            raise PermissionError(errno.EACCES, 'Permission denied (a stand-in)', path)\n"
+                    "    return _open(path, *args, **kwargs)\n"
+                    "builtins.open = _refused\n")
+
+        def kept_as_refused(report: dict, key: str) -> None:  # each entry refused (the files KEY's directory holds) is
+            # in the report with its EACCES, or was cut from it (its full count above what it keeps); any other entry
+            # is allowed, a diagnostic (GPT's seventy-seventh review, F4: the count of every entry was asserted, so an
+            # unrelated entry, or a capped report, failed the row)
+            kept = report["unreadable"]
+            for pid in sorted(os.listdir(marks / key)):
+                if pid in kept:
+                    self.assertIn(f"PermissionError({errno.EACCES}, ", kept[pid], (pid, report))
+                else:
+                    self.assertGreater(report.get("unreadable_count", 0), len(kept), (pid, report))
         for row, prelude, said in (("nothing refused", "", None),
-                                   ("its census cannot read one entry, its own", own_entry_unreadable, None),
+                                   ("its census cannot read one entry, its own", unreadable("(os.getpid(),)", "own"),
+                                    None),
                                    ("refused while it waits", refused_once.replace("WHEN", "True"),
                                     "while it waited: PermissionError"),
                                    ("refused in its teardown", refused_once.replace("WHEN", "'echild' in _calls"),
@@ -9567,7 +9634,11 @@ class GroupIdReuse(unittest.TestCase):
                         report, _ = self.stand_in_adopter(case, prefix, dict(os.environ), limit=10.0,
                                                           source=prelude + B3_ADOPTER)
                         self.assertEqual(report["statuses"].get(str(report["child"])), 0, report)
-                        self.assertEqual(len(report["unreadable"]), 1 if prelude else 0, report)  # kept, as said
+                        if prelude:  # its own entry refused, and kept as said
+                            self.assertEqual(os.listdir(marks / "own"), [str(report["self"])], report)
+                            kept_as_refused(report, "own")
+                        else:
+                            self.assertNotIn(str(report["self"]), report["unreadable"], report)
                         continue
                     with self.assertRaises(AssertionError) as raised:
                         self.stand_in_adopter(case, prefix, dict(os.environ), limit=10.0, source=prelude + B3_ADOPTER)
@@ -9577,6 +9648,15 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertIn("the stand-in adopter's run is not shown clean", str(raised.exception))
                 self.assertTrue(str(report.get("wait_refused")).startswith(said), report)
                 self.assertEqual(self.b3_unclean(report), {"wait_refused": report["wait_refused"]}, report)
+        # and with no namespace of its own (prefix (), stand_in_prefix's fallback), beside this host's processes: its
+        # census cannot read its own entry, nor pid 1's, unrelated to it, and the run must pass, each kept as said
+        # (GPT's seventy-seventh review, F4)
+        with self.subTest(row="no namespace of its own: its own entry and pid 1's unreadable"):
+            report, _ = self.stand_in_adopter(case, (), dict(os.environ), limit=10.0,
+                                              source=unreadable("(os.getpid(), 1)", "fallback") + B3_ADOPTER)
+            self.assertEqual(report["statuses"].get(str(report["child"])), 0, report)
+            self.assertEqual(sorted(os.listdir(marks / "fallback")), sorted([str(report["self"]), "1"]), report)
+            kept_as_refused(report, "fallback")
 
     @unittest.skipUnless(LINUX, "pidfds and the subreaper are Linux")
     def test_b3s_stand_in_case_passes_only_on_what_it_says_it_did(self):
