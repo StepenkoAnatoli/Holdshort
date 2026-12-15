@@ -1425,8 +1425,9 @@ class GroupIdReuse(unittest.TestCase):
 
 
 # What each CleanupFixes probe runs first, in a child process of its own: host_execution imported from the tree's tools
-# (sys.argv[1]), and two helpers. A probe's own children are this probe's, and end with it: each reads its stdin, a
-# pipe of the probe's, to its end
+# (sys.argv[1]), and its helpers. A probe's own children are this probe's, and are ended before it exits, whatever
+# happens: each is registered as soon as it exists (a reader in its probe's try, a zombie in its probe's list before
+# anything is asked of it), then ended by dispose() or reap() in a finally
 CLEANUP_PROBE = '''
 import errno, fcntl, json, os, signal, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
@@ -1446,16 +1447,20 @@ def reader():  # a live child of this process's own, which ends at the end of it
     return subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 
 
-def ended(child):  # CHILD's end within 10 s (its exit status), or None; then it is ended for certain, by pid
+def ended(child):  # CHILD's end within 10 s (its exit status), or None; then it is ended for certain (dispose())
     try:
         return child.wait(timeout=10)
     except subprocess.TimeoutExpired:
         return None
     finally:
-        if child.returncode is None:
-            child.kill()
-            child.wait(timeout=10)
-        child.stdin.close()
+        dispose(child)
+
+
+def dispose(child):  # CHILD, a reader, ended for certain, whatever happened: killed by pid while unreaped (a child of
+    if child.returncode is None:  # this process's own, so its pid names it until reaped), waited for, its stdin closed
+        child.kill()
+        child.wait(timeout=10)
+    child.stdin.close()
 
 
 def is_open(fd):  # whether FD is an open descriptor of this process
@@ -1468,10 +1473,11 @@ def is_open(fd):  # whether FD is an open descriptor of this process
     return True
 
 
-def zombie():  # a child of this process that has ended, unreaped (a zombie): shown so by waitid and by /proc, within
-    pid = os.fork()  # 10 s, or this process fails
+def zombie(pids):  # a child of this process that has ended, unreaped (a zombie): shown so by waitid and by /proc,
+    pid = os.fork()  # within 10 s, or this process fails; its pid is put in PIDS, for reap(), before anything is asked
     if pid == 0:
         os._exit(0)
+    pids.append(pid)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if (os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
@@ -1529,16 +1535,17 @@ class CleanupFixes(unittest.TestCase):
           nothing was left to signal."""
 
     def probe(self, script: str) -> dict:
-        """SCRIPT run after CLEANUP_PROBE in a child process of its own: the JSON object it prints last."""
-        done = subprocess.run([sys.executable, "-c", CLEANUP_PROBE + script, str(ROOT / "tools")], capture_output=True,
-                              text=True, timeout=120, check=False)
+        """SCRIPT run after CLEANUP_PROBE in a child process of its own, its standard descriptors open (stdin /dev/null,
+        whatever the runner's is), so no pidfd it opens is 0, 1 or 2: the JSON object it prints last."""
+        done = subprocess.run([sys.executable, "-c", CLEANUP_PROBE + script, str(ROOT / "tools")],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return json.loads(done.stdout.strip().splitlines()[-1])
 
     @unittest.skipUnless(LINUX, "pidfds, and the keeper's sweep by /proc, are Linux")
     def test_b1_a_refused_pidfd_send_signal_leaves_the_sweep_to_signals_by_pid(self):
         r = self.probe('''
-me, out = os.getpid(), {"me": os.getpid()}
+me, out = os.getpid(), {"me": os.getpid(), "standard descriptors open": [is_open(0), is_open(1), is_open(2)]}
 
 
 def answer(call):  # CALL's outcome ("ok", the errno's name, or "no API") and its value
@@ -1598,16 +1605,22 @@ if real_send is not None:
     signal.pidfd_send_signal = passing
     out["allowed"] = calls(he._pidfds)
 signal.pidfd_send_signal = refusing(errno.EPERM)
-child = reader()
-out["listed"] = listed(child.pid)
 
 
-def sweep():  # a sweep with the command reaped: whether it found the live child
+def sweep(child):  # a sweep with the command reaped: whether it found the live CHILD
     return child.pid in he._signal_descendants(signal.SIGKILL, types.SimpleNamespace(pid=-1, returncode=0))
-out["sweep"] = calls(sweep)
-out["ended"] = ended(child)
+
+
+child = reader()
+try:
+    out["listed"] = listed(child.pid)
+    out["sweep"] = calls(lambda: sweep(child))
+    out["ended"] = ended(child)
+finally:
+    dispose(child)
 print(json.dumps(out))
 ''')
+        self.assertEqual(r["standard descriptors open"], [True, True, True], r)
         rows = [r[row] for row in ("EPERM", "ENOSYS", "allowed", "sweep") if row in r]
         if r["preflight"][0] != "ok":
             # a skip only where the real open of this process's pidfd is refused before any stand-in is reached, as a
@@ -1625,18 +1638,21 @@ print(json.dumps(out))
             fd = opens[0][1] if len(opens) == 1 else None
             self.assertEqual([got, opens, sends, still_open], [False, [[me, fd]], [[fd, 0, True]], [False]],
                              f"{name}: the probe did not send signal 0 through its own open pidfd, refused: {r}")
+            self.assertGreater(fd, 2, f"{name}: the probe's pidfd is a standard descriptor: {r}")
         # the allowed-send control: the real pair, as the preflight met it (True where this kernel allows it)
         got, opens, sends, still_open = r["allowed"]
         fd = opens[0][1] if len(opens) == 1 else None
         allowed = r["preflight"][1]
         self.assertEqual([got, opens, sends, still_open], [allowed == "ok", [[me, fd]], [[fd, 0, True, allowed]], [False]],
                          f"the probe's real send was not signal 0 through its own open pidfd, answered as the preflight was: {r}")
+        self.assertGreater(fd, 2, f"the probe's pidfd is a standard descriptor: {r}")
         # and the sweep reaches the probe, then, by pid, ends the live child
         self.assertTrue(r["listed"], r)
         got, opens, sends, still_open = r["sweep"]
         fd = opens[0][1] if len(opens) == 1 else None
         self.assertEqual([got, opens, sends, still_open], [True, [[me, fd]], [[fd, 0, True]], [False]],
                          f"the sweep did not find the live child through the probe: {r}")
+        self.assertGreater(fd, 2, f"the probe's pidfd is a standard descriptor: {r}")
         self.assertEqual(r["ended"], -int(signal.SIGKILL), f"the live child was not ended by the sweep: {r}")
 
     @unittest.skipUnless(LINUX, "the keeper reaps its zombie children by /proc on Linux")
@@ -1646,15 +1662,15 @@ he._subreaper = True  # the keeper's state: _cleanup_after_exit's path on Linux
 out, zombies = {}, []
 try:
     # a sweep, the command's status not yet collected: the zombie with its pid is the command's, left to its Popen
-    zombies.append(zombie())
+    zombie(zombies)
     command = types.SimpleNamespace(pid=zombies[-1], returncode=None)
     out["uncollected"] = [he._signal_descendants(signal.SIGTERM, command), left(zombies[-1])]
     # its status collected: a zombie with that pid is another process, which took it, reaped as any other
-    zombies.append(zombie())
+    zombie(zombies)
     command = types.SimpleNamespace(pid=zombies[-1], returncode=0)
     out["collected"] = [he._signal_descendants(signal.SIGTERM, command), left(zombies[-1])]
     # the cleanup after a normal exit, the command collected, a zombie with its pid: nothing is left
-    zombies.append(zombie())
+    zombie(zombies)
     try:
         command = types.SimpleNamespace(pid=zombies[-1], returncode=0, poll=lambda: 0)
         cleanup = list(he._cleanup_after_exit(command, 1.0))
@@ -1690,14 +1706,14 @@ def sweep(sig, command):  # the sweep's answer, and the pidfd calls made during 
     return [he._signal_descendants(sig, command), list(calls)]
 os.pidfd_open, signal.pidfd_send_signal = opened, sent
 reaped = types.SimpleNamespace(pid=-1, returncode=0)  # the command reaped
-out = {}
+out, child = {}, None
 try:
     out["no child"] = sweep(signal.SIGTERM, reaped)
     # a zombie child only, not the command's: nothing live, so no pidfd call; the sweep reaps it
-    zombies.append(zombie())
+    zombie(zombies)
     out["a zombie"] = [*sweep(signal.SIGTERM, reaped), left(zombies[-1])]
     # the command's zombie only, its status not collected: no pidfd call; it is left to its Popen
-    zombies.append(zombie())
+    zombie(zombies)
     out["the command's zombie"] = [*sweep(signal.SIGTERM, types.SimpleNamespace(pid=zombies[-1], returncode=None)),
                                    left(zombies[-1])]
     child = reader()
@@ -1706,6 +1722,8 @@ try:
     out["a live child"] = [child.pid in live, made, ended(child)]
 finally:
     reap(zombies)
+    if child is not None:
+        dispose(child)
 print(json.dumps(out))
 ''')
         self.assertEqual(r["no child"], [[], []], f"a sweep with no child made a pidfd call: {r}")
