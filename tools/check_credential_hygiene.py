@@ -1174,11 +1174,11 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     changes (user_checkout.changes()), or that a file the commit changes includes, fails closed where git would
     refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
     a lookup error, includes nested deeper than git follows. A %(prefix)/ include whose expansion cannot be asked
-    of git (prefix_expanded()) fails closed in any file, changed or not. One that is not there is skipped, as git
-    skips it, and so is a global or XDG file this user may not read (EACCES, access_refused()), but not one the
-    commit's tree holds, whose refusal is the tree's; git reads the system file, the repository's and every include
-    with no such allowance, and dies, so there EACCES fails closed. The rest is the machine's: the --user-checkout
-    run's git reads it."""
+    of git (prefix_expanded()), and on Windows an include path that is no UTF-8, fail closed in any file, changed
+    or not. One that is not there is skipped, as git skips it, and so is a global or XDG file this user may not read
+    (EACCES, access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the
+    system file, the repository's and every include with no such allowance, and dies, so there EACCES fails closed.
+    The rest is the machine's: the --user-checkout run's git reads it."""
     read: list[str] = []
     done: set[tuple[str, str | None, bool, int]] = set()
 
@@ -1244,10 +1244,13 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
             try:
                 value = os.fsdecode(raw_value)      # POSIX keeps every byte; Windows takes UTF-8 alone
             except UnicodeDecodeError:
-                if judged:
-                    raise FailClosed(f"{label} includes {decode(raw_value)!r}, a path that is no UTF-8, which this "
-                                     "check does not model on Windows") from None
-                continue
+                # Windows alone: Git for Windows takes such a byte for the character of that code point
+                # (xutftowcsn()) and may open a file of the commit there, which this check cannot name, in a file the
+                # commit changes or not: an unchanged file's include of the commit's malformed one so passed clean
+                # (GPT review of 6654efa, R33-F1)
+                raise FailClosed(f"{label} includes {decode(raw_value)!r}, a path that is no UTF-8, which this "
+                                 "check does not model on Windows: whether it names a file of the commit cannot "
+                                 "be told") from None
             target = include_target(value, name, home)
             if target is None:
                 if value.startswith("%(prefix)/"):

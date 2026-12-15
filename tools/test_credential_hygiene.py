@@ -3158,6 +3158,68 @@ class CredentialHygiene(unittest.TestCase):
             self.assertIn("FAIL-CLOSED", said)
             self.assertIn("cannot be read in the commit's tree", said)
 
+    def test_c60_an_include_path_that_is_no_utf8_fails_closed_in_any_file(self):
+        """GPT review of 6654efa, R33-F1: Windows' os.fsdecode() is strict UTF-8, and an include path holding a byte
+        that is no UTF-8 was refused only in a file the commit changes; in any other it was skipped, its target never
+        looked up. Git for Windows takes such a byte for the character of that code point, so the checkout's own
+        .gitconfig, which the commit does not change, can include `inc<0xE9>.cfg` and git open the commit's
+        `inc\u00e9.cfg`: where that is malformed git dies there, and the commit's run passed clean. Whether such a
+        path names a file of the commit cannot be told, so it fails closed in any file.
+        Strict: the check's os.fsdecode() made strict UTF-8 as Windows' is (a stand-in at the check's `os`), on every
+        platform; the same include spelled in UTF-8 reads the commit's malformed file and fails closed, so the byte is
+        what decides. Git: the run as this platform's Python reads it, against git itself with the commit's files in
+        the checkout and the checkout its home (the stash-based hook's view): where git dies, the run fails closed,
+        and on Windows it fails closed whatever git does."""
+        real_os = cch.os
+        held = "inc\u00e9.cfg"
+
+        class Strict:
+            """os, with fsdecode() strict UTF-8 for bytes, as Windows' (PEP 529); everything else the real one."""
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+
+            @staticmethod
+            def fsdecode(value):
+                return value.decode("utf-8") if isinstance(value, bytes) else real_os.fspath(value)
+
+        def case(tmp: Path, spelled: bytes) -> tuple[dict, Path, Path]:
+            """A checkout whose own .gitconfig, which the commit does not change, includes `spelled`, and a commit
+            that holds a malformed `inc\u00e9.cfg` and nothing else."""
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            env["HOME"] = str(tmp / "caller-home")
+            (tmp / "caller-home").mkdir()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            tree.mkdir()
+            (checkout / ".gitconfig").write_bytes(b"[include]\n\tpath = " + spelled + b"\n")
+            (tree / held).write_text("[unclosed\n", encoding="utf-8")
+            return env, checkout, tree
+
+        for label, spelled, fails in (("UTF-8 (control)", held.encode("utf-8"), "cannot be read as git config"),
+                                      ("a byte that is no UTF-8", b"inc\xe9.cfg", "a path that is no UTF-8")):
+            with self.subTest("strict", include=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = case(tmp, spelled)
+                with mock.patch.object(cch, "os", Strict()):
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                self.assertEqual(done, 2, said)
+                self.assertIn("FAIL-CLOSED", said)
+                self.assertIn(fails, said)
+
+        with self.subTest("git"), tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env, checkout, tree = case(tmp, b"inc\xe9.cfg")
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            (checkout / held).write_bytes((tree / held).read_bytes())  # the commit's files in the checkout, then git
+            git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                 env={**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"},
+                                      "HOME": str(checkout)})
+            self.assertIn(git.returncode, (0, 128), git.stderr)
+            if git.returncode or sys.platform == "win32":
+                self.assertEqual(done, 2, f"git exit {git.returncode}: {said}")
+                self.assertIn("FAIL-CLOSED", said)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
