@@ -1844,6 +1844,26 @@ def close_all(owned: list, close=os.close) -> list[str]:
     return problems
 
 
+def remove_dir(path: str) -> None:
+    """PATH and everything under it removed by path, bottom up (os.walk: os.scandir of a path, never of a descriptor),
+    each error raised: shutil.rmtree reads each directory through a duplicate of its descriptor (os.scandir of a
+    descriptor, F_DUPFD_CLOEXEC), a prerequisite a sandbox can refuse, and its refusal replaced the failure of the
+    hook's probe it cleaned up after (the sweep of GPT's seventy-seventh review, F5). A link is removed, never
+    followed."""
+    def raised(e: OSError) -> None:
+        raise e
+    for root, dirs, files in os.walk(path, topdown=False, onerror=raised):
+        for name in files:
+            os.unlink(os.path.join(root, name))
+        for name in dirs:
+            entry = os.path.join(root, name)
+            if os.path.islink(entry):
+                os.unlink(entry)
+            else:
+                os.rmdir(entry)
+    os.rmdir(path)
+
+
 def close_or_fail(owned: list, who: str) -> None:
     """OWNED closed (close_all); an AssertionError naming WHO and each failure, where any close failed."""
     unclosed = close_all(owned)
@@ -2158,22 +2178,27 @@ HOOK_PROBE_BOUNDS = (60.0, 10.0)
 LOCK_OWNER_READY = 30.0
 
 # The pipes a test's child is to leave held: under holding_pipes, a stand-in for subprocess.Popen._execute_child, the
-# launch of a child whose argv LAUNCH accepts keeps, in this process, a duplicate of each of the child's stdout and
-# stderr write ends (its c2pwrite and errwrite, named in the method's own signature) in HELD. The child's pipes stay
-# held, as a descendant holding them would hold them, until the test closes those duplicates (release_pipes) in a
-# finally. No other process, no descriptor passed between processes, no pidfd; a duplicate is not inheritable (PEP
-# 446), so no other child holds it (GPT's seventy-sixth review, F1 and F4: a holder process, given them over a socket,
-# could be refused that passing, and a refused wait skipped its ending)
+# launch of a child whose argv LAUNCH accepts keeps, in this process, the child's stdout and stderr write ends
+# themselves (its c2pwrite and errwrite, named in the method's own signature), which CPython closes once the child is
+# launched (Popen._close_pipe_fds): that close is given -1 for their read ends (c2pread and errread), so that it
+# closes neither, and the two are taken into HELD, the test's record, instead. The child's pipes stay held, as a
+# descendant holding them would hold them, until the test closes them (release_pipes: close_all) in a finally. No
+# other process, no descriptor passed between processes, no pidfd, and no duplicate (GPT's seventy-sixth review, F1
+# and F4: a holder process, given them over a socket, could be refused that passing; its seventy-seventh, F5: a
+# duplicate, os.dup's F_DUPFD_CLOEXEC, was a prerequisite a sandbox can refuse too); each is not inheritable (PEP
+# 446), so no other child holds it
 def holding_pipes(held: list, launch):
     real = subprocess.Popen._execute_child
     signature = inspect.signature(real)
 
     def execute_child(self, *args, **kwargs):
-        bound = signature.bind(self, *args, **kwargs)
-        if launch(bound.arguments["args"]):
-            for name in ("c2pwrite", "errwrite"):
-                if bound.arguments[name] != -1:
-                    held.append(os.dup(bound.arguments[name]))
+        if launch(signature.bind(self, *args, **kwargs).arguments["args"]):
+            close_pipe_fds = self._close_pipe_fds  # CPython's own, bound to this Popen
+
+            def keeping(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite):
+                held.extend(fd for fd in (c2pwrite, errwrite) if fd != -1)
+                close_pipe_fds(p2cread, p2cwrite, -1, c2pwrite, -1, errwrite)
+            self._close_pipe_fds = keeping
         return real(self, *args, **kwargs)
     return execute_child
 
@@ -2257,7 +2282,7 @@ def install_recording_hook(python: str, hook: dict) -> None:
         err = err.decode(errors="replace")
         lines = Path(log).read_text().splitlines() if os.path.exists(log) else []
     finally:
-        shutil.rmtree(where)
+        remove_dir(where)
     try:
         head = json.loads(lines[0]) if lines else None
     except ValueError:
@@ -5964,8 +5989,12 @@ class GroupIdReuse(unittest.TestCase):
             report = ns["main"](["reaper", str(write_end), "5", "case"],
                                 prctl=lambda option, *args, answers=answers: answers.get(option, (0, 0)),
                                 popen=lambda argv: started.append(argv))
-            with os.fdopen(read_end, "rb") as f:
+            f = os.fdopen(read_end, "rb")
+            try:
                 sent = json.loads(f.read())
+            finally:  # its close through close_all, each failure named (GPT's seventy-seventh review, F2)
+                unclosed = close_all([f])
+            self.assertEqual(unclosed, [], "the report pipe's read end could not be closed")
             self.assertEqual(report, sent)
             self.assertIn(expected, sent["unavailable"] or "")
             self.assertEqual((started, torn), ([], []))  # nothing started, nothing torn down or signalled
@@ -6278,9 +6307,13 @@ class GroupIdReuse(unittest.TestCase):
                 def __init__(self, argv, **kwargs):
                     self.args, self.returncode, self.stdout, self.stderr = argv, None, Pipe(), Pipe()
                     self.waits, self.writer = [], None
-                    if keep_writer:  # a writer of the report pipe not seen to end, which sent its first record
-                        self.writer = os.dup(int(argv[4]))
-                        os.write(self.writer, b'{"starting": true}\n')
+                    if keep_writer:  # a writer of the report pipe not seen to end, which sent its first record: a
+                        # child of the test's holding the pipe's write end (pass_fds), until the test ends it, not a
+                        # duplicate in this process (GPT's seventy-seventh review, F5: os.dup, F_DUPFD_CLOEXEC, was
+                        # a prerequisite a sandbox can refuse)
+                        os.write(int(argv[4]), b'{"starting": true}\n')
+                        self.writer = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                                       stdin=subprocess.PIPE, pass_fds=(int(argv[4]),))
                     made.append(self)
 
                 def communicate(self, timeout=None):
@@ -6315,11 +6348,13 @@ class GroupIdReuse(unittest.TestCase):
             worker = threading.Thread(target=lambda done=done, popen=popen: done.append(
                 self.b3_reap(["case"], limit=0.01, popen=popen, after_kill=0.2)), daemon=True)
             worker.start()
+            try:
+                worker.join(10)
+                in_time, stuck = bool(done), made[0]
+            finally:  # the writer ends only now (end_child): b3_reap returned without waiting for it
+                ended = [problem for each in made if each.writer is not None for problem in end_child(each.writer)[1]]
             worker.join(10)
-            in_time, stuck = bool(done), made[0]
-            if stuck.writer is not None:  # the writer ends only now: b3_reap returned without waiting for it
-                os.close(stuck.writer)
-            worker.join(10)
+            self.assertEqual(ended, [], "the test's writer of the report pipe was not ended as it must be")
             self.assertTrue(in_time, f"b3_reap took over 10 s (a wait without a bound): {refuse, keep_writer}")
             reaper, output = done[0]
             self.assertIn(text, reaper["unresolved"] or "", reaper)
@@ -6360,8 +6395,12 @@ class GroupIdReuse(unittest.TestCase):
                 except BlockingIOError:
                     break
             worker.join(10)
-        with os.fdopen(read_end, "rb") as f:
+        f = os.fdopen(read_end, "rb")
+        try:
             lines = f.read().splitlines()
+        finally:  # its close through close_all, each failure named (GPT's seventy-seventh review, F2)
+            unclosed = close_all([f])
+        self.assertEqual(unclosed, [], "the report pipe's read end could not be closed")
         self.assertTrue(done, "the reaper's report waited on a pipe nobody read")
         self.assertEqual(lines[0], b'{"starting": true}')
         sent = json.loads(lines[1])
@@ -7658,53 +7697,61 @@ class GroupIdReuse(unittest.TestCase):
         exec(textwrap.dedent("\n".join(lines[i:j])), ns)
         return ns[name]
 
-    @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux; a pipe in packet mode (O_DIRECT)")
+    @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux")
     def test_b3_reads_each_proc_file_to_its_end(self):
         # B3's case reads a /proc file to a read of 0 bytes: what a read that would block left is not the whole of it
         # (GPT's thirty-seventh review), and the bound is in bytes, not in reads, as /proc gives a page or so per read
-        # (the break test of 652c581, H2: 1,024 reads stopped a mount table of 2.3 MB short)
+        # (the break test of 652c581, H2: 1,024 reads stopped a mount table of 2.3 MB short). Every descriptor here is
+        # an ordinary pipe's, given to read_all as a file of the test's (its number and a name), and closed by
+        # close_all, each failure named (GPT's seventy-seventh review, F2)
+        import select
         import threading
+        import types
         read_all = self.reuse_def("read_all", {"os": os, "errno": errno})
         r, w = os.pipe()
         os.set_blocking(r, False)
         os.write(w, b"0123456789")
         try:
-            with open(r, "rb") as f, self.assertRaises(BlockingIOError):  # its writer is open: no end of file yet
-                read_all(f)
+            with self.assertRaises(BlockingIOError):  # its writer is open: no end of file yet
+                read_all(types.SimpleNamespace(fileno=lambda: r, name="the test's pipe"))
         finally:
-            os.close(w)
-        # one record a read, as a seq_file gives them: a pipe in packet mode (O_DIRECT: each write a packet, each read
-        # one), not an AF_UNIX socketpair, a prerequisite a sandbox can refuse (the sweep of GPT's seventy-sixth
-        # review, F4)
-        ours, theirs = os.pipe2(os.O_DIRECT)
+            unclosed = close_all([r, w])
+        self.assertEqual(unclosed, [], "the test's pipe could not be closed")
+        # one record a read, as a seq_file gives them: a stand-in for read_all's own os.read (reuse_def), each of its
+        # reads answered with one record, then an end of file; no pipe in packet mode (GPT's seventy-seventh review,
+        # F5: pipe2(O_DIRECT) was a prerequisite a sandbox can refuse, as the AF_UNIX socketpair before it was)
         records = [(b"%04d" % i) * 25 for i in range(3000)]  # 3,000 reads of 100 bytes
+        reads: list[int] = []
 
-        def send():
-            try:
-                for record in records:
-                    os.write(theirs, record)
-            finally:
-                os.close(theirs)
-        sender = threading.Thread(target=send, daemon=True)
-        sender.start()
-        try:
-            with open(ours, "rb", buffering=0) as f:
-                self.assertEqual(read_all(f), b"".join(records))
-        finally:
-            sender.join(10)
-        # The bound itself, read from a pipe whose write end the test holds until read_all has answered, with each
-        # read watched for an end of file (a read of 0 bytes): 64 MiB and then the end of file are read whole, and one
-        # byte more is EFBIG with no end of file read. A bound in reads, none, a larger one (the break test of
+        def one_record(fd: int, n: int) -> bytes:
+            reads.append(fd)
+            return records[len(reads) - 1] if len(reads) <= len(records) else b""
+        read_records = self.reuse_def("read_all", {"os": types.SimpleNamespace(read=one_record), "errno": errno})
+        self.assertEqual(read_records(types.SimpleNamespace(fileno=lambda: 7, name="records")), b"".join(records))
+        self.assertEqual(reads, [7] * (len(records) + 1), "read_all did not read each record, then its end of file")
+        # The bound itself, read from an ordinary pipe whose write end its feeder holds until read_all has answered,
+        # with each read watched for an end of file (a read of 0 bytes): 64 MiB and then the end of file are read whole,
+        # and one byte more is EFBIG with no end of file read. A bound in reads, none, a larger one (the break test of
         # 29e724b, H3; GPT's thirty-ninth review), one applied only at the end of file (the break test of 360fb6d,
         # H2) and one a byte too large all fail it. The feeder's thread's life showed neither the exact bound nor
-        # that EFBIG came before the end of file (GPT's forty-first review); the waits here only bound the test
-        import types
+        # that EFBIG came before the end of file (GPT's forty-first review). Each read is bounded on its own, by the
+        # test's deadline (a poll of the time left), and the read end is closed only once the reader has answered;
+        # the write end is the feeder's alone, closed by it (close_owned), and by the test only once the feeder has
+        # ended (GPT's forty-second review: a feeder still writing must reach no number the test has released; its
+        # seventy-seventh, F2: a reader that waited for an end of file a refused close never gave had no bound)
 
-        def read_through(size, close_after_feed):  # (what read_all gave or raised, whether it read an end of file)
+        def read_through(size: int, close_after_feed: bool, close=os.close, seconds: float = 60.0):
+            # (what read_all gave or raised, whether it read an end of file, the feeder's close's failures)
             r, w = os.pipe()
-            eof, outcome, answered = [], {}, threading.Event()
+            ours, theirs = [r], [w]  # the read end the test's, the write end the feeder's
+            eof, outcome, answered, refused = [], {}, threading.Event(), []
+            deadline = time.monotonic() + seconds
 
             def watched_read(fd, n):
+                ready = select.poll()
+                ready.register(fd, select.POLLIN)
+                if not ready.poll(max(0.0, deadline - time.monotonic()) * 1000):
+                    raise TimeoutError(f"no byte and no end of file within the test's {seconds} s")
                 data = os.read(fd, n)
                 if not data:
                     eof.append(fd)
@@ -7713,49 +7760,52 @@ class GroupIdReuse(unittest.TestCase):
 
             def read():
                 try:
-                    with open(r, "rb", buffering=0) as f:
-                        outcome["read"] = len(read_all(f))
+                    outcome["read"] = len(read_all(types.SimpleNamespace(fileno=lambda: r, name="the test's pipe")))
+                except TimeoutError as e:
+                    outcome["timeout"] = str(e)
                 except OSError as e:
                     outcome["errno"] = e.errno
                 finally:
                     answered.set()
 
-            def feed(fd):  # writes through a descriptor of its own, which it alone closes: none of its writes can
-                # reach a descriptor number the test has released, as a feeder still writing past the test's wait did
-                # (GPT's forty-second review)
+            def feed():
                 block, left = bytes(65536), size
                 try:
                     while left:
-                        left -= os.write(fd, block[:min(left, len(block))])
-                except BrokenPipeError:  # read_all answered, and closed its end
+                        left -= os.write(w, block[:min(left, len(block))])
+                except BrokenPipeError:  # read_all answered, and its end was closed
                     pass
-                finally:
-                    os.close(fd)
+                if not close_after_feed:
+                    answered.wait(seconds)  # no end of file before read_all has answered
+                refused.extend(close_owned(theirs, close))  # kept in THEIRS while a refusal leaves it open
             reader = threading.Thread(target=read, daemon=True)
-            feeder = threading.Thread(target=feed, args=(os.dup(w),), daemon=True)
+            feeder = threading.Thread(target=feed, daemon=True)
             reader.start()
             feeder.start()
             try:
-                feeder.join(60)  # every byte written and its end closed, or the reader gone
-                if close_after_feed:
-                    os.close(w)  # the end of file, the feeder's end closed too
-                    w = None
-                answered.wait(60)  # a reader that waits for an end of file the test does not give answers only below
-            finally:  # each step on its own: a close that fails leaves the bounded joins to run (the audit of GPT's
-                # seventy-sixth review, F1)
-                unclosed = None
-                if w is not None:
-                    try:
-                        os.close(w)  # releases a reader that waits for the end of file
-                    except OSError as e:
-                        unclosed = repr(e)
-                reader.join(60)  # its end closed with it: a feeder still writing ends with EPIPE
-                feeder.join(60)
+                answered.wait(seconds + 10)  # the reader's own deadline ends it first
+            finally:  # each step on its own: the reader joined, its end closed (a feeder still writing ends with
+                # EPIPE), the feeder joined, and only then what it left open closed
+                reader.join(10)
+                unclosed = close_all(ours)
+                feeder.join(10)
+                if not feeder.is_alive():
+                    unclosed += close_all(theirs)
             self.assertFalse(reader.is_alive() or feeder.is_alive(), "a thread of the test did not end")
-            self.assertIsNone(unclosed, "the test's write end could not be closed")
-            return outcome, bool(eof)
-        self.assertEqual(read_through(64 << 20, True), ({"read": 64 << 20}, True))
-        self.assertEqual(read_through((64 << 20) + 1, False), ({"errno": errno.EFBIG}, False))
+            self.assertEqual(unclosed, [], "the test's pipe could not be closed")
+            return outcome, bool(eof), refused
+        self.assertEqual(read_through(64 << 20, True), ({"read": 64 << 20}, True, []))
+        self.assertEqual(read_through((64 << 20) + 1, False), ({"errno": errno.EFBIG}, False, []))
+
+        # and the feeder's last close refused before close(2) ran (GPT's seventy-seventh review, F2): its write end,
+        # still open, gives no end of file, so the reader ends by its deadline, and the refusal is named; the write end
+        # is closed by the test once the feeder has ended
+        def refused_close(fd: int) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+        outcome, eof, refused = read_through(10, True, refused_close, seconds=2.0)
+        self.assertEqual((sorted(outcome), eof), (["timeout"], False), outcome)
+        self.assertEqual(len(refused), 1, refused)
+        self.assertIn("'s close was refused (PermissionError(1, ", refused[0])
 
     @unittest.skipUnless(LINUX, "B3's case reads /proc on Linux")
     def test_b3_record_retries_stop_at_the_scans_deadline(self):
