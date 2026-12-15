@@ -6136,7 +6136,7 @@ test('SW-5: a window\'s ratified-at marks the last ratified coefficient; rate co
   const bad = policyWithUsage((u) => { u.windows.five_hour['ratified-at'] = 'yesterday'; });
   const r = cli(['rate', '--trace', trace, '--policy', bad, '--now', at(600)]);
   assert.equal(r.code, 2, r.stdout);
-  assert.match(r.stderr, /usage-windows\.windows\.five_hour\.ratified-at must be ISO-8601 when present/);
+  assert.match(r.stderr, /usage-windows\.windows\.five_hour\.ratified-at must be ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59\.999Z in UTC, when present/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -11733,9 +11733,47 @@ test('GPT review of #193, round 45 (R45-4): a reading window\'s time is checked,
     read.push(`${label}: recorded ${recorded}; usage then exit ${again.code}${again.code ? ` ${first(again)}` : ''}`);
   }
   assert.deepEqual(read, [
-    'ISO past 9999 in UTC: recorded 9999-12-31T23:59:59-01:00; usage then exit 0',
+    // recorded as given with R45-4 alone; since R45-5 the time is after the last one read (10000-01-01T00:59:59Z in UTC)
+    'ISO past 9999 in UTC: exit 2 route.mjs: invalid usage reading: five_hour resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC)',
     'ISO more than a window out: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-19T19:00:00Z is more than one window length (18000 s) after the reading ts 2026-10-17T19:00:00Z',
     'ISO with an offset: recorded 2026-10-17T22:00:00+01:00; usage then exit 0',
     'epoch seconds beside an ISO: recorded 2026-10-17T22:00:00Z; usage then exit 0'
+  ]);
+});
+
+// GPT review of #193, round 45 (R45-5): isoMs read any four-digit-year ISO-8601 time, but an offset moves it past
+// 9999-12-31T23:59:59.999Z or before 0000-01-01T00:00:00Z in UTC, where isoOf writes a six-digit year with a sign that
+// isoMs does not read back: a request whose now and deadline were such times made decide write a capped deadline of
+// "+010000-..." or "-000001-...", which the ledger check refused as an unexpected invalid LedgerRecord. And a resetsAt
+// with a fraction of a millisecond was compared before isoOf dropped the fraction, so a reset recorded equal to the
+// reading's ts passed as strictly after it. Every time read is now in that common range, so every time written from one
+// reads back, and a resetsAt is compared at the millisecond it is written with. Times inside the range are read as before
+test('GPT review of #193, round 45 (R45-5): every time read is from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, and a reset is compared at the precision written', () => {
+  const read = [];
+  for (const [label, hours, now, deadline] of [
+    ['now and deadline past 9999 in UTC', 1, '9999-12-31T23:00:00-02:00', '9999-12-31T23:00:00-04:00'],
+    ['now before 0000 in UTC', 0.5, '0000-01-01T00:00:00+01:00', '0000-01-01T05:00:00Z'],
+    ['now and deadline in 9999', 1, '9999-12-31T20:00:00Z', '9999-12-31T23:00:00Z']
+  ]) {
+    const path = policyWith((p) => { p.accounting.strict['deadline-per-task-hours'] = hours; });
+    try {
+      const d = run(req({ taskId: 'r455', now, deadline }), { traceDir: tmp(), policyPath: path }).decision;
+      read.push(`${label}: decided, deadline ${d.deadline}${d['deadline-capped'] ? ' (capped)' : ''}`);
+    } catch (e) {
+      read.push(`${label}: exit ${e.code} ${e.message}`);
+    }
+  }
+  for (const resetsAt of [1792263600.0005, 1792263600.0015]) {
+    const t = tmp();
+    const r = cli(['usage', writeJson({ windows: { five_hour: { utilization: 0.2, resetsAt }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }), '--trace', t, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+    read.push(`resetsAt ${resetsAt}: exit ${r.code}${r.code ? ` ${r.stderr.split('\n')[0]}` : `; recorded ${JSON.parse(readFileSync(join(t, 'usage.jsonl'), 'utf8')).windows.five_hour['resets-at']}`}`);
+  }
+  const RANGE = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC';
+  assert.deepEqual(read, [
+    `now and deadline past 9999 in UTC: exit 2 invalid request: deadline must be ${RANGE}`,
+    `now before 0000 in UTC: exit 2 invalid request: now must be ${RANGE}`,
+    'now and deadline in 9999: decided, deadline 9999-12-31T21:00:00Z (capped)',
+    'resetsAt 1792263600.0005: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-17T19:00:00Z is not strictly after the reading ts 2026-10-17T19:00:00Z',
+    'resetsAt 1792263600.0015: exit 0; recorded 2026-10-17T19:00:00.001Z'
   ]);
 });

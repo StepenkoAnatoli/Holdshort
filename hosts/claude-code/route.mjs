@@ -131,10 +131,18 @@ const isProjectStop = (ps) => Boolean(ps) && typeof ps === 'object' && !Array.is
   && ['redSuite', 'gateOff', 'researchGateFailing'].every((k) => typeof ps[k] === 'boolean');
 const PROJECT_STOP_USAGE = '--project-stop \'{"redSuite":false,"gateOff":false,"researchGateFailing":false}\'';
 
+// the times isoOf writes in the four-digit form isoMs reads back: from year 0000 to 9999 in UTC
+const FIRST_ISO_MS = Date.parse('0000-01-01T00:00:00Z');
+const LAST_ISO_MS = Date.parse('9999-12-31T23:59:59.999Z');
+const ISO_TIME = 'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC';
+// a time is read only inside that range (GPT review of #193, round 45: R45-5): an offset moves a four-digit-year time
+// past it in UTC ("9999-12-31T23:00:00-02:00" is 10000-01-01T01:00:00Z), where isoOf writes "+010000-..." or
+// "-000001-...", which isoMs does not read back, so a deadline decide capped from such a now was refused by its own
+// ledger check. Inside the range, every time written from one read is one isoMs reads
 function isoMs(v) {
   if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return null;
   const ms = Date.parse(v);
-  return Number.isNaN(ms) ? null : ms;
+  return Number.isNaN(ms) || ms < FIRST_ISO_MS || ms > LAST_ISO_MS ? null : ms;
 }
 function dayMs(v) {
   if (typeof v !== 'string') return null;
@@ -142,8 +150,6 @@ function dayMs(v) {
   return isoMs(v);
 }
 const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
-// the last time isoOf writes in the four-digit form isoMs reads back
-const LAST_ISO_MS = Date.parse('9999-12-31T23:59:59.999Z');
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
@@ -732,7 +738,7 @@ function validateUsageWindows(u, fail) {
     const c = w['utilization-per-mtok'];
     if (!Number.isFinite(round4(1 / c))) fail(`${at}.utilization-per-mtok ${c} is too small: the headroom it gives, (stop-at - lead-reserve - utilization) / ${c} Mtok, is not a finite number at 4 decimals (JSON writes Infinity as null)`);
     if (c > 1e6) fail(`${at}.utilization-per-mtok ${c} is more than 1e6: it says one token uses more than the whole window, which no pair of readings can show`);
-    if (w['ratified-at'] !== undefined && w['ratified-at'] !== null && isoMs(w['ratified-at']) === null) fail(`${at}.ratified-at must be ISO-8601 when present (the time the current coefficient was ratified; rate considers only observations after it)`);
+    if (w['ratified-at'] !== undefined && w['ratified-at'] !== null && isoMs(w['ratified-at']) === null) fail(`${at}.ratified-at must be ${ISO_TIME}, when present (the time the current coefficient was ratified; rate considers only observations after it)`);
   }
 }
 
@@ -891,8 +897,8 @@ function validateRequest(r, policy) {
     if (r.previousResult['task-id'] !== r.taskId) fail('previousResult.task-id differs from taskId');
     if (ownerIdOf(r.previousResult['owner-profile'], (id) => policy.profiles.some((p) => p.id === id)) === null) fail('previousResult.owner-profile is neither a policy profile id nor an identity tuple');
   }
-  if (isoMs(r.deadline) === null) fail('deadline must be ISO-8601');
-  if (isoMs(r.now) === null) fail('now must be ISO-8601');
+  if (isoMs(r.deadline) === null) fail(`deadline must be ${ISO_TIME}`);
+  if (isoMs(r.now) === null) fail(`now must be ${ISO_TIME}`);
   if (r.candidates !== undefined && (!isStrArray(r.candidates) || r.candidates.length === 0 || new Set(r.candidates).size !== r.candidates.length)) fail('candidates must be a non-empty list of distinct ids');
   if (r.allowDirect !== undefined && typeof r.allowDirect !== 'boolean') fail('allowDirect');
   if (r.hostOptIns !== undefined && (typeof r.hostOptIns !== 'object' || r.hostOptIns === null)) fail('hostOptIns');
@@ -2078,9 +2084,11 @@ function normaliseReading(raw, cfg, ts) {
     // cannot be read back in (exit 4 on every later read), and a resets-at too far out was named as "0 (epoch seconds)"
     let rMs = null;
     const seconds = typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0;
-    if (seconds) rMs = e.resetsAt * 1000;
+    // at the millisecond isoOf writes, which drops a fraction of one (R45-5): 1792263600.0005 was checked as after the
+    // reading ts 2026-10-17T19:00:00Z and recorded equal to it
+    if (seconds) rMs = Math.trunc(e.resetsAt * 1000);
     else if (isoMs(e['resets-at']) !== null) rMs = isoMs(e['resets-at']);
-    if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ISO-8601)`);
+    if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${ISO_TIME})`);
     const shown = seconds ? `${e.resetsAt} (epoch seconds)` : e['resets-at'];
     if (!(rMs > tsMs)) fail(`${name} resets-at ${rMs > 0 && rMs < 8.64e15 ? isoOf(rMs) : shown} is not strictly after the reading ts ${ts}`);
     // a rolling window resets within one window length of any moment in it (catches milliseconds pasted as seconds)
@@ -2093,8 +2101,8 @@ function normaliseReading(raw, cfg, ts) {
     // written as given, four digits already
     if (seconds && rMs > LAST_ISO_MS) fail(`${name} resetsAt ${e.resetsAt} (epoch seconds) is after ${isoOf(LAST_ISO_MS)}, the last time usage.jsonl can hold (ISO-8601 with a four-digit year)`);
     const stored = seconds ? isoOf(rMs) : e['resets-at'];
-    // what is written is what usageAt reads back (R45-4)
-    if (isoMs(stored) === null) fail(`${name} resets-at ${shown} would be written as ${stored}, which usage.jsonl cannot be read back in`);
+    // what is written is what usageAt reads back, the time checked (R45-4, R45-5)
+    if (isoMs(stored) !== rMs) fail(`${name} resets-at ${shown} would be written as ${stored}, which does not read back as the time checked`);
     setOwn(windows, name, { utilization: u, 'resets-at': stored });
   }
   return { windows, note };
@@ -2109,7 +2117,7 @@ function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   // round 3)
   const found = secretFindings(raw);
   if (found.length) throw invalid(`credential-shaped value in the usage reading (${findingsText(found)}): its fields are written to the trace and printed as given, so nothing is written (value not shown)`);
-  if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
+  if (isoMs(now) === null) throw invalid(`--now must be ${ISO_TIME}`);
   const cfg = usageConfig(loadPolicy(policyPath));
   const { readings, read } = usageAt(traceDir, true);
   const prev = readings[readings.length - 1];
@@ -2227,7 +2235,7 @@ export function usageSummary(opts = {}) {
 }
 function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}, absent = false) {
   const nowMs = isoMs(now);
-  if (nowMs === null) throw invalid('--now must be ISO-8601');
+  if (nowMs === null) throw invalid(`--now must be ${ISO_TIME}`);
   const cfg = usageConfig(loadPolicy(policyPath));
   const readings = absent ? [] : readUsage(traceDir);
   const r = latestReading(readings, nowMs);
@@ -2713,6 +2721,8 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   const startMs = st.startMs === null ? nowMs : Math.min(st.startMs, nowMs);
   const capMs = startMs + policy.accounting.strict['deadline-per-task-hours'] * 3600000;
   const reqDeadlineMs = isoMs(req.deadline);
+  // the cap is used only before the request's deadline, and after the task's start: both are times isoMs read, so the
+  // capped deadline isoOf writes is one too (R45-5)
   const capped = capMs < reqDeadlineMs;
   const deadlineMs = capped ? capMs : reqDeadlineMs;
   const deadlineIso = capped ? isoOf(capMs) : req.deadline;
@@ -2998,7 +3008,7 @@ export function dispatch(taskId, profileId, opts = {}) {
 }
 function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString(), deviation = null, projectStop = null } = {}) {
   checkTaskId(taskId);
-  if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
+  if (isoMs(now) === null) throw invalid(`--now must be ${ISO_TIME}`);
   // the reason is written to the ledger and printed as given (break test of #193: H11)
   if (isStr(deviation) && secretClassesOf(deviation).length) throw invalid(`--deviation is shaped like a credential (${secretClassesOf(deviation).join(', ')}); it is written to the ledger as given, so nothing is written`);
   // gates.md binding item 3 rechecks current permission: Gate 1's project stops are part of it, so no default
@@ -3100,7 +3110,7 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
   const found = secretFindings(o);
   if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
-  if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
+  if (isoMs(now) === null) throw invalid(`--now must be ${ISO_TIME}`);
   const policy = loadPolicy(policyPath);
   // read as the request check reads a previous result's owner (R44-2), so an Outcome stored here can be one; it must also
   // name a current policy profile (below), which the request check does not ask of a previous result (R45-3)
@@ -3335,7 +3345,7 @@ export function rate(opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'rate', () => rateLocked(opts), { waitMs: opts.lockWaitMs });
 }
 function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
-  if (isoMs(now) === null) throw invalid('--now must be ISO-8601');
+  if (isoMs(now) === null) throw invalid(`--now must be ${ISO_TIME}`);
   const policy = loadPolicy(policyPath);
   // the digests below are of the bytes these reads took, the ones the statistics are made from (GPT review of #193,
   // round 17: R17-1; a second read for the digest blocked on a FIFO put at the path meanwhile, holding the lock, and

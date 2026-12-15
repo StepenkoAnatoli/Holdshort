@@ -104,6 +104,11 @@ profile; it also bounds who may review), `allowDirect` (default true), `hostOptI
 (the only way to reach `speculative`, and only with the host opt-in; it also raises the difficulty floor to T3), `requiredIsolation` (a lower bound on the
 §6 lattice) and `difficultyTier` (`"T1" | "T2" | "T3"`, section 'Difficulty tiers'). Every command takes `--trace <dir>` and `--policy <file>`. `dispatch`, `outcome`, `rate` and `usage`
 also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `--deviation <reason>`.
+Every time the adapter reads (`now`, `deadline`, `--now`, a reading's `resets-at`, a ledger record's `ts`, a window's
+`ratified-at`) is ISO-8601 at a UTC time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z, the times it can
+write back in the same four-digit form; an offset can move a four-digit year outside them
+(`9999-12-31T23:00:00-02:00` is 10000-01-01T01:00:00Z), and such a time is refused (exit 2, or exit 4 in a trace
+file), so a deadline capped from `now` is always one the ledger can hold.
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
@@ -1921,7 +1926,9 @@ as `0 (epoch seconds)`). Exit 2, with nothing appended, when:
 - a `resets-at` is not strictly after `ts`, or is more than one window length (`length-seconds`) after it. A rolling
   window cannot reset later than that, and the check catches epoch milliseconds pasted as seconds;
 - a `resetsAt` in epoch seconds is after 9999-12-31T23:59:59.999Z, the last time `usage.jsonl` can hold (it is written
-  as ISO-8601 with a four-digit year, the form every later read expects);
+  as ISO-8601 with a four-digit year, the form every later read expects). It is checked at the millisecond it is
+  written with, the fraction of one dropped, so `1792263600.0005` against a `ts` of 2026-10-17T19:00:00Z is not
+  strictly after it;
 - `ts` is not after the previous reading's `ts` (readings are monotonic, like the ledger clock).
 
 `route.mjs usage` with no file prints the latest reading, its age, and each window's headroom:
