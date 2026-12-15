@@ -6235,15 +6235,16 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertIn(sleeper, reaper.get("reaped", []), (inherited, reaper))
                     self.assertEqual(reaper.get("no_children"), True, (inherited, reaper))
                     self.assertLess(time.monotonic() - started, limit + 15, (inherited, reaper))
-                    if number and said[:1] and said[0].startswith("refused: "):  # its pidfd call missing or refused
-                        # here (EPERM, ENOSYS): the signal rows' unmet prerequisite, once the case is shown to have
-                        # ended with 0 having said nothing else, and the teardown clean, the reaper raising nothing: a
-                        # skip, or a failure with HOLDSHORT_REQUIRE_SECCOMP=1 (GPT's seventy-third review, F5: the
-                        # rows failed on it)
-                        self.assertEqual((said, reaper.get("case"), reaper.get("error"), reaper.get("unresolved")),
-                                         (said[:1], 0, None, None), output)
+                    refusal = self.b3_case_refusal(said) if number and reaper.get("error") is None else None
+                    if refusal is not None:  # its pidfd call missing, or refused here (EPERM, ENOSYS), in one of the
+                        # exact transcripts of a refusal (b3_case_refusal), its reaper not signalled: the signal rows'
+                        # unmet prerequisite, once the case is shown to have ended with 0 and the teardown clean,
+                        # nothing refused: a skip, or a failure with HOLDSHORT_REQUIRE_SECCOMP=1 (GPT's seventy-third
+                        # review, F5; its seventy-fourth, F2: a send refused, after "sending", failed the row)
+                        self.assertEqual((reaper.get("case"), reaper.get("unresolved"), reaper.get("cleanup_errors"),
+                                          reaper.get("refused")), (0, None, [], {}), output)
                         self.pidfds_unusable(f"B3's stand-in case could not signal its reaper through a pidfd here: "
-                                             f"{said[0]}")
+                                             f"{refusal}")
                     if not number:  # no signal asked: the case, past the reaper's limit, ended there
                         self.assertEqual(said, ["none: no signal asked"], output)
                         self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, limit < wait),
@@ -7136,6 +7137,21 @@ class GroupIdReuse(unittest.TestCase):
                 said.append(entry)
         return said
 
+    @staticmethod
+    def b3_case_refusal(said: list[str]) -> str | None:
+        """The refusal that B3's stand-in case's whole transcript SAID (b3_case_results) is, or None: exactly
+        ["refused: os.pidfd_open of its parent (EPERM)"] (or ENOSYS), ["sending", "refused: signal.pidfd_send_signal to
+        its parent (EPERM)"] (or ENOSYS), or ["refused: this Python lacks a pidfd call"]: an ordinary sandbox's refusal,
+        or a missing call, at each step where the case can meet one. Any other transcript is none (GPT's seventy-fourth
+        review, F2: a send refused, after "sending", was not taken for one)."""
+        if len(said) == 1 and (re.fullmatch(r"refused: os\.pidfd_open of its parent \((?:EPERM|ENOSYS)\)", said[0])
+                               or said[0] == "refused: this Python lacks a pidfd call"):
+            return said[0]
+        if len(said) == 2 and said[0] == "sending" and re.fullmatch(
+                r"refused: signal\.pidfd_send_signal to its parent \((?:EPERM|ENOSYS)\)", said[1]):
+            return said[1]
+        return None
+
     def b3_case_adopted(self, variant: str = "", prefix: tuple[str, ...] = ()) -> None:
         """B3's teardown test's stand-in case (B3_SIGNALLING_CASE), its reaper (a stand-in started as B3's is: `python
         -I -c SOURCE REPORT LIMIT CASE...`) gone at once, under the stand-in adopter (stand_in_adopter, under PREFIX),
@@ -7164,7 +7180,7 @@ class GroupIdReuse(unittest.TestCase):
                          f"B3's case signalled its reaper's adopter: {signals}")
         said = [e["result"] for e in self.b3_case_results(output) if e.get("case") == adopted[0]["self"]]
         ended = adopter["statuses"].get(str(adopted[0]["self"]))
-        if len(said) == 1 and said[0].startswith("refused: ") and ended == 0:  # its end and the teardown, shown
+        if self.b3_case_refusal(said) is not None and ended == 0:  # its end and the teardown, shown
             self.pidfds_unusable(f"B3's stand-in case could not pin its parent here: {said[0]}")
         rejected = f"rejected: its parent ({adopter['self']}) is not shown to be the reaper that started it"
         self.assertEqual((said, ended), ([rejected], 0), output)
@@ -8891,25 +8907,64 @@ class GroupIdReuse(unittest.TestCase):
         (b3_case_adopted, its recorder standing in) as it is must pass; its open refused, skip (fail with
         HOLDSHORT_REQUIRE_SECCOMP=1); its open answering EBADF, or raising once adopted, fail. B3's teardown test with
         its stand-in case's open refused (EPERM, a prelude in the case) must skip (fail with the flag); answering EBADF,
-        fail; and, in its control row alone, a case that sends nothing, or ends with 3 after its send, fail."""
+        fail; and, in its control row alone, a case that sends nothing, or ends with 3 after its send, fail. GPT's
+        seventy-fourth review, F2: a send refused (after "sending") failed B3's teardown test, and the adopted row as it
+        is was required to pass where this runner's own pidfd calls are refused. B3's teardown test with its case's send
+        refused (EPERM, ENOSYS: a prelude) must now skip (fail with the flag), naming that refusal; and the rows whose
+        outcome rests on this runner's real pidfd calls (the adopted row as it is, the send refusals, the control row's
+        defects) take it from a probe of those calls here (a pidfd_open, then a pidfd_send_signal of signal 0, of a
+        disposable child of this test's): where they are refused (EPERM, ENOSYS), those rows must skip, or fail with the
+        flag; the rows whose stand-in decides their outcome keep it."""
         from unittest import mock
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call B3's stand-in case needs")
         own_pid_view()  # the case identifies its parent by its pid in /proc
         prefix = self.stand_in_prefix()
+        refused_here = None  # this runner's own pidfd calls, asked of a disposable child of this test's
+        probe = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            for call in ("os.pidfd_open", "signal.pidfd_send_signal"):
+                try:
+                    if call == "os.pidfd_open":
+                        fd = os.pidfd_open(probe.pid)
+                    else:
+                        try:
+                            signal.pidfd_send_signal(fd, 0)
+                        finally:
+                            os.close(fd)
+                except OSError as e:
+                    if e.errno not in PIDFD_REFUSALS:  # no identified refusal: raised, a failure
+                        raise
+                    refused_here = f"{call} refused here ({errno.errorcode[e.errno]})"
+                    break
+        finally:  # this test's own child: killed, and reaped within a bound
+            probe.kill()
+            probe.wait(timeout=10)
         open_answers = ("import errno, os\n"
                         "def _open(pid, flags=0):\n"
                         "    raise OSError(errno.ERRNO, os.strerror(errno.ERRNO) + ' (a stand-in)')\n"
                         "os.pidfd_open = _open\n")
+        send_answers = ("import errno, os, signal\n"
+                        "def _send(fd, sig, *args, **kwargs):\n"
+                        "    raise OSError(errno.ERRNO, os.strerror(errno.ERRNO) + ' (a stand-in)')\n"
+                        "signal.pidfd_send_signal = _send\n")
         control_only = "import sys\nif sys.argv[2:] == ['3']:  # the control row's case: it waits 3 s\n    ACT\n"
-        rows = [("adopted", "", "pass"), ("adopted", "; its open refused (EPERM)", "skip"),
-                ("adopted", "; its open answers EBADF", "fail"), ("adopted", "; it raises once adopted", "fail"),
-                ("teardown", open_answers.replace("ERRNO", "EPERM"), "skip"),
-                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail"),
-                ("teardown", control_only.replace("ACT", "sys.argv[1] = '0'  # it sends nothing"), "fail"),
+        opened, sent = "refused: os.pidfd_open of its parent ({})", "refused: signal.pidfd_send_signal to its parent ({})"
+        # (the test, what is given it, its outcome, the reason a skip names, whether this runner's real calls decide it)
+        rows = [("adopted", "", "pass", None, True),
+                ("adopted", "; its open refused (EPERM)", "skip", opened.format("EPERM"), False),
+                ("adopted", "; its open answers EBADF", "fail", None, False),
+                ("adopted", "; it raises once adopted", "fail", None, False),
+                ("teardown", open_answers.replace("ERRNO", "EPERM"), "skip", opened.format("EPERM"), False),
+                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail", None, False),
+                ("teardown", send_answers.replace("ERRNO", "EPERM"), "skip", sent.format("EPERM"), True),
+                ("teardown", send_answers.replace("ERRNO", "ENOSYS"), "skip", sent.format("ENOSYS"), True),
+                ("teardown", control_only.replace("ACT", "sys.argv[1] = '0'  # it sends nothing"), "fail", None, True),
                 ("teardown", control_only.replace("ACT", "import time\n    time.sleep = lambda seconds: sys.exit(3)"),
-                 "fail")]
-        for test, given, outcome in rows:
+                 "fail", None, True)]
+        for test, given, outcome, reason, real in rows:
+            if real and refused_here:  # this runner's own pidfd calls refused: the row's prerequisite, unmet
+                outcome, reason = "skip", "refused: "
             for strict in ((False, True) if outcome == "skip" else (False,)):
                 with self.subTest(test=test, given=given, strict=strict):
                     if test == "adopted":
@@ -8931,8 +8986,7 @@ class GroupIdReuse(unittest.TestCase):
                     wanted = {"pass": (0, 0, 0), "skip": (1, 0, 0) if strict else (0, 0, 1), "fail": (1, 0, 0)}[outcome]
                     self.assertEqual(seen, wanted, (result.failures, result.errors, result.skipped))
                     if outcome == "skip":
-                        self.assertIn("refused: os.pidfd_open of its parent (EPERM)",
-                                      (result.failures or result.skipped)[0][1])
+                        self.assertIn(reason, (result.failures or result.skipped)[0][1])
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4b_fails_where_its_real_open_answers_esrch(self):
