@@ -54,8 +54,8 @@ Pins:
     A checkout's path is read from git whole: on POSIX, one that ends in spaces, a newline or
     a carriage return is accepted, linked worktrees of it included; with Git for Windows it is
     read as UTF-8, as git prints it, whatever Python's file system encoding is (GPT review of
-    af27f30, R35-F2), and two git directories are one only where their resolved names are
-    (GPT review of 47e8324, R36-F1);
+    af27f30, R35-F2), and two git directories, or git's top and the named directory, are one
+    only where their resolved names are (GPT review of 47e8324, R36-F1; of 57a5f91, R37-F1);
   * the checks that audit the user's machine through a home directory (credential_hygiene,
     app_db_secrets) run twice with --local-state-root, in place of their plain run, both in the
     gate's checkout with the gate's environment: on the committed tree (--committed-tree, the
@@ -657,6 +657,40 @@ class LocalState(unittest.TestCase):
                 self.assertIn("is not a checkout of the repository", str(caught.exception))
                 self.assertEqual(gate.local_state_root(str(mine), linked), mine)
                 self.assertEqual(gate.local_state_root(str(linked), mine), linked)
+
+    def test_the_top_is_the_named_directory_only_where_its_name_is(self):
+        """GPT review of 57a5f91, R37-F1: the gate took git's top for the named directory where Path called
+        them equal, and Windows' pathlib compares paths case folded. Git takes core.worktree, which may name
+        another directory: with `<x>/repo`'s git directory naming its sibling `<x>/Repo` as its work tree, and
+        `<x>/Repo` leading to that git directory by its .git file, `<x>/repo` is no checkout's top, but git's
+        top for it, `<x>/Repo`, was one with it to the gate, which took it for the top of a checkout of its own
+        repository. Windows' comparison is put in at the gate's Path (CaseFolded); the same call with this
+        platform's Path refuses it, and with the stand-in `<x>/Repo` is still taken for itself. Skipped where
+        this file system cannot hold both names (Windows and macOS by default)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            named, work = tmp / "repo", tmp / "Repo"
+            named.mkdir()
+            if os.path.lexists(work):
+                self.skipTest("this file system takes Repo and repo for one name")
+            work.mkdir()
+            _git("init", "-q", cwd=named)
+            _git("config", "core.worktree", str(work), cwd=named)
+            (work / ".git").write_text(f"gitdir: {(named / '.git').as_posix()}\n", encoding="utf-8")
+            _git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-q", "--allow-empty", "-m", "base", cwd=work)
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["Repo", "repo"])
+            self.assertEqual(gate._git_path(named, "--show-toplevel"), work,
+                             "precondition: git's top for repo is the work tree core.worktree names")
+            self.assertEqual(CaseFolded(work), CaseFolded(named),
+                             "precondition: Windows' comparison takes the two names for one")
+            for path in (None, CaseFolded):
+                with self.subTest(path="this platform's" if path is None else "Windows'"):
+                    with mock.patch.object(gate, "Path", path or gate.Path):
+                        with self.assertRaises(ValueError) as caught:
+                            gate.local_state_root(str(named), work)
+                        self.assertIn("is not the top of a git checkout", str(caught.exception))
+                        self.assertEqual(gate.local_state_root(str(work), work), work)
 
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run

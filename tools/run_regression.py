@@ -277,7 +277,9 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     if not root.is_absolute() or not root.is_dir():
         raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not an absolute path to a directory")
     top = _git_path(root, "--show-toplevel")
-    if top is None or top != root.resolve():
+    # One string too: git takes core.worktree, which may name another directory than `root`, such as its sibling
+    # `Repo` where `root` is `repo`, one to Windows' Path (GPT review of 57a5f91, R37-F1)
+    if top is None or str(top) != str(root.resolve()):
         raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not the top of a git checkout")
     theirs = _git_path(root, "--git-common-dir")
     mine = _git_path(gate_checkout, "--git-common-dir")
