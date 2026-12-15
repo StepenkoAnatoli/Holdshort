@@ -7923,11 +7923,10 @@ class GroupIdReuse(unittest.TestCase):
             rows.append(("hidden", ()))
             for how, prefix in rows:
                 with self.subTest(sweeper=how):
-                    if prefix:
-                        probe = subprocess.run([*prefix, "true"], capture_output=True, text=True, timeout=60,
-                                               check=False)
-                        if probe.returncode != 0:
-                            self.no_pid_namespace(f"a PID namespace cannot be made here: {probe.stderr.strip()}")
+                    if prefix:  # by the probe protocol every namespace test keeps (need_namespace): only an identified
+                        # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third
+                        # review, F4: any exit but 0 of `unshare ... true` skipped this row)
+                        self.need_namespace(prefix, self.no_pid_namespace)
                     self.assertEqual(sweep(how, prefix), ([], {}), how)
                     self.assertTrue(all(os.path.exists(f) for f in files.values()),
                                     f"a live owner's hook was removed by a sweep {how}: {os.listdir(site_dir)}")
@@ -8033,6 +8032,51 @@ class GroupIdReuse(unittest.TestCase):
             self.assertEqual((len(silent), len(result.failures), len(result.errors), len(result.skipped)), (1, 1, 0, 0),
                              (result.failures, result.errors))
             self.assertIn("the hook's owner did not say ready within 2.0 s", result.failures[0][1])
+
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_the_lock_test_skips_its_namespace_row_only_on_an_identified_refusal(self):
+        """GPT's seventy-third review, F4: the lock-owner test took any exit but 0 of `unshare -rpf --mount-proc true`
+        for no PID namespace here, and skipped its namespace row: a broken unshare, or a namespace whose child failed,
+        hid that row. It now asks need_namespace, the probe every namespace test asks (probe_answer: "PIDNS ok", or
+        unshare's own refusal, ended 1 with one line naming an errno's text; a refusal asked again as the cases run).
+        Here that test is run with the namespace probe's answer stood in for (unshare taken as installed): an answer
+        that is neither, and a namespace whose child fails, must fail that row; unshare's refusal must skip it, or fail
+        it with HOLDSHORT_REQUIRE_PIDNS=1. The rest of the test runs as it is."""
+        from unittest import mock
+        prefix = ["unshare", "-rpf", "--mount-proc"]
+        real_run = subprocess.run
+        refusal = "unshare: unshare failed: Operation not permitted\n"  # EPERM's text in the C locale, as need_probe asks
+        rows = {"unshare answers with something else": (2, "something else\n", "", "fail"),
+                "the namespace's child fails": (1, "", "Traceback (most recent call last):\nRuntimeError: no\n", "fail"),
+                "unshare's own refusal": (1, "", refusal, "skip")}
+        for row, (code, out, err, outcome) in rows.items():
+            for strict in (False, True):
+                with self.subTest(row=row, strict=strict):
+                    asked = []
+
+                    def run(argv, *args, asked=asked, answer=(code, out, err), **kwargs):
+                        if list(argv[:3]) == prefix and (PIDNS_PROBE in argv or list(argv[3:]) == ["true"]):
+                            asked.append(argv)
+                            return subprocess.CompletedProcess(argv, answer[0], answer[1], answer[2])
+                        return real_run(argv, *args, **kwargs)
+                    env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_PIDNS"}
+                    if strict:
+                        env["HOLDSHORT_REQUIRE_PIDNS"] = "1"
+                    result = unittest.TestResult()
+                    test = GroupIdReuse("test_a_recording_hook_is_removed_only_once_its_owner_has_ended")
+                    # the probe's own runner (need_namespace's RUN, as this file's tests of the probes give it), and
+                    # subprocess.run for any other way of asking it
+                    test.need_namespace = lambda p, cannot, test=test, run=run: GroupIdReuse.need_namespace(
+                        test, p, cannot, run)
+                    with mock.patch.object(subprocess, "run", run), mock.patch.object(shutil, "which", lambda name: name), \
+                            mock.patch.dict(os.environ, env, clear=True):
+                        test.run(result)
+                    expected = "fail" if strict else outcome
+                    namespace_row = [(str(t), why) for t, why in [*result.failures, *result.errors, *result.skipped]]
+                    self.assertTrue(asked, f"the namespace probe was not asked: {namespace_row}")
+                    self.assertEqual((len(result.failures), len(result.errors), len(result.skipped)),
+                                     (1, 0, 0) if expected == "fail" else (0, 0, 1), namespace_row)
+                    self.assertIn("in a PID namespace of its own", namespace_row[0][0], namespace_row)
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_recording_hook_starts_after_the_whole_startup(self):
