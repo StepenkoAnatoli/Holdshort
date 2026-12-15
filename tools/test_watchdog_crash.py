@@ -9072,29 +9072,43 @@ class GroupIdReuse(unittest.TestCase):
         transcript, the reaper's error (that alone), its teardown clean, and how the case ended. Each failing row here
         must now fail for its own reason (its message): B3's reaper's own stand-ins (a prelude in the reaper) refuse
         its first kill of its case once, refuse its teardown's first kill once in the no-signal row, or raise another
-        error for SIGINT; the case's say a refusal, or an error, before its real send."""
+        error for SIGINT; the case's say a refusal, or an error, before its real send. GPT's seventy-fifth review, F1:
+        one answer for both of this runner's pidfd calls took a refused send for a refused open, so where only the send
+        was refused the adopted row as it is (which pins its parent, rejects it and never sends) was expected to skip,
+        and the rows whose case says a line before its send, to which the real refusal then adds another, were expected
+        to skip, though both fail or pass as they must. Each call is now asked on its own (the send only where the open
+        worked), and each row names what of this runner's it needs: nothing (its stand-in decides it), the open (the
+        adopted row as it is; the send refusals, whose stand-in refuses the send only once the real open has worked),
+        or the open and the send (every row that B3's teardown test reaches only past its SIGINT row, its first, whose
+        case sends: the control row's defects, the reaper's stand-ins). Where what a row needs is refused here, it
+        must skip (fail with the flag), naming that refusal; otherwise its own outcome. The rows whose case says a line
+        before its send now also say it before a refused open, so that they fail whatever is refused here."""
         from unittest import mock
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call B3's stand-in case needs")
         own_pid_view()  # the case identifies its parent by its pid in /proc
         prefix = self.stand_in_prefix()
-        refused_here = None  # this runner's own pidfd calls, asked of a disposable child of this test's
+        # this runner's own pidfd calls, each asked on its own of a disposable child of this test's: pidfd_open, and,
+        # where it worked, pidfd_send_signal of signal 0. Each is None where it works, or its refusal's errno (EPERM,
+        # ENOSYS); any other errno raises, a failure. A send not asked (the open refused) is never needed alone
+        here: dict[str, str | None] = {"open": None, "send": None}
         probe = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
-            for call in ("os.pidfd_open", "signal.pidfd_send_signal"):
+            try:
+                fd = os.pidfd_open(probe.pid)
+            except OSError as e:
+                if e.errno not in PIDFD_REFUSALS:
+                    raise
+                here["open"] = errno.errorcode[e.errno]
+            else:
                 try:
-                    if call == "os.pidfd_open":
-                        fd = os.pidfd_open(probe.pid)
-                    else:
-                        try:
-                            signal.pidfd_send_signal(fd, 0)
-                        finally:
-                            os.close(fd)
+                    signal.pidfd_send_signal(fd, 0)
                 except OSError as e:
-                    if e.errno not in PIDFD_REFUSALS:  # no identified refusal: raised, a failure
+                    if e.errno not in PIDFD_REFUSALS:
                         raise
-                    refused_here = f"{call} refused here ({errno.errorcode[e.errno]})"
-                    break
+                    here["send"] = errno.errorcode[e.errno]
+                finally:
+                    os.close(fd)
         finally:  # this test's own child: killed, and reaped within a bound
             probe.kill()
             probe.wait(timeout=10)
@@ -9106,12 +9120,23 @@ class GroupIdReuse(unittest.TestCase):
                         "def _send(fd, sig, *args, **kwargs):\n"
                         "    raise OSError(errno.ERRNO, os.strerror(errno.ERRNO) + ' (a stand-in)')\n"
                         "signal.pidfd_send_signal = _send\n")
-        said_first = ("import json, os, signal\n"  # a line said before the real send, which then goes through
-                      "_send = signal.pidfd_send_signal\n"
-                      "def _said_then_sent(fd, sig, *args, **kwargs):\n"
+        # a line said before the real send, which then goes through or is refused; and, where the real open is
+        # refused (the case then reaches no send), before that refusal: a transcript no row allows, whatever is
+        # refused here
+        said_first = ("import json, os, signal\n"
+                      "_send, _open = signal.pidfd_send_signal, os.pidfd_open\n"
+                      "def _say():\n"
                       "    print(json.dumps({'case': os.getpid(), 'result': SAID}), flush=True)\n"
+                      "def _said_then_sent(fd, sig, *args, **kwargs):\n"
+                      "    _say()\n"
                       "    return _send(fd, sig, *args, **kwargs)\n"
-                      "signal.pidfd_send_signal = _said_then_sent\n")
+                      "def _said_if_refused(pid, *args, **kwargs):\n"
+                      "    try:\n"
+                      "        return _open(pid, *args, **kwargs)\n"
+                      "    except OSError:\n"
+                      "        _say()\n"
+                      "        raise\n"
+                      "signal.pidfd_send_signal, os.pidfd_open = _said_then_sent, _said_if_refused\n")
         control_only = "import sys\nif sys.argv[2:] == ['3']:  # the control row's case: it waits 3 s\n    ACT\n"
         # B3's reaper's own stand-ins (a prelude in the reaper): its first kill of its case refused, once (the
         # cleanup after an interrupt); in the no-signal row only (its limit, 2 s), its teardown's first kill refused,
@@ -9142,29 +9167,32 @@ class GroupIdReuse(unittest.TestCase):
             "the reaper's error is not only the one this row expects"
         teardown, ended = "the reaper's teardown is not shown clean", "the case did not end as this row expects"
         adopted_said = "B3's adopted case did not say it rejected its parent and end with 0"
-        # (the test, what is given it, its outcome, what its skip or failure must say, whether this runner's real
-        # pidfd calls decide it); "teardown-reaper" gives B3's teardown test a prelude in its reaper, not its case
-        rows = [("adopted", "", "pass", None, True),
-                ("adopted", "; its open refused (EPERM)", "skip", opened.format("EPERM"), False),
-                ("adopted", "; its open answers EBADF", "fail", adopted_said, False),
-                ("adopted", "; it raises once adopted", "fail", adopted_said, False),
-                ("teardown", open_answers.replace("ERRNO", "EPERM"), "skip", opened.format("EPERM"), False),
-                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail", transcript, False),
-                ("teardown", send_answers.replace("ERRNO", "EPERM"), "skip", sent.format("EPERM"), True),
-                ("teardown", send_answers.replace("ERRNO", "ENOSYS"), "skip", sent.format("ENOSYS"), True),
+        # (the test, what is given it, its outcome, what its skip or failure must say, what of this runner's own
+        # pidfd calls it needs: None, "open", or "send", the open and the send); "teardown-reaper" gives B3's teardown
+        # test a prelude in its reaper, not its case
+        rows = [("adopted", "", "pass", None, "open"),
+                ("adopted", "; its open refused (EPERM)", "skip", opened.format("EPERM"), None),
+                ("adopted", "; its open answers EBADF", "fail", adopted_said, None),
+                ("adopted", "; it raises once adopted", "fail", adopted_said, None),
+                ("teardown", open_answers.replace("ERRNO", "EPERM"), "skip", opened.format("EPERM"), None),
+                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail", transcript, None),
+                ("teardown", send_answers.replace("ERRNO", "EPERM"), "skip", sent.format("EPERM"), "open"),
+                ("teardown", send_answers.replace("ERRNO", "ENOSYS"), "skip", sent.format("ENOSYS"), "open"),
                 ("teardown", control_only.replace("ACT", "sys.argv[1] = '0'  # it sends nothing"), "fail", transcript,
-                 True),
+                 "send"),
                 ("teardown", control_only.replace("ACT", "import time\n    time.sleep = lambda seconds: sys.exit(3)"),
-                 "fail", ended, True),
-                ("teardown", said_first.replace("SAID", repr(sent.format("EPERM"))), "fail", transcript, True),
+                 "fail", ended, "send"),
+                ("teardown", said_first.replace("SAID", repr(sent.format("EPERM"))), "fail", transcript, None),
                 ("teardown", said_first.replace("SAID", repr("error: OSError(9, 'Bad file descriptor') (a stand-in)")),
-                 "fail", transcript, True),
-                ("teardown-reaper", kill_refused_once, "fail", teardown, True),
-                ("teardown-reaper", teardown_kill_refused_once, "fail", teardown, True),
-                ("teardown-reaper", other_error, "fail", error_only, True)]
-        for test, given, outcome, reason, real in rows:
-            if real and refused_here:  # this runner's own pidfd calls refused: the row's prerequisite, unmet
-                outcome, reason = "skip", "refused: "
+                 "fail", transcript, None),
+                ("teardown-reaper", kill_refused_once, "fail", teardown, "send"),
+                ("teardown-reaper", teardown_kill_refused_once, "fail", teardown, "send"),
+                ("teardown-reaper", other_error, "fail", error_only, "send")]
+        for test, given, outcome, reason, needs in rows:
+            if needs and here["open"]:  # what the row needs of this runner's, refused here: its unmet prerequisite
+                outcome, reason = "skip", opened.format(here["open"])
+            elif needs == "send" and here["send"]:
+                outcome, reason = "skip", sent.format(here["send"])
             for strict in ((False, True) if outcome == "skip" else (False,)):
                 with self.subTest(test=test, given=given, strict=strict):
                     if test == "adopted":
