@@ -2069,30 +2069,107 @@ def kill_and_reap(proc, after_kill: float) -> list[str]:
     return problems
 
 
+# Whether read_pipes reads a child's pipes in threads of this runner's own (Windows, where select.poll cannot poll a
+# pipe) or polls them from the calling thread (elsewhere). A test of this file takes the threads' path on Linux too
+READ_IN_THREADS = WINDOWS
+
+
+def read_pipes(proc, deadline: float) -> tuple[bytes, bytes, bool, list[str]]:
+    """What PROC's stdout and stderr give until each ends (a read of 0 bytes) or DEADLINE (time.monotonic()), read by
+    this runner and never by Popen.communicate, which closed each pipe itself at its end, so that a close refused before
+    close(2) left the descriptor open and its file object closed, out of close_owned's reach (GPT's seventy-eighth
+    review, F2). No pipe is closed here: close_pipes closes them (close_owned). Returns (out, err, whether both ended,
+    each read's failure). Elsewhere than Windows, each pipe is polled (select.poll) with the time left, and read once it
+    is ready, in this thread. On Windows (READ_IN_THREADS) a thread of this runner's own per pipe (proc.stdout_thread,
+    proc.stderr_thread, as Popen names its own) reads it to its end, never closes it, and is joined until DEADLINE; one
+    still reading then is left to read, and its pipe left to it (close_pipes names it)."""
+    pipes = [(name, pipe) for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)) if pipe is not None]
+    got: dict[str, list[bytes]] = {name: [] for name, _ in pipes}
+    failed: list[str] = []
+    if READ_IN_THREADS:
+        import threading
+
+        def reader(fd, chunks, name):  # to its end; its pipe never closed here
+            try:
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        return
+                    chunks.append(chunk)
+            except OSError as e:
+                failed.append(f"its {name}'s read failed ({e!r})")
+        for name, pipe in pipes:
+            thread = threading.Thread(target=reader, args=(pipe.fileno(), got[name], name), daemon=True)
+            setattr(proc, f"{name}_thread", thread)
+            thread.start()
+        for name, _ in pipes:
+            getattr(proc, f"{name}_thread").join(max(0.0, deadline - time.monotonic()))
+        ended = not any(getattr(proc, f"{name}_thread").is_alive() for name, _ in pipes)
+    else:
+        import select
+        ready, names = select.poll(), {}
+        for name, pipe in pipes:
+            names[pipe.fileno()] = name
+            ready.register(pipe.fileno(), select.POLLIN)
+        while names:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            for fd, _ in ready.poll(left * 1000):
+                try:
+                    chunk = os.read(fd, 65536)  # ready: it does not wait
+                except OSError as e:
+                    failed.append(f"its {names[fd]}'s read failed ({e!r})")
+                    chunk = b""
+                if chunk:
+                    got[names[fd]].append(chunk)
+                else:  # its end (or a failed read): not polled again
+                    ready.unregister(fd)
+                    del names[fd]
+        ended = not names
+    return b"".join(got.get("stdout", [])), b"".join(got.get("stderr", [])), ended, failed
+
+
 def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     """PROC (this runner's own direct child, its stdout and stderr piped, in bytes) waited for at most LIMIT s, with
-    what it writes read meanwhile; past LIMIT, still running, it is sent SIGKILL and waited for at most AFTER_KILL s
-    more: no wait here is unbounded, and its pipes are never read to their end (the caller closes them, each on its
-    own). Returns (out, err, hung, held, unended): what it wrote by then; HUNG, LIMIT where it did not end within it;
-    HELD (HELD_WHY) where it ended but its pipes were still held at LIMIT, by something it started; UNENDED, naming WHO,
-    where its SIGKILL was refused, or it was not seen to end within AFTER_KILL s of it, or its wait failed (an error:
-    it is then killed and reaped as past LIMIT, and named, GPT's seventy-sixth review, F1). Past LIMIT it is ended by
-    kill_and_reap, which never stops at a refused kill or wait (its seventy-seventh, F1). B3's runner's bounds
-    (b3_reap, GPT's fiftieth review, F2), shared with the recording hook's probe (its seventy-third review, F3)."""
+    what it writes read meanwhile (read_pipes, never Popen.communicate: GPT's seventy-eighth review, F2); past LIMIT,
+    still running, it is sent SIGKILL and waited for at most AFTER_KILL s more: no wait here is unbounded, and its
+    pipes are never read to their end (the caller closes them, each on its own). Returns (out, err, hung, held,
+    unended): what it wrote by then; HUNG, LIMIT where it did not end within it; HELD (HELD_WHY) where it ended but its
+    pipes were still held at LIMIT, by something it started; UNENDED, naming WHO, where its SIGKILL was refused, or it
+    was not seen to end within AFTER_KILL s of it, or its wait, its status check at LIMIT (GPT's seventy-eighth review,
+    F1) or a read of its pipes failed (an error: it is then killed and reaped as past LIMIT, and named, GPT's
+    seventy-sixth review, F1). Past LIMIT it is ended by kill_and_reap, which never stops at a refused kill or wait
+    (its seventy-seventh, F1). B3's runner's bounds (b3_reap, GPT's fiftieth review, F2), shared with the recording
+    hook's probe (its seventy-third review, F3)."""
     hung = held = None
-    out = err = b""
-    try:
-        out, err = proc.communicate(timeout=limit)
-        return out, err, None, None, None
-    except subprocess.TimeoutExpired as e:
-        out, err = e.stdout or b"", e.stderr or b""
-        if proc.poll() is not None:
+    deadline = time.monotonic() + limit
+    out, err, ended, failed = read_pipes(proc, deadline)
+    if failed:  # not read: not seen to end, so killed and reaped as past its limit, and named
+        first = f"{who}'s pipes could not be read ({'; '.join(failed)})"
+    elif ended:  # both pipes at their end: its own end waited for within the time left
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            return out, err, None, None, None
+        except subprocess.TimeoutExpired:
+            hung = limit
+            first = f"{who} did not end within {hung} s"
+        except OSError as e:  # its wait failed (refused): not seen to end, so killed and reaped as past its limit,
+            # and named (GPT's seventy-sixth review, F1: a failed wait skipped the kill and the bounded reap after it)
+            first = f"{who}'s wait failed ({e!r})"
+    else:  # its pipes still open at LIMIT: it ended (something it started holds them), or it runs on
+        try:
+            gone = proc.poll() is not None
+        except OSError as e:  # its status check refused: not seen to end, so killed and reaped, and named (GPT's
+            # seventy-eighth review, F1: a refused poll escaped here before kill_and_reap, and left it running)
+            gone, first = False, f"{who}'s status check failed ({e!r})"
+        else:
+            first = None
+        if gone:
             return out, err, None, held_why, None
-        hung = limit
-        first = f"{who} did not end within {hung} s"
-    except OSError as e:  # its wait failed (refused): not seen to end, so killed and reaped as past its limit, and
-        # named (GPT's seventy-sixth review, F1: a failed wait skipped the kill and the bounded reap after it)
-        first = f"{who}'s wait failed ({e!r})"
+        if first is None:
+            hung = limit
+            first = f"{who} did not end within {hung} s"
     problems = kill_and_reap(proc, after_kill)  # bounded; never ends at the first refusal (its seventy-seventh, F1)
     if not problems:
         return out, err, hung, held, (None if hung else f"{first}; it was then ended and reaped ({proc.returncode})")
@@ -2101,18 +2178,31 @@ def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
     return out, err, hung, held, f"{first}; then {'; '.join(problems)}: {tail}"
 
 
+def pipes_to_close(proc, names: tuple[str, ...]) -> tuple[list, list[str]]:
+    """PROC's pipes of NAMES (stdin, stdout, stderr) that are there: (those to close, each left to a reader thread of
+    read_pipes's that still reads it, named). On Windows a reader still reading is blocked in its read, which a close
+    could not end and might wait for (GPT's seventy-fourth review, F4: no unbounded wait on Windows either): its pipe is
+    left to it, and named, never closed under it (GPT's seventy-eighth review, F2)."""
+    closing, left = [], []
+    for name in names:
+        pipe, reader = getattr(proc, name), getattr(proc, f"{name}_thread", None)
+        if pipe is None:
+            continue
+        if reader is not None and reader.is_alive():
+            left.append(f"its {name} is still read by its reader thread: left to it, open")
+        else:
+            closing.append(pipe)
+    return closing, left
+
+
 def close_pipes(proc) -> list[str]:
     """PROC's stdout and stderr pipes closed (close_all: each on its own, a refused close tried once more, one still
-    open then kept for the run's teardown), and never waited on. Returns each close's failure: none is ignored (GPT's
-    seventy-seventh review, F2: every error here was, so a pipe left open was never named). On Windows,
-    communicate(timeout) reads each pipe in a thread of its own (Popen's stdout_thread and stderr_thread), which reads
-    it to its end and then closes it, and holds the pipe's lock while it reads: where such a thread still runs (the
-    child, or something it started, still holds the pipe), a close here would wait for that end, without bound, so
-    that pipe is left to its thread (GPT's seventy-fourth review, F4: no unbounded wait on Windows either). Elsewhere
-    communicate reads in the calling thread, and every pipe is closed here."""
-    return close_all([pipe for pipe, reader in ((proc.stdout, getattr(proc, "stdout_thread", None)),
-                                                (proc.stderr, getattr(proc, "stderr_thread", None)))
-                      if pipe is not None and not (reader is not None and reader.is_alive())])
+    open then kept for the run's teardown), and never waited on. Returns each close's failure, and each pipe left to a
+    reader thread that still reads it (pipes_to_close): none is ignored (GPT's seventy-seventh review, F2: every error
+    here was, so a pipe left open was never named). Nothing but this runner closes them: read_pipes reads them, never
+    Popen.communicate, which closed each itself at its end (GPT's seventy-eighth review, F2)."""
+    closing, left = pipes_to_close(proc, ("stdout", "stderr"))
+    return [*close_all(closing), *left]
 
 
 def restore_handlers(saved: dict) -> list[str]:
@@ -2155,9 +2245,9 @@ def run_bounded(args, *, capture_output: bool = True, text: bool = False, timeou
     """ARGS run as subprocess.run(ARGS, capture_output=True, timeout=TIMEOUT, ...) runs it, but with every wait bounded
     (GPT's seventy-fourth review, F4: past its timeout, subprocess.run kills its child and then waits for it with no
     bound, and its Popen's context manager waits again on exit; on Windows its cleanup can read to the pipes' end): no
-    context manager; end_bounded's communicate(timeout=TIMEOUT), then a kill (SIGKILL; TerminateProcess on Windows)
-    and a wait of AFTER_KILL s; its pipes never read to their end after the deadline, and closed by close_pipes, which
-    never waits (a pipe Windows' communicate still reads in a thread of its own is left to that thread). A child
+    context manager; end_bounded's reads within TIMEOUT (read_pipes, never Popen.communicate), then a kill (SIGKILL;
+    TerminateProcess on Windows) and a wait of AFTER_KILL s; its pipes never read to their end after the deadline, and
+    closed by close_pipes, which never waits (a pipe a reader thread still reads, on Windows, is left to it). A child
     that did not end within TIMEOUT (killed), whose kill was refused or that was not seen to end within AFTER_KILL s of
     it, or that ended with its pipes still held (by something it started), is an AssertionError naming it, and the run
     fails; so is a pipe of its whose close failed (close_pipes: GPT's seventy-seventh review, F2). Otherwise its
@@ -2230,7 +2320,7 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
     the closes after it). Where RELEASE, a wait of RELEASE s for it to end on its own; then kill_and_reap (10 s): while
     it is not seen to end, SIGKILL and a wait of 10 s, twice at most, so that a refused kill or a wait that failed (its
     timeout, or an error) still leads to another kill and a bounded reap; then each of its pipes closed (close_all), but one that
-    communicate's reader thread still reads (Windows, as close_pipes leaves it). Every failure is collected, never raised, and one not
+    a reader thread of read_pipes's still reads (Windows), left to it and named (pipes_to_close). Every failure is collected, never raised, and one not
     reaped is named too. Returns (whether it ended within its release, each step that failed); its caller asserts
     both, and its returncode."""
     problems: list[str] = []
@@ -2244,10 +2334,8 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
         except OSError as e:
             problems.append(f"its wait for its release failed ({e!r})")
     problems += kill_and_reap(proc, 10.0)
-    problems += close_all([pipe for pipe, reader in ((proc.stdin, None),
-                                                     (proc.stdout, getattr(proc, "stdout_thread", None)),
-                                                     (proc.stderr, getattr(proc, "stderr_thread", None)))
-                           if pipe is not None and not (reader is not None and reader.is_alive())])
+    closing, left = pipes_to_close(proc, ("stdin", "stdout", "stderr"))
+    problems += [*close_all(closing), *left]
     return released, problems
 
 
@@ -6313,26 +6401,25 @@ class GroupIdReuse(unittest.TestCase):
         # report is cut to fit a pipe's smallest buffer, so that writing it never waits on the runner (GPT's fiftieth
         # review, F2: the wait after the kill had no bound, a refused kill left the timeout's branch, and the report
         # pipe stayed open). Here the reaper is a fake process
+        import io
         import threading
         import types
 
-        class Pipe:
-            def __init__(self):
-                self.closed = False
-
-            def fileno(self):  # close_owned takes it before the close, which here never fails: no real descriptor
-                return -1
-
-            def close(self):
-                self.closed = True
-
-        made = []
+        made, ends = [], []  # ENDS: each fake reaper's stdout's and stderr's two ends, the test's, closed by it
 
         def fake(refuse=False, keep_writer=False):
             class Stuck:  # past the runner's deadline: SIGKILL does not end it, or is refused
                 def __init__(self, argv, **kwargs):
-                    self.args, self.returncode, self.stdout, self.stderr = argv, None, Pipe(), Pipe()
-                    self.waits, self.writer = [], None
+                    self.args, self.returncode, self.waits, self.writer = argv, None, [], None
+                    # its stdout and stderr: pipes of the test's (ENDS, from the moment they exist), their write ends
+                    # held as a running process holds them, "partial" its output so far; read by b3_reap's own reads
+                    # (read_pipes: GPT's seventy-eighth review, F2), and closed by close_pipes through file objects that
+                    # leave the descriptors to the test (closefd=False)
+                    ends.extend(os.pipe())
+                    ends.extend(os.pipe())
+                    os.write(ends[-3], b"partial")
+                    self.stdout = io.FileIO(ends[-4], "rb", closefd=False)
+                    self.stderr = io.FileIO(ends[-2], "rb", closefd=False)
                     if keep_writer:  # a writer of the report pipe not seen to end, which sent its first record: a
                         # child of the test's holding the pipe's write end (pass_fds), until the test ends it, not a
                         # duplicate in this process (GPT's seventy-seventh review, F5: os.dup, F_DUPFD_CLOEXEC, was
@@ -6341,9 +6428,6 @@ class GroupIdReuse(unittest.TestCase):
                         self.writer = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                                        stdin=subprocess.PIPE, pass_fds=(int(argv[4]),))
                     made.append(self)
-
-                def communicate(self, timeout=None):
-                    raise subprocess.TimeoutExpired(self.args, timeout, output=b"partial", stderr=b"")
 
                 def poll(self):
                     return None
@@ -6372,13 +6456,15 @@ class GroupIdReuse(unittest.TestCase):
             before, done = fds(), []
             popen = fake(refuse, keep_writer)
             worker = threading.Thread(target=lambda done=done, popen=popen: done.append(
-                self.b3_reap(["case"], limit=0.01, popen=popen, after_kill=0.2)), daemon=True)
+                self.b3_reap(["case"], limit=0.01, popen=popen, after_kill=0.2, margin=0.0)), daemon=True)
             worker.start()
             try:
                 worker.join(10)
                 in_time, stuck = bool(done), made[0]
-            finally:  # the writer ends only now (end_child): b3_reap returned without waiting for it
+            finally:  # the writer ends only now (end_child): b3_reap returned without waiting for it; then the fake
+                # reaper's pipes, the test's own (close_all)
                 ended = [problem for each in made if each.writer is not None for problem in end_child(each.writer)[1]]
+                ended += close_all(ends)
             worker.join(10)
             self.assertEqual(ended, [], "the test's writer of the report pipe was not ended as it must be")
             self.assertTrue(in_time, f"b3_reap took over 10 s (a wait without a bound): {refuse, keep_writer}")
@@ -6393,7 +6479,7 @@ class GroupIdReuse(unittest.TestCase):
             self.assertEqual(fds(), before, "a descriptor of the runner's left open")
             decided, why = self.b3_verdict(passing, None, reaper)
             self.assertEqual(decided, "fail", why)
-            self.assertIn("B3's teardown is unresolved: B3's reaper did not end within 30.01 s", why)
+            self.assertIn("B3's teardown is unresolved: B3's reaper did not end within 0.01 s", why)
         # an unavailable prerequisite with a reaper not seen to end is no skip
         self.assertEqual(self.b3_verdict({}, None, {"unavailable": "x", "unresolved": "y"}),
                          ("fail", "B3's teardown is unresolved: y (B3 would have skipped: x)"))
@@ -7362,10 +7448,11 @@ class GroupIdReuse(unittest.TestCase):
                                      (err, name, strict))
 
     def b3_reap(self, case: list, limit: float = 120.0, env: dict | None = None, source: str = B3_REAPER,
-                popen=subprocess.Popen, after_kill: float = 10.0) -> tuple[dict, str]:
+                popen=subprocess.Popen, after_kill: float = 10.0, margin: float = 30.0) -> tuple[dict, str]:
         """CASE run under B3's reaper (SOURCE and POPEN: B3_REAPER and subprocess.Popen, but in its tests): (the
         reaper's report, the case's output as text). The reaper bounds the case at LIMIT seconds and its own teardown
-        at 10 s; this runner bounds the reaper, its own direct child, at LIMIT + 30 s, and then its SIGKILL at
+        at 10 s; this runner bounds the reaper, its own direct child, at LIMIT + MARGIN s (30; less for a test's fake
+        reaper, which reads as one that never ends), and then its SIGKILL at
         AFTER_KILL s: no wait here is unbounded. A refused SIGKILL, or a reaper not seen to end after it, leaves B3's
         teardown unresolved (GPT's fiftieth review, F2: the wait after the kill had no bound, and a refused kill left
         the timeout's branch). The report pipe is read without waiting for its writer (b3_drain), and every descriptor
@@ -7380,7 +7467,7 @@ class GroupIdReuse(unittest.TestCase):
             finally:
                 unclosed += close_all([report_w])
             out, err, hung, held, unended = end_bounded(
-                reaper, limit + 30, after_kill, "B3's reaper",
+                reaper, limit + margin, after_kill, "B3's reaper",
                 "case()'s pipes were still held once B3's reaper ended: something the case left runs on")
             raw = self.b3_drain(report_r)
             text = lambda data: data.decode(errors="replace") if isinstance(data, bytes) else (data or "")
@@ -9073,15 +9160,18 @@ class GroupIdReuse(unittest.TestCase):
                                      (1, 0, 0) if expected == "fail" else (0, 0, 1), namespace_row)
                     self.assertIn("in a PID namespace of its own", namespace_row[0][0], namespace_row)
 
-    @unittest.skipIf(WINDOWS, "communicate reads its pipes in threads of its own on Windows")
+    @unittest.skipIf(WINDOWS, "the stand-in's pipe is polled as it is elsewhere than on Windows")
     def test_run_bounded_names_a_pipe_whose_close_was_refused(self):
         """GPT's seventy-seventh review, F2: close_pipes ignored every close's error, so run_bounded's caller never saw
-        a pipe left open. Here run_bounded's child, past its timeout, has its stdout's close refused before close(2)
-        runs (a file object that then forgets its descriptor, as FileIO does), on a pipe of the test's own: run_bounded
-        must fail naming that refusal, with the descriptor closed by close_all's retry, nothing kept for the run's
-        teardown, and the child killed and reaped."""
+        a pipe left open. Here run_bounded's child has its stdout's close refused before close(2) runs (a file object
+        that then forgets its descriptor, as FileIO does), on a pipe of the test's own: run_bounded must fail naming
+        that refusal, with the descriptor closed by close_all's retry, nothing kept for the run's teardown, and the
+        child ended and reaped. Two rows: the child past its timeout, the pipe's write end held; and (GPT's
+        seventy-eighth review, F2) a child that ends at once, its output ("ran") then its end of file read: there,
+        Popen.communicate closed the pipe itself at its end, and its refused close left the descriptor open, out of
+        close_pipes's reach; run_bounded now reads it itself (read_pipes), and close_pipes closes it."""
         from unittest import mock
-        real_popen, children, ours = subprocess.Popen, [], []
+        real_popen, children = subprocess.Popen, []
 
         class Refusing:  # the child's stdout as run_bounded reads it: a pipe of the test's, whose close is refused
             def __init__(self, fd: int) -> None:
@@ -9093,33 +9183,49 @@ class GroupIdReuse(unittest.TestCase):
             def close(self) -> None:
                 self.closed = True
                 raise PermissionError(errno.EPERM, "Operation not permitted (a stand-in)")
+        for row, argv, timeout, said, status in (
+                ("past its timeout, its pipe's write end held", [sys.executable, "-c", "import time; time.sleep(30)"],
+                 1.0, "did not end within 1.0 s (killed)", -int(signal.SIGKILL)),
+                ("it ends at once, its output read to its end", [sys.executable, "-c", "pass"], 10.0, None, 0)):
+            with self.subTest(row=row):
+                children.clear()
+                ours: list[int] = []  # the test's pipe's ends, each until it is shown closed
+                refused: list[int] = []  # the descriptor its stand-in stdout has
 
-        def popen(*args, **kwargs):
-            proc = real_popen(*args, **kwargs)
-            children.append(proc)
-            self.assertEqual(close_all([proc.stdout]), [])  # its own stdout pipe, never read: it writes nothing
-            r, w = os.pipe()
-            ours.extend((r, w))  # the write end held: no end of file before the timeout
-            proc.stdout = Refusing(r)
-            return proc
-        before = list(UNCLOSED)
-        try:
-            with mock.patch.object(subprocess, "Popen", popen), self.assertRaises(AssertionError) as said:
-                run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1.0, after_kill=10.0)
-            try:
-                os.fstat(ours[0])
-                closed = False
-            except OSError as e:
-                closed = e.errno == errno.EBADF
-            text = str(said.exception)
-            self.assertIn("did not end within 1.0 s (killed)", text)
-            self.assertIn(f"'s pipe: descriptor {ours[0]}'s close was refused (PermissionError(1, ", text)
-            self.assertEqual((closed, UNCLOSED, [c.returncode for c in children]),
-                             (True, before, [-int(signal.SIGKILL)]), text)
-        finally:  # each step on its own: the test's child ended (end_child), the write end closed
-            ended = [problem for child in children for problem in end_child(child)[1]]
-            ended += close_all(ours[1:])
-        self.assertEqual(ended, [], "the test's child or pipe was not ended as it must be")
+                def popen(*args, ours=ours, refused=refused, said=said, **kwargs):
+                    proc = real_popen(*args, **kwargs)
+                    children.append(proc)
+                    self.assertEqual(close_all([proc.stdout]), [])  # its own stdout pipe, never read: it writes nothing
+                    ours.extend(os.pipe())  # in the test's record from the moment they exist
+                    if said is None:  # its output, then its end of file: the write end closed
+                        os.write(ours[1], b"ran\n")
+                        self.assertEqual(close_all([ours.pop()]), [])
+                    refused.append(ours[0])
+                    proc.stdout = Refusing(ours[0])
+                    return proc
+                before = list(UNCLOSED)
+                try:
+                    with mock.patch.object(subprocess, "Popen", popen), self.assertRaises(AssertionError) as raised:
+                        run_bounded(argv, timeout=timeout, after_kill=10.0)
+                    try:
+                        os.fstat(refused[0])
+                        closed = False
+                    except OSError as e:
+                        closed = e.errno == errno.EBADF
+                    if closed:
+                        ours.remove(refused[0])
+                    text = str(raised.exception)
+                    if said:
+                        self.assertIn(said, text)
+                    else:  # nothing but the refused close: it ended, its output read
+                        self.assertEqual(text.count("; "), 0, text)
+                    self.assertIn(f"'s pipe: descriptor {refused[0]}'s close was refused (PermissionError(1, ", text)
+                    self.assertEqual((closed, UNCLOSED, [c.returncode for c in children]), (True, before, [status]),
+                                     text)
+                finally:  # each step on its own: the test's child ended (end_child), what is left of its pipe closed
+                    ended = [problem for child in children for problem in end_child(child)[1]]
+                    ended += close_all(ours)
+                self.assertEqual(ended, [], "the test's child or pipe was not ended as it must be")
 
     @unittest.skipUnless(LINUX, "this test's stand-ins for a held pipe and a refused wait are tried on Linux")
     def test_run_bounded_ends_within_its_bounds_whatever_its_child_does(self):
@@ -9131,10 +9237,10 @@ class GroupIdReuse(unittest.TestCase):
         a child that ends at once (its CompletedProcess, its output decoded; CalledProcessError where checked and it
         ended with 3); a child past its timeout, which its kill ends (named, and killed); a child its kill does not end
         (Popen.kill stood in for, doing nothing, for an uninterruptible process), named as not seen to end; a child
-        that ends at once, its pipes held past the deadline (named); and that child under Windows' communicate
-        (Popen.communicate stood in for by Lib/subprocess.py's Windows _communicate: a thread per pipe, reading it to
-        its end and then closing it), where a close of a pipe its thread still reads would wait for that end
-        (close_pipes leaves it to the thread, which must close it once the pipe is released). Each row runs in a thread
+        that ends at once, its pipes held past the deadline (named); and that child read in threads, as on Windows
+        (READ_IN_THREADS: a thread of read_pipes's own per pipe, reading it to its end, never closing it), where a
+        close of a pipe its thread still reads could wait for that end (close_pipes leaves it to the thread, named, and
+        end_child closes it once the pipe is released and the thread has ended). Each row runs in a thread
         of its own, joined within those bounds and 5 s more, so a run that never returns fails its row. GPT's
         seventy-fifth review, F2 and F4, and its seventy-sixth, F1 and F4: what held the child's pipes was first its
         own descendant, pinned by a pidfd, then a holder process given them over a socket, each a mechanism a sandbox
@@ -9147,32 +9253,19 @@ class GroupIdReuse(unittest.TestCase):
         run_bounded's teardown at once and left a live child unreaped; it now goes through kill_and_reap. Two rows of a
         still-running child: its first SIGKILL refused once (Popen.kill stood in for), and its first wait after its
         SIGKILL refused once (Popen.wait): each must be ended by run_bounded's SIGKILL and reaped, the refusal named.
-        After each row, each step on its own: the duplicates closed; the row's thread and the Windows reader threads
+        GPT's seventy-eighth review, F1: past its deadline, end_bounded's status check (Popen.poll) raised out of it
+        before kill_and_reap, and left the child running. A row of a still-running child whose status check is refused
+        once (Popen.poll stood in for): it must be killed and reaped by run_bounded, the refusal named. And its F2:
+        end_bounded no longer reads through Popen.communicate (read_pipes); the Windows row reads in read_pipes's own
+        threads (READ_IN_THREADS), on Linux too.
+        After each row, each step on its own: the held write ends closed; the row's thread and the reader threads
         each joined within 10 s; each child of run_bounded's (each Popen recorded) ended (end_child). Then nothing
-        collected, the thread ended, every child reaped, and in the Windows row both reader threads present and ended
+        collected, the thread ended, every child reaped, and in the threads' row both reader threads present and ended
         and both pipes closed."""
         import contextlib
         import threading
         from unittest import mock
         real_popen, children = subprocess.Popen, []
-
-        def windows_communicate(proc, input=None, timeout=None):  # Popen._communicate on Windows (Lib/subprocess.py)
-            def reader(fh, buffer):  # its _readerthread: the pipe read to its end, then closed
-                buffer.append(fh.read())
-                fh.close()
-            if not hasattr(proc, "stdout_thread"):
-                proc.stdout_buff, proc.stderr_buff = [], []
-                proc.stdout_thread = threading.Thread(target=reader, args=(proc.stdout, proc.stdout_buff), daemon=True)
-                proc.stderr_thread = threading.Thread(target=reader, args=(proc.stderr, proc.stderr_buff), daemon=True)
-                proc.stdout_thread.start()
-                proc.stderr_thread.start()
-            deadline = time.monotonic() + timeout
-            for thread in (proc.stdout_thread, proc.stderr_thread):  # joined within the timeout, else left reading
-                thread.join(max(0.0, deadline - time.monotonic()))
-                if thread.is_alive():
-                    raise subprocess.TimeoutExpired(proc.args, timeout)
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            return proc.stdout_buff[0], proc.stderr_buff[0]
 
         def recording_popen(*args, **kwargs):
             children.append(real_popen(*args, **kwargs))
@@ -9200,6 +9293,16 @@ class GroupIdReuse(unittest.TestCase):
                 return real_kill(proc)
             return kill
 
+        def refused_poll_once(refused: list):  # Popen.poll stood in for: PermissionError once, then the real poll
+            real_poll = real_popen.poll
+
+            def poll(proc):
+                if not refused:
+                    refused.append(proc.pid)
+                    raise PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+                return real_poll(proc)
+            return poll
+
         def refused_once(refused: list):  # Popen.wait stood in for: PermissionError once, then the real wait
             real_wait = real_popen.wait
 
@@ -9224,8 +9327,10 @@ class GroupIdReuse(unittest.TestCase):
                 ("its first wait after its SIGKILL refused once", [sys.executable, "-c", "import time; time.sleep(30)"],
                  {}, ("AssertionError", "its wait after its SIGKILL failed (PermissionError(1, "), False),
                 ("its wait refused once", ends, {}, ("AssertionError", "'s wait failed (PermissionError(1, "), False),
+                ("its status check refused once", [sys.executable, "-c", "import time; time.sleep(30)"], {},
+                 ("AssertionError", "'s status check failed (PermissionError(1, "), False),
                 ("its pipes held past its deadline", ends, {}, held, True),
-                ("Windows' communicate, its pipes held past its deadline", ends, {}, held, True))
+                ("read in threads (as on Windows), its pipes held past its deadline", ends, {}, held, True))
         for row, argv, kwargs, failure, holding in rows:
             with self.subTest(row=row):
                 children.clear()
@@ -9242,8 +9347,10 @@ class GroupIdReuse(unittest.TestCase):
                             stack.enter_context(mock.patch.object(real_popen, "kill", refused_kill_once(refused)))
                         if row in ("its wait refused once", "its first wait after its SIGKILL refused once"):
                             stack.enter_context(mock.patch.object(real_popen, "wait", refused_once(refused)))
-                        if row.startswith("Windows' communicate"):
-                            stack.enter_context(mock.patch.object(real_popen, "communicate", windows_communicate))
+                        if row == "its status check refused once":
+                            stack.enter_context(mock.patch.object(real_popen, "poll", refused_poll_once(refused)))
+                        if row.startswith("read in threads"):
+                            stack.enter_context(mock.patch.object(sys.modules[__name__], "READ_IN_THREADS", True))
                         if holding:  # held by this test, past the deadline, until this row's finally
                             stack.enter_context(mock.patch.object(real_popen, "_execute_child", holding_pipes(
                                 pipes, lambda args, argv=argv: list(args) == argv)))
@@ -9263,7 +9370,7 @@ class GroupIdReuse(unittest.TestCase):
                     else:
                         self.assertEqual(type(answer).__name__, failure[0], repr(answer))
                         self.assertIn(failure[1], str(answer))
-                finally:  # each step on its own (GPT's seventy-sixth review, F1): the held duplicates closed; the
+                finally:  # each step on its own (GPT's seventy-sixth review, F1): the held write ends closed; the
                     # row's thread and the reader threads each joined within a bound; each child of run_bounded's, this
                     # test's own, ended (end_child)
                     problems += release_pipes(pipes)
@@ -9277,12 +9384,13 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(problems, [], "this row's processes and pipes were not all ended as they must be")
                 self.assertFalse(worker.is_alive(), "run_bounded had not returned 10 s after its child's pipes' release")
                 self.assertTrue(children and all(c.returncode is not None for c in children), children)
-                if row.startswith("Windows' communicate"):  # both readers there, ended, each pipe closed at its end
+                if row.startswith("read in threads"):  # both readers there, ended, each pipe closed after its end
                     self.assertEqual([(name, thread is not None and not thread.is_alive()) for _, name, thread in readers],
                                      [("stdout_thread", True), ("stderr_thread", True)], readers)
                     self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
                 if row in ("past its timeout", "its first SIGKILL refused once",
-                           "its first wait after its SIGKILL refused once"):  # killed and reaped by run_bounded itself
+                           "its first wait after its SIGKILL refused once",
+                           "its status check refused once"):  # killed and reaped by run_bounded itself
                     self.assertEqual(left_by_it, [-int(signal.SIGKILL)], "run_bounded left its child unreaped")
                 if row == "its kill does nothing":  # its kill stood in for: ended by this row's own cleanup
                     self.assertEqual(children[0].returncode, -int(signal.SIGKILL))
