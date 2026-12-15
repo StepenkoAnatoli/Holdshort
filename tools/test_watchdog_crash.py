@@ -3893,24 +3893,137 @@ time.sleep(60)
 # seconds. Its parent is signalled only through a pidfd pinned while it is shown to be the reaper that started this
 # case: getppid() the same after the open, its command line B3's launch of this very case (`python -I -c SOURCE REPORT
 # LIMIT <this case's own command line>`), and the pidfd not yet readable after that read (it still runs, so the line
-# read was its own). Otherwise it signals nothing and ends with why (the class audit of GPT's seventy-second review,
-# F1: it signalled getppid() by number, the reaper's adopter where the reaper had ended before)
-B3_SIGNALLING_CASE = ("import os, select, signal, subprocess, sys, time\n"
+# read was its own). Otherwise it signals nothing (the class audit of GPT's seventy-second review, F1: it signalled
+# getppid() by number, the reaper's adopter where the reaper had ended before). It says what it did, a JSON line
+# {"case": its pid, "result": ...} for each step, so that no way out is silent (GPT's seventy-third review, F5: it
+# ended before checking its parent, on a refused or failed open or anything raised, and the test took that for a
+# rejection): "none: no signal asked"; "rejected: <why>", once its parent is pinned and shown not to be its reaper,
+# then it ends with 0; "sending" (with the signal) before the send, and "signalled" after it; "refused: <why>" where
+# its Python lacks a pidfd call, or the open or the send is refused with EPERM or ENOSYS (PIDFD_REFUSALS: an ordinary
+# sandbox's refusal), then it ends with 0; "error: <what>" for anything else, then it ends with 1
+B3_SIGNALLING_CASE = ("import errno, json, os, select, signal, subprocess, sys, time\n"
+                      "def say(result, **more):\n"
+                      "    print(json.dumps(dict(more, case=os.getpid(), result=result)), flush=True)\n"
                       "p = subprocess.Popen(['sleep', '20'], start_new_session=True)\n"
                       "print(p.pid, flush=True)\n"
-                      "if int(sys.argv[1]):\n"
-                      "    parent = os.getppid()\n"
-                      "    fd = os.pidfd_open(parent)\n"
-                      "    def line(path):\n"
-                      "        with open(path, 'rb') as f:\n"
-                      "            return f.read().split(b'\\0')[:-1]\n"
-                      "    own, theirs = line('/proc/self/cmdline'), line(f'/proc/{parent}/cmdline')\n"
-                      "    if (os.getppid() != parent or len(theirs) != len(own) + 6 or theirs[1:3] != [b'-I', b'-c']\n"
-                      "            or theirs[6:] != own or select.select([fd], [], [], 0)[0]):\n"
-                      "        sys.exit(f'its parent ({parent}) is not shown to be the reaper that started it')\n"
-                      "    signal.pidfd_send_signal(fd, int(sys.argv[1]))\n"
-                      "    os.close(fd)\n"
+                      "number = int(sys.argv[1])\n"
+                      "def refused(e, what):\n"
+                      "    if e.errno not in (errno.EPERM, errno.ENOSYS):\n"
+                      "        raise e\n"
+                      "    say(f'refused: {what} ({errno.errorcode[e.errno]})')\n"
+                      "    sys.exit(0)\n"
+                      "try:\n"
+                      "    if not number:\n"
+                      "        say('none: no signal asked')\n"
+                      "    elif not (hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal')):\n"
+                      "        say('refused: this Python lacks a pidfd call')\n"
+                      "        sys.exit(0)\n"
+                      "    else:\n"
+                      "        parent = os.getppid()\n"
+                      "        try:\n"
+                      "            fd = os.pidfd_open(parent)\n"
+                      "        except OSError as e:\n"
+                      "            refused(e, 'os.pidfd_open of its parent')\n"
+                      "        def line(path):\n"
+                      "            with open(path, 'rb') as f:\n"
+                      "                return f.read().split(b'\\0')[:-1]\n"
+                      "        own, theirs = line('/proc/self/cmdline'), line(f'/proc/{parent}/cmdline')\n"
+                      "        if (os.getppid() != parent or len(theirs) != len(own) + 6 or theirs[1:3] != [b'-I', b'-c']\n"
+                      "                or theirs[6:] != own or select.select([fd], [], [], 0)[0]):\n"
+                      "            say(f'rejected: its parent ({parent}) is not shown to be the reaper that started it')\n"
+                      "            sys.exit(0)\n"
+                      "        say('sending', signal=number)\n"
+                      "        try:\n"
+                      "            signal.pidfd_send_signal(fd, number)\n"
+                      "        except OSError as e:\n"
+                      "            refused(e, 'signal.pidfd_send_signal to its parent')\n"
+                      "        os.close(fd)\n"
+                      "        say('signalled')\n"
+                      "except Exception as e:\n"
+                      "    say(f'error: {e!r}')\n"
+                      "    sys.exit(1)\n"
                       "time.sleep(int(sys.argv[2]))\n")
+
+
+# The keeper-killer test's recorder, run in its command's own process before the command (KEEPER_KILLER, or B3's
+# stand-in case): its row (ROW, replaced) says what it stands in for. Every os.kill and os.killpg, and every
+# pidfd_send_signal with the pid its pidfd names (/proc/self/fdinfo), is written to SIGNAL_LOG; a pidfd send to anything
+# but the command's own children is recorded and not sent (or refused, EPERM, in the send-refused row), and os.kill
+# reaches only its own unreaped children. A row "... gone before its first sample" holds the command until the parent
+# that started it (HELD_PARENT) has ended and it is adopted, and says so ("adopted": its new parent, its own pid). The
+# B3 case's rows "...; its open refused (EPERM)", "...; its open answers EBADF" and "...; it raises once adopted" stand
+# in for a refusal and two defects (GPT's seventy-third review, F5)
+SIGNAL_RECORDER = r"""
+import atexit, errno, json, os, signal, subprocess, sys, time
+_row, _log = ROW, os.environ['SIGNAL_LOG']
+_parent, _children, _popens = os.getppid(), set(), []
+if 'gone before its first sample' in _row:  # held until the parent that started it (HELD_PARENT) has ended
+    _held, _until = int(os.environ['HELD_PARENT']), time.monotonic() + 30  # and it is adopted
+    while os.getppid() == _held and time.monotonic() < _until:
+        time.sleep(0.005)
+    if os.getppid() == _held:
+        sys.exit('its parent did not end within 30 s')
+    _parent = os.getppid()
+    with open(_log, 'a') as out:  # that it got here, adopted: a run that ended before records nothing, and fails
+        out.write(json.dumps({'call': 'adopted', 'pid': _parent, 'self': os.getpid(), 'sig': None,
+                              'own_child': True}) + '\n')
+    if _row.endswith('it raises once adopted'):  # a stand-in for a defect: the case ends before its check
+        raise RuntimeError('a stand-in defect, once adopted')
+def _note(**entry):
+    with open(_log, 'a') as out:
+        out.write(json.dumps(entry) + '\n')
+_init = subprocess.Popen.__init__
+def _popen_init(self, *args, **kwargs):
+    _init(self, *args, **kwargs)
+    _children.add(self.pid)
+    _popens.append(self)
+subprocess.Popen.__init__ = _popen_init
+_kill = os.kill
+def _os_kill(pid, sig):
+    _note(call='kill', pid=pid, sig=int(sig), own_child=pid in _children)
+    if pid in _children:
+        _kill(pid, sig)
+def _os_killpg(pgid, sig):
+    _note(call='killpg', pid=pgid, sig=int(sig), own_child=False)
+os.kill, os.killpg = _os_kill, _os_killpg
+def _target(fd):
+    with open(f'/proc/self/fdinfo/{fd}') as f:
+        return next(int(line.split()[1]) for line in f if line.startswith('Pid:'))
+_send = signal.pidfd_send_signal
+def _pidfd_send_signal(fd, sig, *args, **kwargs):
+    pid = _target(fd)
+    _note(call='pidfd_send_signal', pid=pid, sig=int(sig), own_child=pid in _children)
+    if pid in _children:
+        return _send(fd, sig, *args, **kwargs)
+    if _row == 'send refused':
+        raise PermissionError(errno.EPERM, 'refused (a stand-in)')
+signal.pidfd_send_signal = _pidfd_send_signal
+if _row == 'open refused' or _row.endswith('its open refused (EPERM)'):
+    def _refused_open(pid, flags=0):
+        raise PermissionError(errno.EPERM, 'refused (a stand-in)')
+    os.pidfd_open = _refused_open
+if _row.endswith('its open answers EBADF'):  # a stand-in for a defect: neither a refusal nor a pidfd
+    def _ebadf_open(pid, flags=0):
+        raise OSError(errno.EBADF, os.strerror(errno.EBADF) + ' (a stand-in)')
+    os.pidfd_open = _ebadf_open
+if _row == 'no pidfd_open':
+    del os.pidfd_open
+_ppids = {'parent lost before the pin': [_parent], 'parent lost during the wait': [_parent, _parent]}.get(_row)
+if _ppids is not None:
+    os.getppid = lambda: _ppids.pop(0) if _ppids else 1
+def _end_children():
+    for p in _popens:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+atexit.register(_end_children)  # its own children, however it ends
+def _end(*_):  # its own children ended, then it ends
+    _end_children()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, _end)
+_sleep = time.sleep
+time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
+"""
 
 
 # Why KEEPER_KILLER's record of its kill (command-kill) is an unmet prerequisite, or None (killer_refused)
@@ -4684,6 +4797,8 @@ class Constants(unittest.TestCase):
 
 @unittest.skipIf(WINDOWS, "process groups are POSIX")
 class GroupIdReuse(unittest.TestCase):
+    b3_signalling_case = B3_SIGNALLING_CASE  # B3's teardown test's stand-in case; another in this file's test of it
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="wd-reuse-"))
         (self.dir / "tree.py").write_text(TREE, encoding="utf-8")
@@ -6002,7 +6117,7 @@ class GroupIdReuse(unittest.TestCase):
         # descriptor closed): the stand-in case signals its parent, the reaper, itself (B3_SIGNALLING_CASE), so that no
         # read waits for it to be ready; and one that never signals, held past the reaper's limit, is ended there (GPT's
         # fifty-second review, F2: this test's own readline, wait and close bypassed those bounds)
-        stand_in = B3_SIGNALLING_CASE
+        stand_in = self.b3_signalling_case
 
         def launcher(defaults):  # b3_reap's popen: with DEFAULTS, the reaper gets SIGINT and SIGTERM at their default,
             # unblocked, whatever this runner's launcher left (GPT's fifty-second review, F3: a launcher that ignores
@@ -6036,14 +6151,33 @@ class GroupIdReuse(unittest.TestCase):
                                                   limit=limit, popen=launcher(defaults))
                     self.b3_skip_unavailable(reaper)
                     sleeper = int(output.split()[0])
-                    if error:
-                        self.assertIn(error, reaper.get("error") or "", (inherited, reaper))
-                    else:  # no signal taken: its case ended on its own, or past the reaper's limit, ended there
-                        self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, limit < wait),
-                                         (inherited, reaper))
+                    said = [e["result"] for e in self.b3_case_results(output)]
+                    # what the case left, and the reaper's teardown, shown first, before anything else is read
                     self.assertIn(sleeper, reaper.get("reaped", []), (inherited, reaper))
                     self.assertEqual(reaper.get("no_children"), True, (inherited, reaper))
                     self.assertLess(time.monotonic() - started, limit + 15, (inherited, reaper))
+                    if number and said[:1] and said[0].startswith("refused: "):  # its pidfd call missing or refused
+                        # here (EPERM, ENOSYS): the signal rows' unmet prerequisite, once the case is shown to have
+                        # ended with 0 having said nothing else, and the teardown clean, the reaper raising nothing: a
+                        # skip, or a failure with HOLDSHORT_REQUIRE_SECCOMP=1 (GPT's seventy-third review, F5: the
+                        # rows failed on it)
+                        self.assertEqual((said, reaper.get("case"), reaper.get("error"), reaper.get("unresolved")),
+                                         (said[:1], 0, None, None), output)
+                        self.pidfds_unusable(f"B3's stand-in case could not signal its reaper through a pidfd here: "
+                                             f"{said[0]}")
+                    if not number:  # no signal asked: the case, past the reaper's limit, ended there
+                        self.assertEqual(said, ["none: no signal asked"], output)
+                        self.assertEqual((reaper.get("error"), reaper.get("stalled")), (None, limit < wait),
+                                         (inherited, reaper))
+                    elif error:  # sent, and taken by the reaper: the error it raised there
+                        self.assertEqual(said[:1], ["sending"], output)
+                        self.assertIn(error, reaper.get("error") or "", (inherited, reaper))
+                    else:  # the control, a reaper that keeps the signal ignored: its case must have sent it, said so,
+                        # and ended on its own with 0, the reaper raising nothing (GPT's seventy-third review, F5: a
+                        # case that sent nothing, or ended otherwise, passed)
+                        self.assertEqual(said, ["sending", "signalled"], output)
+                        self.assertEqual((reaper.get("case"), reaper.get("error"), reaper.get("stalled"),
+                                          reaper.get("unresolved")), (0, None, False, None), (inherited, reaper))
             finally:
                 for number, handler in saved.items():
                     signal.signal(number, handler)
@@ -6909,6 +7043,52 @@ class GroupIdReuse(unittest.TestCase):
         self.assertEqual((report.get("unresolved"), report.get("unstarted"), report.get("no_children")),
                          (None, None, True), f"the stand-in adopter's run is not shown clean: {report} {output}")
         return report, output
+
+    @staticmethod
+    def b3_case_results(output: str) -> list[dict]:
+        """What B3's stand-in case (B3_SIGNALLING_CASE) said, in order: each JSON line of OUTPUT with a "result"."""
+        said = []
+        for line in output.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and "result" in entry:
+                said.append(entry)
+        return said
+
+    def b3_case_adopted(self, variant: str = "", prefix: tuple[str, ...] = ()) -> None:
+        """B3's teardown test's stand-in case (B3_SIGNALLING_CASE), its reaper (a stand-in started as B3's is: `python
+        -I -c SOURCE REPORT LIMIT CASE...`) gone at once, under the stand-in adopter (stand_in_adopter, under PREFIX),
+        the recorder (SIGNAL_RECORDER) holding it until it is adopted. It must signal nothing, by number or through a
+        pidfd, say that it pinned its parent and rejected it, and end with 0 (the class audit of GPT's seventy-second
+        review, F1; its seventy-third, F5: the row passed on no signal alone, so a case that ended before its check,
+        its open refused or failed, or anything raised, passed too). Where its open is refused with EPERM or ENOSYS, as
+        a sandbox may refuse it, that is this row's unmet prerequisite (pidfds_unusable: a skip, or a failure with
+        HOLDSHORT_REQUIRE_SECCOMP=1), once its end (0) and the adopter's clean teardown are shown; any other answer
+        fails. VARIANT, added to the row's name, is what this file's test of this row has the recorder stand in for."""
+        row = "B3's case, its reaper gone before its first sample" + variant
+        d = Path(tempfile.mkdtemp(prefix="b3-case-adopted-", dir=self.dir))
+        reaper = ("import os, subprocess, sys\n"
+                  "subprocess.Popen(sys.argv[3:], env=dict(os.environ, HELD_PARENT=str(os.getpid())))\n"
+                  "os._exit(0)\n")
+        case = [sys.executable, "-c", SIGNAL_RECORDER.replace("ROW", repr(row)) + B3_SIGNALLING_CASE,
+                str(int(signal.SIGINT)), "0"]
+        # its wait 10 s: the case's sleeper (20 s), adopted once the case has ended, is ended then
+        adopter, output = self.stand_in_adopter([sys.executable, "-I", "-c", reaper, "0", "30", *case], prefix,
+                                                dict(os.environ, SIGNAL_LOG=str(d / "signals.jsonl")), limit=10.0)
+        signals = [json.loads(line) for line in (d / "signals.jsonl").read_text().splitlines()] \
+            if (d / "signals.jsonl").exists() else []
+        adopted = [e for e in signals if e["call"] == "adopted"]
+        self.assertEqual([e["pid"] for e in adopted], [adopter["self"]], f"B3's case did not run, adopted: {signals}")
+        self.assertEqual([e for e in signals if not e["own_child"]], [],
+                         f"B3's case signalled its reaper's adopter: {signals}")
+        said = [e["result"] for e in self.b3_case_results(output) if e.get("case") == adopted[0]["self"]]
+        ended = adopter["statuses"].get(str(adopted[0]["self"]))
+        if len(said) == 1 and said[0].startswith("refused: ") and ended == 0:  # its end and the teardown, shown
+            self.pidfds_unusable(f"B3's stand-in case could not pin its parent here: {said[0]}")
+        rejected = f"rejected: its parent ({adopter['self']}) is not shown to be the reaper that started it"
+        self.assertEqual((said, ended), ([rejected], 0), output)
 
     @staticmethod
     def b3_last_report(stdout) -> dict:
@@ -8334,71 +8514,7 @@ class GroupIdReuse(unittest.TestCase):
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call the command's pin needs")
         own_pid_view()  # the command identifies its keeper by its pid in /proc
-        recorder = r"""
-import atexit, errno, json, os, signal, subprocess, sys, time
-_row, _log = ROW, os.environ['SIGNAL_LOG']
-_parent, _children, _popens = os.getppid(), set(), []
-if _row.endswith('gone before its first sample'):  # held until the parent that started it (HELD_PARENT) has ended
-    _held, _until = int(os.environ['HELD_PARENT']), time.monotonic() + 30  # and it is adopted
-    while os.getppid() == _held and time.monotonic() < _until:
-        time.sleep(0.005)
-    if os.getppid() == _held:
-        sys.exit('its parent did not end within 30 s')
-    _parent = os.getppid()
-    with open(_log, 'a') as out:  # that it got here, adopted: a run that ended before records nothing, and fails
-        out.write(json.dumps({'call': 'adopted', 'pid': _parent, 'self': os.getpid(), 'sig': None,
-                              'own_child': True}) + '\n')
-def _note(**entry):
-    with open(_log, 'a') as out:
-        out.write(json.dumps(entry) + '\n')
-_init = subprocess.Popen.__init__
-def _popen_init(self, *args, **kwargs):
-    _init(self, *args, **kwargs)
-    _children.add(self.pid)
-    _popens.append(self)
-subprocess.Popen.__init__ = _popen_init
-_kill = os.kill
-def _os_kill(pid, sig):
-    _note(call='kill', pid=pid, sig=int(sig), own_child=pid in _children)
-    if pid in _children:
-        _kill(pid, sig)
-def _os_killpg(pgid, sig):
-    _note(call='killpg', pid=pgid, sig=int(sig), own_child=False)
-os.kill, os.killpg = _os_kill, _os_killpg
-def _target(fd):
-    with open(f'/proc/self/fdinfo/{fd}') as f:
-        return next(int(line.split()[1]) for line in f if line.startswith('Pid:'))
-_send = signal.pidfd_send_signal
-def _pidfd_send_signal(fd, sig, *args, **kwargs):
-    pid = _target(fd)
-    _note(call='pidfd_send_signal', pid=pid, sig=int(sig), own_child=pid in _children)
-    if pid in _children:
-        return _send(fd, sig, *args, **kwargs)
-    if _row == 'send refused':
-        raise PermissionError(errno.EPERM, 'refused (a stand-in)')
-signal.pidfd_send_signal = _pidfd_send_signal
-if _row == 'open refused':
-    def _refused_open(pid, flags=0):
-        raise PermissionError(errno.EPERM, 'refused (a stand-in)')
-    os.pidfd_open = _refused_open
-if _row == 'no pidfd_open':
-    del os.pidfd_open
-_ppids = {'parent lost before the pin': [_parent], 'parent lost during the wait': [_parent, _parent]}.get(_row)
-if _ppids is not None:
-    os.getppid = lambda: _ppids.pop(0) if _ppids else 1
-def _end_children():
-    for p in _popens:
-        if p.poll() is None:
-            p.kill()
-            p.wait()
-atexit.register(_end_children)  # its own children, however it ends
-def _end(*_):  # its own children ended, then it ends
-    _end_children()
-    sys.exit(0)
-signal.signal(signal.SIGTERM, _end)
-_sleep = time.sleep
-time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
-"""
+        recorder = SIGNAL_RECORDER
         # the stand-in keeper, named as production's: it starts the command (what follows "--"), writes the
         # supervisor's mark of its pid (by rename, as ACK_REPORT does) unless told not, and, told to leave, exits at
         # once; else on SIGTERM it ends its own unreaped child (SIGTERM, which the command answers by ending its own
@@ -8488,23 +8604,8 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
         # signalled getppid(), its reaper, by number. Here its reaper (a stand-in started as B3's is: `python -I -c
         # SOURCE REPORT LIMIT CASE...`) starts it and exits at once, under this test's stand-in subreaper: the case,
         # held by the recorder until it is adopted, must signal nothing, by number or through a pidfd
-        row = "B3's case, its reaper gone before its first sample"
-        with self.subTest(row=row):
-            d = self.dir / "b3-case-adopted"
-            d.mkdir()
-            reaper = ("import os, subprocess, sys\n"
-                      "subprocess.Popen(sys.argv[3:], env=dict(os.environ, HELD_PARENT=str(os.getpid())))\n"
-                      "os._exit(0)\n")
-            case = [sys.executable, "-c", recorder.replace("ROW", repr(row)) + B3_SIGNALLING_CASE,
-                    str(int(signal.SIGINT)), "0"]
-            adopter, _ = self.stand_in_adopter([sys.executable, "-I", "-c", reaper, "0", "30", *case], prefix,
-                                               dict(os.environ, SIGNAL_LOG=str(d / "signals.jsonl")))
-            signals = [json.loads(line) for line in (d / "signals.jsonl").read_text().splitlines()] \
-                if (d / "signals.jsonl").exists() else []
-            self.assertEqual([e["pid"] for e in signals if e["call"] == "adopted"], [adopter["self"]],
-                             f"B3's case did not run, adopted: {signals}")
-            self.assertEqual([e for e in signals if not e["own_child"]], [],
-                             f"B3's case signalled its reaper's adopter: {signals}")
+        with self.subTest(row="B3's case, its reaper gone before its first sample"):
+            self.b3_case_adopted(prefix=prefix)
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_the_stand_in_adopter_ends_what_it_is_given_late_within_its_bounds(self):
@@ -8531,6 +8632,60 @@ time.sleep = lambda seconds: _end() if seconds >= 60 else _sleep(seconds)
         self.assertEqual({n: adopter["statuses"].get(pid) for n, pid in levels.items()},
                          {n: -int(signal.SIGKILL) for n in levels}, adopter)
         self.assertLess(took, 2.0 + 10 + 15, adopter)
+
+    @unittest.skipUnless(LINUX, "pidfds and the subreaper are Linux")
+    def test_b3s_stand_in_case_passes_only_on_what_it_says_it_did(self):
+        """GPT's seventy-third review, F5: B3's stand-in case (B3_SIGNALLING_CASE) ended silently on every way out but
+        a send, so its adopted row (the keeper-killer test's) passed on no signal seen, whatever ended it: its open
+        refused (EPERM), failed (EBADF), or anything raised once adopted, in strict mode too; and B3's teardown test,
+        which it made depend on pidfds, failed where they are refused, while its control row passed on a case that sent
+        nothing or ended otherwise. The case now says what it did, and each test reads that, with the case's end and
+        the teardown, before any skip. Here each is run as this file runs it, its outcome read: B3's case adopted
+        (b3_case_adopted, its recorder standing in) as it is must pass; its open refused, skip (fail with
+        HOLDSHORT_REQUIRE_SECCOMP=1); its open answering EBADF, or raising once adopted, fail. B3's teardown test with
+        its stand-in case's open refused (EPERM, a prelude in the case) must skip (fail with the flag); answering EBADF,
+        fail; and, in its control row alone, a case that sends nothing, or ends with 3 after its send, fail."""
+        from unittest import mock
+        if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            self.pidfds_unusable("this Python lacks a pidfd call B3's stand-in case needs")
+        own_pid_view()  # the case identifies its parent by its pid in /proc
+        prefix = self.stand_in_prefix()
+        open_answers = ("import errno, os\n"
+                        "def _open(pid, flags=0):\n"
+                        "    raise OSError(errno.ERRNO, os.strerror(errno.ERRNO) + ' (a stand-in)')\n"
+                        "os.pidfd_open = _open\n")
+        control_only = "import sys\nif sys.argv[2:] == ['3']:  # the control row's case: it waits 3 s\n    ACT\n"
+        rows = [("adopted", "", "pass"), ("adopted", "; its open refused (EPERM)", "skip"),
+                ("adopted", "; its open answers EBADF", "fail"), ("adopted", "; it raises once adopted", "fail"),
+                ("teardown", open_answers.replace("ERRNO", "EPERM"), "skip"),
+                ("teardown", open_answers.replace("ERRNO", "EBADF"), "fail"),
+                ("teardown", control_only.replace("ACT", "sys.argv[1] = '0'  # it sends nothing"), "fail"),
+                ("teardown", control_only.replace("ACT", "import time\n    time.sleep = lambda seconds: sys.exit(3)"),
+                 "fail")]
+        for test, given, outcome in rows:
+            for strict in ((False, True) if outcome == "skip" else (False,)):
+                with self.subTest(test=test, given=given, strict=strict):
+                    if test == "adopted":
+                        class Run(GroupIdReuse):
+                            def runTest(inner, variant=given):
+                                inner.b3_case_adopted(variant, prefix)
+                        run = Run()
+                    else:
+                        class Run(GroupIdReuse):
+                            b3_signalling_case = given + B3_SIGNALLING_CASE
+                        run = Run("test_b3_reaper_tears_down_whatever_ends_its_wait")
+                    env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_SECCOMP"}
+                    if strict:
+                        env["HOLDSHORT_REQUIRE_SECCOMP"] = "1"
+                    result = unittest.TestResult()
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        run.run(result)
+                    seen = (len(result.failures), len(result.errors), len(result.skipped))
+                    wanted = {"pass": (0, 0, 0), "skip": (1, 0, 0) if strict else (0, 0, 1), "fail": (1, 0, 0)}[outcome]
+                    self.assertEqual(seen, wanted, (result.failures, result.errors, result.skipped))
+                    if outcome == "skip":
+                        self.assertIn("refused: os.pidfd_open of its parent (EPERM)",
+                                      (result.failures or result.skipped)[0][1])
 
     @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
     def test_b4b_fails_where_its_real_open_answers_esrch(self):
