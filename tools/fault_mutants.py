@@ -5565,10 +5565,13 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             if n == 0 and began:  # stopped while installing the hook (a
                 counts.setdefault(test, {}).setdefault("Python child stopped before its code ran", 0)  # kill, or an
                 counts[test]["Python child stopped before its code ran"] += 1  # install failure: it exits 97)
-                if (s.get("proc"), s.get("spawn")) not in exits:  # its end, as the process that started it saw it
+                end = exits.get((s.get("proc"), s.get("spawn")))  # its end, as the process that started it saw it:
+                status = end.get("status") if end else None  # killed by a signal, or its hook not in place
+                if type(status) is not int or not (status < 0 or status == HOOK_FAILED):  # (HOOK_FAILED); any other
                     problems.append(f"AUDIT\t{r.get('case', '-')}\t{place} of {str(r.get('argv'))[:120]}: a Python "
-                                    f"child (pid {s.get('child')}) stopped before its code ran, with no exit status "
-                                    "recorded: no evidence it ended there (GPT on f8771df, F1)")
+                                    f"child (pid {s.get('child')}) that began installing its hook and ended with "
+                                    f"status {status}: no evidence it ran none of its code (killed by a signal, or "
+                                    f"its hook not in place, {HOOK_FAILED}): GPT on f8771df, F1; on ea76fca, F2")
             elif n == 0 and _keeper_launch(r, root, head_shas()):  # the verified keeper alone (F1)
                 counts.setdefault(test, {}).setdefault("repository program started without the hook", 0)
                 counts[test]["repository program started without the hook"] += 1
@@ -5623,7 +5626,8 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
         test = h.get("case", "-").split(" ")[0]  # main code (GPT on dd618a0, F1). An indirect end closes only the
         argv = (x or {}).get("argv") or []  # keeper's judged forwarded command: the child's own argv is the one
         ran = argv if how == "direct" else argv[argv.index("--") + 1:] if "--" in argv else None  # the launch gave
-        ended = ((s.get("proc"), s.get("spawn")) in exits if how == "direct" else  # (GPT on ebcdba2, F1): through
+        direct = exits.get((s.get("proc"), s.get("spawn"))) if s is not None else None  # killed by a signal (F2)
+        ended = ((type((direct or {}).get("status")) is int and direct["status"] < 0) if how == "direct" else
                  (keeper_exit(s) is not None and keeper_exit(s) < 0 and keeper_outcome(s)["pid"] == h.get("pid"))
                  ) if s is not None else False  # the keeper, its
         # report of its child killed, never the keeper's own exit (GPT on ea76fca, F1)
@@ -5698,17 +5702,20 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
     return sorted(set(problems)), counts
 
 
+HOOK_FAILED = 97  # a child's exit status when its hook could not be put in place: none of its own code ran (F2)
 SITECUSTOMIZE = """import os, sys
 if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of tools/fault_mutants.py
-    _fd = os.open(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "audit-%d.jsonl" % os.getpid()),
-                  os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    _proc = os.urandom(8).hex()  # this process's own token: its startup, handshake and main code carry it (F1)
-    _tok = [os.environ.get(k) for k in ("HOLDSHORT_ACT_PROC", "HOLDSHORT_ACT_SPAWN")]
-    _tok = ['"%s"' % v if v and len(v) <= 64 and v.strip("0123456789abcdef") == "" else "null" for v in _tok]
-    os.write(_fd, ('{"event": "starting", "pid": %d, "ppid": %d, "proc": "%s", "parent": %s, "spawn": %s}\\n'
-                   % (os.getpid(), os.getppid(), _proc, *_tok)).encode())  # first, before any import: a child
-    os.close(_fd)  # stopped early is seen to have begun (F1); its own code runs only once this file has returned
-    try:
+    try:  # the whole startup: site would swallow an exception and run the child's code unhooked (GPT on ea76fca, F2)
+        _fd = os.open(os.path.join(os.environ["HOLDSHORT_ACT_TRACE"], "audit-%d.jsonl" % os.getpid()),
+                      os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        _proc = os.urandom(8).hex()  # this process's own token: its startup, handshake and main code carry it (F1)
+        _tok = [os.environ.get(k) for k in ("HOLDSHORT_ACT_PROC", "HOLDSHORT_ACT_SPAWN")]
+        _tok = ['"%s"' % v if v and len(v) <= 64 and v.strip("0123456789abcdef") == "" else "null" for v in _tok]
+        _line = ('{"event": "starting", "pid": %d, "ppid": %d, "proc": "%s", "parent": %s, "spawn": %s}\\n'
+                 % (os.getpid(), os.getppid(), _proc, *_tok)).encode()  # first, before any import: a child
+        if os.write(_fd, _line) != len(_line):  # stopped early is seen to have begun (F1), the whole record
+            raise OSError("a short write of the starting record")
+        os.close(_fd)  # its own code runs only once this file has returned
         import importlib.util
         _spec = importlib.util.spec_from_file_location(
             "_holdshort_fault_trace", os.path.join(os.environ["HOLDSHORT_ACT_ROOT"], "tools", "fault_mutants.py"))
@@ -5722,8 +5729,8 @@ if os.environ.get("HOLDSHORT_ACT_TRACE"):  # the per-case execution trace of too
         _fm.audit_install(os.environ["HOLDSHORT_ACT_TRACE"], os.environ["HOLDSHORT_ACT_ROOT"],
                           os.environ["HOLDSHORT_ACT_FILES"].split(os.pathsep), True, _proc)
         _fm._thread_cases()  # its threads keep the case of the thread that started them, as the parent's do (F5)
-    except BaseException:  # a child whose hook is not in place runs none of its own code (GPT on eeed58f, F2)
-        os._exit(97)
+    except BaseException:  # a child whose hook is not in place runs none of its own code (GPT on eeed58f, F2):
+        os._exit(97)  # HOOK_FAILED, before or after its first record (GPT on ea76fca, F2)
 """
 
 

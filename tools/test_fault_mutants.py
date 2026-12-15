@@ -6350,7 +6350,7 @@ class Matcher(unittest.TestCase):
                  "case": w["launch"]["case"]}
         self.assertEqual(self.problems(preds, [w["launch"], w["spawn"], starting, ended]), [])  # killed, reaped
         got = self.problems(preds, [w["launch"], w["spawn"], starting])  # GPT on f8771df, F1: no end recorded
-        self.assertTrue(any("with no exit status recorded" in p for p in got), got)
+        self.assertTrue(any("no evidence it ran none of its code" in p for p in got), got)
         got = self.problems(preds, [w["launch"], w["spawn"], dict(starting, ppid=99), ended])  # another's child
         self.assertTrue(any("0 startup handshakes" in p for p in got), got)
 
@@ -6821,6 +6821,48 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r42_f2_a_childs_whole_startup_is_guarded_and_its_end_must_show_no_code_ran(self):
+        """GPT on ea76fca, F2: os.close after the starting record raises (a real child, its descriptor closed
+        first): site would swallow it and run the child's code unhooked; the whole startup is guarded, so it exits
+        HOOK_FAILED and its code never runs. At the matcher, a child that began its hook (or completed its
+        handshake) with no main code ended with status 0: flagged. Controls: killed by a signal; HOOK_FAILED."""
+        import ast
+        tool = load_tool()
+        guard = ast.parse(tool.SITECUSTOMIZE).body[1]
+        self.assertEqual(len(guard.body), 1)
+        self.assertIsInstance(guard.body[0], ast.Try)  # everything after the environment check, guarded
+        handler = guard.body[0].handlers[0]
+        self.assertEqual((ast.unparse(handler.type), ast.unparse(handler.body[0])), ("BaseException", "os._exit(97)"))
+        self.assertEqual(tool.HOOK_FAILED, 97)
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td) / "site"
+            site.mkdir()
+            inject = textwrap.dedent("""
+                import os as _o
+                _real = _o.close
+                def _close(fd, _real=_real):
+                    _real(fd)
+                    raise OSError(5, "injected")
+                _o.close = _close
+                """)
+            (site / "sitecustomize.py").write_text(inject + tool.SITECUSTOMIZE, encoding="utf-8")
+            marker = Path(td) / "ran.txt"
+            env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
+            env.update(HOLDSHORT_ACT_TRACE=td, PYTHONPATH=str(site), HOLDSHORT_ACT_ROOT=str(Path(td) / "nowhere"))
+            child = subprocess.run([sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"], env=env,
+                                   timeout=60, capture_output=True)
+            self.assertEqual((child.returncode, marker.exists()), (97, False), child.stderr[-400:])
+            self.assertTrue(any('"starting"' in f.read_text() for f in Path(td).glob("audit-*.jsonl")))
+        preds, w = world()
+        starting = {"event": "starting", "pid": 101, "ppid": 100, "proc": "c", "parent": "p", "spawn": "s1"}
+        end = {"event": "exit", "child": 101, "spawn": "s1", "pid": 100, "proc": "p", "case": w["launch"]["case"]}
+        for status, flagged in ((0, True), (-9, False), (97, False), (1, True)):
+            got = self.problems(preds, [w["launch"], w["spawn"], starting, dict(end, status=status)])
+            self.assertEqual(any("no evidence it ran none of its code" in p for p in got), flagged, (status, got))
+        for status, flagged in ((0, True), (-15, False)):  # a handshake, no main code
+            got = self.problems(preds, [w["launch"], w["spawn"], w["shake"], dict(end, status=status)])
+            self.assertEqual(any("recorded no main code" in p for p in got), flagged, (status, got))
+
     def test_r41_f1_an_indirect_end_closes_only_the_verified_keepers_forwarded_command(self):
         """GPT on ebcdba2, F1: an ordinary judged launch (not the keeper; its own child hooked, with its main code), a
         handshake in a distinct descendant naming that launch's token, no main code for the descendant, and an end
@@ -6992,9 +7034,10 @@ class Matcher(unittest.TestCase):
 
         def calls(node):
             return {ast.unparse(c.func) for c in ast.walk(node) if isinstance(c, ast.Call)}
-        written = next(k for k, s in enumerate(guard.body) if "os.write" in calls(s))
-        before = guard.body[:written + 1]
-        self.assertIn("os.open", calls(guard.body[0]))
+        body = guard.body[0].body if isinstance(guard.body[0], ast.Try) else guard.body  # (inside F2's guard)
+        written = next(k for k, s in enumerate(body) if "os.write" in calls(s))
+        before = body[:written + 1]
+        self.assertIn("os.open", calls(body[0]))
         self.assertFalse([s for s in before if any(isinstance(n, (ast.Import, ast.ImportFrom))
                                                    for n in ast.walk(s))], ast.unparse(guard)[:400])
         with tempfile.TemporaryDirectory() as td:
@@ -7027,7 +7070,7 @@ class Matcher(unittest.TestCase):
         case = w["launch"]["case"]
         second = {"launch": dict(w["launch"], spawn="s2"), "spawn": dict(w["spawn"], spawn="s2"),
                   "shake": dict(w["shake"], spawn="s2", proc="d"), "main": dict(w["main"], proc="d")}
-        end1 = {"event": "exit", "child": 101, "status": 0, "spawn": "s1", "pid": 100, "proc": "p", "case": case}
+        end1 = {"event": "exit", "child": 101, "status": -9, "spawn": "s1", "pid": 100, "proc": "p", "case": case}
         end2 = dict(end1, spawn="s2")
         self.assertEqual(self.problems(preds, [*w.values(), end1, *second.values(), end2]), [])  # both ran
         quiet = [w["launch"], w["spawn"], w["shake"], second["launch"], second["spawn"], second["shake"]]
