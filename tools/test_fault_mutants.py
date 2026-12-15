@@ -6866,6 +6866,79 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r45_f1_a_change_through_a_descriptor_of_a_walked_directory_is_matched_by_its_identity(self):
+        """GPT on 9449a74, F1: os.fchmod of a descriptor of the directory holding the keeper's script, during its
+        launch, records no name and the directory's identity, which the check compared only with the programs' and the
+        script's own: accepted. Now a launch records the identities of every directory and link its routes walk (the
+        start directory and every directory above it included: route_ids, script_route_ids), and a change's identity
+        is matched against them: an fchmod or an fchown of an ancestor directory during the launch is refused; of a
+        disjoint directory, or before the launch began, it is not (the controls); a rename of the directory, by its
+        identity, is refused. A file written is never compared with them (a directory's identity equal to a file's is
+        that number reused): the control. A name relative to a directory descriptor is named from that descriptor's
+        path (/proc/self/fd), no longer unknown."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            (Path(td) / "other").mkdir()
+            script, tools = k["script"], os.path.join(td, "tools")
+            st, other = os.stat(tools), os.stat(os.path.join(td, "other"))
+            k.update(script_route_ids=[[st.st_dev, st.st_ino]])  # the directory its route walks, as recorded
+            base = {"event": "os.chmod", "kind": "recorded", "change": True, "class": "test", "file": "tools/fx.py",
+                    "line": 12, "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None,
+                    "t": 11, "names": [], "ids": [[st.st_dev, st.st_ino]]}
+
+            def refused(*records):
+                got = tool.audit_problems([k, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertTrue(refused(*completed(base, at=12)))  # GPT's: fchmod of the script's directory, during
+            self.assertTrue(refused(*completed(dict(base, event="os.chown"), at=12)))  # fchown: the same class
+            self.assertFalse(refused(*completed(dict(base, ids=[[other.st_dev, other.st_ino]]), at=12)))  # control
+            self.assertFalse(refused(*completed(dict(base, t=5), at=6)))  # control: before the launch began
+            held = {"event": "open", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12, "pid": 100,
+                    "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 5, "open": "oh",
+                    "path": "/gone/log.txt", "resolved": "/gone/log.txt", "absolute": "/gone/log.txt", "file_id": None}
+            self.assertFalse(refused(held, {"event": "opened", "open": "oh", "file_id": [st.st_dev, st.st_ino],
+                                            "pid": 100, "proc": "p", "t": 5.1}))  # control: a file written (still
+            # live, no close tracked) is never a directory: the directory's identity equal to its is that number reused
+            moved = {k_: v for k_, v in dict(held, event="os.rename", path="/x/y", resolved="/x/y", absolute="/x/y",
+                                             source="/a/b", source_names=["/a/b"] * 2, source_id=[st.st_dev, st.st_ino],
+                                             t=11).items() if k_ != "open"}
+            self.assertTrue(refused(*completed(moved, at=12)))  # a rename of the walked directory, by its identity
+            ident = tool._launch_identity(None, [PY, "-E", "-s", script, *KEEPER_ARGS, "--", PY, "-c", "pass"], td,
+                                          None)
+            walked = {tuple(i) for i in ident.get("script_route_ids", [])}
+            self.assertIn((st.st_dev, st.st_ino), walked)  # the launch records its script's directory
+            self.assertIn(tuple(tool._file_id("/")), walked)  # and every directory above, the root included
+        with tempfile.TemporaryDirectory() as raw:  # the real hook, in a child process
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            for sub in ("trace", "tools"):
+                (Path(td) / sub).mkdir()
+            Path(td, "tools", "host_keeper.py").write_text("pass\n", encoding="utf-8")
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os\\n"
+                             "fd = os.open({td!r} + '/tools', os.O_RDONLY | os.O_DIRECTORY)\\n"
+                             "os.fchmod(fd, 0o755)\\n"
+                             "os.fchown(fd, os.getuid(), os.getgid())\\n"
+                             "os.chmod('host_keeper.py', 0o644, dir_fd=fd)\\n"
+                             "os.close(fd)\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            changes = [r for r in records if r.get("change")]
+            st, script = os.stat(Path(td, "tools")), os.path.join(td, "tools", "host_keeper.py")
+            self.assertEqual([(r["event"], r.get("ids")) for r in changes[:2]],
+                             [("os.chmod", [[st.st_dev, st.st_ino]]), ("os.chown", [[st.st_dev, st.st_ino]])], records)
+            self.assertEqual(changes[2].get("names"), [script], records)  # its directory descriptor's path, named
+            self.assertNotIn("unknown", changes[2])
+
     def test_r44_f4_a_removal_or_mode_change_of_a_relied_on_name_is_a_namespace_change(self):
         """GPT on 7f43e1a, F4: a removal (os.remove, os.unlink, os.rmdir, shutil.rmtree) was recorded only, so an
         os.remove of a link the keeper's route passes through (/w/link/host_keeper.py) during its launch never reached
