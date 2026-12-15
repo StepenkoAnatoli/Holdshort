@@ -1105,6 +1105,10 @@ def committed_locations(tree: Path, checkout: Path) -> dict[str, list[tuple[Path
 
 
 MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before it refuses to run
+# git's words, untranslated (LC_ALL=C), where it will not expand a ~user/ path, which it shows as git_shown() does
+# (config.c git_config_pathname() die()s so, interpolate_path() having found no such user): its whole stderr then, at
+# exit 128. Seen so with git 2.43; C63 asks each git CI runs, whose refusal must be told by these words
+UNEXPANDED_USER = b"fatal: failed to expand user dir in: '%s'\n"
 
 
 def git_expanded(value: str, refused: list[str] | None = None) -> str | None:
@@ -1116,16 +1120,27 @@ def git_expanded(value: str, refused: list[str] | None = None) -> str | None:
     (include_target() then takes it from the including file's directory, as that git does). ~user/: that user's
     home as git looks the user up (getpwnam()), which Python's pwd module may not see as git does (break test of
     a03f4bb, H4). None where git cannot expand it, or cannot run: the include is then refused in every file
-    (committed_git_config()), as where it leads cannot be told, but for a ~user/ one git ran and would not expand
-    in a file the commit does not change. `refused`, where given, then gets what git said."""
+    (committed_git_config()), as where it leads cannot be told, but for a ~user/ one git would not expand in a file
+    the commit does not change. `refused`, where given, then gets what git said, and only for that answer: exit 128,
+    nothing printed, and git's own words, untranslated, naming this path (UNEXPANDED_USER). Any other failure (another
+    exit, another message, a warning before it, a signal) is no refusal of the path that git was seen to make, and
+    leaves `refused` empty, so that the include fails closed in every file: a failure was taken for git's refusal
+    and so skipped (GPT review of f536b68, R39-F1)."""
+    quiet = {k: v for k, v in git_env().items() if k != "LANGUAGE"}
+    quiet["LC_ALL"] = "C"       # git's own words, untranslated: its refusal is told by them
     try:
         proc = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", value, "-z",
-                               "--get", "holdshort.include"], env=git_env(), capture_output=True, timeout=60)
+                               "--get", "holdshort.include"], env=quiet, capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
-        if refused is not None:
-            refused.append(f"exit {proc.returncode}: {decode(proc.stderr).strip()[:200]}")
+        if refused is not None and names_a_user(value) and proc.returncode == 128 and not proc.stdout:
+            try:
+                named = value.encode("utf-8") if GIT_NAMES_ARE_UTF8 else os.fsencode(value)
+            except UnicodeEncodeError:
+                named = None
+            if named is not None and proc.stderr == UNEXPANDED_USER % git_shown(named):
+                refused.append(f"exit {proc.returncode}: {decode(proc.stderr).strip()[:200]}")
         return None
     if not proc.stdout.endswith(b"\0"):
         return None
@@ -1299,7 +1314,8 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                                      "installed in, and how could not be asked of git: whether it names a file "
                                      "of the commit cannot be told")
                 if names_a_user(value) and refused and not judged:
-                    # git ran and would not expand it (no such user to git), in a file the commit does not change:
+                    # git said it would not expand it (no such user to git; any other failure leaves `refused`
+                    # empty, R39-F1), in a file the commit does not change:
                     # git leaves the include unread where its includeIf condition does not hold, and where it reads
                     # it git cannot run at all, this check's own git in the checkout included. Refused, an include
                     # under a condition that does not hold failed every commit closed, though git reads the file

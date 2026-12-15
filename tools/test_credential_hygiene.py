@@ -3411,13 +3411,18 @@ class CredentialHygiene(unittest.TestCase):
         closed where git runs (a03f4bb passed it clean). Such an include is now skipped in an unchanged file, as git
         skips it; where git reads it, git cannot run at all, and the check, whose own git in the checkout cannot run
         either, fails closed. Git is the oracle for each case. Still refused: the same include where git could not
-        be asked (as for %(prefix)/, R32-F1), and in a file the commit changes."""
+        be asked (as for %(prefix)/, R32-F1), and in a file the commit changes.
+        GPT review of f536b68, R39-F1: any nonzero exit was taken for git's refusal, and the include skipped. Only
+        git's own answer is now (exit 128, nothing printed, its untranslated words naming this path, which the
+        last case gives as the control); another exit, message, a warning before it, another path, a signal or a
+        printed value fails closed, the git that answers standing in at the call."""
         real = cch.subprocess
 
         class Failing:
-            """subprocess, with the run that asks git to expand a path (`--type=path`) failing."""
-            def __init__(self):
-                self.asked = 0
+            """subprocess, with the run that asks git to expand a path (`--type=path`) failing, or, given an
+            answer (exit, stdout, stderr), giving it."""
+            def __init__(self, answer=None):
+                self.asked, self.answer = 0, answer
 
             def __getattr__(self, name):
                 return getattr(real, name)
@@ -3426,12 +3431,27 @@ class CredentialHygiene(unittest.TestCase):
                 if "--type=path" not in args:
                     return real.run(args, *more, **kwargs)
                 self.asked += 1
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "git")
+                if self.answer is None:
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "git")
+                self.env = kwargs.get("env")
+                return real.CompletedProcess(args, *self.answer)
 
         include = "~holdshort-no-such-user-c63/inc.cfg"
         unmatched = f'[includeIf "gitdir:/holdshort-no-such-dir-c63/"]\n\tpath = {include}\n'
+        words = f"fatal: failed to expand user dir in: '{include}'\n".encode()
+        answers = (     # what git may answer where it does not expand the path; the last is git's refusal itself
+            ("another fatal error", (128, b"", b"fatal: bad config line 1 in file /h/.gitconfig\n")),
+            ("a git without --default", (129, b"", b"error: unknown option `default'\n")),
+            ("a signal", (-9, b"", b"")),
+            ("a warning before git's words", (128, b"", b"warning: something else\n" + words)),
+            ("git's words for another path", (128, b"", words.replace(b"-c63/", b"-other/"))),
+            ("git's words at another exit", (1, b"", words)),
+            ("git's words with a value printed", (128, b"/x\0", words)),
+            ("git's refusal", (128, b"", words)),
+        )
         for case, body in (("unmatched condition", unmatched), ("read", f"[include]\n\tpath = {include}\n"),
-                           ("not asked", unmatched), ("the commit's", unmatched)):
+                           ("not asked", unmatched), ("the commit's", unmatched),
+                           *((f"answered: {what}", unmatched) for what, _ in answers)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 env = env_for(tmp)
@@ -3460,6 +3480,18 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertTrue(failing.asked, "precondition: the check asked git to expand the include")
                     self.assertEqual(done, 2, said)
                     self.assertIn("which git expands from that user's home", said)
+                elif case.startswith("answered: "):
+                    answering = Failing(dict(answers)[case.removeprefix("answered: ")])
+                    with mock.patch.object(cch, "subprocess", answering):
+                        done, said = self._run_committed(tmp, env, checkout, tree)
+                    self.assertTrue(answering.asked, "precondition: the check asked git to expand the include")
+                    if case == "answered: git's refusal":
+                        self.assertEqual(done, 0, said)     # the control: git's own refusal is still git's to skip
+                    else:
+                        self.assertEqual(done, 2, said)
+                        self.assertIn("which git expands from that user's home", said)
+                    self.assertEqual(answering.env.get("LC_ALL"), "C", "git's words are asked for untranslated")
+                    self.assertNotIn("LANGUAGE", answering.env)
                 else:
                     done, said = self._run_committed(tmp, env, checkout, tree)
                     self.assertEqual(done, 2, said)
