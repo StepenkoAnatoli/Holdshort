@@ -6866,6 +6866,80 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r45_f3_a_walk_through_a_missing_component_proves_nothing_and_a_new_directory_is_a_change(self):
+        """GPT on 9449a74, F3: with tools/host_keeper.py present and tools/missing absent, the operand
+        tools/missing/../host_keeper.py cannot be reached, yet realpath resolves it to the keeper, whose digest the
+        launch then trusted; creating tools/missing after the snapshot makes the raw operand usable, and os.mkdir was
+        only counted. Now a walk records whether every component it passes through to reach another exists and is a
+        directory (proved); a launch whose program, command's program, forwarded program or keeper's script is not
+        proved is refused. And os.mkdir (os.makedirs' steps, Path.mkdir, tempfile's own, a directory descriptor's)
+        is a change: a new directory at a name a launch's walk passes through, during the launch, is refused. The
+        PATH candidate through a missing component and "..": its creation, refused; a disjoint directory, or one made
+        before the launch began, is not (the controls); the same operand through existing directories is proved."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+
+            def refused(r, *records):
+                got = tool.audit_problems([r, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            ident = tool._launch_identity(None, [PY, "-E", "-s", "tools/missing/../host_keeper.py", *KEEPER_ARGS, "--",
+                                                 PY, "-c", "pass"], td, None)
+            self.assertEqual(ident["script"], k["script"])  # realpath walks past the missing component
+            self.assertTrue(refused(dict(k, unproved=ident.get("unproved", []),
+                                         script_routes=ident["script_routes"])))  # GPT's: no proof it can be reached
+            plain = tool._launch_identity(None, [PY, "-E", "-s", "tools/host_keeper.py", *KEEPER_ARGS, "--", PY, "-c",
+                                                 "pass"], td, None)
+            self.assertNotIn("unproved", plain)
+            self.assertFalse(refused(dict(k, script_routes=plain["script_routes"])))  # control: proved
+            for d in ("early", "late", "else"):
+                os.mkdir(os.path.join(td, d))
+            Path(td, "late", "prog").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(Path(td, "late", "prog"), 0o755)
+            path = os.pathsep.join([os.path.join(td, "early", "missing", "..", "bin"), os.path.join(td, "late")])
+            found = tool._launch_identity(None, ["prog"], td, {"PATH": path})
+            self.assertNotIn("unproved", found)  # the program found is reached; the earlier candidate is not, yet
+            missing = os.path.join(td, "early", "missing")
+            made = {"event": "os.mkdir", "kind": "recorded", "change": True, "class": "test", "file": "tools/fx.py",
+                    "line": 12, "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None,
+                    "t": 11, "target": missing, "names": [missing], "ids": []}
+            r = dict(k, routes=found["routes"], route_ids=found.get("route_ids", []))
+            self.assertTrue(refused(r, *completed(made, at=12)))  # a walked missing component, made during it
+            new = os.path.join(td, "else", "new")
+            self.assertFalse(refused(r, *completed(dict(made, target=new, names=[new]), at=12)))  # control
+            self.assertFalse(refused(r, *completed(dict(made, t=5), at=6)))  # control: before the launch began
+        with tempfile.TemporaryDirectory() as raw:  # the real hook, in a child process
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            for sub in ("trace", "x"):
+                (Path(td) / sub).mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                os.chdir({td!r})
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import os, pathlib, tempfile\\n"
+                             "os.mkdir('a')\\n"
+                             "os.makedirs('b/c')\\n"
+                             "pathlib.Path('d').mkdir()\\n"
+                             "t = tempfile.mkdtemp(dir='.')\\n"
+                             "fd = os.open('x', os.O_RDONLY | os.O_DIRECTORY)\\n"
+                             "os.mkdir('e', dir_fd=fd)\\n"
+                             "os.close(fd)\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            made = [r for r in records if r.get("change") and r.get("event") == "os.mkdir"]
+            temp = [p for p in os.listdir(td) if p.startswith("tmp")]
+            self.assertEqual([r.get("names") for r in made],
+                             [[os.path.join(td, n)] for n in ("a", "b", "b/c", "d", temp[0], "x/e")], records)
+            ends = {r.get("op") for r in records if r.get("event") == "done"}
+            self.assertTrue(all(r.get("op") in ends for r in made), records)  # each completed
+
     def test_r45_f2_every_path_candidate_the_lookup_tries_is_a_dependency_of_its_launch(self):
         """GPT on 9449a74, F2: with PATH=early:late and only late/prog, a launch recorded late/prog's route alone; a
         link to another program created at early/prog after the snapshot, before the child's own lookup, makes the
@@ -7061,12 +7135,13 @@ class Matcher(unittest.TestCase):
             records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
             changes = [r for r in records if r.get("change")]
             self.assertEqual([r["event"] for r in changes], ["os.remove", "os.remove", "os.rmdir", "shutil.rmtree",
-                                                             "os.chmod", "os.chmod", "shutil.rmtree"], records)
+                                                             "os.chmod", "os.chmod", "os.mkdir", "shutil.rmtree"],
+                             records)  # (tempfile's own os.mkdir of its directory: checked since GPT on 9449a74, F3)
             # (copytree's own copystat of 'f' is a step of the copy, which its own event covers: no change record)
             self.assertEqual([r.get("names") for r in changes[:5]],
                              [[os.path.join(td, n)] for n in ("a", "b", "d", "t", "c")], records)
             self.assertEqual(changes[5].get("ids"), [[st.st_dev, st.st_ino]])  # fchmod: its descriptor's file
-            self.assertEqual(changes[6].get("kind"), "within")  # tempfile's own removal of its directory
+            self.assertEqual(changes[7].get("kind"), "within")  # tempfile's own removal of its directory
             ends = {r.get("op") for r in records if r.get("event") == "done"}
             self.assertTrue(all(r.get("op") in ends for r in changes), records)  # each completed
 

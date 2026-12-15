@@ -4225,10 +4225,11 @@ OPS_CALLS = {(os, "rename"): 1, (os, "replace"): 1, (os, "link"): 1, (os, "symli
              (shutil, "move"): 1}  # each: the index of the name it creates, replaces or cuts
 NAME_CHANGES = {  # event: the index of the name it removes, or whose mode or owner it changes: a launch's relied-on
     "os.remove": 0, "os.rmdir": 0, "shutil.rmtree": 0,  # names and programs can change by these (GPT on 7f43e1a, F4)
-    "os.chmod": 0, "os.chown": 0, "shutil.chown": 0, "shutil.copymode": 1, "shutil.copystat": 1}
-CHANGES_ATOMIC = ("os.remove", "os.rmdir", "os.chmod", "os.chown")  # one system call: raised, it changed nothing
+    "os.chmod": 0, "os.chown": 0, "shutil.chown": 0, "shutil.copymode": 1, "shutil.copystat": 1,
+    "os.mkdir": 0}  # a new directory can make a walked name reachable (GPT on 9449a74, F3)
+CHANGES_ATOMIC = ("os.remove", "os.rmdir", "os.chmod", "os.chown", "os.mkdir")  # one system call: raised, unchanged
 OPS_CALLS.update({(os, name): 0 for name in ("remove", "unlink", "rmdir", "chmod", "fchmod", "lchmod", "chown",
-                                             "fchown", "lchown") if hasattr(os, name)})  # their completion (F4)
+                                             "fchown", "lchown", "mkdir") if hasattr(os, name)})  # completion (F4)
 OPS_CALLS.update({(shutil, "rmtree"): 0, (shutil, "chown"): 0, (shutil, "copymode"): 1, (shutil, "copystat"): 1})
 OPS_EVENTS = ("os.rename", "os.link", "os.symlink", "os.truncate", "shutil.copyfile", "shutil.copytree",
               "shutil.move")  # their audit events (os.replace raises os.rename; shutil.copy and copy2, copyfile)
@@ -4275,22 +4276,25 @@ def _audit_op(real, k: int):
 
 
 def _walk(path: str | None) -> tuple:
-    """(names, identities): a path walked as the kernel walks it (GPT on 7f43e1a, F2): from this process's working
-    directory (its real path) or the root, one component at a time, each named in the directory reached so far (its real
-    path): a symbolic link's own name, then its target's components in its place, so a ".." after a link applies to the
-    directory the link led to, never to the name before it. Every name walked is listed: each directory, each link, the
-    last; a rename, a removal or a mode change of any of them, or of a directory above one, can change what the path
-    reaches. The names of the directories above the start are not listed: they are above every name that is. The
-    identities (st_dev, st_ino) are those of every directory the walk passes through, the start directory and each
-    directory above it included (GPT on 9449a74, F1): a change made through a descriptor (fchmod, fchown) names no path,
-    only its object, and is matched by these; a link is matched by its name, and the last component, a program or a
-    script, by its own identity. A file written is never compared with them: a directory's identity equal to a file's is
-    that number reused. Past 40 links (ELOOP for the kernel), the names walked so far."""
+    """(names, identities, proved): a path walked as the kernel walks it (GPT on 7f43e1a, F2): from this process's
+    working directory (its real path) or the root, one component at a time, each named in the directory reached so far
+    (its real path): a symbolic link's own name, then its target's components in its place, so a ".." after a link
+    applies to the directory the link led to, never to the name before it. Every name walked is listed: each directory,
+    each link, the last; a rename, a removal or a mode change of any of them, or of a directory above one, can change
+    what the path reaches. The names of the directories above the start are not listed: they are above every name that
+    is. The identities (st_dev, st_ino) are those of every directory the walk passes through, the start directory and
+    each directory above it included (GPT on 9449a74, F1): a change made through a descriptor (fchmod, fchown) names no
+    path, only its object, and is matched by these; a link is matched by its name, and the last component, a program or
+    a script, by its own identity. A file written is never compared with them: a directory's identity equal to a file's
+    is that number reused. Past 40 links (ELOOP for the kernel), the names walked so far. Proved: every component the
+    walk passes through to reach another exists and is a directory (or a link leading on), as the kernel needs it; a
+    missing component followed by "..", which realpath walks lexically past, is no proof that the path can be reached
+    (GPT on 9449a74, F3). The last component may be absent."""
     if path is None:
-        return [], []
+        return [], [], True
     p = os.fsdecode(path)
     here = os.sep if os.path.isabs(p) else os.getcwd()
-    names, ids, hops = [], [], 0
+    names, ids, hops, proved = [], [], 0, True
     above = here
     while True:  # the start directory, and each directory above it
         try:
@@ -4311,28 +4315,33 @@ def _walk(path: str | None) -> tuple:
             continue
         name = os.path.join(here, part)
         names.append(name)
+        more = any(x != "" for x in pending)  # a component follows: this one must be traversed
         try:
             st = os.lstat(name)
-        except OSError:  # no such name: the walk goes on through it
+        except OSError:  # no such name: the walk goes on through it, unproved if it must traverse it
+            proved = proved and not more
             here = name
             continue
         if stat.S_ISDIR(st.st_mode):
             ids.append([st.st_dev, st.st_ino])
         if not stat.S_ISLNK(st.st_mode):
+            proved = proved and not (more and not stat.S_ISDIR(st.st_mode))
             here = name
             continue
         hops += 1
         if hops > 40:
+            proved = False
             break
         try:
             target = os.readlink(name)
         except OSError:
+            proved = False
             here = name
             continue
         if os.path.isabs(target):
             here = os.sep
         pending = target.split(os.sep) + pending
-    return names, ids
+    return names, ids, proved
 
 
 def _route(path: str | None) -> list:
@@ -4360,7 +4369,8 @@ def _name_change(event: str, args) -> dict:
     whose path is not given, a target of another type, an error other than its absence."""
     out: dict = {"change": True}
     target = args[NAME_CHANGES[event]]
-    dir_fd = args[-1] if event in ("os.remove", "os.rmdir", "os.chmod", "os.chown", "shutil.rmtree") else None
+    dir_fd = args[-1] if event in ("os.remove", "os.rmdir", "os.chmod", "os.chown", "shutil.rmtree",
+                                   "os.mkdir") else None
     if isinstance(target, int):
         try:
             st = os.fstat(target)
@@ -4531,8 +4541,8 @@ AUDIT_RECORDED = {  # event: why it is counted, never judged
     "os.chown": "changes an owner, never a name or content (checked against every launch's: NAME_CHANGES)",
     "shutil.chown": "changes an owner, never a name or content (checked against every launch's: NAME_CHANGES)",
     "os.utime": "changes times, never a name or content",
-    "os.mkdir": "creates a directory: no code, and a file in it is judged where it is written",
-    "tempfile.mkdtemp": "creates a directory: no code, and a file in it is judged where it is written",
+    "os.mkdir": "creates a directory: no code (checked against every launch's names: NAME_CHANGES)",
+    "tempfile.mkdtemp": "creates a directory by os.mkdir, which is checked against every launch's names",
     "os.mkfifo": "never raised (CPython audits no mkfifo or mknod): a fifo's name is judged statically only",
     "shutil.copymode": "copies a mode (checked against every launch's: NAME_CHANGES)",
     "shutil.copystat": "copies a mode and times (checked against every launch's: NAME_CHANGES)",
@@ -5166,7 +5176,7 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     accessor = getattr(pathlib, "_NormalAccessor", None)  # Python 3.10: pathlib's own reference to io.open
     if accessor is not None and getattr(accessor, "open", None) is not None:
         accessor.open = staticmethod(builtins.open)
-    for name in ("unlink", "rmdir", "chmod", "lchmod", "rename", "replace", "link", "symlink"):  # its references to
+    for name in ("unlink", "rmdir", "chmod", "lchmod", "rename", "replace", "link", "symlink", "mkdir"):  # its refs to
         if accessor is not None and getattr(accessor, name, None) is not None and hasattr(os, name):  # the wrapped
             setattr(accessor, name, staticmethod(getattr(os, name)))  # calls: their completion (GPT on 7f43e1a, F4)
     sys.addaudithook(_audit_hook)
@@ -5318,18 +5328,22 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     script_routes: list = []  # the same for the script: relied on only where it runs unhooked (the keeper's)
     route_ids: list = []  # the identities of every directory and link those walks pass through (GPT on 9449a74, F1)
     script_route_ids: list = []
+    unproved: list = []  # what a walk could not prove reachable (a missing component on its way, F3): refused
 
     def through(walked: tuple, names: list, ids: list):
         names.extend(walked[0])
         ids.extend(walked[1])
 
-    def resolve(name):
+    def resolve(name, kind: str):
         nonlocal search
         if name is None:
             return None
         name = os.fsdecode(name)
         if os.sep in name or (os.altsep and os.altsep in name):
-            through(walk(name), routes, route_ids)
+            walked = walk(name)
+            through(walked, routes, route_ids)
+            if not walked[2]:
+                unproved.append(kind)
             return os.path.realpath(os.path.join(where, name))
         if env is not None and not any(k in env for k in ("PATH", b"PATH")):
             search = "the child's environment has no PATH (it would search the platform's default)"
@@ -5342,14 +5356,17 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         found = shutil.which(name, path=os.pathsep.join(entries))
         for entry in entries:  # every candidate the lookup tries, in order, up to the one it finds (all of them when
             candidate = os.path.join(entry, name)  # it finds none): an earlier one's absence, or its not being an
-            through(_walk(candidate), routes, route_ids)  # executable file, is what made the found one win, and the
-            if found is not None and candidate == found:  # absence of all of them is an absence (GPT on 9449a74, F2)
+            walked = _walk(candidate)  # executable file, is what made the found one win, and the absence of all of
+            through(walked, routes, route_ids)  # them is an absence (GPT on 9449a74, F2)
+            if found is not None and candidate == found:
+                if not walked[2]:
+                    unproved.append(kind)
                 break
         else:
             through(_walk(found), routes, route_ids)
         return os.path.realpath(found) if found else None
-    program = resolve(executable if executable is not None else (argv[0] if argv else None))
-    named = resolve(argv[0] if argv else None)  # the program the command itself names, resolved the same way (F4)
+    program = resolve(executable if executable is not None else (argv[0] if argv else None), "program")
+    named = resolve(argv[0] if argv else None, "named")  # the program the command itself names, resolved the same way
     (program_id, e1), (named_id, e2) = _ident(program), _ident(named)
     out = {"cwd": where, "program": program, "named": named, "program_id": program_id,
            "named_id": named_id}  # what each is, by identity, as the launch was made (GPT on dd618a0, F2)
@@ -5358,18 +5375,22 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     if search is not None:
         out["search"] = search
 
-    def script(command):
+    def script(command, kind: str):
         operand = _script_operand(command)
-        through(walk(operand) if operand else ([], []), script_routes, script_route_ids)
+        walked = walk(operand) if operand else ([], [], True)
+        through(walked, script_routes, script_route_ids)
+        if not walked[2]:
+            unproved.append(kind)
         return os.path.realpath(os.path.join(where, operand)) if operand else None
-    out["script"] = script(argv)
+    out["script"] = script(argv, "script")
     out["script_sha"] = _file_sha(out["script"])
     out["script_id"] = _ident(out["script"])[0]  # its identity then: what a later write could reach (F4)
     if "--" in argv:
         given = argv[argv.index("--") + 1:]
-        out["forward_script"] = script(given)
+        out["forward_script"] = script(given, "forward_script")
         out["forward_sha"] = _file_sha(out["forward_script"])
-        out["forward_program"] = resolve(given[0] if given else None)  # the forwarded command's program, as the
+        out["forward_program"] = resolve(given[0] if given else None,  # the forwarded command's program, as the
+                                         "forward_program")
         out["forward_program_id"], err = _ident(out["forward_program"])  # child that runs it finds it (F2)
         if given and search is None and out["forward_program_id"] is None:  # none: the lookup's own verdict, a
             out["forward_lookup"] = _lookup(os.fsdecode(given[0]), where,  # positive absence only when every
@@ -5379,6 +5400,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             out["search"] = search
     out["routes"], out["script_routes"] = sorted(set(routes)), sorted(set(script_routes))
     out["route_ids"] = sorted({tuple(i) for i in route_ids})
+    if unproved:
+        out["unproved"] = sorted(set(unproved))
     out["script_route_ids"] = sorted({tuple(i) for i in script_route_ids})
     return out
 
@@ -5702,6 +5725,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                                   r.get("script_id") if keeper else None) if i}
         dirs = {tuple(i) for i in r.get("route_ids") or ()} | ({tuple(i) for i in r.get("script_route_ids") or ()}
                                                                if keeper else set())  # the directories walked (F1)
+        not_proved = set(r.get("unproved") or ()) & ({"program", "named", "forward_program"} | (
+            {"script"} if keeper else set()))
+        if not_proved:  # a missing component on the way: its real path is no evidence it can be reached (F3)
+            return f"the {min(not_proved)}'s name has a component that does not exist or is no directory at the launch"
         end = exits.get((s.get("proc"), s.get("spawn"))) if s else None
         lo, hi = r.get("begins", r.get("t", float("-inf"))), (end or {}).get("t", float("inf"))
         for w in every_write:
