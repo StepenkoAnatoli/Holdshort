@@ -1033,6 +1033,21 @@ def stat_malformations(text: str) -> dict[str, str]:
 STAT_PARSER = (f"STAT_STATES = {STAT_STATES!r}\n" + inspect.getsource(parse_stat) + inspect.getsource(stat_malformations))
 
 
+def pid_key(key) -> bool:
+    """Whether KEY names a process: a positive pid, as a number (not a bool) or as the ASCII digits JSON sends it as.
+    B3's census keys its unreadable map by pid; any other key is a census not taken ("census", "/proc") or malformed,
+    never a clean report's (b3_unclean), and B3's reaper keeps every such key whatever it cuts (capped: GPT's
+    seventy-eighth review, F5). The reaper's own source holds this function's (PID_KEY)."""
+    if isinstance(key, bool):
+        return False
+    if isinstance(key, int):
+        return key > 0
+    return isinstance(key, str) and key.isascii() and key.isdigit() and int(key) > 0
+
+
+PID_KEY = inspect.getsource(pid_key)
+
+
 def alive(pid: int) -> bool:
     """True while the process exists and is not a zombie (a process whose main thread ended while another thread runs
     is alive). On Linux, read from /proc: only an entry shown gone (ENOENT; ESRCH, for one that ends while it is read)
@@ -4521,6 +4536,7 @@ import ctypes, json, os, signal, subprocess, sys, time
 
 #@PROC_STAT_OWNER@
 #@STAT_PARSER@
+#@PID_KEY@
 
 def own_view(read=None, getpid=os.getpid):
     """Why /proc is not this process's own PID view, or None: /proc/self/status's NSpid must be this pid alone (another
@@ -4651,7 +4667,11 @@ def capped(report, keep=50, size=10, chars=300):
     """REPORT as one line of at most about 4 KiB, which fits a pipe's buffer even at its smallest (one page), so that
     writing it never waits on the runner, which reads it only once this reaper has ended: each list cut to KEEP
     entries, and each map to SIZE, with its full count; each text cut to CHARS characters (GPT's fiftieth review, F2:
-    no wait after a deadline without a bound)."""
+    no wait after a deadline without a bound). The unreadable map is checked whole before it is cut: every key that is
+    not a pid's (pid_key: a census not taken, "census" or "/proc", or anything malformed) is kept ahead of every other
+    entry, and "unreadable_invalid" names them, so that no cut can make an unclean map look clean (GPT's seventy-eighth
+    review, F5); then the entries this process's own pid names, and those a test's prelude names (UNREADABLE_FIRST, a
+    global of this program's), so that a cut never drops the entry a test checks (its F6); then the rest."""
     out = dict(report)
     for key, cut in (("reaped", keep), ("pending", keep), ("refused", size), ("unreadable", size)):
         value = out.get(key)
@@ -4659,7 +4679,18 @@ def capped(report, keep=50, size=10, chars=300):
             continue  # empty one (GPT's seventy-seventh review, F3)
         if len(value) > cut:
             out[f"{key}_count"] = len(value)
-        out[key] = value[:cut] if isinstance(value, list) else {k: str(v)[:100] for k, v in list(value.items())[:cut]}
+        if isinstance(value, list):
+            out[key] = value[:cut]
+            continue
+        items = list(value.items())
+        if key == "unreadable":
+            invalid = [(k, v) for k, v in items if not pid_key(k)]
+            if invalid:
+                out["unreadable_invalid"] = [repr(k)[:100] for k, _ in invalid][:cut]
+            first = {str(pid) for pid in (os.getpid(), *globals().get("UNREADABLE_FIRST", ()))}
+            items = (invalid + [(k, v) for k, v in items if pid_key(k) and str(k) in first]
+                     + [(k, v) for k, v in items if pid_key(k) and str(k) not in first])
+        out[key] = {(k if isinstance(k, str) or pid_key(k) else repr(k)): str(v)[:100] for k, v in items[:cut]}
     for key in ("error", "unavailable", "wait_refused"):
         if isinstance(out.get(key), str):
             out[key] = out[key][:chars]
@@ -4770,6 +4801,7 @@ if __name__ == "__main__":
 
 B3_REAPER = B3_REAPER.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))  # the same check as the runner's
 B3_REAPER = B3_REAPER.replace("#@STAT_PARSER@\n", STAT_PARSER.lstrip("\n"))  # and the same stat parser
+B3_REAPER = B3_REAPER.replace("#@PID_KEY@\n", PID_KEY)  # and the same test of a pid
 
 # The keeper-killer test's stand-in adopter (GPT's seventy-third review, F6: its own teardown took one census of its
 # children, killed them, then waited with no bound for every child, a descendant adopted after that census included, so
@@ -4855,9 +4887,10 @@ if __name__ == "__main__":
 # entry the census could not read is a diagnostic, kept in the report, once no_children holds (a genuine ECHILD and a
 # census after it naming none, teardown's own contract, which b3_unresolved accepts too); a census not taken at all
 # (unreadable "census" or "/proc") is never clean (b3_unclean) (GPT's seventy-sixth review, F3), nor is a report
-# whose unreadable is missing, None, not a map, or names anything but a pid (its seventy-seventh, F3)
+# whose unreadable is missing, None, not a map, or names anything but a pid (its seventy-seventh, F3), whatever the
+# reaper's cut kept (unreadable_invalid: its seventy-eighth, F5). Each value is compared by type too: 1 is not True
 B3_CLEAN = (("started", True), ("unstarted", None), ("unavailable", None), ("cleanup_errors", []), ("no_children", True),
-            ("pending", []), ("refused", {}), ("wait_refused", None), ("echild", None))
+            ("pending", []), ("refused", {}), ("wait_refused", None), ("echild", None), ("unreadable_invalid", None))
 
 # The probes a test runs before its cases, each in a process of its own, under the case's prefix. Each answers by one
 # protocol (GroupIdReuse.probe_answer): its whole stdout is one line, "NAME ok" or "NAME unavailable: <why>", the latter only
@@ -6571,6 +6604,20 @@ class GroupIdReuse(unittest.TestCase):
         # review, F3), and b3_unclean names it
         lists = {"reaped": [], "pending": [], "refused": {}}
         self.assertNotIn("unreadable", json.loads(ns["capped"](lists)))
+        # GPT's seventy-eighth review, F5: the cut kept the first ten pids, and dropped a key after them that is no
+        # pid's, so the map read as clean. Every such key is now kept, ahead of the pids, and named; and a field whose
+        # value is not of its clean one's type (1 for True) is not clean either
+        clean = {"started": True, "no_children": True}
+        for bad in ("census", "/proc", "nine", None):
+            unreadable = {**{pid: "PermissionError(13, 'denied')" for pid in range(1, 12)}, bad: "failed"}
+            sent = json.loads(ns["capped"](dict(lists, unreadable=unreadable)))
+            self.assertEqual((len(sent["unreadable"]), sent["unreadable_count"], sent["unreadable_invalid"]),
+                             (10, 12, [repr(bad)]), sent)
+            self.assertIn(bad if isinstance(bad, str) else repr(bad), sent["unreadable"], sent)
+            self.assertEqual(set(self.b3_unclean(dict(sent, **clean))), {"unreadable", "unreadable_invalid"}, sent)
+        sent = json.loads(ns["capped"](dict(lists, unreadable={})))
+        self.assertEqual(self.b3_unclean(dict(sent, **clean)), {}, sent)
+        self.assertEqual(set(self.b3_unclean(dict(sent, started=1, no_children=1))), {"started", "no_children"}, sent)
         for value in (None, "x"):
             sent = json.loads(ns["capped"](dict(lists, unreadable=value)))
             self.assertEqual(self.b3_unclean(dict(sent, started=True, no_children=True)), {"unreadable": value}, sent)
@@ -6853,7 +6900,7 @@ class GroupIdReuse(unittest.TestCase):
                     said = [e["result"] for e in self.b3_case_results(output)]
                     # what the case left, and the reaper's teardown, shown first, before anything else is read
                     self.assertIn(sleeper, reaper.get("reaped", []), (inherited, reaper))
-                    self.assertEqual(reaper.get("no_children"), True, (inherited, reaper))
+                    self.assertIs(reaper.get("no_children"), True, (inherited, reaper))
                     self.assertLess(time.monotonic() - started, limit + 15, (inherited, reaper))
                     refusal = self.b3_case_refusal(said) if number and reaper.get("error") is None else None
                     if refusal is not None:  # its pidfd call missing, or refused here (EPERM, ENOSYS), in one of the
@@ -7665,7 +7712,8 @@ class GroupIdReuse(unittest.TestCase):
             if isinstance(record, dict):
                 records.append(record)
         report = next((record for record in reversed(records) if "reaped" in record), {})
-        report["started"] = any(record.get("starting") for record in records)
+        report["started"] = any(record.get("starting") is True for record in records)  # True itself, not 1 (the sweep
+        # of GPT's seventy-eighth review, F5)
         report["unstarted"] = report["unresolved"] = None
         if unended or held:
             report["unresolved"] = unended or held
@@ -7685,15 +7733,17 @@ class GroupIdReuse(unittest.TestCase):
         must be there, a map, each of its entries an individual /proc entry's (its key a pid), a diagnostic once
         no_children holds (GPT's seventy-sixth review, F3): a report without it, or with it None or of another type
         (its seventy-seventh, F3), or with an entry for a census not taken at all ("census", "/proc") or for anything
-        but a pid, is not clean, with what is not."""
-        unclean = {key: report.get(key) for key, clean in B3_CLEAN if report.get(key) != clean}
+        but a pid, is not clean, with what is not; so is one whose reaper found such a key before its cut
+        (unreadable_invalid), and one whose value of a field is of another type than its clean one (1 for True: GPT's
+        seventy-eighth review, F5)."""
+        unclean = {key: report.get(key) for key, clean in B3_CLEAN
+                   if not (type(report.get(key)) is type(clean) and report.get(key) == clean)}  # 1 is not True (GPT's
+        # seventy-eighth review, F5)
         unreadable = report.get("unreadable")
         if not isinstance(unreadable, dict):
             unclean["unreadable"] = unreadable
         else:
-            other = {key: why for key, why in unreadable.items()
-                     if not ((isinstance(key, int) and not isinstance(key, bool) and key > 0)
-                             or (isinstance(key, str) and key.isascii() and key.isdigit() and int(key) > 0))}
+            other = {key: why for key, why in unreadable.items() if not pid_key(key)}
             if other:
                 unclean["unreadable"] = other
         return unclean
@@ -7936,13 +7986,14 @@ class GroupIdReuse(unittest.TestCase):
                 return "fail", f"{inconclusive}in force here: {r['probe_stalled']}: {r}"
             # a cut output without the marker says only that the marker cannot be seen, whatever the probe's end (the
             # break test of 71dbfc5, H3)
-            if not r.get("trap_works") and probe.get("marker") == "unclear":
+            if r.get("trap_works") is not True and probe.get("marker") == "unclear":  # True itself (the sweep of
+                # GPT's seventy-eighth review, F5)
                 return "fail", (f"{inconclusive}in force here: its probe child's output was cut (it exceeded 64 KiB, "
                                 "changed while it was read, or could not be read completely: the break test of 1cd1d18, "
                                 "H4; GPT's thirtieth review), and what was read holds no marker ('opened' with this "
                                 "run's token), so whether the call after the marker was reached cannot be seen (the "
                                 f"probe ended with {probe.get('returncode')}): {r}")
-            if not r.get("trap_works"):
+            if r.get("trap_works") is not True:
                 return "fail", (f"{inconclusive}in force here: its probe child printed {probe.get('output')!r} and "
                                 f"ended with {probe.get('returncode')} (the marker 'opened' with this run's token, and "
                                 f"SIGSYS, -{int(signal.SIGSYS)}, expected): {r}")
@@ -9869,7 +9920,12 @@ class GroupIdReuse(unittest.TestCase):
         GPT's seventy-seventh review, F4: that row asserted the count of every unreadable entry, so an unrelated one
         failed it, as a capped report could. It now asserts its own entry (report["self"]) with its EACCES, or its cut
         from a capped report, the refusal itself shown by a file the stand-in leaves, and allows any other entry; and a
-        row with no namespace of its own (prefix (), the fallback), its own entry and pid 1's unreadable, must pass."""
+        row with no namespace of its own (prefix (), the fallback), its own entry and pid 1's unreadable, must pass.
+        GPT's seventy-eighth review, F6: a cut entry was taken for kept, so an adopter that dropped its own entry
+        passed; and F7: the fallback row needed host pid 1 listed. The entries a row names are now kept first by the
+        report's cut (UNREADABLE_FIRST), and asserted exactly, beside eleven unrelated synthetic entries that force the
+        cut; and the fallback row's second entry is a synthetic number its listing shows, its listing leaving out
+        pid 1."""
         refused_once = ("import errno, os\n"
                         "_waitpid, _calls = os.waitpid, []\n"
                         "def _refused_once(pid, flags):\n"
@@ -9887,34 +9943,45 @@ class GroupIdReuse(unittest.TestCase):
         marks = Path(tempfile.mkdtemp(prefix="holdshort-unreadable-"))
         self.addCleanup(remove_dir, str(marks))
 
-        def unreadable(pids: str, key: str) -> str:  # its census cannot read the /proc/<pid>/stat of each of PIDS (an
-            # expression in the adopter: os.getpid() its own), EACCES; each refusal also leaves a file named for its
-            # pid in a directory of the row's own (KEY), so that what was refused is known whatever the report keeps
-            # (capped: each map cut to ten entries, with its full count)
+        synthetic = 4194305  # above any pid Linux gives (PID_MAX_LIMIT, 4194304): never a process's
+
+        def unreadable(pids: str, key: str, filler: int = 0, hide: tuple = ()) -> str:  # a prelude for the adopter:
+            # its census cannot read /proc/<pid>/stat of each of PIDS (a tuple expression in the adopter: os.getpid(),
+            # its own; or SYNTHETIC, a number its /proc listing shows, as one more entry, though no process has it),
+            # EACCES, each refusal leaving a file named for its pid in a directory of the row's own (KEY); nor FILLER
+            # more synthetic entries, unrelated, so that the report is cut (capped keeps ten). PIDS are the entries
+            # the test names (UNREADABLE_FIRST), which the report keeps first (GPT's seventy-eighth review, F6); HIDE,
+            # numbers its /proc listing leaves out, as hidepid=2 leaves out others' (its F7)
             (marks / key).mkdir()
             return ("import builtins, errno, os\n"
-                    f"_open, _pids, _marks = builtins.open, {pids}, {str(marks / key)!r}\n"
-                    "def _refused(path, *args, **kwargs):\n"
-                    "    for pid in _pids:\n"
+                    f"_open, _listdir, _marks, _hide = builtins.open, os.listdir, {str(marks / key)!r}, {hide!r}\n"
+                    f"UNREADABLE_FIRST = [str(pid) for pid in {pids}]\n"
+                    f"_refused = UNREADABLE_FIRST + [str({synthetic} + 1 + i) for i in range({filler})]\n"
+                    "def _listed(path='.'):\n"
+                    "    names = _listdir(path)\n"
+                    "    if path == '/proc':\n"
+                    "        names = [n for n in names if n not in _hide] + [p for p in _refused if p not in names]\n"
+                    "    return names\n"
+                    "def _opened(path, *args, **kwargs):\n"
+                    "    for pid in _refused:\n"
                     "        if path == f'/proc/{pid}/stat':\n"
-                    "            _open(os.path.join(_marks, str(pid)), 'a').close()\n"
+                    "            if pid in UNREADABLE_FIRST:\n"
+                    "                _open(os.path.join(_marks, pid), 'a').close()\n"
                     "            raise PermissionError(errno.EACCES, 'Permission denied (a stand-in)', path)\n"
                     "    return _open(path, *args, **kwargs)\n"
-                    "builtins.open = _refused\n")
+                    "os.listdir, builtins.open = _listed, _opened\n")
 
-        def kept_as_refused(report: dict, key: str) -> None:  # each entry refused (the files KEY's directory holds) is
-            # in the report with its EACCES, or was cut from it (its full count above what it keeps); any other entry
-            # is allowed, a diagnostic (GPT's seventy-seventh review, F4: the count of every entry was asserted, so an
-            # unrelated entry, or a capped report, failed the row)
-            kept = report["unreadable"]
-            for pid in sorted(os.listdir(marks / key)):
-                if pid in kept:
-                    self.assertIn(f"PermissionError({errno.EACCES}, ", kept[pid], (pid, report))
-                else:
-                    self.assertGreater(report.get("unreadable_count", 0), len(kept), (pid, report))
+        def kept_as_refused(report: dict, key: str, named: list[str]) -> None:  # the entries the test named, and only
+            # those, were refused (the files KEY's directory holds), each kept in the report with exactly its EACCES,
+            # however many unrelated entries the cut left out (GPT's seventy-eighth review, F6: a cut entry was taken
+            # for kept, so an adopter that dropped its own entry passed); any other entry is allowed, a diagnostic
+            self.assertEqual(sorted(os.listdir(marks / key)), sorted(named), report)
+            for pid in named:
+                self.assertEqual(report["unreadable"].get(pid), "PermissionError(13, 'Permission denied (a stand-in)')",
+                                 (pid, report))
         for row, prelude, said in (("nothing refused", "", None),
-                                   ("its census cannot read one entry, its own", unreadable("(os.getpid(),)", "own"),
-                                    None),
+                                   ("its census cannot read its own entry, among more than the report keeps",
+                                    unreadable("(os.getpid(),)", "own", filler=11), None),
                                    ("refused while it waits", refused_once.replace("WHEN", "True"),
                                     "while it waited: PermissionError"),
                                    ("refused in its teardown", refused_once.replace("WHEN", "'echild' in _calls"),
@@ -9931,9 +9998,9 @@ class GroupIdReuse(unittest.TestCase):
                         report, _ = self.stand_in_adopter(case, prefix, dict(os.environ), limit=10.0,
                                                           source=prelude + B3_ADOPTER)
                         self.assertEqual(report["statuses"].get(str(report["child"])), 0, report)
-                        if prelude:  # its own entry refused, and kept as said
-                            self.assertEqual(os.listdir(marks / "own"), [str(report["self"])], report)
-                            kept_as_refused(report, "own")
+                        if prelude:  # its own entry refused, and kept as said, though the report was cut
+                            self.assertGreater(report.get("unreadable_count", 0), len(report["unreadable"]), report)
+                            kept_as_refused(report, "own", [str(report["self"])])
                         else:
                             self.assertNotIn(str(report["self"]), report["unreadable"], report)
                         continue
@@ -9946,14 +10013,14 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertTrue(str(report.get("wait_refused")).startswith(said), report)
                 self.assertEqual(self.b3_unclean(report), {"wait_refused": report["wait_refused"]}, report)
         # and with no namespace of its own (prefix (), stand_in_prefix's fallback), beside this host's processes: its
-        # census cannot read its own entry, nor pid 1's, unrelated to it, and the run must pass, each kept as said
-        # (GPT's seventy-seventh review, F4)
-        with self.subTest(row="no namespace of its own: its own entry and pid 1's unreadable"):
-            report, _ = self.stand_in_adopter(case, (), dict(os.environ), limit=10.0,
-                                              source=unreadable("(os.getpid(), 1)", "fallback") + B3_ADOPTER)
+        # census cannot read its own entry, nor a synthetic one its listing shows, nor more unrelated ones than the cut
+        # keeps; and its listing leaves out pid 1, as hidepid=2 does (GPT's seventy-eighth review, F7: the row needed
+        # host pid 1 listed and read). The run must pass, both named entries kept as said
+        with self.subTest(row="no namespace of its own: its own entry and a synthetic one unreadable, pid 1 unlisted"):
+            report, _ = self.stand_in_adopter(case, (), dict(os.environ), limit=10.0, source=unreadable(
+                f"(os.getpid(), {synthetic})", "fallback", filler=11, hide=("1",)) + B3_ADOPTER)
             self.assertEqual(report["statuses"].get(str(report["child"])), 0, report)
-            self.assertEqual(sorted(os.listdir(marks / "fallback")), sorted([str(report["self"]), "1"]), report)
-            kept_as_refused(report, "fallback")
+            kept_as_refused(report, "fallback", [str(report["self"]), str(synthetic)])
 
     @unittest.skipUnless(LINUX, "pidfds and the subreaper are Linux")
     def test_b3s_stand_in_case_passes_only_on_what_it_says_it_did(self):
