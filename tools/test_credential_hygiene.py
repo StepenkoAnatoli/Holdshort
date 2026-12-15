@@ -1067,7 +1067,7 @@ class CredentialHygiene(unittest.TestCase):
                     os.symlink(target, tree / rel)
                     done = committed(tree)
                     self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-                    self.assertIn(f"{rel} is a link in the commit", done.stderr)
+                    self.assertIn(f"{checkout / rel} is a link in the commit", done.stderr)
                     self.assertNotIn("not-a-real-token", done.stdout + done.stderr)
                     self.assertNotIn(str(target), done.stdout + done.stderr)
                 with self.subTest(rel=rel, working_tree="the same link"):
@@ -1076,7 +1076,7 @@ class CredentialHygiene(unittest.TestCase):
                     try:
                         done = committed(tree)
                         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-                        self.assertIn(f"{rel} is a link in the commit", done.stderr)
+                        self.assertIn(f"{checkout / rel} is a link in the commit", done.stderr)
                         self.assertNotIn(str(target), done.stdout + done.stderr)
                     finally:
                         os.unlink(checkout / rel)
@@ -3499,7 +3499,7 @@ class CredentialHygiene(unittest.TestCase):
             done, said = self._run_committed(tmp, env, checkout, tree)
         self.assertEqual(done, 2, said)
         self.assertIn("FAIL-CLOSED", said)
-        self.assertIn(f"{link} is a link in the commit", said)
+        self.assertIn(f"{checkout / link} is a link in the commit", said)     # the platform's separator
         self.assertEqual(asked, [], "the target of a link the commit holds is never read")
         for text in (FAKE_PAT, *hidden):
             self.assertNotIn(text, said)
