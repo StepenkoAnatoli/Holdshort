@@ -7285,6 +7285,78 @@ class Matcher(unittest.TestCase):
             self.assertEqual([got.get(r.get("open")) for r in opens],
                              [[copy_st.st_dev, copy_st.st_ino], [new_st.st_dev, new_st.st_ino]], records)
 
+    def test_r43_f5_a_completion_never_blocks_or_reads_beyond_its_bound(self):
+        """GPT on 7cc1cbf, F5: after the real Path.write_text has returned and closed the file, the path is replaced
+        with a FIFO (no writer), a link to a device (/dev/zero), or the same file grown to 64 GiB (sparse), before
+        the completion opens it. The old observer blocked on the FIFO's open, and read the device or the huge file
+        without end. Now it opens without blocking, without following a link and without taking a terminal, checks
+        a regular file of the write's own identity within COMPLETION_LIMIT before reading, reads exactly the size
+        its fstat gave, and leaves anything else unverified (refused): each child returns within its time bound.
+        Control: an untouched write, verified with its bytes. The class: a launch's script digest and a main script's
+        text read a FIFO put at the script's path at once, as none (control: a regular script)."""
+        def run(td: str, case: str):
+            script = textwrap.dedent(f"""
+                import importlib.util, os, pathlib, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                path = pathlib.Path({td!r}) / "copy.py"
+                audit = os.open({td!r} + "/audit.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                fm._AUDIT.update(fd=audit, proc="p", busy=set())
+                real = pathlib.Path.write_text
+
+                def substituting(self, *args, **kwargs):
+                    out = real(self, *args, **kwargs)
+                    if {case!r} == "fifo":
+                        os.unlink(self)
+                        os.mkfifo(self)
+                    elif {case!r} == "device":
+                        os.unlink(self)
+                        os.symlink("/dev/zero", self)
+                    elif {case!r} == "huge":
+                        os.truncate(self, 64 << 30)
+                    return out
+                pathlib.Path.open = fm._audit_sync_open(pathlib.Path.open)
+                fm._audit_sync(substituting, "Path.write_text")(path, "EDITED = 1\\n")
+                print("returned")
+                """)
+            try:
+                child = subprocess.run([sys.executable, "-I", "-c", script], timeout=60, capture_output=True,
+                                       text=True)
+            except subprocess.TimeoutExpired:
+                self.fail(f"{case}: the completion did not return within its bound")
+            self.assertEqual((child.returncode, child.stdout.strip()), (0, "returned"), child.stderr[-400:])
+            return [json.loads(x) for x in Path(td, "audit.jsonl").read_text().splitlines()]
+        for case in ("fifo", "device", "huge"):
+            with tempfile.TemporaryDirectory() as td:
+                done = run(td, case)
+                self.assertTrue(all(r.get("file_id") is None for r in done), (case, done))  # unverified, or none
+        with tempfile.TemporaryDirectory() as td:
+            done = run(td, "none")
+            st = os.stat(Path(td, "copy.py"))
+            self.assertEqual([(r["file_id"], r["sha"]) for r in done],
+                             [([st.st_dev, st.st_ino], hashlib.sha256(b"EDITED = 1\n").hexdigest())])  # control
+        with tempfile.TemporaryDirectory() as td:  # the class: a launch's script digest, a main script's text
+            os.mkfifo(Path(td, "fifo.py"))
+            Path(td, "real.py").write_text("pass\n", encoding="utf-8")
+            script = textwrap.dedent(f"""
+                import importlib.util, json, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                got = fm._launch_identity(None, [sys.executable, "fifo.py"], {td!r}, None)
+                ok = fm._launch_identity(None, [sys.executable, "real.py"], {td!r}, None)
+                print(json.dumps([got["script_sha"], fm._audit_text({td!r} + "/fifo.py"), ok["script_sha"],
+                                  fm._audit_text({td!r} + "/real.py")]))
+                """)
+            try:
+                child = subprocess.run([sys.executable, "-I", "-c", script], timeout=60, capture_output=True,
+                                       text=True)
+            except subprocess.TimeoutExpired:
+                self.fail("a FIFO script blocked the launch's digest or the main script's read")
+            self.assertEqual(json.loads(child.stdout), [None, None, hashlib.sha256(b"pass\n").hexdigest(), "pass\n"],
+                             child.stderr[-400:])  # the FIFO: none, at once; control: a regular script
+
     def test_r42_f5_a_write_of_any_name_or_an_unknown_file_overlapping_a_copy_edit_refuses_it(self):
         """GPT on ea76fca, F5: a second writer opens a hard link alias.txt of the edited copy, unlinks it (the copy has
         one link at completion) and writes through its descriptor during the edit. Its record, as the old hook made

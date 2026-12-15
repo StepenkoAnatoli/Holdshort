@@ -63,6 +63,7 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -4165,6 +4166,9 @@ _OUT: dict[str, int] = {}  # a child's act trace: its descriptor, opened once (e
 _WRITTEN: dict[int, set] = {}  # a frame that opened .py files for writing: (path, the write's token) for each; their
 # digests are taken once its line is done, under that write's token (GPT on c53d5cc, F3)
 _SYNC: dict[int, tuple] = {}  # a thread inside a synchronous write (SYNC_WRITES): (that call's token, its form)
+COMPLETION_OPEN = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                   | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0))  # a completion's own open (F5)
+COMPLETION_LIMIT = 1 << 26  # the largest file a completion reads (64 MiB); a larger one is unverified (F5)
 SYNC_WRITES = ("write_text", "write_bytes")  # pathlib.Path's: the call opens, writes and closes the file, and returns
 # only once it is closed; the one form whose completion is the write's own (GPT on dd618a0, F3)
 
@@ -4191,13 +4195,15 @@ def _audit_sync(real, how: str):
         # whatever its suffix: its completion ends the write (GPT on 7cc1cbf, F1)
         _AUDIT["busy"].add(me)  # its own read of the file: no event
         try:  # one descriptor: its identity, its link count and its bytes are one object's; the path must
-            fd = os.open(path, os.O_RDONLY)  # still name it after (GPT on ea76fca, F6)
-            try:
+            fd = os.open(path, COMPLETION_OPEN)  # still name it after (GPT on ea76fca, F6). Never blocking, never
+            try:  # through a link, never a terminal: a FIFO or a device put there opens and is refused (F5)
                 st = os.fstat(fd)
-                same = slot[2] is not None and [st.st_dev, st.st_ino] == slot[2]  # the file the write opened
-                sha = _fd_sha(fd)
+                same = (stat.S_ISREG(st.st_mode) and slot[2] is not None  # a regular file, the one the write
+                        and [st.st_dev, st.st_ino] == slot[2] and st.st_size <= COMPLETION_LIMIT)  # opened, bounded
+                sha = _fd_sha(fd, st.st_size) if same else None  # read only once it is that file (GPT on 7cc1cbf, F5)
                 after = os.stat(path)
-                same = same and [after.st_dev, after.st_ino] == slot[2] and after.st_nlink == st.st_nlink
+                same = (same and sha is not None and [after.st_dev, after.st_ino] == slot[2]
+                        and after.st_nlink == st.st_nlink)
             finally:
                 os.close(fd)
             _audit_record({"event": "written", "resolved": path, "write": token, "sync": how, "sha": sha,
@@ -4456,12 +4462,19 @@ _AUDIT: dict = {}
 
 
 def _audit_text(path: str) -> str | None:
+    """A main script's text (its first MiB), read only from a regular file, never blocking (F5: the class)."""
     try:
-        with open(path, "rb") as f:
-            data = f.read(1 << 20)
-        return data.decode("utf-8")
+        fd = os.open(path, COMPLETION_OPEN & ~getattr(os, "O_NOFOLLOW", 0))  # a script may be reached by a link
+    except (OSError, TypeError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.pread(fd, 1 << 20, 0).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    finally:
+        os.close(fd)
 
 
 def _audit_class(filename: str) -> tuple[str, str | None]:
@@ -5109,24 +5122,37 @@ def _lookup(name: str, where: str, entries: list) -> tuple:
     return None, "absent"
 
 
-def _fd_sha(fd: int) -> str:
+def _fd_sha(fd: int, size: int) -> str | None:
     """The sha256 of the bytes an open descriptor reads, from its start (the file it names, whatever its path names
-    now: GPT on ea76fca, F6)."""
+    now: GPT on ea76fca, F6): exactly size bytes, the size its fstat gave, read with that bound; None when it has
+    fewer, or more (GPT on 7cc1cbf, F5)."""
     h, at = hashlib.sha256(), 0
-    while True:
-        chunk = os.pread(fd, 1 << 16, at)
+    while at < size:
+        chunk = os.pread(fd, min(1 << 16, size - at), at)
         if not chunk:
-            return h.hexdigest()
+            return None
         h.update(chunk)
         at += len(chunk)
+    return None if os.pread(fd, 1, size) else h.hexdigest()
 
 
 def _file_sha(path: str | None) -> str | None:
+    """The sha256 of the regular file path names, read as a completion reads it (COMPLETION_OPEN: never blocking on
+    a FIFO, never through a last link, within COMPLETION_LIMIT, exactly its size); None for anything else (GPT on
+    7cc1cbf, F5: the class, a launch's script digest and a line's written digest)."""
     try:
-        with open(path, "rb") as f:
-            return hashlib.sha256(f.read()).hexdigest()
-    except (OSError, TypeError):
+        fd = os.open(path, COMPLETION_OPEN)
+    except (OSError, TypeError, ValueError):
         return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > COMPLETION_LIMIT:
+            return None
+        return _fd_sha(fd, st.st_size)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _launch_identity(executable, argv: list, cwd, env) -> dict:
