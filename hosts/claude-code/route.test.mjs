@@ -12423,8 +12423,8 @@ test('GPT review of #193, round 48 (R48-5): the reading age is compared with rea
   assert.deepEqual(read, [
     'decide 4 ms after the reading: delegate',
     'usage 4 ms after the reading: exit 0 latest usage reading 2026-10-17T19:00:00Z (age 0 min, max 0.00008333333333333333)',
-    'decide 5 ms after the reading: blocked (cc-opus-high: usage reading stale: age 0 min > 0.00008333333333333333; refresh with route.mjs usage)',
-    'usage 5 ms after the reading: exit 0 latest usage reading 2026-10-17T19:00:00Z (age 0 min, max 0.00008333333333333333): stale; refresh with route.mjs usage'
+    'decide 5 ms after the reading: blocked (cc-opus-high: usage reading stale: age 0 min (5 ms) > 0.00008333333333333333; refresh with route.mjs usage)',
+    'usage 5 ms after the reading: exit 0 latest usage reading 2026-10-17T19:00:00Z (age 0 min (5 ms), max 0.00008333333333333333): stale; refresh with route.mjs usage'
   ]);
 });
 
@@ -12627,5 +12627,28 @@ test('GPT review of #193, round 49 (R49-5): outcome refuses a dispatch whose lin
     'as recorded: recorded seq 3',
     'decision-seq 99: exit 3 dispatch seq 2 of cc-opus-high names decision seq 99, which is not an earlier decision of r495: an Outcome is recorded for a dispatch made under an earlier decision of its task, with that decision\'s Brief',
     'the dispatch on another Brief: exit 3 dispatch seq 2 of cc-opus-high carries another Brief than decision seq 1, the decision it names: an Outcome is recorded for a dispatch made under an earlier decision of its task, with that decision\'s Brief'
+  ]);
+});
+
+// R49-6: the reading's age is shown in minutes at 2 decimals, which can read the other way round from the comparison
+// made in milliseconds: a reading 5 ms old against 8.333333333333333e-5 min (4 ms counted exactly, R48-5) was refused as
+// "age 0 min > 0.00008333333333333333", and one 300 ms old against 0.005 min (300 ms) was summarised as "age 0.01 min,
+// max 0.005" though fresh. Then the age is shown in milliseconds as well
+test('GPT review of #193, round 49 (R49-6): a reading\'s age is shown in milliseconds too when its minutes read otherwise than the comparison', () => {
+  const read = [];
+  for (const [max, ms] of [[8.333333333333333e-5, 5], [0.005, 300], [0.005, 301], [30, 60000]]) {
+    const policy = usagePolicy((u) => { u['reading-max-age-minutes'] = max; });
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW), NOW, policy).code, 0);
+    const d = decideOn(req({ taskId: `r496-${ms}`, now: isoAt(NOW_MS + ms) }), trace, policy);
+    const s = cli(['usage', '--trace', trace, '--now', isoAt(NOW_MS + ms), '--policy', policy]);
+    read.push(`max ${max}, ${ms} ms: decide ${d.route}${d.route === 'blocked' ? ` (${d.decision.candidates['cc-opus-high'].reason})` : ''}; usage ${s.stdout.split('\n')[0].replace('latest usage reading 2026-10-17T19:00:00Z ', '')}`);
+  }
+  assert.deepEqual(read, [
+    'max 0.00008333333333333333, 5 ms: decide blocked (usage reading stale: age 0 min (5 ms) > 0.00008333333333333333; refresh with route.mjs usage); usage (age 0 min (5 ms), max 0.00008333333333333333): stale; refresh with route.mjs usage',
+    'max 0.005, 300 ms: decide delegate; usage (age 0.01 min (300 ms), max 0.005)',
+    // controls: minutes that read the way the comparison goes are shown alone
+    'max 0.005, 301 ms: decide blocked (usage reading stale: age 0.01 min > 0.005; refresh with route.mjs usage); usage (age 0.01 min, max 0.005): stale; refresh with route.mjs usage',
+    'max 30, 60000 ms: decide delegate; usage (age 1 min, max 30)'
   ]);
 });

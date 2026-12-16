@@ -2163,6 +2163,13 @@ function maxAgeMs(cfg) {
   const ms = scaledFloor(cfg['reading-max-age-minutes'], 60000n);
   return ms > BigInt(LAST_ISO_MS - FIRST_ISO_MS) ? Infinity : Number(ms);
 }
+// a reading's age as shown beside reading-max-age-minutes: in minutes at 2 decimals, and in milliseconds as well when the
+// minutes shown would compare with the maximum otherwise than the age does: a reading 5 ms old against
+// 8.333333333333333e-5 min (4 ms) was refused as "age 0 min > 0.00008333333333333333" (GPT review of #193, round 49: R49-6)
+function ageText(age, cfg) {
+  const min = minutesOf(age);
+  return (min > cfg['reading-max-age-minutes']) === (age > maxAgeMs(cfg)) ? `${min} min` : `${min} min (${age} ms)`;
+}
 
 function usageConfig(policy) {
   const u = policy['usage-windows'];
@@ -2336,7 +2343,7 @@ const unknownReason = (reading, d) => (d.inFlight
 function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, since = { tokens: 0, unknown: null }) {
   if (!reading) return { reason: 'usage reading missing' };
   const age = nowMs - isoMs(reading.ts);
-  if (age > maxAgeMs(cfg)) return { reason: `usage reading stale: age ${minutesOf(age)} min > ${cfg['reading-max-age-minutes']}; ${USAGE_REFRESH}` };
+  if (age > maxAgeMs(cfg)) return { reason: `usage reading stale: age ${ageText(age, cfg)} > ${cfg['reading-max-age-minutes']}; ${USAGE_REFRESH}` };
   // a window's entry is its own member only (R40-2): an inherited one is no window of the reading
   for (const name of Object.keys(cfg.windows)) {
     const r = ownValue(reading.windows, name);
@@ -2401,7 +2408,7 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   if (!r) return { reading: null, text: `no usage reading recorded in ${usagePath(traceDir)}; paste one with route.mjs usage <reading.json>\n` };
   const age = nowMs - isoMs(r.ts);
   const max = cfg['reading-max-age-minutes'];
-  const lines = [`latest usage reading ${r.ts} (age ${minutesOf(age)} min, max ${max})${age > maxAgeMs(cfg) ? `: stale; ${USAGE_REFRESH}` : ''}`];
+  const lines = [`latest usage reading ${r.ts} (age ${ageText(age, cfg)}, max ${max})${age > maxAgeMs(cfg) ? `: stale; ${USAGE_REFRESH}` : ''}`];
   const since = dispatchedSince(readLedger(traceDir), r, nowMs);
   if (since.unknown) lines.push(`  dispatched and not in the reading: unknown (${unknownReason(r, since.unknown)})`);
   else if (since.inexact) lines.push('  dispatched and not in the reading: past 2^53 - 1 tokens, which a double does not hold exactly; not counted, and no headroom is computed');

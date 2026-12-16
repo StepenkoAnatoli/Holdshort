@@ -1992,7 +1992,10 @@ requires, in this order:
    `usage reading missing`, or `usage reading stale: age N min > 30; refresh with route.mjs usage`. The limit is
    counted in whole milliseconds, rounded down, exactly from the number as written, here and in the summary `usage`
    prints (GPT review of #193, round 48: R48-5: `8.333333333333333e-5` minutes is 4.9999999999999998 ms, but its
-   product with 60000 as a double is 5, so a reading 5 ms old passed as fresh);
+   product with 60000 as a double is 5, so a reading 5 ms old passed as fresh). `N` is the age in minutes at 2
+   decimals, followed by the age in milliseconds, `N min (M ms)`, here and in the summary, when the minutes shown would
+   compare with the limit otherwise than the age does (round 49: R49-6: a reading 5 ms old was refused as `age 0 min >
+   0.00008333333333333333`);
 2. no window has reset since the reading (`now < resets-at` for each window). Otherwise:
    `usage window <w> reset at <iso> after the reading; refresh with route.mjs usage`;
 3. for each window,
