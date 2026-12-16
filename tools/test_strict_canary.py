@@ -174,6 +174,14 @@ class FakeApi:
         self.pr_closed = False
         self.stale_after_close = False  # the listing still shows this run's PR after it closed
         self.pr_number_override = None  # the number the listing reports for this run's PR
+        # Payloads the PR listing returns first, one per read, before the model.
+        self.pulls_listing_sequence: list = []
+        # The commit update-branch makes: its parents (update-branch merges the
+        # base into the head, so [old head, main's tip]); main's tip once the
+        # branch is refreshed; and what compare says of <commit>...<main tip>.
+        self.refresh_parents = [HEAD1, TIP]
+        self.main_tip_after_refresh: str | None = None
+        self.ancestor_status = "ahead"
         # Refs left behind by an earlier run: creating one again answers 422.
         self.existing_refs = set(existing_refs)
         self.ref_sha_override: str | None = None  # what an existing ref points at, if not BASE
@@ -201,6 +209,8 @@ class FakeApi:
         repo_prefix = f"/repos/{REPO}"
 
         if method == "GET" and path == f"{repo_prefix}/commits/main":
+            if self.refreshed and self.main_tip_after_refresh:
+                return 200, {"sha": self.main_tip_after_refresh}
             return 200, {"sha": TIP}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/commits?sha=main"):
@@ -234,7 +244,9 @@ class FakeApi:
 
         if method == "GET" and path.startswith(f"{repo_prefix}/git/commits/"):
             sha = path.rsplit("/", 1)[1]
-            return 200, {"sha": sha, "tree": {"sha": "7" * 40}}
+            parents = {HEAD2: self.refresh_parents, HEAD1: [BASE]}.get(sha, [])
+            return 200, {"sha": sha, "tree": {"sha": "7" * 40},
+                         "parents": [{"sha": parent} for parent in parents]}
 
         if method == "POST" and path == f"{repo_prefix}/git/trees":
             self.trees.append(body or {})
@@ -266,6 +278,9 @@ class FakeApi:
                 return 200, {"ref": name, "object": {"sha": BASE}}
             current = HEAD2 if (self.refreshed and self.ref_sha == HEAD1) else self.ref_sha
             return 200, {"ref": name, "object": {"sha": self.ref_sha_override or current}}
+
+        if method == "GET" and path.startswith(f"{repo_prefix}/compare/") and "/compare/main..." not in path:
+            return 200, {"status": self.ancestor_status}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/compare/"):
             behind, ahead = self.compare
@@ -337,6 +352,8 @@ class FakeApi:
 
         if method == "GET" and path.startswith(f"{repo_prefix}/pulls?"):
             self.pulls_gets += 1
+            if self.pulls_listing_sequence:
+                return 200, self.pulls_listing_sequence.pop(0)
             if self.pulls_listing_override is not None:
                 return 200, self.pulls_listing_override
             import urllib.parse
@@ -1579,6 +1596,91 @@ class CleanupOwnership(unittest.TestCase):
                 self.assertTrue(canary.cleanup_failed)
                 self.assertIn("unresolved", canary.failure)
                 self.assertTrue(canary.failure.startswith("POST pulls: TimeoutError"), canary.failure)
+
+
+class OwnershipIsSticky(unittest.TestCase):
+    """GPT review of #202 at d742483. F1: once ownership is unresolved it stays
+    unresolved; a later listing that looks clean cannot authorise a delete. A
+    failed close of this run's own, identified PR is a cleanup failure, not an
+    ownership doubt. F2: after update-branch the new head becomes the owned head
+    only when it is shown to be that update: a merge whose first parent is the
+    previous owned head and whose second is main's tip (or an ancestor of it).
+    F3: the own-PR exception needs a positive integer number."""
+
+    def test_an_unresolved_listing_then_an_empty_one_does_not_delete(self):
+        api = FakeApi(lose_response={"pulls": "transport"})
+        api.pulls_listing_sequence = [{"message": "not a list"}, []]
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.failure.startswith("POST pulls: TimeoutError"), canary.failure)
+        self.assertIn("manual cleanup", canary.failure)
+        self.assertTrue(canary.ownership_unresolved)
+
+    def test_a_failed_close_of_this_runs_pr_is_not_an_ownership_doubt(self):
+        api = FakeApi(close_status=500)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertFalse(canary.ownership_unresolved)
+        self.assertIn("closing PR #99", canary.failure)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_refreshed_head_with_another_first_parent_is_not_owned(self):
+        api = FakeApi()
+        api.refresh_parents = ["9" * 40, TIP]
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.ownership_unresolved)
+        self.assertIn("update-branch", canary.failure)
+        self.assertIn("manual cleanup", canary.failure)
+
+    def test_a_refreshed_head_that_is_not_a_merge_is_not_owned(self):
+        api = FakeApi()
+        api.refresh_parents = [HEAD1]
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.ownership_unresolved)
+
+    def test_the_genuine_update_branch_merge_is_owned(self):
+        api = FakeApi()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(len(api.calls_matching("GET", f"/git/commits/{HEAD2}")), 1)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        self.assertFalse(canary.ownership_unresolved)
+
+    def test_a_merge_of_an_older_main_tip_is_owned_when_it_is_an_ancestor(self):
+        # main moved on between the probe's read and the merge (update-branch
+        # merged c...), and again before the check (tip e...): c is not the tip
+        # read before, but main still contains it.
+        api = FakeApi()
+        api.refresh_parents = [HEAD1, "c" * 40]
+        api.main_tip_after_refresh = "e" * 40
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        self.assertEqual(len(api.calls_matching("GET", f"/compare/{'c' * 40}...{'e' * 40}")), 1)
+
+    def test_a_second_parent_that_is_not_in_main_is_not_owned(self):
+        api = FakeApi()
+        api.refresh_parents = [HEAD1, "d" * 40]
+        api.ancestor_status = "diverged"
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.ownership_unresolved)
+
+    def test_a_listed_number_equal_but_not_an_int_is_not_this_runs_pr(self):
+        api = FakeApi()
+        api.stale_after_close = True
+        api.pr_number_override = 99.0
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.ownership_unresolved)
 
 
 class DisposableArtifacts(unittest.TestCase):

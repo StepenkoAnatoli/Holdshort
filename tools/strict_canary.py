@@ -61,8 +61,14 @@ the end, on every path:
    lag its writes). Whenever ownership is uncertain (another commit at the
    name, a failed or malformed answer, more than one match, someone else's
    pull request on the branch), everything is left in place and reported as
-   unresolved, for manual cleanup. A read followed by a delete is not atomic,
-   so a change to the ref between them cannot be excluded. Synthetic check runs
+   unresolved, for manual cleanup, and the doubt is sticky: no later read can
+   authorise the delete. After update-branch the new head is owned only when
+   it is that update (a merge of main's tip, or a commit main contains, onto
+   the previous owned head). Remaining limits: a read followed by a delete is
+   not atomic, so a change to the ref between them cannot be excluded; the
+   open-PR listing can lag or change after it is read; and a change by someone
+   else during update-branch with the same shape as the update is not told
+   apart from it. Synthetic check runs
    cannot be deleted; they stay on the throwaway commits, which no branch
    reaches once it is deleted.
 
@@ -363,6 +369,11 @@ class StrictCanary:
         # once the ref is created, then the head update-branch was seen to move
         # it to. A delete needs a fresh read at exactly this head.
         self.owned_head: str | None = None
+        # Sticky: once any step leaves ownership in doubt, no later read can
+        # authorise a delete. Separate from cleanup_failed (a failed close of
+        # this run's own, identified pull request is not an ownership doubt).
+        self.ownership_unresolved = False
+        self.ownership_reason: str | None = None
         # Set when a create's outcome is unknown (its response was lost in
         # transit, or a 5xx came back): cleanup then looks the object up.
         self.branch_create_unknown: str | None = None  # the base it was created from
@@ -764,7 +775,43 @@ class StrictCanary:
         )
         self._step("merge-refused", f"HTTP {status}: {message}")
 
+    def _main_tip(self) -> str | None:
+        status, payload = self.api.call("GET", f"/repos/{self.repo}/commits/main")
+        sha = _field(payload, "sha") if status == 200 else None
+        return sha if isinstance(sha, str) and sha else None
+
+    def _update_provenance(self, new_head: str, previous: str, main_before: str | None) -> str | None:
+        """Why `new_head` cannot be shown to be this run's update-branch, or
+        None. update-branch merges the base into the head, so its commit is a
+        merge whose first parent is the previous owned head and whose second
+        is main's tip at the refresh, or a commit main still contains if main
+        moved on. Any other shape is not taken as this run's."""
+        status, commit = self.api.call("GET", f"/repos/{self.repo}/git/commits/{new_head}")
+        if status != 200:
+            return f"GET git/commits/{new_head[:7]} -> HTTP {status}"
+        parents = [_field(parent, "sha") for parent in (_field(commit, "parents") or [])
+                   if isinstance(parent, dict)]
+        if len(parents) != 2 or parents[0] != previous:
+            return (f"{new_head[:7]} is not a merge onto this run's head {previous[:7]} "
+                    f"(parents {[str(sha)[:7] for sha in parents]})")
+        merged = parents[1]
+        if not isinstance(merged, str) or not merged:
+            return f"{new_head[:7]}'s second parent is unreadable"
+        if merged == main_before:
+            return None
+        tip = self._main_tip()
+        if tip is None:
+            return "main's tip could not be read to place the merged commit"
+        if merged == tip:
+            return None
+        status, compare = self.api.call("GET", f"/repos/{self.repo}/compare/{merged}...{tip}")
+        if status == 200 and _field(compare, "status") in ("ahead", "identical"):
+            return None
+        return (f"{new_head[:7]} merged {merged[:7]}, which main {tip[:7]} does not contain "
+                f"(compare -> HTTP {status}, {_field(compare, 'status')!r})")
+
     def _refresh(self) -> str:
+        main_before = self._main_tip()
         status, payload = self.api.call(
             "PUT",
             f"/repos/{self.repo}/pulls/{self.pr}/update-branch",
@@ -802,8 +849,16 @@ class StrictCanary:
             "this run cannot separate staleness from a blanket block",
         )
         self._step("refreshed", f"head {self.head[:7]} -> {new_head[:7]}")
+        reason = self._update_provenance(new_head, self.owned_head or self.head, main_before)
+        if reason is None:
+            self.owned_head = new_head
+        else:
+            # The probe goes on (its verdict is about strict mode); the branch
+            # stays this run's only at the previous head, and cleanup will
+            # leave it in place and report why.
+            self.ownership_unresolved = True
+            self.ownership_reason = f"the refreshed head is not shown to be this run's update-branch: {reason}"
         self.head = new_head
-        self.owned_head = new_head
         return new_head
 
     def _confirm_read(self, read, present) -> tuple[int, object, int]:
@@ -821,7 +876,9 @@ class StrictCanary:
             self._pause(deadline)
 
     def _unresolved(self, message: str) -> None:
+        """An ownership doubt: reported, and sticky for the rest of cleanup."""
         self.cleanup_failed = True
+        self.ownership_unresolved = True
         self._fail(f"cleanup unresolved: {message}")
 
     def _reconcile_lost_creates(self) -> None:
@@ -935,9 +992,28 @@ class StrictCanary:
         created the ref once is not enough: a fresh read must show it at the
         head this run expects to own, and no open pull request other than this
         run's own may head it (deleting a branch closes the pull requests it
-        heads). Otherwise nothing is deleted and cleanup is reported as
-        unresolved, for manual cleanup. A read followed by a delete is not
-        atomic: a change to the ref between them cannot be excluded."""
+        heads), and no earlier step may have left ownership unresolved: the
+        doubt is sticky, so a later clean-looking read cannot authorise the
+        delete. Otherwise nothing is deleted and cleanup is reported as
+        unresolved, for manual cleanup. Remaining limits: a read followed by a
+        delete is not atomic, so a change to the ref between them cannot be
+        excluded; the open-PR listing can lag or change after it is read; and
+        a change by someone else during update-branch that has the same shape
+        as the update (a merge of main onto this run's head) is not told apart
+        from it."""
+        if self.ownership_unresolved:
+            if self.ownership_reason:
+                self._unresolved(
+                    f"branch {self.branch} not deleted: {self.ownership_reason}; left in place for "
+                    "manual cleanup"
+                )
+                self.ownership_reason = None
+            else:
+                self._fail(
+                    f"cleanup unresolved: branch {self.branch} not deleted, as ownership is "
+                    "unresolved (above); left in place for manual cleanup"
+                )
+            return False
         status, ref, reads = self._confirm_read(
             lambda: self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}"),
             lambda st, ref: st == 200,
@@ -961,7 +1037,8 @@ class StrictCanary:
             )
             return False
         others = [pull for pull in pulls
-                  if not (self.pr is not None and _field(pull, "number") == self.pr)]
+                  if not (self.pr is not None and positive_int(_field(pull, "number"))
+                          and _field(pull, "number") == self.pr)]
         if others or len(pulls) >= 100:
             numbers = ", ".join(f"#{_field(pull, 'number')}" for pull in others[:5]) or "more than one page"
             self._unresolved(
