@@ -1410,6 +1410,17 @@ class StrictCanary:
         ]
         if any(pull in opened for pull in same) or any(_field(pull, "state") != "closed" for pull in same):
             return False
+        # GitHub's state=closed listing holds merged pull requests too. A
+        # canary pull request that was merged is the regression this probe
+        # exists to catch, never "already closed".
+        if any(_field(pull, "merged_at") or _field(pull, "merged") is True for pull in same):
+            self.merged = True
+            self._fail(
+                f"PROTECTION REGRESSED: pull request #{number} of this run, whose create answer was "
+                f"lost, is listed as MERGED. Strict mode may not be enforced. The marker {MARKER_PATH} "
+                "may now be on main — revert the canary merge."
+            )
+            return True
         self.cleanup.append(f"PR #{number} was created and is already closed")
         return True
 

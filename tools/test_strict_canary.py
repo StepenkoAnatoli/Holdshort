@@ -3197,6 +3197,29 @@ class ReviewRound2f2b813(unittest.TestCase):
         self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
 
 
+class BreakTestE54771b(unittest.TestCase):
+    """Break test of e54771b. Each test is red on e54771b."""
+
+    def test_f1_a_merged_pr_in_the_closed_listing_is_a_regression_not_already_closed(self):
+        # GitHub's state=closed listing holds merged pull requests too, with
+        # "state": "closed" and merged_at set. After a 2xx create whose body
+        # was lost, such an entry was logged as "already closed": no alarm.
+        merged = [{"number": 99, "state": "closed", "merged_at": "2026-12-16T00:00:00Z",
+                   "base": {"ref": "main"}}]
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], merged)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+        self.assertNotIn("already closed", " ".join(canary.cleanup))
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        # Control: the same entry without merged_at is still "already closed".
+        closed = [{"number": 99, "state": "closed", "merged_at": None, "base": {"ref": "main"}}]
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], closed)
+        self.assertFalse(canary.merged)
+        self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+
+
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
     reads that only gather evidence of update-branch's provenance are retried
