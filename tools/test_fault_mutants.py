@@ -6928,6 +6928,40 @@ class Matcher(unittest.TestCase):
             self.assertTrue(proved)
             self.assertIn([st.st_dev, st.st_ino], files)
 
+    def test_r49_f2_a_forwarded_missing_relative_program_is_looked_up_as_the_child_spells_it(self):
+        """GPT on 6208d75, F2: the forwarded command's absence check joined the working directory's spelling to a
+        relative operand and looked that longer string up: near the whole-path limit, with a missing last component,
+        the child's lookup and the walk agree on ENOENT while the joined lookup fails with ENAMETOOLONG, so the lookup
+        was unknown and the proved absence not recorded. Now a relative operand is looked up from the directory the
+        child enters (its descriptor), as given. Launch-level: the boundary operand is a positive absence, its walk
+        proved. Controls: the short spelling; the program made there (found: an identity, no absence)."""
+        import errno
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            name = "./" * ((4093 - len("holdshort-x")) // 2) + "holdshort-x"
+            self.assertTrue(len(name) < 4096 < len(td) + 1 + len(name))
+            fd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(FileNotFoundError):  # the child's own lookup: ENOENT
+                    os.stat(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+            with self.assertRaises(OSError) as caught:  # the joined spelling: too long for one lookup
+                os.stat(os.path.join(td, name))
+            self.assertEqual(caught.exception.errno, errno.ENAMETOOLONG)
+            env = {"PATH": os.path.join(td, "bin")}
+            for operand in (name, "./holdshort-x"):
+                with self.subTest(operand=len(operand)):
+                    got = tool._launch_identity(None, [PY, "k.py", "--", operand], td, env)
+                    self.assertNotIn("forward_program", got.get("unproved", []))
+                    self.assertEqual((got.get("forward_lookup"), got["forward_missing"]), ("absent", True))  # GPT's
+            Path(td, "holdshort-x").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(Path(td, "holdshort-x"), 0o755)
+            got = tool._launch_identity(None, [PY, "k.py", "--", name], td, env)
+            st = os.stat(Path(td, "holdshort-x"))
+            self.assertEqual((got["forward_program_id"], got["forward_missing"]), ([st.st_dev, st.st_ino], False))
+
     def test_r49_f1_a_relative_script_link_has_the_absolute_spellings_identity_and_digest(self):
         """GPT on 6208d75, F1: the relative script's digest was read by a completion's open (O_NOFOLLOW), so a
         relative script whose last component is a link had a proved walk and its identity but no digest, while its

@@ -5336,22 +5336,26 @@ def _ident(path: str | None) -> tuple:
         return None, type(e).__name__
 
 
-def _lookup(name: str, where: str, entries: list) -> tuple:
+def _lookup(name: str, where: str, entries: list, dir_fd: int | None = None) -> tuple:
     """(the real path of the program a child given name would run, "found"), or (None, "absent") when every
     candidate (the one path, or name in each of the child's absolute PATH entries) is missing (ENOENT, ENOTDIR): a
     positive absence; or (None, "unknown"): a candidate present but not an executable file, or any other error (GPT on
-    ea76fca, F3)."""
+    ea76fca, F3). A name with a separator is looked up as the child spells it: a relative one from dir_fd, the
+    directory the child enters (else from this process's working directory, the one it inherits), never joined to
+    where's spelling (GPT on 6208d75, F2)."""
     import stat
     path = os.sep in name or (os.altsep and os.altsep in name)
-    for c in [os.path.join(where, name)] if path else [os.path.join(e, name) for e in entries]:
+    candidates = ([(name, None if os.path.isabs(name) else dir_fd)] if path
+                  else [(os.path.join(e, name), None) for e in entries])
+    for c, fd in candidates:
         try:
-            st = os.stat(c)
+            st = os.stat(c, dir_fd=fd)
         except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError):
             return None, "unknown"
-        if stat.S_ISREG(st.st_mode) and os.access(c, os.X_OK):
-            return os.path.realpath(c), "found"
+        if stat.S_ISREG(st.st_mode) and os.access(c, os.X_OK, dir_fd=fd):
+            return os.path.realpath(os.path.join(where, c)), "found"
         return None, "unknown"
     return None, "absent"
 
@@ -5531,8 +5535,11 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
                                          "forward_program")
         out["forward_program_id"], err = known.get(out["forward_program"]) or _ident(out["forward_program"])  # (F2)
         if given and search is None and out["forward_program_id"] is None:  # none: the lookup's own verdict, a
-            out["forward_lookup"] = _lookup(os.fsdecode(given[0]), where,  # positive absence only when every
-                                            os.get_exec_path(env))[1]  # candidate is missing (GPT on ea76fca, F3)
+            first = os.fsdecode(given[0])  # positive absence only when every candidate is missing (GPT on ea76fca,
+            lost = given_cwd is not None and entered is None and not os.path.isabs(first)  # F3); a relative operand
+            out["forward_lookup"] = "unknown" if lost else _lookup(  # looked up from the directory entered, as the
+                first, where, os.get_exec_path(env), entered if given_cwd is not None else None)[1]  # child spells
+            # it (GPT on 6208d75, F2)
         out["forward_missing"] = out.get("forward_lookup") == "absent" and err is None
         if search is not None:
             out["search"] = search
