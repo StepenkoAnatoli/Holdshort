@@ -787,50 +787,107 @@ def guard_limits(limits: dict, totals: dict, reservation: dict, elapsed_s: float
     return None
 
 
+def _is_count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _is_dollars(value) -> bool:
+    """None, or a finite non-negative number (an int beyond float range is not)."""
+    if value is None:
+        return True
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def _is_instant(value) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _optional(row: dict, key: str, check) -> bool:
+    """A field older rows may lack: absent passes, present must pass `check`."""
+    return key not in row or check(row[key])
+
+
+# Every field a reader of the run journal indexes or parses, by row kind, with its type (GPT round 13 of #195, F2):
+#   run-start: manifest_sha256, mode (resume, rescore, export), started_at (parsed by resume; exported);
+#   start: cell_id; cell with profile_id, order_condition, sequence, repeat (_base); started_at (parsed by
+#     _record_interrupted); prompt_sha256; reservation with input_tokens, output_tokens and usd (an interrupted
+#     cell's spend); charge (cross-run recovery);
+#   end: cell_id, sequence (sorting), status, sent, provider (provider stops), profile_id (profile stops),
+#     attribution (export), spend (totals), score with dimensions, envelope, mismatch_ids (export), raw_sha256
+#     (rescore), http_status (stops), provider_cost_check (cost stops, reconcile).
+# Legacy shapes accepted: a run-start without smoke, a start without charge (before round 8), an end without
+# provider_cost_check (before PR #138).
+JOURNAL_KINDS = ("run-start", "start", "end")
+
+
 def _journal_record(event) -> bool:
-    """A row a journal can hold: an object with a string event. A start or end also names its cell by a string;
-    a start carries its cell and reservation objects, an end a spend object or none, and a run-start its manifest
-    digest, mode and start time as strings."""
-    if not isinstance(event, dict) or type(event.get("event")) is not str:
+    """A row the journal's readers can use: exactly the fields above, each of its type."""
+    if not isinstance(event, dict) or event.get("event") not in JOURNAL_KINDS:
         return False
     kind = event["event"]
-    if kind in ("start", "end") and type(event.get("cell_id")) is not str:
+    if kind == "run-start":
+        return (type(event.get("manifest_sha256")) is str and event.get("mode") in ("live", "dry-run")
+                and _is_instant(event.get("started_at")) and _optional(event, "smoke", lambda v: type(v) is bool))
+    if type(event.get("cell_id")) is not str:
         return False
     if kind == "start":
-        return isinstance(event.get("cell"), dict) and isinstance(event.get("reservation"), dict)
-    if kind == "end":
-        spend = event.get("spend")
-        if type(event.get("sequence")) is not int:
-            return False
-        if spend is None:
-            return True
-        if not isinstance(spend, dict):
-            return False
-        usd = spend.get("usd")
-        try:
-            usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
-        except OverflowError:
-            usd_ok = False
-        return usd_ok and all(spend.get(k) is None or (type(spend.get(k)) is int and spend[k] >= 0)
-                              for k in ("input_tokens", "output_tokens"))
-    if kind == "run-start":
-        return all(type(event.get(k)) is str for k in ("manifest_sha256", "mode", "started_at"))
-    return True
+        cell, reservation = event.get("cell"), event.get("reservation")
+        return (isinstance(cell, dict) and type(cell.get("profile_id")) is str
+                and type(cell.get("order_condition")) is str and _is_count(cell.get("sequence"))
+                and _is_count(cell.get("repeat")) and _is_instant(event.get("started_at"))
+                and type(event.get("prompt_sha256")) is str and isinstance(reservation, dict)
+                and _is_count(reservation.get("input_tokens")) and _is_count(reservation.get("output_tokens"))
+                and "usd" in reservation and _is_dollars(reservation["usd"])
+                and _optional(event, "charge", lambda v: isinstance(v, dict)))
+    spend, score = event.get("spend"), event.get("score")
+    return (_is_count(event.get("sequence")) and event.get("status") in STATUSES
+            and type(event.get("sent")) is bool and type(event.get("provider")) is str
+            and type(event.get("profile_id")) is str
+            and "attribution" in event and (event["attribution"] is None or isinstance(event["attribution"], dict))
+            and "spend" in event
+            and (spend is None or (isinstance(spend, dict) and _is_dollars(spend.get("usd"))
+                                   and all(spend.get(k) is None or _is_count(spend[k])
+                                           for k in ("input_tokens", "output_tokens"))))
+            and "score" in event
+            and (score is None or (isinstance(score, dict) and isinstance(score.get("dimensions"), dict)
+                                   and isinstance(score.get("envelope"), dict)
+                                   and isinstance(score.get("mismatch_ids"), list)))
+            and "raw_sha256" in event and (event["raw_sha256"] is None or type(event["raw_sha256"]) is str)
+            and "http_status" in event
+            and (event["http_status"] is None or type(event["http_status"]) is int)
+            and _optional(event, "provider_cost_check", lambda v: v is None or type(v) is str))
+
+
+# Every field a reader of an authorization ledger indexes, by line kind (GPT round 13 of #195, F3): a reserve or
+# settle has calls and usd present (totals index both; an explicit null usd is valid, a missing one is not); a nonce
+# is a key of the settle and reconcile maps, so a string when present; run_id and cell_id go to journal recovery,
+# reserved_at to the stale check and hold to the hold check, each a string when present; reconciled a bool. Legacy
+# shapes accepted: a reserve or settle without a nonce (a nonce-less reservation counts in full), a reserve without
+# reserved_at (before round 8), a separate hold line (round 8, before the hold moved into the settle).
+LEDGER_KINDS = ("reserve", "settle", "hold")
 
 
 def _ledger_record(event) -> bool:
-    """A line a ledger can hold: an object with a string event; a reserve or settle has an int call count and a
-    finite non-negative dollar figure, or none."""
-    if not isinstance(event, dict) or type(event.get("event")) is not str:
+    """A line the ledger's readers can use: exactly the fields above, each of its type."""
+    if not isinstance(event, dict) or event.get("event") not in LEDGER_KINDS:
         return False
-    if event["event"] in ("reserve", "settle"):
-        usd = event.get("usd")
-        try:
-            usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
-        except OverflowError:
-            usd_ok = False
-        return type(event.get("calls")) is int and event["calls"] >= 0 and usd_ok
-    return True
+    text = lambda v: v is None or type(v) is str  # noqa: E731
+    shared = (_optional(event, "nonce", text) and _optional(event, "run_id", text)
+              and _optional(event, "cell_id", text))
+    if event["event"] == "hold":
+        return shared and _optional(event, "check", text)
+    return (shared and _is_count(event.get("calls")) and "usd" in event and _is_dollars(event["usd"])
+            and _optional(event, "reserved_at", text) and _optional(event, "hold", text)
+            and _optional(event, "reconciled", lambda v: type(v) is bool))
 
 
 # The journal keeps at most this many characters of a cell's reason. A refusal puts its guidance first and its
@@ -843,6 +900,28 @@ def _fit(guidance: str, context: str) -> str:
     if len(context) > room:
         context = context[:max(room - 1, 0)] + "…"
     return guidance + context
+
+
+Blocker = ct.Blocker
+# compact remedies of the runner's live-precondition blockers (each whole in a combined refusal)
+REMEDY_IDENTITY = "resolve the model identity"
+REMEDY_LOCAL_RECORD = "record the local artifact"
+REMEDY_ADAPTER = "fix the adapter mapping"
+REMEDY_PRICE = "use a priced sheet row"
+REMEDY_KEY = "set a valid API key"
+REMEDY_AUTHORIZATION = "qualify the authorization record"
+REMEDY_EGRESS = "approve private_task_sets or use a public set"
+
+
+def blockers_reason(blockers: list, lead: str = "live preconditions not met") -> str:
+    """One refusal for several blockers: every blocker's compact remedy first, whole and once each, then their
+    texts, shortened to fit (GPT round 13 of #195, F1)."""
+    remedies = []
+    for blocker in blockers:
+        remedy = getattr(blocker, "remedy", None) or "see the detail"
+        if remedy not in remedies:
+            remedies.append(remedy)
+    return _fit(f"{lead}; to fix: {'; '.join(remedies)}. Detail: ", "; ".join(str(b) for b in blockers))
 
 
 def hold_refusal(provider: str, hold: dict) -> str:
@@ -1030,29 +1109,32 @@ class Runner:
         reasons = []
         provider = profile["provider"]
         if profile["identity_status"] == "unresolved":
-            reasons.append("model identity is unresolved in the manifest; resolve it and freeze a new manifest")
+            reasons.append(Blocker(REMEDY_IDENTITY, "model identity is unresolved in the manifest; resolve it and "
+                                   "freeze a new manifest"))
         if provider == "local" and any(v is None for v in profile["local"].values()):
-            reasons.append("local artifact, quantization, runtime, context limit or hardware is unrecorded")
+            reasons.append(Blocker(REMEDY_LOCAL_RECORD, "local artifact, quantization, runtime, context limit or "
+                                   "hardware is unrecorded"))
         if provider == "anthropic":
             mapped = ct.da.MODEL_FOR_PROFILE.get(profile["adapter_profile"])
             if mapped != profile["model"]:
-                reasons.append("manifest model differs from dispatch_adapter's profile mapping")
+                reasons.append(Blocker(REMEDY_ADAPTER, "manifest model differs from dispatch_adapter's profile mapping"))
         if provider != "local" and not cm.is_router(profile):  # a router's ceiling is checked by the manifest
             revision, row = price_row(self.manifest, profile, self.root)
             if row is None:
-                reasons.append(f"price row is unpriced (sheet revision {revision!r}); dollar limits cannot be "
-                               "enforced")
+                reasons.append(Blocker(REMEDY_PRICE, f"price row is unpriced (sheet revision {revision!r}); dollar "
+                                       "limits cannot be enforced"))
         problem = ct.key_problem(self.env, ct.KEY_ENV[provider])  # unset, blank, or a malformed value
         if problem:
-            reasons.append(problem)
+            reasons.append(Blocker(REMEDY_KEY, problem))
         if provider == "local" and ct.key_value(self.env, ct.LOCAL_KEY_ENV) is not None:
             problem = ct.key_problem(self.env, ct.LOCAL_KEY_ENV)  # optional, but never sent malformed
             if problem:
-                reasons.append(problem)
+                reasons.append(Blocker(REMEDY_KEY, problem))
         try:
             record = self.authorized_record(profile, now)
         except ct.TransportFailure as error:
-            reasons.append(str(error))
+            reasons.append(Blocker(REMEDY_EGRESS if error.reason == "private-egress" else REMEDY_AUTHORIZATION,
+                                   str(error)))
         else:
             if provider == "openrouter" and not problem and self.live:  # the key is read in live mode only
                 reasons.extend(self._openrouter_key_problems(record))
@@ -1060,7 +1142,7 @@ class Runner:
         # and the missing private-set approval are both listed, once each
         egress = self.private_egress_problem(profile)
         if egress and egress not in reasons:
-            reasons.append(egress)
+            reasons.append(Blocker(REMEDY_EGRESS, egress))
         return reasons
 
     def authorized_record(self, profile: dict, now: datetime) -> dict:
@@ -1090,7 +1172,7 @@ class Runner:
             except ct.TransportFailure as error:
                 self._openrouter_key = error
         if isinstance(self._openrouter_key, ct.TransportFailure):
-            return [str(self._openrouter_key)]
+            return [Blocker(ct.REMEDY_KEY_READ, str(self._openrouter_key))]
         return ct.openrouter_key_problems(self._openrouter_key, record, private_task_set=self.private_set)
 
     def private_egress_problem(self, profile: dict) -> Optional[str]:
@@ -1160,7 +1242,8 @@ class Runner:
 
     def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
-                 "reason": None if reason is None else str(reason)[:REASON_LIMIT]}
+                 # every reason through the one bounder; builders with guidance already fit it, remedy first
+                 "reason": None if reason is None else _fit("", str(reason))}
         self.journal.append(event)
         return event
 
@@ -1560,7 +1643,7 @@ class Runner:
                     continue
                 blockers = self.live_blockers(profile, now)
                 if blockers:
-                    self._end(base, "refused", "live-preconditions", "; ".join(blockers))
+                    self._end(base, "refused", "live-preconditions", blockers_reason(blockers))
                     continue
             transport = self._transport_for(profile)
             if isinstance(transport, ct.TransportFailure):
@@ -1593,13 +1676,14 @@ class Runner:
                     record = self.authorized_record(profile, self.wall_fn())
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
-                              f"the authorization no longer passed at the reservation: {error}")
+                              blockers_reason([Blocker(REMEDY_AUTHORIZATION, str(error))],
+                                              lead="the authorization no longer passed at the reservation"))
                     continue
                 # the run key's limit and workspace against the record charged (the key read is cached per run)
                 key_problems = self._openrouter_key_problems(record) if profile["provider"] == "openrouter" else []
                 if key_problems:
                     self._end(base, "refused", "live-preconditions",
-                              "the authorization no longer passed at the reservation: " + "; ".join(key_problems))
+                              blockers_reason(key_problems, lead="the authorization no longer passed at the reservation"))
                     continue
                 ledger = self.ledger(profile["provider"], record)
                 try:  # the same record, checked again inside the ledger lock: waiting for it can outlive the record
@@ -1612,7 +1696,9 @@ class Runner:
                                      if holds else None))
                 except ct.TransportFailure as error:
                     self._end(base, "refused", "live-preconditions",
-                              f"the authorization no longer passed when the spend ledger was locked: {error}")
+                              blockers_reason([Blocker(REMEDY_AUTHORIZATION, str(error))],
+                                              lead="the authorization no longer passed when the spend ledger was "
+                                                   "locked"))
                     continue
                 if spent is not None and spent.get("hold"):
                     self._end(base, "refused", "authorization-hold", hold_refusal(profile["provider"], spent["hold"]))

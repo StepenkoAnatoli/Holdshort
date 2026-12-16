@@ -307,10 +307,17 @@ once rather than after the stale window. A readable journal counts as trusted
 only if every row is a journal record (an object with a string `event`, and a
 string `cell_id` on a start or end); one row that is not makes recovery
 unavailable, never "no end recorded". The run's own journal and the ledger are checked
-the same way as they are loaded: a row that is not a journal record, or a
-ledger line that is not a ledger record (an int call count, finite non-negative
-dollars), refuses the resume or the reservation and names its line, and is kept
-as found.
+the same way as they are loaded, against every field a reader uses (a start's
+cell and reservation keys and its parsed `started_at`; an end's status, sent,
+provider, profile, attribution, spend, score and http status; a ledger line's
+`calls` and `usd`, both present, and its nonce, a string when present). A row
+or line that fails refuses the resume or the reservation, names its line, and
+is kept as found. Older shapes stay accepted: a start without `charge`, an end
+without `provider_cost_check`, a nonce-less reserve, a separate hold line.
+
+A refusal that lists several live-precondition blockers names each one's
+compact remedy first ("live preconditions not met; to fix: …"), then the
+details, so the 300 characters the journal keeps never cut a remedy off.
 
 The residual risk is an auxiliary charge the reservation does not model (a
 plugin that ran despite the statement, say). Nothing bounds it before the call:

@@ -723,6 +723,22 @@ def openrouter_key_info(key: str, *, opener=None, timeout_s: float = 30) -> dict
     return data
 
 
+class Blocker(str):
+    """A live-precondition blocker: its full text, plus `remedy`, a compact instruction. A combined refusal lists
+    the remedies first, whole, and the texts after (comparison_runner.blockers_reason)."""
+
+    def __new__(cls, remedy: str, text: str):
+        blocker = super().__new__(cls, text)
+        blocker.remedy = remedy
+        return blocker
+
+
+# compact remedies of the run-key blockers (each whole in a combined refusal)
+REMEDY_KEY_LIMIT = "set the key's credit limit <= allowance"
+REMEDY_KEY_RESET = "set the key limit to never reset"
+REMEDY_KEY_WORKSPACE = "use a key in the stated workspace"
+REMEDY_KEY_WORKSPACE_PRIVATE = "use a public set or a workspace-reporting key"
+REMEDY_KEY_READ = "make the run key readable (GET /api/v1/key)"
 KEY_CHECKS_UNVERIFIED = ("the OpenRouter run key's credit limit and workspace are unverified: they are read (GET "
                          "/api/v1/key) only in live mode, before the first OpenRouter cell")
 
@@ -738,21 +754,27 @@ def openrouter_key_problems(info: dict, record: dict, *, private_task_set: bool)
     limit, allowance = info.get("limit"), record.get("spend_allowance_usd")
     if (type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
             or type(allowance) not in (int, float) or limit > allowance):
-        problems.append(f"the OpenRouter run key must have its own credit limit, above 0 and no higher than the "
-                        f"authorization's spend_allowance_usd ({allowance!r}); its limit is {_provider_token(limit)} "
-                        "(null is unlimited): set one in OpenRouter's key settings, the backstop behind the runner's "
-                        "reservation")
+        problems.append(Blocker(REMEDY_KEY_LIMIT,
+                                f"the OpenRouter run key must have its own credit limit, above 0 and no higher than the "
+                                f"authorization's spend_allowance_usd ({allowance!r}); its limit is "
+                                f"{_provider_token(limit)} (null is unlimited): set one in OpenRouter's key settings, "
+                                "the backstop behind the runner's reservation"))
     if info.get("limit_reset") is not None:
-        problems.append(f"the OpenRouter run key's credit limit resets ({_provider_token(info.get('limit_reset'))}); a "
-                        "resetting limit is no backstop for the run: set it to never reset")
+        problems.append(Blocker(REMEDY_KEY_RESET,
+                                f"the OpenRouter run key's credit limit resets "
+                                f"({_provider_token(info.get('limit_reset'))}); a resetting limit is no backstop for "
+                                "the run: set it to never reset"))
     workspace = info.get("workspace_id")
     stated = (record.get(PLUGIN_FREE_FIELD) or {}).get("workspace_id")
     if workspace is None:
         if private_task_set:
-            problems.append("the OpenRouter current-key read reports no workspace_id, so the run key cannot be shown to "
-                            f"be in the workspace {PLUGIN_FREE_FIELD} names; a private task set is refused")
+            problems.append(Blocker(REMEDY_KEY_WORKSPACE_PRIVATE,
+                                    "the OpenRouter current-key read reports no workspace_id, so the run key cannot "
+                                    f"be shown to be in the workspace {PLUGIN_FREE_FIELD} names; a private task set "
+                                    "is refused"))
     elif type(workspace) is not str or workspace != stated:
-        problems.append(f"the OpenRouter run key belongs to another workspace than the one {PLUGIN_FREE_FIELD} names")
+        problems.append(Blocker(REMEDY_KEY_WORKSPACE, "the OpenRouter run key belongs to another workspace than the "
+                                f"one {PLUGIN_FREE_FIELD} names"))
     return problems
 
 

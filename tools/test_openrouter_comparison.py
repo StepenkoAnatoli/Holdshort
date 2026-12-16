@@ -1088,6 +1088,192 @@ class OpenRouterRun(Temp):
                 with self.assertRaisesRegex(rn.RunRefused, f"line {count}"):
                     fx.runner(run_id="mc-run-b").run()
 
+    # -- round 13 of #195: remedy-first combined refusals; validators derived from the readers
+
+    def test_simultaneous_key_blockers_keep_every_remedy_whole(self):
+        """GPT's repro: a finite credit limit of 2 against an allowance of 1, and a monthly reset, plus a key from
+        another workspace, at the longest ids. The combined live-preconditions refusal lists every blocker's compact
+        remedy first, whole, and fits 300 characters (GPT round 13 of #195, F1)."""
+        info = {"data": {**KEY_INFO["data"], "limit": 2.0, "limit_reset": "monthly", "workspace_id": "ws-other"}}
+        fx = build(self, profiles=[or_profile(self.LONG_PROFILE, row="or-luna")], key_info=info)
+        fx.write_record("openrouter", spend_allowance_usd=1.0)
+        fx.runner(run_id=self.LONG_RUN).run()
+        reason = fx.cells()[0]["reason"]
+        self.assertEqual(fx.cells()[0]["reason_code"], "live-preconditions")
+        self.assertLessEqual(len(reason), rn.REASON_LIMIT)
+        for remedy in (ct.REMEDY_KEY_LIMIT, ct.REMEDY_KEY_RESET, ct.REMEDY_KEY_WORKSPACE):
+            self.assertIn(remedy, reason)
+        self.assertLess(reason.index(ct.REMEDY_KEY_RESET), reason.index("Detail:"))
+
+    def test_every_live_blocker_has_a_compact_remedy_and_all_fit_together(self):
+        """Every blocker live_blockers can raise carries a compact remedy. The largest set that can occur together for
+        each provider, and each recheck at the reservation, fits with every remedy whole (F1, as a class)."""
+        remedies = {name: r for name, r in {**vars(rn), **vars(ct)}.items() if name.startswith("REMEDY_")}
+        self.assertEqual(set(remedies), {
+            "REMEDY_IDENTITY", "REMEDY_LOCAL_RECORD", "REMEDY_ADAPTER", "REMEDY_PRICE", "REMEDY_KEY",
+            "REMEDY_AUTHORIZATION", "REMEDY_EGRESS", "REMEDY_KEY_LIMIT", "REMEDY_KEY_RESET", "REMEDY_KEY_WORKSPACE",
+            "REMEDY_KEY_WORKSPACE_PRIVATE", "REMEDY_KEY_READ"})
+        worst = {  # what live_blockers can raise together for one profile (identity is checked before it in a run)
+            "openrouter": ["REMEDY_IDENTITY", "REMEDY_PRICE", "REMEDY_KEY_LIMIT", "REMEDY_KEY_RESET",
+                           "REMEDY_KEY_WORKSPACE_PRIVATE", "REMEDY_EGRESS"],
+            "openrouter, no key": ["REMEDY_IDENTITY", "REMEDY_PRICE", "REMEDY_KEY", "REMEDY_AUTHORIZATION",
+                                   "REMEDY_EGRESS"],
+            "local": ["REMEDY_IDENTITY", "REMEDY_LOCAL_RECORD", "REMEDY_KEY", "REMEDY_AUTHORIZATION", "REMEDY_EGRESS"],
+            "anthropic": ["REMEDY_IDENTITY", "REMEDY_ADAPTER", "REMEDY_PRICE", "REMEDY_KEY", "REMEDY_AUTHORIZATION",
+                          "REMEDY_EGRESS"],
+        }
+        rechecks = {  # the reservation's recheck: the authorization, or the key against the charged record
+            "the authorization no longer passed at the reservation": [
+                "REMEDY_KEY_LIMIT", "REMEDY_KEY_RESET", "REMEDY_KEY_WORKSPACE_PRIVATE"],
+            "the authorization no longer passed when the spend ledger was locked": ["REMEDY_AUTHORIZATION"],
+        }
+        cases = [(name, "live preconditions not met") for name in worst] + [(lead, lead) for lead in rechecks]
+        for case, lead in cases:
+            names = worst.get(case) or rechecks[case]
+            with self.subTest(case=case):
+                text = rn.blockers_reason([rn.Blocker(remedies[n], "x" * 200) for n in names], lead=lead)
+                self.assertLessEqual(len(text), rn.REASON_LIMIT)
+                self.assertTrue(text.startswith(lead))
+                for n in names:
+                    self.assertIn(remedies[n], text)
+
+    def test_the_reservation_recheck_refusals_are_remedy_first(self):
+        """The reservation's recheck (key against the charged record) and the ledger-lock recheck refuse remedy first
+        at the longest ids (F1)."""
+        fx = build(self, profiles=[or_profile(self.LONG_PROFILE, row="or-luna")])
+        runner = fx.runner(run_id=self.LONG_RUN)
+        real = runner.authorized_record
+        calls = {"n": 0}
+
+        def authorized_record(profile, now):
+            record = real(profile, now)
+            calls["n"] += 1
+            return {**record, "spend_allowance_usd": 5.0} if calls["n"] == 2 else record
+        runner.authorized_record = authorized_record
+        runner.run()
+        reason = fx.cells()[0]["reason"]
+        self.assertLessEqual(len(reason), rn.REASON_LIMIT)
+        self.assertTrue(reason.startswith("the authorization no longer passed at the reservation"))
+        self.assertIn(ct.REMEDY_KEY_LIMIT, reason)
+        fx = build(self, profiles=[or_profile(self.LONG_PROFILE, row="or-luna")])
+        runner = fx.runner(run_id=self.LONG_RUN)
+        real_check = runner.check_record
+        seen = {"n": 0}
+
+        def check_record(profile, record, now):
+            seen["n"] += 1
+            if seen["n"] >= 3:  # the cell's checks, the reservation's read, then the lock
+                raise ct.TransportFailure("comparison authorization for openrouter is not current " + "y" * 300,
+                                          reason="authorization", sent=False, status="refused")
+            return real_check(profile, record, now)
+        runner.check_record = check_record
+        runner.run()
+        reason = fx.cells()[0]["reason"]
+        self.assertLessEqual(len(reason), rn.REASON_LIMIT)
+        self.assertTrue(reason.startswith("the authorization no longer passed when the spend ledger was locked"))
+        self.assertIn(rn.REMEDY_AUTHORIZATION, reason)
+
+    def journal_with(self, change):
+        """A dry run's real journal with one row changed; returns (path, the 1-based line changed)."""
+        fx = build(self, profiles=[or_profile()])
+        fx.runner(live=False).run()
+        path = fx.private / "mc-test-run" / "journal.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        index = change(rows)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return fx, index + 1
+
+    def test_every_field_a_journal_reader_uses_is_checked_at_load(self):
+        """For each journal row the runner writes, every field a reader indexes or parses is required with its type
+        (timestamps parseable), so a missing or mistyped field refuses at load with its line number, never a
+        traceback downstream (GPT round 13 of #195, F2, as a class)."""
+        fields = {
+            "run-start": {"manifest_sha256": 7, "mode": 7, "started_at": "yesterday"},
+            "start": {"cell_id": 7, "cell": [], "cell.profile_id": 7, "cell.order_condition": 7, "cell.sequence": "1",
+                      "cell.repeat": "1", "started_at": "yesterday", "prompt_sha256": 7, "reservation": [],
+                      "reservation.input_tokens": "1", "reservation.output_tokens": "1", "reservation.usd": "x",
+                      "charge": []},
+            "end": {"cell_id": 7, "sequence": "1", "status": "lost", "sent": 1, "provider": 7, "profile_id": 7,
+                    "attribution": [], "spend": [], "score": [], "raw_sha256": 7, "http_status": "500",
+                    "provider_cost_check": 7},
+        }
+        optional = {"start": {"charge"}, "end": {"provider_cost_check"}}
+        for kind, wrong in fields.items():
+            for field, bad in wrong.items():
+                for variant in ("missing", "wrong type"):
+                    if variant == "missing" and field in optional.get(kind, ()):
+                        continue  # a legacy row without it is accepted (below)
+                    with self.subTest(kind=kind, field=field, variant=variant):
+                        def change(rows, kind=kind, field=field, bad=bad, variant=variant):
+                            index = next(i for i, r in enumerate(rows) if r["event"] == kind)
+                            target, key = rows[index], field
+                            if "." in field:
+                                outer, key = field.split(".")
+                                target = target[outer]
+                            if variant == "missing":
+                                target.pop(key, None)
+                            else:
+                                target[key] = bad
+                            return index
+                        fx, line = self.journal_with(change)
+                        with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} "):
+                            fx.runner(live=False).run()
+        # genuine older shapes are accepted: a start without charge, an end without provider_cost_check, a run-start
+        # without smoke
+        def legacy(rows):
+            for row in rows:
+                row.pop("charge", None)
+                if row["event"] == "end":
+                    row.pop("provider_cost_check", None)
+                if row["event"] == "run-start":
+                    row.pop("smoke", None)
+            return 0
+        fx, _ = self.journal_with(legacy)
+        fx.runner(live=False).run()
+
+    def test_every_field_a_ledger_reader_uses_is_checked(self):
+        """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
+        calls and usd present (an explicit null usd is valid, a missing one is not), a nonce is a string when
+        present, reserved_at and hold are strings when present; a legacy nonce-less reserve and a legacy hold line
+        are accepted (GPT round 13 of #195, F3, as a class)."""
+        bad_lines = [
+            {"event": "reserve", "calls": 1}, {"event": "reserve", "usd": 0.1}, {"event": "settle", "calls": 1},
+            {"event": "reserve", "calls": 1, "usd": 0.1, "nonce": 7},
+            {"event": "settle", "calls": 1, "usd": 0.1, "nonce": ["n"]},
+            {"event": "reserve", "calls": 1, "usd": 0.1, "nonce": "n", "reserved_at": 7},
+            {"event": "settle", "calls": 1, "usd": 0.1, "nonce": "n", "hold": 7},
+            {"event": "reserve", "calls": 1, "usd": 0.1, "nonce": "n", "run_id": 7},
+            {"event": "settle", "calls": 1, "usd": 0.1, "nonce": "n", "cell_id": []},
+            {"event": "hold", "check": 7}, {"event": "frobnicate"},
+        ]
+        for bad in bad_lines:
+            with self.subTest(line=repr(bad)):
+                fx = build(self, profiles=[or_profile()])
+                fx.runner(run_id="mc-run-a").run()
+                files = list((fx.private / rn.LEDGER_DIR).glob("openrouter-*.jsonl"))
+                first = json.loads(files[0].read_text(encoding="utf-8").splitlines()[0])
+                identity = {k: first[k] for k in ("provider", "manifest_sha256", "approved_at")}
+                with open(files[0], "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({**identity, **bad}) + "\n")
+                count = len(files[0].read_text(encoding="utf-8").splitlines())
+                fx.evidence = fx.evidence.parent / "evidence-b"
+                with self.assertRaisesRegex(rn.RunRefused, f"line {count} "):
+                    fx.runner(run_id="mc-run-b").run()
+        # legacy lines are accepted (they hold the allowance, as documented, but never fail the read)
+        fx = build(self, profiles=[or_profile()])
+        fx.runner(run_id="mc-run-a").run()
+        files = list((fx.private / rn.LEDGER_DIR).glob("openrouter-*.jsonl"))
+        first = json.loads(files[0].read_text(encoding="utf-8").splitlines()[0])
+        identity = {k: first[k] for k in ("provider", "manifest_sha256", "approved_at")}
+        with open(files[0], "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({**identity, "event": "reserve", "run_id": "mc-old", "cell_id": "c", "calls": 1,
+                                     "usd": None}) + "\n")
+            handle.write(json.dumps({**identity, "event": "hold", "run_id": "mc-old", "cell_id": "c", "nonce": "n",
+                                     "check": "unknown"}) + "\n")
+        fx.evidence = fx.evidence.parent / "evidence-legacy"
+        fx.runner(run_id="mc-run-b").run()
+        self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in fx.cells()))
+
     def test_a_journaled_number_beyond_float_range_is_malformed(self):
         """math.isfinite raises OverflowError on a huge integer; the validator calls such an end malformed (GPT round 9
         of #195, P3)."""
@@ -1345,8 +1531,10 @@ class OpenRouterRun(Temp):
         self.assertTrue(all(c["status"] == "refused" and not c["sent"] for c in cells), cells)
         self.assertIn("not current", " ".join(c["reason"] or "" for c in cells))
         # the file did not change, only the clock moved: the reason says the check failed, not that it changed
-        self.assertTrue(cells[0]["reason"].startswith("the authorization no longer passed at the reservation: "),
-                        cells[0]["reason"])
+        # remedy first since round 13 of #195: "<lead>; to fix: <remedy>. Detail: <the check that failed>"
+        self.assertTrue(cells[0]["reason"].startswith("the authorization no longer passed at the reservation; to fix: "
+                                                      "qualify the authorization record. Detail: "), cells[0]["reason"])
+        self.assertIn("is not current", cells[0]["reason"])
         ledgers = list((fx.private / "authorization-ledgers").glob("*.jsonl"))
         reserved = [line for path in ledgers for line in path.read_text(encoding="utf-8").splitlines()
                     if '"reserve"' in line]
