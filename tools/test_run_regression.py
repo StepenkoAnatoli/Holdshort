@@ -812,6 +812,36 @@ class LocalState(unittest.TestCase):
                         rest = [line for line in stderr.splitlines() if not line.startswith(("fatal:", "error:"))]
                         self.assertTrue(said.endswith(rest[-1]), said[-200:])     # git's last other line
 
+    def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
+        """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
+        and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po). No line was then told
+        for the cause, and with enough lines around it the cause fell in the cut. git now runs with LC_ALL=C and no
+        LANGUAGE, as the credential check asks git for its words, and with the rest of check_env() as before. The
+        gate's subprocess.run records the environment git is given (this machine may hold no translation of git's
+        to show the words themselves); git runs and answers."""
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            given: list[dict] = []
+
+            def run(cmd, **kwargs):
+                if cmd[:3] == ["git", "-C", str(own)]:
+                    given.append(dict(kwargs["env"]))
+                return real_run(cmd, **kwargs)
+
+            caller = {"LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "LC_MESSAGES": "de_DE.UTF-8",
+                      "LANGUAGE": "de:en"}
+            with mock.patch.dict(os.environ, caller):
+                with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                    self.assertEqual(gate._git_path(own, "--show-toplevel"), own)
+                expected = {name: value for name, value in gate.check_env().items() if name.upper() != "LANGUAGE"}
+            expected["LC_ALL"] = "C"
+            self.assertEqual(len(given), 1, given)
+            self.assertEqual(given[0].get("LC_ALL"), "C")
+            self.assertEqual([name for name in given[0] if name.upper() == "LANGUAGE"], [])
+            self.assertEqual(given[0], expected)        # the rest is check_env()'s
+
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
         real_run = subprocess.run
         with tempfile.TemporaryDirectory() as tmp:

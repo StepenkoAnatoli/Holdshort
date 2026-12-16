@@ -244,7 +244,11 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     fatal and error lines first and the rest in git's order, at most GIT_SAID_MAX characters, the cut included:
     their start and their end. The first line alone was kept, which a warning before git's fatal line hid (GPT
     review of f536b68, R39-F2); then the cut came on top of GIT_SAID_MAX, and a fatal line with as much after it
-    as the end kept fell in the cut (GPT review of 43b032e, R40-F2).
+    as the end kept fell in the cut (GPT review of 43b032e, R40-F2). git runs untranslated for them (LC_ALL=C, no
+    LANGUAGE), as the credential check asks git for its words (check_credential_hygiene.git_words_env()): under
+    another locale git translates its `fatal: ` and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git
+    2.43's po/de.po), no line was then told for the cause, and with enough lines around it the cause fell in the
+    cut (break test of 4ef0c36, H4).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -262,9 +266,11 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         if why is not None:
             why.append(reason)
 
+    env = {name: value for name, value in check_env().items() if name.upper() != "LANGUAGE"}
+    env["LC_ALL"] = "C"
     try:
         done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
-                              capture_output=True, env=check_env(), timeout=60)
+                              capture_output=True, env=env, timeout=60)
     except subprocess.TimeoutExpired:
         return failed("git gave no answer in 60 s")
     except (OSError, subprocess.SubprocessError) as e:
