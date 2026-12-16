@@ -52,9 +52,9 @@ SLEEP5 = [sys.executable, "-c", "import time; time.sleep(5)"]
 def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str] | None = None,
                  cwd: Path | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
     argv = [sys.executable, str(TOOL), "--task-id", task, "--state", str(state), *extra]
-    if cmd is not None:
-        argv += ["--", *cmd]
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+    tail = ["--", *cmd] if cmd is not None else []
+    # the command: two lists, each bound once and never changed (GPT on 660c1df, F2)
+    return subprocess.run(argv + tail, capture_output=True, text=True, timeout=timeout,
                           cwd=cwd or REPO)
 
 
@@ -217,19 +217,20 @@ class Watchdog(unittest.TestCase):
                 (["--cleanup-on-exit"], wd.host_execution.Result(0, "", "", 0.1, False, exit_cleanup="none-left"), 0),
                 (["--cleanup-on-exit"], wd.host_execution.Result(1, "", "", 0.1, False, exit_cleanup="failed",
                                                                  exit_cleanup_detail="1 process(es) still in the Job Object"), 1)):
-            with tempfile.TemporaryDirectory() as td:
-                state = Path(td) / "state.json"
-                err = io.StringIO()
+            with self.subTest(code=code, cleanup=result.exit_cleanup):  # a row per entry (GPT on eeed58f, F9)
+                with tempfile.TemporaryDirectory() as td:
+                    state = Path(td) / "state.json"
+                    err = io.StringIO()
 
-                def run(cmd, timeout, cleanup_on_exit=False, _result=result):
-                    seen.append(cleanup_on_exit)
-                    return _result
-                with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):  # site wd-cleanup/run act
-                    self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
-                                              "cmd"]), code)
-            lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
-            self.assertEqual(lines, [f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}"]
-                             if result.exit_cleanup else [])
+                    def run(cmd, timeout, cleanup_on_exit=False, _result=result):
+                        seen.append(cleanup_on_exit)
+                        return _result
+                    with patch.object(wd.host_execution, "run", run), redirect_stderr(err), redirect_stdout(io.StringIO()):  # site wd-cleanup/run act
+                        self.assertEqual(wd.main(["--task-id", "reap", "--state", str(state), "--timeout", "10", *flag, "--",
+                                                  "cmd"]), code)
+                lines = [x for x in err.getvalue().splitlines() if "after the command exited" in x]
+                self.assertEqual(lines, [f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}"]
+                                 if result.exit_cleanup else [])
         self.assertEqual(seen, [False, True, True])
         self.assertEqual(wd.host_execution.Result(0, "", "", 0, False, exit_cleanup="failed", exit_cleanup_detail="x")
                          .exit_cleanup_summary(), "cleanup FAILED (x)")
@@ -1382,26 +1383,27 @@ class SupervisorPreflight(unittest.TestCase):
             s, marker = d / "s.json", d / "ran"
             cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close(); sys.exit(1)", str(marker)]
             for limit in (32, minimum - 1):
-                with self.subTest(limit=limit), patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
-                    for extra in ((), ("--human-requested",)):
+                with self.subTest(limit=limit):  # the row first, then its site (GPT on eeed58f, F9)
+                    with patch.object(wd.os, "pathconf", lambda p, n: limit, create=True):  # site wd-short-dir/pathconf act
+                        for extra in ((), ("--human-requested",)):
+                            rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
+                                          *extra, "--", *cmd])
+                            self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
+                            self.assertEqual(rc, 3)
+                        self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
+                        out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
+                        out.mkdir()
                         rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
-                                      *extra, "--", *cmd])
-                        self.assertEqual(list(d.iterdir()), [])  # nothing ran, nothing was created
-                        self.assertEqual(rc, 3)
-                    self.assertIn("too short for its default escalation report", wd.state_name_problem(s))
-                    out = d / "out"  # an explicit --escalation-out needs no default name: the task runs
-                    out.mkdir()
-                    rc = wd.main(["--task-id", "t", "--state", str(s), "--timeout", "10", "--allowance", "0",
-                                  "--escalation-out", str(out / "r.json"), "--", *cmd])
-                    self.assertEqual(rc, 2)
-                    self.assertTrue(marker.exists())
-                    for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
-                        f.unlink()
-                    out.rmdir()
-            with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):  # site wd-short-dir/pathconf-minimum act
-                self.assertIsNone(wd.state_name_problem(s))
-                for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
-                    with self.subTest(status=status):
+                                      "--escalation-out", str(out / "r.json"), "--", *cmd])
+                        self.assertEqual(rc, 2)
+                        self.assertTrue(marker.exists())
+                        for f in (s, marker, out / "r.json", wd._TaskLock(s).path):
+                            f.unlink()
+                        out.rmdir()
+            for status, extra in (("blocked", ()), ("needs-human", ("--human-requested",))):
+                with self.subTest(status=status):  # the row first, then its site (GPT on eeed58f, F9)
+                    with patch.object(wd.os, "pathconf", lambda p, n: minimum, create=True):  # site wd-short-dir/pathconf-minimum act
+                        self.assertIsNone(wd.state_name_problem(s))
                         self.assertEqual(wd.os.pathconf(d, "PC_NAME_MAX"), minimum)  # the limit in force (F2)
                         if s.exists():
                             s.unlink()
@@ -1466,7 +1468,7 @@ class RepairExitCode(unittest.TestCase):
             self.assertIn("not 6, 7", self.state(s)["terminal_reason"])
 
     def test_opted_in_any_other_failure_is_terminal(self):
-        marker_cmd = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()  # no-act: the marker's path, appended"]
+        # the marker command stands below, its path in its literal list (GPT on 660c1df, F2, F6)
         for code in (1, 3, 5, 7, 255):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
                 s = Path(td) / "state.json"
@@ -1481,7 +1483,7 @@ class RepairExitCode(unittest.TestCase):
                 self.assertEqual(st["repairs_used"], 0)
                 marker = Path(td) / "ran"  # and nothing runs again for the task
                 r = run_watchdog(s, "t", "--timeout", "30", "--repair-exit-code", str(self.CODE),
-                                 cmd=marker_cmd + [str(marker)])
+                                 cmd=[sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", str(marker)])
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertFalse(marker.exists())
 

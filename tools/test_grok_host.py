@@ -585,9 +585,9 @@ class Base(unittest.TestCase):
 
     def route(self, brief: Path, policy: Path = POLICY, decision_out: Path | None = None):
         cmd = [sys.executable, str(ROUTE), "--policy", str(policy), "--brief", str(brief)]
-        if decision_out:
-            cmd += ["--decision-out", str(decision_out)]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = ["--decision-out", str(decision_out)] if decision_out else []
+        # the command: two lists, each bound once and never changed (GPT on 660c1df, F2)
+        return subprocess.run(cmd + out, capture_output=True, text=True, timeout=60)
 
     def gate_line(self, out: str) -> str:
         lines = [x for x in out.splitlines() if x.startswith("FirstFailingGate:")]
@@ -2051,11 +2051,14 @@ class BreakTest742(Dispatch):
         good = (D.HERE / "brief_route.py").read_text(encoding="utf-8")
         fut = "from __future__ import annotations\n"
         self.assertEqual(good.count(fut), 1)
-        breakages = {"ModuleNotFoundError": good.replace(fut, fut + "import holdshort_bt742_no_such_module\n"),  # act bt742/modulenotfounderror replace -> breakages = {'ModuleNotFoundError': good,
-                     "SyntaxError": good + "\ndef (\n",  # not a cut: where a cut lands depends on the length  # act bt742/syntaxerror replace -> 'SyntaxError': good,
-                     "AttributeError": good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")}  # act bt742/attributeerror replace -> 'AttributeError': good}
-        for kind, text in breakages.items():
+        for kind in ("ModuleNotFoundError", "SyntaxError", "AttributeError"):  # each fault applied in its own row
             with self.subTest(kind):
+                if kind == "ModuleNotFoundError":
+                    text = good.replace(fut, fut + "import holdshort_bt742_no_such_module\n")  # act bt742/modulenotfounderror replace -> text = good
+                elif kind == "SyntaxError":
+                    text = good + "\ndef (\n"  # not a cut: where a cut lands depends on the length  # act bt742/syntaxerror replace -> text = good
+                else:
+                    text = good.replace(fut, fut + "import os\nos.holdshort_bt742_no_such_attribute\n")  # act bt742/attributeerror replace -> text = good
                 root = self.dir / f"copy-{kind}"
                 shutil.copytree(D.HERE, root / "hosts" / "grok")
                 (root / "tools").symlink_to(D.HERE.parents[1] / "tools")
@@ -2248,19 +2251,16 @@ class GPTReviewBfd78ba(Dispatch):
         target.write_text(edit(target.read_text(encoding="utf-8")), encoding="utf-8")
         return root / "hosts" / "grok"
 
-    FUT = "from __future__ import annotations\n"
-
-    def breakages(self):
-        fut = self.FUT
-        return {
-            "SystemExit": ("brief_route.py", lambda t: t.replace(fut, fut + "raise SystemExit(0)\n", 1), "SystemExit"),  # act breakages/systemexit replace -> "SystemExit": ("brief_route.py", lambda t: t, "SystemExit"),
-            "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES  # act-block breakages/old-brief-route replace -> "old-brief_route": ("brief_route.py", lambda t: t, "it lacks DECISION_MAX_BYTES"),
-                                lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
-                                "it lacks DECISION_MAX_BYTES"),  # act-end breakages/old-brief-route
-            "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),  # act-block breakages/old-route replace -> "old-route": ("route.py", lambda t: t, "it lacks supervise"),
-                          "it lacks supervise"),  # act-end breakages/old-route
-            "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),  # act breakages/syntaxerror replace -> "SyntaxError-in-route": ("route.py", lambda t: t, "SyntaxError"),
-        }
+    BREAKAGES = {  # label: (file, edit of its text, expected words in the refusal); a class table, like MALFORMED:
+        # built once, outside every case, each edit applied in its own row only (GPT on eeed58f, F9)
+        "SystemExit": ("brief_route.py", lambda t: t.replace("from __future__ import annotations\n", "from __future__ import annotations\nraise SystemExit(0)\n", 1), "SystemExit"),  # act breakages/systemexit replace -> "SystemExit": ("brief_route.py", lambda t: t, "SystemExit"),
+        "old-brief_route": ("brief_route.py",  # 742a375's brief_route.py had no DECISION_MAX_BYTES  # act-block breakages/old-brief-route replace -> "old-brief_route": ("brief_route.py", lambda t: t, "it lacks DECISION_MAX_BYTES"),
+                            lambda t: t.replace("DECISION_MAX_BYTES = 8 * BRIEF_MAX_BYTES\n", "", 1),
+                            "it lacks DECISION_MAX_BYTES"),  # act-end breakages/old-brief-route
+        "old-route": ("route.py", lambda t: t.replace("def supervise(", "def supervise_renamed(", 1),  # act-block breakages/old-route replace -> "old-route": ("route.py", lambda t: t, "it lacks supervise"),
+                      "it lacks supervise"),  # act-end breakages/old-route
+        "SyntaxError-in-route": ("route.py", lambda t: t + "\ndef (\n", "SyntaxError"),  # act breakages/syntaxerror replace -> "SyntaxError-in-route": ("route.py", lambda t: t, "SyntaxError"),
+    }
 
     def dispatch_args(self, brief=None):
         brief = brief or (self.fix / "brief-general.json")
@@ -2272,7 +2272,7 @@ class GPTReviewBfd78ba(Dispatch):
         import io
         from unittest import mock
         D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1a")
-        for label, (file, edit, expect) in self.breakages().items():
+        for label, (file, edit, expect) in self.BREAKAGES.items():
             with self.subTest(label):
                 here = self.tree(f"g1a-{label}", file, edit)
                 out = io.StringIO()
@@ -2287,7 +2287,7 @@ class GPTReviewBfd78ba(Dispatch):
         import contextlib
         import io
         from unittest import mock
-        for label, (file, edit, expect) in self.breakages().items():
+        for label, (file, edit, expect) in self.BREAKAGES.items():
             with self.subTest(label):
                 self.ledger = self.dir / f"g1b-{label}-ledger.txt"  # one job per task id and ledger (Job identity)
                 D = _load(DISPATCH, "grok_dispatch_gpt_bfd_g1b")
@@ -2397,8 +2397,8 @@ class GPTReviewBfd78ba(Dispatch):
             self.assertEqual(R.run_brief(policy, brief, first), 0)
         n = first.stat().st_size
         self.assertTrue(first.read_bytes().endswith(b"}\n") and b"\r" not in first.read_bytes())
-        for bound, ok in ((n, True), (n - 1, False)):
-            with self.subTest(bound=bound):
+        for row, bound, ok in (("its size", n, True), ("one byte under it", n - 1, False)):  # stable labels (GPT on
+            with self.subTest(row=row):  # 5a84be7, F7); the bound used is asserted below
                 def at(m_bound=bound):
                     m = real()
                     m.DECISION_MAX_BYTES = m_bound  # site g4/limit act
@@ -3080,8 +3080,8 @@ class GPTReviewEb817e9(GPTReview8734a32):
                                               g + 170 + 42 + len(outcome) + each),
         }
         for label, (ledger_text, auth_text, need) in cases.items():
-            for bound, ok in ((need, True), (need - 1, False)):
-                with self.subTest(label=label, bound=bound):
+            for fits, bound, ok in (("fits", need, True), ("one byte short", need - 1, False)):  # stable labels (GPT
+                with self.subTest(label=label, fits=fits):  # on 5a84be7, F7); the bound in force is asserted below
                     ledger = self.dir / f"k1-{abs(hash((label, bound)))}.txt"
                     write_pair(ledger, ledger_text, auth_text)
                     with mock.patch.object(D, "LEDGER_MAX_BYTES", bound):  # site k1/bound act
@@ -3565,7 +3565,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         target.write_text("keep")
         cases = {"a directory at watchdog-state.json.tmp": lambda tmp: tmp.mkdir()}
         if os.name != "nt":
-            cases["a symbolic link at watchdog-state.json.tmp"] = lambda tmp: os.symlink(target, tmp)
+            cases["a symbolic link at watchdog-state.json.tmp"] = lambda tmp: os.symlink(target, tmp)  # no-act: a fixture's entry, prepared before the call
         for n, (label, prepare) in enumerate(cases.items()):
             with self.subTest(label):
                 st = self.dir / f"q1-st-{n}"
@@ -3691,7 +3691,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         h = json.loads(self.decision_for(brief).read_text(encoding="utf-8"))["decision-sha256"]
         fd = os.open(self.ledger, os.O_WRONLY | os.O_CREAT, 0o600)  # no-act: the run's own ledger, created empty
         os.close(fd)
-        os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))
+        os.link(self.ledger, self.ledger.with_name(self.ledger.name + ".auth"))  # no-act: the run's own ledger pair, linked before the call
         t, rc, out = self.run_parent(D, self.dispatch_args(brief))
         self.assert_refused_before_reservation(out, rc, t, h, self.dir / "st", "is the same file as")
         self.assertEqual(self.ledger.read_bytes(), b"")
@@ -3750,7 +3750,7 @@ class GPTReview7da420c(OwnerDecisions46fa979):
         before = state.read_bytes()
         ledger = self.dir / "q8-linked-ledger.txt"
         try:
-            os.link(state, ledger)
+            os.link(state, ledger)  # no-act: the fixture's linked ledger, prepared before the call
         except OSError as e:
             self.skipTest(f"no hard links here ({e})")
         t, rc, out = self.run_parent(D, self.dispatch_args(self.own_brief("q8-link"))
@@ -4649,7 +4649,7 @@ sys.exit(d.main(sys.argv[1:]))
         import shutil
         src = ROOT / "tests" / "fixtures" / "grok-legacy-ledgers" / name
         dst = self.dir / f"legacy-{name}"
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst)  # no-act: a legacy fixture's copy, prepared before the call
         for f in dst.iterdir():
             os.chmod(f, 0o600)
         return dst / "ledger.txt"
@@ -4693,7 +4693,7 @@ sys.exit(d.main(sys.argv[1:]))
             with self.subTest(label):
                 if fixture:
                     self.ledger = self.legacy_copy(fixture)
-                    shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))
+                    shutil.move(str(self.ledger.parent), str(self.dir / f"q29b-{n}"))  # no-act: the legacy fixture moved, before the call
                     self.ledger = self.dir / f"q29b-{n}" / "ledger.txt"
                 else:
                     (self.dir / f"q29b-{n}").mkdir()
@@ -4718,7 +4718,7 @@ sys.exit(d.main(sys.argv[1:]))
             with self.subTest(f"control {n}"):
                 self.ledger = self.dir / f"q29b-new-{n}.txt"
                 if pre:
-                    self.ledger.with_name(self.ledger.name + pre).touch(0o600)
+                    self.ledger.with_name(self.ledger.name + pre).touch(0o600)  # no-act: a control's ledger file, created before the call
                 p, st = self.dispatch(brief, self.decision_for(brief), state=f"q29b-new-{n}")
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertTrue(self.ledger.read_text().startswith("generation "))
