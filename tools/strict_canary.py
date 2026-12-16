@@ -1147,7 +1147,7 @@ class StrictCanary:
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
-            elif listed and not ours and self.pr_created_unnumbered and self._closed_pr_found():
+            elif listed and not ours and self.pr_created_unnumbered and self._closed_pr_found(pulls):
                 pass
             elif listed and self.pr_created_unnumbered:
                 # The create answered 2xx, so a pull request exists: not
@@ -1183,7 +1183,7 @@ class StrictCanary:
             and _pr_number_ok(_field(pull, "number"))
         ]
 
-    def _closed_pr_found(self) -> bool:
+    def _closed_pr_found(self, open_listing) -> bool:
         """After a 2xx create with no usable number and no open match: True if
         exactly one pull request of this run is listed that itself says it is
         closed, so it needs no closing. Anything else (none, several, or one
@@ -1197,6 +1197,18 @@ class StrictCanary:
         # entry for this run is contradictory, not proof of closing.
         closed = self._this_runs_prs(pulls) if status == 200 else []
         if len(closed) != 1 or _field(closed[0], "state") != "closed":
+            return False
+        # Every other entry that carries the candidate's number, in either
+        # listing and however incomplete, must agree that it is closed: one in
+        # the open listing, or one in the closed listing with another state,
+        # is contradictory evidence.
+        number = closed[0]["number"]
+        same = [
+            pull for listing in (open_listing, pulls) if isinstance(listing, list)
+            for pull in listing if isinstance(pull, dict) and _field(pull, "number") == number
+        ]
+        if any(pull in (open_listing if isinstance(open_listing, list) else []) for pull in same) \
+                or any(_field(pull, "state") != "closed" for pull in same):
             return False
         self.cleanup.append(f"PR #{closed[0]['number']} was created and is already closed")
         return True
