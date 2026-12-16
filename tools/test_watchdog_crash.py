@@ -2108,13 +2108,14 @@ def kill_and_reap(proc, after_kill: float) -> list[str]:
             break
         try:
             proc.kill()  # its own unreaped child (its returncode unknown): its pid is still its own
-        except OSError as e:
+        except Exception as e:  # noqa: BLE001 - any error, not only an OSError, named and never raised past the
+            # reap (GPT's seventy-ninth review, F1's sweep)
             problems.append(f"its SIGKILL was refused ({e!r})")
         try:
             proc.wait(timeout=after_kill)
         except subprocess.TimeoutExpired:
             problems.append(f"it was not seen to end within {after_kill} s of its SIGKILL")
-        except OSError as e:
+        except Exception as e:  # noqa: BLE001 - likewise: named, and the reap goes on
             problems.append(f"its wait after its SIGKILL failed ({e!r})")
     if proc.returncode is None:
         problems.append("it was not reaped")
@@ -2134,52 +2135,62 @@ def read_pipes(proc, deadline: float) -> tuple[bytes, bytes, bool, list[str]]:
     each read's failure). Elsewhere than Windows, each pipe is polled (select.poll) with the time left, and read once it
     is ready, in this thread. On Windows (READ_IN_THREADS) a thread of this runner's own per pipe (proc.stdout_thread,
     proc.stderr_thread, as Popen names its own) reads it to its end, never closes it, and is joined until DEADLINE; one
-    still reading then is left to read, and its pipe left to it (close_pipes names it)."""
-    pipes = [(name, pipe) for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)) if pipe is not None]
-    got: dict[str, list[bytes]] = {name: [] for name, _ in pipes}
+    still reading then is left to read, and its pipe left to it (close_pipes names it). The reading itself is guarded
+    as a whole (GPT's seventy-ninth review, F1: a failure of the poller's setup or of a poll, or a reader thread that
+    could not start, raised out of here before end_bounded's kill_and_reap, and left the child running): any error of
+    it is returned as a failure, named, the pipes not seen to end, and what was read until then kept; a reader thread
+    already started reads on, and its pipe is left to it (pipes_to_close)."""
+    got: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
     failed: list[str] = []
-    if READ_IN_THREADS:
-        import threading
+    ended = False
+    try:
+        pipes = [(name, pipe) for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)) if pipe is not None]
+        if READ_IN_THREADS:
+            import threading
 
-        def reader(fd, chunks, name):  # to its end; its pipe never closed here
-            try:
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        return
-                    chunks.append(chunk)
-            except OSError as e:
-                failed.append(f"its {name}'s read failed ({e!r})")
-        for name, pipe in pipes:
-            thread = threading.Thread(target=reader, args=(pipe.fileno(), got[name], name), daemon=True)
-            setattr(proc, f"{name}_thread", thread)
-            thread.start()
-        for name, _ in pipes:
-            getattr(proc, f"{name}_thread").join(max(0.0, deadline - time.monotonic()))
-        ended = not any(getattr(proc, f"{name}_thread").is_alive() for name, _ in pipes)
-    else:
-        import select
-        ready, names = select.poll(), {}
-        for name, pipe in pipes:
-            names[pipe.fileno()] = name
-            ready.register(pipe.fileno(), select.POLLIN)
-        while names:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            for fd, _ in ready.poll(left * 1000):
+            def reader(fd, chunks, name):  # to its end; its pipe never closed here
                 try:
-                    chunk = os.read(fd, 65536)  # ready: it does not wait
-                except OSError as e:
-                    failed.append(f"its {names[fd]}'s read failed ({e!r})")
-                    chunk = b""
-                if chunk:
-                    got[names[fd]].append(chunk)
-                else:  # its end (or a failed read): not polled again
-                    ready.unregister(fd)
-                    del names[fd]
-        ended = not names
-    return b"".join(got.get("stdout", [])), b"".join(got.get("stderr", [])), ended, failed
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            return
+                        chunks.append(chunk)
+                except Exception as e:  # noqa: BLE001 - named, never lost in the thread
+                    failed.append(f"its {name}'s read failed ({e!r})")
+            for name, pipe in pipes:
+                thread = threading.Thread(target=reader, args=(pipe.fileno(), got[name], name), daemon=True)
+                setattr(proc, f"{name}_thread", thread)
+                thread.start()
+            for name, _ in pipes:
+                getattr(proc, f"{name}_thread").join(max(0.0, deadline - time.monotonic()))
+            ended = not any(getattr(proc, f"{name}_thread").is_alive() for name, _ in pipes)
+        else:
+            import select
+            ready, names = select.poll(), {}
+            for name, pipe in pipes:
+                names[pipe.fileno()] = name
+                ready.register(pipe.fileno(), select.POLLIN)
+            while names:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                for fd, _ in ready.poll(left * 1000):
+                    try:
+                        chunk = os.read(fd, 65536)  # ready: it does not wait
+                    except OSError as e:
+                        failed.append(f"its {names[fd]}'s read failed ({e!r})")
+                        chunk = b""
+                    if chunk:
+                        got[names[fd]].append(chunk)
+                    else:  # its end (or a failed read): not polled again
+                        ready.unregister(fd)
+                        del names[fd]
+            ended = not names
+    except Exception as e:  # noqa: BLE001 - the reading itself failed: named, its pipes not seen to end
+        # (end_bounded then kills and reaps the child: GPT's seventy-ninth review, F1)
+        failed.append(f"its pipes' reading failed ({e!r})")
+        ended = False
+    return b"".join(got["stdout"]), b"".join(got["stderr"]), ended, failed
 
 
 def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
@@ -2206,14 +2217,16 @@ def end_bounded(proc, limit: float, after_kill: float, who: str, held_why: str):
         except subprocess.TimeoutExpired:
             hung = limit
             first = f"{who} did not end within {hung} s"
-        except OSError as e:  # its wait failed (refused): not seen to end, so killed and reaped as past its limit,
-            # and named (GPT's seventy-sixth review, F1: a failed wait skipped the kill and the bounded reap after it)
+        except Exception as e:  # noqa: BLE001 - its wait failed (refused, or any other error: GPT's seventy-ninth
+            # review, F1's sweep): not seen to end, so killed and reaped as past its limit, and named (GPT's
+            # seventy-sixth review, F1: a failed wait skipped the kill and the bounded reap after it)
             first = f"{who}'s wait failed ({e!r})"
     else:  # its pipes still open at LIMIT: it ended (something it started holds them), or it runs on
         try:
             gone = proc.poll() is not None
-        except OSError as e:  # its status check refused: not seen to end, so killed and reaped, and named (GPT's
-            # seventy-eighth review, F1: a refused poll escaped here before kill_and_reap, and left it running)
+        except Exception as e:  # noqa: BLE001 - its status check refused, or any other error (GPT's seventy-ninth
+            # review, F1's sweep): not seen to end, so killed and reaped, and named (GPT's seventy-eighth review, F1: a
+            # refused poll escaped here before kill_and_reap, and left it running)
             gone, first = False, f"{who}'s status check failed ({e!r})"
         else:
             first = None
@@ -2383,7 +2396,7 @@ def end_child(proc, release: float = 0.0) -> tuple[bool, list[str]]:
             released = True
         except subprocess.TimeoutExpired:
             pass
-        except OSError as e:
+        except Exception as e:  # noqa: BLE001 - any error, not only an OSError (GPT's seventy-ninth review, F1's sweep)
             problems.append(f"its wait for its release failed ({e!r})")
     problems += kill_and_reap(proc, 10.0)
     closing, left = pipes_to_close(proc, ("stdin", "stdout", "stderr"))
@@ -9323,18 +9336,29 @@ class GroupIdReuse(unittest.TestCase):
         this test's stops itself (SIGSTOP) once it has said so, and its wait raises PermissionError (EPERM) once (an
         instance stand-in), then waits as it does: after its SIGKILL, or while end_child waits for its release. It must
         be killed and reaped (-SIGKILL), its pipes closed, and that refused wait named in what end_child returns, so
-        that the row calling it fails naming it."""
+        that the row calling it fails naming it. GPT's seventy-ninth review, F1's sweep: a wait that raises an error
+        other than an OSError (RuntimeError, an instance stand-in) once, after the SIGKILL or for the release, must be
+        named and followed by the same kill and reap: it used to raise out of end_child."""
         stops = "import os, signal\nprint('stopping', flush=True)\nos.kill(os.getpid(), signal.SIGSTOP)\n"
-        for row, release, said in (("its wait after its SIGKILL refused once", 0.0, "its wait after its SIGKILL failed ("),
-                                   ("its wait for its release refused once", 1.0, "its wait for its release failed (")):
+        eperm = lambda: PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+        other = lambda: RuntimeError("not an OSError (once: a stand-in)")
+        for row, release, said, error, shown in (
+                ("its wait after its SIGKILL refused once", 0.0, "its wait after its SIGKILL failed (", eperm,
+                 "PermissionError(1, "),
+                ("its wait for its release refused once", 1.0, "its wait for its release failed (", eperm,
+                 "PermissionError(1, "),
+                ("its wait after its SIGKILL raises a non-OSError once", 0.0, "its wait after its SIGKILL failed (",
+                 other, "RuntimeError("),
+                ("its wait for its release raises a non-OSError once", 1.0, "its wait for its release failed (", other,
+                 "RuntimeError(")):
             with self.subTest(row=row):
                 child = subprocess.Popen([sys.executable, "-c", stops], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 real_wait, refused = child.wait, []
 
-                def wait(timeout=None, real_wait=real_wait, refused=refused):
+                def wait(timeout=None, real_wait=real_wait, refused=refused, error=error):
                     if not refused:
                         refused.append(timeout)
-                        raise PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+                        raise error()
                     return real_wait(timeout=timeout)
                 child.wait = wait
                 released, problems = False, ["end_child was not reached"]
@@ -9353,7 +9377,7 @@ class GroupIdReuse(unittest.TestCase):
                                  (-int(signal.SIGKILL), False, True, True))
                 self.assertEqual(refused, [release or 10], "the refused wait was not the one this row refuses")
                 self.assertEqual(len(problems), 1, problems)
-                self.assertTrue(problems[0].startswith(said) and "PermissionError(1, " in problems[0], problems)
+                self.assertTrue(problems[0].startswith(said) and shown in problems[0], problems)
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_lock_test_skips_its_namespace_row_only_on_an_identified_refusal(self):
@@ -9498,11 +9522,20 @@ class GroupIdReuse(unittest.TestCase):
         once (Popen.poll stood in for): it must be killed and reaped by run_bounded, the refusal named. And its F2:
         end_bounded no longer reads through Popen.communicate (read_pipes); the Windows row reads in read_pipes's own
         threads (READ_IN_THREADS), on Linux too.
+        GPT's seventy-ninth review, F1: a failure of the reading itself raised out of read_pipes before end_bounded's
+        kill_and_reap, and left the child running. Rows of a short-lived child (it sleeps 15 s), each of which
+        run_bounded must kill and reap (-SIGKILL, well before its own end, and before this row's cleanup), naming the
+        failure: its pipes' poll refused once (select.poll stood in for: a real poller whose first poll raises ENOMEM),
+        and, read in threads as on Windows, its second reader thread's start refused (threading.Thread.start stood in
+        for, for read_pipes's readers only: RuntimeError, as when no thread can be started), the first reader reading
+        on. And the sweep's: an error other than an OSError (RuntimeError) once from its status check (Popen.poll), and
+        from its first SIGKILL (Popen.kill), each named and followed by the bounded kill and reap.
         After each row, each step on its own: the held write ends closed; the row's thread and the reader threads
         each joined within 10 s; each child of run_bounded's (each Popen recorded) ended (end_child). Then nothing
         collected, the thread ended, every child reaped, and in the threads' row both reader threads present and ended
         and both pipes closed."""
         import contextlib
+        import select
         import threading
         from unittest import mock
         real_popen, children = subprocess.Popen, []
@@ -9523,25 +9556,64 @@ class GroupIdReuse(unittest.TestCase):
         def into(result, argv, kwargs):  # run's answer, from a thread of its own
             result.append(run(argv, **kwargs))
 
-        def refused_kill_once(refused: list):  # Popen.kill stood in for: PermissionError once, then the real kill
+        def eperm():
+            return PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+
+        def refused_kill_once(refused: list, error=eperm):  # Popen.kill stood in for: ERROR once, then the real kill
             real_kill = real_popen.kill
 
             def kill(proc):
                 if not refused:
                     refused.append(proc.pid)
-                    raise PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+                    raise error()
                 return real_kill(proc)
             return kill
 
-        def refused_poll_once(refused: list):  # Popen.poll stood in for: PermissionError once, then the real poll
+        def refused_poll_once(refused: list, error=eperm):  # Popen.poll stood in for: ERROR once, then the real poll
             real_poll = real_popen.poll
 
             def poll(proc):
                 if not refused:
                     refused.append(proc.pid)
-                    raise PermissionError(errno.EPERM, "Operation not permitted (once: a stand-in)")
+                    raise error()
                 return real_poll(proc)
             return poll
+
+        def other_error():
+            return RuntimeError("not an OSError (once: a stand-in)")
+
+        def poller_refused_once(refused: list):  # select.poll stood in for: a real poller whose first poll raises
+            real = select.poll  # ENOMEM, then polls as it does
+
+            class Poller:
+                def __init__(self):
+                    self.real = real()
+
+                def register(self, *args):
+                    return self.real.register(*args)
+
+                def unregister(self, *args):
+                    return self.real.unregister(*args)
+
+                def poll(self, *args):
+                    if not refused:
+                        refused.append("poll")
+                        raise OSError(errno.ENOMEM, "Cannot allocate memory (once: a stand-in)")
+                    return self.real.poll(*args)
+            return Poller
+
+        def second_reader_refused(refused: list):  # threading.Thread.start stood in for: read_pipes's second reader
+            real_start = threading.Thread.start  # thread refused (RuntimeError); every other thread started as it is
+            readers: list = []
+
+            def start(thread):
+                if getattr(getattr(thread, "_target", None), "__name__", None) == "reader":
+                    readers.append(thread)
+                    if len(readers) == 2:
+                        refused.append(thread.name)
+                        raise RuntimeError("can't start new thread (a stand-in)")
+                return real_start(thread)
+            return start
 
         def refused_once(refused: list):  # Popen.wait stood in for: PermissionError once, then the real wait
             real_wait = real_popen.wait
@@ -9554,6 +9626,9 @@ class GroupIdReuse(unittest.TestCase):
             return wait
         held = ("AssertionError", "ended, but its pipes were still held")
         ends = [sys.executable, "-c", "pass"]
+        short = [sys.executable, "-c", "import time; time.sleep(15)"]  # ends on its own, well after the rows' bounds
+        unread = "'s pipes could not be read (its pipes' reading failed ("
+        second = "its second reader thread's start refused (read in threads, as on Windows)"
         # (the row, the child, run_bounded's arguments, its failure or None, whether this test holds its pipes)
         rows = (("it ends at once", [sys.executable, "-c", "print('ran')"], {"text": True}, None, False),
                 ("checked, it ends with 3", [sys.executable, "-c", "raise SystemExit(3)"], {"check": True},
@@ -9570,7 +9645,15 @@ class GroupIdReuse(unittest.TestCase):
                 ("its status check refused once", [sys.executable, "-c", "import time; time.sleep(30)"], {},
                  ("AssertionError", "'s status check failed (PermissionError(1, "), False),
                 ("its pipes held past its deadline", ends, {}, held, True),
-                ("read in threads (as on Windows), its pipes held past its deadline", ends, {}, held, True))
+                ("read in threads (as on Windows), its pipes held past its deadline", ends, {}, held, True),
+                ("its pipes' poll refused once", short, {}, ("AssertionError", unread + "OSError(12, "), False),
+                (second, short, {}, ("AssertionError", unread + "RuntimeError("), False),
+                ("its status check raises a non-OSError once", short, {},
+                 ("AssertionError", "'s status check failed (RuntimeError("), False),
+                ("its first SIGKILL raises a non-OSError once", short, {},
+                 ("AssertionError", "its SIGKILL was refused (RuntimeError("), False))
+        stood_in = ("its pipes' poll refused once", second, "its status check raises a non-OSError once",
+                    "its first SIGKILL raises a non-OSError once")
         for row, argv, kwargs, failure, holding in rows:
             with self.subTest(row=row):
                 children.clear()
@@ -9589,7 +9672,18 @@ class GroupIdReuse(unittest.TestCase):
                             stack.enter_context(mock.patch.object(real_popen, "wait", refused_once(refused)))
                         if row == "its status check refused once":
                             stack.enter_context(mock.patch.object(real_popen, "poll", refused_poll_once(refused)))
-                        if row.startswith("read in threads"):
+                        if row == "its status check raises a non-OSError once":
+                            stack.enter_context(mock.patch.object(real_popen, "poll",
+                                                                  refused_poll_once(refused, other_error)))
+                        if row == "its first SIGKILL raises a non-OSError once":
+                            stack.enter_context(mock.patch.object(real_popen, "kill",
+                                                                  refused_kill_once(refused, other_error)))
+                        if row == "its pipes' poll refused once":
+                            stack.enter_context(mock.patch.object(select, "poll", poller_refused_once(refused)))
+                        if row == second:
+                            stack.enter_context(mock.patch.object(threading.Thread, "start",
+                                                                  second_reader_refused(refused)))
+                        if "read in threads" in row:
                             stack.enter_context(mock.patch.object(sys.modules[__name__], "READ_IN_THREADS", True))
                         if holding:  # held by this test, past the deadline, until this row's finally
                             stack.enter_context(mock.patch.object(real_popen, "_execute_child", holding_pipes(
@@ -9602,7 +9696,7 @@ class GroupIdReuse(unittest.TestCase):
                         left_by_it = [c.returncode for c in children]  # before this row's own cleanup
                     if holding:
                         self.assertEqual(len(pipes), 2, "the child's stdout and stderr were not both held")
-                    if "refused once" in row:
+                    if "refused once" in row or row in stood_in:
                         self.assertEqual(len(refused), 1, "the stand-in was not reached")
                     self.assertLess(took, 2.0 + 3.0, f"run_bounded took {took:.1f} s: {answer!r}")
                     if failure is None:
@@ -9617,7 +9711,8 @@ class GroupIdReuse(unittest.TestCase):
                     readers = [(c, name, getattr(c, name, None)) for c in children
                                for name in ("stdout_thread", "stderr_thread")]
                     for thread in [worker, *(r[2] for r in readers)]:
-                        if thread is not None:
+                        if thread is not None and thread.ident is not None:  # a thread never started (its start
+                            # refused) has nothing to join
                             thread.join(10)
                     for child in children:
                         problems += end_child(child)[1]
@@ -9630,8 +9725,15 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
                 if row in ("past its timeout", "its first SIGKILL refused once",
                            "its first wait after its SIGKILL refused once",
-                           "its status check refused once"):  # killed and reaped by run_bounded itself
+                           "its status check refused once", *stood_in):  # killed and reaped by run_bounded itself
+                    # (for a short-lived child, well before its own end at 15 s: run_bounded returned within 5 s)
                     self.assertEqual(left_by_it, [-int(signal.SIGKILL)], "run_bounded left its child unreaped")
+                if row == second:  # the first reader started, and ended
+                    # once its child was killed; the second never started; both pipes closed
+                    self.assertEqual([(name, thread is not None and thread.is_alive()) for _, name, thread in readers],
+                                     [("stdout_thread", False), ("stderr_thread", False)], readers)
+                    self.assertEqual([r[2].ident is not None for r in readers], [True, False], readers)
+                    self.assertTrue(all(c.stdout.closed and c.stderr.closed for c in children), children)
                 if row == "its kill does nothing":  # its kill stood in for: ended by this row's own cleanup
                     self.assertEqual(children[0].returncode, -int(signal.SIGKILL))
 
