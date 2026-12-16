@@ -35,3 +35,15 @@ handled.
   Arena discloses nothing new.
 
 Terms change without notice. Read both pages again on the day of any held-out run.
+
+## Later decisions (noted 2026-12-16)
+
+The findings above stand as read on 2026-11-30. Two later decisions change what follows from them; see
+`docs/HANDOFF.md`, item 2:
+
+- The owner's route for GPT and DeepSeek is OpenRouter, not a direct `openai` provider. A held-out comparison with
+  either needs a manifest revision on that route, and OpenRouter's actual endpoint must be checked the same way: its
+  retention and training terms, and its zero-data-retention eligibility.
+- Decision A (2026-12-02, the owner with GPT) deferred the held-out run. Each provider is approved before any cell is
+  sent, since even the token count sends the prompt to Anthropic. Arena stays not approved, and the Gemini free tier
+  stays excluded.
