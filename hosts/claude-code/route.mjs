@@ -520,6 +520,9 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   if ((FINGERPRINT.test(o['original-brief-fingerprint']) ? o['original-brief-fingerprint'] : null) !== rec['brief-fingerprint']) return `${ref.path} names another original-brief-fingerprint than ${named} records`;
   const disp = store.records.find((r) => r.kind === 'dispatch' && r['task-id'] === ref.task && r.seq === rec['dispatch-seq']);
   if (!disp || tupleId(disp.profile) !== owner) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} answers dispatch seq ${rec['dispatch-seq'] ?? 'none'}, which is not a dispatch of ${owner} in ${ledgerPath(dir)}`;
+  // the Brief the record names is the dispatch's own: a record that agrees with its Outcome on another decision's Brief
+  // is not evidence of this dispatch (R48-1)
+  if (rec['brief-fingerprint'] !== dispatchBrief(store.records, disp)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} names another Brief than dispatch seq ${disp.seq}, the dispatch it answers`;
   if (o.ts != null && isoMs(o.ts) === null) return `${ref.path} has a ts that is not ${ISO_TIME}`;
   const ts = o.ts ?? rec.ts;
   if (isoOf(isoMs(ts)).slice(0, 10) !== ref.date) return `${ref.path} was recorded ${ts}, not on ${ref.date}`;
@@ -2328,19 +2331,29 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   return { reading: r, text: `${lines.join('\n')}\n` };
 }
 
+// the decision a dispatch was made under: the earlier decision of its task that its decision-seq names; a record without
+// one (written before the field) was made under the task's latest decision before it
+function decisionOf(records, disp) {
+  const earlier = records.filter((r) => r.kind === 'decision' && r['task-id'] === disp['task-id'] && r.seq < disp.seq);
+  return Object.hasOwn(disp, 'decision-seq') ? earlier.find((r) => r.seq === disp['decision-seq']) ?? null : earlier.at(-1) ?? null;
+}
+// the Brief a dispatch was handed, the one its Outcome names: its own fingerprint, or, for a dispatch that carries none
+// (one the lead recorded by hand), its decision's; none for a decision without a Brief (GPT review of #193, round 48:
+// R48-1)
+const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf(records, disp)?.['brief-fingerprint'] ?? null;
+
 function taskState(records, taskId, policy) {
   const recs = records.filter((r) => r['task-id'] === taskId);
   const strict = policy.accounting.strict;
   const st = {
     records: recs, lastSeq: recs.length ? recs[recs.length - 1].seq : 0, callsUsed: 0, repairsUsed: 0,
     callsLimit: strict['calls-per-task'], repairsAllowed: strict['same-profile-repairs-per-task'],
-    dispatched: new Map(), dispatchedKeys: new Map(), startMs: null, latestMs: null, latestTs: null, lastDecision: null, lastOutcomeSeq: 0, fingerprints: new Set()
+    dispatched: new Map(), dispatchedKeys: new Map(), startMs: null, latestMs: null, latestTs: null, lastDecision: null, lastOutcomeSeq: 0
   };
   for (const r of recs) {
     const ms = isoMs(r.ts);
     if (st.startMs === null || ms < st.startMs) st.startMs = ms;
     if (st.latestMs === null || ms > st.latestMs) { st.latestMs = ms; st.latestTs = r.ts; }
-    if (r['brief-fingerprint']) st.fingerprints.add(r['brief-fingerprint']);
     if (r.kind === 'decision') st.lastDecision = r;
     if (r.kind === 'outcome') st.lastOutcomeSeq = r.seq;
     if (r.kind === 'dispatch') {
@@ -3208,8 +3221,14 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   assertClock(st, now, o['task-id']);
   const disp = st.dispatched.get(ownerId);
   if (!disp) throw refused(`no dispatch of ${ownerId} recorded for task ${o['task-id']}; an outcome must reference a dispatch`);
+  // the Outcome answers this dispatch, so it names this dispatch's Brief (dispatchBrief). Any Brief recorded for the task
+  // let an accepted Outcome name a first decision's Brief for the dispatch of a second (GPT review of #193, round 48:
+  // R48-1)
   const fp = o['original-brief-fingerprint'];
-  if (st.fingerprints.size && !st.fingerprints.has(fp)) throw refused(`original-brief-fingerprint does not match any Brief recorded for ${o['task-id']}`);
+  if ((FINGERPRINT.test(fp) ? fp : null) !== dispatchBrief(st.records, disp)) {
+    const dec = decisionOf(st.records, disp);
+    throw refused(`original-brief-fingerprint is not the Brief of the dispatch the Outcome answers (dispatch seq ${disp.seq} of ${ownerId}${dec ? `, decision seq ${dec.seq}` : ''}); an Outcome names its own dispatch's Brief`);
+  }
   const seq = st.lastSeq + 1;
   // Item 4: an estimate-only host's unknown spend (null) is stored with the basis that makes it conformant (§10.3);
   // a supplied "estimate-only" is kept (validateOutcome refuses any other), a null basis is no basis - defaulted like

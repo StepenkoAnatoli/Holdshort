@@ -78,7 +78,10 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    `branch-hint`).
 5. **Record the outcome** when the unit ends, from observed evidence, never from the agent's self-report:
    `node docs/orchestration/smartrouter/route.mjs outcome <outcome.json>`. This takes a §10.3 Outcome. Its
-   `original-brief-fingerprint` must be the decision's, `actual-spend` is `null` in this host, and `owner-profile`
+   `original-brief-fingerprint` must be the decision's: the Brief of the dispatch the Outcome answers, which is the
+   decision that dispatch was made under (a dispatch the lead recorded by hand, with no fingerprint, stands for its
+   decision's; a Brief of another decision of the task is refused, exit 3; GPT review of #193, round 48: R48-1).
+   `actual-spend` is `null` in this host, and `owner-profile`
    is a policy profile id or a whole identity tuple (six fields, none holding a comma or a parenthesis or starting or
    ending with white space) whose id is a policy profile's: anything else, a truncated tuple or `( cc-opus-high, ...)`
    say, is refused (exit 2), and a policy profile whose fields would make such a tuple is refused at load. The task's next request reads its previous result's owner in the same two
@@ -623,7 +626,10 @@ the same dispatch supersedes it whatever its value, and the reference is refused
 record <task> seq <n> (<value>) for the same dispatch (seq <d>)`; F2), be **backed by its outcome record** `<task> seq
 <seq>` in the store's `ledger.jsonl` (that record must exist, answer a dispatch of the referencing profile, and agree
 with the file on its result, its owner and its `original-brief-fingerprint`: an Outcome file written into `outcomes/`
-with no record behind it, or edited after `outcome` wrote it, is refused; GPT review of #193, round 47: R47-3), have
+with no record behind it, or edited after `outcome` wrote it, is refused; GPT review of #193, round 47: R47-3; and
+that Brief must be the one its dispatch was handed, so a record and file that agree on another decision's Brief are
+refused as `<path>'s outcome record <task> seq <seq> names another Brief than dispatch seq <d>, the dispatch it
+answers`; round 48: R48-1), have
 been recorded on that day (the Outcome's own `ts`, which must then be a time the adapter reads, else its outcome
 record's; this host's Outcomes carry no `ts`), and the task must have been decided in that
 category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The tier on a reference is

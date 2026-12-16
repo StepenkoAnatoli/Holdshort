@@ -12241,3 +12241,59 @@ test('GPT review of #193, round 47 (R47-6): a positive cash bound is never writt
     '12345 tokens, cc-opus-high: delegate cc-opus-high; bounds work 0.2469 review 0 overhead 0 all-in 0.2469; Brief cash 0.2469'
   ]);
 });
+
+// R48-1: an Outcome answers one dispatch and names that dispatch's Brief. recordOutcome took any Brief recorded for the
+// task, so an accepted Outcome naming a first decision's Brief was recorded for the dispatch of a second decision, and a
+// policy citing it loaded; resolveReference compared the Outcome's Brief with its record only, never with the dispatch.
+// Each store: task two decided at T2 and dispatched to cc-opus-high (seq 1-2), verification-failed (3), decided again
+// for another unit (4, another Brief) and dispatched again (5)
+function twoDecisions() {
+  const store = tmp();
+  const trace = join(store, 'trace');
+  const pol = loadPolicy(HP5_OFF_PATH);
+  const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+  const decideTwo = (over = {}) => decide(reqFor(pol, 'fix', { taskId: 'two', difficultyTier: 'T2', now: LATE, ...over }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+  const first = decideTwo();
+  dispatch('two', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+  recordOutcome(outcome({ 'task-id': 'two', outcome: 'verification-failed', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+  const second = decideTwo({ unit: 'new-unit' });
+  assert.notEqual(second.briefFingerprint, first.briefFingerprint);
+  dispatch('two', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+  const accepted = (fp) => recordOutcome(outcome({ 'task-id': 'two', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': fp }), opts);
+  return { store, trace, first, second, accepted };
+}
+test('GPT review of #193, round 48 (R48-1): an Outcome names the Brief of the dispatch it answers, when recorded and when cited', () => {
+  const read = [];
+  const recorded = twoDecisions();
+  const record = (label, fp) => {
+    try { read.push(`${label}: recorded seq ${recorded.accepted(fp).seq}`); } catch (e) { read.push(`${label}: exit ${e.code} ${e.message}`); }
+  };
+  record('the first decision\'s Brief', recorded.first.briefFingerprint);
+  record('no Brief', 'none');
+  record('the second decision\'s Brief', recorded.second.briefFingerprint);
+  // a store where the dispatch's own Brief was recorded, then the stored Outcome and its record were both edited to the
+  // first decision's Brief: they agree with each other, not with the dispatch they answer
+  const cited = twoDecisions();
+  cited.accepted(cited.second.briefFingerprint);
+  const line = 'outcome: two fix@T2 accepted 2026-10-18 (trace/outcomes/two-6.json)';
+  const cite = (label) => {
+    try { read.push(`${label}: loads ${loadPolicy(withLine('cc-opus-high', line, cited.store))['policy-revision']}`); } catch (e) { read.push(`${label}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '')}`); }
+  };
+  cite('cited as recorded');
+  const file = join(cited.trace, 'outcomes', 'two-6.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'original-brief-fingerprint': cited.first.briefFingerprint }));
+  const ledger = join(cited.trace, 'ledger.jsonl');
+  writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => {
+    if (!l) return l;
+    const r = JSON.parse(l);
+    return r.kind === 'outcome' && r.seq === 6 ? JSON.stringify({ ...r, 'brief-fingerprint': cited.first.briefFingerprint }) : l;
+  }).join('\n'));
+  cite('the Outcome and its record name the first decision\'s Brief');
+  assert.deepEqual(read, [
+    "the first decision's Brief: exit 3 original-brief-fingerprint is not the Brief of the dispatch the Outcome answers (dispatch seq 5 of cc-opus-high, decision seq 4); an Outcome names its own dispatch's Brief",
+    "no Brief: exit 3 original-brief-fingerprint is not the Brief of the dispatch the Outcome answers (dispatch seq 5 of cc-opus-high, decision seq 4); an Outcome names its own dispatch's Brief",
+    "the second decision's Brief: recorded seq 6",
+    'cited as recorded: loads host-policy-5',
+    "the Outcome and its record name the first decision's Brief: exit 2 invalid policy: trace/outcomes/two-6.json's outcome record two seq 6 names another Brief than dispatch seq 5, the dispatch it answers"
+  ]);
+});
