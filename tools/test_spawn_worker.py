@@ -48,6 +48,10 @@
        back, and what is left is reported
   S36. another legacy worker's git directory is excluded by its verified identity (its own git link), not by its
        directory's name: a numbered git directory git gave it on a clash does not block a removed worker
+  S37. a profile that is not a string, or a registry path that names no file, is refused before anything is created
+  S38. a relative worktree root is read against the caller's directory by Python and git alike
+  S39. another worker's path that now holds a different checkout (not on that worker's branch) does not vouch for
+       a git directory: a legacy worker moved there is still refused, not taken as removed
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -1067,6 +1071,58 @@ class SpawnWorker(unittest.TestCase):
         self.assertEqual((done["resumed"], done["branch_deleted"]), (True, True), done)
         self.assertTrue((nwp / "HOLDSHORT_BRIEF.json").is_file(), "the other worker is not disturbed")
         self.assertTrue(self._branch(numbered))
+
+
+    # S37 ---------------------------------------------------------------------
+    # spawn checked only that the profile was truthy, and never looked at the registry path until it saved: a set as
+    # the profile raised TypeError at that save, and a registry path naming no file (the filesystem root) raised
+    # ValueError there, both after the worktree and branch were created. Both are refused before anything is.
+    def test_s37_a_bad_profile_or_registry_path_is_refused_before_anything_is_created(self):
+        for task_id, kw in (("a3f9c1d2", {"profile": {"not", "a string"}}), ("b4e0d2e3", {"registry_path": Path("/")}),
+                            ("c5f1e3a4", {"registry_path": self.tmp})):
+            with self.subTest(arg=next(iter(kw))):
+                with self.assertRaises(sw.Refused):
+                    self._spawn(task_id=task_id, **kw)
+                self._nothing_spawned(task_id)
+
+    # S38 ---------------------------------------------------------------------
+    # A relative worktree root was read against the caller's directory by Python (its existence check, the Brief's
+    # write, the rollback's comparison) and against the repository by git (which runs there): from the repository's
+    # parent, spawn checked one place and created the worktree in another. The root is made absolute once, against
+    # the caller's directory, and both use it.
+    def test_s38_a_relative_worktree_root_is_one_place_for_python_and_git(self):
+        here = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            rec = self._spawn(task_id="a3f9c1d2", wt_root=Path("relative-wts"))
+        finally:
+            os.chdir(here)
+        self.assertEqual(Path(rec["path"]), self.tmp / "relative-wts" / "a3f9c1d2")
+        self.assertTrue((self.tmp / "relative-wts" / "a3f9c1d2" / "HOLDSHORT_BRIEF.json").is_file())
+        self.assertFalse((self.repo / "relative-wts").exists(), "nothing is created relative to the repository")
+
+    # S39 ---------------------------------------------------------------------
+    # For an old entry, another registered worker's path was taken to vouch for the git directory found there. A
+    # stale record's path can hold another checkout: a legacy worker moved (detached) into a gone worker's path had its
+    # git directory excluded on that worker's word, and --confirm-removed deleted its branch while it lived on. A
+    # worker vouches only for the worktree git lists at its path, on its own branch, whose git link names that
+    # git directory (and its recorded one, if any).
+    def test_s39_another_workers_stale_path_does_not_vouch_for_a_git_directory(self):
+        legacy, lwp = self._merged_worker("a3f9")
+        gone, gwp = self._merged_worker("b4e0d2e3")
+        doc = json.loads(self.reg.read_text())
+        for task_id in ("a3f9", "b4e0d2e3"):
+            del doc["workers"][task_id]["gitdir"]
+        self.reg.write_text(json.dumps(doc))
+        _git(self.repo, "worktree", "remove", "--force", str(gwp), env=self.env)  # the other worker's checkout gone
+        _git(self.repo, "worktree", "move", str(lwp), str(gwp), env=self.env)  # the legacy one moved into its path
+        _git(gwp, "checkout", "-q", "--detach", env=self.env)
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9", confirm_removed=True, env=self.env)
+        self.assertIn("nothing removed", str(refused.exception))
+        self.assertTrue(self._registered("a3f9"))
+        self.assertTrue(self._branch(legacy), "the moved worker's branch is kept")
+        self.assertTrue((gwp / "HOLDSHORT_BRIEF.json").is_file())
 
 
 if __name__ == "__main__":

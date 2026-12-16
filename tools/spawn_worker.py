@@ -194,8 +194,14 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     """Full spawn. Returns the worker record. Raises Refused/FailClosed, never half-spawns."""
     if not isinstance(brief, dict) or not brief:
         raise Refused("brief must be a non-empty object (verbatim injection, no invention)")
-    if not profile:
-        raise Refused("profile must name the exact identity tuple for the worker")
+    if not isinstance(profile, str) or not profile.strip():
+        raise Refused("profile must name the exact identity tuple for the worker (a non-empty string)")
+    # Both paths made absolute once, against the caller's directory: git runs in the repository, so a relative
+    # worktree root was one place for Python's checks and the Brief's write and another for `git worktree add`.
+    wt_root = Path(os.path.abspath(wt_root))
+    registry_path = Path(os.path.abspath(registry_path))
+    if not registry_path.name or _path_kind(registry_path) in ("dir", "unknown"):
+        raise Refused(f"registry path {registry_path} names no file that can be written — nothing created")
     reg = load_registry(registry_path)
     if require_shared_plan and not (isinstance(shared, dict) and shared):
         raise Refused("shared-surface plan required (--require-shared-plan): pass "
@@ -218,10 +224,12 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     # and its branch with no registry entry.
     try:
         raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        json.dumps({"workers": {**reg["workers"], chosen: {"shared": plan}}}, indent=2, sort_keys=True)
+        fp = brief_fingerprint(raw)
+        record = {"path": str(path), "branch": branch, "profile": profile, "brief_fingerprint": fp, "shared": plan,
+                  "gitdir": ""}  # the git directory, found after the add, is a string
+        json.dumps({**reg, "workers": {**reg["workers"], chosen: record}}, indent=2, sort_keys=True)
     except (TypeError, ValueError, RecursionError) as e:
-        raise Refused(f"the Brief or the shared plan cannot be written as JSON ({e}) — nothing created") from e
-    fp = brief_fingerprint(raw)
+        raise Refused(f"the Brief or the registry record cannot be written as JSON ({e}) — nothing created") from e
     wt_root.mkdir(parents=True, exist_ok=True)
 
     def rolled_back(why: str) -> FailClosed:
@@ -247,6 +255,11 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
                                 f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
             except FailClosed as e:
                 left.append(f"`git {args[0]} {args[1]}`: {e}")
+        try:
+            if any(_same_path(tree["path"], path) for tree in _worktrees(repo, env)):
+                left.append(f"git still lists the worktree {path}")
+        except FailClosed as e:
+            left.append(f"the worktree list could not be read again ({e})")
         if _path_kind(path, follow=False) != "absent":
             left.append(f"{path} is still there ({_path_kind(path, follow=False)})")
         try:
@@ -282,12 +295,10 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
         raise rolled_back(f"worktree git directory unreadable ({e})") from e
     if found.returncode != 0:
         raise rolled_back(f"worktree git directory unreadable (exit {found.returncode})")
-    gitdir = ti.git_path(found.stdout)
-    reg["workers"][chosen] = {"path": str(path), "branch": branch, "profile": profile,
-                              "brief_fingerprint": fp, "shared": plan, "gitdir": gitdir}
+    reg["workers"][chosen] = {**record, "gitdir": ti.git_path(found.stdout)}
     try:
         save_registry(registry_path, reg)
-    except OSError as e:
+    except (OSError, TypeError, ValueError) as e:
         raise rolled_back(f"registry write failed ({e})") from e
     return {"task_id": chosen, "path": str(path), "branch": branch,
             "profile": profile, "brief_fingerprint": fp, "shared": plan}
@@ -425,22 +436,33 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
             # own still blocks.
             admin = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-common-dir", env=env,
                                                  what="git common directory"))) / "worktrees"
-            others = set()  # the other workers' git directories, each verified, never guessed from a name
+            # The other workers' git directories, each verified through git's current metadata, never guessed from
+            # a name or taken on a record's word: git lists a worktree at that worker's path, on that worker's
+            # branch, and its git link names the git directory (the recorded one too, when there is one). A stale
+            # record's path can hold another checkout; a worker whose worktree cannot be verified vouches for none.
+            others = set()
             for tid, other in reg["workers"].items():
                 if tid == task_id or not isinstance(other, dict):
                     continue
-                recorded = other.get("gitdir")
-                if isinstance(recorded, str) and recorded:
-                    others.add(os.path.normcase(os.path.realpath(recorded)))
+                where, its_branch = other.get("path"), other.get("branch")
+                if not (isinstance(where, str) and where and isinstance(its_branch, str) and its_branch):
                     continue
-                where = other.get("path")
-                if isinstance(where, str) and where and _path_kind(where) == "dir":
-                    try:
-                        linked = _git(Path(where), "rev-parse", "--absolute-git-dir", env=env)
-                    except FailClosed:
-                        continue
-                    if linked.returncode == 0:
-                        others.add(os.path.normcase(os.path.realpath(ti.git_path(linked.stdout))))
+                if not any(_same_path(tree["path"], where) and tree["branch"] == f"refs/heads/{its_branch}"
+                           for tree in trees):
+                    continue
+                if _path_kind(where) != "dir":
+                    continue
+                try:
+                    linked = _git(Path(where), "rev-parse", "--absolute-git-dir", env=env)
+                except FailClosed:
+                    continue
+                if linked.returncode != 0:
+                    continue
+                found = ti.git_path(linked.stdout)
+                recorded = other.get("gitdir")
+                if isinstance(recorded, str) and recorded and not _same_path(recorded, found):
+                    continue
+                others.add(os.path.normcase(os.path.realpath(found)))
             try:
                 named = sorted(entry.name for entry in os.scandir(admin)
                                if os.path.normcase(os.path.realpath(entry.path)) not in others and (
