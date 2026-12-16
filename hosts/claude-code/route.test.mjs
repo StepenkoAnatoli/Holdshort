@@ -12405,3 +12405,25 @@ test('GPT review of #193, round 48 (R48-4): an epoch-seconds resetsAt is read at
     'resetsAt 1792263600.001: exit 0; recorded 2026-10-17T19:00:00.001Z'
   ]);
 });
+
+// R48-5: reading-max-age-minutes is turned into milliseconds exactly, from the number as written, by Gate 4 and by the
+// usage summary alike: 8.333333333333333e-5 min is 4.9999999999999998 ms, but 8.333333333333333e-5 * 60000 is 5 as a
+// double, so a reading 5 ms old passed as fresh
+test('GPT review of #193, round 48 (R48-5): the reading age is compared with reading-max-age-minutes exactly, in Gate 4 and in the usage summary', () => {
+  const policy = usagePolicy((u) => { u['reading-max-age-minutes'] = 8.333333333333333e-5; });
+  const trace = tmp();
+  assert.equal(usageCli(trace, rateLimitInfo(NOW), NOW, policy).code, 0);
+  const read = [];
+  for (const ms of [4, 5]) {
+    const d = decideOn(req({ taskId: `r485-${ms}`, now: isoAt(NOW_MS + ms) }), trace, policy);
+    read.push(`decide ${ms} ms after the reading: ${d.route}${d.route === 'blocked' ? ` (cc-opus-high: ${d.decision.candidates['cc-opus-high'].reason})` : ''}`);
+    const s = cli(['usage', '--trace', trace, '--now', isoAt(NOW_MS + ms), '--policy', policy]);
+    read.push(`usage ${ms} ms after the reading: exit ${s.code} ${s.stdout.split('\n')[0]}`);
+  }
+  assert.deepEqual(read, [
+    'decide 4 ms after the reading: delegate',
+    'usage 4 ms after the reading: exit 0 latest usage reading 2026-10-17T19:00:00Z (age 0 min, max 0.00008333333333333333)',
+    'decide 5 ms after the reading: blocked (cc-opus-high: usage reading stale: age 0 min > 0.00008333333333333333; refresh with route.mjs usage)',
+    'usage 5 ms after the reading: exit 0 latest usage reading 2026-10-17T19:00:00Z (age 0 min, max 0.00008333333333333333): stale; refresh with route.mjs usage'
+  ]);
+});

@@ -1978,7 +1978,10 @@ see 'Measured coefficients (run 2)'). Gate 4 runs after its call, repair, deadli
 requires, in this order:
 
 1. a reading exists at or before `now`, and `now - ts <= reading-max-age-minutes`. Otherwise it fails with
-   `usage reading missing`, or `usage reading stale: age N min > 30; refresh with route.mjs usage`;
+   `usage reading missing`, or `usage reading stale: age N min > 30; refresh with route.mjs usage`. The limit is
+   counted in whole milliseconds, rounded down, exactly from the number as written, here and in the summary `usage`
+   prints (GPT review of #193, round 48: R48-5: `8.333333333333333e-5` minutes is 4.9999999999999998 ms, but its
+   product with 60000 as a double is 5, so a reading 5 ms old passed as fresh);
 2. no window has reset since the reading (`now < resets-at` for each window). Otherwise:
    `usage window <w> reset at <iso> after the reading; refresh with route.mjs usage`;
 3. for each window,

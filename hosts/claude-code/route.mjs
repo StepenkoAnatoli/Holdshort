@@ -2116,6 +2116,14 @@ const isDeviation = (r) => r.deviation === true || /^host deviation/.test(r.deta
 const usagePath = (traceDir) => join(traceDir, 'usage.jsonl');
 const USAGE_REFRESH = 'refresh with route.mjs usage';
 const minutesOf = (ms) => Math.round(ms / 600) / 100;
+// the whole milliseconds in reading-max-age-minutes, rounded down, counted exactly from the number as written, so Gate 4
+// and the usage summary compare a reading's age (whole milliseconds) with the limit itself (GPT review of #193, round 48:
+// R48-5): 8.333333333333333e-5 * 60000 is 5 as a double, though the limit is 4.9999999999999998 ms, so a reading 5 ms
+// old passed as fresh. Infinity past the range a time is read in, which no age reaches
+function maxAgeMs(cfg) {
+  const ms = scaledFloor(cfg['reading-max-age-minutes'], 60000n);
+  return ms > BigInt(LAST_ISO_MS - FIRST_ISO_MS) ? Infinity : Number(ms);
+}
 
 function usageConfig(policy) {
   const u = policy['usage-windows'];
@@ -2289,7 +2297,7 @@ const unknownReason = (reading, d) => (d.inFlight
 function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, since = { tokens: 0, unknown: null }) {
   if (!reading) return { reason: 'usage reading missing' };
   const age = nowMs - isoMs(reading.ts);
-  if (age > cfg['reading-max-age-minutes'] * 60000) return { reason: `usage reading stale: age ${minutesOf(age)} min > ${cfg['reading-max-age-minutes']}; ${USAGE_REFRESH}` };
+  if (age > maxAgeMs(cfg)) return { reason: `usage reading stale: age ${minutesOf(age)} min > ${cfg['reading-max-age-minutes']}; ${USAGE_REFRESH}` };
   // a window's entry is its own member only (R40-2): an inherited one is no window of the reading
   for (const name of Object.keys(cfg.windows)) {
     const r = ownValue(reading.windows, name);
@@ -2342,7 +2350,7 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   if (!r) return { reading: null, text: `no usage reading recorded in ${usagePath(traceDir)}; paste one with route.mjs usage <reading.json>\n` };
   const age = nowMs - isoMs(r.ts);
   const max = cfg['reading-max-age-minutes'];
-  const lines = [`latest usage reading ${r.ts} (age ${minutesOf(age)} min, max ${max})${age > max * 60000 ? `: stale; ${USAGE_REFRESH}` : ''}`];
+  const lines = [`latest usage reading ${r.ts} (age ${minutesOf(age)} min, max ${max})${age > maxAgeMs(cfg) ? `: stale; ${USAGE_REFRESH}` : ''}`];
   const since = dispatchedSince(readLedger(traceDir), r, nowMs);
   if (since.unknown) lines.push(`  dispatched and not in the reading: unknown (${unknownReason(r, since.unknown)})`);
   else if (since.inexact) lines.push('  dispatched and not in the reading: past 2^53 - 1 tokens, which a double does not hold exactly; not counted, and no headroom is computed');
