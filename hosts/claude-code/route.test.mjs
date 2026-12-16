@@ -12683,3 +12683,26 @@ test('GPT review of #193, round 50 (R50-1): Gate 4 records and shows the binding
     'default: delegate; usage window five_hour binds: projected 0.255 <= 0.85; recorded five_hour 0.255, seven_day 0.0637'
   ]);
 });
+
+// R50-2: the headroom, (stop-at - lead-reserve - utilization) / utilization-per-mtok - dispatched / 1e6 Mtok, was computed
+// from doubles, and the division multiplies the subtraction's rounding: (0.3 - 0.1 - 0.2) / 1e-16 was -0.2776 Mtok, not 0
+test('GPT review of #193, round 50 (R50-2): the headroom is computed exactly and rounded once, in the usage summary and the decision', () => {
+  const tiny = usagePolicy((u) => { Object.assign(u.windows.five_hour, { 'stop-at': 0.3, 'lead-reserve': 0.1, 'utilization-per-mtok': 1e-16 }); });
+  const read = [];
+  for (const [five, policy] of [[0.2, tiny], [0.19999999999999998, tiny], [0.19999999999999996, tiny], [0.25, tiny], [0.6, USAGE_POLICY_PATH]]) {
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW, { five }), NOW, policy).code, 0);
+    const s = cli(['usage', '--trace', trace, '--now', NOW, '--policy', policy]);
+    const d = decideOn(req({ taskId: 'r502' }), trace, policy);
+    read.push(`${s.stdout.split('\n').find((l) => l.startsWith('  five_hour: ')).trim()}; recorded ${d.decision.usage.windows.five_hour['headroom-mtok']}`);
+  }
+  assert.deepEqual(read, [
+    'five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom 0 Mtok ((0.3 - 0.1 - 0.2) / 1e-16); recorded 0',
+    'five_hour: utilization 0.19999999999999998, resets 2026-10-17T23:00:00Z, headroom 0.2 Mtok ((0.3 - 0.1 - 0.19999999999999998) / 1e-16); recorded 0.2',
+    'five_hour: utilization 0.19999999999999996, resets 2026-10-17T23:00:00Z, headroom 0.4 Mtok ((0.3 - 0.1 - 0.19999999999999996) / 1e-16); recorded 0.4',
+    // a utilization over the limit: a negative headroom, rounded a half up as Math.round rounds
+    'five_hour: utilization 0.25, resets 2026-10-17T23:00:00Z, headroom -500000000000000 Mtok ((0.3 - 0.1 - 0.25) / 1e-16); recorded -500000000000000',
+    // control: the default window, as before
+    'five_hour: utilization 0.6, resets 2026-10-17T23:00:00Z, headroom 1.0417 Mtok ((0.9 - 0.05 - 0.6) / 0.24); recorded 1.0417'
+  ]);
+});

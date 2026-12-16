@@ -200,10 +200,12 @@ function ratioOf(x) {
 }
 // a / b compared with c / d (positive denominators): negative, zero or positive
 const compareRatio = ([a, b], [c, d]) => { const l = a * d; const r = c * b; return l < r ? -1 : l > r ? 1 : 0; };
-// a fraction [n, d] with n >= 0 rounded, a half up (as Math.round and toPrecision round), to `places` decimals or, with
+// a fraction [n, d] (d > 0) rounded, a half up (as Math.round and toPrecision round), to `places` decimals or, with
 // `significant`, to that many significant digits, as the double nearest that decimal: a value computed from doubles
 // first carries their rounding (0.8000000000000002 - 0.8 is 1.1102230246251565e-16, not 2e-16), so a value shown or
-// proposed from an exact one is rounded from it (GPT review of #193, round 49: R49-1)
+// proposed from an exact one is rounded from it (GPT review of #193, round 49: R49-1). A negative fraction at `places`
+// decimals rounds a half toward +infinity, as Math.round does (a negative headroom, R50-2); at significant digits, its
+// magnitude is rounded, as toPrecision rounds
 // a fraction [n, d] whose denominator is a power of ten (as ratioOf's are, and their sums and products), as the decimal
 // it is, unrounded: a value shown where its rounded form would not tell it from the value it is compared with
 // (GPT review of #193, round 49: R49-4); null for any other denominator
@@ -216,6 +218,7 @@ function decimalOf([n, d]) {
 }
 function ratioRounded([n, d], places, significant = false) {
   if (n === 0n) return 0;
+  if (significant && n < 0n) return -ratioRounded([-n, d], places, true);
   const at = (k) => (k >= 0 ? [n * 10n ** BigInt(k), d] : [n, d * 10n ** BigInt(-k)]);
   let k = places;
   if (significant) {
@@ -225,7 +228,10 @@ function ratioRounded([n, d], places, significant = false) {
     for (let q = at(k)[0] / at(k)[1]; q < lo || q >= lo * 10n; q = at(k)[0] / at(k)[1]) k += q < lo ? 1 : -1;
   }
   const [a, b] = at(k);
-  return Number(`${(2n * a + b) / (2n * b)}e${-k}`);
+  // the floor of (2a + b) / 2b: BigInt division truncates toward zero, which is the floor only for a quotient >= 0
+  const q = 2n * a + b;
+  const f = q / (2n * b) - (q < 0n && q % (2n * b) !== 0n ? 1n : 0n);
+  return Number(`${f}e${-k}`);
 }
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
@@ -2284,11 +2290,22 @@ function latestReading(readings, nowMs) {
   return best;
 }
 
-const usageLimit = (w) => w['stop-at'] - w['lead-reserve'];
+// the headroom, (stop-at - lead-reserve - u) / utilization-per-mtok - since / 1e6 Mtok, counted exactly from the policy
+// and the reading as written and the tokens as a count, and rounded once to 4 decimals, a half up: from doubles, the
+// division multiplied the subtraction's rounding, so (0.3 - 0.1 - 0.2) / 1e-16 was -0.2776 Mtok, not 0 (GPT review of
+// #193, round 50: R50-2).
 // checked before it is written (R44-1): the policy's coefficients and the readings are checked where they are read, but a
 // policy given to computeDecision as an object is not loaded, and JSON writes a non-finite headroom as null
 function headroomMtok(name, w, u, since = 0) {
-  const h = round4((usageLimit(w) - u) / w['utilization-per-mtok'] - since / 1e6);
+  const parts = [w['stop-at'], w['lead-reserve'], u, w['utilization-per-mtok']];
+  let h = NaN;
+  if (parts.every(Number.isFinite) && w['utilization-per-mtok'] > 0 && Number.isSafeInteger(since)) {
+    const [[sn, sd], [ln, ld], [un, ud], [cn, cd]] = parts.map(ratioOf);
+    // stop-at - lead-reserve - u is left / d; divided by cn / cd, less since / 1e6
+    const d = sd * ld * ud;
+    const left = sn * ld * ud - ln * sd * ud - un * sd * ld;
+    h = ratioRounded([left * cd * 1000000n - BigInt(since) * d * cn, d * cn * 1000000n], 4);
+  }
   if (!Number.isFinite(h)) throw invalid(`usage window ${name}: the headroom (${w['stop-at']} - ${w['lead-reserve']} - ${u}) / ${w['utilization-per-mtok']} - ${since} / 1e6 Mtok is not a finite number at 4 decimals; it is not written (JSON writes Infinity as null)`);
   return h;
 }

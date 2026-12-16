@@ -2058,7 +2058,10 @@ with exit 3 and the same reason text, e.g.
 The pre-dispatch recheck walks Gate 4 with the readings as well, so a host deviation is held to the windows too.
 
 **Headroom.** `headroom-mtok = (stop-at - lead-reserve - utilization) / utilization-per-mtok - dispatched / 1e6`:
-the million sub-agent tokens the window still admits after the dispatches the reading does not hold (step 3).
+the million sub-agent tokens the window still admits after the dispatches the reading does not hold (step 3). It is
+counted exactly from the policy and the reading as written and the tokens as a count, and rounded once to 4 decimals,
+a half up (GPT review of #193, round 50: R50-2: from doubles, the division multiplied the subtraction's rounding, so
+`(0.3 - 0.1 - 0.2) / 1e-16` was -0.2776 Mtok, not 0).
 Against the reading above, five_hour admits (0.90 - 0.25 - 0.20) / 0.05 = 9 Mtok: sixteen default `build-core`
 delegations (545k tokens each: 316k work + 209k review + 20k overhead; a seventeenth would bring the total to 9.265).
 Gate 4 counts them: each dispatch lowers the headroom the next decision and dispatch see, and keeps lowering it
