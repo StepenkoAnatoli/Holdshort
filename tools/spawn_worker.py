@@ -47,6 +47,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -129,11 +130,41 @@ def load_registry(path: Path) -> dict:
     return doc
 
 
+class TemporaryLeft(OSError):
+    """A registry write that failed and could not remove its temporary file (`left`)."""
+
+    def __init__(self, message: str, left: str):
+        super().__init__(message)
+        self.left = left
+
+
 def save_registry(path: Path, doc: dict) -> None:
+    """Writes the registry atomically: a temporary file of this write's own (a unique name beside it, given the
+    registry's permissions, or a new file's), then a replace. A failure removes that temporary file; if it cannot be
+    removed, TemporaryLeft names it. A fixed <registry>.tmp was left behind by a failed replace, and could be another
+    writer's."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException as e:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        except OSError as gone:
+            raise TemporaryLeft(f"{e}; its temporary file {tmp} is left ({gone})", tmp) from e
+        raise
 
 
 def brief_fingerprint(brief_bytes: bytes) -> str:
@@ -232,11 +263,11 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
         raise Refused(f"the Brief or the registry record cannot be written as JSON ({e}) — nothing created") from e
     wt_root.mkdir(parents=True, exist_ok=True)
 
-    def rolled_back(why: str) -> FailClosed:
+    def rolled_back(why: str, left_before: list[str] | None = None) -> FailClosed:
         """Removes what this spawn created and says whether it could. The path did not exist and the branch was not
         there before `git worktree add`, so a worktree git lists at the path and the branch are this spawn's own;
         each is removed only if it is there, and what is still there afterwards is reported."""
-        left = []
+        left = list(left_before or [])
         try:
             listed = any(_same_path(tree["path"], path) for tree in _worktrees(repo, env))
         except FailClosed as e:
@@ -299,7 +330,8 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     try:
         save_registry(registry_path, reg)
     except (OSError, TypeError, ValueError) as e:
-        raise rolled_back(f"registry write failed ({e})") from e
+        temporary = [f"the temporary registry file {e.left} is still there"] if isinstance(e, TemporaryLeft) else []
+        raise rolled_back(f"registry write failed ({e})", temporary) from e
     return {"task_id": chosen, "path": str(path), "branch": branch,
             "profile": profile, "brief_fingerprint": fp, "shared": plan}
 

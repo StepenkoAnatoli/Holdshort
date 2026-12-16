@@ -52,6 +52,8 @@
   S38. a relative worktree root is read against the caller's directory by Python and git alike
   S39. another worker's path that now holds a different checkout (not on that worker's branch) does not vouch for
        a git directory: a legacy worker moved there is still refused, not taken as removed
+  S40. a registry write whose final replace fails leaves no temporary file behind and the registry as it was; one
+       that cannot be removed is reported as not rolled back; the registry keeps its permissions across writes
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -61,6 +63,7 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1123,6 +1126,57 @@ class SpawnWorker(unittest.TestCase):
         self.assertTrue(self._registered("a3f9"))
         self.assertTrue(self._branch(legacy), "the moved worker's branch is kept")
         self.assertTrue((gwp / "HOLDSHORT_BRIEF.json").is_file())
+
+
+    # S40 ---------------------------------------------------------------------
+    # save_registry wrote <registry>.tmp and then replaced the registry with it; a replace that failed left the
+    # temporary document behind while spawn said "spawn rolled back". The temporary file is the write's own (a unique
+    # name beside the registry), removed when the replace fails, and anything left is reported.
+    def test_s40_a_failed_registry_replace_leaves_no_temporary_file(self):
+        self._spawn(task_id="a3f9c1d2")
+        before = self.reg.read_bytes()
+        real_replace = os.replace
+
+        def failing(src, dst, *a, **kw):
+            if os.fspath(dst) == str(self.reg):
+                raise OSError(28, "No space left on device")
+            return real_replace(src, dst, *a, **kw)
+        with mock.patch.object(sw.os, "replace", failing), self.assertRaises(sw.FailClosed) as refused:
+            self._spawn(task_id="b4e0d2e3")
+        self.assertIn("spawn rolled back", str(refused.exception))
+        self._nothing_spawned("b4e0d2e3")
+        self.assertEqual(self.reg.read_bytes(), before, "the registry is as it was")
+        self.assertEqual(sorted(p.name for p in self.reg.parent.iterdir() if p.name.startswith(self.reg.name)),
+                         [self.reg.name], "no temporary registry document is left")
+        # A temporary file that cannot be removed is reported: the rollback is then not complete.
+        real_unlink = os.unlink
+
+        def stuck(path, *a, **kw):
+            if os.fspath(path).startswith(str(self.reg) + "."):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_unlink(path, *a, **kw)
+        with mock.patch.object(sw.os, "replace", failing), mock.patch.object(sw.os, "unlink", stuck), \
+                self.assertRaises(sw.FailClosed) as refused:
+            self._spawn(task_id="c5f1e3a4")
+        self.assertIn("NOT fully rolled back", str(refused.exception))
+        left = [p for p in self.reg.parent.iterdir() if p.name.startswith(self.reg.name + ".")]
+        self.assertEqual(len(left), 1)
+        self.assertIn(f"the temporary registry file {left[0]} is still there", str(refused.exception))
+        self._nothing_spawned("c5f1e3a4")
+        self.assertEqual(self.reg.read_bytes(), before, "the registry is as it was")
+        left[0].unlink()
+        # The registry keeps its permissions across writes; a new one gets a plain file's (0o666 less the umask).
+        if os.name == "posix":
+            os.chmod(self.reg, 0o640)
+            self._spawn(task_id="d6a2f4b5")
+            self.assertEqual(stat.S_IMODE(os.stat(self.reg).st_mode), 0o640)
+            fresh = self.reg.with_name("fresh.json")
+            umask = os.umask(0o027)
+            try:
+                sw.save_registry(fresh, {"workers": {}})
+            finally:
+                os.umask(umask)
+            self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o640)
 
 
 if __name__ == "__main__":
