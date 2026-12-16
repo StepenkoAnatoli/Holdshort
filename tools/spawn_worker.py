@@ -380,11 +380,12 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         except OSError as e:
             raise FailClosed(f"registry write failed ({e}) — refusing cleanup, nothing removed") from e
         brief = path / BRIEF_FILENAME
-        kept = brief.read_bytes() if brief.is_file() and not brief.is_symlink() else None
         try:
+            kept = brief.read_bytes() if brief.is_file() and not brief.is_symlink() else None
             brief.unlink(missing_ok=True)  # environment, never branch content
         except OSError as e:
-            raise FailClosed(f"the Brief could not be retracted ({e}) — refusing cleanup, nothing removed") from e
+            raise FailClosed(f"the Brief could not be read and retracted ({e}) — refusing cleanup, nothing "
+                             f"removed") from e
         try:
             removed = _git(repo, "worktree", "remove", str(path), env=env)
             failure = (None if removed.returncode == 0 else

@@ -621,6 +621,19 @@ class SpawnWorker(unittest.TestCase):
             sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
         self.assertIn("nothing removed", str(refused.exception))
         self._untouched(other, owp, registry, tip)
+        # The Brief that cannot be read is FailClosed too (an OSError escaped cleanup and the CLI), nothing removed.
+        real_read = Path.read_bytes
+
+        def unreadable(self_path):
+            if self_path.name == "HOLDSHORT_BRIEF.json":
+                raise PermissionError(13, "Permission denied", str(self_path))
+            return real_read(self_path)
+        with mock.patch.object(Path, "read_bytes", unreadable), self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
+        self.assertIn("nothing removed", str(refused.exception))
+        self.assertTrue((owp / "HOLDSHORT_BRIEF.json").is_file())
+        self.assertTrue((owp / "f.txt").is_file())
+        self.assertEqual(self._branch(other), tip)
 
     # S25 ---------------------------------------------------------------------
     # `git branch -D` refuses a branch checked out in another worktree, and it ran after the worker's worktree was
