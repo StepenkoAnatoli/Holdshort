@@ -6866,6 +6866,68 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r46_f4_a_pathname_unix_socket_bind_is_a_name_change(self):
+        """GPT on 313010f, F4: socket.bind was ignored unconditionally, though a pathname AF_UNIX bind creates a
+        filesystem name; an absent lookup candidate turning into a socket is a change to that recorded absence. Now
+        an Internet (AF_INET, AF_INET6) bind, and an abstract (leading NUL) or unnamed AF_UNIX one, create no name and
+        are not recorded; a pathname AF_UNIX bind is a change (NAME_CHANGES), named in the process that makes it and
+        completed by its wrapped call; any other family or address form is refused. The real hook (Linux) records the
+        pathname bind alone; at an absent candidate of a forwarded command during the keeper's launch it is refused;
+        at a disjoint path, it is not (the control)."""
+        import socket
+        from types import SimpleNamespace
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as raw:  # the real hook, in a child process
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, os, sys
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("import socket\\n"
+                             "for family, address in ((socket.AF_UNIX, {td!r} + '/sock'),\\n"
+                             "                        (socket.AF_UNIX, b'\\\\0a'),\\n"
+                             "                        (socket.AF_INET, ('127.0.0.1', 0))):\\n"
+                             "    s = socket.socket(family)\\n"
+                             "    s.bind(address)\\n"
+                             "    s.close()\\n", "<string>", "exec"))
+                """)
+            subprocess.run([sys.executable, "-I", "-c", run], check=True, timeout=60)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            binds = [r for r in records if r.get("event") == "socket.bind"]
+            self.assertEqual([(r.get("kind"), r.get("names")) for r in binds],
+                             [("recorded", [os.path.join(td, "sock")])], records)
+            ends = {r.get("op") for r in records if r.get("event") == "done"}
+            self.assertIn(binds[0].get("op"), ends)
+        unix = SimpleNamespace(family=socket.AF_UNIX)
+        self.assertEqual([tool._bind_form((unix, a)) for a in ("/x/s", b"/x/s", "\0abs", b"\0abs", "")],
+                         ["name", "name", "none", "none", "none"])
+        self.assertEqual(tool._bind_form((SimpleNamespace(family=socket.AF_INET), ("127.0.0.1", 0))), "none")
+        netlink = SimpleNamespace(family=getattr(socket, "AF_NETLINK", 16))
+        self.assertEqual(tool._bind_form((netlink, (0, 0))), "other")
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            bindir = os.path.join(td, "bin")
+            os.mkdir(bindir)
+            absent = tool._launch_identity(None, ["holdshort-x"], td, {"PATH": bindir})
+            r = dict(k, routes=absent["routes"], route_ids=absent.get("route_ids", []))
+            candidate = os.path.join(bindir, "holdshort-x")
+            base = {"event": "socket.bind", "kind": "recorded", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11,
+                    "change": True, "target": candidate, "names": [candidate], "ids": []}
+
+            def refused(*records):
+                got = tool.audit_problems([r, w["spawn"], *records], preds, td)[0]
+                return any("a program it relies on" in p for p in got)
+            self.assertTrue(refused(*completed(base, at=12)))  # at the absent candidate, during the launch
+            elsewhere = os.path.join(td, "sock")
+            self.assertFalse(refused(*completed(dict(base, target=elsewhere, names=[elsewhere]), at=12)))  # control
+
     def test_r46_f3_the_working_directory_is_a_dependency_whatever_the_operands_spelling(self):
         """GPT on 313010f, F3: with an absolute interpreter, keeper script and forwarded command, joining discarded the
         given working directory, so it was never walked; a bare name searched only through absolute PATH entries never

@@ -65,6 +65,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -4226,11 +4227,14 @@ OPS_CALLS = {(os, "rename"): 1, (os, "replace"): 1, (os, "link"): 1, (os, "symli
 NAME_CHANGES = {  # event: the index of the name it removes, or whose mode or owner it changes: a launch's relied-on
     "os.remove": 0, "os.rmdir": 0, "shutil.rmtree": 0,  # names and programs can change by these (GPT on 7f43e1a, F4)
     "os.chmod": 0, "os.chown": 0, "shutil.chown": 0, "shutil.copymode": 1, "shutil.copystat": 1,
-    "os.mkdir": 0}  # a new directory can make a walked name reachable (GPT on 9449a74, F3)
-CHANGES_ATOMIC = ("os.remove", "os.rmdir", "os.chmod", "os.chown", "os.mkdir")  # one system call: raised, unchanged
+    "os.mkdir": 0,  # a new directory can make a walked name reachable (GPT on 9449a74, F3)
+    "socket.bind": 1}  # a pathname AF_UNIX bind creates a name (GPT on 313010f, F4; _bind_form)
+CHANGES_ATOMIC = ("os.remove", "os.rmdir", "os.chmod", "os.chown", "os.mkdir",
+                  "socket.bind")  # one system call: raised, unchanged
 OPS_CALLS.update({(os, name): 0 for name in ("remove", "unlink", "rmdir", "chmod", "fchmod", "lchmod", "chown",
                                              "fchown", "lchown", "mkdir") if hasattr(os, name)})  # completion (F4)
-OPS_CALLS.update({(shutil, "rmtree"): 0, (shutil, "chown"): 0, (shutil, "copymode"): 1, (shutil, "copystat"): 1})
+OPS_CALLS.update({(shutil, "rmtree"): 0, (shutil, "chown"): 0, (shutil, "copymode"): 1, (shutil, "copystat"): 1,
+                  (socket.socket, "bind"): 1})
 OPS_EVENTS = ("os.rename", "os.link", "os.symlink", "os.truncate", "shutil.copyfile", "shutil.copytree",
               "shutil.move")  # their audit events (os.replace raises os.rename; shutil.copy and copy2, copyfile)
 
@@ -4372,6 +4376,20 @@ def _entry(path: str) -> str:
     if tail in ("", ".", ".."):
         return os.path.realpath(path)
     return os.path.join(os.path.realpath(head or os.curdir), tail)
+
+
+def _bind_form(args) -> str:
+    """What a socket.bind does to the filesystem (GPT on 313010f, F4): "none" for an Internet address (AF_INET,
+    AF_INET6) or an AF_UNIX address that is abstract (a leading NUL) or unnamed (empty: the kernel picks an abstract
+    one); "name" for a pathname AF_UNIX address, which creates a name, a change (NAME_CHANGES); "other" for any other
+    family or address form: refused, as an event the hook does not judge."""
+    family = getattr(args[0], "family", None) if args else None
+    address = args[1] if len(args) > 1 else None
+    if family in (socket.AF_INET, socket.AF_INET6):
+        return "none"
+    if family == getattr(socket, "AF_UNIX", None) and isinstance(address, (str, bytes)):
+        return "none" if address[:1] in ("", b"", "\0", b"\0") else "name"
+    return "other"
 
 
 def _name_change(event: str, args) -> dict:
@@ -4561,6 +4579,8 @@ AUDIT_RECORDED = {  # event: why it is counted, never judged
     "os.mkfifo": "never raised (CPython audits no mkfifo or mknod): a fifo's name is judged statically only",
     "shutil.copymode": "copies a mode (checked against every launch's: NAME_CHANGES)",
     "shutil.copystat": "copies a mode and times (checked against every launch's: NAME_CHANGES)",
+    "socket.bind": "a pathname AF_UNIX bind creates a name (checked against every launch's: NAME_CHANGES); an "
+                   "Internet or abstract or unnamed AF_UNIX address creates none and is not recorded (_bind_form)",
     "os.kill": "signals a process a test started: no name, no content, no code",
     "os.killpg": "signals a process group a test started: no name, no content, no code",
     "signal.pthread_kill": "signals a thread: no name, no content, no code",
@@ -4580,7 +4600,6 @@ AUDIT_IGNORED = {  # pinned: an event a host suite's own frame raises that neith
     "fcntl.lockf": "a lock on a descriptor already opened (its open judged there)",
     "fcntl.fcntl": "a descriptor's flags or lock (its open judged there)",
     "socket.__new__": "a socket to a host suite's own loopback server: no file, no process, no code",
-    "socket.bind": "a socket to a host suite's own loopback server: no file, no process, no code",
     "socket.connect": "a socket to a host suite's own loopback server: no file, no process, no code",
     "socket.getaddrinfo": "a name lookup: a read", "socket.gethostbyaddr": "a name lookup: a read",
     "socket.gethostbyname": "a name lookup: a read", "socket.getnameinfo": "a name lookup: a read",
@@ -4775,6 +4794,11 @@ def _audit_event(event, args):
             _audit_record({"event": event, "kind": "import", "class": c, "file": filename, "line": line,
                            **_import_fields(args)})
         return  # the reads, compiles and loads of the import itself, and what a standard module's body does
+    if event == "socket.bind" and _bind_form(args) != "name":
+        if _bind_form(args) == "other":  # neither an Internet nor an AF_UNIX address: not judged, refused (F4)
+            _audit_record({"event": event, "class": c, "file": filename, "line": line, "kind": "unknown",
+                           "inside": [f"{s_}.{n}" for s_, n in inside][:4], "args": repr(args)[:200]})
+        return  # an Internet or abstract socket: no name
     change = None  # a removal, or a mode or owner change: its own call, never a step of another shutil call (that
     if event in NAME_CHANGES and all(f == ("shutil", event[len("shutil."):]) for f in inside  # call's event covers
                                      if f[0] == "shutil"):  # its steps: copytree's copystat, move's rmtree), F4
