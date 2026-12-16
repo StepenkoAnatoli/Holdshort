@@ -1042,15 +1042,19 @@ class SpawnWorker(unittest.TestCase):
 
     # S36 ---------------------------------------------------------------------
     # The legacy rule excluded another worker's git directory by that worker's directory name. git names a worktree's
-    # git directory after its directory with a number added on a clash, so a worker "a3f912" spawned while a stale git
-    # directory of that name was there got "a3f9121": that name was not excluded, and a removed legacy worker
+    # git directory after its directory with a number added on a clash, so a worker "a3f912" spawned while another
+    # worktree's git directory had that name got "a3f9121": that name was not excluded, and a removed legacy worker
     # "a3f9" could not be finished. Another worker's git directory is now its verified one (recorded, or read from its
     # own git link); one that cannot be verified still blocks.
     def test_s36_a_legacy_entry_is_not_blocked_by_another_workers_numbered_git_directory(self):
-        stale = self.repo / ".git" / "worktrees" / "a3f912"  # a git directory left behind by a worktree long gone
-        stale.mkdir(parents=True)
+        # A worktree made at a directory named "a3f912" and moved keeps the git directory "a3f912" (git keeps that name
+        # on a move), so the worker "a3f912" spawned while it is there gets "a3f9121"; that worktree is then removed.
+        # A real, valid git directory: newer git (2.56) prunes an empty stale one by itself on `worktree add`.
+        stray = self.tmp / "stray" / "a3f912"
+        _git(self.repo, "worktree", "add", "-q", "--detach", str(stray), "main", env=self.env)
+        _git(self.repo, "worktree", "move", str(stray), str(self.tmp / "stray" / "elsewhere"), env=self.env)
         numbered, nwp = self._merged_worker("a3f912")
-        shutil.rmtree(stale)
+        _git(self.repo, "worktree", "remove", "--force", str(self.tmp / "stray" / "elsewhere"), env=self.env)
         gitdir = _git(nwp, "rev-parse", "--absolute-git-dir", env=self.env).stdout.strip()
         self.assertEqual(Path(gitdir).name, "a3f9121", "git numbered it on the clash")
         short, swp = self._merged_worker("a3f9")
