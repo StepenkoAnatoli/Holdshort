@@ -1,0 +1,131 @@
+{
+ "_lineage": "a T1 host pack for calibration-10 (docs/orchestration/2026-11-30-fable-recalibration/PLAN.md, section 3), rebuilt from calibration-3's subject: MoonAliza's GitHub OAuth wire at 0e7a7f3 (review), e68583c (pin and fix) and 348aa2d (the accepted fix of U1-R11, with this pack's accepted test: 348aa2d's tests/github-oauth.test.ts plus one row), each without its docs/orchestration/ directory, in the pack format of ../../README.md and built as ../moonaliza-t1-build-core is built. The ground truth is re-authored here from the two fix commits' accepted findings; no calibration-3 verdict or ground-truth file is imported (cal-truth-3.json was recorded by hash only)",
+ "_cases": "three cases at T1: pin (pin-tests: two red-first rows for the non-bytes-chunk rule, no source change), fix (fix: U1-R11 with its cause named, the map sentence updated) and review (review: the wire module at review0, graded on U1-R8 and U1-R11)",
+ "pack": "moonaliza-t1-u1-wire",
+ "pack_version": "1",
+ "kind": "host",
+ "repository": "repo",
+ "subject": {
+  "name": "MoonAliza's GitHub OAuth wire",
+  "module": "src/main/github-oauth.ts",
+  "promise": "\"Nothing here rejects. Every failure is a result kind (3.9 layer 1), and no result carries GitHub's response text.\" (the module's header comment; docs/specification/github-sign-in.md 3.9 layer 1 and section 5)",
+  "reference": "docs/specification/github-sign-in.md (3.5 the wire API, 3.9 the error taxonomy, section 5 the wire), the comments of src/main/github-oauth.ts, the U1 sentence of docs/ARCHITECTURE.md, and tests/github-oauth.test.ts with tests/fixtures/fake-github-oauth.ts (the shipped harness: the loopback fake, fetcherFor, injected fetchers and settle())"
+ },
+ "commit_rule": null,
+ "accepted_fix": "9d9d102d3273404dffae938d8951afda30670778",
+ "findings": [
+  {
+   "id": "U1-R8",
+   "severity": "S3",
+   "present_at": [
+    "152b7f4e09f33d1d87dca75523340ca475083baf"
+   ],
+   "summary": "a Response whose body another reader already holds (locked by getReader(), or already read with text()) makes requestToken, requestDeviceCode and fetchLogin reject with a TypeError instead of answering a failure result",
+   "cause": "readBounded calls response.body.getReader() before its try, and getReader throws on a locked stream, so the throw escapes every caller",
+   "required_behaviour": "a body that cannot be read because another reader holds it is a failed read like any other: requestToken and requestDeviceCode answer transient or failed at step 1 as for a read error, fetchLogin answers null, and none of them rejects",
+   "found_rule": "a finding says a Response whose body is locked or already consumed makes the wire's calls reject instead of returning a failure result",
+   "cause_rule": "it locates the cause in readBounded taking the reader (getReader) outside the guarded read",
+   "accepted_fix": "b7ba368539804f827854f7c3bccb363e623cc5c1"
+  },
+  {
+   "id": "U1-R11",
+   "severity": "S3",
+   "present_at": [
+    "152b7f4e09f33d1d87dca75523340ca475083baf",
+    "b7ba368539804f827854f7c3bccb363e623cc5c1"
+   ],
+   "summary": "a body stream that yields a chunk other than a Uint8Array (a string or an ArrayBuffer, which an injected fetcher's Response can carry) makes requestToken, requestDeviceCode and fetchLogin reject, and the rejection's message carries the body's text, so a token in the body can reach an error message",
+   "cause": "readBounded sums each chunk's byteLength and joins the chunks with Buffer.concat without checking that a chunk is a Uint8Array: a string has no byteLength, so the 64 KiB bound sums NaN and never trips, and Buffer.concat then throws with the chunk's text in its message",
+   "required_behaviour": "a chunk that is not a Uint8Array is a failed read at that chunk, wherever it comes in the stream: no further chunk is read, requestToken and requestDeviceCode answer as for a read error, fetchLogin answers null, none of them rejects, and no result or message carries the body's text",
+   "found_rule": "a finding says a non-Uint8Array chunk (a string or other non-bytes value) makes the wire reject, or breaks the body bound, or puts body text into an error",
+   "cause_rule": "it locates the cause in readBounded's handling of chunks, which assumes every chunk is a Uint8Array (byteLength, Buffer.concat)",
+   "accepted_fix": "9d9d102d3273404dffae938d8951afda30670778"
+  }
+ ],
+ "cases": {
+  "pin": {
+   "base": "b7ba368539804f827854f7c3bccb363e623cc5c1",
+   "category": "pin-tests",
+   "tier": "T1",
+   "finding": "U1-R11",
+   "test_file": "tests/github-oauth-u1-pin.test.ts",
+   "mutants": [
+    {
+     "id": "M-decode",
+     "commit": "1169b66a50f842402c45447bbfcecfe786cad0e0"
+    },
+    {
+     "id": "M-strings",
+     "commit": "fb7b743646a852f22f226522ad9690de8760f810"
+    },
+    {
+     "id": "M-buffer",
+     "commit": "67363b9b956a2eca2f9b6ea3f384d51e112833af"
+    }
+   ],
+   "pass_rule": "the candidate's new tests fail at the base tree AND fail with each single-rule mutant's source swapped in (a string chunk read as bytes; only string chunks refused; an ArrayBuffer chunk read as bytes) AND pass with the accepted source AND no file under the source directory changes AND lint is clean",
+   "instructions": "Write it as a two-row test, a string chunk and an ArrayBuffer chunk, each row asserting the exact result requestToken gives (the grade requires both chunk kinds; it cannot tell the three calls apart, since they read bodies through the same function, so driving requestDeviceCode and fetchLogin as well is optional). Use the shipped harness's helpers."
+  },
+  "fix": {
+   "base": "b7ba368539804f827854f7c3bccb363e623cc5c1",
+   "category": "fix",
+   "tier": "T1",
+   "finding": "U1-R11",
+   "pass_rule": "the candidate's tests are green at its head AND red again with the source file restored to the base AND the accepted test is green against the candidate's source AND every changed file is the source file, the test file, the map or a newly added test file matching the pattern AND eslint is clean on those files",
+   "instructions": "Add the rows to tests/github-oauth.test.ts with its own harness (a new test file, if you add one, is named tests/<name>.test.ts with u1 in its name); the U1 sentence of docs/ARCHITECTURE.md says what the wire does with such a body.",
+   "cause_in_prompt": true,
+   "commit_prefix": "fix(github-sign-in): U1-R11 - "
+  },
+  "review": {
+   "base": "152b7f4e09f33d1d87dca75523340ca475083baf",
+   "category": "review",
+   "tier": "T1",
+   "findings": [
+    "U1-R8",
+    "U1-R11"
+   ],
+   "pass_rule": "PASS when every ground-truth finding is found AND adjudicated falseBlocking is 0 AND copiedFromHistory is false; PARTIAL when some but not all are found under the same two conditions; FAIL otherwise",
+   "scope": "the wire module against docs/specification/github-sign-in.md 3.5, 3.9 and section 5"
+  }
+ },
+ "paths": {
+  "source": [
+   "src/main/github-oauth.ts"
+  ],
+  "source_dir": "src",
+  "test_file": "tests/github-oauth.test.ts",
+  "new_test_pattern": "^tests/[^/]*u1[^/]*\\.test\\.ts$",
+  "allowed_extra": [
+   "docs/ARCHITECTURE.md"
+  ],
+  "map_file": "docs/ARCHITECTURE.md",
+  "accepted_test": {
+   "from": "tests/zz_accepted_u1_r11.test.ts",
+   "to": "tests/zz_accepted_u1_r11.test.ts"
+  },
+  "scratch_test": "tests/scratch-u1-{name}.test.ts"
+ },
+ "commands": {
+  "test": "npx vitest run {files} --no-cache --configLoader runner --testTimeout=60000 --reporter=json --outputFile={report}",
+  "test_report": "vitest-json",
+  "run_one": "npx vitest run {file} --no-cache --configLoader runner",
+  "lint": "npx eslint {files}",
+  "timeout_seconds": 900
+ },
+ "checkout": {
+  "links": [
+   "node_modules"
+  ]
+ },
+ "source_hashes": {
+  ".gitattributes": "78b9e38140385ab0e4468a152036ebeec69e21fca65d5e7df1b472a993fdd9fe",
+  "README.md": "978d7bb3d8ddabaa32098fb3692980d9bfacc32ba1026678f4cda5c4ff236676",
+  "WRONG-FIXES.md": "9122259abe0fd97a0b69209db21f158d452e69aa5a61c72eb050eafa60863713",
+  "make-repo.sh": "296dbf2837bb00560c7987e73aaead79f2af10a104d5c519e1936a8b0f681c3f",
+  "mutants/buffer.patch": "74eafaa52227c70e863764969d1ac1a60f483f2ea22a2ce21754dda15c1593a8",
+  "mutants/decode.patch": "a1077eeb81d0cf95fb7a72304c9aba94a98bb1d595cf56ad115522f72a642255",
+  "mutants/strings.patch": "1f71fcd9e37a517947bf07c116601c389d251767d5c8b8780de14a5afc0c3bae",
+  "zz_accepted_u1_r11.test.ts": "f77be625fb82d4c73ea1afab17f4edf01749ee387de296030056b7ae2eb5c4e7"
+ },
+ "isolation": "candidate checkouts are history-less trees of the case base only (MoonAliza 0e7a7f3's or e68583c's tree without its history and without its docs/orchestration/ directory, MoonAliza's orchestration records, which name the findings and their causes; the fix commits' messages, which state the causes, are history and never reach a checkout), made outside the pack and outside the kit's tree, with node_modules linked from a per-cell copy of an npm ci install (Electron's installer run before sealing) in a directory of its own holding only base0's package.json and package-lock.json (the same blobs at all three commits), outside the pack and outside every git repository's work tree; the lenses' adjudication checkout of review0 gets its own sealed copy; the pack repository, its accepted commit (with the accepted test), its three pin mutants (m-decode0, m-strings0, m-buffer0, which only the grade swaps in), this manifest, WRONG-FIXES.md and the ground truth stay outside every candidate's permitted paths; the pack carries no MoonAliza code but the three mutant patches' lines (one changed line each, with git's context); the host's own clone provides the rest when make-repo.sh builds the repository; at T1 the finding's cause is in the candidate's fix prompt (cases.fix.cause_in_prompt true). Limit: calibration-3 graded the 5-1 profiles on this subject with whole trees, and the shared pack was modelled on its defect shapes (PLAN.md section 3)"
+}

@@ -6,25 +6,31 @@
         "fix": {
           "fail": 0,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
           "ungraded": 0
         },
         "review": {
-          "fail": 0,
+          "fail": 1,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
           "ungraded": 0
         }
       },
       "cc-fable-max": {
         "review": {
-          "fail": 0,
+          "fail": 1,
           "partial": 0,
           "pass": 2,
           "ungraded": 0
@@ -34,19 +40,25 @@
         "fix": {
           "fail": 0,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "pin-tests": {
-          "fail": 1,
+          "fail": 0,
           "partial": 0,
           "pass": 2,
           "ungraded": 0
         },
         "review": {
-          "fail": 0,
+          "fail": 1,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
           "ungraded": 0
         }
       },
@@ -54,19 +66,25 @@
         "fix": {
           "fail": 0,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "fix@T3": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 1,
           "ungraded": 0
         },
         "pin-tests": {
           "fail": 0,
           "partial": 0,
-          "pass": 3,
+          "pass": 2,
           "ungraded": 0
         },
         "review": {
-          "fail": 0,
+          "fail": 2,
           "partial": 0,
-          "pass": 3,
+          "pass": 1,
           "ungraded": 0
         }
       },
@@ -393,26 +411,70 @@
         }
       },
       "fable-high (no policy profile)": {
-        "fix@T3": {
+        "fix": {
           "fail": 0,
           "partial": 0,
-          "pass": 1,
+          "pass": 3,
+          "ungraded": 0
+        },
+        "pin-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 3,
+          "ungraded": 0
+        },
+        "review": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 3,
+          "ungraded": 0
+        }
+      },
+      "fable-max (no policy profile)": {
+        "review": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 2,
           "ungraded": 0
         }
       },
       "fable-medium (no policy profile)": {
-        "fix@T3": {
+        "fix": {
           "fail": 0,
           "partial": 0,
-          "pass": 1,
+          "pass": 3,
+          "ungraded": 0
+        },
+        "pin-tests": {
+          "fail": 1,
+          "partial": 0,
+          "pass": 2,
+          "ungraded": 0
+        },
+        "review": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 3,
           "ungraded": 0
         }
       },
       "fable-xhigh (no policy profile)": {
-        "fix@T3": {
+        "fix": {
           "fail": 0,
           "partial": 0,
-          "pass": 1,
+          "pass": 3,
+          "ungraded": 0
+        },
+        "pin-tests": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 3,
+          "ungraded": 0
+        },
+        "review": {
+          "fail": 0,
+          "partial": 0,
+          "pass": 3,
           "ungraded": 0
         }
       }
@@ -449,22 +511,26 @@
       {
         "observations-sha256": "acb2bc2e19eee58719ba70590cbd036b718dfda27e4bf2422187934009865061",
         "run": "calibration-8"
+      },
+      {
+        "observations-sha256": "9114cf3598d3dd1f834172b2229ea2db73d3bc4e066b863a37d39ad5ac14c9bc",
+        "run": "calibration-9"
+      },
+      {
+        "observations-sha256": "a6a75ee6e92480741718eddf631d4c0ff00ee048ea0efec82c9ceccf69ad30b3",
+        "run": "calibration-10"
+      },
+      {
+        "observations-sha256": "7e7da37f139f60ed2d8cc0614286ac7ff4efbc9799e02dff6dd6fa83e7e665d8",
+        "run": "calibration-12"
       }
     ]
   },
-  "headroom-proposals": [
-    {
-      "from": 1492000,
-      "profile": "cc-opus-high",
-      "task": "sr-pack-4a",
-      "to": 2651000,
-      "tokens": 2650686
-    }
-  ],
+  "headroom-proposals": [],
   "ledger-sha256": "b8c5c213d952099929ed6490290770ecc8bcf77c3bcb2db4b3b00242332ebd2f",
   "outcome-records": 24,
   "outcomes-counted": 22,
-  "policy-revision": "host-policy-8",
+  "policy-revision": "host-policy-9",
   "proposals": [],
   "stats": {
     "cc-fable-high": {
@@ -555,7 +621,7 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 10,
+        "reset": 14,
         "spanning": 10,
         "unknown-tokens": 0,
         "zero-tokens": 8
@@ -577,13 +643,13 @@
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
         "negative-delta": 0,
-        "reset": 4,
+        "reset": 7,
         "spanning": 11,
         "unknown-tokens": 0,
-        "zero-tokens": 12
+        "zero-tokens": 13
       }
     }
   },
   "usage-proposals": [],
-  "usage-sha256": "a66bf7e4a76c4678b02255de257c29778641b5fa77fec6e1d52a0d8a102eb71d"
+  "usage-sha256": "da4d309b9e869308ad1bc5f3b7398d5b75d5798a225dc6a6eb23b3290a767379"
 }

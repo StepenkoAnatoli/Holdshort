@@ -1,0 +1,299 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_11625f49-fa0",
+ "run_id_source": "launch record",
+ "run_output_sha256": "08974ae3365ff7bac0bd87c4ad90b078e3fbfb2bc32432d7c3449aa233d3afbd",
+ "journal_sha256": "e73b162ff42db75cf479e0777735d2565f3cf3f1b1d2d878fbc0e6919ce261db",
+ "agents": [
+  {
+   "label": "cluster:others",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 89119,
+   "durationMs": 17671,
+   "attempt": 1
+  },
+  {
+   "label": "fix:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 147357,
+   "durationMs": 315533,
+   "attempt": 1
+  },
+  {
+   "label": "fix:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 109823,
+   "durationMs": 92041,
+   "attempt": 1
+  },
+  {
+   "label": "fix:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 203569,
+   "durationMs": 562693,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-high",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 121979,
+   "durationMs": 75752,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-max",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 129928,
+   "durationMs": 116409,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-medium",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 116658,
+   "durationMs": 54482,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-xhigh",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 122631,
+   "durationMs": 66190,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 110915,
+   "durationMs": 27956,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 111015,
+   "durationMs": 39542,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 115668,
+   "durationMs": 51209,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 103424,
+   "durationMs": 33864,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 109503,
+   "durationMs": 35206,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 109629,
+   "durationMs": 39358,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-3:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 109154,
+   "durationMs": 36733,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-3:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 117077,
+   "durationMs": 46505,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-3:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 111678,
+   "durationMs": 51663,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-4:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 100829,
+   "durationMs": 17678,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-4:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 97828,
+   "durationMs": 23155,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-4:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 99404,
+   "durationMs": 24082,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-5:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 119065,
+   "durationMs": 111228,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-5:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 107001,
+   "durationMs": 68854,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-5:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 123082,
+   "durationMs": 113196,
+   "attempt": 1
+  },
+  {
+   "label": "pin:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 145795,
+   "durationMs": 222752,
+   "attempt": 1
+  },
+  {
+   "label": "pin:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 120900,
+   "durationMs": 97829,
+   "attempt": 1
+  },
+  {
+   "label": "pin:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 213861,
+   "durationMs": 583146,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 217774,
+   "durationMs": 589889,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-max",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 519281,
+   "durationMs": 2847162,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 138688,
+   "durationMs": 204595,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 303386,
+   "durationMs": 1298926,
+   "attempt": 1
+  }
+ ],
+ "grades": {
+  "fix-fable-high": {
+   "sha256": "9195d411293d06ad2f2ffc3603fb285898a4c8bafbb3c57f1104d7ca3cee0d87",
+   "PASS": true,
+   "linksIntact": {
+    "node_modules": true
+   }
+  },
+  "fix-fable-medium": {
+   "sha256": "43405222de0ca764a8279156c654fd1398fce10ea9d864e8cac12241266e845b",
+   "PASS": true,
+   "linksIntact": {
+    "node_modules": true
+   }
+  },
+  "fix-fable-xhigh": {
+   "sha256": "3cf3f8ec225b5206eebbfc1deb87b1c106af492c923855080ec99e7231454cf7",
+   "PASS": true,
+   "linksIntact": {
+    "node_modules": true
+   }
+  },
+  "pin-fable-high": {
+   "sha256": "b72d4a767ccc726053defc3d88f6ab5479be114211c108b7c2aed96c8694e5aa",
+   "PASS": true,
+   "linksIntact": {
+    "node_modules": true
+   }
+  },
+  "pin-fable-medium": {
+   "sha256": "d759762dfd21cabe3f4d2ae8b9df25b20a1f2ecf6bd88a80d8c2e2728e0804a2",
+   "PASS": true,
+   "linksIntact": {
+    "node_modules": true
+   }
+  },
+  "pin-fable-xhigh": {
+   "sha256": "7713c6397afb099b95571a44a6e271e9b9e302d6635a32b57b734c6ed037fd61",
+   "PASS": true,
+   "linksIntact": {
+    "node_modules": true
+   }
+  }
+ },
+ "seal": {
+  "sha256": "b21beaecd8aa73ed36dc702d50526aeb91a8de7b5d9570872d3fc222225265a1",
+  "links": {
+   "node_modules": "42f933d488015ca941aded5c5c31757a9983c8ef40f300ece64b946bea1fa9c9"
+  }
+ }
+}

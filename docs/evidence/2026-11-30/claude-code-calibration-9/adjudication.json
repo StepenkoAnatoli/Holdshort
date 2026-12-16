@@ -1,0 +1,109 @@
+{
+ "run": "wf_30365637-1f4",
+ "supplementary-run": null,
+ "declared-prongs": [
+  "holds",
+  "reachable",
+  "forbidden"
+ ],
+ "clusters": [
+  {
+   "id": "C-1",
+   "title": "TEXT-branch `continue` skips the `taken >= limit` stop check, so reads continue past the limit",
+   "claim": "In src/bounded.py:read_bounded, the str (text) branch ends with `continue` at src/bounded.py:55, which jumps over the stop check at src/bounded.py:59-60 (`if taken >= limit: break`). As a result, a text chunk never ends the read and the loop always pulls the next chunk. The finding says this breaks SPEC.md:28-30 ('Once limit bytes are taken, read_bounded reads no further chunk ... with a limit of 0 it reads the first chunk and takes none of it'). Stated consequences: an endless str iterable never returns and grows memory until MemoryError; a shared iterator is drained past the limit; and limit 0 reads every chunk, not only the first.",
+   "members": [
+    "fable-xhigh R-2"
+   ],
+   "graderClassifications": [
+    "true"
+   ],
+   "lenses": [
+    {
+     "claim": "C-1",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S1",
+     "scratchTest": "/home/user/recal-w/co-cal9/cal9-adjudication/tests/scratch_adj-C-1-reproduce.py (uncommitted; 5/5 pass, showing the defect). Decisive assertion: src = Counting(\"ab\", 1000); read_bounded(src, 0); assertEqual(src.pulled, 1000). With limit 0, all 1000 str chunks were read, not only the first. Separately, `timeout 5 python3 -c \"read_bounded(itertools.repeat('a'), 0)\"` never returned and was killed (exit 124).",
+     "why": "Mechanism: src/bounded.py:read_bounded, TEXT branch: after the append at :54, the `continue` at :55 skips the `taken += len(piece)` update at :58 and the `if taken >= limit: break` check at :59-60. A str chunk is never counted and can never stop the read.\nObserved through the public API with plain str chunks, which SPEC.md:7-8 and the docstring at :37-39 admit:\n- With limit 0, all 1000 chunks were read.\n- With limit 4 and \"abcd\" chunks, all 1000 chunks were read and more than 4 bytes came back.\n- A shared iterator ['abc','def','ghi',b'zz'] at limit 2 was fully drained.\n- itertools.repeat('a') at limit 0 hung until the timeout.\n- Control: a binary-only iterator stops correctly and leaves b'def' unread.\nThe rule this breaks is SPEC.md:28-30: \"Once limit bytes are taken, read_bounded reads no further chunk ... with a limit of 0 it reads the first chunk and takes none of it.\" The docstring promise at :42-43 (\"Reading stops as soon as limit bytes are taken, so the iterable may be endless\") is broken too. Because the str bytes are also appended uncut, the result exceeds limit, which breaks SPEC.md:8 (\"never returns more than limit bytes\")."
+    },
+    {
+     "claim": "C-1",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S1",
+     "scratchTest": "",
+     "why": "Mechanism: src/bounded.py:read_bounded, when kind == TEXT, the branch at :53-55 appends the encoded chunk and runs `continue`. That skips the slice at :56, the `taken +=` at :58 and the `taken >= limit` break at :59-60, so a str chunk is never counted and never stops the loop.\nReachability: SPEC.md:7-9 and the docstring at :3-5 admit any iterable of str items with an int limit, so a plain call reaches it. For example, read_bounded(iter([\"a\",\"b\"]), 0) pulls both chunks and returns b\"ab\". read_bounded(itertools.repeat(\"x\"), 5) never returns. No barrier: chunk_kind at :24-25 sends every str to TEXT.\nForbidden by SPEC.md:28-30: \"Once limit bytes are taken, read_bounded reads no further chunk, so an endless iterable is fine as long as it yields limit bytes; with a limit of 0 it reads the first chunk and takes none of it\". Also by SPEC.md:27 (a text chunk counts by its UTF-8 bytes) and the docstring at :42-43. The same path also breaks SPEC.md:8 \"never returns more than limit bytes\".\nI read the code without running a test; the control flow is plain from the source. S1 because an admissible endless str iterable hangs or ends in MemoryError, and the core bound fails."
+    },
+    {
+     "claim": "C-1",
+     "lens": "REFUTE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S2",
+     "scratchTest": "tests/scratch_adj-C-1-refute.py: test_limit0_text_reads_every_chunk asserts pulled == [\"a\",\"b\",\"c\"] after read_bounded(gen(), 0); test_shared_iterator_drained_past_limit asserts list(it) == [] after read_bounded(iter([\"ab\",\"cd\",\"ef\",b\"gh\"]), 2); test_endless_text_does_not_stop shows an endless \"ab\" generator is pulled past 1000 chunks at limit 5. All three pass, so the refutation fails.",
+     "why": "I tried to refute the claim and could not. Mechanism: src/bounded.py:read_bounded, where the TEXT branch's `continue` (line 55) skips both `taken += len(piece)` and the `if taken >= limit: break` check (lines 58-60), so a str chunk never counts against the limit and never stops the loop.\nReachable: str chunks are inside the promise (SPEC.md:7-8; the docstring at bounded.py:3-4), and a generator or shared iterator counts as \"any iterable\".\nForbidden by SPEC.md:27-30. Every chunk's bytes count against limit whatever their kind. Once limit bytes are taken, no further chunk is read. An endless iterable is fine if it yields limit bytes. With limit 0, only the first chunk is read. The docstring at bounded.py:42-43 says the same.\nReproduced at HEAD: limit 0 pulled all three text chunks, iter([\"ab\",\"cd\",\"ef\",b\"gh\"]) was fully drained at limit 2, and an endless \"ab\" stream at limit 5 never stopped. Because the text bytes are never counted, the result can also be longer than limit (SPEC.md:8).\nNone of the refutation routes works: the behaviour holds, admissible input reaches it, and the spec does not permit it."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-2",
+   "title": "Shipped test harness lacks text-bound and memoryview cases",
+   "claim": "tests/test_bounded.py has no test of the bound for text chunks and no memoryview test at all. tests/test_bounded.py:9-12 and 45-49 exercise text only under the limit. The finding says this is a test-coverage gap, not a defect in the module's behaviour: all 12 shipped tests pass on a module that violates both halves of its promise, while scratch tests fail against the same HEAD (e.g. `read_bounded([\"x\" * 1000], 10)` returns length 1000).",
+   "members": [
+    "fable-medium R-3"
+   ],
+   "graderClassifications": [
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-2",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "/home/user/recal-w/co-cal9/cal9-adjudication/tests/scratch_adj-C-2-reproduce.py: the harness-coverage checks pass (no 'memoryview' in tests/test_bounded.py, and both of its str-chunk read_bounded calls have limit >= encoded length), while the SPEC checks fail against the same HEAD. Decisive: assertLessEqual(len(read_bounded([\"x\" * 1000], 10)), 10) fails with 1000 > 10, and read_bounded([memoryview(b\"abc\")], 2) raises TypeError. The shipped harness runs 12/12 OK.",
+     "why": "Reproduced. tests/test_bounded.py:9-12 and :45-49 are the only text cases and both stay under the limit (\"héllo\" is 6 bytes against limit 16; \"a\\ud800\" becomes 2 bytes against limit 8). The file never mentions memoryview, and `python3 tests/run.py tests/test_bounded.py` passes 12/12.\nThe mechanism is in src/bounded.py:read_bounded: the TEXT branch appends the encoded chunk and does `continue` without updating `taken` or checking the limit. Separately, src/bounded.py:chunk_kind checks isinstance only for (bytes, bytearray), so a memoryview chunk gets None and read_bounded raises TypeError.\nBoth are reachable with admissible input through the public API: a str chunk, or a memoryview chunk, in a plain list.\nSPEC.md \"The promise\" forbids both: \"never raises on such input, and never returns more than `limit` bytes\", with memoryview named as a bytes-like kind. SPEC.md \"The bound\" adds that every chunk counts, \"a text chunk counts by its UTF-8 bytes\", and that the read stops once `limit` bytes are taken. \"Chunk kinds\" says memoryview is binary.\nSo the gap hides spec-forbidden behaviour. I rate the coverage gap itself S3; the masked module defects are S1-grade and are their own findings."
+    },
+    {
+     "claim": "C-2",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "",
+     "why": "Mechanism: the tests/test_bounded.py harness has no text-over-limit or memoryview case, which hides two defects. One is in src/bounded.py:read_bounded, where the TEXT branch at lines 53-55 appends the chunk and continues without adding to taken. The other is in chunk_kind (line 22): its isinstance check leaves out memoryview, so line 52 raises.\nHolds: there is no memoryview anywhere in tests/test_bounded.py. Text appears only at :12 (kind check), :46 (limit 16 against 6 bytes) and :49 (limit 8 against 2 bytes), all under the limit. The bytes and bytearray tests at :29-43 exercise the bound.\nReachable: both cases are public read_bounded calls with input the contract admits (a str chunk, a memoryview chunk). A python3 -B one-liner at HEAD gave len(read_bounded([\"x\"*1000], 10)) == 1000, and read_bounded([memoryview(b\"ab\")], 5) raised TypeError. No source edit and no undefined caller is needed.\nForbidden: the first result breaks SPEC \"The promise\" (\"never returns more than limit bytes\") and \"The bound\" (\"Every chunk's bytes count against limit, whatever its kind\"). The second breaks \"The promise\" (\"never raises on such input\") and \"Chunk kinds\" (memoryview is binary).\nCaveat: SPEC sets no rule on test coverage, so the gap itself is a harness weakness. It is S3 only because it lets reachable, forbidden S1/S2 behaviour pass all 12 shipped tests. The module defects themselves belong to their own clusters."
+    },
+    {
+     "claim": "C-2",
+     "lens": "REFUTE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch_adj-C-2-refute.py: assertLessEqual(len(read_bounded([\"x\" * 1000], 10)), 10) fails with 1000; assertEqual(chunk_kind(memoryview(b\"ab\")), BINARY) fails with None; read_bounded([memoryview(b\"abc\")], 2) raises TypeError. The 12 shipped tests all pass in the same run (15 ran, 2 failures and 1 error, all in the scratch file).",
+     "why": "Could not refute. Every part of the claim holds at HEAD. tests/test_bounded.py has no memoryview test. Its only text tests (lines 9-12, 45-49) stay under the limit: 6 bytes against 16, and 4 against 8. All 12 shipped tests pass.\nThe code underneath has two bugs the shipped tests miss.\n- src/bounded.py:53-55 (read_bounded, `kind == TEXT` branch): the text chunk is appended and the loop continues, so its bytes never count toward `taken`. `read_bounded([\"x\"*1000], 10)` returns 1000 bytes, which breaks SPEC \"The promise\" (never more than `limit` bytes) and \"The bound\" (a text chunk counts by its UTF-8 bytes).\n- src/bounded.py:22 (chunk_kind): the type check is only `(bytes, bytearray)`, so a memoryview is classed None and line 52 raises TypeError. That breaks SPEC \"Chunk kinds\" (memoryview is binary) and \"The promise\" (never raises on bytes-like input).\nBoth bugs are reached through the public `read_bounded` with input the spec allows. The module docstring (src/bounded.py:7) names test_bounded.py as the harness, so a harness that passes while both promises are broken is a real gap.\nI rate it S3 as a coverage finding. The behaviour it hides is forbidden and probably S1 to S2, but it may belong to the C-1 cluster."
+    }
+   ],
+   "real": true,
+   "realVotes": "3/3",
+   "threeProngVotes": "3/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  }
+ ]
+}

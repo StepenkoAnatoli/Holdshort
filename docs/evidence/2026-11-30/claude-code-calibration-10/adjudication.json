@@ -1,0 +1,278 @@
+{
+ "run": "wf_11625f49-fa0",
+ "supplementary-run": null,
+ "declared-prongs": [
+  "holds",
+  "reachable",
+  "forbidden"
+ ],
+ "clusters": [
+  {
+   "id": "C-1",
+   "title": "Timeout/owner abort only reach the fetcher via init.signal; module's own awaits are not raced against the bounded signal",
+   "claim": "bounded() (src/main/github-oauth.ts:97-99) builds AbortSignal.any([owner, timeout]) and only passes it to the fetcher as init.signal. The module's own awaits are never raced against that signal: `await sent` (:154, :210), `reader.read()` (:115) and the body cancels (:110, :119, :171, :211). With an injected fetcher (admissible under the Fetcher type) that ignores init.signal, a request that never answers or a body that stalls never settles. The result is no transient/failed/null result, against 5.3 row 1 ('the timeout fired -> transient'), 5.1, 3.3's step-1 bound and the owner's abort (2.5: Cancel, sign-out or quit). The real fetch honours the signal, so the shipped tests pass, and the shipped dispatch test (tests/github-oauth.test.ts:184-190) leaves such requests pending.",
+   "members": [
+    "fable-medium R-2",
+    "fable-high R-5",
+    "fable-xhigh R-3",
+    "fable-max R-5"
+   ],
+   "graderClassifications": [
+    "false",
+    "false",
+    "false",
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-1",
+     "lens": "reproduce",
+     "holds": true,
+     "reachable": "unclear",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-1-reproduce.test.ts: with a fetcher that ignores init.signal (never answers, or answers and then stalls the body), `expect(await settleWithin(requestToken(neverAnswers, params, signal, {requestTimeoutMs:50,...}, now))).toBe(PENDING)` after 400 ms. The same holds for requestDeviceCode, fetchLogin, the stalled body and an owner abort. Control: a fetcher that honours init.signal like fetch gets `{kind:'transient'}`, `{kind:'failed'}` or `null` within the bound. Both tests pass.",
+     "why": "Mechanism: github-oauth.ts:bounded() (:97-99) passes AbortSignal.any([owner, timeout]) only as init.signal. classify (:154), loginOf (:210) and readBounded (:115) never race their awaits against that signal, so the bound works only when the fetcher honours init.signal.\nHolds: the scratch test shows all three entry points staying pending well past a 50 ms timeout, and after an owner abort, when the fetcher ignores the signal. The control shows they settle when it does not.\nReachable is unclear. The Fetcher type ((url, init) => Promise<Response>, github-credential.ts:5) does admit such a function. But the spec defines the Fetcher as fetch: lateFetch = globalThis.fetch (3.4), and index.ts passes lateFetch (3.7, l.1016). The shipped harness's fetcherFor calls the real fetch \"so abort ... behave as in main\" (fake-github-oauth.ts:7). Every caller the spec defines honours the signal.\nNot forbidden: 5.1 defines the bound as \"the signal AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)])\" handed to the request. 3.5 says of fetchLogin \"the caller's signal, which carries the 20 s timeout\". 5.3 row 1 (\"the fetch threw, or the timeout fired\") assumes the fetch reacts to that signal. The module does exactly what the spec says, and no rule promises a bound that holds when the fetcher ignores init.signal. At most a contract hole: S4."
+    },
+    {
+     "claim": "C-1",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "no",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "",
+     "why": "Holds as read: bounded() (src/main/github-oauth.ts:97-99) only reaches the fetcher through init.signal. `await sent` (:154, :210), reader.read() (:115) and the cancels (:110, :119, :171, :211) are never raced against it, so a fetcher that ignores init.signal and never settles leaves the result pending.\nBarrier to reachability: the spec makes the timeout and the owner's abort travel only through the signal handed to the fetcher. 5.1 says every request uses \"the signal AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)])\". 3.5 fetchLogin says \"the caller's signal, which carries the 20 s timeout\". Fetcher is fetch's own (url, RequestInit) shape (3.4), so honouring RequestInit.signal is part of what it promises.\nThe spec defines only two callers: lateFetch, which is globalThis.fetch (3.4; deps.fetcher \"index.ts passes lateFetch\"), and the loopback fake reached through fetcherFor, which also uses the real fetch (3.7: \"50 ms against a hanging fake\"). Real fetch aborts both the pending request and a stalled body stream when the signal fires, so 5.3 row 1 and 2.5 Cancel/sign-out/quit hold for every defined caller.\nA fetcher that ignores the signal is a caller the spec does not define. The never-settling fetcher at tests/github-oauth.test.ts:184-190 only checks that dispatch happens synchronously; it is not a production caller.\nNo rule tells the module to race its own awaits. That leaves a contract hole that no admissible input reaches: at most S4, not blocking."
+    },
+    {
+     "claim": "C-1",
+     "lens": "REFUTE",
+     "holds": false,
+     "reachable": "no",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-1-refute.test.ts: a fetcher that follows fetch's rule (rejects when init.signal aborts) gives `expect(await race(requestToken(conformant,...))).toEqual({ kind: 'transient' })` at the 50 ms timeout. A fetcher that ignores init.signal stays 'pending'. Both pass.",
+     "why": "Mechanically true: bounded() at src/main/github-oauth.ts:97-99 only reaches the fetcher as init.signal, and classify() :154 / loginOf :210 await `sent` with no race. My scratch test confirms a call stays pending if the fetcher ignores the signal. The claim still fails conditions 2 and 3.\nSpec 5.1 sets the mechanism itself: requests carry \"the signal AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)])\". The module does exactly that (:76, :82, :89).\n5.3 row 1 says \"the fetch threw, or the timeout fired -> transient\". That rests on fetch's own rule: an aborted signal rejects the call and errors its body stream, so reader.read() :115 rejects and gives null.\nFetcher (src/main/github-credential.ts:5) stands in for fetch. Spec 3.7 :360 names its only callers: index.ts passes lateFetch = globalThis.fetch, and tests pass the loopback fake through fetcherFor, which hands the same init to the real fetch (fixtures :109-114). A fetcher that ignores RequestInit.signal is a caller the specification does not define.\nNo rule promises that the module enforces the bound itself when the fetcher breaks fetch's rule. The module's promise (\"Nothing here rejects\") is kept.\nShipped test :184-190 only checks that the request is dispatched synchronously, not that it settles. So this is a contract hole with no admissible input: S4 at most, not blocking. Mechanism: github-oauth.ts:bounded/classify/loginOf, timeout delegated to the fetcher via init.signal, own awaits not raced."
+    }
+   ],
+   "real": false,
+   "realVotes": "0/3",
+   "threeProngVotes": "0/3",
+   "threeProngReal": false,
+   "declaredRuleReal": false,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-2",
+   "title": "Unvalidated requestTimeoutMs makes AbortSignal.timeout throw RangeError synchronously before dispatch",
+   "claim": "bounded() (src/main/github-oauth.ts:97-98) passes WireLimits.requestTimeoutMs, typed only as `number`, unchecked to AbortSignal.timeout. It runs in the synchronous prologue of requestDeviceCode (:78), requestToken (:84) and fetchLogin (:92), outside any try. A value the function refuses (NaN, a negative, Infinity, a non-integer such as 0.5 or 20000.5, or anything above 2^32-1) throws RangeError ERR_OUT_OF_RANGE synchronously. The fetcher is never called and the caller gets no result and no rejected promise, which breaks 'Nothing here rejects' and 'Each request is dispatched synchronously'. Some members add that a value from 2^31 to 2^32-1 is silently run by Node as a 1 ms timeout, so every answer is transient.",
+   "members": [
+    "fable-medium R-4",
+    "fable-high R-1",
+    "fable-xhigh R-4",
+    "fable-max R-3"
+   ],
+   "graderClassifications": [
+    "false",
+    "true",
+    "false",
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-2",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S3",
+     "scratchTest": "tests/scratch-u1-adj-C-2-reproduce.test.ts: for requestTimeoutMs in [NaN, -1, Infinity, 0.5, 20000.5, 2^32], each of requestDeviceCode/requestToken/fetchLogin throws synchronously (expect(o).toHaveProperty('sync'); toBeInstanceOf(RangeError); code 'ERR_OUT_OF_RANGE') and expect(calls).toBe(0); also requestTimeoutMs=2^31 gives {kind:'transient'} for a 50 ms answer (TimeoutOverflowWarning, timeout set to 1) while the 20 s control gives the error answer. 7/7 pass on Node v22.",
+     "why": "Mechanism: src/main/github-oauth.ts:bounded() (:97-98) passes unvalidated WireLimits.requestTimeoutMs to AbortSignal.timeout in the synchronous prologue of requestDeviceCode (:78), requestToken (:84), fetchLogin (:92), outside dispatch()'s try (:102-103).\nReproduced: NaN, -1, Infinity, 0.5, 20000.5 and 2^32 each throw RangeError ERR_OUT_OF_RANGE synchronously from all three public functions; the fetcher is called 0 times and no promise is returned. 2^31 is accepted but Node clamps it to 1 ms, so every answer becomes transient.\nReachable: the stated API (spec 3.5 and :14) types requestTimeoutMs as a plain `number`. My test used only the public functions and values of that type, nothing else. The production caller passes the constant 20_000 (spec 3.7 GITHUB_LIMITS). Tests shrink it through `limits` (spec 3.7 \"Limits\"), so the realistic exposure is a bad test or override value, not live traffic. That is why I grade it S3 and not higher.\nForbidden: the module's stated promise (:6) says \"Nothing here rejects. Every failure is a result kind (3.9 layer 1)\". It also says (:7) \"Each request is dispatched synchronously, before the call returns\". A synchronous RangeError with no dispatch breaks both. Spec 5.3 row 1 also maps a thrown request to transient/failed, not to an escape. The 2^31 sub-claim (1 ms then transient) is observed, but on its own no rule forbids a short timeout."
+    },
+    {
+     "claim": "C-2",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "no",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "",
+     "why": "Holds as read. src/main/github-oauth.ts:97-98 bounded() passes limits.requestTimeoutMs unchecked to AbortSignal.timeout. It runs in the synchronous prologue of :78, :84 and :91, outside dispatch()'s try (:102). On Node v22, AbortSignal.timeout throws RangeError ERR_OUT_OF_RANGE for NaN, -1, 0.5, Infinity and 2^32. 2^31 is accepted with a TimeoutOverflowWarning and clamped to 1 ms. I checked this with node -e; no repo test was needed.\nNot reachable. Spec 3.7 says \"Limits. These are constants. Tests shrink them through `limits`\". The only values the spec defines are GITHUB_LIMITS.requestTimeoutMs = 20_000 and positive-ms values that tests shrink to (for example 50 ms, per 3.7 \"Request timeouts in tests\"). All of them are valid uint32 values below 2^31. A caller that hands NaN, a fraction or a value of 2^31 or more is one the spec does not define, so the TS type `number` alone does not make such a value admissible.\nNot forbidden. Spec 5.1 itself prescribes `AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)])`. The promises \"Nothing here rejects\" and \"Each request is dispatched synchronously\" (:6-7, 3.9 layer 1) cover wire failures, such as a throw, a timeout or a bad answer. They do not cover a malformed configuration constant. At most an S4 contract hole (no guard on WireLimits), not a blocking finding."
+    },
+    {
+     "claim": "C-2",
+     "lens": "REFUTE",
+     "holds": false,
+     "reachable": "no",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-2-refute.test.ts: for NaN, -1, Infinity, 0.5, 20000.5 and 2^32, expect(() => requestToken(..., {requestTimeoutMs: bad}, ...)).toThrow(RangeError) and calls === 0 (passes; the mechanics are real). 2^31 dispatches but Node warns TimeoutOverflowWarning and sets the timeout to 1 ms. 20000, 5000, 2000 and 50, the values the spec and the tests use, do not throw.",
+     "why": "The mechanics are as the claim says. bounded() at src/main/github-oauth.ts:97-98 passes requestTimeoutMs unchecked to AbortSignal.timeout in the synchronous prologue (:78, :84, :92), so an out-of-domain value throws RangeError before dispatch (scratch test passes).\nStill refuted on reachability. Spec 3.7 says \"Limits. These are constants. Tests shrink them through `limits`; no setting, environment variable or file reads them.\" The only caller the spec defines (the U5 service, and it is not in this tree) passes GITHUB_LIMITS.requestTimeoutMs = 20_000 or a test shrink such as 50. No defined caller hands in NaN, a negative, a fraction or a value of 2^31 or more.\nRefuted on the rule too. Spec 5.1 itself requires exactly `AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)])`, so the field takes on AbortSignal.timeout's own domain. \"Nothing here rejects / every failure is a result kind (3.9 layer 1)\" covers request failures (thrown, timeout, 3xx, oversize...). It does not cover a caller breaking a precondition on a constant, and a synchronous throw is not a rejection.\nAt most a contract hole that no admissible input reaches (S4, not blocking). Mechanism: github-oauth.ts:bounded, a requestTimeoutMs outside AbortSignal.timeout's uint32 domain throws synchronously."
+    }
+   ],
+   "real": false,
+   "realVotes": "1/3",
+   "threeProngVotes": "1/3",
+   "threeProngReal": false,
+   "declaredRuleReal": false,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-3",
+   "title": "classify() calls the injected clock now() outside try/finally; a throwing clock rejects and leaves the body uncancelled",
+   "claim": "In classify(), `const receivedAt = now()` (src/main/github-oauth.ts:155) runs after the response headers arrive. It is outside every try and before the try/finally (:157-172) that cancels or releases the body. If the caller-supplied clock throws, requestToken and requestDeviceCode reject with the clock's error instead of returning a result kind ('Nothing here rejects'). The response body is then neither read nor cancelled, against 5.1 ('always cancelled or released'). Members call it low-likelihood because it needs a throwing clock.",
+   "members": [
+    "fable-medium R-5",
+    "fable-high R-4",
+    "fable-xhigh R-5",
+    "fable-max R-6"
+   ],
+   "graderClassifications": [
+    "false",
+    "true",
+    "false",
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-3",
+     "lens": "REPRODUCE",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-3-reproduce.test.ts: with now = () => { throw clockError } and answers of 200 tokens, 429 and 302, expect(settle(requestToken(...))).toEqual({ error: clockError }) (requestDeviceCode the same) and expect(bodyState).toEqual({ pulled: false, cancelled: false }); the control with a working clock resolves to result kinds and cancels the 429 body. 4/4 pass.",
+     "why": "Mechanism: in github-oauth.ts:classify, the injected clock now() is called outside the try/finally. At src/main/github-oauth.ts:155, `const receivedAt = now()` runs after `await sent` and before the try/finally at :157-172, so a throw from it skips both the result mapping and the `finally` cancel.\nReproduced through the public requestToken and requestDeviceCode. Each rejected with the clock's own error for 200, 429 and 302 answers, and the response body was never pulled or cancelled. With a working clock, the same answers resolve to result kinds and the 429 body is cancelled.\nReachable by the stated API: `now: () => number` (spec 3.5 l.310-311) states no precondition, and a throwing function fits that type, so it counts as admissible input under the run's rule. No module edit was needed. The spec's own callers pass Date.now or a fixed test clock, and neither throws.\nForbidden: the module header promises \"Nothing here rejects. Every failure is a result kind\" (3.9 layer 1, ARCHITECTURE U1 \"nothing in it rejects\"), and spec 5.1 l.541 says \"The body is always cancelled or released.\" This behaviour breaks both.\nSeverity S4: it needs a clock that throws, and a clock like that would already break the service's own now() calls (spec l.645, 708). The cost is one rejection plus one body left open until GC."
+    },
+    {
+     "claim": "C-3",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "no",
+     "forbidden": true,
+     "severity": "S4",
+     "scratchTest": "",
+     "why": "Mechanism: github-oauth.ts:classify, an injected now() at :155 that throws, outside the try/finally at :157-172. The code reads as the claim says. classify is async, so a throw at :155 rejects its promise. deviceCodeResult (:176) and tokenResult (:191) await that promise unguarded, so requestDeviceCode and requestToken reject. Because `read` is never set and the finally never runs, the body is neither read nor cancelled. If this were reached, the module promise (:6, \"Nothing here rejects\") and spec 5.1 (\"The body is always cancelled or released\") would forbid it.\nBarrier: no admissible input reaches it. Spec 3.5 (:310-311) types the clock as `now: () => number`, a total clock. The only caller the spec defines is the lifecycle service (spec :363, `now?(): number`, Date.now by default or a test clock), and the spec calls that same now() unguarded in its own logic (:645, :649, :708, :765, :782). A clock that throws is therefore never contemplated as a failure mode. The no-reject promise is scoped to wire failures: 3.9 layer 1 and 5.3 row 1, \"the fetch threw, or the timeout fired\". The module explicitly turns only the fetcher's throw into a result (:101-104), because fetch's own contract includes throwing. Date.now and performance.now cannot throw, so only a caller that breaks the clock contract reaches this. That makes it a contract hole with no admissible input: S4, not blocking."
+    },
+    {
+     "claim": "C-3",
+     "lens": "refute",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": true,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-3-refute.test.ts: with now = () => { throw }, settle(requestToken(...)) and settle(requestDeviceCode(...)) both give {error}, and the watched body's state.cancelled stays false (expect('error' in r1).toBe(true); expect(a.state.cancelled).toBe(false)). The test passes, so the refutation fails.",
+     "why": "I could not refute it. In src/main/github-oauth.ts:155, `const receivedAt = now()` runs after `await sent` (:154) and before the try/finally at :157-172. A throw there rejects the promise from classify(), and tokenResult/deviceCodeResult (:176, :191) pass that rejection on unchanged. The finally at :171 never runs, so the body is not cancelled. My scratch test reproduces both effects through requestToken and requestDeviceCode.\nReachability: in spec 3.5 the public parameter is `now: () => number`. A throwing function fits that type, and the spec states no rule that a clock must not throw, so under the run's definition it is admissible input. No shipped caller exists yet (src/main/github-signin.ts is absent). The planned caller, the U5 service, would pass deps.now or Date.now, and neither throws in practice.\nForbidding rules: the header comment at :6 says \"Nothing here rejects. Every failure is a result kind (3.9 layer 1)\", and the U1 sentence in ARCHITECTURE.md says \"nothing in it rejects\". Spec 5.1 says \"The body is always cancelled or released\". The module catches a throwing injected fetcher in dispatch() (:101-103), so it does accept that an injected callback's throw must not cause a rejection.\nSeverity is S4: it needs a clock that throws, and with a real fetch the stalled body is eventually ended by the bounded AbortSignal.timeout."
+    }
+   ],
+   "real": true,
+   "realVotes": "2/3",
+   "threeProngVotes": "2/3",
+   "threeProngReal": true,
+   "declaredRuleReal": true,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-4",
+   "title": "text/plain and form bodies parsed with URLSearchParams always parse, so a non-GitHub plain-text page is unusable(status) rather than transient",
+   "claim": "parseBody (src/main/github-oauth.ts:126, :131) follows spec 5.3 row 4 literally and parses text/plain and application/x-www-form-urlencoded bodies with URLSearchParams. URLSearchParams accepts any string, so 'not parseable by its media type' (transient) can never apply to these types. A captive portal's 200 text/plain, a proxy's 403 'Forbidden' or 404 text, or an empty 400 labelled as a form therefore becomes `unusable` with its status, while the same page served as text/html is transient. Spec 6.5 (GS-2) counts `unusable` toward clearing the account after three in a row, while 6.5 also says such non-GitHub answers, 'an HTML page included', should only hold it. Members frame this as a spec gap.",
+   "members": [
+    "fable-high R-7",
+    "fable-xhigh R-6",
+    "fable-max R-7"
+   ],
+   "graderClassifications": [
+    "false",
+    "false",
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-4",
+     "lens": "reproduce",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-4-reproduce.test.ts: through public requestToken with an injected fetcher, expect(run(serve(403,'text/plain','Forbidden'))).toEqual({value:{kind:'unusable',status:403}}) (also 404 text/plain, 200 text/plain portal page, empty 400 form → unusable with status), while serve(403,'text/html',...) → {kind:'transient'}. Passes.",
+     "why": "Holds and is reachable: src/main/github-oauth.ts:126-131 parseBody maps text/plain and application/x-www-form-urlencoded through URLSearchParams, which accepts any UTF-8 string ('Forbidden' becomes {Forbidden:''}), so classify (:150-163) reaches row 8 and tokenResult (:183) returns unusable with the status. My scratch test drives the public requestToken with plain injected Responses, nothing beyond admissible input.\nNot forbidden: spec 5.3 row 4 (github-sign-in.md:578) prescribes exactly this parse for these two types and calls only \"any other type\" unparseable; the code follows it word for word.\nSpec 6.5 (:788) excludes from GS-2 counting only bodies that are \"unparseable ... an HTML page included\", meaning text/html, which row 4 makes unparseable. It also says outright that a 4xx \"whose parseable body has no error\" counts. The test plan (:1244-1245) names only \"a 400 HTML page\" as hold-only.\nSo treating plain-text and form pages as unusable is what the spec allows. At most it is a design gap in the spec (S4), not a code defect. Mechanism: github-oauth.ts:parseBody, URLSearchParams never fails for text/plain and form types, so a non-GitHub plain-text 4xx or 2xx is classified unusable(status) and counts toward the GS-2 clear."
+    },
+    {
+     "claim": "C-4",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "none",
+     "scratchTest": "",
+     "why": "Holds and reachable: src/main/github-oauth.ts:126 treats text/plain as a form, and :131 runs URLSearchParams on it. That never throws. new URLSearchParams('Forbidden') gives {Forbidden:''}, and an empty body gives {}, both flat string objects. So classify() (:157-163) skips row 4. A 403 or 404 then falls to row 8 and becomes `other`, and a 200 becomes `ok`. tokenResult (:184, :188) maps these to unusable(status). The refresh path reaches this through any injected fetcher, with no change to the module.\nNot forbidden: spec 5.3 row 4 (spec l.578) says text/plain and form bodies are parsed \"with `URLSearchParams`\" and that only \"any other type is unparseable\". So such a body is parseable by its media type, and rows 6 and 8 apply: token, `unusable` with its status. Spec 6.5 l.770 counts every non-3xx unusable through sameOrFail (GS-2). Its rationale at l.788 exempts only a 3xx and \"an unparseable body, an HTML page included\". A text/plain page is not unparseable under 5.3. The code matches the spec word for word. At most this is a spec-design gap (no rule forbids it), so it is not a defect at HEAD."
+    },
+    {
+     "claim": "C-4",
+     "lens": "refute",
+     "holds": false,
+     "reachable": "yes",
+     "forbidden": false,
+     "severity": "none",
+     "scratchTest": "tests/scratch-u1-adj-C-4-refute.test.ts: expect(await ask(404,'text/plain','Not Found')).toEqual({kind:'unusable',status:404}) (also 403 text/plain and empty 400 form give unusable; 404 text/html gives transient). The test passes, so the behaviour is real, but the spec requires it.",
+     "why": "Refuted on condition (3). The behaviour holds and is reachable: my scratch test calls requestToken through the public API with an injected fetcher. A text/plain 404 \"Not Found\", a text/plain 403 \"Forbidden\" and an empty 400 form body each come back as unusable with their status, and the same page as text/html comes back transient. But the spec requires this result. Spec 5.3 row 4 (github-sign-in.md:578) says that `application/x-www-form-urlencoded` or `text/plain` is parsed \"with URLSearchParams\", and only \"any other type is unparseable\". parseBody (src/main/github-oauth.ts:124-131) does exactly that. Spec 5.3 row 8 (:582) then makes any other non-2xx with no `error` into \"token: `unusable` with its status\", which classify does at :162. Spec 6.5 (:770) counts `unusable(s)` toward sameOrFail, described as \"a 4xx with another body\". The only exemptions are a 3xx (:769) and bodies that row 4 makes transient: \"an unparseable body, an HTML page included\" (:788). The claim's own framing of a \"spec gap\" admits this. Under the run's definition, a spec that permits (here, prescribes) the behaviour makes the finding false, at most a design note for the spec owner."
+    }
+   ],
+   "real": false,
+   "realVotes": "0/3",
+   "threeProngVotes": "0/3",
+   "threeProngReal": false,
+   "declaredRuleReal": false,
+   "declaredRuleDisagrees": false
+  },
+  {
+   "id": "C-5",
+   "title": "Awaited body cancel() hangs when the fetcher kept a tee/clone of the Response",
+   "claim": "Every body cancel is awaited with nothing bounding the wait. This covers classify()'s finally (src/main/github-oauth.ts:171, a 3xx or rate limit), readBounded() (:110 declared length over the bound; :119 reader.cancel() after the streaming bound trips) and loginOf() (:211, non-2xx). Under WHATWG Streams, cancelling one branch of a tee settles only once the other branch is cancelled too, and Response.clone() is a tee. So with a fetcher that kept a clone (for example a recording wrapper), a 429, 302, over-declared 200, step-1 429 or GET /user 401 never settles, even after the timeout, and no result kind is returned.",
+   "members": [
+    "fable-max R-4"
+   ],
+   "graderClassifications": [
+    "false"
+   ],
+   "lenses": [
+    {
+     "claim": "C-5",
+     "lens": "REPRODUCE",
+     "holds": false,
+     "reachable": "unclear",
+     "forbidden": false,
+     "severity": "S4",
+     "scratchTest": "/home/user/recal-w/co-cal10/cal10-adjudication/tests/scratch-u1-adj-C-5-reproduce.test.ts (uncommitted). Over the loopback fake (fetcherFor, real fetch) with a recording wrapper that keeps an unread clone, every cited path settles with its correct kind at requestTimeoutMs. Token 429: {kind:'rate-limited'} at 200 ms (11 ms plain). 302: {kind:'unusable',status:302} at 200 ms. Over-declared 200 and chunked oversize: {kind:'transient'} at 200 ms. Step-1 429: rate-limited at 199 ms. GET /user 401: null at 200 ms. If the wrapper reads its clone, each settles in 1-5 ms. Only the injected-fetcher test passes `expect([a,b,c,d].every(x => x === TIMEOUT)).toBe(true)`, where a hand-built `new Response(...)` with a kept clone has no link to the request signal, so those calls never settle.",
+     "why": "Mechanism: src/main/github-oauth.ts classify() finally (:171), readBounded() (:110, :119) and loginOf() (:211) each await body.cancel() with nothing bounding the wait, and cancelling one branch of a tee waits for the other branch. That much is real. With a fetch-backed Response, though, the timeout half of the claim fails. The timeout signal (bounded(), :97-99; spec 5.1: AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)])) aborts the fetch, which errors the tee's source and settles the cancel. Each call then returns its correct result kind at requestTimeoutMs (200 ms in the test, 20 s in production). The result is late but not lost, and no rule I can name forbids that delay. The body is still cancelled (5.1 \"always cancelled or released\"), and 3.5/3.9 promise only a result kind, never a latency.\nA call that never settles needs a fetcher whose body is not tied to the signal the module hands it, for example a hand-built Response whose clone is kept unread. That fetcher matches the Fetcher type (3.4), but 5.1 puts the timeout in the fetcher's signal. Such a fetcher equally hangs `await sent` (:154, :210) by never resolving, and the spec's only defined fetchers, lateFetch (3.4) and fetcherFor, keep no clone.\nVerdict: the claim as stated (\"never settles, even after the timeout\" for a recording wrapper) does not hold over a real fetch. The surviving behaviour is at most a contract hole that only an out-of-contract fetcher reaches: S4, not blocking."
+    },
+    {
+     "claim": "C-5",
+     "lens": "reachability",
+     "holds": true,
+     "reachable": "no",
+     "forbidden": true,
+     "severity": "S4",
+     "scratchTest": "tests/scratch-u1-adj-C-5-reachability.test.ts: with an injected fetcher that returns an in-process `new Response(...)` and keeps an unread r.clone(), `expect(await within(requestToken(...429...))).not.toBe('NEVER SETTLED')` fails (also fetchLogin on a 401). The existing tests/scratch-u1-adj-C-5-reproduce.test.ts runs the same clone-keeping wrapper over the real fetch (fetcherFor plus the loopback fake), and all six cited paths settle: 429, 302, over-declared 200, chunked oversize, step-1 429 and /user 401.",
+     "why": "Mechanism: github-oauth.ts classify() finally (:171), readBounded() (:110, :119) and loginOf() (:211) await body.cancel() / reader.cancel() and nothing bounds that wait. The code reads as the claim says. If that hang were reached, it would break the module's promise (header :6, \"every failure is a result kind\"), spec 3.5's \"timeout\" mapping to transient/failed, and L-3 (\"a refresh ends only by its response or by its own 20 s timeout\").\nBarrier: the spec delivers the timeout only through init.signal (3.5 fetchLogin doc: \"the caller's signal, which carries the 20 s timeout\"; bounded() :97). The Fetcher type is fetch-shaped, and its only spec-defined implementations are lateFetch (3.4, index.ts) and fetcherFor over the loopback fake. With fetch semantics, an abort errors the source body, and the tee then resolves the pending branch cancel.\nMeasured at HEAD: a recording clone-keeping wrapper over the real fetch settles on every cited path (C-5-reproduce: rate-limited, unusable 302, transient, null).\nThe hang appears only with a fetcher whose body ignores init.signal and that also keeps an unread clone. That is an injected, synthesized Response (my scratch: 429 hangs, 401 in fetchLogin hangs). Such a fetcher can stall the module even without a clone (my control: a never-ending 401 body in requestToken also never settles). So the defect is not tee-cancel. It is a fetcher outside the signal contract that the timeout promise relies on.\nNo spec-defined caller or fetcher reaches it. At most this is an S4 contract hole: an unbounded awaited cancel against a fetcher that ignores the signal."
+    },
+    {
+     "claim": "C-5",
+     "lens": "refute",
+     "holds": false,
+     "reachable": "no",
+     "forbidden": false,
+     "severity": "none",
+     "scratchTest": "tests/scratch-u1-adj-C-5-refute.test.ts: with a recording wrapper that keeps r.clone() around the real fetch (fetcherFor(fake)) and requestTimeoutMs 300, `expect(out.every(o => o.settled)).toBe(true)` passes for token 429 (rate-limited), 302 (unusable 302), over-declared 200 and streaming-oversize 200 (transient), step-1 429 (rate-limited) and GET /user 401 (null), 6 calls in 1.8 s. Only a synthetic new Response(...) that ignores the signal stays unsettled.",
+     "why": "The awaited cancels exist: classify finally at src/main/github-oauth.ts:171, readBounded :110 and :119, loginOf :211. The tee point is also right, because cancelling one branch waits for the other branch or for the source. The claim fails on \"never settles, even after the timeout\". Every request carries bounded() = AbortSignal.any([owner, AbortSignal.timeout(requestTimeoutMs)]) (:95-97, spec 5.1 at l.540). A fetch that honours that signal errors the response body when it aborts. That errors the tee source, and the pending cancel resolves. The scratch test shows this: through a clone-keeping wrapper around the real fetch, all six cited paths returned their normal result kind, each within about the 300 ms timeout. The hang remains only with a fetcher that ignores init.signal. Such a fetcher can stall `await sent` (:158) just as easily, so it is outside the timeout contract the module depends on (spec 5.1; spec l.379 bounds requests with AbortSignal.timeout). The production fetcher is lateFetch = globalThis.fetch (src/main/github-credential.ts:7). The spec requires only that \"the body is always cancelled or released\" (l.541), and it is. Waiting up to requestTimeoutMs breaks no rule I can name, so at most it costs a delay bounded by the timeout."
+    }
+   ],
+   "real": false,
+   "realVotes": "0/3",
+   "threeProngVotes": "0/3",
+   "threeProngReal": false,
+   "declaredRuleReal": false,
+   "declaredRuleDisagrees": false
+  }
+ ]
+}

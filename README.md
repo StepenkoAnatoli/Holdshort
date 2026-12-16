@@ -99,8 +99,16 @@ for the lifecycle and optional human gates.
 
 ### 1. Prepare your environment
 
-You need Git, Python, and Bash. The GitHub workflow uses **Python 3.12**.
+You need Git, Python 3.10 or later, and Bash. GitHub CI runs the gate on **Python 3.12**, and on 3.10, the oldest
+supported toolchain.
 On Windows, use Git for Windows with Git Bash available on `PATH`.
+Node is optional: without it the gate skips the tests that need Node (such as the workflow-template tests and the
+Node-dependent subject-pack tests a `MOONALIZA_CLONE` enables). CI has Node; there a missing Node fails the template tests.
+CI runs the gate's Node tests on the runner image's own Node (22.23.5 in the images of 2026-11-22) and the Claude Code
+adapter tests on Node 24. No older Node has been tried, so no minimum is established. A calibration launch that builds a
+MoonAliza subject needs Node 24, the subject's `.node-version`.
+Clone with full history. A shallow clone (`--depth`) fails the calibration evidence check until it fetches
+the frozen runs' revisions, and the failure says what to fetch.
 The commands below assume `python` selects the intended interpreter; on systems
 where it is named `python3`, substitute that command.
 
@@ -179,16 +187,74 @@ Keep the state files as the record of each task. The supervisor refuses further
 execution from a terminal state. For new work, choose a new task ID and a new
 state path; do not reset or discard the old counters.
 
+On a timeout the supervisor terminates the command's whole process tree
+(`tools/host_execution.py`), and the terminal reason states only the cleanup it
+could verify:
+
+| Platform | How the tree is contained | Reason on timeout |
+|---|---|---|
+| Linux | own process group; a keeper process between the supervisor and the command is a child subreaper, so a descendant that calls `setsid` is still found | `process tree killed, cleanup verified` |
+| Windows | a Job Object, assigned before the command runs | `process tree killed, cleanup verified` |
+| macOS | own process group; a descendant that leaves it cannot be seen | `process group killed, cleanup not verified (...)` |
+
+A tree that survives is reported as `cleanup FAILED (...)`. Captured output is
+bounded: the last 1 MiB of each stream is kept. A command that cannot be
+launched (missing, not executable, or not containable) exits `3` and records no
+attempt. Descendants left running by a command that exits normally are not
+killed, unless the host passes `--cleanup-on-exit` (pass it on every invocation
+of the task). Then whatever the command left running is ended as on a timeout,
+and the watchdog prints `after the command exited — ...`:
+- Linux and Windows: `nothing was left running, verified`, or `processes left
+  running were killed, cleanup verified`;
+- macOS: `cleanup not verified (...)`;
+- any platform: `cleanup FAILED (...)`.
+
+The exit code stays the command's. See
+[ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md).
+`tools/test_watchdog_containment.py` proves each row on Linux, macOS and
+Windows CI.
+
+If the supervisor itself dies (killed, Ctrl-C, a lost session), the command
+tree dies with it: on POSIX a keeper process between the supervisor and the
+command kills it (on macOS, a descendant that left the process group survives),
+and on Windows the Job Object kills it when the supervisor's handle closes. The
+next invocation for that task then stops with `supervisor interrupted: ...`
+(exit `2`) instead of running it again, because the attempt's outcome is
+unknown. One supervisor runs a task at a time: a second invocation on the same
+state file exits `3` while the first holds `<state>.lock`. See
+[ADR-0005](docs/adr/0005-supervisor-death-and-one-supervisor-per-task.md);
+`tools/test_watchdog_crash.py` tests it on the same three platforms in CI. If
+the supervisor cannot tell whether the command started or how it ended (its
+keeper process ended early), the task stops with `outcome unknown: ...`
+(exit `2`), never as "nothing ran". If the keeper was killed while the command
+ran, the command is left running on macOS, and the rest of its process group on
+Linux before 6.9 (the command alone is killed there). The reason says so; from
+6.9 it says SIGKILL was sent to the group, not that every member died. A
+process or group id is signalled only while a pidfd or an unreaped process
+holds it, never one that may now be another task's
+([ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md)).
+
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The supervised command succeeded. The host still owns the task's full acceptance checks. |
 | `1` | One corrective attempt is granted within the original allowance. The host decides and performs the repair. |
 | `2` | Terminal stop: `blocked` by default, or `needs-human` when explicitly requested. |
-| `3` | Invalid configuration or unreadable state; execution is refused. |
+| `3` | Invalid configuration, unreadable state, a command that cannot be launched, or another supervisor already running this task; execution is refused. |
 
 This tool supervises one command per invocation. A host integration must supply
-current budget counters and enforce model dispatch, reservations, and descendant
-process cleanup. The example is a local supervision demonstration.
+current budget counters and enforce model dispatch and reservations. The
+supervisor ends the command's process tree on a timeout and on its own death,
+within the platform limits above (on macOS, a descendant that leaves the process
+group survives; descendants left by a command that exits normally are not
+killed without `--cleanup-on-exit`). The example is a local supervision
+demonstration.
+
+The skill's host policy (`skills/holdshort/references/host-hil-policy.md`)
+still says that descendant cleanup remains a host responsibility. That sentence
+is kept as written, because every model comparison sends the file verbatim and
+the gate checks each comparison manifest against it. It is conservative rather
+than false: a host meets the responsibility by running this supervisor within
+the limits this section and ADR-0004 to ADR-0006 state.
 
 ## Use Holdshort in a coding-agent host
 

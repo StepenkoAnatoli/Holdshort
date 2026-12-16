@@ -25,6 +25,15 @@ Checks (in order):
                                              no-progress escalation, needs-human package);
                                              its hermetic test joins the gate so the HITL
                                              contract cannot rot unseen.
+  N+5a. tools/test_watchdog_containment.py — what a watchdog timeout leaves running (the whole
+                                             command tree, setsid escapes on Linux), its memory on
+                                             large output, and a command that cannot launch.
+  N+5b. tools/test_host_execution_failures.py — host_execution's failure paths by injection: an
+                                             empty /proc scan is never "verified", and a Windows
+                                             setup failure is terminated within a bounded wait.
+  N+5c. tools/test_watchdog_crash.py        — a killed supervisor leaves no command running and the
+                                             task stopped, not launched again; two supervisors on one
+                                             task cannot both run it (ADR-0005).
   N+6. tools/test_task_ids.py               — task-id mint/format/entropy/uniqueness
                                              semantics + live-scope collision checks.
   N+7. tools/test_host_dry_run.py            — two-parallel-worker lifecycle proof
@@ -48,10 +57,12 @@ Checks (in order):
                                              live refusals, recording, attribution, private raw
                                              storage, report; mock transports only. Followed by
                                              `comparison_manifest.py check` on each shipped manifest
-                                             (manifest-v1.json, manifest-v2.json, manifest-v3.json,
+                                             (manifest-v1.json, manifest-v2.json, manifest-v3.json, manifest-v4.json,
                                              and the router exhibit manifest-router-1.json; the held-out
                                              manifest-heldout-v1.json with --structure-only, its cases
-                                             being private).
+                                             being private). Then tools/test_openrouter_comparison.py:
+                                             the OpenRouter provider (first-party route, pinned
+                                             request, gateway identity, price sheet, manifest-v4).
   N+14. tools/test_conform_spec.py           — §10 object conformance (Brief, SpeculativeSet,
                                              Outcome, NestedBrief bounds, LedgerRecord) with
                                              §12 violations failing the gate.
@@ -132,14 +143,20 @@ CHECKS = [
     ("app_db_secrets", [sys.executable, "tools/check_app_db_secrets.py"]),
     ("test_redact_text", [sys.executable, "tools/test_redact_text.py"]),
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
+    ("test_watchdog_containment", [sys.executable, "tools/test_watchdog_containment.py"]),
+    ("test_host_execution_failures", [sys.executable, "tools/test_host_execution_failures.py"]),
+    ("test_watchdog_crash", [sys.executable, "tools/test_watchdog_crash.py"]),
     ("test_usage_snapshot", [sys.executable, "tools/test_usage_snapshot.py"]),
     ("test_usage_attribution", [sys.executable, "tools/test_usage_attribution.py"]),
     ("test_model_comparison", [sys.executable, "tools/test_model_comparison.py"]),
+    ("test_openrouter_comparison", [sys.executable, "tools/test_openrouter_comparison.py"]),
     ("model_comparison_manifest", [sys.executable, "tools/comparison_manifest.py", "check"]),
     ("model_comparison_manifest_v2", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                       "tools/comparison/manifest-v2.json"]),
     ("model_comparison_manifest_v3", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                       "tools/comparison/manifest-v3.json"]),
+    ("model_comparison_manifest_v4", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
+                                      "tools/comparison/manifest-v4.json"]),
     ("model_comparison_manifest_router_1", [sys.executable, "tools/comparison_manifest.py", "check", "--manifest",
                                             "tools/comparison/manifest-router-1.json"]),
     # private held-out set: CI has no private files, so everything but the cases is checked

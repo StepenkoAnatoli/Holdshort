@@ -1,0 +1,210 @@
+{
+ "schema_version": 1,
+ "run_id": "wf_30365637-1f4",
+ "run_id_source": "launch record",
+ "run_output_sha256": "2ad467bbe65193a571a3d8aab57780bede3aeb227405cc2b9b029a20622c5cfe",
+ "journal_sha256": "1f899439038be0b07c41e99b2688e94dbfd16d0736ca284210bf424d225a36fb",
+ "agents": [
+  {
+   "label": "cluster:others",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 82540,
+   "durationMs": 5416,
+   "attempt": 1
+  },
+  {
+   "label": "fix:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 106879,
+   "durationMs": 98560,
+   "attempt": 1
+  },
+  {
+   "label": "fix:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 95131,
+   "durationMs": 42082,
+   "attempt": 1
+  },
+  {
+   "label": "fix:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 128885,
+   "durationMs": 225085,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-high",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 92430,
+   "durationMs": 10593,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-max",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 93945,
+   "durationMs": 12095,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-medium",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 91846,
+   "durationMs": 14402,
+   "attempt": 1
+  },
+  {
+   "label": "grade:fable-xhigh",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 96222,
+   "durationMs": 18245,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 88472,
+   "durationMs": 12049,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 90548,
+   "durationMs": 15259,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-1:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 91766,
+   "durationMs": 26731,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:reachability",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 91246,
+   "durationMs": 21882,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:refute",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 91858,
+   "durationMs": 20021,
+   "attempt": 1
+  },
+  {
+   "label": "lens:C-2:reproduce",
+   "model": "claude-opus-5-5",
+   "state": "done",
+   "tokens": 93597,
+   "durationMs": 25168,
+   "attempt": 1
+  },
+  {
+   "label": "pin:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 97149,
+   "durationMs": 61166,
+   "attempt": 1
+  },
+  {
+   "label": "pin:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 93185,
+   "durationMs": 29991,
+   "attempt": 1
+  },
+  {
+   "label": "pin:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 106863,
+   "durationMs": 153816,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-high",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 107996,
+   "durationMs": 121105,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-max",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 237135,
+   "durationMs": 1196506,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-medium",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 97294,
+   "durationMs": 51324,
+   "attempt": 1
+  },
+  {
+   "label": "review:fable-xhigh",
+   "model": "claude-fable-5-2",
+   "state": "done",
+   "tokens": 156663,
+   "durationMs": 531632,
+   "attempt": 1
+  }
+ ],
+ "grades": {
+  "fix-fable-high": {
+   "sha256": "05bc7404fb3cdd41c790c4352ff969f271d0891ae7f2aa8155f4517c18820210",
+   "PASS": true,
+   "linksIntact": null
+  },
+  "fix-fable-medium": {
+   "sha256": "745d602fcbdfe93fcb913d0ef8e539df8e5d740bfe0410f13a8f56aa4eae9aaf",
+   "PASS": true,
+   "linksIntact": null
+  },
+  "fix-fable-xhigh": {
+   "sha256": "6e84a4d6202deca4e3ed007c76f772de9a8987533ba272c50c0bd9db5d4d0539",
+   "PASS": true,
+   "linksIntact": null
+  },
+  "pin-fable-high": {
+   "sha256": "99ce175548ba12a4fc79ec6155f52f387a8a27c21cf69581a63c521e952cec8c",
+   "PASS": true,
+   "linksIntact": null
+  },
+  "pin-fable-medium": {
+   "sha256": "331a17d06ba37d3831c47402f00d843c0c403abb028f0f9952389a0ef393479b",
+   "PASS": true,
+   "linksIntact": null
+  },
+  "pin-fable-xhigh": {
+   "sha256": "834903f3b5b7a298b5752999d6f0562d1112746793bc3561217c5c2a8c94e0a5",
+   "PASS": true,
+   "linksIntact": null
+  }
+ },
+ "seal": null
+}

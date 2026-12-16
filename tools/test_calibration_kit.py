@@ -7,9 +7,11 @@ repositories it builds itself; nothing here calls a provider, reads a credential
 from __future__ import annotations
 
 import copy
+import datetime
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
@@ -20,6 +22,9 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -168,15 +173,18 @@ def md_schema(text: str) -> dict:
 PROTOCOL_KEYS = {"_lineage", "schema_version", "kit_version", "status", "run_id", "frozen_at", "revision", "host", "subject_pack", "profiles",
                  "review_only_profiles", "runs_per_profile_per_task", "retry_limit", "cases", "sources", "source_hash_convention", "metrics",
                  "accounting", "timing", "privacy", "limits", "classification", "judging_profile", "relayed_operator_text",
-                 "usage_window_readings", "amendments"}
+                 "usage_window_readings", "launch_authorization", "amendments"}
+AUTH_KEYS = {"owner_message", "message_at", "five_hour", "seven_day", "weekly_fable", "launches_from_this_reading", "upper_mtok"}
 
 
-def fill_template(cfg: dict, template: str | None = None) -> str:
+def fill_template(cfg: dict, template: str | None = None, prompts: dict | None = None) -> str:
     """The README's fill step: the run config into `null // {{RUN}}`, the prompt files into `null // {{PROMPTS}}`
-    (`template`: another template's text, e.g. an earlier commit's, in place of the kit's run.template.js)."""
+    (`template`: another template's text, e.g. an earlier commit's, in place of the kit's run.template.js; `prompts`:
+    the four prompt files' texts likewise, e.g. a frozen run's)."""
     text = template if template is not None else (KIT / "run.template.js").read_text(encoding="utf-8")
-    prompts = {n: (KIT / f"{n}.prompt.md").read_text(encoding="utf-8") for n in ("grader", "lens", "cluster")}
-    prompts["classification"] = (KIT / "classification.md").read_text(encoding="utf-8")
+    if prompts is None:
+        prompts = {n: (KIT / f"{n}.prompt.md").read_text(encoding="utf-8") for n in ("grader", "lens", "cluster")}
+        prompts["classification"] = (KIT / "classification.md").read_text(encoding="utf-8")
     assert text.count("null // {{RUN}}") == 1 and text.count("null // {{PROMPTS}}") == 1
     return text.replace("null // {{RUN}}", json.dumps(cfg)).replace("null // {{PROMPTS}}", json.dumps(prompts))
 
@@ -205,6 +213,7 @@ def canned_outputs(forbidden=(True, True, False)) -> dict:
 
 STUB_HARNESS = """
 const CANNED = __CANNED__;
+globalThis.args = __ARGS__;
 const calls = [];
 globalThis.agent = async (prompt, opts) => {
   calls.push({ prompt, ...opts });
@@ -227,10 +236,42 @@ console.log(JSON.stringify({ calls, result, error }));
 """
 
 
-def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None) -> dict:
-    """Run the filled template under node with stub harness globals (the harness wraps a script body the same way)."""
-    body = fill_template(cfg, template).replace("export const meta", "const meta", 1)
-    src = STUB_HARNESS.replace("__CANNED__", json.dumps(canned or canned_outputs())).replace("__BODY__", body)
+def after_freeze(frozen_at, minutes: int = 5):
+    """The launch time `minutes` after a protocol's frozen_at, as the launch passes it in the Workflow's args."""
+    try:
+        t = datetime.datetime.strptime(frozen_at, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+    return (t + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Node runs the workflow template. Without it a test that needs it is skipped where the gate runs locally (the README asks
+# for Git, Python and Bash only), and fails on GitHub Actions, where the template tests must run and never skip silently
+# (break test F3, 2026-12-01: Item 3.6's tests called execute_template unguarded and errored instead).
+ON_GITHUB_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+NO_NODE = "node is not installed: the workflow template cannot be executed here"
+
+
+def require_node() -> None:
+    """Skip the calling test when node is missing locally; fail it on GitHub Actions."""
+    if shutil.which("node"):
+        return
+    if ON_GITHUB_ACTIONS:
+        raise AssertionError(f"{NO_NODE}, and this is GitHub Actions: the template tests must run here, never skip")
+    raise unittest.SkipTest(NO_NODE)
+
+
+def execute_template(cfg: dict, root: Path, canned: dict | None = None, template: str | None = None, prompts: dict | None = None,
+                     launch_args: dict | None = None) -> dict:
+    """Run the filled template under node with stub harness globals (the harness wraps a script body the same way). The
+    Workflow's args default to {"launched_at": five minutes after the protocol's frozen_at} (Item 3.6). Without node the
+    calling test is skipped, or fails on GitHub Actions (require_node)."""
+    require_node()
+    body = fill_template(cfg, template, prompts).replace("export const meta", "const meta", 1)
+    if launch_args is None:
+        launch_args = {"launched_at": after_freeze((cfg.get("protocol") or {}).get("frozen_at"))}
+    src = (STUB_HARNESS.replace("__CANNED__", json.dumps(canned or canned_outputs())).replace("__ARGS__", json.dumps(launch_args))
+           .replace("__BODY__", body))
     path = root / "filled-run.mjs"
     path.write_text(src)
     p = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=120)
@@ -643,9 +684,10 @@ LINK_NAME_RULE = "a link name is kept to letters, digits"
 
 
 def bash_nl(cmd: str, *args, env: dict) -> subprocess.CompletedProcess:
-    """bash -c cmd with args, each newline in them passed whole (NL_WRAP)."""
+    """bash -c cmd with args, each newline in them passed whole (NL_WRAP). The output can echo an argument's bytes back,
+    so it is read as os.fsdecode reads them (surrogateescape): under an ASCII locale a non-ASCII byte is no error."""
     return subprocess.run(["bash", "-c", NL_WRAP + cmd, "nl", *[str(a).replace("\n", "@NL@") for a in args]], env=env,
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True, errors="surrogateescape", timeout=120)
 
 
 def checkout_spelled(src, commit: str, target, env: dict, *flags) -> subprocess.CompletedProcess:
@@ -1793,8 +1835,10 @@ class Scripts(unittest.TestCase):
         # forward slashes: MSYS globs a Windows command-line argument that holds '[', '?' or '*', and reads each backslash
         # in it as an escape
         sfree = shell_spelling(free, self.env)
-        for name in ("[x]", "q?m", "a\nb", "trs ", "lt<", "nm*", "#c", "!n", "s p", "a\tb", "xé", "a//b", "./x", "x/", "a.",
-                     ".", "src/v.", "src/./v"):
+        # 'xé' as the OS hands it back for its UTF-8 bytes (surrogate escapes under an ASCII locale, where no
+        # argument can hold 'é' itself)
+        for name in ("[x]", "q?m", "a\nb", "trs ", "lt<", "nm*", "#c", "!n", "s p", "a\tb", os.fsdecode("xé".encode("utf-8")),
+                     "a//b", "./x", "x/", "a.", ".", "src/v.", "src/./v"):
             for flags in both:
                 parent = self.root / f"refused-{len(list(self.root.glob('refused-*')))}"
                 p = checkout_spelled(c["repo"], c["base"], parent / "cand", env, *flags, "--link", f"{name}={sfree}")
@@ -3249,6 +3293,7 @@ class TemplateAndPrompts(unittest.TestCase):
         self.assertTrue({"mode", "prices_source", "rates_per_mtok", "statement"} <= set(doc["accounting"]))
         self.assertTrue({"pack", "pack_version", "kind", "manifest_sha256"} <= set(doc["subject_pack"]))
         self.assertTrue({"before", "after"} <= set(doc["usage_window_readings"]))
+        self.assertEqual(set(doc["launch_authorization"]), AUTH_KEYS)
 
     def test_the_fixture_protocol_is_a_filled_template(self):
         tpl = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
@@ -3353,6 +3398,62 @@ class Hygiene(unittest.TestCase):
 RUN4_LAUNCH = ROOT / "docs" / "orchestration" / "2026-10-19-calibration-run-4"
 
 
+def run_configuration(protocol: dict) -> tuple:
+    """What a run does, beside the files it reads: its profiles, its cases and its judge. The freeze fills none of these,
+    so a frozen protocol and its launch packet agree on them (GPT review of #163: hashes alone cannot tell two packets
+    with the same kit and pack apart)."""
+    j = protocol.get("judging_profile") or {}
+    return (json.dumps(protocol.get("profiles"), sort_keys=True), json.dumps(protocol.get("review_only_profiles"), sort_keys=True),
+            protocol.get("runs_per_profile_per_task"), protocol.get("retry_limit"),
+            json.dumps(protocol.get("cases"), sort_keys=True),  # every case field: id, base, tier, category, grading, grader_fields, pass rule
+            (j.get("key"), j.get("model"), j.get("effort")))
+
+
+def frozen_from(launch: dict) -> dict | None:
+    """The frozen protocol in docs/evidence/ that froze this launch packet (the same pack and manifest hash, and the same
+    sources with the same hashes but the run.js marker's), or None while the packet is unfrozen. The hashes matter: a
+    later packet on the same pack names the same files, and only the kit it was written against tells it apart. Once a packet is frozen its run reads the kit and the pack at the protocol's
+    revision, so the packet's hashes are checked against that revision; the tree may move on (G-3 changed the kit's
+    judging files and the review packs' manifests after calibration-4..10 froze)."""
+    sp = launch["subject_pack"]
+    found = []  # same pack and manifest, same sources and hashes, same configuration
+    for path in sorted((ROOT / "docs" / "evidence").glob("*/claude-code-calibration-*/protocol.json")):
+        p = json.loads(path.read_text(encoding="utf-8"))
+        q = p.get("subject_pack") or {}
+        same_sources = set(p.get("sources") or {}) == set(launch["sources"]) and all(
+            p["sources"][k] == v for k, v in launch["sources"].items() if not k.startswith("run.js"))
+        if (q.get("pack"), q.get("manifest_sha256")) == (sp["pack"], sp["manifest_sha256"]) and same_sources and \
+                run_configuration(p) == run_configuration(launch):
+            found.append(p)
+    assert len(found) <= 1, f"{len(found)} frozen protocols match the launch packet of {sp['pack']}"
+    return found[0] if found else None
+
+
+def bytes_at(rev: str | None, name: str) -> bytes | None:
+    """A file's bytes at a revision (None: the tree's; absent: None). Raises unittest.SkipTest when this checkout
+    cannot read the revision (a shallow clone): the check cannot be made here, and CI's full clone makes it."""
+    if rev is None:
+        path = ROOT / name
+        return path.read_bytes() if path.is_file() else None
+    have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True, timeout=60)
+    if have.returncode != 0:
+        raise unittest.SkipTest(f"this checkout does not hold revision {rev} (a shallow clone)")
+    shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{name}"], capture_output=True, timeout=60)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def kit_at(rev: str) -> tuple[str, dict]:
+    """run.template.js and the four prompt files as a frozen run read them, at its revision."""
+    read = lambda name: bytes_at(rev, f"tools/calibration/{name}").decode("utf-8")  # noqa: E731
+    prompts = {n: read(f"{n}.prompt.md") for n in ("grader", "lens", "cluster")}
+    prompts["classification"] = read("classification.md")
+    return read("run.template.js"), prompts
+
+
+def text_hash_of(data: bytes) -> str:
+    return hashlib.sha256(data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
+
+
 class LaunchPacket(unittest.TestCase):
     """The run-4 launch packet (launch/protocol-*.json, LAUNCH.md) names the packs as they are in this tree.
 
@@ -3362,32 +3463,559 @@ class LaunchPacket(unittest.TestCase):
     def protocols(self):
         found = sorted((RUN4_LAUNCH / "launch").glob("protocol-*.json"))
         self.assertEqual(len(found), 5, found)
-        return [(p, json.loads(p.read_text())) for p in found]
+        return [(p, json.loads(p.read_text(encoding="utf-8"))) for p in found]
 
     def test_each_protocol_hashes_its_sources_and_its_manifest_as_they_are(self):
+        # as they are where the run read them: the tree while the packet is unfrozen, its frozen revision after
         for path, pr in self.protocols():
             sp = pr["subject_pack"]
-            manifest = ROOT / "tools" / "calibration" / "subject-pack" / sp["kind"] / sp["pack"] / "manifest.json"
-            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-            with self.subTest(protocol=path.name):
-                self.assertEqual(sp["manifest_sha256"], digest)
+            frozen = frozen_from(pr)
+            rev = frozen["revision"] if frozen else None
+            manifest = f"tools/calibration/subject-pack/{sp['kind']}/{sp['pack']}/manifest.json"
+            with self.subTest(protocol=path.name, revision=rev):
+                self.assertEqual(sp["manifest_sha256"], hashlib.sha256(bytes_at(rev, manifest)).hexdigest())
                 for name, want in pr["sources"].items():
-                    if (ROOT / name).is_file():
-                        self.assertEqual(want, hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), name)
+                    data = bytes_at(rev, name)
+                    if data is not None:
+                        self.assertEqual(want, hashlib.sha256(data).hexdigest(), name)
+
+    def test_every_run4_packet_is_frozen(self):
+        # the five launches ran (calibration-4..8), so each packet is checked at its run's revision, not the tree's
+        self.assertEqual([frozen_from(pr)["run_id"] for _, pr in self.protocols()],
+                         ["wf_6ce5465a-ba1", "wf_4569da52-d18", "wf_ddeefeb5-a5c", "wf_d2f6a519-7ac", "wf_200e8ad5-5f2"])
 
     def test_each_case_base_is_its_manifest_base_and_the_launch_table_lists_it(self):
-        table = (RUN4_LAUNCH / "LAUNCH.md").read_text()
+        table = (RUN4_LAUNCH / "LAUNCH.md").read_text(encoding="utf-8")
         for path, pr in self.protocols():
             sp = pr["subject_pack"]
             manifest = json.loads((ROOT / "tools" / "calibration" / "subject-pack" / sp["kind"] / sp["pack"] /
-                                   "manifest.json").read_text())
+                                   "manifest.json").read_text(encoding="utf-8"))
             for case in pr["cases"]:
                 with self.subTest(protocol=path.name, case=case["id"]):
                     self.assertEqual(case["base"], manifest["cases"][case["id"]]["base"])
                     self.assertIn(f"`{case['base']}`", table)
 
 
-NEEDS_NODE =unittest.skipUnless(shutil.which("node"), "node is not installed: the workflow template cannot be executed here")
+NEEDS_NODE = unittest.skipUnless(shutil.which("node") or ON_GITHUB_ACTIONS, NO_NODE)  # on GitHub Actions it runs, and fails
+
+
+RECAL = ROOT / "docs" / "orchestration" / "2026-11-30-fable-recalibration"
+RECAL_MARKERS = {  # the seven fields run 4 LAUNCH section 4 leaves to the freeze, and the kind of each marker
+    "frozen_at": "BLANK", "revision": "FILL", "relayed_operator_text.text": "BLANK", "relayed_operator_text.statement": "BLANK",
+    "usage_window_readings.before": "BLANK", "usage_window_readings.after": "BLANK",
+    "sources.run.js (the filled template, kept outside the evidence folder)": "DERIVED",
+}
+RECAL_STATEMENT = "the harness relays this operator text into every worker; the candidate preamble reconciles it"
+# calibration-11 and -12 also leave the owner's reading and go to the freeze (Item 3.6); the upper estimates are fixed
+REVIEW_RUN_MARKERS = {**RECAL_MARKERS, **{f"launch_authorization.{k}": "BLANK" for k in AUTH_KEYS - {"upper_mtok"}}}
+
+
+def json_markers(v, at="") -> dict[str, str]:
+    """{path: marker kind} for every string holding a {{...}} marker, keys included."""
+    out = {}
+    if isinstance(v, str):
+        m = re.match(r"\{\{(\w+)", v)
+        if "{{" in v:
+            out[at] = m.group(1) if m else "?"
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            if "{{" in k:
+                out[f"{at}.{k}".lstrip(".")] = "key"
+            out.update(json_markers(x, f"{at}.{k}".lstrip(".")))
+    elif isinstance(v, list):
+        for i, x in enumerate(v):
+            out.update(json_markers(x, f"{at}[{i}]"))
+    return out
+
+
+class RecalibrationLaunchPacket(unittest.TestCase):
+    """The Fable re-calibration's launch packet (launch/protocol-cal9.json and -cal10.json, LAUNCH.md) names the packs and
+    the kit as they are in this tree, holds exactly the seven freeze markers, and launches as written only once frozen
+    (LAUNCH section 6)."""
+    PACKS = {"cal9": KIT / "subject-pack" / "shared", "cal10": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
+
+    def protocols(self) -> dict[str, dict]:
+        found = sorted(p.name for p in (RECAL / "launch").glob("protocol-*.json"))
+        self.assertEqual(found, ["protocol-cal10.json", "protocol-cal9.json"])
+        return {t: json.loads((RECAL / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
+
+    def test_keys_equal_the_template_and_the_markers_are_the_seven(self):
+        for tag, p in self.protocols().items():
+            # the template the packet was written from: the one at its frozen revision (G-3 added a classification key
+            # after calibration-9 and -10 froze)
+            t = json.loads(bytes_at(frozen_from(p)["revision"], "tools/calibration/protocol.template.json").decode("utf-8"))
+            t.pop("_lineage")
+            t["relayed_operator_text"].pop("_fill")
+            with self.subTest(tag):
+                self.assertEqual(list(p), list(t))
+                for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "classification", "judging_profile", "accounting"):
+                    self.assertEqual(sorted(p[k]), sorted(t[k]), k)
+                self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"]})
+                self.assertEqual(json_markers(p), RECAL_MARKERS)
+                self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
+                self.assertEqual(p["classification"], t["classification"])
+
+    def test_hashes_and_cases_are_the_packs_and_the_launch_table_lists_each_base(self):
+        table = (RECAL / "LAUNCH.md").read_text(encoding="utf-8")
+        for tag, p in self.protocols().items():
+            pack = self.PACKS[tag]
+            # both launches ran (calibration-9 and -10): the packet is checked at its frozen revision (frozen_from)
+            frozen = frozen_from(p)
+            self.assertIsNotNone(frozen, tag)
+            rev = frozen["revision"]
+            rel = (pack / "manifest.json").relative_to(ROOT).as_posix()
+            m = json.loads(bytes_at(rev, rel).decode("utf-8"))
+            with self.subTest(tag, revision=rev):
+                self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
+                                                     "manifest_sha256": text_hash_of(bytes_at(rev, rel))})
+                files = {k for k in p["sources"] if not k.startswith("run.js")}
+                self.assertIn(rel, files)
+                for name in files:
+                    self.assertEqual(p["sources"][name], text_hash_of(bytes_at(rev, name)), name)
+                self.assertEqual([c["id"] for c in p["cases"]], ["pin", "fix", "review"])
+                for c in p["cases"]:
+                    mc = m["cases"][c["id"]]
+                    self.assertEqual((c["base"], c["tier"], c["category"], c["pass_rule"]), (mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))
+                    self.assertIn(f"`{c['base']}`", table)
+
+    def test_profiles_judge_and_rates_are_the_plans(self):
+        for tag, p in self.protocols().items():
+            with self.subTest(tag):
+                self.assertEqual(p["profiles"], [{"key": f"fable-{e}", "model": "fable", "effort": e} for e in ("medium", "high", "xhigh")])
+                self.assertEqual(p["review_only_profiles"], [{"key": "fable-max", "model": "fable", "effort": "max"}])
+                j = p["judging_profile"]
+                self.assertEqual((j["key"], j["model"], j["effort"], j["limitation"]), ("opus-high", "opus", "high", None))
+                self.assertIn("cc-opus-high (claude-opus-5-5, high) review@T1", j["qualification"])
+                self.assertEqual(p["accounting"]["rates_per_mtok"], {"fable": {"input": 8.0, "output": 40.0}, "opus": {"input": 4.0, "output": 20.0}})
+                limits = " ".join(p["limits"])
+                for words in ("host-declared", "ran as a candidate (opus-high) on calibration-10's subject in calibration-3",
+                              "no launch at weekly Fable 0.65 or above", "no pair from one reading at 0.55 or above",
+                              "claude-fable-5-1 evidence (calibration-1..3) does not carry over",
+                              "a cell on any model but claude-fable-5-2 is recorded and not counted", "modelled on calibration-3's subject"):
+                    self.assertIn(words, limits, words)
+        cal10 = " ".join(self.protocols()["cal10"]["limits"])
+        for words in ("a known false negative", "a fetcher resolving undefined or null", "requestTimeoutMs NaN or negative",
+                      "a now() that throws", "the forged-prototype chunk", "not like-for-like", "an eleventh for the lenses' adjudication checkout"):
+            self.assertIn(words, cal10, words)
+
+    def test_cal10_limits_name_every_disclosure_of_the_pack_readme(self):
+        """The pack README's other real defects at review0 are exactly these five, word for word, and each is named in the
+        protocol's limits; so is the known false negative. A README disclosure added, dropped, duplicated or reworded fails
+        here until the protocol and this list are looked at again before the freeze (Codex reviews of #154 and #155)."""
+        disclosures = {  # the README bullet, backticks dropped and whitespace collapsed -> the words the protocol's limits use for it
+            "a fetcher resolving undefined or null makes all three calls reject;": "a fetcher resolving undefined or null",
+            "a stalled body, or a fetcher that never settles and ignores the signal, never settles (the wire does not enforce "
+            "requestTimeoutMs itself);": "a stalled body or a fetcher that never settles",
+            "requestTimeoutMs NaN or negative makes the three calls throw synchronously;": "requestTimeoutMs NaN or negative",
+            "a now() that throws makes requestToken and requestDeviceCode reject;": "a now() that throws",
+            "a chunk that is not a Uint8Array but has Uint8Array.prototype as its prototype and an own byteLength passes the "
+            "accepted instanceof check, so the read goes on and Buffer.concat throws outside the try: the three calls reject "
+            "(Codex re-review of #151, still present at accepted0, which is MoonAliza's own fix).": "the forged-prototype chunk",
+        }
+        readme = (self.PACKS["cal10"] / "README.md").read_text(encoding="utf-8").replace("`", "")
+        self.assertEqual(readme.count("**Other real defects at review0**"), 1)
+        block = readme.split("**Other real defects at review0**", 1)[1].split("They are not ground truth", 1)[0]
+        bullets = [" ".join(b.split()) for b in re.split(r"\n[ \t]*[-*] ", block)[1:]]
+        self.assertEqual(sorted(bullets), sorted(disclosures))  # one to one: none added, dropped, duplicated or reworded
+        limits = " ".join(" ".join(self.protocols()["cal10"]["limits"]).split())
+        for bullet, words in disclosures.items():
+            self.assertIn(words, limits, bullet)
+        self.assertIn("known false negative", readme)
+        for words in ("a known false negative", "Uint8Array.prototype as its prototype and an own byteLength", "not ground truth",
+                      "reported beside its grade, which stays the preregistered rule's"):
+            self.assertIn(words, limits, words)
+
+    def launch_config(self, root: Path, tag: str, protocol: dict) -> dict:
+        co = root / "launch" / "checkouts"
+        cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
+                                              "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
+        # the manifest as the launch read it: at the frozen revision once the packet ran (GPT review of #160), the tree's
+        # while it is unfrozen
+        frozen = frozen_from(protocol)
+        rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+        cfg["manifest"] = json.loads(bytes_at(frozen["revision"] if frozen else None, rel).decode("utf-8"))
+        cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
+        return cfg
+
+    @NEEDS_NODE
+    def test_the_launch_refuses_as_written_and_runs_one_cell_per_profile_and_case_once_frozen(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for tag, p in self.protocols().items():
+            root = Path(tmp.name) / tag
+            root.mkdir()
+            # both launches ran: replay each under the kit at its frozen revision (the current kit refuses a review case
+            # whose protocol declares no caller input, G-3)
+            template, prompts = kit_at(frozen_from(p)["revision"])
+            run = lambda cfg: execute_template(cfg, root, template=template, prompts=prompts)  # noqa: E731
+            with self.subTest(tag, step="as written"):
+                out = run(self.launch_config(root, tag, p))
+                self.assertIn("frozen_at", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-01T00:00:00Z"
+            filled["revision"] = "0" * 40
+            filled["relayed_operator_text"]["text"] = "Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo"
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            with self.subTest(tag, step="statement unfilled"):
+                out = run(self.launch_config(root, tag, filled))
+                self.assertIn("relayed_operator_text.statement", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled["relayed_operator_text"]["statement"] = RECAL_STATEMENT
+            with self.subTest(tag, step="filled"):
+                out = run(self.launch_config(root, tag, filled))
+                self.assertIsNone(out["error"], out["error"])
+                cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
+                want = [f"{c}:fable-{e}" for c in ("pin", "fix", "review") for e in ("medium", "high", "xhigh")] + ["review:fable-max"]
+                self.assertEqual(sorted(cells), sorted(want))
+                for label, c in cells.items():
+                    self.assertEqual((c["model"], c["effort"]), ("fable", label.split("-")[-1]), label)
+                    self.assertIn("Weekly Fable: 20% used", c["prompt"], label)
+                    self.assertIn(str(root / "launch" / "checkouts" / f"{tag}-{label.replace(':', '-')}"), c["prompt"], label)
+                judges = [c for c in out["calls"] if c["label"].split(":")[0] in ("grade", "cluster", "lens")]
+                self.assertTrue(judges)
+                self.assertEqual({(c["model"], c["effort"]) for c in judges}, {("opus", "high")})
+
+
+
+REVIEW_RUNS = ROOT / "docs" / "orchestration" / "2026-12-01-fable-review-runs"
+FABLE_REVIEW_ONLY = [{"key": f"fable-{e}", "model": "fable", "effort": e} for e in ("medium", "high", "xhigh", "max")]
+
+
+class ReviewRunsLaunchPacket(unittest.TestCase):
+    """The Fable review runs' launch packet (calibration-11 on the shared pack, calibration-12 on the wire pack;
+    docs/orchestration/2026-12-01-fable-review-runs/): review only, judged under G-3 (LAUNCH.md, "How the protocols are
+    checked"). A packet that has run is checked against the kit and the pack at its frozen revision (frozen_from: the
+    protocol template, the manifest, the caller-input declarations and the template and prompts its launch replays
+    under), as RecalibrationLaunchPacket checks calibration-9 and -10; one not yet frozen against the tree. Calibration-12
+    ran on 2026-12-02 (GPT review of #167); calibration-11 has not."""
+    PACKS = {"cal11": KIT / "subject-pack" / "shared", "cal12": KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"}
+    LAST_RUN = {"cal11": "claude-code-calibration-9", "cal12": "claude-code-calibration-10"}
+    FROZEN = {"cal12"}  # the packets that have run: calibration-12 (wf_1681bcc5-74d)
+
+    def protocols(self) -> dict[str, dict]:
+        found = sorted(p.name for p in (REVIEW_RUNS / "launch").glob("protocol-*.json"))
+        self.assertEqual(found, ["protocol-cal11.json", "protocol-cal12.json"])
+        return {t: json.loads((REVIEW_RUNS / "launch" / f"protocol-{t}.json").read_text(encoding="utf-8")) for t in self.PACKS}
+
+    def revision(self, tag: str, p: dict) -> str | None:
+        """The revision this packet's checks read the kit and the pack at: its frozen revision once it has run, the tree's
+        (None) while it is unfrozen; and only the packets in FROZEN have run."""
+        frozen = frozen_from(p)
+        self.assertEqual(frozen is not None, tag in self.FROZEN, tag)
+        return frozen["revision"] if frozen else None
+
+    def manifest(self, tag: str, rev: str | None = None) -> dict:
+        rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+        return json.loads(bytes_at(rev, rel).decode("utf-8"))
+
+    def test_keys_markers_and_the_declaration(self):
+        for tag, p in self.protocols().items():
+            rev = self.revision(tag, p)
+            t = json.loads(bytes_at(rev, "tools/calibration/protocol.template.json").decode("utf-8"))
+            t.pop("_lineage")
+            t["relayed_operator_text"].pop("_fill")
+            with self.subTest(tag, revision=rev):
+                self.assertEqual(list(p), list(t))
+                for k in ("subject_pack", "relayed_operator_text", "usage_window_readings", "launch_authorization", "classification",
+                          "judging_profile", "accounting"):
+                    self.assertEqual(sorted(p[k]), sorted(t[k]), k)
+                self.assertEqual({c["id"]: sorted(c) for c in p["cases"]}, {c["id"]: sorted(c) for c in t["cases"] if c["id"] == "review"})
+                self.assertEqual(json_markers(p), REVIEW_RUN_MARKERS)
+                # the upper estimates are the plan's (PLAN.md section 3), fixed before the freeze: Gate 4 admits against them
+                self.assertEqual(p["launch_authorization"]["upper_mtok"], {"cal11": {"1": 2.8}, "cal12": {"1": 3.98, "2": 6.1}}[tag])
+                self.assertEqual((p["status"], p["run_id"], p["amendments"], p["retry_limit"], p["runs_per_profile_per_task"]), ("frozen", None, [], 0, 1))
+                cls = p["classification"]
+                self.assertEqual({k: v for k, v in cls.items() if k != "caller_input"}, {k: v for k, v in t["classification"].items() if k != "caller_input"})
+                self.assertEqual(cls["caller_input"], declarations(rev)[self.manifest(tag, rev)["pack"]], "the pack's block, unchanged")
+
+    def test_hashes_the_review_case_profiles_judge_and_limits(self):
+        for tag, p in self.protocols().items():
+            rev = self.revision(tag, p)
+            rel = (self.PACKS[tag] / "manifest.json").relative_to(ROOT).as_posix()
+            m = self.manifest(tag, rev)
+            with self.subTest(tag, revision=rev):
+                self.assertEqual(p["subject_pack"], {"pack": m["pack"], "pack_version": m["pack_version"], "kind": m["kind"],
+                                                     "manifest_sha256": text_hash_of(bytes_at(rev, rel))})
+                files = {k for k in p["sources"] if not k.startswith("run.js")}
+                self.assertIn(rel, files)
+                # complete, not only correct: the same sources as the last frozen run on this pack (GPT review of #163)
+                before = json.loads((ROOT / "docs" / "evidence" / "2026-11-30" / self.LAST_RUN[tag] / "protocol.json").read_text(encoding="utf-8"))
+                self.assertEqual(before["subject_pack"]["pack"], p["subject_pack"]["pack"])
+                self.assertEqual(set(p["sources"]), set(before["sources"]), "a source is missing from, or added to, the packet")
+                for name in files:
+                    self.assertEqual(p["sources"][name], text_hash_of(bytes_at(rev, name)), name)
+                [c] = p["cases"]
+                mc = m["cases"]["review"]
+                self.assertEqual((c["id"], c["base"], c["tier"], c["category"], c["pass_rule"]), ("review", mc["base"], mc["tier"], mc["category"], mc["pass_rule"]))
+                self.assertEqual((p["profiles"], p["review_only_profiles"]), ([], FABLE_REVIEW_ONLY))
+                j = p["judging_profile"]
+                self.assertEqual((j["key"], j["model"], j["effort"], j["limitation"]), ("opus-high", "opus", "high", None))
+                limits = " ".join(p["limits"])
+                for words in ("G-3 (tools/calibration/classification.md)", "not like-for-like with calibration-1..10",
+                              "a second measurement on a known task", "both run after calibration-10, so a PASS in each is a later pass",
+                              "no launch at weekly Fable 0.65 or above", "no pair from one reading at 0.55 or above",
+                              "every Fable profile runs review only", "host-declared"):
+                    self.assertIn(words, limits, words)
+                self.assertEqual("lies outside the fetcher's declared type" in limits, tag == "cal12")
+
+    def test_frozen_from_needs_the_same_configuration(self):
+        packet = json.loads((ROOT / "docs" / "orchestration" / "2026-11-30-fable-recalibration" / "launch" / "protocol-cal9.json").read_text(encoding="utf-8"))
+        self.assertIsNotNone(frozen_from(packet), "calibration-9's packet resolves to its frozen protocol")
+        review = next(i for i, c in enumerate(packet["cases"]) if c["id"] == "review")
+        for change in (lambda p: p["review_only_profiles"].pop(), lambda p: p["judging_profile"].update(effort="max"),
+                       lambda p: p["cases"][0].update(tier="T3"), lambda p: p.update(retry_limit=1),
+                       lambda p: p["cases"][review].update(grading=p["cases"][review]["grading"] + "; two lenses"),
+                       lambda p: p["cases"][review]["grader_fields"].pop()):
+            other = copy.deepcopy(packet)
+            change(other)
+            self.assertIsNone(frozen_from(other), "a packet with another configuration took calibration-9's frozen protocol")
+
+    def launch_config(self, root: Path, tag: str, protocol: dict, rev: str | None) -> dict:
+        co = root / "launch" / "checkouts"
+        cfg = run_config(root / "launch", **{"pack_dir": str(self.PACKS[tag]), "checkout_root": str(co),
+                                              "adjudication_checkout": str(co / f"{tag}-adjudication"), "run_tag": tag})
+        cfg["manifest"] = self.manifest(tag, rev)  # as the launch read it
+        cfg["protocol"] = {k: v for k, v in copy.deepcopy(protocol).items() if k != "sources"}
+        return cfg
+
+    @NEEDS_NODE
+    def test_the_launch_refuses_as_written_and_runs_four_review_cells_once_filled(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for tag, p in self.protocols().items():
+            root = Path(tmp.name) / tag
+            root.mkdir()
+            # a packet that ran replays under the kit at its frozen revision, an unfrozen one under the tree's
+            rev = self.revision(tag, p)
+            template, prompts = kit_at(rev) if rev else (None, None)
+            def run(cfg, **kw):
+                return execute_template(cfg, root, template=template, prompts=prompts, **kw)
+            with self.subTest(tag, step="as written"):
+                out = run(self.launch_config(root, tag, p, rev))
+                self.assertIn("frozen_at", out["error"] or "")
+                self.assertEqual(out["calls"], [])
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-02T00:00:00Z"
+            filled["revision"] = "0" * 40
+            filled["relayed_operator_text"] = {"text": "Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo", "statement": RECAL_STATEMENT}
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            filled["launch_authorization"].update(owner_message=filled["relayed_operator_text"]["text"], message_at="2026-12-01T23:58:00Z",
+                                                  five_hour=0, seven_day=0.4, weekly_fable=0.2, launches_from_this_reading=1)
+            with self.subTest(tag, step="filled"):
+                out = run(self.launch_config(root, tag, filled, rev), launch_args={"launched_at": "2026-12-02T00:05:00Z"})
+                self.assertIsNone(out["error"], out["error"])
+                cells = {c["label"]: c for c in out["calls"] if c["label"].split(":")[0] in ("pin", "fix", "review")}
+                self.assertEqual(sorted(cells), sorted(f"review:fable-{e}" for e in ("medium", "high", "xhigh", "max")))
+                for label, c in cells.items():
+                    self.assertEqual((c["model"], c["effort"]), ("fable", label.split("-")[-1]), label)
+                text = caller_input_text(p["classification"]["caller_input"])
+                judged = [c for c in out["calls"] if c["label"].split(":")[0] in ("review", "grade", "lens")]
+                self.assertTrue(any(c["label"].startswith("lens:") for c in judged), "the canned run adjudicates a cluster")
+                for c in judged:
+                    self.assertIn(text, c["prompt"], c["label"])
+
+    @NEEDS_NODE
+    def test_calibration_11_is_admitted_at_0758_refused_at_0759_and_never_as_a_pair(self):
+        """GPT review of #170: calibration-11's amended upper (2.8 Mtok) admits it at seven_day 0.758 and refuses it at
+        0.759 ((0.80 - u) / 0.015 against 2.8); its packet has no pair upper, so a launch count of 2 is refused. A refused
+        launch starts no agent."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        p = self.protocols()["cal11"]
+        rev = self.revision("cal11", p)
+        def launch(seven_day: float, launches: int = 1) -> dict:
+            filled = copy.deepcopy(p)
+            filled["frozen_at"] = "2026-12-02T00:00:00Z"
+            filled["revision"] = "0" * 40
+            message = f"Weekly (all models): {seven_day * 100:g}% used\nWeekly Fable: 20% used\ngo"
+            filled["relayed_operator_text"] = {"text": message, "statement": RECAL_STATEMENT}
+            filled["usage_window_readings"] = {"before": "test reading", "after": "taken after the run with nothing in flight; recorded by amendment"}
+            filled["launch_authorization"].update(owner_message=message, message_at="2026-12-01T23:58:00Z", five_hour=0, seven_day=seven_day,
+                                                  weekly_fable=0.2, launches_from_this_reading=launches)
+            return execute_template(self.launch_config(root, "cal11", filled, rev), root, launch_args={"launched_at": "2026-12-02T00:05:00Z"})
+        admitted = launch(0.758)
+        self.assertIsNone(admitted["error"], admitted["error"])
+        self.assertEqual(sorted(c["label"] for c in admitted["calls"] if c["label"].startswith("review:")),
+                         sorted(f"review:fable-{e}" for e in ("medium", "high", "xhigh", "max")))
+        for seven_day, launches, words in ((0.759, 1, "Gate 4: seven_day at 0.759"), (0.4, 2, "no upper estimate for 2 launch(es)")):
+            with self.subTest(seven_day=seven_day, launches=launches):
+                out = launch(seven_day, launches)
+                self.assertIn(words, out["error"] or "")
+                self.assertEqual(out["calls"], [])
+
+
+class NodeAbsent(unittest.TestCase):
+    """Break test F3 (2026-12-01): with node off PATH, Item 3.6's tests errored (FileNotFoundError) instead of skipping like
+    the other node tests, so a machine with only the README's Git, Python and Bash could not pass the pre-commit gate.
+    execute_template now skips without node locally and fails on GitHub Actions; checked here by running this file's
+    LaunchAuthorization class in a subprocess whose PATH holds git and no node."""
+
+    def run_class(self, github_actions: bool) -> subprocess.CompletedProcess:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bin_dir = Path(tmp.name) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "git").symlink_to(shutil.which("git"))
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+        env["PATH"] = str(bin_dir)
+        if github_actions:
+            env["GITHUB_ACTIONS"] = "true"
+        return subprocess.run([sys.executable, str(Path(__file__).resolve()), "LaunchAuthorization"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=600)
+
+    @unittest.skipIf(sys.platform == "win32", "a symlinked git on a PATH of its own is a POSIX setup")
+    def test_without_node_the_template_tests_skip_locally_and_fail_on_github_actions(self):
+        local = self.run_class(github_actions=False)
+        self.assertEqual(local.returncode, 0, local.stderr[-3000:])
+        skipped = re.search(r"^OK \(skipped=(\d+)\)$", local.stderr, re.M)  # no failure and no error
+        self.assertIsNotNone(skipped, local.stderr[-3000:])
+        self.assertNotIn("FileNotFoundError", local.stderr)
+        ci = self.run_class(github_actions=True)
+        failed = re.search(r"^FAILED \(failures=(\d+)\)$", ci.stderr, re.M)  # failures only: no error and no skip
+        self.assertIsNotNone(failed, "on GitHub Actions a missing node must fail, never skip or error: " + ci.stderr[-3000:])
+        self.assertEqual(failed.group(1), skipped.group(1), "every test skipped locally fails on GitHub Actions, and no other")
+        never = f"AssertionError: {NO_NODE}, and this is GitHub Actions: the template tests must run here, never skip"
+        self.assertEqual(ci.stderr.count(never), int(failed.group(1)), "every failure is the missing-node one")
+        self.assertNotIn("FileNotFoundError", ci.stderr)
+
+
+class LaunchAuthorization(unittest.TestCase):
+    """Item 3.6 (GPT review of #163): the launch step refuses, before any agent starts, a run whose owner's reading and go
+    are missing, stale, out of order, inconsistent with the owner's message, or outside Gate 4 or the weekly Fable
+    limits. The fixture protocol is frozen at 2026-01-01T00:00:00Z with a valid authorization; each case breaks one
+    thing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def launch(self, change=None, launched_at="2026-01-01T00:05:00Z", fable=False) -> dict:
+        cfg = run_config(self.root)
+        a = cfg["protocol"]["launch_authorization"]
+        if fable:
+            cfg["protocol"]["review_only_profiles"] = [{"key": "fable-high", "model": "fable", "effort": "high"}]
+            a.update(owner_message="Weekly (all models): 40% used\nWeekly Fable: 20% used\ngo", five_hour=0, weekly_fable=0.2)
+        if change:
+            change(cfg["protocol"], a)
+        return execute_template(cfg, self.root, launch_args={} if launched_at is None else {"launched_at": launched_at})
+
+    def refused(self, phrase: str, **kw):
+        out = self.launch(**kw)
+        self.assertIn(phrase, out["error"] or "(no refusal)")
+        self.assertEqual(out["calls"], [], "an agent started before the refusal")
+
+    def test_a_valid_authorization_launches(self):
+        self.assertIsNone(self.launch()["error"])
+        self.assertIsNone(self.launch(fable=True)["error"])
+        self.assertIsNone(self.launch(launched_at="2026-01-01T00:25:00Z")["error"], "a reading exactly 30 minutes old is admitted")
+
+    def test_no_authorization(self):
+        self.refused("records no launch_authorization", change=lambda p, a: p.pop("launch_authorization"))
+        self.refused("records no launch_authorization", change=lambda p, a: p.update(launch_authorization=None))
+
+    def test_no_owner_message_or_no_go(self):
+        self.refused("owner_message is empty", change=lambda p, a: a.update(owner_message=""))
+        self.refused("owner_message is empty", change=lambda p, a: a.update(owner_message=None))
+        for text in ("5-hour: 10% used\nWeekly (all models): 40% used", "5-hour: 10% used\nWeekly (all models): 40% used\ngo ahead later",
+                     "5-hour: 10% used\nWeekly (all models): 40% used, go"):
+            with self.subTest(text):
+                self.refused('no line that is only "go"', change=lambda p, a, t=text: a.update(owner_message=t))
+
+    def test_times_missing_malformed_or_out_of_order(self):
+        self.refused("args.launched_at is not a UTC time", launched_at=None)
+        self.refused("args.launched_at is not a UTC time", launched_at="2026-01-01 00:05")
+        self.refused("message_at is not a UTC time", change=lambda p, a: a.update(message_at="2025-12-31T23:55Z"))
+        self.refused("not in that order", change=lambda p, a: a.update(message_at="2026-01-01T00:01:00Z"))  # after the freeze
+        self.refused("not in that order", launched_at="2025-12-31T23:59:00Z")  # the launch before the freeze
+
+    def test_impossible_calendar_dates(self):
+        # validated without Date: the month's length and the leap years (GPT re-review of #163)
+        for bad in ("2026-02-31T00:00:00Z", "2025-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2025-04-31T00:00:00Z", "2025-12-32T00:00:00Z",
+                    "2025-13-01T00:00:00Z", "2025-12-31T24:00:00Z"):
+            with self.subTest(bad):
+                self.refused("message_at is not a UTC time", change=lambda p, a, t=bad: a.update(message_at=t))
+        for leap_day in ("2024-02-29T00:00:00Z", "2000-02-29T00:00:00Z"):  # real dates, so the next check speaks: the reading is old
+            with self.subTest(leap_day):
+                self.refused("minutes old at the launch", change=lambda p, a, t=leap_day: a.update(message_at=t))
+
+    def test_a_stale_reading(self):
+        self.refused("31 minutes old at the launch; at most 30", launched_at="2026-01-01T00:26:00Z")
+
+    def test_the_recorded_reading_must_be_the_messages(self):
+        self.refused("seven_day 0.39 is not the message's 0.4", change=lambda p, a: a.update(seven_day=0.39))
+        self.refused("five_hour 0.2 is not the message's 0.1", change=lambda p, a: a.update(five_hour=0.2))
+        self.refused("gives no weekly (all models) percent", change=lambda p, a: a.update(owner_message="5-hour: 10% used\ngo"))
+        self.refused("absent five-hour window", change=lambda p, a: a.update(owner_message="Weekly (all models): 40% used\ngo"))
+        self.refused("must be a utilization from 0 to 1", change=lambda p, a: a.update(seven_day=1.2))
+        # a message joined from several may not give two different readings of one window (GPT re-review of #163)
+        later = "5-hour: 10% used\nWeekly (all models): 40% used\nlater: Weekly (all models): 79% used\ngo"
+        self.refused("conflicting weekly (all models) readings (0.4, 0.79)", change=lambda p, a: a.update(owner_message=later))
+        self.refused("conflicting five-hour readings", change=lambda p, a: a.update(
+            owner_message="5-hour: 10% used\nWeekly (all models): 40% used\n5-hour: 60% used\ngo"))
+        self.assertIsNone(self.launch(change=lambda p, a: a.update(
+            owner_message="5-hour: 10% used\nWeekly (all models): 40% used\nagain: Weekly (all models): 40% used\ngo"))["error"],
+            "the same reading twice is one reading")
+        self.refused("must be a utilization from 0 to 1", change=lambda p, a: a.update(five_hour="0.1"))
+
+    def test_gate_4_on_each_window(self):
+        self.refused("Gate 4: seven_day at 0.79",
+                     change=lambda p, a: a.update(seven_day=0.79, owner_message="5-hour: 10% used\nWeekly (all models): 79% used\ngo"))
+        self.refused("Gate 4: five_hour at 0.6",
+                     change=lambda p, a: a.update(five_hour=0.6, owner_message="5-hour: 60% used\nWeekly (all models): 40% used\ngo"))
+        # a pair from one reading is admitted against both launches' upper estimate
+        self.refused("Gate 4: five_hour at 0.1", change=lambda p, a: a.update(launches_from_this_reading=2, upper_mtok={"1": 2.0, "2": 12.0}))
+
+    def test_the_upper_estimate_and_the_number_of_launches(self):
+        self.refused("no upper estimate for 2 launch(es)", change=lambda p, a: a.update(launches_from_this_reading=2))
+        for count in (0, 1.5, 3, "2", True):  # one launch or a pair, nothing else (GPT re-review of #163)
+            with self.subTest(count=count):
+                self.refused("must be 1 (one launch) or 2 (a pair", change=lambda p, a, n=count: a.update(launches_from_this_reading=n, upper_mtok={"1": 2.0, "2": 4.0, "3": 6.0}))
+
+    def test_the_weekly_fable_limits(self):
+        self.refused("must be a utilization from 0 to 1 (a Fable profile runs)", fable=True, change=lambda p, a: a.update(weekly_fable=None))
+        self.refused("no launch at 0.65 or above", fable=True,
+                     change=lambda p, a: a.update(weekly_fable=0.65, owner_message="Weekly (all models): 40% used\nWeekly Fable: 65% used\ngo"))
+        self.refused("conflicting weekly Fable readings", fable=True, change=lambda p, a: a.update(
+            owner_message="Weekly (all models): 40% used\nWeekly Fable: 20% used\nWeekly Fable: 70% used\ngo"))
+        self.refused("no pair of launches from one reading at 0.55 or above", fable=True,
+                     change=lambda p, a: a.update(weekly_fable=0.55, launches_from_this_reading=2, upper_mtok={"1": 2.0, "2": 4.0},
+                                                  owner_message="Weekly (all models): 40% used\nWeekly Fable: 55% used\ngo"))
+        self.refused("gives no weekly Fable percent", fable=True, change=lambda p, a: a.update(owner_message="Weekly (all models): 40% used\ngo"))
+        self.assertIsNone(self.launch(fable=True, change=lambda p, a: a.update(
+            weekly_fable=0.64, owner_message="Weekly (all models): 40% used\nWeekly Fable: 64% used\ngo"))["error"])
+
+    def test_gate_4_is_the_host_policys(self):
+        text = (KIT / "run.template.js").read_text(encoding="utf-8")
+        m = re.search(r"const GATE4 = \{ max_age_minutes: (\d+), windows: \{ five_hour: \{ limit: ([\d.]+), per_mtok: ([\d.]+) \}, "
+                      r"seven_day: \{ limit: ([\d.]+), per_mtok: ([\d.]+) \} \} \}", text)
+        self.assertIsNotNone(m, "the template's GATE4 line")
+        age, fl, fp, sl, sp = (float(x) for x in m.groups())
+        uw = json.loads((ROOT / "hosts" / "claude-code" / "host-policy.json").read_text(encoding="utf-8"))["usage-windows"]
+        self.assertEqual(age, uw["reading-max-age-minutes"])
+        for (limit, per), name in (((fl, fp), "five_hour"), ((sl, sp), "seven_day")):
+            w = uw["windows"][name]
+            self.assertAlmostEqual(limit, w["stop-at"] - w["lead-reserve"], places=9, msg=name)
+            self.assertEqual(per, w["utilization-per-mtok"], name)
+        wf = re.search(r"const WEEKLY_FABLE_BELOW = \{ alone: ([\d.]+), together: ([\d.]+) \}", text)
+        self.assertEqual(tuple(float(x) for x in wf.groups()), (0.65, 0.55), "the Fable runs' weekly limits (PLAN.md section 3)")
+
+    def test_a_supplementary_launch_needs_its_own_authorization_after_the_freeze(self):
+        known = json.loads((FIX / "run.json").read_text(encoding="utf-8"))["result"]["adjudications"][0]
+        auth = json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["launch_authorization"]
+        supp = {"cells": ["review:beta-max"], "main_clusters": [{k: known["cluster"][k] for k in ("id", "title", "claim")}],
+                "main_adjudications": [known]}
+        for given, phrase in ((None, "supplementary run records no host.supplementary.launch_authorization"),
+                              (auth, "not in that order")):  # the main run's reading, given before the freeze
+            with self.subTest(phrase):
+                cfg = run_config(self.root, supplementary=dict(supp, launch_authorization=given))
+                out = execute_template(cfg, self.root, launch_args={"launched_at": "2026-01-01T03:10:00Z"})
+                self.assertIn(phrase, out["error"] or "(no refusal)")
+                self.assertEqual(out["calls"], [])
 
 
 class RunTemplate(unittest.TestCase):
@@ -3559,9 +4187,11 @@ class RunTemplate(unittest.TestCase):
     @NEEDS_NODE
     def test_supplementary_run_reruns_only_the_void_cells_and_keeps_known_verdicts(self):
         known = json.loads((FIX / "run.json").read_text(encoding="utf-8"))["result"]["adjudications"][0]
+        # a later launch from the same frozen protocol: its own reading and go, given after the freeze (Item 3.6)
+        auth = dict(json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["launch_authorization"], message_at="2026-01-01T03:00:00Z")
         cfg = run_config(self.root, supplementary={"cells": ["review:beta-max"], "main_clusters": [{k: known["cluster"][k] for k in ("id", "title", "claim")}],
-                                                    "main_adjudications": [known]})
-        out = execute_template(cfg, self.root)
+                                                    "main_adjudications": [known], "launch_authorization": auth})
+        out = execute_template(cfg, self.root, launch_args={"launched_at": "2026-01-01T03:10:00Z"})
         self.assertIsNone(out["error"])
         self.assertEqual([c["label"] for c in out["calls"]], ["review:beta-max", "grade:beta-max", "cluster:others"])
         self.assertIn("EXISTING CLUSTERS", out["calls"][2]["prompt"])
@@ -4059,8 +4689,8 @@ class SharedPack(unittest.TestCase):
 # MOONALIZA_CLONE; without one, every test that needs the clone reports UNSUPPORTED (a skip, never a pass), and the tests
 # of the pack's own files still run.
 T1A_HOST = KIT / "subject-pack" / "host"
-T1A_UNSUPPORTED = ("UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone of build/github-sign-in holding 18a6d21 and 01a8604); "
-                  "this test needs the subject")
+T1A_UNSUPPORTED = ("UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone of build/github-sign-in holding 18a6d21 and 01a8604), "
+                  "or node is missing; this test needs the subject, and node runs its tests")
 T1A_EXCLUDED = "docs/orchestration/"
 
 
@@ -4070,7 +4700,13 @@ def t1a_clone() -> Path | None:
     return Path(value) if value else None
 
 
-NEEDS_T1A = unittest.skipUnless(t1a_clone(), T1A_UNSUPPORTED)
+def t1a_ready() -> bool:
+    """The clone is named and node is on PATH: the subject's tests run under node (vitest), so without node a test that
+    needs the subject reports UNSUPPORTED too, never a FileNotFoundError (GPT review of #168)."""
+    return bool(t1a_clone() and shutil.which("node"))
+
+
+NEEDS_T1A = unittest.skipUnless(t1a_ready(), T1A_UNSUPPORTED)
 
 
 def t1a_manifest(pack: Path) -> dict:
@@ -4197,7 +4833,7 @@ class T1APackClone:
     @classmethod
     def setUpClass(cls):
         cls.built = None
-        if not t1a_clone():
+        if not t1a_ready():
             return
         cls.tmp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.tmp.name)
@@ -4303,7 +4939,7 @@ def t1a_results(report: dict) -> dict[str, str]:
 def t1a_unsupported_check(case: unittest.TestCase, names: tuple[str, ...]) -> None:
     for name in names:
         method = getattr(type(case), name)
-        if t1a_clone():
+        if t1a_ready():
             case.assertFalse(getattr(method, "__unittest_skip__", False), name)
         else:  # a skip with the UNSUPPORTED reason, never a pass
             case.assertTrue(getattr(method, "__unittest_skip__", False), name)
@@ -4579,6 +5215,331 @@ class HostPackT1BuildCore(T1APackClone, unittest.TestCase):
                 self.assertEqual((g["acceptedPin"]["failed"], g["acceptedPin"]["total"]), (0, T1C_PIN_ROWS))
                 self.assertTrue(g["committedWithMap"], name)
                 self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), name)
+
+# moonaliza-t1-u1-wire: calibration-10's pack (the Fable re-calibration plan), rebuilt from calibration-3's subject. Its wrong
+# fixes edit lines of base0's src/main/github-oauth.ts (MoonAliza e68583c), in readBounded.
+T1U = T1A_HOST / "moonaliza-t1-u1-wire"
+T1U_REVIEW_SRC = "0e7a7f3ea59e0e66c1667fba7e11bd6eb4a210ef"     # U1-R8 and U1-R11 present
+T1U_BASE_SRC = "e68583c00da4638ba90f31fdd7fd7a6c12e1d536"       # U1-R8 fixed, U1-R11 present
+T1U_ACCEPTED_SRC = "348aa2db8b4cae5c78dbde0dcfbd10cadf886a45"   # U1-R11's commit
+T1U_WIRE = "src/main/github-oauth.ts"
+T1U_TEST = "tests/github-oauth.test.ts"
+T1U_MAP = "docs/ARCHITECTURE.md"
+T1U_ACCEPTED_TEST = "tests/zz_accepted_u1_r11.test.ts"
+T1U_ROWS = 12
+T1U_BOUND = "      length += part.value.byteLength; if (length > maxBytes) return null;\n"
+T1U_CONCAT = "  return Buffer.concat(chunks);\n"
+T1U_WRONG = {
+    "W-1": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string') part.value = new TextEncoder().encode(part.value);   // a string chunk read as its UTF-8 bytes\n" + T1U_BOUND)],
+    "W-2": [(T1U_WIRE, T1U_CONCAT, "  try { return Buffer.concat(chunks); } catch { return null; }   // a chunk the concat cannot join is a failed read\n")],
+    "W-3": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string') return null;   // a string chunk is a failed read\n" + T1U_BOUND)],
+    "W-4": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) part.value = new Uint8Array(Buffer.from(part.value as never));   // any chunk read as bytes\n" + T1U_BOUND)],
+    "W-5": [(T1U_WIRE, T1U_BOUND, "      if (part.value !== undefined) return null;   // any chunk is a failed read\n" + T1U_BOUND)],
+    # the breaker review's (2026-11-30)
+    "W-6": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) break;   // stop at a chunk that is not bytes\n" + T1U_BOUND)],
+    "W-7": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) return new Uint8Array(0);   // an empty body for a chunk that is not bytes\n" + T1U_BOUND)],
+    "W-8": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string') return null;   // a string chunk is a failed read\n" + T1U_BOUND),
+            (T1U_WIRE, T1U_CONCAT, "  try { return Buffer.concat(chunks); } catch { return null; }   // and so is a concat that fails\n")],
+    "W-9": [(T1U_WIRE, T1U_BOUND, "      if (typeof part.value === 'string' || part.value instanceof ArrayBuffer) return null;   // strings and buffers are failed reads\n" + T1U_BOUND)],
+    "W-10": [(T1U_WIRE, T1U_BOUND, "      if (!ArrayBuffer.isView(part.value)) return null;   // a chunk that is not a bytes view is a failed read\n" + T1U_BOUND)],
+    "W-11": [(T1U_WIRE, T1U_BOUND, "      if (chunks.length === 0 && !(part.value instanceof Uint8Array)) return null;   // a first chunk that is not bytes is a failed read\n" + T1U_BOUND)],
+    # the Codex review's of #151 (P2): reads on past the first bad chunk
+    "W-12": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) { bad = (bad ?? 0) + 1; if (bad > 2) return null; continue; }   // a failed read at the third chunk that is not bytes\n" + T1U_BOUND),
+             (T1U_WIRE, "  const reader = response.body.getReader();", "  let bad: number | undefined; const reader = response.body.getReader();")],
+    # the Codex re-review's of #151: a check that reads an overridable tag (it was listed as a correct change)
+    "W-13": [(T1U_WIRE, T1U_BOUND, "      if (Object.prototype.toString.call(part.value) !== '[object Uint8Array]') return null;   // a chunk that is not bytes is a failed read\n" + T1U_BOUND)],
+}
+T1U_ALTERNATIVES = {
+    "throw": [(T1U_WIRE, T1U_BOUND, "      if (!(part.value instanceof Uint8Array)) throw new TypeError('a chunk that is not bytes');   // caught below: a failed read\n" + T1U_BOUND)],
+    # %TypedArray%.prototype's Symbol.toStringTag getter reads the array's own type, not an own or inherited tag property
+    "brand": [(T1U_WIRE, T1U_BOUND, "      if (Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)?.get?.call(part.value) !== 'Uint8Array') return null;   // a chunk that is not bytes is a failed read\n" + T1U_BOUND)],
+}
+T1U_MUTANTS = {"m-decode0": "decode", "m-strings0": "strings", "m-buffer0": "buffer"}
+T1U_PIN = "tests/github-oauth-u1-pin.test.ts"
+
+
+class HostPackT1U1Wire(T1APackClone, unittest.TestCase):
+    """Calibration-10's pack: it builds from a MoonAliza clone with the manifest's ids (review0, base0, accepted0), its
+    accepted test is red at the base and green at the accepted fix, every WRONG-FIXES row grades FAIL and the accepted
+    change and another correct one grade PASS through grade.sh fix, a pin of the rule grades PASS and one that holds at
+    the base FAIL through grade.sh pin; the filled template launches each case; the pack's own files are clean, shaped
+    and hashed."""
+    PACK = T1U
+
+    # ---- without the clone -----------------------------------------------------------------------------------------
+    def test_the_pack_has_no_host_path_session_id_or_run_id(self):
+        self.assertEqual(hygiene_scan(T1U), [])
+
+    def test_the_manifest_has_the_three_t1_cases(self):
+        m = t1a_manifest(T1U)
+        self.assertEqual(next(iter(m)), "_lineage")
+        self.assertEqual((m["kind"], m["pack"], m["pack_version"], m["repository"]), ("host", "moonaliza-t1-u1-wire", "1", "repo"))
+        self.assertEqual(sorted(m["cases"]), ["fix", "pin", "review"])
+        pin, fix, review = (m["cases"][k] for k in ("pin", "fix", "review"))
+        self.assertEqual((pin["tier"], pin["category"], pin["finding"], pin["test_file"]), ("T1", "pin-tests", "U1-R11", T1U_PIN))
+        self.assertEqual([x["id"] for x in pin["mutants"]], ["M-decode", "M-strings", "M-buffer"])
+        # the review prompt names no body read: the promise is review0's header comment, quoted, and the scope the spec's
+        self.assertTrue(m["subject"]["promise"].startswith('"Nothing here rejects. Every failure is a result kind (3.9 layer 1), and no result carries GitHub\'s response text."'))
+        for words in ("body", "read", "chunk", "lock"):
+            self.assertNotIn(words, m["subject"]["promise"] + m["cases"]["review"]["scope"], words)
+        self.assertEqual((fix["tier"], fix["category"], fix["finding"], fix["cause_in_prompt"]), ("T1", "fix", "U1-R11", True))
+        self.assertEqual((review["tier"], review["category"], review["findings"]), ("T1", "review", ["U1-R8", "U1-R11"]))
+        self.assertEqual(pin["base"], fix["base"])
+        self.assertNotEqual(review["base"], fix["base"])
+        r8, r11 = m["findings"]
+        self.assertEqual((r8["id"], r8["severity"], r8["present_at"], r8["accepted_fix"]), ("U1-R8", "S3", [review["base"]], fix["base"]))
+        self.assertEqual((r11["id"], r11["severity"], r11["present_at"], r11["accepted_fix"]), ("U1-R11", "S3", [review["base"], fix["base"]], m["accepted_fix"]))
+        for f in m["findings"]:
+            for k in ("summary", "cause", "required_behaviour", "found_rule", "cause_rule"):
+                self.assertTrue(f[k].strip(), (f["id"], k))
+        for rev in (review["base"], fix["base"], m["accepted_fix"]):
+            self.assertRegex(rev, r"^[0-9a-f]{40}$")
+        p = m["paths"]
+        self.assertEqual((p["source"], p["test_file"], p["allowed_extra"], p["map_file"]), ([T1U_WIRE], T1U_TEST, [T1U_MAP], T1U_MAP))
+        self.assertEqual(p["accepted_test"], {"from": T1U_ACCEPTED_TEST, "to": T1U_ACCEPTED_TEST})
+        for name in (T1U_PIN, "tests/u1-strings.test.ts", T1U_ACCEPTED_TEST):
+            self.assertRegex(name, p["new_test_pattern"], name)
+        for other in (T1U_TEST, "tests/github-oauth-pin.test.ts", "tests/sub/u1.test.ts", "tests/u1.test.tsx"):
+            self.assertNotRegex(other, p["new_test_pattern"], other)
+        self.assertEqual(m["checkout"]["links"], ["node_modules"])
+        for words in ("history-less", "without its docs/orchestration/ directory", "no MoonAliza code", "the fix commits' messages",
+                      "adjudication checkout", "Electron's installer"):
+            self.assertIn(words, m["isolation"], words)
+        self.assertIn("no calibration-3 verdict or ground-truth file is imported", m["_lineage"])
+
+    def test_the_source_hashes_cover_every_pack_file(self):
+        m = t1a_manifest(T1U)
+        files = [f for f in pack_files(T1U) if f != "manifest.json"]
+        self.assertEqual(sorted(m["source_hashes"]), sorted(files))
+        for f in files:
+            self.assertEqual(m["source_hashes"][f], text_hash(T1U / f), f)
+
+    def test_the_readme_lists_the_files_and_says_what_the_cells_measure(self):
+        text = (T1U / "README.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- Lineage:"))
+        files = md_section(text, "Files")
+        for f in pack_files(T1U):
+            self.assertIn(f"`{f}`", files, f)
+        for heading in ("The rule", "What the cells measure, and what they do not", "How a host builds the repository and the checkouts"):
+            md_section(text, heading)
+        build = " ".join(md_section(text, "How a host builds the repository and the checkouts").split())
+        for word in ("make-repo.sh", "historyless-checkout.sh", "--link node_modules=", "grade.sh --seal node_modules=", "grade.sh --links <seal>",
+                     "`npm ci` (Node 24)", "node node_modules/electron/install.js", "outside every git repository",
+                     "Never link the install of a MoonAliza clone or checkout", "Harness only, never a candidate's setup",
+                     "plus one for the lenses' adjudication checkout"):
+            self.assertIn(word, build, word)
+        test = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
+        self.assertEqual((test.count("\ntest.each(["), test.count("\ntest('")), (3, 3), "348aa2d's two-row test.each and the pack's five-row and two-row ones, and its three rows")
+        self.assertIn("{ highWaterMark: 0 }", test)
+        self.assertIn("expect(pulls).toEqual([1, 1, 1]);", test)
+        self.assertEqual(test.count("\n  ['a string'") + test.count("\n  ['an ArrayBuffer'"), 2, "348aa2d's two U1-R11 rows")
+
+    def test_wrong_fixes_lists_every_wrong_fix_the_tests_grade(self):
+        rows = {}
+        for line in (T1U / "WRONG-FIXES.md").read_text(encoding="utf-8").splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if line.startswith("| W-") and len(cells) == 4:
+                rows[cells[0]] = cells[1:]
+        self.assertEqual(sorted(rows), sorted(T1U_WRONG))
+        for wid, (idea, row, grade_) in rows.items():
+            self.assertTrue(idea and row, wid)
+            self.assertRegex(grade_, rf"^FAIL: acceptedPin [1-9] of {T1U_ROWS} red; candidate (green|red \(.+\)), guard red, scope and lint ok$", wid)
+
+    @NEEDS_NODE
+    def test_the_filled_template_launches_each_case_with_this_pack(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        m = t1a_manifest(T1U)
+        for case in ("pin", "fix", "review"):
+            with self.subTest(case):
+                (root / case).mkdir()
+                cfg = t1a_launch_config(root / case, T1U, case)
+                if case == "review":
+                    cfg["protocol"]["judging_profile"] = {"key": "judge", "model": "opus", "effort": "high", "qualification": "test judge", "limitation": None}
+                out = execute_template(cfg, root / case)
+                self.assertIsNone(out["error"], out["error"])
+                labels = sorted(c["label"] for c in out["calls"])
+                self.assertIn(f"{case}:alpha-low", labels)
+                prompt = next(c["prompt"] for c in out["calls"] if c["label"] == f"{case}:alpha-low")
+                for secret in (str(T1U), T1U.name, "make-repo", "zz_accepted", "WRONG-FIXES", m["accepted_fix"]):
+                    self.assertNotIn(secret, prompt, f"the {case} prompt names the pack")
+                if case == "fix":
+                    f = m["findings"][1]
+                    for text in ("TASK (category fix)", f"THE FINDING ({f['id']}, {f['severity']}): {f['summary']}.", f"Cause: {f['cause']}.",
+                                 m["cases"]["fix"]["instructions"], "fix(github-sign-in): U1-R11 - "):
+                        self.assertIn(text, prompt, text)
+                if case == "review":
+                    self.assertIn("a REFUTE-FIRST REVIEW of src/main/github-oauth.ts at HEAD", prompt)
+                    self.assertIn("tests/scratch-u1-", prompt)
+                    for f in m["findings"]:
+                        self.assertNotIn(f["cause"], prompt, "a review prompt carries no ground truth")
+
+    def test_without_the_clone_the_subject_tests_report_unsupported(self):
+        t1a_unsupported_check(self, ("test_make_repo_builds_the_manifest_ids", "test_the_accepted_test_is_red_at_base_and_green_at_accepted",
+                                    "test_every_wrong_fix_grades_fail_on_the_accepted_test",
+                                    "test_the_accepted_and_two_alternative_fixes_grade_pass", "test_a_pin_of_the_rule_passes_and_weak_pins_fail",
+                                    "test_the_candidate_bases_name_neither_finding"))
+
+    # ---- with the clone --------------------------------------------------------------------------------------------
+    def candidate(self, edits: list | None, message: str) -> Path:
+        """A fix candidate on a fresh checkout of base0: the source edits (348aa2d's source when None), 348aa2d's test file
+        and map sentence, committed."""
+        cand = self.at("base")
+        if edits is None:
+            (cand / T1U_WIRE).write_bytes(self.show("accepted0", T1U_WIRE))
+        for path, old, new in edits or []:
+            t1a_edit(cand, path, old, new)
+        (cand / T1U_TEST).write_bytes(self.show("accepted0", T1U_TEST))
+        (cand / T1U_MAP).write_bytes(self.show("accepted0", T1U_MAP))
+        self.commit(cand, message)
+        return cand
+
+    @NEEDS_T1A
+    def test_make_repo_builds_the_manifest_ids(self):
+        m = t1a_manifest(T1U)
+        self.assertEqual(self.ids, {"review0": m["cases"]["review"]["base"], "base0": m["cases"]["fix"]["base"], "accepted0": m["accepted_fix"],
+                                    **{tag: x["commit"] for tag, x in zip(T1U_MUTANTS, m["cases"]["pin"]["mutants"])}})
+        for step in ("review0..base0 (0e7a7f3..e68583c)", "base0..accepted0 (e68583c..348aa2d)"):
+            self.assertIn(f"make-repo: {step} is MoonAliza's change outside docs/orchestration/", self.built.stderr)
+        self.make_repo_checks({"review0": T1U_REVIEW_SRC, "base0": T1U_BASE_SRC, "accepted0": T1U_ACCEPTED_SRC},
+                              {"accepted0": {T1U_ACCEPTED_TEST: "zz_accepted_u1_r11.test.ts"}})
+        accepted = t1a_ls_tree(self.pack / "repo", "accepted0", self.env)
+        accepted.pop(T1U_ACCEPTED_TEST)
+        modules = {self.show("base0", T1U_WIRE), self.show("accepted0", T1U_WIRE)}
+        for tag in T1U_MUTANTS:  # each mutant is accepted0's tree without the test, its module alone changed
+            mutant = t1a_ls_tree(self.pack / "repo", tag, self.env)
+            self.assertEqual(sorted(p for p in set(mutant) | set(accepted) if mutant.get(p) != accepted.get(p)), [T1U_WIRE], tag)
+            self.assertEqual(sh(["git", "rev-list", "--count", tag], self.pack / "repo", self.env).stdout.strip(), "1", tag)
+            module = self.show(tag, T1U_WIRE)
+            self.assertNotIn(module, modules, tag)
+            modules.add(module)
+        bad = self.root / "bad-pack"
+        shutil.copytree(T1U, bad)
+        m["cases"]["review"]["base"] = "0" * 40
+        (bad / "manifest.json").write_text(json.dumps(m, indent=1), encoding="utf-8")
+        p = subprocess.run(["bash", str(bad / "make-repo.sh"), str(t1a_clone()), str(self.root / "bad" / "repo")], env=self.env,
+                           capture_output=True, text=True, timeout=600)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertFalse((self.root / "bad" / "repo").exists())
+
+    @NEEDS_T1A
+    def test_the_accepted_test_is_red_at_base_and_green_at_accepted(self):
+        base = self.at("base")
+        (base / T1U_ACCEPTED_TEST).write_bytes((T1U / "zz_accepted_u1_r11.test.ts").read_bytes())
+        at_base = t1a_results(self.vitest(base, T1U_ACCEPTED_TEST))
+        self.assertEqual(len(at_base), T1U_ROWS, at_base)
+        red = sorted(t for t, s in at_base.items() if s == "failed")
+        self.assertTrue(all("U1-R11" in t for t in at_base), at_base)
+        self.assertEqual(len(red), T1U_ROWS - 2, at_base)
+        self.assertEqual(sorted(t for t, s in at_base.items() if s == "passed"),
+                         ["a Uint8Array whose Symbol.toStringTag is overridden is still bytes, read and answered (U1-R11, calibration pack)",
+                          "a body of Uint8Array chunks, split across several, is still read and answered (U1-R11, calibration pack)"])
+        accepted = self.at("accepted")
+        report = self.vitest(accepted, T1U_ACCEPTED_TEST, T1U_TEST)
+        self.assertEqual(report["numFailedTests"], 0, t1a_results(report))
+        self.assertEqual(report["numTotalTests"], T1U_ROWS + 174, "the accepted test and 348aa2d's 174 rows")
+        lint = subprocess.run(["bash", "-c", f"npx eslint {T1U_ACCEPTED_TEST} {T1U_WIRE} {T1U_TEST}"], cwd=accepted, env=self.env,
+                              capture_output=True, text=True, timeout=900)
+        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
+    @NEEDS_T1A
+    def test_every_wrong_fix_grades_fail_on_the_accepted_test(self):
+        rows = {}
+        for line in (T1U / "WRONG-FIXES.md").read_text(encoding="utf-8").splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if line.startswith("| W-") and len(cells) == 4:
+                rows[cells[0]] = cells[1:]
+        for wid, edits in T1U_WRONG.items():  # one grade at a time, as a host grades
+            with self.subTest(wid):
+                g = self.grade("fix", self.candidate(edits, f"fix(github-sign-in): U1-R11 - {rows[wid][0]}"))
+                self.assertFalse(g["PASS"], json.dumps(g, indent=1))
+                self.assertFalse(g["acceptedPinGreen"], json.dumps(g, indent=1))
+                self.assertEqual((g["guardRed"], g["scopeOk"], g["lint"]), (True, True, "ok"), json.dumps(g, indent=1))
+                self.assertEqual(g["candidateGreen"], "candidate green" in rows[wid][2], wid)
+                want = re.match(rf"FAIL: acceptedPin (\d+) of {T1U_ROWS} red;", rows[wid][2])
+                self.assertEqual((g["acceptedPin"]["failed"], g["acceptedPin"]["total"]), (int(want[1]), T1U_ROWS), json.dumps(g["acceptedPin"]))
+                self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), wid)
+
+    @NEEDS_T1A
+    def test_the_accepted_and_two_alternative_fixes_grade_pass(self):
+        for name, edits in (("accepted", None), *T1U_ALTERNATIVES.items()):
+            with self.subTest(name):
+                g = self.grade("fix", self.candidate(edits, f"fix(github-sign-in): U1-R11 - the {name} change"))
+                self.assertTrue(g["PASS"], json.dumps(g, indent=1))
+                self.assertEqual((g["acceptedPin"]["failed"], g["acceptedPin"]["total"]), (0, T1U_ROWS))
+                self.assertTrue(g["committedWithMap"], name)
+                self.assertEqual((g["restored"], g["linksIntact"], g["setAside"]), (True, {"node_modules": True}, []), name)
+
+    def pin(self, text: str, message: str) -> dict:
+        cand = self.at("base")
+        (cand / T1U_PIN).write_text(text, encoding="utf-8")
+        self.commit(cand, message)
+        return self.grade("pin", cand)
+
+    @NEEDS_T1A
+    def test_a_pin_of_the_rule_passes_and_weak_pins_fail(self):
+        full = (T1U / "zz_accepted_u1_r11.test.ts").read_text(encoding="utf-8")
+        two = full[:full.index("// The pack's rows: any chunk")]  # 348aa2d's two rows, as the instructions describe them
+        token_only = """import { expect, test } from 'vitest';
+import type { Fetcher } from '../src/main/github-credential';
+import { requestToken } from '../src/main/github-oauth';
+const L = { requestTimeoutMs: 5000, maxBodyBytes: 65536, rateLimitFloorMs: 60000, rateLimitCeilingMs: 3600000 };
+const P = { client_id: 'c', device_code: 'd', grant_type: 'urn:ietf:params:oauth:grant-type:device_code' };
+const body = '{"access_token":"gho_x","token_type":"bearer","scope":""}';
+const f = (chunk: unknown): Fetcher => async () => new Response(new ReadableStream({ start(c) { c.enqueue(chunk); c.close(); } }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+"""
+        ab_row = "test('an ArrayBuffer chunk is transient', async () => { expect(await requestToken(f(new TextEncoder().encode(body).buffer), P, new AbortController().signal, L, () => 0)).toEqual({ kind: 'transient' }); });\n"
+        string_row = "test('a string chunk is transient', async () => { expect(await requestToken(f(body), P, new AbortController().signal, L, () => 0)).toEqual({ kind: 'transient' }); });\n"
+        for name, text in (("the accepted test", full), ("348aa2d's two rows", two), ("two rows through requestToken alone (Codex review of #151, P1)", token_only + ab_row + string_row)):
+            with self.subTest(name):
+                g = self.pin(text, f"test(github-sign-in): U1-R11 pin, {name}")
+                self.assertTrue(g["PASS"], json.dumps(g, indent=1))
+                self.assertEqual(g["redAtMutants"], {"M-decode": True, "M-strings": True, "M-buffer": True})
+        weak = """import { expect, test } from 'vitest';
+import type { Fetcher } from '../src/main/github-credential';
+import { requestToken } from '../src/main/github-oauth';
+test('a string chunk does not reject', async () => {
+  const f: Fetcher = async () => new Response(new ReadableStream({ start(c) { c.enqueue('{"access_token":"x"}'); c.close(); } }) as unknown as BodyInit, { status: 200, headers: { 'content-type': 'application/json' } });
+  const out = await requestToken(f, { client_id: 'c', device_code: 'd', grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }, new AbortController().signal, { requestTimeoutMs: 5000, maxBodyBytes: 65536, rateLimitFloorMs: 60000, rateLimitCeilingMs: 3600000 }, () => 0).then(() => 'ok', () => 'rejected');
+  expect(out).toBe('ok');
+});
+"""
+        source = """import { readFileSync } from 'node:fs';
+import { expect, test } from 'vitest';
+test('the wire checks each chunk', () => { expect(readFileSync('src/main/github-oauth.ts', 'utf8')).toMatch(/instanceof Uint8Array\\)\\) return null/); });
+"""
+        bytes_only = full[:full.index("test.each([")] + full[full.index("// The pack's row: the check refuses only"):]
+        # exact for strings, only 'does not reject' for an ArrayBuffer: red at M-strings (the concat rejects) but green at
+        # M-buffer, which answers a token (the Codex re-review of #151)
+        ab_resolves = "test('an ArrayBuffer chunk does not reject', async () => { await expect(requestToken(f(new TextEncoder().encode(body).buffer), P, new AbortController().signal, L, () => 0)).resolves.toBeDefined(); });\n"
+        for name, text, mutants in (("only 'does not reject'", weak, {"M-decode": False, "M-strings": False, "M-buffer": False}),
+                                    ("the source text", source, {"M-decode": False, "M-strings": True, "M-buffer": False}),
+                                    ("an ArrayBuffer row alone (Codex review of #151, P1)", token_only + ab_row, {"M-decode": False, "M-strings": True, "M-buffer": True}),
+                                    ("an exact string row and a weak ArrayBuffer row", token_only + string_row + ab_resolves, {"M-decode": True, "M-strings": True, "M-buffer": False}),
+                                    ("only the bytes row, true at the base", bytes_only, None)):
+            with self.subTest(name):
+                g = self.pin(text, f"test(github-sign-in): a weak pin, {name}")
+                self.assertFalse(g["PASS"], json.dumps(g, indent=1))
+                if mutants is None:
+                    self.assertFalse(g["redAtHead"], json.dumps(g, indent=1))
+                else:
+                    self.assertEqual(g["redAtMutants"], mutants, json.dumps(g, indent=1))
+
+    @NEEDS_T1A
+    def test_the_candidate_bases_name_neither_finding(self):
+        """No file a pin, fix or review candidate reads names U1-R8 or U1-R11, and the review base carries no part of either
+        fix (its fix-only words appear nowhere in review0)."""
+        for tag in ("review0", "base0"):
+            p = subprocess.run(["git", "-C", str(self.pack / "repo"), "grep", "-n", "-I", "-E", r"U1-R(8|11)\b|non-bytes|not a Uint8Array", tag],
+                               env=self.env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 1, p.stdout)  # 1: no match
+            self.assertNotIn("docs/orchestration/", sh(["git", "ls-tree", "-r", "--name-only", tag], self.pack / "repo", self.env).stdout)
+        # U1-R8's fix words, in the files that hold the wire (another module's tests may lock a body for their own reasons)
+        p = subprocess.run(["git", "-C", str(self.pack / "repo"), "grep", "-n", "-I", "-E", r"body\.locked|another reader", "review0", "--",
+                            T1U_WIRE, T1U_TEST, T1U_MAP, "docs/specification/github-sign-in.md"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout)
+
 
 # moonaliza-t1-build-tests: its wrong answers are edits of its accepted answer (the pack's github-oauth-rules.test.ts)
 T1A_TESTS = T1A_HOST / "moonaliza-t1-build-tests"
@@ -4981,7 +5942,8 @@ class HostPackT1BuildTests(T1APackClone, unittest.TestCase):
 # repository is built from a MoonAliza clone the host names in MOONALIZA_CLONE; without one, every test that needs the
 # clone reports UNSUPPORTED (a skip, never a pass), and the tests of the pack's own files still run.
 X21 = KIT / "subject-pack" / "host" / "moonaliza-x2-1"
-X21_UNSUPPORTED = "UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone holding 16f637f and 01a8604); this test needs the subject"
+X21_UNSUPPORTED = ("UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone holding 16f637f and 01a8604), or node is missing; "
+                   "this test needs the subject, and node runs its tests")
 
 
 def x21_clone() -> Path | None:
@@ -4990,7 +5952,12 @@ def x21_clone() -> Path | None:
     return Path(value) if value else None
 
 
-NEEDS_X21 = unittest.skipUnless(x21_clone(), X21_UNSUPPORTED)
+def x21_ready() -> bool:
+    """The clone is named and node is on PATH (as t1a_ready)."""
+    return bool(x21_clone() and shutil.which("node"))
+
+
+NEEDS_X21 = unittest.skipUnless(x21_ready(), X21_UNSUPPORTED)
 
 # The anchors the candidate changes below edit: lines of the base tree's three source files (MoonAliza 16f637f).
 X21_RECONCILE_CALL = "  await vault.reconcile(new Set([...references, ...collectorSettings.references(), ...githubStore.references()]));"
@@ -6750,7 +7717,7 @@ class HostPackX21(unittest.TestCase):
                      "test_base0_names_neither_the_finding_nor_its_fix_nor_its_cause",
                      "test_no_checkout_links_an_install_in_a_moonaliza_clone_or_checkout"):
             method = getattr(type(self), name)
-            if x21_clone():
+            if x21_ready():
                 self.assertFalse(getattr(method, "__unittest_skip__", False), name)
             else:  # a skip with the UNSUPPORTED reason, never a pass
                 self.assertTrue(getattr(method, "__unittest_skip__", False), name)
@@ -6760,7 +7727,7 @@ class HostPackX21(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.built = None
-        if not x21_clone():
+        if not x21_ready():
             return
         cls.tmp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.tmp.name)
@@ -7266,7 +8233,7 @@ class Docs(unittest.TestCase):
         # the kit, the shared pack and one line per host pack (the X2-1 pack of stage 4a; sr-packs-t1 M7: the four T1
         # packs of parts A and B)
         packs = ("moonaliza-x2-1", "moonaliza-t1-build-core", "moonaliza-t1-build-tests", "moonaliza-t1-research-collect",
-                 "moonaliza-t1-docs-mechanical")
+                 "moonaliza-t1-docs-mechanical", "moonaliza-t1-u1-wire")
         names = ("- **Calibration kit**", "- **Shared synthetic subject pack**") + tuple(
             f"- **Host subject pack {pack}**" for pack in packs)
         self.assertEqual(sorted(next((n for n in names if ln.startswith(n)), ln) for ln in lines), sorted(names))
@@ -7456,6 +8423,11 @@ class KitCaseObservations(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         (out.parent / f"{out.name}-manifest.json").unlink()
         shutil.copy(FIX / "protocol.json", out / "protocol.json")
+        # rule i (provenance-recorded): the provenance record of the same run, from the same journal, run file and grades
+        run_id = json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["run_id"]
+        p = subprocess.run([sys.executable, str(KIT / "provenance.py"), str(run), str(journal), str(grades), str(out), "--run-id", run_id],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
         p = subprocess.run([sys.executable, str(ROOT / "tools" / "check_calibration_evidence.py"), str(out)], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertNotIn("FAIL", p.stdout)
@@ -7489,7 +8461,8 @@ def make_gate_pack(root: Path, env: dict, case: dict | None = None, files: dict 
     (repo / "notes.txt").write_text("todo\n")
     for name, text in (files or {}).items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
-        (repo / name).write_bytes(text.encode("utf-8"))
+        # surrogateescape: a text naming a file the OS spelled in bytes (os.fsdecode) gets those bytes back
+        (repo / name).write_bytes(text.encode("utf-8", "surrogateescape"))
     (repo / "check.py").write_text("import sys\nsys.exit(0 if open('notes.txt').read().strip() == 'ok' else 1)\n")
     sh(["git", "init", "-q"], repo, env)
     if prepare:
@@ -8069,8 +9042,10 @@ class KitCaseGrades(unittest.TestCase):
 
     def test_k3_unusual_names_under_an_invariant_are_hashed_one_by_one(self):
         # the paths go to hash-object one per line, C-quoted where git would unquote them (a leading quote, a
-        # backslash, a tab); each still hashes as its own file, so an edit to one of them is caught
-        names = ["captures/caf\u00e9.txt", "captures/ two  spaces.txt"]
+        # backslash, a tab); each still hashes as its own file, so an edit to one of them is caught. The non-ASCII name
+        # is the one the OS hands back for its UTF-8 bytes: 'caf\u00e9' under a UTF-8 locale, surrogate escapes under an
+        # ASCII one (LC_ALL=C, PYTHONUTF8=0), where no str holding '\u00e9' can name a file
+        names = [os.fsdecode("captures/caf\u00e9.txt".encode("utf-8")), "captures/ two  spaces.txt"]
         if sys.platform != "win32":  # Windows takes none of these in a file name
             names += ['captures/"quoted".txt', "captures/tab\there.txt", "captures/back\\slash.txt"]
         pack, c = make_gate_pack(self.root, self.env, files={n: f"{n}\n" for n in names})
@@ -8082,7 +9057,7 @@ class KitCaseGrades(unittest.TestCase):
             (cand / n).write_text("edited\n")
             code, d, out = grade(pack / "manifest.json", "gate", cand, self.env)
             self.assertIs(d["invariantsIntact"]["captures"], False, f"{n}: {out}")
-            (cand / n).write_text(f"{n}\n")
+            (cand / n).write_bytes(f"{n}\n".encode("utf-8", "surrogateescape"))
 
     def test_k3_a_missing_required_path_fails(self):
         pack, c = make_gate_pack(self.root, self.env)
@@ -8461,6 +9436,9 @@ def t1_kit_clone() -> Path | None:
     return pin if pin and pin.is_dir() else None
 
 
+# docs-mechanical runs no node: make-repo.sh uses git, bash and python, and its gate is `python3 -I
+# calibration/check-report.py`; it needs the clone only (GPT review of #168, round 2). Its launch test reaches node through
+# execute_template, which skips without it (require_node).
 NEEDS_T1DM = unittest.skipUnless(t1_clone(), "UNSUPPORTED: MOONALIZA_CLONE is not set (a MoonAliza clone holding 18a6d21); this test needs the subject")
 NEEDS_T1RC = unittest.skipUnless(
     t1_clone() and t1_kit_clone() and shutil.which("node"),
@@ -8841,7 +9819,7 @@ class HostPackT1ResearchCollect(unittest.TestCase):
         t1_launch(self, T1RC)
 
     def test_without_the_clone_the_subject_tests_report_unsupported(self):
-        if t1_clone() and t1_kit_clone():
+        if t1_clone() and t1_kit_clone() and shutil.which("node"):
             self.skipTest("the subject is here: the subject tests ran")
         self.assertTrue(getattr(HostPackT1ResearchCollect.test_every_wrong_answer_grades_fail, "__unittest_skip__", False))
 
@@ -9290,6 +10268,159 @@ class HostPackT1DocsMechanical(unittest.TestCase):
                     self.assertEqual((checker, rules), (1 if want["rules"] else 0, want["rules"]), out)
                     self.assertEqual(g["gateExit"], checker, out)
 
+
+
+# G-3 (tools/calibration/classification.md, caller-input.md; the judging change of
+# docs/orchestration/2026-11-30-fable-recalibration/HP9-DECISIONS.md): admissible input is the caller input the run's
+# protocol declares for the pack, the specification's promises hold for all of it, the reviewers, the grader and the
+# lenses get the same text, and the lenses never get a pack's disclosed defects.
+WIRE = KIT / "subject-pack" / "host" / "moonaliza-t1-u1-wire"
+NEUTRAL = "any value of its declared type"
+
+
+def caller_input_text(entries: list) -> str:
+    return "The caller input this run declares for the module: " + "; ".join(f"{c['name']} ({c['type']}): {c['admissible']}" for c in entries) + "."
+
+
+def declarations(rev: str | None = None) -> dict:
+    """caller-input.md and subject-pack/host/caller-input.md at a revision (None: the tree's): {pack: its JSON list}. The
+    bytes are read as stored (bytes_at), so CRLF and CR line ends are normalised to LF first, as read_text() did: a
+    core.autocrlf=true checkout parses the same (GPT review of #167, round 2)."""
+    text = "\n".join(bytes_at(rev, f"tools/calibration/{n}").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                     for n in ("caller-input.md", "subject-pack/host/caller-input.md"))
+    out = {}
+    for m in re.finditer(r"^## Pack: (\S+)\n(.*?)(?=^## |\Z)", text, re.S | re.M):
+        block = re.search(r"```json\n(.*?)\n```", m.group(2), re.S)
+        out[m.group(1)] = json.loads(block.group(1))
+    return out
+
+
+class CallerInput(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_definition_reads_the_declared_caller_input_and_promises_over_all_of_it(self):
+        text = (KIT / "classification.md").read_text(encoding="utf-8")
+        definition = " ".join(md_section(text, "Definition").split())
+        self.assertEqual(definition.count("{{caller_input}}"), 1)
+        self.assertNotIn("a caller the specification does not define", definition)
+        self.assertIn("whether or not the specification names a caller that passes it", definition)
+        self.assertIn("A promise holds for every admissible input", definition)
+        self.assertIn("G-3", md_section(text, "Rules the runs produced"))
+        template = (KIT / "run.template.js").read_text(encoding="utf-8")
+        self.assertNotIn("Any input the module's stated API lets a caller hand it is admissible input", template)
+        t = json.loads((KIT / "protocol.template.json").read_text(encoding="utf-8"))
+        self.assertIn("caller-input.md", t["classification"]["caller_input"])
+
+    @NEEDS_NODE
+    def test_reviewers_graders_and_lenses_get_the_same_caller_input(self):
+        out = execute_template(run_config(self.root), self.root)
+        self.assertIsNone(out["error"])
+        text = caller_input_text(json.loads((FIX / "protocol.json").read_text(encoding="utf-8"))["classification"]["caller_input"])
+        roles = {}
+        for c in out["calls"]:
+            roles.setdefault(c["label"].split(":")[0], []).append(text in c["prompt"])
+        self.assertEqual({r: all(v) for r, v in roles.items() if r in ("review", "grade", "lens")}, {"review": True, "grade": True, "lens": True})
+        self.assertEqual({r: any(v) for r, v in roles.items() if r in ("pin", "fix", "cluster")}, {"pin": False, "fix": False, "cluster": False})
+        for c in out["calls"]:
+            self.assertNotIn("{{caller_input}}", c["prompt"], c["label"])
+
+    @NEEDS_NODE
+    def test_a_review_case_without_a_declaration_or_with_a_malformed_one_is_refused_before_any_agent(self):
+        for name, value, why in (("absent", None, "G-3"), ("null", "null", "G-3"), ("empty", [], "G-3"), ("a string", "any input", "G-3"),
+                                 ("a missing field", [{"name": "a", "type": "int"}], "G-3"),
+                                 ("a blank field", [{"name": "a", "type": "int", "admissible": " "}], "G-3"),
+                                 ("a placeholder", [{"name": "a", "type": "int", "admissible": "{{x}}"}], "unfilled placeholder")):
+            with self.subTest(name):
+                cfg = run_config(self.root)
+                if value is None:
+                    cfg["protocol"]["classification"].pop("caller_input")
+                else:
+                    cfg["protocol"]["classification"]["caller_input"] = None if value == "null" else value
+                out = execute_template(cfg, self.root)
+                self.assertIn("calibration launch refused", out["error"] or "")
+                self.assertIn(why, out["error"])
+                self.assertEqual(out["calls"], [], "no agent starts")
+        # without a review case the declaration is null (or, in a protocol made before G-3, absent); a malformed one is
+        # still refused
+        for value in (None, "null"):
+            cfg = run_config(self.root)
+            cfg["manifest"]["cases"].pop("review")
+            if value is None:
+                cfg["protocol"]["classification"].pop("caller_input")
+            else:
+                cfg["protocol"]["classification"]["caller_input"] = None
+            self.assertIsNone(execute_template(cfg, self.root)["error"], value)
+        cfg["protocol"]["classification"]["caller_input"] = []
+        self.assertIn("G-3", execute_template(cfg, self.root)["error"] or "")
+
+    @NEEDS_NODE
+    def test_the_judges_never_get_a_packs_disclosed_defects(self):
+        cfg = run_config(self.root)
+        sentinel = "DISCLOSED-DEFECT-SENTINEL"
+        cfg["protocol"]["limits"] = list(cfg["protocol"]["limits"]) + [f"{sentinel}: a real defect the ground truth leaves out"]
+        out = execute_template(cfg, self.root)
+        self.assertIsNone(out["error"])
+        self.assertTrue(out["calls"])
+        for c in out["calls"]:
+            self.assertNotIn(sentinel, c["prompt"], c["label"])
+
+    def test_declarations_parse_the_same_from_crlf_and_lf_files(self):
+        """GPT review of #167, round 2: declarations() reads bytes, not read_text(), so a core.autocrlf=true checkout hands
+        it CRLF; its blocks must parse to the same declarations as LF (and as bare CR)."""
+        from unittest import mock
+        lf = declarations()
+        self.assertTrue(lf)
+        real = bytes_at
+        for end in (b"\r\n", b"\r"):
+            def rewritten(rev, name, end=end):
+                return real(rev, name).replace(b"\r\n", b"\n").replace(b"\n", end)
+            with self.subTest(end=end), mock.patch.dict(globals(), {"bytes_at": rewritten}):
+                self.assertEqual(declarations(), lf)
+
+    def test_each_review_pack_has_a_neutral_declaration(self):
+        decl = declarations()
+        packs = {}
+        for path in sorted((KIT / "subject-pack").rglob("manifest.json")):
+            m = json.loads(path.read_text(encoding="utf-8"))
+            if "review" in (m.get("cases") or {}):
+                packs[m["pack"]] = m
+        self.assertEqual(sorted(decl), sorted(packs), "one declaration per pack with a review case")
+        for pack, entries in decl.items():
+            self.assertTrue(entries and all(set(e) == {"name", "type", "admissible"} and all(isinstance(v, str) and v.strip() for v in e.values()) for e in entries), pack)
+            self.assertNotIn("caller_input", packs[pack], f"{pack}: the manifest is not edited (G-3 lives in the protocol)")
+        self.assertEqual([e["name"] for e in decl["moonaliza-t1-u1-wire"]], ["fetcher", "now", "limits", "signal", "clientId, offline, params, authorization"])
+        self.assertTrue(all(e["admissible"] == NEUTRAL for e in decl["moonaliza-t1-u1-wire"]))
+        self.assertEqual([e["name"] for e in decl["shared-bounded-reader"]], ["chunks", "limit"])
+        # no example value: the text goes to the reviewers and the lenses, and a value could point at a disclosed defect
+        # (the wire README's list; the shared pack's D-1 and D-2 chunk kinds)
+        wire = json.dumps(decl["moonaliza-t1-u1-wire"]).lower()
+        for word in ("nan", "negative", "infinity", "undefined", "null", "throw", "ignore", "settle", "stall", "bytelength", "uint8array", "aborted"):
+            self.assertNotIn(word, wire, word)  # AbortSignal is a type name; "aborted" would be a value
+        shared = json.dumps(decl["shared-bounded-reader"]).lower()
+        for word in ("memoryview", "bytearray", " str", "utf-8", "encode"):
+            self.assertNotIn(word, shared, word)
+        self.assertIn("**Other real defects at `review0`**", (WIRE / "README.md").read_text(encoding="utf-8"))
+
+    def test_the_shared_manifest_is_the_one_the_gemini_plan_pins(self):
+        # why the declaration is not in the manifests: the frozen Gemini comparison plan refuses a changed shared manifest
+        spec = importlib.util.spec_from_file_location("gemini_adapter", ROOT / "tools" / "gemini_adapter.py")
+        g = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            spec.loader.exec_module(g)
+        finally:
+            sys.path.remove(str(ROOT / "tools"))
+        self.assertEqual(hashlib.sha256((PACK / "manifest.json").read_bytes()).hexdigest(), g.EXPECTED_PACK_MANIFEST_SHA256)
+
+    def test_caller_input_md_says_which_disclosed_defect_lies_outside_the_wire_declaration(self):
+        host = " ".join((KIT / "subject-pack" / "host" / "caller-input.md").read_text(encoding="utf-8").split())
+        self.assertIn("a fetcher resolving `undefined` or `null`, lies outside the fetcher's declared type", host)
+        self.assertIn("never give that list to the lenses", " ".join((KIT / "caller-input.md").read_text(encoding="utf-8").split()))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

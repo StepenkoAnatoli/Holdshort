@@ -9,8 +9,10 @@ model run through Arena with priced rows, the Claude profiles through
 dispatch_adapter, and Gemini as `gemini-3.6-flash` through gemini_adapter. It ran
 the Claude and Gemini arms on 2026-11-29 and stays byte-identical, since that
 evidence pins it. `manifest-v3.json` is v2 with the Arena profiles priced from
-`prices-arena-2.json`, which adds Arena's cache-write rates; **the paid GPT run
-uses v3** (section 1). A live comparison needs the owner's steps below. Passing CI or this
+`prices-arena-2.json`, which adds Arena's cache-write rates. Arena direct-model
+credit did not arrive, so **the paid GPT and DeepSeek run uses
+`manifest-v4.json`**: the same four profiles through OpenRouter, each pinned to
+its model's maker (section 1, "manifest-v4"). A live comparison needs the owner's steps below. Passing CI or this
 runbook's dry run is not authorization to spend.
 
 ## What the harness does
@@ -19,13 +21,14 @@ runbook's dry run is not authorization to spend.
 | --- | --- | --- |
 | Task set | `tests/fixtures/model-comparison/tasks-v1.json` | 16 new policy cases (U01-U16) and 3 code traces (T01-T03): every route, gates 1-4, HumanGate set and unset, reservation arithmetic, a Brief and a SpeculativeSet |
 | Sealed answer key | `tests/fixtures/model-comparison/answer-key-v1.json` | separate file, pinned by sha256 in the manifest; the runner reads it only to score, and refuses any prompt that carries key material |
-| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json`, `tools/comparison/manifest-v3.json`; the router exhibit `tools/comparison/manifest-router-1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks each |
+| Trial manifests | `tools/comparison/manifest-v1.json`, `tools/comparison/manifest-v2.json`, `tools/comparison/manifest-v3.json`, `tools/comparison/manifest-v4.json`; the router exhibit `tools/comparison/manifest-router-1.json` | profiles and settings, 5 repeats, 2 order conditions, the derived schedule, run limits, price sheets; frozen by digest; the gate checks each |
 | Runner | `tools/comparison_runner.py` | dry run by default; `--live` sends one fresh-context request per cell |
-| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
+| Transports | `tools/comparison_transports.py` | OpenAI Responses API, Arena (the same Responses payload at `api.arena.ai`), OpenRouter (the same payload at `openrouter.ai`, one first-party provider pinned), Anthropic through `tools/dispatch_adapter.py`, Gemini through `tools/gemini_adapter.py`, an OpenAI-compatible local endpoint |
 | Scorer | `tools/comparison_packet.py` | route, gate order, HumanGate, accounting, objects (Brief, SpeculativeSet) and code traces, counted separately |
 | Report | `tools/comparison_report.py` | per-profile variation, case-clustered intervals (t over the case means) beside a response-level interval (t over each scored cell's proportion, labelled with its n; it keeps the correlation inside one response that the case-clustered interval ignores), the pooled Wilson interval (labelled pooled), paired per-case differences, sample-size limits with the run's own case counts, usage, dated dollars; never names a winner |
-| Authorization records | `tools/comparison/authorizations/{openai,arena,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
-| Tests | `tools/test_model_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
+| Authorization records | `tools/comparison/authorizations/{openai,arena,openrouter,anthropic,gemini,local}.json` | one per provider, bound to one manifest digest; all `unqualified` |
+| OpenRouter price sheet | `tools/openrouter_prices.py` | reads `GET /api/v1/models/<id>/endpoints` (public, no key) into a price sheet: the pinned provider's standard endpoint only |
+| Tests | `tools/test_model_comparison.py`, `tools/test_openrouter_comparison.py` | synthetic only, in the regression gate, with a guard-removal proof per guard |
 
 The published pilot's cases (S-, X-, N- and C-series) are not reused. The new
 cases are public once committed, so they are unseen only by a contestant that
@@ -174,6 +177,319 @@ To change the plan, make a new file. A frozen manifest is never edited in place
    `manifest_sha256`. Commit the manifest and sheets. Any later edit refuses with
    "manifest changed after freeze".
 
+### manifest-v4: GPT and DeepSeek on OpenRouter
+
+The owner chose OpenRouter on 2026-11-30 for the GPT and DeepSeek arms.
+`tools/comparison/manifest-v4.json`
+(`8ab184c63134935278c08e95b9369fbae06f0ba8d33a94dba4b410f4af36bd29`) keeps v3's
+task set, key, repeats, order conditions, schedule seed and protocol, and
+schedules only the four `openrouter` profiles (40 cells; Claude and Gemini ran on
+v2):
+
+| Profile | Model | Pinned provider (`route.only`) | Rates per Mtok (in / out / cache write) |
+| --- | --- | --- | --- |
+| `gpt-6-luna-medium` | `openai/gpt-6-luna` | `openai` | 0.10 / 0.50 / 0.125 |
+| `gpt-6.1-sol-medium` | `openai/gpt-6.1-sol` | `openai` | 2 / 10 / 2.50 |
+| `gpt-6-astra-medium` | `openai/gpt-6-astra` | `openai` | 10 / 50 / 12.50 |
+| `deepseek-v4.1-flash-1017` | `deepseek/deepseek-v4.1-flash-1017` | `deepseek` | 0.30 / 1.20 / 0.30 |
+
+The rates are `tools/comparison/prices-openrouter.json` (revision
+`openrouter-endpoints-2026-11-30`). On 2026-11-30 DeepSeek's own endpoint
+listed $0.30/$1.20 as its base rate, with time-of-day overrides at $0.15/$0.60
+(weekends and some weekday UTC windows). By 2026-12-06 the listing had been
+restated: base $0.15/$0.60, with two weekday windows (01:00-04:00 and
+06:00-10:00 UTC, Monday to Friday) at $0.30/$1.20. `tools/openrouter_prices.py` prices a row at its **dearest
+window**, rate by rate: the worst case at any hour, which is what the runner
+reserves and prices. No credit is claimed for a cheaper window, so a DeepSeek
+call outside the peak windows is priced at up to twice what it is billed (the
+billed figure is `provider_reported_cost_usd`). When a window raises a rate the
+listed base is kept as `listed_base`. The dearest window, $0.30/$1.20, equals
+the pinned row, so v4 stands. Every cheaper third-party host of this model is
+quantized (fp4, fp8, mxfp4). The GPT rows carry OpenAI's long-context rates as
+`long_context` (2x input, 1.5x output, from 272,000 prompt tokens); this prompt
+is far below that. `tools/openrouter_prices.py` refuses a quantized endpoint, a
+discount, an override that is neither long-context pricing nor a readable
+time-of-day window, any time-of-day window beside long-context pricing (how
+the two combine is not listed, and a window below the base can still exceed the
+long-context rate), a window above the base or a long-context override that does
+not restate a listed cache-write price, a recognized additive fee (`request`,
+`image`, `image_output`, `audio`, `input_audio_cache`, `internal_reasoning`,
+`web_search`) that is not zero, any other pricing field or condition besides the input,
+output, cache-write and cache-read rates and the window or long-context
+conditions whatever its value, and a cache-read rate above the row's lowest input
+rate. Every OpenRouter request disables each plugin id OpenRouter's plugins
+page names, `plugins: [{"id": "web", "enabled": false}, {"id":
+"response-healing", "enabled": false}]`, its documented per-request disable of a
+default plugin; it carries no tools or `web_search_options`, and a search variant
+such as `:online` is no model id. The other plugins on that page (PDF inputs,
+context compression, Alignment, Armor, the Pareto router) have no documented id,
+an administrator-enforced default ("Prevent overrides") blocks a request's
+disable, and no API reads plugin settings, so:
+
+- a nonzero `web_search` price still refuses (fail closed). xAI's listing (read
+  2026-12-06) lists one, so Grok cannot be priced until the owner decides
+  otherwise;
+- the OpenRouter authorization record must carry `plugin_free_workspace`:
+  `{"workspace_id": "<the run key's workspace>", "checked_at": "<instant>"}`,
+  the owner's statement that no plugin default, enforced or not, is on in that
+  workspace (Settings > Plugins). It is run-scoped: `checked_at` must be at most
+  24 hours before now and not after it, so it is written for each run (the run's
+  `max_wall_seconds` is 8 hours). Without it no OpenRouter cell is sent; another
+  provider's record may not carry it;
+- in a live run, before the first OpenRouter cell, the runner reads the run
+  key's own record (`GET https://openrouter.ai/api/v1/key`, no model call), once
+  per run; `preflight` without `--live` makes no network call and lists these
+  key checks as `unverified`. The key's credit limit is a backstop, not a hard
+  cap (OpenRouter's own measured example overshot a key limit before refusing a
+  request): `limit` must be set (null is unlimited), above 0 and no higher than
+  the authorization's `spend_allowance_usd`, and `limit_reset` must be null (a
+  resetting limit is no backstop). It is checked against the record charged at
+  the reservation as well as the cell's checks. When the read
+  carries a `workspace_id` it must equal the statement's; OpenRouter documents
+  that field only in a sample response, so when it is absent a public task set
+  runs on the statement alone and a private set refuses. A failed read refuses;
+- a cell whose provider-reported `usage.cost` is above its list-rate charge by
+  more than rounding ($0.000001 plus one part in a million) settles at the
+  reported figure (spend basis `provider-reported-over-list`, cost check
+  `over-list`), is kept unscored, and stops every OpenRouter profile of the run;
+- a sent cell with no reported cost (an answer without `usage.cost`, an HTTP
+  error answer, a connection cut after sending, or a call interrupted and found
+  on resume) is unreconciled (cost check `unknown`, reason
+  `provider-cost-unknown`): its spend is the list-rate figure or the kept
+  reservation, which may understate a charge, so every OpenRouter profile of the run stops pending
+  reconciliation against OpenRouter's activity log. An HTTP status means the
+  request was sent, and OpenRouter's pricing FAQ says an erroring attempt "is
+  not charged for its model tokens" but "auxiliary services that already ran,
+  such as web search or file parsing, may still be billed". Only a cell refused
+  before its request left is exempt.
+
+How spend is bounded, honestly: the admission bound is the runner's own. Before
+each call it reserves the call's worst case at the row's list rates against the
+authorization's allowance, and the plugin disables and the owner's statement
+are there so nothing outside the row's pricing is billed. After the call the
+reported cost is reconciled. An excess (`over-list`) or unknown cost stops every
+OpenRouter profile of the run, not only the one that incurred it: they share the
+key and the authorization's allowance, which may then be understated. The
+ledger line that settles that cell also carries the hold (`"hold": "unknown"`
+or `"over-list"`), one durable record, so every later
+reservation against that authorization, from any run, refuses
+(`authorization-hold`). So does a reserve with no journaled end once it is older
+than the call timeout plus a minute (its run stopped mid-call, cost unknown); a
+younger one may be a call still in flight in another run. The two kinds of hold
+differ in how they lift, and the refusal says which it is:
+
+- a cost hold (an unknown or over-list cost, recorded in the settle line) is
+  durable. It lifts only with a new authorization: reconcile against
+  OpenRouter's activity log, then re-approve the record with a new
+  `approved_at`, which starts a new ledger;
+- a hold from an unsettled reserve (its run stopped mid-call, or its journal
+  could not be read or trusted, below) is recomputed at every reservation. It
+  clears by itself once that run resumes and settles the reserve, or once its
+  journal reads and reconciles; only if neither can happen does it need the
+  same reconcile and re-approval.
+
+The cell's end is journaled before the shared ledger settles it. If the run
+stops between the two, the next reservation against that authorization, from
+any run, first settles that reserve from the journaled end (a `reconciled`
+settle line, carrying the hold for an unknown or over-list cost). Each start journals
+its reservation's nonce and the authorization's identity (`charge`), and only
+the end following the start with that exact charge settles it, so a later
+incarnation of the same run id never does. Another run's journal is read
+through descriptors: the guarded private root, the run directory beneath it and
+the journal beneath that, none followed through a symlink; it must be a regular
+file of at most 64 MiB (opened non-blocking, so a FIFO is refused), and only a
+well-formed end counts (a number beyond float range is malformed). Anything else
+leaves the reservation charged in full. A journal that cannot be read or trusted
+(including on Windows, which lacks the descriptor-relative opens) is "recovery
+unavailable", not "no end recorded": that run may have journaled an unknown or
+over-list cost, so its unsettled reservation holds the OpenRouter allowance at
+once rather than after the stale window. A readable journal counts as trusted
+only if every row is a journal record (an object with a string `event`, and a
+string `cell_id` on a start or end); one row that is not makes recovery
+unavailable, never "no end recorded". The run's own journal and the ledger are checked
+the same way as they are loaded, against every field a reader uses (a start's
+cell and reservation keys and its parsed `started_at`; an end's status, sent,
+provider, profile, attribution, spend, score and http status; a ledger line's
+`calls` and `usd`, both present, and its nonce, a string when present). A row
+or line that fails refuses the resume or the reservation, names its line, and
+is kept as found. Older shapes stay accepted: a start without `charge`, an end
+without `provider_cost_check`, a nonce-less reserve, a separate hold line.
+
+A refusal that lists several live-precondition blockers names each one's
+compact remedy first ("live preconditions not met; to fix: …"), then the
+details, so the 300 characters the journal keeps never cut a remedy off.
+
+The residual risk is an auxiliary charge the reservation does not model (a
+plugin that ran despite the statement, say). Nothing bounds it before the call:
+the runner learns of it only from the call's reported cost, afterwards. The
+key's credit limit is a backstop, not a pre-send bound on that charge:
+OpenRouter checks a request's estimate against the key's remaining credit, but
+its own measured example overshot a limit before refusing. What the backstop
+gives is a ceiling on how far such charges, together, can run past the
+allowance before OpenRouter refuses the key.
+
+A reply that shows a tool or search anyway (an output item other than a message or
+reasoning, or a nonzero web-search or server-tool counter in `usage`, such as
+the documented `usage.server_tool_use_details.web_search_requests`) is an
+identity mismatch: kept, unscored, and the profile stops; its reported cost is
+checked as above. With no cache-write price listed, each window's and the long-context
+override's write rate is the one it restates, else its own input rate, and the
+row takes the dearest. Worst case
+(`comparison_runner._reservation_usd` at the longest run id): luna $0.16,
+6.1-sol $3.06, astra $15.30, DeepSeek $0.37, **$18.87 in all**;
+`run_limits.max_usd` is 19.
+
+What pins the route (`comparison_manifest.guard_openrouter_route`, and again in
+the transport):
+
+- the model is a namespaced id with no `:` variant (`:floor`, `:nitro` and
+  `:free` change which endpoints may serve), and not an `openrouter/...` router;
+- `route.only` is a **base** provider slug equal to the maker's own slug: the
+  maker serves it, never a cloud reseller or quantized host. The maker's slug is
+  the model's namespace, except for xAI, whose models are `x-ai/...` and whose
+  endpoints are tagged `xai` (`comparison_manifest.OPENROUTER_MAKER_SLUGS`);
+  `x-ai/grok-4.20` therefore pins `xai`, and `xai` is accepted for no other
+  namespace; `xai` is reserved as that alias, so a model id in an `xai/...`
+  namespace refuses (route, transport and price sheet). A base slug never matches the maker's tier endpoints
+  (`openai/flex`, `openai/fast`, `xai/priority`, `.../ultrafast`), and a slug
+  with a `/` segment refuses. A base slug does reach the maker's non-tier
+  variants (`xai/zdr`): the price sheet accepts one only when it is the same
+  provider and model, unquantized, at a `pricing` object equal to the standard
+  endpoint's, and lists it in the row's `sibling_endpoints`. The request pins
+  the provider and its standard tier, not one endpoint: OpenRouter may serve it
+  from the standard endpoint or such a sibling, and the response's router
+  metadata names the provider, not which of its endpoints served;
+- `route.observed_models` is the requested id and the endpoint's dated id
+  (`openai/gpt-6-luna-20260922`), both in the model's namespace (`x-ai/...`
+  for Grok, not the `xai` slug); the dated id must be the price row's
+  `endpoint_model`; the row must name the same slug and provider name at the
+  standard tier.
+
+Each request is v3's Responses payload plus `service_tier: "default"` (without
+it a workspace default tier fills it in, and an open-weight model's priority
+endpoints match its base slug) and `provider: {only: [<slug>],
+allow_fallbacks: false, require_parameters: true, data_collection: "deny"}`, with
+the headers `X-OpenRouter-Metadata: enabled` and `X-OpenRouter-Cache: false`
+(OpenRouter's response cache, opt-in or preset-enabled, would replay one stored
+answer for identical prompts at zero usage). No `HTTP-Referer` or title header
+is sent. A cell is `identity-mismatch` (unscored, spend kept, the profile stops)
+unless:
+- the observed model is in `observed_models`;
+- the router metadata is present and names the route's `provider_name` as its
+  one selected endpoint (`selected: true`) and on every attempt;
+- the metadata shows attempt 1, no BYOK and no `pipeline` stage (a plugin such
+  as context compression or a redacting guardrail that altered the request or
+  response);
+- the top-level `provider`, where present, also names the route's provider;
+- the `service_tier` is absent, `default` or `standard`;
+- the response is not a cache replay (`X-OpenRouter-Cache-Status: HIT`, in any
+  case or spacing).
+
+A cache replay carries no metadata, so it fails the metadata check as well. This is
+gateway attestation, as with Arena: OpenRouter reports the serving provider, the
+maker does not confirm it. `usage.cost` is recorded as
+`provider_reported_cost_usd`.
+
+Re-read the prices before going live. `--check` re-reads every row of the
+pinned sheet (public, no key), writes nothing, and exits 0 only when each row is
+the same endpoint (slug, provider, dated model, tier, quantization) and no rate
+at any prompt length (input, output, cache write; dearest window; long context
+included) is above the pinned one:
+
+```bash
+python tools/openrouter_prices.py --check tools/comparison/prices-openrouter.json
+```
+
+A rate above the pinned one, a changed endpoint or a listing the reader refuses
+fails the check and needs a new sheet revision and manifest. A rate below the
+pinned one passes, and the check prints how much the pinned row overstates it.
+On 2026-12-06 all four v4 rows were within, DeepSeek at exactly its pinned
+$0.30/$1.20 (read by the reader before it refused nonzero unmodeled fields and
+cache-read rates above the input rate; run `--check` again before going live). To build a fresh sheet instead:
+
+```bash
+python tools/openrouter_prices.py --revision openrouter-endpoints-YYYY-MM-DD \
+  --row gpt-6-luna-medium=openai/gpt-6-luna@openai --row gpt-6.1-sol-medium=openai/gpt-6.1-sol@openai \
+  --row gpt-6-astra-medium=openai/gpt-6-astra@openai \
+  --row deepseek-v4.1-flash-1017=deepseek/deepseek-v4.1-flash-1017@deepseek --out /tmp/prices-openrouter.json
+```
+
+The held-out set (manifest-heldout-v1) may later run on OpenRouter only with
+`private_task_sets: "approved"` in its authorization record; the transport then
+adds `zdr: true`, so only zero-data-retention endpoints may serve it. Whether
+OpenAI's and DeepSeek's endpoints qualify on OpenRouter is checked on the day;
+if none does, the first cell is refused with HTTP 404 and the profile stops.
+
+### manifest-v5: DeepSeek with data collection allowed
+
+On 2026-12-06 v4's DeepSeek smoke cell (`mc-smoke-20261206T043629Z-d8dd13`)
+returned HTTP 404 in 130 ms, before any model ran. Under OpenRouter's
+`data_collection: "deny"` filter there is no first-party DeepSeek endpoint,
+because DeepSeek's own API retains prompts. The owner approved letting
+DeepSeek collect the prompt for this public task set (2026-12-06).
+`manifest-v5.json` schedules only the DeepSeek profile (10 cells), with
+`route.data_collection: "allow"`. Everything else is v4's: task set, key,
+repeats, order conditions, schedule seed, protocol and price sheet. v4 stays
+byte-identical, and its GPT profiles stay on `"deny"`.
+
+Allowing data collection takes two keys:
+
+- the manifest route declares `data_collection: "allow"`. The field is
+  optional: absent, or `"deny"`, keeps the default;
+- the provider's comparison authorization lists the profile id in
+  `data_collection_allowed`, the owner's run-time approval. Without that entry
+  every cell of the profile is refused and nothing is sent.
+
+A private (held-out) task set is never sent to a route that allows collection:
+both the authorization guard and the payload builder refuse it.
+
+Worst case at the pinned $0.30/$1.20 per Mtok, the dearest DeepSeek window, is
+about $0.37 for the 10 cells; `run_limits.max_usd` is 1. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v5.json`.
+
+### manifest-v6: DeepSeek at medium reasoning effort
+
+On 2026-12-07 v5's DeepSeek smoke cell (`mc-smoke-20261207T104831Z-ed7f11`)
+reached DeepSeek's own endpoint with identity exact, but was truncated. v5
+declares no `reasoning_effort`, so the model ran at its default, high (echoed),
+and spent 15,273 of its 16,000 output tokens reasoning before
+`max_output_tokens` cut it off. The owner chose medium effort at the same output
+cap (2026-12-07). `manifest-v6.json` is v5 with the DeepSeek profile renamed
+`deepseek-v4.1-flash-1017-medium` and `settings.reasoning_effort: "medium"`, as
+for the GPT profiles. Everything else is v5's, the route's
+`data_collection: "allow"` and the run limits included; v5 stays
+byte-identical. The authorization's `data_collection_allowed` must list the new
+profile id, and the record must carry a fresh `plugin_free_workspace` statement
+for the run key's workspace; the run key needs its own non-resetting credit
+limit no higher than `spend_allowance_usd` (section 3). Worst case is unchanged, about $0.37 for the 10 cells. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v6.json`.
+
+DeepSeek's own endpoint is listed as a provider that may train on inputs. On
+2026-12-07 a training filter in the OpenRouter account or workspace privacy
+settings hid it from the key: the keyed endpoint list lacked it while the
+unauthenticated list had it, and v5's first smoke cell
+(`mc-smoke-20261207T091443Z-d21d96`) returned HTTP 404. Allowing
+training-permitted providers there restored it. Check the keyed endpoint list
+for `deepseek/deepseek-v4.1-flash-1017` before a live run.
+
+### manifest-v7: DeepSeek with a 32,000-token output cap
+
+On 2026-12-07 v6's run (`mc-20261207T130457Z-3b4b58`) completed 8 of its 10
+cells; 2 were truncated at 16,000 output tokens, almost all of them reasoning.
+Every call echoed reasoning effort `low` although `medium` was requested; the
+report flags it. The owner chose to raise the cap (2026-12-07).
+`manifest-v7.json` is v6 with the DeepSeek profile renamed
+`deepseek-v4.1-flash-1017-medium-32k`, `max_output_tokens: 32000` and
+`run_limits.max_output_tokens` 320,000; everything else is v6's, and v6 stays
+byte-identical. The GPT profiles keep 16,000, so DeepSeek has twice their
+output budget per cell; a comparison across them should say so. The
+authorization's `data_collection_allowed` must list the new profile id, and,
+as for v6, the record must carry a fresh `plugin_free_workspace` statement for
+the run key's workspace and the run key needs its own non-resetting credit limit
+no higher than `spend_allowance_usd` (section 3). Worst
+case is about $0.56 for the 10 cells, under `max_usd` 1. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v7.json`.
+
 ### A private, held-out task set
 
 The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
@@ -251,6 +567,7 @@ and never prints it.
 | --- | --- | --- |
 | OpenAI | `OPENAI_API_KEY` | `api.openai.com` (`Authorization: Bearer`) |
 | Arena | `ARENA_API_KEY` | `api.arena.ai` (`Authorization: Bearer`) |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter.ai` (`Authorization: Bearer`) |
 | Anthropic | `ANTHROPIC_API_KEY` | `api.anthropic.com` (`x-api-key`) |
 | Gemini | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) |
 | Local | `LOCAL_LLM_BASE_URL` (for example `http://127.0.0.1:8080/v1`); optional `LOCAL_LLM_API_KEY` | your local server's `/chat/completions` |
@@ -273,7 +590,13 @@ build their own requests and are unchanged.
   ```
 
   Use the same prefix for `run --live`. Or rename the variables to
-  `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings.
+  `ARENA_API_KEY` and `ANTHROPIC_API_KEY` in the environment settings. The
+  OpenRouter key is `OpenRouter_API` in the owner's environment:
+
+  ```bash
+  OPENROUTER_API_KEY="$OpenRouter_API" \
+    python tools/comparison_runner.py preflight --manifest tools/comparison/manifest-v4.json
+  ```
 - **Arena credit:** direct models (every v2 Arena profile) need purchased credit
   or **"all models" promotional credit**. Router-only promotional credit does
   not pay for them: with it alone a direct-model call is refused (for example
@@ -313,8 +636,15 @@ Edit each provider you will run, in `tools/comparison/authorizations/<provider>.
 For a private (held-out) task set, the record also needs `"private_task_sets": "approved"` (section 1, "A
 private, held-out task set"); a public set needs no such field.
 
+An OpenRouter record also needs `"plugin_free_workspace": {"workspace_id": "<the run key's workspace>",
+"checked_at": "<instant>"}`, the owner's statement, written for each run (at most 24 hours old), that no plugin default,
+enforced or not, is on in that workspace (Settings > Plugins); a profile whose route allows data collection must also be
+listed in `data_collection_allowed`. The run key needs its own credit limit, never resetting and no higher than
+`spend_allowance_usd` (a backstop behind the runner's reservation); a live run, or `preflight --live`, reads it with
+`GET /api/v1/key` before the first OpenRouter cell (section 1, "manifest-v4").
+
 The endpoints are exactly `https://api.openai.com/v1/responses`,
-`https://api.arena.ai/v1/responses`, `https://api.anthropic.com` and
+`https://api.arena.ai/v1/responses`, `https://openrouter.ai/api/v1/responses`, `https://api.anthropic.com` and
 `https://generativelanguage.googleapis.com`; for
 `local`, the exact `LOCAL_LLM_BASE_URL` value, with `spend_allowance_usd: null`.
 `approved_at` and `expires_at` are ISO-8601 instants with a timezone:
@@ -335,7 +665,16 @@ authorization in the private directory
 (`<private-dir>/authorization-ledgers/<provider>-<digest>.jsonl`, keyed by
 provider, manifest digest and `approved_at`). Before each call it reserves one
 call and the call's worst-case dollars under a file lock, with a fresh nonce;
-afterwards it settles the observed cost under that nonce. Every reservation
+afterwards it settles the observed cost under that nonce. The record it charges
+is read again just before the reservation and checked against the time then,
+and that same record is checked against the clock once more inside the ledger
+lock, before the reservation is written: a replacement that still qualifies is
+the one charged, and a record that no longer passes at that read (changed,
+unqualified or expired), or that expires while the ledger is awaited, refuses
+the cell with nothing sent. The file is not read again inside the lock: a
+record revoked after that read, while the ledger is awaited or once the
+reservation is written, still lets this cell be sent and refuses the next one.
+Every reservation
 counts: one settled by its own nonce counts the settlement, and any other (a
 crash, a kill) stays charged in full, so a cell re-sent after its run directory
 was deleted is charged again. A new allowance is a new record with a new
@@ -387,7 +726,7 @@ record for each provider, as in section 3, with:
 - the same manifest digest;
 - `profiles` listing **all** of that provider's profiles (v3, as v2: the four Arena
   profiles; the three Claude profiles; the one Gemini profile);
-- `max_calls` equal to that count (v3: Arena 4, Anthropic 3, Gemini 1), and a
+- `max_calls` equal to that count (v3: Arena 4, Anthropic 3, Gemini 1; v4: OpenRouter 4), and a
   `spend_allowance_usd` that covers one worst-case cell per profile;
 - its own `approved_at`.
 

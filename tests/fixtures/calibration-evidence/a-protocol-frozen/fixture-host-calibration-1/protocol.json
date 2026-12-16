@@ -11,7 +11,7 @@
   "pack": "fixture-pack",
   "pack_version": "1",
   "kind": "shared",
-  "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  "manifest_sha256": "ee5f32ef100110654603c8143aaed7c2fab5fccf116deab22d9f24b0d17ce2ca"
  },
  "profiles": [
   {
@@ -90,7 +90,14 @@
    "forbidden"
   ],
   "document": "tools/calibration/classification.md",
-  "lens_schema": "tools/calibration/lens.prompt.md"
+  "lens_schema": "tools/calibration/lens.prompt.md",
+  "caller_input": [
+   {
+    "name": "a, b",
+    "type": "the two numbers add takes",
+    "admissible": "any value of its declared type"
+   }
+  ]
  },
  "judging_profile": {
   "key": "gamma-high",
@@ -107,6 +114,17 @@
  "usage_window_readings": {
   "before": null,
   "after": null
+ },
+ "launch_authorization": {
+  "owner_message": "5-hour: 10% used, resets 03:00 UTC\nWeekly (all models): 40% used, resets Sat 18:00 UTC\ngo",
+  "message_at": "2025-12-31T23:55:00Z",
+  "five_hour": 0.1,
+  "seven_day": 0.4,
+  "weekly_fable": null,
+  "launches_from_this_reading": 1,
+  "upper_mtok": {
+   "1": 2.0
+  }
  },
  "amendments": []
 }

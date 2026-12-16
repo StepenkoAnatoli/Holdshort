@@ -422,7 +422,9 @@ def _cost_lines(run: dict, cells: list[dict], records: list[dict]) -> list[str]:
             written = written_of.get(record["task_id"])
             if cost is not None and written:
                 # Arena's automatic prompt-cache writes: the written part of input at the cache-write rate
-                write_rate = price["row"].get("cache_write_rate_per_mtok")
+                # the same context-dependent rate the runner settles with (a long-context write rate above its
+                # threshold)
+                write_rate = pricing.cache_write_rate(price["row"], counters["input_tokens"])
                 if write_rate is None:
                     estimate["billing_assumptions"].append(WRITE_AT_INPUT_RATE)
                 else:
@@ -664,12 +666,16 @@ def build_report(directory: Path, cells: list = None, note: str = None, case_det
                 + (f"; {invalid} call(s) returned a model id that is not a visible ASCII token (recorded as "
                    "unobserved, not exported)" if invalid else "") + "."
                 + (" These ids are **gateway-reported**: Arena's response `model` field, not confirmed by the "
-                   "serving provider." if profile["provider"] == "arena" and run["mode"] == "live" else ""), ""]
+                   "serving provider." if profile["provider"] == "arena" and run["mode"] == "live" else "")
+                + (" These ids and the serving provider are **gateway-reported**: OpenRouter's response `model`, "
+                   "`provider` field and router metadata, pinned to the model's maker but not confirmed by it."
+                   if profile["provider"] == "openrouter" and run["mode"] == "live" else ""), ""]
         mismatched = sum(1 for c in mine if c.get("identity_check") == "mismatch")
         dated = sum(1 for c in mine if c.get("identity_check") == "dated")
         if mismatched or dated:
             out += [f"Identity check: {dated} answer(s) from a dated snapshot of the requested id (accepted); "
-                    f"{mismatched} from another model (`identity-mismatch`: completed, not scored, spend kept, "
+                    f"{mismatched} from another model or endpoint (`identity-mismatch`: completed, not scored, "
+                    "spend kept, "
                     "and the profile stopped).", ""]
         echoes = [c["settings_echo"] for c in mine if c.get("settings_echo")]
         echoed = sorted({str(e["reasoning_effort"]) for e in echoes if e.get("reasoning_effort_echoed")})

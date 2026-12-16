@@ -13,14 +13,27 @@ usage: test_check_calibration_evidence.py            run the tests
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+# the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
+os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
+
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "tools" / "check_calibration_evidence.py"
@@ -30,7 +43,7 @@ FIXTURES = ROOT / "tests" / "fixtures" / "calibration-evidence"
 FOLDER = "fixture-host-calibration-1"
 
 RULES = ("protocol-frozen", "prongs-declared", "scores-derivable", "fewer-prong-pass-flagged", "pin-category-mapping",
-         "judging-profile-named", "relayed-chat-statement", "no-secrets-or-bodies")
+         "judging-profile-named", "relayed-chat-statement", "no-secrets-or-bodies", "provenance-recorded")
 # one failing fixture per rule: its directory name and the rule it must fail, and nothing else
 FAILING = {
     "a-protocol-frozen": "protocol-frozen",
@@ -41,6 +54,7 @@ FAILING = {
     "f-judging-profile-named": "judging-profile-named",
     "g-relayed-chat-statement": "relayed-chat-statement",
     "h-no-secrets-or-bodies": "no-secrets-or-bodies",
+    "i-provenance-recorded": "provenance-recorded",
 }
 
 
@@ -83,6 +97,11 @@ def build_kit_folder(out: Path, protocol: Path | None = None, run: Path | None =
     if p.returncode != 0:
         raise AssertionError(f"observations.py exit {p.returncode}: {p.stderr}")
     shutil.copy(protocol, out / "protocol.json")
+    # rule i: the provenance record of the same run (every kit run but run 4's five carries one)
+    p = subprocess.run([sys.executable, str(KIT / "provenance.py"), str(run or KIT_FIX / "run.json"), str(KIT_FIX / "journal.jsonl"),
+                        str(KIT_FIX / "grades"), str(out), "--run-id", read(protocol)["run_id"]], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise AssertionError(f"provenance.py exit {p.returncode}: {p.stderr}")
     return out
 
 
@@ -90,6 +109,52 @@ def edit_json(folder: Path, name: str, fn) -> None:
     doc = read(folder / name)
     fn(doc)
     write(folder / name, doc)
+    if name in ("observations.json", "protocol.json", "adjudication.json"):
+        sync_provenance(folder)
+
+
+def sync_provenance(folder: Path) -> None:
+    """Keep a fixture folder's provenance record in step with an edit made to test another rule (the run it records is
+    the edited one): the protocol's run id, one agent per observed cell and grader usage, three lenses per adjudicated
+    cluster, a grade per pin, fix or gate cell. Provenance tests edit provenance.json itself and are not synced."""
+    path = folder / "provenance.json"
+    if not path.exists():
+        return
+    doc = read(path)
+    try:
+        protocol, obs = read(folder / "protocol.json"), read(folder / "observations.json")
+    except (OSError, ValueError):
+        return
+    if isinstance(protocol, dict) and isinstance(protocol.get("run_id"), str):
+        doc["run_id"] = protocol["run_id"]
+    if not isinstance(obs, dict):
+        return
+    try:
+        adjudication = read(folder / "adjudication.json")
+    except (OSError, ValueError):
+        adjudication = {}
+    judge = next((a["model"] for a in doc["agents"] if a["label"].split(":")[0] in ("grade", "cluster", "lens")), "judge")
+    agents = [a for a in doc["agents"] if a["label"].startswith("cluster:")]
+    clusters = [c.get("id") for c in (adjudication.get("clusters") or []) if isinstance(c, dict)] if isinstance(adjudication, dict) else []
+    agents += [{"label": f"lens:{c}:{lens}", "model": judge, "state": "done", "tokens": None, "durationMs": None, "attempt": 1}
+               for c in clusters for lens in ("reproduce", "reachability", "refute")]
+    grades = {}
+    for profile, o in obs.items():
+        if not isinstance(o, dict):
+            continue
+        for kind, u in (o.get("usage") or {}).items() if isinstance(o.get("usage"), dict) else ():
+            if isinstance(u, dict) and isinstance(u.get("label"), str) and u.get("run") in (None, doc["run_id"]):
+                agents.append({"label": u["label"], "model": u.get("model"), "state": u.get("state") or "done",
+                               "tokens": u.get("tokens"), "durationMs": u.get("ms"), "attempt": 1})
+        for case in ("pin", "fix", "gate"):
+            t = o.get(case)
+            if isinstance(t, dict):
+                old = doc["grades"].get(f"{case}-{profile}") or {}
+                grades[f"{case}-{profile}"] = {"sha256": old.get("sha256", "0" * 64), "PASS": t.get("score"),
+                                               "linksIntact": old.get("linksIntact")}
+    doc["agents"] = sorted(agents, key=lambda a: a["label"])
+    doc["grades"] = grades
+    write(path, doc)
 
 
 # host-policy-7 (calibration run 4, the lead's FU-1 and FU-2): a task object's category, a gate cell, and a run with no
@@ -150,7 +215,7 @@ def drop_review(folder: Path, judging_profile=None) -> None:
 
 
 def build_fixtures(dest: Path) -> None:
-    """Every fixture folder: pass/, and one per rule a-h, each the passing folder with one edit (d: the passing folder
+    """Every fixture folder: pass/, and one per rule a-i, each the passing folder with one edit (d: the passing folder
     built under two prongs, with the kit's would-fail flag taken away)."""
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -179,6 +244,8 @@ def build_fixtures(dest: Path) -> None:
         edit_json(f("f-judging-profile-named"), "protocol.json", lambda p: p["judging_profile"].update(qualification=None, limitation=None))
         edit_json(f("g-relayed-chat-statement"), "protocol.json", lambda p: p["relayed_operator_text"].update(statement=""))
         (f("h-no-secrets-or-bodies") / "journal.jsonl").write_text('{"type": "launched"}\n', encoding="utf-8", newline="\n")
+        # i: a kit run that is not one of run 4's five, without its provenance record
+        (f("i-provenance-recorded") / "provenance.json").unlink()
 
 
 def tree(root: Path) -> dict:
@@ -715,6 +782,239 @@ LEGACY_LIMITS = [
 ]
 
 
+PROVENANCE = KIT / "provenance.py"
+CAL10 = ROOT / "docs" / "evidence" / "2026-11-30" / "claude-code-calibration-10"
+
+
+class Provenance(unittest.TestCase):
+    """Rule i (provenance-recorded) and the kit's provenance.py (GPT review of #156): every agent's resolved model and each
+    mechanical grade's link check, recorded beside observations.json and checked against it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def built(self, *extra: str) -> subprocess.CompletedProcess:
+        out = self.root / "fixture" / FOLDER
+        if not out.exists():
+            shutil.copytree(FIXTURES / "pass" / FOLDER, out)
+        run_id = read(out / "protocol.json")["run_id"]
+        return subprocess.run([sys.executable, str(PROVENANCE), str(KIT_FIX / "run.json"), str(KIT_FIX / "journal.jsonl"),
+                               str(KIT_FIX / "grades"), str(out), "--run-id", run_id, *extra], capture_output=True, text=True, timeout=60)
+
+    def test_the_fixture_record_is_the_builders_and_no_freeze_date_exempts_a_run_without_one(self):
+        p = self.built()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = self.root / "fixture" / FOLDER
+        self.assertEqual(read(out / "provenance.json"), read(FIXTURES / "pass" / FOLDER / "provenance.json"))
+        self.assertEqual(read(out / "provenance.json")["run_id_source"], "run file")  # the kit fixture's run file carries its runId
+        (out / "provenance.json").unlink()
+        for frozen in ("2026-01-01T00:00:00Z", "2020-01-01T00:00:00Z"):  # an early or backdated freeze exempts nothing
+            edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at=frozen))
+            c = run_check(out)
+            self.assertIn("provenance.json is missing", c.stdout, frozen)
+        for bad in ("30 Nov 2026", "2026-99-99T99:99:99Z", "2026-02-30T00:00:00Z", "2026-11-30T25:00:00Z", "2026-11-30T21:00:10+00:00"):
+            edit_json(out, "protocol.json", lambda pr: pr.update(frozen_at=bad))
+            self.assertIn("is not an ISO-8601 UTC time", run_check(out).stdout, bad)
+
+    def test_a_manifest_hash_the_pack_does_not_have_fails_and_never_waives_the_links(self):
+        out = self.root / "hash" / CAL10.name
+        shutil.copytree(CAL10, out)
+        protocol = read(out / "protocol.json")
+        protocol["subject_pack"]["manifest_sha256"] = "0" * 64
+        write(out / "protocol.json", protocol)  # written directly: the record is not synced to the edit
+        p = run_check(out)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("hashes to the protocol's manifest_sha256", p.stdout)
+        self.assertIn("provenance-recorded", {rule_of(ln) for ln in lines(p.stdout, "FAIL")})
+
+    def test_a_pack_updated_after_the_run_is_read_at_the_protocols_revision(self):
+        protocol = read(CAL10 / "protocol.json")
+        have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{protocol['revision']}^{{commit}}"], capture_output=True)
+        if have.returncode != 0:
+            self.skipTest("this checkout does not hold the protocol's revision (a shallow clone)")
+        check = load_check()
+        kit = self.root / "kit"
+        rel = Path("subject-pack") / protocol["subject_pack"]["kind"] / protocol["subject_pack"]["pack"] / "manifest.json"
+        (kit / rel).parent.mkdir(parents=True)
+        manifest = read(KIT / rel)
+        manifest["pack_version"] = "2"  # the pack as a later commit might leave it: another hash in this tree
+        write(kit / rel, manifest)
+        check.KIT = kit
+        r = check.Report(CAL10)
+        r.protocol = protocol
+        self.assertEqual(check.manifest_links(r), (["node_modules"], None))
+        r.protocol = {**protocol, "revision": "0" * 40}  # no copy hashes to the protocol's: a failure, not a waiver
+        links, why = check.manifest_links(r)
+        self.assertIsNone(links)
+        self.assertIn("hashes to the protocol's manifest_sha256", why)
+
+    def test_the_manifest_is_chosen_by_its_hash_and_an_unreadable_revision_is_never_a_waiver(self):
+        check = load_check()
+        protocol = read(CAL10 / "protocol.json")
+        rel = "tools/calibration/subject-pack/host/moonaliza-t1-u1-wire/manifest.json"
+        r = check.Report(CAL10)
+        # the tree's copy matches: it is read, whatever the revision holds or whether it can be read at all
+        for revision in (protocol["revision"], "0" * 40, "not-a-commit"):
+            r.protocol = {**protocol, "revision": revision}
+            self.assertEqual(check.manifest_links(r), (["node_modules"], None), revision)
+        older = [c for c in subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "--", rel], capture_output=True, text=True).stdout.split()
+                 if check.text_hash(subprocess.run(["git", "-C", str(ROOT), "show", f"{c}:{rel}"], capture_output=True).stdout) != protocol["subject_pack"]["manifest_sha256"]]
+        if older:  # a revision whose copy differs: the tree's matching copy is still the one read
+            r.protocol = {**protocol, "revision": older[0]}
+            self.assertEqual(check.manifest_links(r), (["node_modules"], None))
+        # a pack in no root: a revision this checkout cannot read fails; a commit that holds no such file declares none
+        gone = {**protocol["subject_pack"], "pack": "no-such-pack"}
+        for revision in ("0" * 40, "not-a-commit"):
+            r.protocol = {**protocol, "subject_pack": gone, "revision": revision}
+            links, why = check.manifest_links(r)
+            self.assertIsNone(links)
+            self.assertTrue(why, revision)
+        have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{protocol['revision']}^{{commit}}"], capture_output=True)
+        if have.returncode == 0:
+            r.protocol = {**protocol, "subject_pack": gone}
+            self.assertEqual(check.manifest_links(r), (None, None))
+
+    def test_text_hash_reads_crlf_and_cr_as_lf(self):
+        """The source hash convention (GPT review of #156): a manifest checked out with CRLF or CR line ends hashes as LF."""
+        check = load_check()
+        lf = b'{\n  "pack": "x",\n  "links": ["node_modules"]\n}\n'
+        crlf, cr = lf.replace(b"\n", b"\r\n"), lf.replace(b"\n", b"\r")
+        self.assertEqual(check.text_hash(lf), hashlib.sha256(lf).hexdigest())
+        self.assertEqual(check.text_hash(crlf), check.text_hash(lf))
+        self.assertEqual(check.text_hash(cr), check.text_hash(lf))
+        self.assertEqual(check.text_hash(lf.replace(b"\n", b"\r\n", 1)), check.text_hash(lf), "mixed line ends")
+        self.assertNotEqual(hashlib.sha256(crlf).hexdigest(), check.text_hash(crlf), "the raw CRLF bytes hash differently")
+        self.assertNotEqual(check.text_hash(lf + b"\n"), check.text_hash(lf), "only line ends are normalised")
+        # the real wire-pack manifest, rewritten with CRLF, still hashes to the protocol's manifest_sha256
+        protocol = read(CAL10 / "protocol.json")
+        raw = (KIT / "subject-pack" / protocol["subject_pack"]["kind"] / protocol["subject_pack"]["pack"] / "manifest.json").read_bytes()
+        self.assertEqual(check.text_hash(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")), protocol["subject_pack"]["manifest_sha256"])
+
+    def test_a_git_timeout_in_manifest_at_revision_is_unknown_never_absent(self):
+        """GPT review of #156: a git call that times out reads as "unknown" (a FAIL for a pack in no root), not a crash."""
+        check = load_check()
+        protocol = read(CAL10 / "protocol.json")
+        rel = "tools/calibration/subject-pack/host/no-such-pack/manifest.json"
+        real = subprocess.run
+        for slow in ("cat-file", "show", "ls-tree"):
+            with self.subTest(slow):
+                def fake(cmd, *a, **kw):
+                    if cmd[:1] == ["git"] and slow in cmd:
+                        self.assertEqual(kw.get("timeout"), check.GIT_TIMEOUT_SECONDS)
+                        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+                    return real(cmd, *a, **kw)
+                with mock.patch.object(check.subprocess, "run", fake):
+                    state, raw, why = check.manifest_at_revision(rel, protocol["revision"])
+                have = real(["git", "-C", str(ROOT), "cat-file", "-e", f"{protocol['revision']}^{{commit}}"], capture_output=True)
+                if have.returncode != 0 and slow != "cat-file":
+                    self.assertEqual(state, "unknown")  # a shallow clone never reaches the later calls
+                    continue
+                self.assertEqual((state, raw), ("unknown", None))
+                self.assertIn("timed out after 60 s", why)
+                self.assertIn(f"git {slow}", why)
+        # and manifest_links turns it into a FAIL with the reason, never a waiver
+        gone = {**protocol["subject_pack"], "pack": "no-such-pack"}
+        r = check.Report(CAL10)
+        r.protocol = {**protocol, "subject_pack": gone}
+        def fake(cmd, *a, **kw):
+            if cmd[:1] == ["git"]:
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(check.subprocess, "run", fake):
+            links, why = check.manifest_links(r)
+        self.assertIsNone(links)
+        self.assertIn("timed out", why)
+
+    def test_a_revision_missing_from_a_shallow_clone_still_fails_and_says_what_to_fetch(self):
+        """Break test F2 (2026-12-01): a --depth 1 clone lacks a frozen run's revision, and the gate failed with no remedy.
+        It still fails ("unknown", never a waiver); in a shallow clone the reason names the fetch, and in a full clone that
+        lacks the revision the reason is unchanged."""
+        check = load_check()
+        with tempfile.TemporaryDirectory() as tmp:
+            src, shallow = Path(tmp) / "src", Path(tmp) / "shallow"
+            src.mkdir()
+            def git(*args, cwd=src):
+                return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            for n in ("1", "2"):
+                (src / "f").write_text(n)
+                git("add", "f")
+                git("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", n)
+            first = git("rev-parse", "HEAD~1")
+            subprocess.run(["git", "clone", "-q", "--depth", "1", src.as_uri(), str(shallow)], check=True, capture_output=True)
+            self.assertEqual(git("rev-parse", "--is-shallow-repository", cwd=shallow), "true")
+            rel = "tools/calibration/subject-pack/host/x/manifest.json"
+            missing = f"the protocol's revision {first} is not a commit this checkout holds"
+            with mock.patch.object(check, "ROOT", shallow):
+                state, raw, why = check.manifest_at_revision(rel, first)
+            self.assertEqual((state, raw), ("unknown", None))
+            self.assertTrue(why.startswith(missing + "; this checkout is a shallow clone"), why)
+            self.assertIn("`git fetch --unshallow origin`", why)
+            with mock.patch.object(check, "ROOT", src):
+                self.assertEqual(check.manifest_at_revision(rel, "0" * 40),
+                                 ("unknown", None, f"the protocol's revision {'0' * 40} is not a commit this checkout holds"))
+                self.assertEqual(check.manifest_at_revision(rel, first), ("absent", None, None), "a full clone reads the revision")
+
+    def test_the_fixture_pack_root_holds_the_kit_fixture_manifest(self):
+        self.assertEqual((KIT_FIX / "packs" / "shared" / "fixture-pack" / "manifest.json").read_bytes(), (KIT_FIX / "manifest.json").read_bytes())
+        self.assertEqual(read(KIT_FIX / "protocol.json")["subject_pack"]["manifest_sha256"], load_check().text_hash((KIT_FIX / "manifest.json").read_bytes()))
+
+    def test_run_4s_five_runs_are_exempt_by_run_id(self):
+        check = load_check()
+        self.assertEqual(sorted(check.PRE_PROVENANCE_RUN_IDS), sorted(read(f / "protocol.json")["run_id"] for f in
+                         sorted((ROOT / "docs" / "evidence" / "2026-11-29").glob("claude-code-calibration-*"))))
+
+    def test_the_builder_refuses_a_run_id_the_run_file_contradicts_and_a_run_file_without_one(self):
+        doc = read(KIT_FIX / "run.json")
+        own = self.root / "run.json"
+        write(own, {**doc, "runId": "wf_own"})
+        out = self.root / "o"
+        p = subprocess.run([sys.executable, str(PROVENANCE), str(own), str(KIT_FIX / "journal.jsonl"), str(KIT_FIX / "grades"), str(out),
+                            "--run-id", "wf_other"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("is not the run file's runId", p.stderr)
+        bare = self.root / "bare.json"
+        write(bare, {k: v for k, v in doc.items() if k != "runId"})
+        p = subprocess.run([sys.executable, str(PROVENANCE), str(bare), str(KIT_FIX / "journal.jsonl"), str(KIT_FIX / "grades"), str(out)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--run-id", p.stderr)
+
+    def test_the_real_calibration_10_record_passes_and_each_tampering_fails(self):
+        self.assertEqual(run_check(CAL10).returncode, 0)
+        lens = lambda d: next(a for a in d["agents"] if a["label"].startswith("lens:"))  # noqa: E731
+        cand = lambda d: next(a for a in d["agents"] if a["label"].startswith("pin:"))  # noqa: E731
+        tamper = {
+            "a lens on another model": lambda d: lens(d).update(model="claude-sonnet-5-5"),
+            "a candidate on another model": lambda d: cand(d).update(model="claude-fable-5-1"),
+            "a lens missing": lambda d: d["agents"].remove(lens(d)),
+            "a link not intact": lambda d: d["grades"]["fix-fable-high"].update(linksIntact={"node_modules": False}),
+            "no seal": lambda d: d.update(seal=None),
+            "another run": lambda d: d.update(run_id="wf_other"),
+            "a grade result changed": lambda d: d["grades"]["pin-fable-medium"].update(PASS=False),
+            "a link check removed": lambda d: d["grades"]["fix-fable-high"].update(linksIntact=None),
+            "a link check dropped": lambda d: d["grades"]["pin-fable-xhigh"].pop("linksIntact"),
+            "the seal and every link check removed": lambda d: [d.update(seal=None)] + [g.update(linksIntact=None) for g in d["grades"].values()],
+        }
+        for name, edit in tamper.items():
+            with self.subTest(name):
+                out = self.root / name.replace(" ", "-") / CAL10.name
+                shutil.copytree(CAL10, out)
+                edit_json(out, "provenance.json", edit)
+                p = run_check(out)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertEqual({rule_of(ln) for ln in lines(p.stdout, "FAIL")}, {"provenance-recorded"}, p.stdout)
+        out = self.root / "missing" / CAL10.name
+        shutil.copytree(CAL10, out)
+        (out / "provenance.json").unlink()
+        p = run_check(out)
+        self.assertIn("provenance.json is missing", p.stdout)
+
+
 class LegacyRuns(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -735,12 +1035,13 @@ class LegacyRuns(unittest.TestCase):
         return lines(p.stdout, "FAIL")
 
     def test_the_real_folders_pass_with_exactly_these_limitations(self):
-        """The three legacy runs carry exactly LEGACY_LIMITS; run 4's five kit runs (4a re-run, T1) pass with none."""
+        """The three legacy runs carry exactly LEGACY_LIMITS; run 4's five kit runs (4a re-run, T1), the Fable
+        re-calibration's two (calibration-9 and -10) and the first Fable review run (calibration-12) pass with none."""
         p = run_check()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(lines(p.stdout, "FAIL"), [])
         self.assertEqual(lines(p.stdout, "LIMIT"), LEGACY_LIMITS)
-        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 8 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
+        self.assertEqual(p.stdout.splitlines()[-1], f"check_calibration_evidence: 11 folder(s), 0 failure(s), {len(LEGACY_LIMITS)} limitation(s)")
 
     def test_the_report_classifies_each_real_folder(self):
         check = load_check()
@@ -1235,7 +1536,12 @@ class Discovery(unittest.TestCase):
                                  "docs/evidence/2026-11-29/claude-code-calibration-5",
                                  "docs/evidence/2026-11-29/claude-code-calibration-6",
                                  "docs/evidence/2026-11-29/claude-code-calibration-7",
-                                 "docs/evidence/2026-11-29/claude-code-calibration-8"])
+                                 "docs/evidence/2026-11-29/claude-code-calibration-8",
+                                 # the Fable re-calibration on claude-fable-5-2 (calibration-9 and -10)
+                                 "docs/evidence/2026-11-30/claude-code-calibration-9",
+                                 "docs/evidence/2026-11-30/claude-code-calibration-10",
+                                 # the Fable review runs under G-3 (calibration-12; calibration-11 not yet run)
+                                 "docs/evidence/2026-12-02/claude-code-calibration-12"])
 
     def test_discovery_matches_both_patterns_once_each(self):
         check = load_check()

@@ -9,7 +9,8 @@ Task state lives in three places today:
     `repairs`, validated fail-closed under rule G5;
   * the host watchdog's per-run JSON (`host_watchdog.load_state`) — the same
     repair counter under the name `repairs_used`, plus `history`,
-    `repair_pending` and `terminal_reason`.
+    `repair_pending`, `terminal_reason` and, while an attempt runs,
+    `in_flight` (ADR-0005).
 
 This module reads all three through one fail-closed interface and compares
 them. The vocabulary mapping lives here, once; no on-disk name changes (agent
