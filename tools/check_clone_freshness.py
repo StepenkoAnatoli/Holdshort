@@ -57,8 +57,25 @@ MAX_LISTED = 5
 
 
 def _git(root: Path, *args: str, timeout: int = 60):
+    # UTF-8, not the locale's encoding: git writes commit subjects in UTF-8 (i18n.logOutputEncoding), and under an
+    # ASCII locale every non-ASCII character of a subject or path read as a replacement character
     return subprocess.run(["git", *args], cwd=root, capture_output=True,
-                          text=True, errors="replace", timeout=timeout)
+                          text=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
 
 
 def live_tip(root: Path) -> tuple[str | None, str]:
@@ -244,27 +261,27 @@ def main(root: Path | None = None, offline: bool = False) -> int:
                   "(weaker: it cannot see the remote move)", file=sys.stderr)
         return 2
     if r.problems:
-        print(f"clone_freshness: FAIL — this clone is not exactly {REMOTE}/{BRANCH}:")
+        _say(f"clone_freshness: FAIL — this clone is not exactly {REMOTE}/{BRANCH}:")
         for problem in r.problems:
             lines = problem.splitlines()
-            print(f"  - {lines[0]}")
+            _say(f"  - {lines[0]}")
             for extra in lines[1:]:
-                print(f"    {extra}")
-        print("  fix: git fetch origin && git status   "
-              "(or work from a clean clone of the pushed tree)")
+                _say(f"    {extra}")
+        _say("  fix: git fetch origin && git status   "
+             "(or work from a clean clone of the pushed tree)")
         if r.tip_source != "live":
-            print(f"  note: remote tip NOT verified (--offline) -- compared against the "
-                  f"last-fetched {REMOTE}/{BRANCH} {(r.tip or '')[:10]}")
+            _say(f"  note: remote tip NOT verified (--offline) -- compared against the "
+                 f"last-fetched {REMOTE}/{BRANCH} {(r.tip or '')[:10]}")
         return 1
     if r.tip_source != "live":
-        print(f"clone_freshness: OK-LOCAL — HEAD {(r.head or '')[:10]} == last-fetched "
-              f"{REMOTE}/{BRANCH}, worktree clean, no local-only commits")
-        print(f"  remote tip NOT verified (--offline): this clone's view of {REMOTE}/{BRANCH} "
-              "is only as fresh as the last fetch; re-run without --offline before a live "
-              "session")
+        _say(f"clone_freshness: OK-LOCAL — HEAD {(r.head or '')[:10]} == last-fetched "
+             f"{REMOTE}/{BRANCH}, worktree clean, no local-only commits")
+        _say(f"  remote tip NOT verified (--offline): this clone's view of {REMOTE}/{BRANCH} "
+             "is only as fresh as the last fetch; re-run without --offline before a live "
+             "session")
         return 0
-    print(f"clone_freshness: OK — HEAD {(r.head or '')[:10]} == {REMOTE}/{BRANCH} "
-          f"(live tip), branch '{r.branch}', worktree clean, no local-only commits")
+    _say(f"clone_freshness: OK — HEAD {(r.head or '')[:10]} == {REMOTE}/{BRANCH} "
+         f"(live tip), branch '{r.branch}', worktree clean, no local-only commits")
     return 0
 
 
