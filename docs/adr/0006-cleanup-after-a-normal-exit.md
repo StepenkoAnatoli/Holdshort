@@ -425,6 +425,33 @@ it. So its pid stays its own while it runs, and signalling it is as safe as sign
 still `Z` (T4). The tests' own `alive()` reads the threads the same way, so a gone check cannot pass on such a
 process.
 
+After the break-test skill's seven-head benchmark of 2026-12-03, written red first against `b3d108e` (B1 and B2 in
+`tools/test_watchdog_crash.py`, Linux), where all eight subtests failed. The benchmark's probes found both defects on
+old heads of #175, and the code was unchanged on `b3d108e`:
+- **B1.** `_pidfds()` tried only `pidfd_open`. Under a sandbox that allows `pidfd_open` and refuses
+  `pidfd_send_signal` (a real seccomp filter, ENOSYS or EPERM, and the same refusal injected), the keeper took pidfds
+  as usable. Every signal of a timeout and of `--cleanup-on-exit` then failed, the command and a `setsid` descendant
+  ran on, and the cleanup was `failed`. `_pidfds()` now also sends signal 0 through this process's own pidfd. A refusal
+  there makes the keeper signal its own children by pid, as without pidfds (R8), and both cleanups end `verified`. The
+  probe detects a refusal of the whole call. A selective policy may pass it while refusing other signals, targets or
+  flags: it shows that the tested call is available, not a general authority to signal. A signal refused later is not
+  retried by pid, and the result still comes from the cleanup's checks of what is left, so a descendant that ended by
+  itself is then reported as killed.
+- **B3.** The break test of this change at `273bba3` found that the new probe made a `pidfd_send_signal` call on every
+  sweep. A policy that traps that call (SIGSYS) instead of failing it then ended the keeper where nothing was left to
+  signal; `b3d108e` verified there. `_signal_descendants` now makes no pidfd call when its scan finds no live
+  descendant, so such a sweep is verified again. That is the whole guarantee. Under a trapping policy, a sweep whose
+  scan finds a live descendant can still end the keeper: at the probe, if the descendant ends before it, or if the
+  policy traps only signal 0; or at the signal itself, as before this change. Written red first against `273bba3` (the
+  case ended by SIGSYS, -31). B1's case now runs in a pid namespace of its own, so no id of its processes reaches the
+  tests' tearDown, which SIGKILLs the ids it collected and could reach a process that took a freed id (this break
+  test's H3; older cases keep that pattern).
+- **B2.** Once the command was reaped, its pid stayed excluded from `_reap_children`. In a pid namespace of the test's
+  own, a child of the keeper that took that pid was never reaped: the keeper's own child that ended, or a descendant's
+  child that the keeper adopted and the cleanup then ended. The kernel kept answering that a child was left, and the
+  cleanup reported `failed` for a tree that was gone. The pid is now left alone only while the command's Popen has not
+  collected its status (`_left_to_popen`), so both cleanups end `verified` (`none-left` when nothing ran).
+
 ## Consequences
 
 - A host can make a task leave nothing running, and learn whether that was verified. On macOS it cannot be.

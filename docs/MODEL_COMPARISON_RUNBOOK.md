@@ -329,6 +329,21 @@ unauthenticated list had it, and v5's first smoke cell
 training-permitted providers there restored it. Check the keyed endpoint list
 for `deepseek/deepseek-v4.1-flash-1017` before a live run.
 
+### manifest-v7: DeepSeek with a 32,000-token output cap
+
+On 2026-12-07 v6's run (`mc-20261207T130457Z-3b4b58`) completed 8 of its 10
+cells; 2 were truncated at 16,000 output tokens, almost all of them reasoning.
+Every call echoed reasoning effort `low` although `medium` was requested; the
+report flags it. The owner chose to raise the cap (2026-12-07).
+`manifest-v7.json` is v6 with the DeepSeek profile renamed
+`deepseek-v4.1-flash-1017-medium-32k`, `max_output_tokens: 32000` and
+`run_limits.max_output_tokens` 320,000; everything else is v6's, and v6 stays
+byte-identical. The GPT profiles keep 16,000, so DeepSeek has twice their
+output budget per cell; a comparison across them should say so. The
+authorization's `data_collection_allowed` must list the new profile id. Worst
+case is about $0.56 for the 10 cells, under `max_usd` 1. Run it as in
+section 5, smoke first, with `--manifest tools/comparison/manifest-v7.json`.
+
 ### A private, held-out task set
 
 The public task set is in this repository, so a model trained on it may have seen the cases and the key (see "What a
