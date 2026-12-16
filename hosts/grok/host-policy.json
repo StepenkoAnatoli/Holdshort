@@ -1,0 +1,21 @@
+{
+  "host": "grok",
+  "description": "Example policy fragment for a Grok / xAI host. Adapt before use.",
+  "profiles": [
+    {
+      "id": "grok-4",
+      "provider": "xai",
+      "model": "grok-4",
+      "notes": "Replace with real qualification evidence and price bounds."
+    },
+    {
+      "id": "grok-3",
+      "provider": "xai",
+      "model": "grok-3",
+      "notes": "Smaller / cheaper profile for mechanical tasks."
+    }
+  ],
+  "human_gate": "none",
+  "isolation_lower_bound": "worktree+branch",
+  "notes": "This file is a template only. Real authorization, pricing, and capability fingerprints belong in the host."
+}
