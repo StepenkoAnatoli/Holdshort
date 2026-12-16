@@ -20,9 +20,10 @@ that primitive (library + CLI), stdlib only:
     `--shared-plan`/`--no-shared-surface` under `--require-shared-plan`)
     refuses unattested spawns fail-closed.
   * `cleanup`: retract the injected Brief, `git worktree remove`, delete the branch —
-    but only when merged into the base (default `main`); an unmerged branch refuses
-    closed unless `--allow-unmerged` (abandonment still consumes its dispatches, and the
-    branch is kept for forensics while the worktree is removed).
+    but only when merged into the base (default `main`, resolved once to a commit); an
+    unmerged branch refuses closed, removing nothing, unless `--allow-unmerged`
+    (abandonment still consumes its dispatches, and the branch is kept for forensics
+    while the worktree is removed). Every refusal comes before anything is removed.
 
 Registry (JSON): the host's `workers` mapping from host-worktree-registry.md, persisted
 instead of in-memory so restarts keep it (spec-v2 §11 duty 8 is the full Outcome Ledger;
@@ -45,6 +46,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 BRIEF_FILENAME = "HOLDSHORT_BRIEF.json"
+SPAWN_BASE = "refs/heads/main"  # each worker starts from the branch main, named in full
 
 
 def _load(name: str, path: Path):
@@ -85,13 +87,24 @@ def _must(cwd: Path, *args: str, env: dict | None, what: str) -> bytes:
     return proc.stdout
 
 
-def _revision(repo: Path, name: str, env: dict | None) -> str:
-    """`name` as git is to be given it (task_ids.unambiguous_revision); FailClosed when git could read it two ways:
-    a tag `main` at a worker's tip stood in for the branch main, so the unmerged branch read as merged."""
+def _base_commit(repo: Path, name: str, env: dict | None) -> str:
+    """The commit `name` names, read once (task_ids.revision_commit); FailClosed when git could read it two ways (a
+    tag `main` at a worker's tip stood in for the branch main, so the unmerged branch read as merged), reads it
+    outside refs/ (HEAD), or it names no commit."""
     try:
-        return ti.unambiguous_revision(name, lambda *args: _git(repo, *args, env=env))
+        return ti.revision_commit(name, lambda *args: _git(repo, *args, env=env))
     except ValueError as e:
         raise FailClosed(f"base {e}") from e
+
+
+def _branch_tip(repo: Path, branch: str, env: dict | None) -> str:
+    """The commit refs/heads/<branch> names, or "" when there is no such branch."""
+    found = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", env=env)
+    tip = ti.git_path(found.stdout) if found.returncode == 0 else ""
+    if found.returncode not in (0, 1) or (tip and not ti.OBJECT_ID.fullmatch(tip)):
+        raise FailClosed(f"branch lookup {branch} failed (exit {found.returncode}): "
+                         f"{found.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+    return tip
 
 
 def load_registry(path: Path) -> dict:
@@ -189,7 +202,9 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     if path.exists():
         raise Refused(f"worktree path {path} already exists")
     wt_root.mkdir(parents=True, exist_ok=True)
-    _must(repo, "worktree", "add", "-b", branch, str(path), "main",
+    # The branch main itself, by its full name: git reads a short name first as a file of that name in its own
+    # directory and then as a tag, before the branch (gitrevisions(7)).
+    _must(repo, "worktree", "add", "-b", branch, str(path), SPAWN_BASE,
           env=env, what=f"worktree add {chosen}")
     try:
         raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -212,38 +227,58 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
 def cleanup(repo: Path, registry_path: Path, task_id: str, *,
             base: str = "main", allow_unmerged: bool = False,
             env: dict | None = None) -> dict:
-    """Retract brief, remove worktree, delete branch iff merged. Returns what was done."""
+    """Retract brief, remove worktree, delete branch iff merged. Returns what was done.
+
+    Everything that can refuse is settled before anything is removed: the base (resolved once, to a commit), the
+    branch's merge state, and the worktree's cleanliness. A refusal leaves the worktree, its Brief, the branch and the
+    registry entry as they were."""
     reg = load_registry(registry_path)
     rec = reg["workers"].get(task_id)
     if rec is None:
         raise Refused(f"no registry entry for {task_id!r} — refusing blind cleanup")
     path, branch = Path(rec["path"]), rec["branch"]
-    merged_into = _revision(repo, base, env)  # before anything is removed
+    merged_into = _base_commit(repo, base, env)
+    # The branch's tip, read once by its full ref name, and whether that commit is in the base. `git branch --merged`
+    # was human output, which a repository's color.branch or color.ui (always) wraps in color escapes, so a merged
+    # branch read as unmerged; a ref name read in full is the one ref, whatever else is named like it.
+    tip = _branch_tip(repo, branch, env)
+    is_merged = False
+    if tip:
+        ancestor = _git(repo, "merge-base", "--is-ancestor", tip, merged_into, env=env)
+        if ancestor.returncode not in (0, 1):
+            raise FailClosed(f"merge check failed (exit {ancestor.returncode}): "
+                             f"{ancestor.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+        is_merged = ancestor.returncode == 0
+    if not is_merged and not allow_unmerged:
+        state = f"not merged into {base}" if tip else "absent"
+        raise Refused(f"{branch} {state} — refusing cleanup, nothing removed "
+                      f"(pass --allow-unmerged to abandon; dispatches stay consumed)")
+    # Never destroy evidence: apart from the injected Brief, which is untracked, a clean worktree is empty-status.
+    # Anything else is uncommitted worker output and refuses closed for the operator, as does a Brief committed on
+    # the branch (the harness bug host_dry_run documents), which retracting the file would turn into a deletion.
+    # Untracked files and submodules are listed as git lists them by default, whatever the repository's config:
+    # status.showUntrackedFiles=no hid untracked output from this check and from `worktree remove`'s own, and the
+    # worktree was removed with it. -z names each path as it is, unquoted.
+    if _must(path, "ls-files", "-z", "--", BRIEF_FILENAME, env=env, what="brief lookup"):
+        raise FailClosed(f"worktree {path}: {BRIEF_FILENAME} is committed on {branch} — the Brief is environment, "
+                         f"never branch content; remove it from the branch before cleanup")
+    status = _must(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none",
+                   env=env, what="worktree status")
+    dirt = [entry for entry in ti.git_records(status) if entry != f"?? {BRIEF_FILENAME}"]
+    if dirt:
+        raise FailClosed(f"worktree {path} has uncommitted content ({'; '.join(dirt)[:200]}) — commit or stash it "
+                         f"before cleanup")
     (path / BRIEF_FILENAME).unlink(missing_ok=True)  # environment, never branch content
-    # Never destroy evidence: after retracting an UNTRACKED brief a clean worktree is
-    # empty-status. Anything else is uncommitted worker output (or a committed brief —
-    # the harness bug host_dry_run documents) and refuses closed for the operator. Untracked files and submodules are
-    # listed as git lists them by default, whatever the repository's config: status.showUntrackedFiles=no hid
-    # untracked output from this check and from `worktree remove`'s own, and the worktree was removed with it.
-    dirt = _must(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
-                 env=env, what="worktree status").decode(**ti.GIT_PATH_TEXT)
-    if dirt.strip():
-        raise FailClosed(f"worktree {path} has uncommitted content after brief retraction "
-                         f"({dirt.strip()[:200]}) — commit or stash it before cleanup")
     _must(repo, "worktree", "remove", str(path), env=env, what=f"worktree remove {task_id}")
-    # for-each-ref prints full ref names in a fixed format; `git branch --merged` is human output, which a
-    # repository's color.branch or color.ui (always) wraps in color escapes, so a merged branch read as unmerged.
-    # The pattern also matches the refs below the branch: the name is compared exactly.
-    merged = _must(repo, "for-each-ref", "--format=%(refname)", f"--merged={merged_into}", f"refs/heads/{branch}",
-                   env=env, what="merged list")
-    is_merged = branch in ti.git_ref_names(merged)
     branch_deleted = False
     if is_merged:
-        _must(repo, "branch", "-d", branch, env=env, what=f"branch delete {branch}")
+        # Deleted as merged into the base, at the commit that check read. `git branch -d` checks a branch against its
+        # upstream, or HEAD when it has none, never against the base: a worker that pushed and then committed again,
+        # or a branch merged into a base other than HEAD, was refused there, after its worktree was gone.
+        if _branch_tip(repo, branch, env) != tip:
+            raise FailClosed(f"{branch} moved after its merge check — branch and registry entry kept")
+        _must(repo, "branch", "-D", branch, env=env, what=f"branch delete {branch}")
         branch_deleted = True
-    elif not allow_unmerged:
-        raise Refused(f"{branch} not merged into {base} — refusing branch delete "
-                      f"(pass --allow-unmerged to abandon; dispatches stay consumed)")
     del reg["workers"][task_id]
     try:
         save_registry(registry_path, reg)

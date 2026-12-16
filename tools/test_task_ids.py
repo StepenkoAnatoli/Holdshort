@@ -12,6 +12,9 @@
   T9. collect_taken reads a worktree path that holds a line separator (CR, U+2028)
   T10. collect_taken reads a branch checked out in another worktree (git marks it "+ ")
   T11. collect_taken reads every sr/<id>/ branch whatever the repository's color, column and sort settings
+  T12. unambiguous_revision refuses special revision names (HEAD, ORIG_HEAD, the worktree forms), a name git reads
+       from a file in its own directory, and a name that names nothing; an ordinary ref or commit id still resolves
+  T13. revision_commit peels an annotated tag to its commit and refuses a name whose object is not a commit
 Run as part of the regression gate (tools/run_regression.py).
 """
 from __future__ import annotations
@@ -268,6 +271,84 @@ class TaskIds(unittest.TestCase):
                 _git(repo, "config", key, value, env=env)
             taken = ti.collect_taken(repo, set(), set())
             self.assertTrue({"a3f9", "b4e0", "c5d1", "d6e2"} <= taken, taken)
+
+
+    def _two_commits(self, tmp: Path, env: dict):
+        """A repo at tmp/repo with two commits, main at the second; (repo, first, second, run)."""
+        repo = tmp / "repo"
+        _git(tmp, "init", "-q", "-b", "main", str(repo), env=env)
+        _git(repo, "config", "user.email", "t@t", env=env)
+        _git(repo, "config", "user.name", "t", env=env)
+        _git(repo, "commit", "-q", "--allow-empty", "-m", "first", env=env)
+        first = _git(repo, "rev-parse", "HEAD", env=env).stdout.strip()
+        _git(repo, "commit", "-q", "--allow-empty", "-m", "second", env=env)
+        second = _git(repo, "rev-parse", "HEAD", env=env).stdout.strip()
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, timeout=60)
+        return repo, first, second, run
+
+    # T12 ---------------------------------------------------------------------
+    # unambiguous_revision listed only the refs/ readings of a name and handed git back a name it found none for:
+    # git reads a name first as a file of that name in its own directory (gitrevisions(7)), so HEAD and the
+    # pseudo-refs passed through, and a file .git/main at another commit stood in for the branch main while the guard
+    # reported the one reading refs/heads/main. Special revision names are refused, even when a ref of that name
+    # exists; so is a name git itself reads otherwise than as the one reading found, and a name that names nothing.
+    def test_t12_special_and_unfound_revision_names_are_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo, first, second, run = self._two_commits(tmp, env)
+            _git(repo, "update-ref", "ORIG_HEAD", first, env=env)
+            _git(repo, "worktree", "add", "-q", "--detach", str(tmp / "wt"), first, env=env)
+            _git(repo, "update-ref", "refs/tags/HEAD", second, env=env)  # the same commit as HEAD: still refused
+            for name in ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "main-worktree/HEAD", "worktrees/wt/HEAD"):
+                with self.subTest(name=name):
+                    with self.assertRaises(ValueError) as refused:
+                        ti.unambiguous_revision(name, run)
+                    self.assertIn(f"{name!r} is a special revision name", str(refused.exception))
+            with self.assertRaises(ValueError) as refused:
+                ti.unambiguous_revision("nosuch", run)
+            self.assertIn("'nosuch' names no ref or commit", str(refused.exception))
+            git_dir = repo / ".git"
+            (git_dir / "main").write_text(first + "\n")
+            (git_dir / "loose").write_text(first + "\n")
+            self.assertEqual(_git(repo, "rev-parse", "main", env=env).stdout.strip(), first, "git reads the file")
+            with self.assertRaises(ValueError) as refused:
+                ti.unambiguous_revision("main", run)
+            self.assertIn("'main' is ambiguous (a file in the git directory, refs/heads/main)", str(refused.exception))
+            with self.assertRaises(ValueError) as refused:
+                ti.unambiguous_revision("loose", run)
+            self.assertIn("'loose' names a file in the git directory, not a ref", str(refused.exception))
+            (git_dir / "main").unlink()
+            self.assertEqual(ti.unambiguous_revision("main", run), "refs/heads/main")
+            self.assertEqual(ti.unambiguous_revision("refs/heads/main", run), "refs/heads/main")
+            self.assertEqual(ti.unambiguous_revision(first[:12], run), first)
+
+    # T13 ---------------------------------------------------------------------
+    # A caller ran `rev-parse --verify` on the reading, which for an annotated tag is the tag object, not its commit:
+    # a release tag at the base never equalled the merge-base. revision_commit resolves the one reading to its
+    # commit once, peeling tags, and refuses a name whose object is no commit.
+    def test_t13_revision_commit_peels_an_annotated_tag_and_refuses_a_non_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = _isolated_env(tmp)
+            repo, first, second, run = self._two_commits(tmp, env)
+            _git(repo, "tag", "-a", "-m", "release", "v1", first, env=env)
+            tag_object = _git(repo, "rev-parse", "refs/tags/v1", env=env).stdout.strip()
+            self.assertNotEqual(tag_object, first)
+            self.assertEqual(ti.revision_commit("v1", run), first)
+            self.assertEqual(ti.revision_commit("main", run), second)
+            self.assertEqual(ti.revision_commit(first[:12], run), first)
+            tree = _git(repo, "rev-parse", "main^{tree}", env=env).stdout.strip()
+            _git(repo, "tag", "-a", "-m", "a tree", "treetag", tree, env=env)
+            for name in (tree, "treetag"):
+                with self.subTest(name=name):
+                    with self.assertRaises(ValueError) as refused:
+                        ti.revision_commit(name, run)
+                    self.assertIn(f"{name!r} names no commit", str(refused.exception))
+            with self.assertRaises(ValueError):
+                ti.revision_commit("HEAD", run)
 
 
 if __name__ == "__main__":

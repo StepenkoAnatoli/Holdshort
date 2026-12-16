@@ -5,8 +5,8 @@
   S2. duplicate task id is REFUSED (exit 1) — no shared checkout, registry untouched
   S3. empty brief / missing profile / invalid id are REFUSED, nothing spawned
   S4. cleanup after merge removes worktree AND branch and unregisters
-  S5. cleanup of an unmerged branch REFUSES the delete (worktree still removed,
-      branch kept for forensics) unless --allow-unmerged abandons it
+  S5. cleanup of an unmerged branch REFUSES before removing anything (worktree, Brief, branch and
+      registry entry all kept) unless --allow-unmerged abandons it
   S6. cleanup of an unknown task id is REFUSED (no blind cleanup)
   S7. corrupt registry fails CLOSED (exit 2), never treated as empty
   S11. cleanup reads a merged branch whose name is not UTF-8 (any locale)
@@ -16,7 +16,11 @@
   S14. cleanup reads a merged branch as merged whatever the repository's color, column and sort settings
   S15. cleanup keeps uncommitted output that the repository's status.showUntrackedFiles=no hides from status
   S16. cleanup refuses a --base git can read two ways (a tag `main`) before removing anything
-  S17. spawn starts no worker from a `main` git can read two ways (git's own refusal; a guard)
+  S17. spawn starts the worker from the branch main though a tag `main` names another commit
+  S18. cleanup with a --base that names nothing refuses before removing anything
+  S19. cleanup of a dirty worktree, or one whose Brief is committed, refuses with the Brief still in place
+  S20. spawn hands git the fully qualified refs/heads/main, so a file .git/main cannot move the start
+  S21. cleanup deletes a branch merged into --base though its upstream, or HEAD, has not got its last commits
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -30,6 +34,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -166,10 +171,16 @@ class SpawnWorker(unittest.TestCase):
              "commit", "-qm", "work", env=self.env)
         with self.assertRaises(sw.Refused):
             sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
-        # worktree gone (brief retracted, checkout removed) but branch kept
-        self.assertFalse(Path(rec["path"]).exists())
+        # A refusal removes nothing: the merge state is settled before the Brief is retracted or the worktree removed.
+        self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "the Brief stays")
+        self.assertTrue((wp / "out.txt").is_file(), "the worktree stays")
+        self.assertIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
         out = _git(self.repo, "branch", "--list", rec["branch"], env=self.env)
         self.assertIn(rec["branch"], out.stdout)
+        done = sw.cleanup(self.repo, self.reg, "a3f9c1d2", allow_unmerged=True, env=self.env)
+        self.assertEqual((done["abandoned"], done["branch_deleted"]), (True, False), done)
+        self.assertFalse(wp.exists(), "abandonment removes the worktree and keeps the branch")
+        self.assertIn(rec["branch"], _git(self.repo, "branch", "--list", rec["branch"], env=self.env).stdout)
         # abandon path: CLI --allow-unmerged drops the registration, keeps the branch
         r = subprocess.run([sys.executable, str(TOOL), "cleanup", "--repo", str(self.repo),
                             "--registry", str(self.tmp / "reg2.json"), "--task-id", "x"],
@@ -378,19 +389,111 @@ class SpawnWorker(unittest.TestCase):
         self.assertIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
 
     # S17 ---------------------------------------------------------------------
-    # spawn starts each worker from `main` by its short name. A tag `main` on another commit cannot move that start:
-    # git's own branch creation refuses a start point that names two refs ("ambiguous object name"), so spawn fails
-    # closed and leaves nothing behind. A guard: this passed before cleanup's base check was added.
-    def test_s17_spawn_starts_no_worker_from_an_ambiguous_main(self):
+    # spawn started each worker from `main` by its short name, which git reads as a tag before the branch: with a tag
+    # `main` on another commit, git's branch creation refused the start ("ambiguous object name") and no worker could
+    # be spawned. The start is the branch itself, refs/heads/main.
+    def test_s17_spawn_starts_from_the_branch_main_whatever_a_tag_main_names(self):
+        main = _git(self.repo, "rev-parse", "refs/heads/main", env=self.env).stdout.strip()
         _git(self.repo, "commit", "--allow-empty", "-qm", "elsewhere", env=self.env)
         _git(self.repo, "tag", "main", env=self.env)
         _git(self.repo, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        rec = self._spawn(task_id="a3f9c1d2")
+        self.assertEqual(_git(self.repo, "rev-parse", f"refs/heads/{rec['branch']}", env=self.env).stdout.strip(),
+                         main)
+
+    # S18 ---------------------------------------------------------------------
+    # cleanup removed the Brief and the worktree before it had read --base: a name that names nothing passed the
+    # name check, the merged-list lookup then failed, and the registry was left naming a removed worktree. The base
+    # is resolved to a commit, and the branch's merge state read, before anything is removed.
+    def test_s18_cleanup_with_a_base_that_names_nothing_removes_nothing(self):
+        rec = self._spawn(task_id="a3f9c1d2")
+        wp = Path(rec["path"])
+        registry = self.reg.read_bytes()
+        for base in ("nosuch", "HEAD"):
+            with self.subTest(base=base):
+                with self.assertRaises(sw.FailClosed) as refused:
+                    sw.cleanup(self.repo, self.reg, "a3f9c1d2", base=base, env=self.env)
+                self.assertIn(f"base {base!r} ", str(refused.exception))
+                self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "the Brief stays")
+                self.assertTrue((wp / "f.txt").is_file(), "the worktree stays")
+                self.assertEqual(self.reg.read_bytes(), registry, "the registry is unchanged")
+
+    # S19 ---------------------------------------------------------------------
+    # The Brief was retracted before the worktree's status was read, so a refusal for uncommitted output (or for a
+    # Brief committed on the branch, which the retraction turned into a deletion) left the worker without its Brief.
+    # The status is read first, the untracked Brief itself excepted; a committed Brief is refused by name.
+    def test_s19_a_refused_dirty_cleanup_keeps_the_brief(self):
+        rec = self._spawn(task_id="a3f9c1d2")
+        wp = Path(rec["path"])
+        (wp / "unsaved.txt").write_text("uncommitted work\n")
         with self.assertRaises(sw.FailClosed) as refused:
-            self._spawn(task_id="a3f9c1d2")
-        self.assertIn("ambiguous", str(refused.exception))
-        self.assertFalse(self.wts.exists() and any(self.wts.iterdir()), "nothing is spawned")
-        self.assertEqual(_git(self.repo, "for-each-ref", "refs/heads/sr/", env=self.env).stdout, "")
-        self.assertFalse(self.reg.exists(), "no registry entry is written")
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertIn("uncommitted content", str(refused.exception))
+        self.assertIn("unsaved.txt", str(refused.exception))
+        self.assertNotIn("HOLDSHORT_BRIEF", str(refused.exception))
+        self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "the Brief stays")
+        (wp / "unsaved.txt").unlink()
+        _git(wp, "add", "HOLDSHORT_BRIEF.json", env=self.env)
+        _git(wp, "commit", "-qm", "the harness bug: a committed Brief", env=self.env)
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", allow_unmerged=True, env=self.env)
+        self.assertIn("HOLDSHORT_BRIEF.json is committed", str(refused.exception))
+        self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "the Brief stays")
+        self.assertIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
+
+    # S20 ---------------------------------------------------------------------
+    # spawn handed git the short name `main`, which git reads first as a file of that name in its own directory
+    # (gitrevisions(7)); cleanup resolves its base, spawn did not. spawn hands git refs/heads/main, the branch itself.
+    def test_s20_spawn_starts_from_the_fully_qualified_main(self):
+        main = _git(self.repo, "rev-parse", "refs/heads/main", env=self.env).stdout.strip()
+        calls = []
+        real = sw._git
+
+        def recording(cwd, *args, env=None):
+            calls.append(args)
+            return real(cwd, *args, env=env)
+        _git(self.repo, "commit", "--allow-empty", "-qm", "elsewhere", env=self.env)
+        other = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        _git(self.repo, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        (self.repo / ".git" / "main").write_text(other + "\n")
+        with mock.patch.object(sw, "_git", recording):
+            rec = self._spawn(task_id="a3f9c1d2")
+        adds = [args for args in calls if args[:2] == ("worktree", "add")]
+        self.assertEqual(adds, [("worktree", "add", "-b", rec["branch"], rec["path"], "refs/heads/main")])
+        self.assertEqual(_git(self.repo, "rev-parse", f"refs/heads/{rec['branch']}", env=self.env).stdout.strip(),
+                         main)
+
+
+    # S21 ---------------------------------------------------------------------
+    # cleanup read the branch as merged into --base, removed the worktree, and then deleted the branch with
+    # `git branch -d`, which checks it against its upstream, or HEAD when it has none, never against --base. A worker
+    # that pushed (-u) and then committed again, merged into main, or a branch merged into a --base other than HEAD,
+    # was refused there: the worktree was gone, the branch kept and the registry left naming a removed checkout.
+    # The branch is deleted as merged into --base, at the commit that check read.
+    def test_s21_a_branch_merged_into_the_base_is_deleted_whatever_its_upstream_or_head(self):
+        origin = self.tmp / "origin.git"
+        _git(self.tmp, "init", "-q", "--bare", str(origin), env=self.env)
+        _git(self.repo, "remote", "add", "origin", str(origin), env=self.env)
+        rec = self._spawn(task_id="a3f9c1d2")
+        wp = Path(rec["path"])
+        _git(wp, "commit", "-q", "--allow-empty", "-m", "pushed", env=self.env)
+        _git(wp, "push", "-q", "-u", "origin", rec["branch"], env=self.env)
+        _git(wp, "commit", "-q", "--allow-empty", "-m", "after the push", env=self.env)
+        _git(self.repo, "merge", "-q", "--no-ff", "-m", "merge", rec["branch"], env=self.env)
+        _git(self.repo, "branch", "release", "main", env=self.env)
+        other = self._spawn(task_id="b4e0d2e3")
+        _git(Path(other["path"]), "commit", "-q", "--allow-empty", "-m", "for release", env=self.env)
+        _git(self.repo, "checkout", "-q", "release", env=self.env)
+        _git(self.repo, "merge", "-q", "--no-ff", "-m", "merge", other["branch"], env=self.env)
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        for task_id, base, worker in (("a3f9c1d2", "main", rec), ("b4e0d2e3", "release", other)):
+            with self.subTest(base=base):
+                done = sw.cleanup(self.repo, self.reg, task_id, base=base, env=self.env)
+                self.assertEqual((done["branch_deleted"], done["abandoned"]), (True, False), done)
+                self.assertFalse(Path(worker["path"]).exists())
+                gone = _git(self.repo, "for-each-ref", f"refs/heads/{worker['branch']}", env=self.env)
+                self.assertEqual(gone.stdout, "")
+                self.assertNotIn(task_id, json.loads(self.reg.read_text())["workers"])
 
 
 if __name__ == "__main__":

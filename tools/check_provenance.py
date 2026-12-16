@@ -19,9 +19,13 @@ Checks, in order (first failure decides):
      pass `--worktree ""` after cleanup and the ledger merge commit is checked
      instead when `--merge-commit` is given)
 
+`--base` and `--merge-commit` are each resolved once, to a commit, before any check:
+an annotated tag is peeled to its commit; a name git can read two ways, a special
+revision name (HEAD, FETCH_HEAD, ...) and a name that names no commit fail closed.
+
 Exit 0 proven; 1 provenance violation (names the offending files/branch);
-2 fail-closed (missing branch, a --base or --merge-commit git can read two ways,
-unreadable git, bad args).
+2 fail-closed (missing branch, a --base or --merge-commit git can read two ways, that is
+special or that names no commit, unreadable git, bad args).
 """
 from __future__ import annotations
 
@@ -81,10 +85,11 @@ def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEX
     return proc.stdout if text is None else proc.stdout.decode(**text)
 
 
-def _revision(repo: Path, name: str, what: str) -> str:
-    """`name` as git is to be given it (task_ids.unambiguous_revision); FailClosed when git could read it two ways."""
+def _commit(repo: Path, name: str, what: str) -> str:
+    """The commit `name` names, read once (task_ids.revision_commit: an annotated tag peeled to its commit);
+    FailClosed when git could read it two ways, reads it outside refs/ (HEAD), or it names no commit."""
     try:
-        return ti.unambiguous_revision(name, lambda *args: _git(repo, *args))
+        return ti.revision_commit(name, lambda *args: _git(repo, *args))
     except ValueError as e:
         raise FailClosed(f"{what} {e}") from e
 
@@ -126,9 +131,14 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
                  text=None)
     if branch not in ti.git_ref_names(refs):
         raise FailClosed(f"branch {branch!r} absent — nothing to prove provenance of")
-    # git reads a short name as the first ref of that name it finds, tags before branches: a tag `main` at the
-    # branch's tip stood in for the branch main, and the empty diff was PROVED. A name with two readings fails closed.
-    base_sha = _must(repo, "rev-parse", "--verify", _revision(repo, base, "base"), what="base resolve").strip()
+    # Each name the caller gave is resolved once, to a commit, before any check uses it. git reads a short name as the
+    # first ref of that name it finds, a file in its own directory and then tags before branches: a tag `main` at the
+    # branch's tip stood in for the branch main, and the empty diff was PROVED. A name with two readings, a special
+    # revision name (HEAD) and a name that names no commit fail closed; an annotated tag is peeled to its commit,
+    # which `rev-parse --verify` alone left as the tag object, so a release tag at the base never equalled the
+    # merge-base.
+    base_sha = _commit(repo, base, "base")
+    merge = _commit(repo, merge_commit, "merge commit") if merge_commit else ""
     # The branch's own ref: git resolves a short name to refs/tags/<name> before refs/heads/<name>, so a tag named as
     # the branch stood in for it.
     tip = _must(repo, "rev-parse", "--verify", f"refs/heads/{branch}", what="branch resolve").strip()
@@ -169,7 +179,6 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         if here[claimed] != f"refs/heads/{branch}":
             raise Violation(f"worktree {worktree!r} is not on {branch!r}")
     if merge_commit:
-        merge = _revision(repo, merge_commit, "merge commit")
         msg = _must(repo, "log", "-1", "--pretty=%H %s", merge, what="merge lookup", text=COMMIT_TEXT)
         if tip not in _must(repo, "log", "--pretty=%H", merge, what="merge history"):
             raise Violation(f"merge commit {merge_commit!r} does not contain {branch!r}")

@@ -23,6 +23,9 @@
        expression fails CLOSED (exit 2)
   P19. a base named in full, a remote-tracking name, or a commit id no ref is named as still proves
   P20. a --merge-commit git can read two ways fails CLOSED
+  P21. a special revision name (HEAD), a name git reads from a file in its own directory, and a name that names
+       nothing fail CLOSED as --base and as --merge-commit
+  P22. an annotated release tag at the base proves (the tag is peeled to its commit)
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -464,6 +467,35 @@ class Provenance(unittest.TestCase):
             cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], merge_commit=other[:12])
         self.assertIn(f"merge commit {other[:12]!r} is ambiguous (refs/tags/{other[:12]}, {other})",
                       str(refused.exception))
+
+
+    # P21 ---------------------------------------------------------------------
+    # The guard handed git back a name it found no ref for, and listed only the refs/ readings: HEAD passed as
+    # --base, and a file .git/main at the branch's tip, which git reads before refs/heads/main, stood in for the
+    # branch main, so an out-of-scope change was PROVED with no files changed. Each fails closed now.
+    def test_p21_a_special_or_unfound_name_fails_closed(self):
+        self._commit("billing.py", "outside\n")
+        tip = _git(self.repo, "rev-parse", f"refs/heads/{BRANCH}", env=self.env).stdout.strip()
+        cases = (("HEAD", "is a special revision name"), ("nosuch", "names no ref or commit"))
+        for name, says in cases:
+            for field, what in (("base", "base"), ("merge_commit", "merge commit")):
+                with self.subTest(name=name, field=field):
+                    with self.assertRaises(cp.FailClosed) as refused:
+                        cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], **{field: name})
+                    self.assertIn(f"{what} {name!r} {says}", str(refused.exception))
+        (self.repo / ".git" / "main").write_text(tip + "\n")
+        r = self._run("--permitted", "src/")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("base 'main' is ambiguous (a file in the git directory, refs/heads/main)", r.stderr)
+
+    # P22 ---------------------------------------------------------------------
+    # The base was resolved with `rev-parse --verify`, which for an annotated tag is the tag object: it never equalled
+    # the merge-base, a commit, so a branch cut from a release tag was a VIOLATION. The base is peeled to its commit.
+    def test_p22_an_annotated_release_tag_at_the_base_proves(self):
+        _git(self.repo, "tag", "-a", "-m", "release 1", "v1", "main", env=self.env)
+        self._commit("src/keep.py", "base\nchange\n")
+        report = cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base="v1")
+        self.assertEqual(report["files"], ["src/keep.py"])
 
 
 if __name__ == "__main__":

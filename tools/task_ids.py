@@ -117,21 +117,23 @@ def git_ref_names(out: bytes, prefix: str = "refs/heads/") -> list[str]:
 
 # A name git may also read as an object id: 4 hex digits (its shortest abbreviation) to 64 (a full SHA-256 id).
 HEX_NAME = re.compile(r"[0-9a-fA-F]{4,64}")
+# A full object id as git prints it (SHA-1 or SHA-256).
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Special revision names, which git reads outside refs/ before any ref (gitrevisions(7)): HEAD, the pseudo-refs
+# (FETCH_HEAD, ORIG_HEAD, MERGE_HEAD, ...; AUTO_MERGE and the other root refs git writes), and another worktree's
+# HEAD or per-worktree refs by the worktree's name. None is a base or a merge commit a caller names: each is refused,
+# whatever refs exist, and the caller names the ref in full or gives the commit id.
+SPECIAL_REVISION = re.compile(r"HEAD|[A-Z_-]*_HEAD|AUTO_MERGE|BISECT_EXPECTED_REV|MERGE_AUTOSTASH|NOTES_MERGE_PARTIAL"
+                              r"|NOTES_MERGE_REF|(?:main-worktree|worktrees/[^/]+)/.+")
 
 
-def unambiguous_revision(name: str, run) -> str:
-    """`name`, a revision a caller gave (a --base, a merge commit), as it is to be handed to git: the full name of the
-    one ref or object it names, or `name` itself when it names neither (HEAD).
-
-    git reads a name as the first of these refs that exists (gitrevisions(7)): `name` itself when it is a full ref
-    name, refs/<name>, refs/tags/<name>, refs/heads/<name>, refs/remotes/<name>, refs/remotes/<name>/HEAD. A hex name
-    is also an object id, read before the refs when it is a full id and after them when abbreviated. So a tag `main`
-    stood in for the branch main, and a tag named as a commit's abbreviated id for that commit. Raises ValueError,
-    naming the readings, when `name` has more than one: a full id that is also a ref's name is refused too. Also
-    when `name` is a revision expression (`main~1`), whose names git reads the same way, or git cannot list the
-    refs. `run(*args)` runs git and returns its CompletedProcess, stdout and stderr as bytes."""
+def _one_reading(name: str, run) -> tuple[str, str]:
+    """(the one reading of `name`, the object id it names); see unambiguous_revision."""
     if run("check-ref-format", "--allow-onelevel", name).returncode != 0:
         raise ValueError(f"{name!r} is not a ref name or a commit id: name the ref, or give the commit id")
+    if SPECIAL_REVISION.fullmatch(name):
+        raise ValueError(f"{name!r} is a special revision name, which git reads outside refs/: name the ref in full, "
+                         f"or give the commit id")
     candidates = ([name] if name.startswith("refs/") else []) + [
         f"refs/{name}", f"refs/tags/{name}", f"refs/heads/{name}", f"refs/remotes/{name}", f"refs/remotes/{name}/HEAD"]
     listed = run("for-each-ref", "--format=%(refname)", *candidates)
@@ -149,7 +151,53 @@ def unambiguous_revision(name: str, run) -> str:
     if len(readings) > 1:
         shown = ", ".join(readings[:4]) + (", ..." if len(readings) > 4 else "")
         raise ValueError(f"{name!r} is ambiguous ({shown}): name the ref in full")
-    return readings[0] if readings else name
+    # git's own reading of the name, which takes a file of that name in its directory before every ref: it must be
+    # the one reading found, or there is none to give.
+    own = run("rev-parse", "--verify", "--quiet", name)
+    if not readings:
+        if own.returncode == 0:
+            raise ValueError(f"{name!r} names a file in the git directory, not a ref or a commit: name the ref in "
+                             f"full, or give the commit id")
+        raise ValueError(f"{name!r} names no ref or commit")
+    reading = readings[0]
+    found = run("rev-parse", "--verify", "--quiet", reading)
+    oid = git_path(found.stdout) if found.returncode == 0 else ""
+    if not OBJECT_ID.fullmatch(oid):
+        raise ValueError(f"{name!r} cannot be read: rev-parse {reading} failed (exit {found.returncode})")
+    if own.returncode != 0 or git_path(own.stdout) != oid:
+        raise ValueError(f"{name!r} is ambiguous (a file in the git directory, {reading}): name the ref in full")
+    return reading, oid
+
+
+def unambiguous_revision(name: str, run) -> str:
+    """`name`, a revision a caller gave (a --base, a merge commit), as it is to be handed to git: the full name of the
+    one ref, or the full id of the one object, that it names.
+
+    git reads a name as the first of these that exists (gitrevisions(7)): a file `name` in its own directory (HEAD,
+    FETCH_HEAD, ORIG_HEAD and the other special revision names live there), `name` itself when it is a full ref name,
+    refs/<name>, refs/tags/<name>, refs/heads/<name>, refs/remotes/<name>, refs/remotes/<name>/HEAD. A hex name is
+    also an object id, read before the refs when it is a full id and after them when abbreviated. So a tag `main`
+    stood in for the branch main, and a tag named as a commit's abbreviated id for that commit. Raises ValueError,
+    naming the readings, when `name` has more than one: a full id that is also a ref's name is refused too, and so is
+    a name git reads otherwise than as the one ref found (a file .git/main stood in for refs/heads/main). Also when
+    `name` is a special revision name (SPECIAL_REVISION), whatever refs exist; when it names nothing, or nothing but
+    a file in the git directory; when it is a revision expression (`main~1`), whose names git reads the same way;
+    or when git cannot list the refs. `run(*args)` runs git and returns its CompletedProcess, stdout and stderr as
+    bytes."""
+    return _one_reading(name, run)[0]
+
+
+def revision_commit(name: str, run) -> str:
+    """The full id of the commit `name` names, read once (unambiguous_revision names the one reading): an annotated
+    tag is peeled to its commit, which `rev-parse --verify` alone does not do (it gives the tag object, which no
+    merge-base equals). Raises ValueError as unambiguous_revision does, and when the object is no commit (a tree,
+    a blob, a tag of either)."""
+    reading, oid = _one_reading(name, run)
+    peeled = run("rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}")
+    commit = git_path(peeled.stdout) if peeled.returncode == 0 else ""
+    if not OBJECT_ID.fullmatch(commit):
+        raise ValueError(f"{name!r} names no commit ({reading} is {oid})")
+    return commit
 
 
 def collect_taken(repo_root: Path, registry_ids: set[str] | None = None,
