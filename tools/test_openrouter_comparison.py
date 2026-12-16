@@ -1377,6 +1377,101 @@ class OpenRouterRun(Temp):
                 fx.runner(live=False).rescore()
         self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), before)
 
+    def two_profile_journal(self, change):
+        """A dry run's real journal over two profiles with rows changed; returns (fixture, the changed lines)."""
+        fx = build(self, profiles=[or_profile(), deepseek_profile()])
+        fx.runner(live=False).run()
+        path = fx.private / "mc-test-run" / "journal.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        lines = change(rows)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return fx, lines
+
+    def snapshot(self, fx) -> dict:
+        """The bytes of every file under the evidence directory and the run's private directory."""
+        out = {}
+        for top in (fx.evidence, fx.private / "mc-test-run"):
+            for path in sorted(top.rglob("*")) if top.exists() else ():
+                if path.is_file():
+                    out[str(path)] = path.read_bytes()
+        return out
+
+    def test_a_legacy_row_without_case_detail_sets_no_case_baseline(self):
+        """GPT's mixed legacy/current fixture: the earliest scored end has no case detail (legacy), the next keeps
+        its full case map, and a scored end of the other profile lacks one case (aggregate totals unchanged). The case
+        detail has its own baseline, the first row that holds one, so the disagreeing row refuses at load with both
+        lines, for resume, export and re-score, and nothing is written (GPT round 15 of #195, F1)."""
+        def change(rows):
+            scored = [i for i, r in enumerate(rows) if r["event"] == "end" and r.get("score")]
+            first, second = scored[0], scored[1]
+            other = next(i for i in scored if i > second and rows[i]["profile_id"] != rows[second]["profile_id"])
+            rows[first]["score"].pop("cases")
+            cases = rows[other]["score"]["cases"]
+            cases.pop(next(cid for cid, dims in cases.items() if "route" in dims))
+            return second + 1, other + 1
+        fx, (baseline, line) = self.two_profile_journal(change)
+        before = self.snapshot(fx)
+        for action in ("run", "export", "rescore"):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} holds per-case detail .* line "
+                                                           f"{baseline}'s"):
+                    getattr(fx.runner(live=False), action)()
+                self.assertEqual(self.snapshot(fx), before)
+
+        # mixed legacy and current rows that agree are accepted: run, export and re-score of retained scores
+        def mixed(rows):
+            scored = [i for i, r in enumerate(rows) if r["event"] == "end" and r.get("score")]
+            for i in scored[::2]:
+                rows[i]["score"].pop("cases")
+            return 0, 0
+        fx, _ = self.two_profile_journal(mixed)
+        fx.runner(live=False).run()
+        fx.runner(live=False).export()
+        fx.runner(live=False).rescore()
+
+    def test_a_row_the_export_or_report_cannot_take_refuses_before_resume_advances(self):
+        """Unmocked rows the load checks pass but the export projection or the report cannot take: a 301-character
+        reason (guard_export refuses it) and a settings_echo without reasoning_effort (the report reads it). A
+        resume runs the export projection first, read-only, so it refuses with the row's line before any cell is
+        sent or any line appended; export and re-score refuse with the line and leave every evidence byte as it was
+        (GPT round 15 of #195, F2)."""
+        from unittest import mock
+        edits = {"reason": ("x" * 301, "reason is too long"),
+                 "settings_echo": ({"reasoning_effort_echoed": True}, r"cannot be reported \(KeyError\)")}
+        for field, (value, why) in edits.items():
+            with self.subTest(field=field):
+                def change(rows, field=field, value=value):
+                    index = self.first_completed_end(rows)
+                    rows[index][field] = value
+                    last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+                    del rows[last_start + 1:]  # later cells are still scheduled, and this one is unfinished
+                    return index
+                fx, line = self.journal_with(change)
+                before = self.snapshot(fx)
+                with mock.patch.object(rn.Runner, "_transport_for", side_effect=AssertionError("a cell was sent")):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        fx.runner(live=False).run()
+                self.assertEqual(self.snapshot(fx), before)  # no journal line appended, no raw file, no evidence
+                for action in ("export", "rescore"):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        getattr(fx.runner(live=False), action)()
+                    self.assertEqual(self.snapshot(fx), before)
+        # the nullable and legacy shapes these readers take are accepted: a null reason and settings_echo, an echo
+        # that carries its effort
+        def nullable(rows):
+            for row in rows:
+                if row["event"] == "end":
+                    row["reason"] = None
+                    row["settings_echo"] = None
+            index = self.first_completed_end(rows)
+            rows[index]["settings_echo"] = {"reasoning_effort_echoed": True, "reasoning_effort": "medium"}
+            last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+            del rows[last_start + 1:]
+            return 0
+        fx, _ = self.journal_with(nullable)
+        fx.runner(live=False).run()
+        self.assertIn("Echoed reasoning effort: `medium`", (fx.evidence / "report.md").read_text(encoding="utf-8"))
+
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
         calls and usd present (an explicit null usd is valid, a missing one is not), a nonce is a string when
