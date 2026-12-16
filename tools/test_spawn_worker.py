@@ -43,6 +43,11 @@
        and says so when the rollback itself fails
   S33. for an entry from before spawn recorded the git directory, only git's own names for it (its directory's name,
        or that name with a number added) block --confirm-removed, never another registered worker's
+  S34. a Brief or shared plan that cannot be written as JSON is refused before anything is created
+  S35. a `git worktree add` that fails after creating the worktree and branch (a failing post-checkout hook) is rolled
+       back, and what is left is reported
+  S36. another legacy worker's git directory is excluded by its verified identity (its own git link), not by its
+       directory's name: a numbered git directory git gave it on a clash does not block a removed worker
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -1000,6 +1005,64 @@ class SpawnWorker(unittest.TestCase):
         for other, wp in ((longer, lwp), (numbered, nwp)):
             self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "the other workers are not disturbed")
             self.assertTrue(self._branch(other))
+
+
+    def _nothing_spawned(self, task_id: str):
+        self.assertFalse((self.wts / task_id).exists(), "no worktree is left")
+        self.assertEqual(_git(self.repo, "for-each-ref", f"refs/heads/sr/{task_id}/", env=self.env).stdout, "",
+                         "no branch is left")
+        self.assertFalse(self.reg.exists() and task_id in json.loads(self.reg.read_text())["workers"])
+
+    # S34 ---------------------------------------------------------------------
+    # spawn serialized the Brief, and the registry record with the shared plan's note, only after `git worktree add`,
+    # catching OSError alone: a Brief holding a set (TypeError) left the worktree and branch with no registry entry.
+    # Both are written as JSON before anything is created, and refused if they cannot be.
+    def test_s34_a_brief_or_plan_that_is_not_json_is_refused_before_anything_is_created(self):
+        for task_id, kw in (("a3f9c1d2", {"brief": {"objective": {"a set"}}}),
+                            ("b4e0d2e3", {"shared": {"env_scope": "x", "note": {"a set"}}})):
+            with self.subTest(arg=next(iter(kw))):
+                with self.assertRaises(sw.Refused) as refused:
+                    self._spawn(task_id=task_id, **kw)
+                self.assertIn("JSON", str(refused.exception))
+                self._nothing_spawned(task_id)
+
+    # S35 ---------------------------------------------------------------------
+    # `git worktree add` can fail after it created the worktree and branch (a post-checkout hook exiting 1 makes it
+    # exit 1 with both in place); spawn raised its error and left them. What a failed add created (the path did not
+    # exist and the branch was not taken before it) is rolled back, and anything left is reported.
+    def test_s35_a_failed_worktree_add_that_created_state_is_rolled_back(self):
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with self.assertRaises(sw.FailClosed) as refused:
+            self._spawn(task_id="a3f9c1d2")
+        self.assertIn("spawn rolled back", str(refused.exception))
+        self._nothing_spawned("a3f9c1d2")
+
+    # S36 ---------------------------------------------------------------------
+    # The legacy rule excluded another worker's git directory by that worker's directory name. git names a worktree's
+    # git directory after its directory with a number added on a clash, so a worker "a3f912" spawned while a stale git
+    # directory of that name was there got "a3f9121": that name was not excluded, and a removed legacy worker
+    # "a3f9" could not be finished. Another worker's git directory is now its verified one (recorded, or read from its
+    # own git link); one that cannot be verified still blocks.
+    def test_s36_a_legacy_entry_is_not_blocked_by_another_workers_numbered_git_directory(self):
+        stale = self.repo / ".git" / "worktrees" / "a3f912"  # a git directory left behind by a worktree long gone
+        stale.mkdir(parents=True)
+        numbered, nwp = self._merged_worker("a3f912")
+        shutil.rmtree(stale)
+        gitdir = _git(nwp, "rev-parse", "--absolute-git-dir", env=self.env).stdout.strip()
+        self.assertEqual(Path(gitdir).name, "a3f9121", "git numbered it on the clash")
+        short, swp = self._merged_worker("a3f9")
+        doc = json.loads(self.reg.read_text())
+        for task_id in ("a3f9", "a3f912"):
+            del doc["workers"][task_id]["gitdir"]
+        self.reg.write_text(json.dumps(doc))
+        _git(self.repo, "worktree", "remove", "--force", str(swp), env=self.env)
+        done = sw.cleanup(self.repo, self.reg, "a3f9", confirm_removed=True, env=self.env)
+        self.assertEqual((done["resumed"], done["branch_deleted"]), (True, True), done)
+        self.assertTrue((nwp / "HOLDSHORT_BRIEF.json").is_file(), "the other worker is not disturbed")
+        self.assertTrue(self._branch(numbered))
 
 
 if __name__ == "__main__":

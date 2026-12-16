@@ -211,16 +211,35 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     path = wt_root / chosen
     if path.exists():
         raise Refused(f"worktree path {path} already exists")
+    if _branch_tip(repo, branch, env):
+        raise Refused(f"branch {branch} already exists — refusing a shared checkout")
+    # Everything this spawn will write is written as JSON first, before anything is created: a Brief holding a set,
+    # or a shared plan's note that JSON cannot hold, raised TypeError after `git worktree add` and left the worktree
+    # and its branch with no registry entry.
+    try:
+        raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        json.dumps({"workers": {**reg["workers"], chosen: {"shared": plan}}}, indent=2, sort_keys=True)
+    except (TypeError, ValueError, RecursionError) as e:
+        raise Refused(f"the Brief or the shared plan cannot be written as JSON ({e}) — nothing created") from e
+    fp = brief_fingerprint(raw)
     wt_root.mkdir(parents=True, exist_ok=True)
-    # The branch main itself, by its full name: git reads a short name first as a file of that name in its own
-    # directory and then as a tag, before the branch (gitrevisions(7)).
-    _must(repo, "worktree", "add", "-b", branch, str(path), SPAWN_BASE,
-          env=env, what=f"worktree add {chosen}")
+
     def rolled_back(why: str) -> FailClosed:
-        """Removes what this spawn created (the worktree, with its Brief, and the new branch) and says whether it
-        could: every rollback looked at nothing, and the branch was never removed."""
+        """Removes what this spawn created and says whether it could. The path did not exist and the branch was not
+        there before `git worktree add`, so a worktree git lists at the path and the branch are this spawn's own;
+        each is removed only if it is there, and what is still there afterwards is reported."""
         left = []
-        for args in (("worktree", "remove", "--force", str(path)), ("branch", "-D", branch)):
+        try:
+            listed = any(_same_path(tree["path"], path) for tree in _worktrees(repo, env))
+        except FailClosed as e:
+            listed, left = False, [f"the worktree list could not be read ({e})"]
+        steps = ([("worktree", "remove", "--force", str(path))] if listed else [])
+        try:
+            if _branch_tip(repo, branch, env):
+                steps.append(("branch", "-D", branch))
+        except FailClosed as e:
+            left.append(f"the branch could not be read ({e})")
+        for args in steps:
             try:
                 done = _git(repo, *args, env=env)
                 if done.returncode != 0:
@@ -228,15 +247,31 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
                                 f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
             except FailClosed as e:
                 left.append(f"`git {args[0]} {args[1]}`: {e}")
+        if _path_kind(path, follow=False) != "absent":
+            left.append(f"{path} is still there ({_path_kind(path, follow=False)})")
+        try:
+            if _branch_tip(repo, branch, env):
+                left.append(f"the branch {branch} is still there")
+        except FailClosed as e:
+            left.append(f"the branch could not be read again ({e})")
         if not left:
             return FailClosed(f"{why}, spawn rolled back")
-        return FailClosed(f"{why}, spawn NOT fully rolled back ({'; '.join(left)}) — the worktree {path} and the "
-                          f"branch {branch} may be left: remove them by hand")
+        return FailClosed(f"{why}, spawn NOT fully rolled back ({'; '.join(left)}) — remove the worktree {path} and "
+                          f"the branch {branch} by hand")
 
+    # The branch main itself, by its full name: git reads a short name first as a file of that name in its own
+    # directory and then as a tag, before the branch (gitrevisions(7)). `git worktree add` can fail after creating
+    # the worktree and the branch (a post-checkout hook that exits 1 makes it exit 1 with both in place): what it
+    # left is rolled back and reported.
     try:
-        raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        added = _git(repo, "worktree", "add", "-b", branch, str(path), SPAWN_BASE, env=env)
+    except FailClosed as e:
+        raise rolled_back(f"worktree add {chosen} failed ({e})") from e
+    if added.returncode != 0:
+        raise rolled_back(f"worktree add {chosen} failed (exit {added.returncode}): "
+                          f"{added.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+    try:
         (path / BRIEF_FILENAME).write_bytes(raw)
-        fp = brief_fingerprint(raw)
     except OSError as e:
         raise rolled_back(f"brief injection failed ({e})") from e
     # The worktree's own git directory, its identity from birth: `git worktree move` keeps it and `git worktree
@@ -383,21 +418,34 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         left += [f"its git directory {d} ({_path_kind(d, follow=False)})" for d in dict.fromkeys(known)]
         if not known:
             # An entry from before spawn recorded the git directory: git names it after the worktree's directory,
-            # with a number added on a clash, and `git worktree move` keeps that name. Only those names count, and
-            # not one that is another registered worker's own (a worker "a3f912" beside "a3f9"); a name that only
-            # begins like it ("a3f9c1d2") is another worker's.
+            # with a number added on a clash, and `git worktree move` keeps that name. Only those names count
+            # ("a3f9c1d2" is not one of "a3f9"'s), and not a git directory verified as another registered worker's:
+            # recorded at its spawn, or read from its own worktree's git link. A name says nothing about whose it is
+            # (git gave a worker "a3f912" the git directory "a3f9121" on a clash), so one no worker is verified to
+            # own still blocks.
             admin = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-common-dir", env=env,
                                                  what="git common directory"))) / "worktrees"
-            others = set()
+            others = set()  # the other workers' git directories, each verified, never guessed from a name
             for tid, other in reg["workers"].items():
-                if tid != task_id and isinstance(other, dict):
-                    others.add(Path(str(other.get("path", ""))).name)
-                    if isinstance(other.get("gitdir"), str):
-                        others.add(Path(other["gitdir"]).name)
+                if tid == task_id or not isinstance(other, dict):
+                    continue
+                recorded = other.get("gitdir")
+                if isinstance(recorded, str) and recorded:
+                    others.add(os.path.normcase(os.path.realpath(recorded)))
+                    continue
+                where = other.get("path")
+                if isinstance(where, str) and where and _path_kind(where) == "dir":
+                    try:
+                        linked = _git(Path(where), "rev-parse", "--absolute-git-dir", env=env)
+                    except FailClosed:
+                        continue
+                    if linked.returncode == 0:
+                        others.add(os.path.normcase(os.path.realpath(ti.git_path(linked.stdout))))
             try:
                 named = sorted(entry.name for entry in os.scandir(admin)
-                               if entry.name not in others and (entry.name == path.name or (
-                                   entry.name.startswith(path.name) and entry.name[len(path.name):].isdigit())))
+                               if os.path.normcase(os.path.realpath(entry.path)) not in others and (
+                                   entry.name == path.name or (entry.name.startswith(path.name)
+                                                               and entry.name[len(path.name):].isdigit())))
             except FileNotFoundError:
                 named = []
             except OSError as e:
