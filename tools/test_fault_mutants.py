@@ -6928,6 +6928,34 @@ class Matcher(unittest.TestCase):
             self.assertTrue(proved)
             self.assertIn([st.st_dev, st.st_ino], files)
 
+    def test_r49_f1_a_relative_script_link_has_the_absolute_spellings_identity_and_digest(self):
+        """GPT on 6208d75, F1: the relative script's digest was read by a completion's open (O_NOFOLLOW), so a
+        relative script whose last component is a link had a proved walk and its identity but no digest, while its
+        absolute spelling hashed the file it names: a relative link to the unchanged keeper, with a working directory
+        given, was no repository program. Now a launch's operand is read as the child's own lookup reads it (a last
+        link followed, from the directory entered), bounded to a regular file, and only when the descriptor opened is
+        the object the proved walk identified. Paired: the relative and the absolute spelling, the same identity and
+        digest, both a repository program. Controls: an identity other than the walk's gives no digest; a line's
+        written digest (a completion's) still never reads through a last link."""
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            Path(td, "s.py").write_text("pass\n", encoding="utf-8")
+            os.symlink("s.py", os.path.join(td, "l.py"))
+            st = os.stat(Path(td, "s.py"))
+            sha = hashlib.sha256(b"pass\n").hexdigest()
+            head = {"s.py": sha}
+            for operand in ("l.py", os.path.join(td, "l.py")):
+                with self.subTest(operand=operand):
+                    got = tool._launch_identity(PY, [PY, operand], td, None)
+                    self.assertEqual(got.get("unproved", []), [])
+                    self.assertEqual((got["script"], got["script_id"], got["script_sha"]),
+                                     (os.path.join(td, "s.py"), [st.st_dev, st.st_ino], sha))  # GPT's pair
+                    self.assertTrue(tool._repo_program(dict(got, **{"class": "repo"}), td, head))
+            self.assertIsNone(tool._file_sha("l.py", None, expect=[st.st_dev, st.st_ino + 1]))  # not the walk's
+            self.assertEqual(tool._file_sha(os.path.join(td, "l.py"), expect=[st.st_dev, st.st_ino]), sha)
+            self.assertIsNone(tool._file_sha(os.path.join(td, "l.py")))  # a completion: never through a last link
+
     def test_r48_f1_the_childs_own_spellings_are_proved_not_rewritten_ones(self):
         """GPT on 48447fa, F1: the launch proved rewritten operands: its working directory with a "/" appended, and
         each relative operand joined to that directory's spelling; at the whole-path limit these are other lookups

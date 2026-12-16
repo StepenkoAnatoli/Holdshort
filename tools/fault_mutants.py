@@ -5370,18 +5370,23 @@ def _fd_sha(fd: int, size: int) -> str | None:
     return None if os.pread(fd, 1, size) else h.hexdigest()
 
 
-def _file_sha(path: str | None, dir_fd: int | None = None) -> str | None:
+def _file_sha(path: str | None, dir_fd: int | None = None, expect: list | None = None) -> str | None:
     """The sha256 of the regular file path names, read as a completion reads it (COMPLETION_OPEN: never blocking on
     a FIFO, never through a last link, within COMPLETION_LIMIT, exactly its size); None for anything else (GPT on
     7cc1cbf, F5: the class, a launch's script digest and a line's written digest). A relative path with dir_fd: from
-    that directory (GPT on 48447fa, F1)."""
+    that directory (GPT on 48447fa, F1). With expect, a launch's operand: read as the child's own lookup reads it (a
+    last link followed), and only from a descriptor that is the object of that identity, the proved walk's; else
+    None (GPT on 6208d75, F1). A completion's evidence never follows a last link."""
+    flags = COMPLETION_OPEN if expect is None else COMPLETION_OPEN & ~getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, COMPLETION_OPEN, dir_fd=dir_fd)
+        fd = os.open(path, flags, dir_fd=dir_fd)
     except (OSError, TypeError, ValueError):
         return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > COMPLETION_LIMIT:
+            return None
+        if expect is not None and [st.st_dev, st.st_ino] != list(expect):
             return None
         return _fd_sha(fd, st.st_size)
     except OSError:
@@ -5508,9 +5513,11 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             return None
         real = os.path.realpath(os.path.join(where, operand))
         known[real] = at(operand, real)
-        digests[real] = (_file_sha(operand, entered) if given_cwd is not None and not os.path.isabs(operand)
-                         and entered is not None else _file_sha(real))  # its bytes, read from the directory entered
-        return real
+        ident = known[real][0]  # the proved walk's object: its bytes, read as the child's lookup reads them (a last
+        relative = given_cwd is not None and not os.path.isabs(operand) and entered is not None  # link followed),
+        digests[real] = (None if ident is None else _file_sha(operand, entered, expect=ident) if relative  # from
+                         else _file_sha(real, expect=ident))  # the directory entered, of that object (GPT on
+        return real  # 6208d75, F1)
     digests: dict = {}
     out["script"] = script(argv, "script")
     out["script_sha"] = digests.get(out["script"])
