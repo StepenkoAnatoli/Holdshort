@@ -12652,3 +12652,34 @@ test('GPT review of #193, round 49 (R49-6): a reading\'s age is shown in millise
     'max 30, 60000 ms: decide delegate; usage (age 1 min, max 30)'
   ]);
 });
+
+// R50-1: Gate 4 admits on the exact comparison (R49-4), but the binding note, the recorded projection and the choice of
+// the binding window came from doubles. A projection equal to its limit, 0.0000271 + 229000 tokens at 0.0001 per Mtok
+// against 0.00417 - 0.00412 (both 0.00005), was admitted with the note "projected 0.0001 <= 0", and of two windows the
+// one whose slack is exactly 0 was passed over for one whose doubles' slack was smaller though its exact slack is not
+test('GPT review of #193, round 50 (R50-1): Gate 4 records and shows the binding window from the exact projection and limit', () => {
+  const read = [];
+  for (const [label, five, seven, mutate] of [
+    ['equal at 0.00005', 0.0000271, 0.05, (u) => { Object.assign(u.windows.five_hour, { 'stop-at': 0.00417, 'lead-reserve': 0.00412, 'utilization-per-mtok': 0.0001 }); }],
+    // five_hour's exact slack is 0 (its doubles' is 1.1e-16), seven_day's is 2e-17 (its doubles' is 0)
+    ['two windows', 0.6498626, 0.13549999999999998, (u) => {
+      Object.assign(u.windows.five_hour, { 'stop-at': 0.9, 'lead-reserve': 0.25, 'utilization-per-mtok': 0.0006 });
+      Object.assign(u.windows.seven_day, { 'stop-at': 0.5, 'lead-reserve': 0.25, 'utilization-per-mtok': 0.5 });
+    }],
+    // control: the default windows, five_hour binding by a wide margin
+    ['default', 0.2, 0.05, () => {}]
+  ]) {
+    const policy = usagePolicy(mutate);
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW, { five, seven }), NOW, policy).code, 0);
+    const d = decideOn(req({ taskId: 'r501' }), trace, policy);
+    const c = d.decision.candidates['cc-opus-high'];
+    const w = d.decision.usage.windows;
+    read.push(`${label}: ${d.route}; ${c.walkthrough[3].note.split('; ').find((s) => s.startsWith('usage window'))}; recorded five_hour ${w.five_hour.projected}, seven_day ${w.seven_day.projected}`);
+  }
+  assert.deepEqual(read, [
+    'equal at 0.00005: delegate; usage window five_hour binds: projected 0.0001 <= 0.0001; recorded five_hour 0.0001, seven_day 0.0637',
+    'two windows: delegate; usage window five_hour binds: projected 0.65 <= 0.65; recorded five_hour 0.65, seven_day 0.25',
+    'default: delegate; usage window five_hour binds: projected 0.255 <= 0.85; recorded five_hour 0.255, seven_day 0.0637'
+  ]);
+});

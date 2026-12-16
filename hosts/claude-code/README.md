@@ -2041,7 +2041,11 @@ The decision file carries
 `projected` is the chosen profile's projection (the set's, for speculative), `null` when the route is blocked. It
 also carries `usage-tokens`, the tokens projected for the chosen profile (the set's sum, for speculative). The decision ledger record carries `usage-tokens` as an additive
 field. The Gate 4 note in the walkthrough names the binding window (`usage window five_hour binds: projected
-0.2273 <= 0.65` for a default `build-core` unit against the reading above). Uncertainty says
+0.2273 <= 0.65` for a default `build-core` unit against the reading above). `projected`, and the note's two numbers,
+are the exact projection and limit of step 3 rounded to 4 decimals, a half up, so they never read against the
+comparison, and the binding window is the one with the least exact slack (GPT review of #193, round 50: R50-1: from
+the doubles, 0.0000271 + 229000 tokens at 0.0001 per Mtok against 0.00417 - 0.00412, both exactly 0.00005, was
+admitted with the note `projected 0.0001 <= 0`). Uncertainty says
 `usage windows: coefficients host-declared (<coefficient-basis>)`.
 
 `dispatch` re-checks steps 1-3 at its `--now`, against the decision's `usage-tokens` plus every dispatch the

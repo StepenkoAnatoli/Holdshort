@@ -2359,11 +2359,9 @@ function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, sin
   let binding = null;
   for (const [name, w] of Object.entries(cfg.windows)) {
     const r = ownValue(reading.windows, name);
-    const p = r.utilization + ((since.tokens + tokens) / 1e6) * w['utilization-per-mtok'];
-    const limit = usageLimit(w);
     // compared exactly, from the reading and the policy as written and the tokens as a count: the doubles' difference was
     // allowed 1e-12, so 0.65 + 229000 tokens at 1e-12 per Mtok (0.650000000000229) passed a limit of 0.9 - 0.25
-    // (GPT review of #193, round 49: R49-4). The doubles stay for what is shown and recorded
+    // (GPT review of #193, round 49: R49-4). What is shown and recorded is rounded from the same exact values (R50-1)
     const [un, ud] = ratioOf(r.utilization);
     const [cn, cd] = ratioOf(w['utilization-per-mtok']);
     const [sn, sd] = ratioOf(w['stop-at']);
@@ -2373,25 +2371,33 @@ function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, sin
     if (compareRatio(exactP, exactLimit) > 0) {
       const defer = isoMs(r['resets-at']) < deadlineMs ? '; defer until the reset' : '';
       const with_ = since.tokens ? ` (with ${since.tokens} tokens dispatched and not in the reading)` : '';
-      // at 4 decimals, unless they would read as equal or the wrong way round: then both as the decimals they are
-      const plain = round4(p) > round4(limit);
-      const shown = (x, e) => (plain ? round4(x) : decimalOf(e) ?? x);
-      return { reason: `usage window ${name}: projected ${shown(p, exactP)}${with_} > ${shown(limit, exactLimit)} (stop-at ${w['stop-at']} - lead-reserve ${w['lead-reserve']}); resets ${r['resets-at']}${defer}` };
+      // at 4 decimals, unless they would read as equal: then both as the decimals they are
+      const p4 = ratioRounded(exactP, 4);
+      const l4 = ratioRounded(exactLimit, 4);
+      const shown = (x4, e) => (p4 > l4 ? x4 : decimalOf(e) ?? x4);
+      return { reason: `usage window ${name}: projected ${shown(p4, exactP)}${with_} > ${shown(l4, exactLimit)} (stop-at ${w['stop-at']} - lead-reserve ${w['lead-reserve']}); resets ${r['resets-at']}${defer}` };
     }
-    setOwn(projected, name, p);
-    if (!binding || limit - p < binding.slack) binding = { name, slack: limit - p, projected: p, limit };
+    // the projection recorded and the binding note are the exact values rounded to 4 decimals, a half up, which keeps
+    // projected <= limit as the comparison found it, and the binding window is the one with the least exact slack. From
+    // the doubles, 0.0000271 + 229000 tokens at 0.0001 per Mtok against 0.00417 - 0.00412, both 0.00005, was admitted as
+    // "projected 0.0001 <= 0", and a window whose exact slack is 0 was passed over for one whose doubles' slack was smaller
+    // (GPT review of #193, round 50: R50-1)
+    const slack = [exactLimit[0] * exactP[1] - exactP[0] * exactLimit[1], exactLimit[1] * exactP[1]];
+    setOwn(projected, name, ratioRounded(exactP, 4));
+    if (!binding || compareRatio(slack, binding.slack) < 0) binding = { name, slack, projected: ratioRounded(exactP, 4), limit: ratioRounded(exactLimit, 4) };
   }
   return { reason: null, projected, binding };
 }
 
-// the decision's usage block: the reading, its age, and per window the projection for the chosen profile (null if blocked)
+// the decision's usage block: the reading, its age, and per window the projection for the chosen profile (null if blocked),
+// as usageWalk rounded it from the exact value (R50-1)
 function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   if (!reading) return { 'reading-ts': null, 'reading-age-minutes': null, 'dispatched-not-in-reading-tokens': null, windows: {} };
   const windows = {};
   for (const [name, w] of Object.entries(cfg.windows)) {
     const r = ownValue(reading.windows, name);
     if (!r) continue;
-    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? round4(ownValue(chosenProjected, name)) : null, 'headroom-mtok': since.inexact ? null : headroomMtok(name, w, r.utilization, since.tokens) });
+    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? ownValue(chosenProjected, name) : null, 'headroom-mtok': since.inexact ? null : headroomMtok(name, w, r.utilization, since.tokens) });
   }
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown || since.inexact ? null : since.tokens, windows };
 }
@@ -2839,7 +2845,7 @@ function gate4(ctx, pr, id, kind, out) {
     const u = usageWalk(ctx.usage.cfg, ctx.usage.reading, ctx.nowMs, tokens, ctx.deadlineMs, ctx.usage.since);
     if (u.reason) return u.reason;
     out.usage = { tokens: tokens.total, projected: u.projected };
-    out.note += `; usage window ${u.binding.name} binds: projected ${round4(u.binding.projected)} <= ${round4(u.binding.limit)}`;
+    out.note += `; usage window ${u.binding.name} binds: projected ${u.binding.projected} <= ${u.binding.limit}`;
   }
   return null;
 }
