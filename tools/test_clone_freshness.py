@@ -27,12 +27,14 @@ repo state of the developer machine is touched.
 from __future__ import annotations
 
 import importlib.util
+import locale
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -64,6 +66,13 @@ def _isolated_env(tmp: Path) -> dict:
     env["GIT_CONFIG_SYSTEM"] = str(empty)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def on_console(text: str) -> str:
+    """text as the CLI writes it to a console of this environment's locale: what the encoding cannot hold is
+    backslash-escaped (an ASCII locale with Python's UTF-8 mode off has no em dash); unchanged under UTF-8."""
+    encoding = locale.getpreferredencoding(False)
+    return text.encode(encoding, "backslashreplace").decode(encoding)
 
 
 def _git(cwd: Path, *args: str, env: dict, check: bool = True):
@@ -119,12 +128,12 @@ class CloneFreshness(unittest.TestCase):
     def _head(self) -> str:
         return _git(self.work, "rev-parse", "HEAD", env=self.env).stdout.strip()
 
-    def _check(self, *args: str, root: Path | None = None):
+    def _check(self, *args: str, root: Path | None = None, env: dict | None = None):
         """Run the CLI the operator runs, against the fixture."""
         return subprocess.run(
             [sys.executable, str(TOOLS / "check_clone_freshness.py"),
              "--root", str(root or self.work), *args],
-            cwd=TOOLS, env=self.env, capture_output=True, text=True)
+            cwd=TOOLS, env=env or self.env, capture_output=True, text=True)
 
     # --- the contract -------------------------------------------------------
 
@@ -182,7 +191,7 @@ class CloneFreshness(unittest.TestCase):
         _git(self.work, "fetch", "-q", REMOTE, env=self.env)
         out = self._check()
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-        self.assertIn("diverged — ahead 1, behind 1", out.stdout)
+        self.assertIn(on_console("diverged — ahead 1, behind 1"), out.stdout)
 
     def test_commit_on_no_remote_flagged_even_when_head_is_exact(self):
         _git(self.work, "checkout", "-q", "-b", "wip", env=self.env)
@@ -229,6 +238,43 @@ class CloneFreshness(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn("local-only work", out.stdout)
         self.assertIn("NOT verified", out.stdout)  # a FAIL report still discloses its basis
+
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the report's em dashes raised
+    # UnicodeEncodeError out of print(), so an exact clone exited 1 with a traceback instead of 0, and a drifted one
+    # exited 1 with none of its findings printed. PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_report_prints_on_an_ascii_console(self):
+        env = dict(self.env, PYTHONIOENCODING="ascii")
+        exact = self._check(env=env)
+        self.assertEqual(exact.returncode, 0, exact.stdout + exact.stderr)
+        self.assertIn("clone_freshness: OK \\u2014 HEAD", exact.stdout)
+        self._commit(self.work, "local.txt", "x\n", "local-only work")
+        drift = self._check(env=env)
+        self.assertEqual(drift.returncode, 1, drift.stdout + drift.stderr)
+        self.assertIn("clone_freshness: FAIL \\u2014 this clone is not exactly", drift.stdout)
+        self.assertIn("ahead 1", drift.stdout)
+        self.assertIn("local-only work", drift.stdout)
+        self.assertNotIn("Traceback", drift.stderr)
+
+    # git writes a commit subject in UTF-8; read with an ASCII locale's codec, each non-ASCII character of it became a
+    # replacement character. ascii_text_run stands in for that locale whatever this process's own is: each text-mode
+    # subprocess.run that names no encoding decodes as ASCII, as under LC_ALL=C with PYTHONUTF8=0.
+    def test_a_non_ascii_subject_reads_as_written_whatever_the_locale(self):
+        message = self.tmp / "message.txt"
+        message.write_bytes("caf\u00e9 \u2014 local-only work\n".encode("utf-8"))
+        (self.work / "local.txt").write_text("x\n", encoding="utf-8")
+        _git(self.work, "add", "--", "local.txt", env=self.env)
+        _git(self.work, "commit", "-q", "-F", str(message), env=self.env)
+        real_run = subprocess.run
+
+        def ascii_text_run(*args, **kwargs):
+            if (kwargs.get("text") or kwargs.get("errors")) and not kwargs.get("encoding"):
+                kwargs["encoding"] = "ascii"
+            return real_run(*args, **kwargs)
+
+        with mock.patch.object(subprocess, "run", ascii_text_run):
+            report = ccf.inspect(self.work)
+        self.assertEqual(len(report.local_only), 1, report.local_only)
+        self.assertIn("caf\u00e9 \u2014 local-only work", report.local_only[0])
 
     def test_module_report_fields_are_usable_programmatically(self):
         sha = self._commit(self.work, "local.txt", "x\n", "local-only work")
