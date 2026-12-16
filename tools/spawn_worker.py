@@ -216,27 +216,44 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     # directory and then as a tag, before the branch (gitrevisions(7)).
     _must(repo, "worktree", "add", "-b", branch, str(path), SPAWN_BASE,
           env=env, what=f"worktree add {chosen}")
+    def rolled_back(why: str) -> FailClosed:
+        """Removes what this spawn created (the worktree, with its Brief, and the new branch) and says whether it
+        could: every rollback looked at nothing, and the branch was never removed."""
+        left = []
+        for args in (("worktree", "remove", "--force", str(path)), ("branch", "-D", branch)):
+            try:
+                done = _git(repo, *args, env=env)
+                if done.returncode != 0:
+                    left.append(f"`git {args[0]} {args[1]}` exit {done.returncode}: "
+                                f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+            except FailClosed as e:
+                left.append(f"`git {args[0]} {args[1]}`: {e}")
+        if not left:
+            return FailClosed(f"{why}, spawn rolled back")
+        return FailClosed(f"{why}, spawn NOT fully rolled back ({'; '.join(left)}) — the worktree {path} and the "
+                          f"branch {branch} may be left: remove them by hand")
+
     try:
         raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
         (path / BRIEF_FILENAME).write_bytes(raw)
         fp = brief_fingerprint(raw)
     except OSError as e:
-        _git(repo, "worktree", "remove", "--force", str(path), env=env)
-        raise FailClosed(f"brief injection failed, spawn rolled back ({e})") from e
+        raise rolled_back(f"brief injection failed ({e})") from e
     # The worktree's own git directory, its identity from birth: `git worktree move` keeps it and `git worktree
     # remove` deletes it, so cleanup can tell a worktree moved elsewhere from one removed.
-    found = _git(path, "rev-parse", "--absolute-git-dir", env=env)
+    try:
+        found = _git(path, "rev-parse", "--absolute-git-dir", env=env)
+    except FailClosed as e:
+        raise rolled_back(f"worktree git directory unreadable ({e})") from e
     if found.returncode != 0:
-        _git(repo, "worktree", "remove", "--force", str(path), env=env)
-        raise FailClosed(f"worktree git directory unreadable (exit {found.returncode}), spawn rolled back")
+        raise rolled_back(f"worktree git directory unreadable (exit {found.returncode})")
     gitdir = ti.git_path(found.stdout)
     reg["workers"][chosen] = {"path": str(path), "branch": branch, "profile": profile,
                               "brief_fingerprint": fp, "shared": plan, "gitdir": gitdir}
     try:
         save_registry(registry_path, reg)
     except OSError as e:
-        _git(repo, "worktree", "remove", "--force", str(path), env=env)
-        raise FailClosed(f"registry write failed, spawn rolled back ({e})") from e
+        raise rolled_back(f"registry write failed ({e})") from e
     return {"task_id": chosen, "path": str(path), "branch": branch,
             "profile": profile, "brief_fingerprint": fp, "shared": plan}
 
@@ -365,12 +382,22 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         left = [f"its path {path} ({_path_kind(path, follow=False)})"]
         left += [f"its git directory {d} ({_path_kind(d, follow=False)})" for d in dict.fromkeys(known)]
         if not known:
-            # An entry from before spawn recorded the git directory: git names it after the worktree's directory
-            # (with a number added on a clash), and `git worktree move` keeps that name.
+            # An entry from before spawn recorded the git directory: git names it after the worktree's directory,
+            # with a number added on a clash, and `git worktree move` keeps that name. Only those names count, and
+            # not one that is another registered worker's own (a worker "a3f912" beside "a3f9"); a name that only
+            # begins like it ("a3f9c1d2") is another worker's.
             admin = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-common-dir", env=env,
                                                  what="git common directory"))) / "worktrees"
+            others = set()
+            for tid, other in reg["workers"].items():
+                if tid != task_id and isinstance(other, dict):
+                    others.add(Path(str(other.get("path", ""))).name)
+                    if isinstance(other.get("gitdir"), str):
+                        others.add(Path(other["gitdir"]).name)
             try:
-                named = sorted(entry.name for entry in os.scandir(admin) if entry.name.startswith(path.name))
+                named = sorted(entry.name for entry in os.scandir(admin)
+                               if entry.name not in others and (entry.name == path.name or (
+                                   entry.name.startswith(path.name) and entry.name[len(path.name):].isdigit())))
             except FileNotFoundError:
                 named = []
             except OSError as e:
@@ -455,9 +482,17 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
                              f"again")
         brief = path / BRIEF_FILENAME
         try:
-            kept = brief.read_bytes() if _path_kind(brief, follow=False) == "other" and brief.is_file() else None
+            mode = os.lstat(brief).st_mode
+        except FileNotFoundError:
+            mode = None  # no Brief to keep
         except OSError as e:
-            raise FailClosed(f"the Brief could not be read ({e}) — refusing cleanup, nothing removed") from e
+            raise FailClosed(f"the Brief cannot be checked ({e}) — refusing cleanup, nothing removed") from e
+        kept = None
+        if mode is not None and stat.S_ISREG(mode):
+            try:
+                kept = brief.read_bytes()
+            except OSError as e:
+                raise FailClosed(f"the Brief could not be read ({e}) — refusing cleanup, nothing removed") from e
         rec["cleanup"] = {"gitdir": gitdir, "stage": "removing"}
         try:
             save_registry(registry_path, reg)
@@ -477,10 +512,17 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         if failure is not None:
             state = _worktree_state(repo, path, gitdir, env)
             if state == "intact":
-                restored = "its Brief written back"
-                if kept is not None and _path_kind(brief, follow=False) == "absent":
+                there = _path_kind(brief, follow=False)
+                if mode is None:
+                    restored = "there was no Brief to write back"
+                elif kept is None:
+                    restored = "its Brief was not a regular file and is NOT written back"
+                elif there != "absent":
+                    restored = f"its Brief NOT written back (the path is {there})"
+                else:
                     try:
                         brief.write_bytes(kept)
+                        restored = "its Brief written back"
                     except OSError as e:
                         restored = f"its Brief NOT written back ({e})"
                 raise FailClosed(f"worktree remove {task_id} failed ({failure}) — the worktree is kept, {restored}; "
