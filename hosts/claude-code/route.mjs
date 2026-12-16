@@ -204,6 +204,16 @@ const compareRatio = ([a, b], [c, d]) => { const l = a * d; const r = c * b; ret
 // `significant`, to that many significant digits, as the double nearest that decimal: a value computed from doubles
 // first carries their rounding (0.8000000000000002 - 0.8 is 1.1102230246251565e-16, not 2e-16), so a value shown or
 // proposed from an exact one is rounded from it (GPT review of #193, round 49: R49-1)
+// a fraction [n, d] whose denominator is a power of ten (as ratioOf's are, and their sums and products), as the decimal
+// it is, unrounded: a value shown where its rounded form would not tell it from the value it is compared with
+// (GPT review of #193, round 49: R49-4); null for any other denominator
+function decimalOf([n, d]) {
+  const places = d.toString().length - 1;
+  if (d !== 10n ** BigInt(places)) return null;
+  const digits = (n < 0n ? -n : n).toString().padStart(places + 1, '0');
+  const frac = digits.slice(digits.length - places).replace(/0+$/, '');
+  return `${n < 0n ? '-' : ''}${digits.slice(0, digits.length - places)}${frac ? `.${frac}` : ''}`;
+}
 function ratioRounded([n, d], places, significant = false) {
   if (n === 0n) return 0;
   const at = (k) => (k >= 0 ? [n * 10n ** BigInt(k), d] : [n, d * 10n ** BigInt(-k)]);
@@ -2347,10 +2357,22 @@ function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, sin
     const r = ownValue(reading.windows, name);
     const p = r.utilization + ((since.tokens + tokens) / 1e6) * w['utilization-per-mtok'];
     const limit = usageLimit(w);
-    if (p - limit > 1e-12) {
+    // compared exactly, from the reading and the policy as written and the tokens as a count: the doubles' difference was
+    // allowed 1e-12, so 0.65 + 229000 tokens at 1e-12 per Mtok (0.650000000000229) passed a limit of 0.9 - 0.25
+    // (GPT review of #193, round 49: R49-4). The doubles stay for what is shown and recorded
+    const [un, ud] = ratioOf(r.utilization);
+    const [cn, cd] = ratioOf(w['utilization-per-mtok']);
+    const [sn, sd] = ratioOf(w['stop-at']);
+    const [ln, ld] = ratioOf(w['lead-reserve']);
+    const exactP = [un * cd * 1000000n + BigInt(since.tokens + tokens) * cn * ud, ud * cd * 1000000n];
+    const exactLimit = [sn * ld - ln * sd, sd * ld];
+    if (compareRatio(exactP, exactLimit) > 0) {
       const defer = isoMs(r['resets-at']) < deadlineMs ? '; defer until the reset' : '';
       const with_ = since.tokens ? ` (with ${since.tokens} tokens dispatched and not in the reading)` : '';
-      return { reason: `usage window ${name}: projected ${round4(p)}${with_} > ${round4(limit)} (stop-at ${w['stop-at']} - lead-reserve ${w['lead-reserve']}); resets ${r['resets-at']}${defer}` };
+      // at 4 decimals, unless they would read as equal or the wrong way round: then both as the decimals they are
+      const plain = round4(p) > round4(limit);
+      const shown = (x, e) => (plain ? round4(x) : decimalOf(e) ?? x);
+      return { reason: `usage window ${name}: projected ${shown(p, exactP)}${with_} > ${shown(limit, exactLimit)} (stop-at ${w['stop-at']} - lead-reserve ${w['lead-reserve']}); resets ${r['resets-at']}${defer}` };
     }
     setOwn(projected, name, p);
     if (!binding || limit - p < binding.slack) binding = { name, slack: limit - p, projected: p, limit };

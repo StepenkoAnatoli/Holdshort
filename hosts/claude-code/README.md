@@ -1992,7 +1992,10 @@ requires, in this order:
 2. no window has reset since the reading (`now < resets-at` for each window). Otherwise:
    `usage window <w> reset at <iso> after the reading; refresh with route.mjs usage`;
 3. for each window,
-   `projected = utilization + ((dispatched + tokens) / 1e6) x utilization-per-mtok <= stop-at - lead-reserve`.
+   `projected = utilization + ((dispatched + tokens) / 1e6) x utilization-per-mtok <= stop-at - lead-reserve`,
+   compared exactly from the reading and the policy as written and the tokens as a count (GPT review of #193, round
+   49: R49-4: the doubles' difference was allowed 1e-12, so 0.65 + 229000 tokens at 1e-12 per Mtok, which is
+   0.650000000000229, passed a limit of 0.9 - 0.25).
    `tokens` is the count the cash bound uses: the work alone for direct, and work + the required reviewer's
    median (for categories whose verification names a review) + `delegate-overhead-tokens` for a delegate.
    `dispatched` is the sum of the `usage-tokens` of every dispatch, of any task, recorded at or before `now` that
@@ -2005,7 +2008,8 @@ requires, in this order:
    A dispatch stops counting only at a reading taken at or after its outcome. A newer reading alone does not
    release a unit still running, and neither does an outcome alone. So record the outcome, then paste a fresh
    reading. Otherwise:
-   `usage window <w>: projected P > S (stop-at X - lead-reserve Y); resets <iso>`, with
+   `usage window <w>: projected P > S (stop-at X - lead-reserve Y); resets <iso>`, `P` and `S` at 4 decimals, or both
+   as the decimals they are when 4 decimals would not tell `P` above `S` (`projected 0.650000000000229 > 0.65`), with
    ` (with N tokens dispatched and not in the reading)` after `P` when `dispatched` is not zero, followed by
    `; defer until the reset` when the window resets before the task deadline. A dispatch counted here with no
    `usage-tokens` (recorded while the feature was off) is unknown, and Gate 4 fails closed:

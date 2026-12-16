@@ -12580,3 +12580,24 @@ test('GPT review of #193, round 49 (R49-3): a dispatch written before decision-s
     'one hand-walked decision, cited at T2: loads host-policy-5'
   ]);
 });
+
+
+// R49-4: Gate 4's projection is compared with stop-at - lead-reserve exactly. It passed a projection up to 1e-12 above
+// the limit: 0.65 + 229000 tokens at 1e-12 per Mtok is 0.650000000000229, above 0.9 - 0.25, and the delegate was chosen.
+// A projection the limit's 4 decimals cannot tell from it is shown exactly, with the limit
+test('GPT review of #193, round 49 (R49-4): Gate 4 compares the usage projection with stop-at - lead-reserve exactly', () => {
+  const policy = usagePolicy((u) => { Object.assign(u.windows.five_hour, { 'stop-at': 0.9, 'lead-reserve': 0.25, 'utilization-per-mtok': 1e-12 }); });
+  const read = [];
+  for (const five of [0.65, 0.649999999999771]) {
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW, { five }), NOW, policy).code, 0);
+    const d = decideOn(req({ taskId: 'r494' }), trace, policy);
+    const c = d.decision.candidates['cc-opus-high'];
+    read.push(`utilization ${five}: ${d.route}; cc-opus-high ${c.eligible ? `eligible, ${d.decision['usage-tokens']} tokens` : `gate ${c['first-failing-gate']}: ${c.reason}`}`);
+  }
+  assert.deepEqual(read, [
+    'utilization 0.65: blocked; cc-opus-high gate 4: usage window five_hour: projected 0.650000000000229 > 0.65 (stop-at 0.9 - lead-reserve 0.25); resets 2026-10-17T23:00:00Z; defer until the reset',
+    // control: 229000 tokens bring 0.649999999999771 to the limit exactly, which is within it
+    'utilization 0.649999999999771: delegate; cc-opus-high eligible, 229000 tokens'
+  ]);
+});
