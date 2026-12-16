@@ -44,6 +44,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -222,8 +223,15 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
     except OSError as e:
         _git(repo, "worktree", "remove", "--force", str(path), env=env)
         raise FailClosed(f"brief injection failed, spawn rolled back ({e})") from e
+    # The worktree's own git directory, its identity from birth: `git worktree move` keeps it and `git worktree
+    # remove` deletes it, so cleanup can tell a worktree moved elsewhere from one removed.
+    found = _git(path, "rev-parse", "--absolute-git-dir", env=env)
+    if found.returncode != 0:
+        _git(repo, "worktree", "remove", "--force", str(path), env=env)
+        raise FailClosed(f"worktree git directory unreadable (exit {found.returncode}), spawn rolled back")
+    gitdir = ti.git_path(found.stdout)
     reg["workers"][chosen] = {"path": str(path), "branch": branch, "profile": profile,
-                              "brief_fingerprint": fp, "shared": plan}
+                              "brief_fingerprint": fp, "shared": plan, "gitdir": gitdir}
     try:
         save_registry(registry_path, reg)
     except OSError as e:
@@ -263,23 +271,53 @@ def _has_branch_config(repo: Path, branch: str, env: dict | None) -> bool:
     return any(record.split("\n", 1)[0].startswith(prefix) for record in ti.git_records(listed.stdout))
 
 
+def _path_kind(path, follow: bool = True) -> str:
+    """"dir", "other", "absent" or "unknown" for `path`. A check that cannot be made (PermissionError, say) is
+    "unknown", never taken as absent or present: os.path.isdir and os.path.lexists answer False to every OSError."""
+    try:
+        st = os.stat(path) if follow else os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except OSError:
+        return "unknown"
+    return "dir" if stat.S_ISDIR(st.st_mode) else "other"
+
+
 def _worktree_state(repo: Path, path: Path, gitdir: str, env: dict | None) -> str:
-    """What is left of a worktree after a removal that failed or did not finish: "intact" (git lists it, its
-    directory and its git directory are there), "gone" (none of them), or "partial: ..." naming what is left."""
+    """What is left of a worktree after a removal git did not finish. "intact": git lists it, its directory and its git
+    directory are there, its git link names that git directory, and git sees no change to it (every tracked file
+    present; the Brief, its one untracked file, already retracted). "gone": git does not list it, and neither its
+    path nor its git directory exists. Anything else, a check that cannot be made included, is "uncertain: ..."
+    naming what was seen."""
     try:
         listed = any(_same_path(tree["path"], path) for tree in _worktrees(repo, env))
     except FailClosed as e:
-        return f"unknown: the worktree list could not be read ({e})"
-    parts = {"listed by git": listed, "directory": path.is_dir(), "git directory": os.path.isdir(gitdir)}
-    if all(parts.values()):
-        return "intact"
-    if not any(parts.values()) and not os.path.lexists(path):
+        return f"uncertain: the worktree list could not be read ({e})"
+    here, admin = _path_kind(path), _path_kind(gitdir)
+    if "unknown" in (here, admin):
+        return f"uncertain: a filesystem check could not be made (worktree {here}, git directory {admin})"
+    if not listed and here == "absent" and admin == "absent" and _path_kind(path, follow=False) == "absent":
         return "gone"
-    return "partial: " + ", ".join(f"{name} {'present' if there else 'absent'}" for name, there in parts.items())
+    if not (listed and here == "dir" and admin == "dir"):
+        return (f"uncertain: listed by git {listed}, worktree {here}, git directory {admin}")
+    try:
+        linked = _git(path, "rev-parse", "--absolute-git-dir", env=env)
+        status = _git(path, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none",
+                      env=env)
+    except FailClosed as e:
+        return f"uncertain: the worktree could not be read ({e})"
+    if linked.returncode != 0 or not _same_path(ti.git_path(linked.stdout), gitdir):
+        return "uncertain: its git link does not name its git directory"
+    if status.returncode != 0:
+        return f"uncertain: its status could not be read (exit {status.returncode})"
+    changed = ti.git_records(status.stdout)
+    if changed:
+        return f"uncertain: changed by the removal ({'; '.join(changed)[:200]})"
+    return "intact"
 
 
 def cleanup(repo: Path, registry_path: Path, task_id: str, *,
-            base: str = "main", allow_unmerged: bool = False,
+            base: str = "main", allow_unmerged: bool = False, confirm_removed: bool = False,
             env: dict | None = None) -> dict:
     """Retract brief, remove worktree, delete branch iff merged. Returns what was done.
 
@@ -289,26 +327,33 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     checked out. The tip is read again just before the first removal. A refusal leaves the worktree, its Brief, the
     branch and the registry entry as they were.
 
-    Then cleanup records in the registry that it has started, with the worktree's own git directory (which `git
-    worktree move` keeps and `git worktree remove` deletes), and removes in order: the Brief, the worktree, the
-    branch (only at the tip its merge check read, so a commit landing in between keeps it, and only if no worktree
-    has it checked out when the list is read again just before), its configuration, the registry entry. A removal
-    git does not finish (an exit, a launch failure, a timeout) is followed by a look at what is left: an intact
-    worktree gets its Brief back. Any failure after something was removed, or when what is left is uncertain, raises
-    FailClosed naming it, and the worker stays registered: running cleanup again resumes when the recorded start is
-    there and that git directory is gone ("resumed" in what it returns). A worktree missing from its registered path
-    with no recorded start, or whose git directory is still there (moved), is refused for reconciliation by hand.
+    Then cleanup records in the registry that it is removing the worktree, with the worktree's own git directory
+    (which `git worktree move` keeps and `git worktree remove` deletes), and removes in order: the Brief, the
+    worktree, the branch (only at the tip its merge check read, so a commit landing in between keeps it, and only if
+    no worktree has it checked out when the list is read again just before), its configuration, the registry entry.
+    A removal git does not finish (an exit, a launch failure, a timeout) is followed by a look at what is left
+    (_worktree_state): an intact worktree gets its Brief back and the record is cleared; a confirmed removal is
+    recorded as removed and cleanup carries on; anything else is uncertain. Any failure after the removal, or when
+    what is left is uncertain, raises FailClosed naming it, and the worker stays registered.
 
-    Spawn and cleanup of one registry run one at a time, and nothing else checks out or moves a worker's branch or
-    worktree while its cleanup runs: the host's lifecycle is serial. The second read of the worktree list narrows,
-    but cannot close, the window in which another checkout of the branch could start before it is deleted."""
+    Running cleanup again resumes only from a record of a confirmed removal whose git directory and path are still
+    gone ("resumed" in what it returns). A worktree missing from its registered path otherwise (no record; a record
+    of a removal not confirmed, as an interrupted run leaves; its git directory still there) is refused for
+    reconciliation: a journal cannot tell a removal outside cleanup from one an interrupted cleanup made. With
+    `confirm_removed`, the operator's word that the worktree is gone, cleanup finishes such a worker as resumed, but
+    never while its path or recorded git directory exists or git lists it.
+
+    Spawn and cleanup of one registry run one at a time, and nothing else checks out, moves or removes a worker's
+    branch or worktree while its cleanup runs, or between a cleanup that stopped part-way and the next: the host's
+    lifecycle is serial. The second read of the worktree list narrows, but cannot close, the window in which another
+    checkout of the branch could start before it is deleted."""
     reg = load_registry(registry_path)
     rec = reg["workers"].get(task_id)
     if rec is None:
         raise Refused(f"no registry entry for {task_id!r} — refusing blind cleanup")
     path, branch = Path(rec["path"]), rec["branch"]
     ref = f"refs/heads/{branch}"
-    started = rec.get("cleanup")
+    started = rec.get("cleanup") if isinstance(rec.get("cleanup"), dict) else {}
     merged_into = _base_commit(repo, base, env)
     trees = _worktrees(repo, env)
     ours = [tree for tree in trees if _same_path(tree["path"], path)]
@@ -316,19 +361,38 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         raise FailClosed(f"worktree {path} is listed {len(ours)} times — refusing cleanup, nothing removed")
     resumed = not ours  # an earlier cleanup removed the worktree and stopped part-way, if its record says so
     if resumed:
-        gitdir = started.get("gitdir") if isinstance(started, dict) else None
-        if not isinstance(gitdir, str) or not gitdir:
-            raise FailClosed(f"worktree {path} is not where the registry has it, and no cleanup of it was started: "
-                             f"moved, or removed outside cleanup — reconcile by hand; nothing removed")
-        if os.path.lexists(gitdir) or os.path.lexists(path):
-            raise FailClosed(f"worktree {path} is not where the registry has it, but its git directory {gitdir} or "
-                             f"its path is still there: moved, not removed — reconcile by hand; nothing removed")
-    elif not path.is_dir():
-        raise FailClosed(f"worktree {path} is missing but git still lists it — run `git worktree prune`, then "
-                         f"cleanup again; nothing removed")
-    elif ours[0]["locked"]:
-        raise FailClosed(f"worktree {path} is locked — unlock it (`git worktree unlock`) before cleanup; "
-                         f"nothing removed")
+        known = [d for d in (started.get("gitdir"), rec.get("gitdir")) if isinstance(d, str) and d]
+        left = [f"its path {path} ({_path_kind(path, follow=False)})"]
+        left += [f"its git directory {d} ({_path_kind(d, follow=False)})" for d in dict.fromkeys(known)]
+        if not known:
+            # An entry from before spawn recorded the git directory: git names it after the worktree's directory
+            # (with a number added on a clash), and `git worktree move` keeps that name.
+            admin = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-common-dir", env=env,
+                                                 what="git common directory"))) / "worktrees"
+            try:
+                named = sorted(entry.name for entry in os.scandir(admin) if entry.name.startswith(path.name))
+            except FileNotFoundError:
+                named = []
+            except OSError as e:
+                named = [f"(unreadable: {e})"]
+            left += [f"a git directory named like it, {admin / name} (unknown)" for name in named]
+        if any(not entry.endswith("(absent)") for entry in left):
+            raise FailClosed(f"worktree {path} is not where the registry has it, but {' or '.join(left)} is still "
+                             f"there or cannot be checked: moved, not removed — reconcile by hand; nothing removed")
+        if started.get("stage") != "removed" and not confirm_removed:
+            why = ("no cleanup of it was recorded" if not started else
+                   "the cleanup that started removing it did not record the removal (interrupted, or stopped)")
+            raise FailClosed(f"worktree {path} is gone, but {why}: it may have been removed outside cleanup — "
+                             f"reconcile: check it, then run cleanup again with --confirm-removed to finish; nothing "
+                             f"removed")
+    else:
+        kind = _path_kind(path)
+        if kind != "dir":
+            raise FailClosed(f"worktree {path} is listed by git but its directory is {kind} — run `git worktree "
+                             f"prune` if it is gone, then cleanup again; nothing removed")
+        if ours[0]["locked"]:
+            raise FailClosed(f"worktree {path} is locked — unlock it (`git worktree unlock`) before cleanup; "
+                             f"nothing removed")
     # The branch's tip, read once by its full ref name, and whether that commit is in the base. `git branch --merged`
     # was human output, which a repository's color.branch or color.ui (always) wraps in color escapes, so a merged
     # branch read as unmerged; a ref name read in full is the one ref, whatever else is named like it.
@@ -351,6 +415,17 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
             raise FailClosed(f"{branch} is checked out in another worktree ({elsewhere[0]}) — refusing cleanup, "
                              f"nothing removed")
     drop_config = (is_merged or finished) and _has_branch_config(repo, branch, env)
+
+    def clear_start() -> str:
+        """Clears the start record after an attempt that removed nothing; what to add to the refusal if it cannot."""
+        rec.pop("cleanup", None)
+        try:
+            save_registry(registry_path, reg)
+        except OSError as e:
+            return f"; the registry still holds this attempt's start record ({e}): run cleanup again while the " \
+                   f"worktree is there"
+        return ""
+
     if not resumed:
         # Never destroy evidence: apart from the injected Brief, which is untracked, a clean worktree is
         # empty-status. Anything else is uncommitted worker output and refuses closed for the operator, as does a
@@ -368,24 +443,31 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
             raise FailClosed(f"worktree {path} has uncommitted content ({'; '.join(dirt)[:200]}) — commit or stash "
                              f"it before cleanup")
         gitdir = ti.git_path(_must(path, "rev-parse", "--absolute-git-dir", env=env, what="worktree git directory"))
-        if not os.path.isdir(gitdir) or _same_path(gitdir, path):
+        if _path_kind(gitdir) != "dir" or _same_path(gitdir, path):
             raise FailClosed(f"worktree {path}: its git directory {gitdir!r} is not a linked worktree's — refusing "
                              f"cleanup, nothing removed")
+        spawned = rec.get("gitdir")
+        if isinstance(spawned, str) and spawned and not _same_path(spawned, gitdir):
+            raise FailClosed(f"worktree {path} is not the one spawned there (git directory {gitdir}, spawned with "
+                             f"{spawned}) — reconcile by hand; nothing removed")
         if _branch_tip(repo, branch, env) != tip:
             raise FailClosed(f"{branch} moved during cleanup's checks — refusing cleanup, nothing removed; run it "
                              f"again")
-        rec["cleanup"] = {"gitdir": gitdir}
+        brief = path / BRIEF_FILENAME
+        try:
+            kept = brief.read_bytes() if _path_kind(brief, follow=False) == "other" and brief.is_file() else None
+        except OSError as e:
+            raise FailClosed(f"the Brief could not be read ({e}) — refusing cleanup, nothing removed") from e
+        rec["cleanup"] = {"gitdir": gitdir, "stage": "removing"}
         try:
             save_registry(registry_path, reg)
         except OSError as e:
             raise FailClosed(f"registry write failed ({e}) — refusing cleanup, nothing removed") from e
-        brief = path / BRIEF_FILENAME
         try:
-            kept = brief.read_bytes() if brief.is_file() and not brief.is_symlink() else None
             brief.unlink(missing_ok=True)  # environment, never branch content
         except OSError as e:
-            raise FailClosed(f"the Brief could not be read and retracted ({e}) — refusing cleanup, nothing "
-                             f"removed") from e
+            raise FailClosed(f"the Brief could not be retracted ({e}) — refusing cleanup, nothing removed"
+                             f"{clear_start()}") from e
         try:
             removed = _git(repo, "worktree", "remove", str(path), env=env)
             failure = (None if removed.returncode == 0 else
@@ -396,17 +478,25 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
             state = _worktree_state(repo, path, gitdir, env)
             if state == "intact":
                 restored = "its Brief written back"
-                if kept is not None and not brief.exists():
+                if kept is not None and _path_kind(brief, follow=False) == "absent":
                     try:
                         brief.write_bytes(kept)
                     except OSError as e:
                         restored = f"its Brief NOT written back ({e})"
                 raise FailClosed(f"worktree remove {task_id} failed ({failure}) — the worktree is kept, {restored}; "
-                                 f"the worker stays registered")
+                                 f"the worker stays registered{clear_start()}")
             if state != "gone":
                 raise FailClosed(f"cleanup of {task_id} stopped part-way: worktree remove did not finish ({failure}), "
-                                 f"and what is left is uncertain ({state}); the Brief is not written back. The worker "
-                                 f"stays registered: reconcile the worktree, then run cleanup again")
+                                 f"and what is left is {state}; the Brief is not written back. The worker stays "
+                                 f"registered: reconcile the worktree by hand, then run cleanup again (with "
+                                 f"--confirm-removed once it is gone)")
+        rec["cleanup"]["stage"] = "removed"
+        try:
+            save_registry(registry_path, reg)
+        except OSError as e:
+            raise FailClosed(f"cleanup of {task_id} stopped part-way: worktree removed, but the registry could not "
+                             f"record it ({e}). The worker stays registered: run cleanup again with --confirm-removed "
+                             f"to finish") from e
     done = ["the worktree was already removed" if resumed else "worktree removed"]
 
     def partial(what: str) -> FailClosed:
@@ -414,6 +504,14 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
                           f"registered: run cleanup again to finish (it finds the worktree gone and carries on from "
                           f"the branch)")
 
+    if resumed and started.get("stage") != "removed":
+        # The operator confirmed the worktree is gone: recorded as such, so a later run need not be told again.
+        rec["cleanup"] = {**started, "stage": "removed", "confirmed_by": "operator"}
+        try:
+            save_registry(registry_path, reg)
+        except OSError as e:
+            raise FailClosed(f"registry write failed ({e}) — nothing removed; run cleanup again with "
+                             f"--confirm-removed") from e
     branch_deleted = False
     if is_merged:
         # Deleted as merged into the base, and only at the commit that check read: update-ref's expected old value
@@ -479,6 +577,9 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--task-id", required=True)
     c.add_argument("--base", default="main")
     c.add_argument("--allow-unmerged", action="store_true")
+    c.add_argument("--confirm-removed", action="store_true",
+                   help="the worktree is gone (removed outside cleanup, or by a cleanup that was interrupted): "
+                        "finish the branch and the registry entry; refused while its path or git directory exists")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "spawn":
@@ -500,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(rec, indent=2, sort_keys=True))
             return 0
         done = cleanup(args.repo, args.registry, args.task_id,
-                       base=args.base, allow_unmerged=args.allow_unmerged)
+                       base=args.base, allow_unmerged=args.allow_unmerged, confirm_removed=args.confirm_removed)
         print(json.dumps(done, indent=2, sort_keys=True))
         return 0
     except Refused as e:

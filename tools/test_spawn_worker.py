@@ -30,8 +30,13 @@
        an escaping exception: an intact worktree keeps its Brief, a removal confirmed by what is left carries on, a
        later step's failure is reported as partial with the registry kept, and a second cleanup finishes
   S27. a worktree moved (attached or detached) or removed outside cleanup is refused for reconciliation, not taken as
-       removed
+       removed; --confirm-removed cannot finish a moved one (a recorded git directory, or for an old entry one named
+       like it, still exists)
   S28. a branch checked out elsewhere after cleanup's first read is kept (re-read before the delete)
+  S29. after a removal git did not finish, a worktree is taken as intact only when its git link and tracked files are
+       verified: a partly removed one, or one a filesystem check cannot read, is uncertain (no Brief written back)
+  S30. a cleanup start record left by an attempt that removed nothing, or by an interrupted one, is never taken as
+       proof of removal: the next cleanup refuses, and --confirm-removed finishes it
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -137,6 +142,8 @@ class SpawnWorker(unittest.TestCase):
         self.assertEqual(stored, BRIEF, "the Brief must reach the worker byte-identical")
         reg = json.loads(self.reg.read_text())
         self.assertEqual(reg["workers"]["a3f9c1d2"]["branch"], rec["branch"])
+        gitdir = _git(Path(rec["path"]), "rev-parse", "--absolute-git-dir", env=self.env).stdout.strip()
+        self.assertEqual(reg["workers"]["a3f9c1d2"]["gitdir"], gitdir, "the worktree's own git directory is recorded")
         self.assertTrue(rec["brief_fingerprint"].startswith("sha256:"))
 
     # S2 ----------------------------------------------------------------------
@@ -597,13 +604,14 @@ class SpawnWorker(unittest.TestCase):
         rec, wp = self._merged_worker()
         real_save, saves = sw.save_registry, []
 
-        def failing_last(path, doc):  # the progress mark is written; the unregistering write fails
+        def failing_last(path, doc):  # the start and the removal are recorded; the unregistering write fails
             saves.append(path)
-            if len(saves) > 1:
+            if len(saves) > 2:
                 raise OSError("disk full")
             real_save(path, doc)
         with mock.patch.object(sw, "save_registry", failing_last), self.assertRaises(sw.FailClosed) as refused:
             sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertEqual(len(saves), 3)
         self.assertIn("worktree removed", str(refused.exception))
         self.assertIn("run cleanup again", str(refused.exception))
         self.assertFalse(wp.exists())
@@ -621,6 +629,24 @@ class SpawnWorker(unittest.TestCase):
             sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
         self.assertIn("nothing removed", str(refused.exception))
         self._untouched(other, owp, registry, tip)
+        # A removal the registry could not record is not resumed on the word of the start record alone: the next
+        # cleanup refuses, and --confirm-removed finishes it.
+        third, twp = self._merged_worker("c5f1e3a4")
+        saves.clear()
+
+        def failing_second(path, doc):
+            saves.append(path)
+            if len(saves) == 2:
+                raise OSError("disk full")
+            real_save(path, doc)
+        with mock.patch.object(sw, "save_registry", failing_second), self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "c5f1e3a4", env=self.env)
+        self.assertIn("--confirm-removed", str(refused.exception))
+        self.assertFalse(twp.exists())
+        with self.assertRaises(sw.FailClosed):
+            sw.cleanup(self.repo, self.reg, "c5f1e3a4", env=self.env)
+        done = sw.cleanup(self.repo, self.reg, "c5f1e3a4", confirm_removed=True, env=self.env)
+        self.assertEqual((done["resumed"], done["branch_deleted"]), (True, True), done)
         # The Brief that cannot be read is FailClosed too (an OSError escaped cleanup and the CLI), nothing removed.
         real_read = Path.read_bytes
 
@@ -738,12 +764,27 @@ class SpawnWorker(unittest.TestCase):
                     _git(moved, "checkout", "-q", "--detach", env=self.env)
                 registry = self.reg.read_bytes()
                 tip = self._branch(rec)
-                with self.assertRaises(sw.FailClosed) as refused:
-                    sw.cleanup(self.repo, self.reg, task_id, env=self.env)
-                self.assertIn("nothing removed", str(refused.exception))
+                for confirm in (False, True):  # the operator's word cannot make a moved worktree removed
+                    with self.assertRaises(sw.FailClosed) as refused:
+                        sw.cleanup(self.repo, self.reg, task_id, confirm_removed=confirm, env=self.env)
+                    self.assertIn("nothing removed", str(refused.exception))
                 self.assertEqual(self.reg.read_bytes(), registry)
                 self.assertEqual(self._branch(rec), tip)
                 self.assertTrue((moved / "HOLDSHORT_BRIEF.json").is_file())
+        # An entry from before spawn recorded the git directory: a moved, detached worktree is still refused, even on
+        # the operator's word, while a git directory named like it exists.
+        legacy, lwp = self._merged_worker("d6e2f4a5")
+        doc = json.loads(self.reg.read_text())
+        del doc["workers"]["d6e2f4a5"]["gitdir"]
+        self.reg.write_text(json.dumps(doc))
+        moved = self.tmp / "moved-legacy"
+        _git(self.repo, "worktree", "move", str(lwp), str(moved), env=self.env)
+        _git(moved, "checkout", "-q", "--detach", env=self.env)
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "d6e2f4a5", confirm_removed=True, env=self.env)
+        self.assertIn("named like it", str(refused.exception))
+        self.assertTrue(self._registered("d6e2f4a5"))
+        self.assertTrue(self._branch(legacy))
         rec, wp = self._merged_worker("c5f1e3a4")
         shutil.rmtree(wp)
         _git(self.repo, "worktree", "prune", env=self.env)
@@ -777,6 +818,100 @@ class SpawnWorker(unittest.TestCase):
         self.assertEqual(self._branch(rec), tip, "the branch in use is kept")
         self.assertTrue((late / "f.txt").is_file())
         self.assertTrue(self._registered("a3f9c1d2"))
+
+
+    def _failing_remove(self, before=None):
+        """subprocess.run, with `git worktree remove` answered by exit 128 after `before()`, without running it."""
+        real, hit = subprocess.run, []
+
+        def fake(cmd, *a, **kw):
+            if isinstance(cmd, list) and cmd[1:3] == ["worktree", "remove"]:
+                hit.append(cmd)
+                if before:
+                    before()
+                return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: simulated failure")
+            return real(cmd, *a, **kw)
+        return mock.patch.object(sw.subprocess, "run", fake), hit
+
+    def _entry(self, task_id: str) -> dict:
+        return json.loads(self.reg.read_text())["workers"][task_id]
+
+    # S29 ---------------------------------------------------------------------
+    # After a removal git did not finish, the worktree was taken as intact when git listed it and its directory and
+    # git directory were there: a removal that had already deleted tracked files got its Brief written back and was
+    # reported as kept, and a check that raised (PermissionError) escaped cleanup and the CLI. Intact now also means
+    # its git link names that git directory and its tracked files are all there; a check that cannot be read is
+    # unknown. Anything else is uncertain: no Brief written back, the worker registered.
+    def test_s29_a_partly_removed_or_unreadable_worktree_is_uncertain(self):
+        rec, wp = self._merged_worker()
+        failing, hit = self._failing_remove(before=lambda: (wp / "f.txt").unlink())
+        with failing, self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertTrue(hit)
+        self.assertIn("uncertain", str(refused.exception))
+        self.assertFalse((wp / "HOLDSHORT_BRIEF.json").exists(), "no Brief written into a partly removed worktree")
+        self.assertTrue(self._registered("a3f9c1d2"))
+
+        other, owp = self._merged_worker("b4e0d2e3")
+        real_stat, armed = os.stat, []
+
+        def stat(path, *a, **kw):
+            if armed and os.fspath(path) == str(owp):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_stat(path, *a, **kw)
+        failing, hit = self._failing_remove(before=lambda: armed.append(True))
+        with failing, mock.patch.object(sw.os, "stat", stat), self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
+        self.assertTrue(hit)
+        self.assertIn("uncertain", str(refused.exception))
+        self.assertFalse((owp / "HOLDSHORT_BRIEF.json").exists())
+        self.assertTrue(self._registered("b4e0d2e3"))
+
+    # S30 ---------------------------------------------------------------------
+    # The start record stayed after an attempt that removed nothing (git could not be started; the Brief written
+    # back), and one left by an interrupted run was taken the same way: a worktree removed outside cleanup between
+    # two runs was then resumed as cleanup's own removal. A run that removes nothing clears the record; one that
+    # confirms its removal marks it removed; only that is resumed. Anything else missing is refused, and
+    # --confirm-removed (the operator's word that it is gone) finishes it.
+    def test_s30_a_stale_or_interrupted_start_record_is_not_proof_of_removal(self):
+        rec, wp = self._merged_worker()
+        failing, hit = self._failing_git(("worktree", "remove"), "launch")
+        with failing, self.assertRaises(sw.FailClosed):
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file())
+        self.assertNotIn("cleanup", self._entry("a3f9c1d2"), "an attempt that removed nothing leaves no start record")
+        _git(self.repo, "worktree", "remove", "--force", str(wp), env=self.env)  # removed outside cleanup
+        registry = self.reg.read_bytes()
+        tip = self._branch(rec)
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertIn("--confirm-removed", str(refused.exception))
+        self.assertEqual(self.reg.read_bytes(), registry)
+        self.assertEqual(self._branch(rec), tip)
+        r = subprocess.run([sys.executable, str(TOOL), "cleanup", "--repo", str(self.repo), "--registry", str(self.reg),
+                            "--task-id", "a3f9c1d2", "--confirm-removed"], capture_output=True, text=True,
+                           timeout=120, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(self._registered("a3f9c1d2"))
+        self.assertEqual(self._branch(rec), "")
+
+        other, owp = self._merged_worker("b4e0d2e3")
+        real = sw._git
+
+        def interrupted(cwd, *args, env=None):
+            if args[:2] == ("worktree", "remove"):
+                raise KeyboardInterrupt
+            return real(cwd, *args, env=env)
+        with mock.patch.object(sw, "_git", interrupted), self.assertRaises(KeyboardInterrupt):
+            sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
+        _git(self.repo, "worktree", "remove", "--force", str(owp), env=self.env)
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
+        self.assertIn("--confirm-removed", str(refused.exception))
+        self.assertTrue(self._registered("b4e0d2e3"))
+        done = sw.cleanup(self.repo, self.reg, "b4e0d2e3", confirm_removed=True, env=self.env)
+        self.assertEqual((done["resumed"], done["branch_deleted"]), (True, True), done)
+        self.assertFalse(self._registered("b4e0d2e3"))
 
 
 if __name__ == "__main__":
