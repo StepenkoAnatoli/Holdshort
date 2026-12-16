@@ -2962,10 +2962,15 @@ class BreakTest740fef3(unittest.TestCase):
         import os
         from unittest import mock
 
-        for token in ("FAKETOKEN123\n", "FAKETOKEN123\r\n", "FAKE…TOKEN123", "FAKE TOKEN123", " FAKETOKEN123"):
+        for token in ("FAKETOKEN123\n", "FAKETOKEN123\r\n", "FAKE…TOKEN123", "FAKE TOKEN123", " FAKETOKEN123",
+                      "FAKE\udce2\udc80\udca6TOKEN123"):  # "…" as an ASCII locale delivers it
             with self.subTest(token=token):
                 opened, out = [], io.StringIO()
-                with mock.patch.dict(os.environ, {"GH_TOKEN": token, "GITHUB_RUN_ID": "5"}), \
+                # A plain mapping in place of os.environ: under an ASCII locale
+                # with UTF-8 mode off, os.environ cannot hold "…" (it would
+                # arrive from the system as surrogate escapes), and setting it
+                # raised before the tool ran.
+                with mock.patch.object(os, "environ", {**os.environ, "GH_TOKEN": token, "GITHUB_RUN_ID": "5"}), \
                         mock.patch.object(sc, "_open", side_effect=lambda req, *a, **k: opened.append(req)), \
                         contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
                     code = sc.main(["--run-id", "1", "--api-root", "http://127.0.0.1:9"])
