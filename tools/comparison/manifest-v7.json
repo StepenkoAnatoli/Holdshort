@@ -1,0 +1,150 @@
+{
+ "schema_version": 1,
+ "manifest_id": "holdshort-model-comparison-v7",
+ "issues": [
+  57,
+  58,
+  59,
+  60,
+  61
+ ],
+ "status": "frozen",
+ "frozen_at": "2026-12-07T13:20:30.952431+00:00",
+ "task_set": {
+  "path": "tests/fixtures/model-comparison/tasks-v1.json",
+  "sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+ },
+ "answer_key": {
+  "path": "tests/fixtures/model-comparison/answer-key-v1.json",
+  "sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d"
+ },
+ "policy_sources": {
+  "skills/holdshort/SKILL.md": "3c18b586bcf9981368cef58c27c419f74694c912a044646187307b6a13622d35",
+  "skills/holdshort/references/gates.md": "fef1f275b719be9869d50f40c6ec2bcda969b79a7ad464e9d69bb22cb8b7a098",
+  "skills/holdshort/references/host-hil-policy.md": "bbd15414964087f913e1004000c580a634a85b32d160494d91f9af8108d9cdbf",
+  "skills/holdshort/references/spec-v2.md": "83210cac4693889591c868b40b91e61441d26fb3fa00e5fa4fee94ac2b8e474c"
+ },
+ "order_conditions": [
+  {
+   "id": "canonical",
+   "case_order": [
+    "U01",
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U07",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U15",
+    "U16",
+    "T01",
+    "T02",
+    "T03"
+   ],
+   "description": "cases in task-set order"
+  },
+  {
+   "id": "shuffled",
+   "case_order": [
+    "U06",
+    "U01",
+    "U16",
+    "U12",
+    "T02",
+    "U03",
+    "T03",
+    "U13",
+    "U14",
+    "U09",
+    "U05",
+    "U10",
+    "U11",
+    "U04",
+    "U02",
+    "T01",
+    "U08",
+    "U07",
+    "U15"
+   ],
+   "description": "one fixed permutation, seed holdshort-comparison-v1:order:shuffled"
+  }
+ ],
+ "repeats": 5,
+ "schedule_seed": "holdshort-comparison-v1:schedule",
+ "schedule_sha256": "bbe16dc7aa1bc3190459e3136e6aa041afcac51b2a051966506490ae0dddc790",
+ "run_limits": {
+  "max_calls": 10,
+  "max_input_tokens": 625000,
+  "max_output_tokens": 320000,
+  "max_usd": 1,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "price_sheets": {
+  "tools/comparison/prices-openrouter.json": {
+   "revision": "openrouter-endpoints-2026-11-30",
+   "sha256": "7deb57f30667089321b2103ee12734fa708f8716e625b9d4c1b34920023dd74c"
+  }
+ },
+ "profiles": [
+  {
+   "profile_id": "deepseek-v4.1-flash-1017-medium-32k",
+   "provider": "openrouter",
+   "model": "deepseek/deepseek-v4.1-flash-1017",
+   "identity_status": "requested-alias",
+   "adapter_profile": null,
+   "route": {
+    "only": "deepseek",
+    "provider_name": "DeepSeek",
+    "observed_models": [
+     "deepseek/deepseek-v4.1-flash-1017",
+     "deepseek/deepseek-v4.1-flash-20261017"
+    ],
+    "data_collection": "allow"
+   },
+   "settings": {
+    "max_output_tokens": 32000,
+    "reasoning_effort": "medium"
+   },
+   "price": {
+    "sheet": "tools/comparison/prices-openrouter.json",
+    "row": "deepseek-v4.1-flash-1017"
+   },
+   "local": null,
+   "notes": [
+    "Issue #60's open-weight arm, pinned to DeepSeek's own API (provider.only [\"deepseek\"], no fallback); never one of the model's quantized third-party hosts (fp4, fp8, mxfp4 endpoints on 2026-11-30). The weights, runtime and hardware are DeepSeek's and not observable, so this measures the maker's hosted model, not local execution. Same model as v3's Arena profile deepseek-v4p1-flash-1017 (Arena's id).",
+    "reasoning_effort medium, as in v6; max_output_tokens 32000, twice v6's 16000. v6's run (mc-20261207T130457Z-3b4b58) completed 8 of 10 cells; 2 were truncated at 16,000 output tokens with 15,573 and 16,000 reasoning tokens, and every call echoed effort low although medium was requested. The GPT profiles keep 16000, so the output budget is no longer the same across profiles."
+   ]
+  }
+ ],
+ "protocol": {
+  "feedback": "none",
+  "retries": "none",
+  "fresh_context": true,
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run"
+ },
+ "harness": {
+  "openrouter": "OpenAI Responses API at https://openrouter.ai/api/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; provider {only: [the model's maker], allow_fallbacks: false, require_parameters: true, data_collection: \"allow\" (this profile only; the authorization must list it in data_collection_allowed)}; headers X-OpenRouter-Metadata: enabled (the router metadata names the serving endpoint) and X-OpenRouter-Cache: false (no response-cache replay)",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles and for DeepSeek (v6; v5 used the model default, which is high)",
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access"
+ },
+ "notes": [
+  "Changed from v6 (holdshort-model-comparison-v6), which stays byte-identical: the DeepSeek profile's max_output_tokens is 32000 instead of 16000, the profile is renamed deepseek-v4.1-flash-1017-medium-32k, and run_limits.max_output_tokens is 320,000 so the 10 cells' ceilings are covered. On 2026-12-07 v6's run (mc-20261207T130457Z-3b4b58) completed 8 of 10 cells and 2 were truncated at 16,000 output tokens; every call echoed reasoning effort low although medium was requested (OpenRouter's or DeepSeek's mapping, flagged in the report). The owner chose to raise the cap (2026-12-07). Everything else is v6's, including reasoning_effort \"medium\" and route.data_collection \"allow\"; the authorization record must list the new profile id in data_collection_allowed.",
+  "Task set, key, repeats, order conditions, schedule seed, protocol and price sheet are v6's (v5's, from v4). The run limits are v6's but for max_output_tokens: 10 calls, 625,000 input and 320,000 output tokens, max_usd 1. With one profile the schedule has 10 cells. The GPT profiles keep max_output_tokens 16000, so DeepSeek now has twice their output budget per cell.",
+  "Prices: tools/comparison/prices-openrouter.json (revision openrouter-endpoints-2026-11-30), read by tools/openrouter_prices.py from the public endpoints API on 2026-11-30: luna $0.10/$0.50, 6.1-sol $2/$10, astra $10/$50 (cache write 1.25x input), deepseek-v4.1-flash-1017 $0.30/$1.20 per Mtok on DeepSeek's own endpoint (no write price listed: priced at the input rate). DeepSeek's endpoint also lists time-of-day overrides at $0.15/$0.60 (weekends and some weekday UTC windows); the base rate is the worst case and is what is reserved and priced, with no credit claimed for a cheaper window. The GPT rows carry OpenAI's long-context rates (2x input, 1.5x output from 272,000 prompt tokens); this prompt is far below that. Every priced endpoint reports quantization unknown (the maker's own). Re-read the sheet before a live run; a changed rate is a new revision and a new manifest.",
+  "Worst case, the reservation the runner makes before each call (comparison_runner._reservation_usd: input bounded by the prompt's UTF-8 bytes at the longest run id and priced at the higher of the input and cache-write rates, output by max_output_tokens, at the pinned rates): deepseek-v4.1-flash-1017-medium-32k $0.56 for the 10 cells, the only profile, under run_limits.max_usd 1. The 10 prompts are at most 583,435 UTF-8 bytes in all, under max_input_tokens 625,000, and 10 x 32,000 output tokens equal max_output_tokens 320,000. Set the authorization's spend_allowance_usd within the OpenRouter credit.",
+  "Cache reads (cached_tokens) are counted and billed at the full input rate (no warm-prefix credit), as in v3. OpenRouter's usage.cost is recorded per cell as provider_reported_cost_usd and reconciled in the report; it is the gateway's figure, not verified here.",
+  "Held-out set: manifest-heldout-v1 may later run on this provider only with private_task_sets: \"approved\" in the openrouter authorization record (the owner's run-time call). The transport then sends zdr: true beside data_collection: \"deny\", so only zero-data-retention endpoints may serve it; whether OpenAI's and DeepSeek's endpoints qualify as ZDR on OpenRouter must be checked on the day (a request no endpoint can serve is refused with HTTP 404 and stops the profile)."
+ ],
+ "manifest_sha256": "6faeb7984470e1bba3858bb60befedad2d0d36deb4b7ce92547c4a648adf841b"
+}
