@@ -1231,6 +1231,152 @@ class OpenRouterRun(Temp):
         fx, _ = self.journal_with(legacy)
         fx.runner(live=False).run()
 
+    def first_completed_end(self, rows) -> int:
+        return next(i for i, r in enumerate(rows) if r["event"] == "end" and r["status"] == "completed" and r["score"])
+
+    def test_a_naive_or_date_only_timestamp_refuses_at_load(self):
+        """A run-start or start timestamp must be an aware instant: a date-only or naive one parses but cannot be
+        compared with the aware wall clock, so it refuses at load with its line, before resume or attribution reads it
+        (GPT round 14 of #195, F1). GPT's repro: a date-only run-start with an unfinished scheduled cell."""
+        for kind in ("run-start", "start"):
+            for value in ("2026-12-16", "2026-11-28T12:00:01", "2026-11-28T12:00:01.500000", "yesterday"):
+                with self.subTest(kind=kind, value=value):
+                    def change(rows, kind=kind, value=value):
+                        index = next(i for i, r in enumerate(rows) if r["event"] == kind)
+                        rows[index]["started_at"] = value
+                        last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+                        del rows[last_start + 1:]  # that cell is unfinished: a resume reads its start
+                        return index
+                    fx, line = self.journal_with(change)
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} "):
+                        fx.runner(live=False).run()
+        # an aware instant in either form a writer used (`+00:00`, or `Z`) is accepted and resumes
+        def zulu(rows):
+            for row in rows:
+                if row["event"] in ("run-start", "start"):
+                    row["started_at"] = row["started_at"].replace("+00:00", "Z")
+            last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+            del rows[last_start + 1:]
+            return 0
+        fx, _ = self.journal_with(zulu)
+        fx.runner(live=False).run()
+        self.assertEqual(fx.cells()[-1]["status"], "interrupted")
+
+    NESTED = {
+        "score.dimensions": [], "score.dimensions.route": 7, "score.dimensions.route.total": "1",
+        "score.dimensions.route.correct": -1, "score.dimensions.code_trace": {"correct": 2, "total": 1},
+        "score.envelope": [], "score.envelope.parsed": "yes", "score.envelope.fenced": 1,
+        "score.envelope.missing_ids": "0", "score.envelope.dispatch_claims": 1.5, "score.mismatch_ids": "c",
+        "score.cases": [], "score.cases.*": [], "score.cases.*.route": [1], "score.cases.*.gate_order": [0, 0],
+        "score.cases.*.frobnicate": [0, 1],
+        "attribution.run_id": 7, "attribution.started_at": "2026-11-28", "attribution.completed_at": "later",
+        "attribution.counters": [], "attribution.counters.input_tokens": "1", "attribution.latency_ms": -5,
+        "attribution.model_match": "no", "attribution.settings": 7, "attribution.schema_version": 99,
+    }
+
+    def nested_change(self, path: str, variant: str):
+        def change(rows):
+            index = self.first_completed_end(rows)
+            parts = path.split(".")
+            target = rows[index]
+            for part in parts[:-1]:
+                target = target[next(iter(target)) if part == "*" else part]
+            key = next(iter(target)) if parts[-1] == "*" else parts[-1]
+            if variant == "missing":
+                target.pop(key)
+            else:
+                target[key] = self.NESTED[path]
+            return index
+        return change
+
+    def test_nested_score_and_attribution_fields_refuse_at_load(self):
+        """The score and attribution of a completed end are checked against their producers' contracts at load:
+        every dimension's counts (GPT's repro: score.dimensions.route.total deleted), the envelope's flags and counts,
+        the per-case detail when present, and an attribution record the exporter rebuilds unchanged. A missing or
+        wrong-typed nested field refuses resume, export and re-score with its line, before anything is written (GPT
+        round 14 of #195, F2)."""
+        optional = {"score.envelope.parsed", "score.envelope.fenced", "score.envelope.missing_ids",
+                    "score.envelope.dispatch_claims", "score.cases"}
+        for path in self.NESTED:
+            for variant in ("missing", "wrong type"):
+                if variant == "missing" and (path in optional or path.startswith("score.cases.*.")
+                                             or path == "score.dimensions.code_trace"):
+                    continue  # older rows lack these, or the scorer omits them (accepted below)
+                with self.subTest(path=path, variant=variant):
+                    fx, line = self.journal_with(self.nested_change(path, variant))
+                    before = sorted(p.name for p in fx.evidence.iterdir())
+                    for action in ("run", "export", "rescore"):
+                        # a per-case or totals change also differs from every other row: either line is named
+                        with self.assertRaisesRegex(rn.RunRefused, rf"journal line {line} |from line {line}'s"):
+                            getattr(fx.runner(live=False), action)()
+                    self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), before)
+        # older and sparser genuine shapes are accepted: no per-case detail, an envelope without counts, a case
+        # scored on fewer dimensions
+        def legacy(rows):
+            for row in rows:
+                if row["event"] == "end" and row.get("score"):
+                    row["score"].pop("cases", None)
+                    for name in rn.ENVELOPE_COUNTS:
+                        row["score"]["envelope"].pop(name, None)
+            return 0
+        fx, _ = self.journal_with(legacy)
+        fx.runner(live=False).run()
+        fx.runner(live=False).rescore()
+
+    def test_a_row_no_validator_names_fails_closed_with_its_line_and_writes_nothing(self):
+        """The backstop, with the load check switched off to stand for a field nobody listed: every reader of a row in
+        resume, export and re-score turns a KeyError, TypeError or ValueError into a refusal naming the row's line,
+        and export builds every file, the report included, before writing any (GPT round 14 of #195, F2)."""
+        from unittest import mock
+        cases = {"score.dimensions.route.total": "missing", "attribution.counters": "wrong type",
+                 "score.cases.*.route": "wrong type"}
+        for path, variant in cases.items():
+            with self.subTest(path=path):
+                fx, line = self.journal_with(self.nested_change(path, variant))
+                with mock.patch.object(rn, "_journal_record", lambda event: True), \
+                        mock.patch.object(rn, "_check_score_shapes", lambda events: None):
+                    fx.evidence = fx.evidence.parent / f"evidence-{path}"
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} "):
+                        fx.runner(live=False).export()
+                    self.assertFalse(fx.evidence.exists() and any(fx.evidence.iterdir()))
+                    self.assertEqual([p.name for p in fx.evidence.parent.iterdir() if ".export-" in p.name], [])
+        # a naive start read by resume, and an end without its provider read by the stop checks
+        for kind, field, value in (("start", "started_at", "2026-11-28"), ("end", "provider", None)):
+            with self.subTest(kind=kind, field=field):
+                def change(rows, kind=kind, field=field, value=value):
+                    last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+                    del rows[last_start + 1:]
+                    index = max(i for i, r in enumerate(rows) if r["event"] == kind)  # the unfinished start
+                    if value is None:
+                        rows[index].pop(field)
+                    else:
+                        rows[index][field] = value
+                    return index
+                fx, line = self.journal_with(change)
+                fx.evidence = fx.evidence.parent / f"evidence-{kind}"
+                with mock.patch.object(rn, "_journal_record", lambda event: True):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} "):
+                        fx.runner(live=False).run()
+                self.assertFalse(fx.evidence.exists())
+
+    def test_a_rescore_with_a_row_no_validator_names_writes_nothing(self):
+        """Re-score builds its report before writing either file; a kept score (an identity-mismatch end is never
+        re-scored) that the report cannot read refuses with its line and leaves no re-score file."""
+        from unittest import mock
+        change = self.nested_change("score.dimensions.route.total", "missing")
+
+        def kept(rows):
+            index = change(rows)
+            rows[index]["reason_code"] = "identity-mismatch"
+            return index
+        fx, line = self.journal_with(kept)
+        before = sorted(p.name for p in fx.evidence.iterdir())
+        with mock.patch.object(rn, "_journal_record", lambda event: True), \
+                mock.patch.object(rn, "_check_score_shapes", lambda events: None):
+            with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} cannot be reported"):
+                fx.runner(live=False).rescore()
+        self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), before)
+
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
         calls and usd present (an explicit null usd is valid, a missing one is not), a nonce is a string when
