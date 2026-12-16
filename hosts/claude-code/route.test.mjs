@@ -12487,3 +12487,34 @@ test('GPT review of #193, round 49 (R49-1): a usage proposal carries the exact o
     '0.282 then 0.5460001 against 0.24: shown 0.264/0.264; 0.24 -> 0.2640001 up'
   ]);
 });
+
+// R49-2: the dispatch an outcome record answers was recorded before it. The resolver found the dispatch the record names
+// and checked its profile, Brief and decision, never that it came first, so a store whose outcome record (seq 2) answers
+// a dispatch recorded after it (seq 3) qualified the profile
+test('GPT review of #193, round 49 (R49-2): a reference\'s outcome record answers a dispatch recorded before it', () => {
+  refStore();
+  const store = tmp();
+  cpSync(REF_TRACE, join(store, 'trace'), { recursive: true });
+  const ledger = join(store, 'trace', 'ledger.jsonl');
+  const read = [];
+  const cite = (label, line) => {
+    try { read.push(`${label}: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${label}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '')}`); }
+  };
+  cite('as recorded (dispatch seq 2, outcome seq 3)', REF_T2);
+  // the dispatch and the outcome record of ref-t2 swapped: the outcome record is seq 2 and answers dispatch seq 3; its
+  // Outcome file is copied to the name of seq 2
+  const lines = readFileSync(ledger, 'utf8').split('\n');
+  const at = (kind) => lines.findIndex((l) => l && JSON.parse(l)['task-id'] === 'ref-t2' && JSON.parse(l).kind === kind);
+  const [d, o] = [at('dispatch'), at('outcome')];
+  const disp = JSON.parse(lines[d]);
+  const rec = JSON.parse(lines[o]);
+  lines[d] = JSON.stringify({ ...rec, seq: 2, 'dispatch-seq': 3 });
+  lines[o] = JSON.stringify({ ...disp, seq: 3 });
+  writeFileSync(ledger, lines.join('\n'));
+  cpSync(join(store, 'trace', 'outcomes', 'ref-t2-3.json'), join(store, 'trace', 'outcomes', 'ref-t2-2.json'));
+  cite('outcome seq 2 answering dispatch seq 3', REF_T2.replace('ref-t2-3.json', 'ref-t2-2.json'));
+  assert.deepEqual(read, [
+    'as recorded (dispatch seq 2, outcome seq 3): loads host-policy-5',
+    "outcome seq 2 answering dispatch seq 3: exit 2 invalid policy: trace/outcomes/ref-t2-2.json's outcome record ref-t2 seq 2 answers dispatch seq 3, recorded after it: an Outcome answers a dispatch recorded before it"
+  ]);
+});

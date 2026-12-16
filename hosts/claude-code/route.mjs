@@ -551,6 +551,10 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   if ((FINGERPRINT.test(o['original-brief-fingerprint']) ? o['original-brief-fingerprint'] : null) !== rec['brief-fingerprint']) return `${ref.path} names another original-brief-fingerprint than ${named} records`;
   const disp = store.records.find((r) => r.kind === 'dispatch' && r['task-id'] === ref.task && r.seq === rec['dispatch-seq']);
   if (!disp || tupleId(disp.profile) !== owner) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} answers dispatch seq ${rec['dispatch-seq'] ?? 'none'}, which is not a dispatch of ${owner} in ${ledgerPath(dir)}`;
+  // an Outcome answers a unit already handed out: the dispatch it names was recorded before its record, as outcome records
+  // it. One recorded after it was found, and its Brief and decision checked, so an Outcome predating its dispatch qualified
+  // the profile (GPT review of #193, round 49: R49-2)
+  if (!(disp.seq < rec.seq)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} answers dispatch seq ${disp.seq}, recorded after it: an Outcome answers a dispatch recorded before it`;
   // the Brief the record names is the dispatch's own: a record that agrees with its Outcome on another decision's Brief
   // is not evidence of this dispatch (R48-1)
   if (rec['brief-fingerprint'] !== dispatchBrief(store.records, disp)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} names another Brief than dispatch seq ${disp.seq}, the dispatch it answers`;

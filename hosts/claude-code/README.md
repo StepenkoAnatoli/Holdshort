@@ -624,8 +624,10 @@ that task, be `accepted`, be owned by the referencing profile, be the **latest o
 outcome per dispatch, spec-v2 §10.5 and decision-trace.md §4, the rule `rate` counts by: a later outcome record for
 the same dispatch supersedes it whatever its value, and the reference is refused as `<path> is superseded by outcome
 record <task> seq <n> (<value>) for the same dispatch (seq <d>)`; F2), be **backed by its outcome record** `<task> seq
-<seq>` in the store's `ledger.jsonl` (that record must exist, answer a dispatch of the referencing profile, and agree
-with the file on its result, its owner and its `original-brief-fingerprint`: an Outcome file written into `outcomes/`
+<seq>` in the store's `ledger.jsonl` (that record must exist, answer a dispatch of the referencing profile recorded
+before it, as `outcome` records one, and agree with the file on its result, its owner and its
+`original-brief-fingerprint`: a record answering a later dispatch is refused as `<path>'s outcome record <task> seq
+<seq> answers dispatch seq <d>, recorded after it`, GPT review of #193, round 49: R49-2; an Outcome file written into `outcomes/`
 with no record behind it, or edited after `outcome` wrote it, is refused; GPT review of #193, round 47: R47-3; and
 that Brief must be the one its dispatch was handed, so a record and file that agree on another decision's Brief are
 refused as `<path>'s outcome record <task> seq <seq> names another Brief than dispatch seq <d>, the dispatch it
