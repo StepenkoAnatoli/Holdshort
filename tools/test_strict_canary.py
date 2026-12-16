@@ -2445,8 +2445,9 @@ class ReviewRound2f2b813(unittest.TestCase):
         closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
         says_open = [{"number": 99, "state": "open", "base": {"ref": "main"}}]
         no_state = [{"number": 99, "base": {"ref": "main"}}]
-        for open_listing, closed_listing in ((two_open, closed), ([], says_open), ([], no_state)):
-            with self.subTest(open=len(open_listing), closed=closed_listing[0].get("state")):
+        mixed = closed + says_open  # GPT review of 9e01930: one closed, one open, same PR
+        for open_listing, closed_listing in ((two_open, closed), ([], says_open), ([], no_state), ([], mixed)):
+            with self.subTest(open=len(open_listing), closed=[pull.get("state") for pull in closed_listing]):
                 api, canary, code = self._created_then_cut(open_listing, closed_listing)
                 self.assertEqual(code, 1)
                 self.assertTrue(canary.cleanup_failed, canary.cleanup)

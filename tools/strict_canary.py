@@ -1193,11 +1193,10 @@ class StrictCanary:
         owner = self.repo.split("/", 1)[0]
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
-        closed = [
-            pull for pull in (self._this_runs_prs(pulls) if status == 200 else [])
-            if _field(pull, "state") == "closed"
-        ]
-        if len(closed) != 1:
+        # Uniqueness first, then state: a listing with one closed and one open
+        # entry for this run is contradictory, not proof of closing.
+        closed = self._this_runs_prs(pulls) if status == 200 else []
+        if len(closed) != 1 or _field(closed[0], "state") != "closed":
             return False
         self.cleanup.append(f"PR #{closed[0]['number']} was created and is already closed")
         return True
