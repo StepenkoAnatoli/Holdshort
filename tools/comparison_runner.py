@@ -88,9 +88,11 @@ import math
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -437,6 +439,34 @@ def _write_private(path: Path, data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _check_score_shapes(events: list) -> None:
+    """Every scored end of one run was scored against one key: the same per-dimension totals, and, where per-case
+    detail is kept, the same case ids each with the same per-dimension totals. The report takes its denominators
+    and case list from the first scored cell and indexes every other by them (GPT round 14 of #195, F2)."""
+    first = None
+    for number, event in enumerate(events, 1):
+        score = event.get("score") if event.get("event") == "end" else None
+        if not score:
+            continue
+        try:
+            shape = ({d: v["total"] for d, v in score["dimensions"].items()},
+                     None if "cases" not in score else
+                     {cid: {d: v[1] for d, v in dims.items()} for cid, dims in score["cases"].items()})
+        except ROW_ERRORS as error:
+            raise RunRefused(f"run journal line {number} cannot be read ({type(error).__name__}); it is kept as "
+                             "found and the run cannot resume") from None
+        if first is None:
+            first = (number, shape)
+        elif shape[0] != first[1][0] or None not in (shape[1], first[1][1]) and shape[1] != first[1][1]:
+            raise RunRefused(f"run journal line {number} holds a score whose totals or cases differ from line "
+                             f"{first[0]}'s; one run is scored against one key, so the journal is kept as found and "
+                             "the run cannot resume")
+
+
+# What reading a malformed row raises: caught per row by Journal.reading and refused with the row's line.
+ROW_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError, ZeroDivisionError, OverflowError)
+
+
 class Journal:
     """Append-only private event log; the record of what was sent survives a crash."""
 
@@ -465,6 +495,7 @@ class Journal:
                 raise RunRefused(f"run journal line {number} is not a journal record; it is kept as found and the "
                                  "run cannot resume")
             events.append(event)
+        _check_score_shapes(events)
         self.events = events
 
     @contextlib.contextmanager
@@ -498,6 +529,23 @@ class Journal:
 
     def first(self, kind):
         return next((e for e in self.events if e["event"] == kind), None)
+
+    def line_of(self, event) -> Optional[int]:
+        """The journal line an event was read from or appended as (one event per line, in order)."""
+        return next((number for number, e in enumerate(self.events, 1) if e is event), None)
+
+    @contextlib.contextmanager
+    def reading(self, event, use: str):
+        """A backstop for every reader of a journaled row: a field no validator names still fails closed, as a
+        refusal naming the row's line, never a crash part-way through resume, export or re-score (GPT round 14 of
+        #195, F2)."""
+        try:
+            yield
+        except RunRefused:
+            raise
+        except ROW_ERRORS as error:
+            raise RunRefused(f"run journal line {self.line_of(event)} cannot be {use} ({type(error).__name__}); it "
+                             "is kept as found and nothing is written") from None
 
     def ends(self) -> dict:
         return {e["cell_id"]: e for e in self.events if e["event"] == "end"}
@@ -801,11 +849,19 @@ def _is_dollars(value) -> bool:
         return False
 
 
-def _is_instant(value) -> bool:
-    if type(value) is not str:
-        return False
+def _instant_of(value) -> datetime:
+    """A journaled timestamp as an aware UTC datetime: an ISO-8601 instant with a UTC offset (`+00:00` as the
+    runner writes it, or `Z`). A naive or date-only value raises ValueError: it cannot be compared with the
+    runner's aware wall clock (GPT round 14 of #195, F1)."""
     try:
-        datetime.fromisoformat(value)
+        return ua._instant(value, "timestamp")
+    except ua.AttributionError as error:
+        raise ValueError(str(error)) from None
+
+
+def _is_instant(value) -> bool:
+    try:
+        _instant_of(value)
     except ValueError:
         return False
     return True
@@ -816,6 +872,56 @@ def _optional(row: dict, key: str, check) -> bool:
     return key not in row or check(row[key])
 
 
+def _is_counts(value, positive_total: bool = False) -> bool:
+    """[correct, total] or {"correct", "total"}: integers with 0 <= correct <= total."""
+    if isinstance(value, dict):
+        if set(value) != {"correct", "total"}:
+            return False
+        value = [value["correct"], value["total"]]
+    elif not isinstance(value, list) or len(value) != 2:
+        return False
+    correct, total = value
+    return _is_count(correct) and _is_count(total) and correct <= total and (total > 0 or not positive_total)
+
+
+ENVELOPE_FLAGS = ("parsed", "fenced")
+ENVELOPE_COUNTS = ("missing_ids", "unexpected_ids", "duplicate_ids", "dispatch_claims", "spurious_objects")
+
+
+def _score_record(score) -> bool:
+    """A score the report, export and re-score can read, by the scorer's contract (comparison_packet.score):
+    dimensions holds every scored dimension as {correct, total} counts (the report indexes each dimension's
+    total); the envelope's flags are booleans and its counts integers (absent in older rows); mismatch_ids is a list
+    of case ids; the optional per-case detail maps case id -> {dimension: [correct, total]} with a total of at least
+    one (the case-clustered intervals divide by it) (GPT round 14 of #195, F2)."""
+    if not isinstance(score, dict):
+        return False
+    dimensions, envelope, cases = score.get("dimensions"), score.get("envelope"), score.get("cases")
+    if (not isinstance(dimensions, dict) or not set(cp.DIMENSIONS) <= set(dimensions)
+            or not all(type(k) is str and _is_counts(v) for k, v in dimensions.items())):
+        return False
+    if (not isinstance(envelope, dict)
+            or not all(_optional(envelope, k, lambda v: type(v) is bool) for k in ENVELOPE_FLAGS)
+            or not all(_optional(envelope, k, lambda v: v is None or _is_count(v)) for k in ENVELOPE_COUNTS)):
+        return False
+    if not isinstance(score.get("mismatch_ids"), list) or not all(type(i) is str for i in score["mismatch_ids"]):
+        return False
+    return "cases" not in score or (
+        isinstance(cases, dict)
+        and all(type(cid) is str and isinstance(dims, dict)
+                and all(d in cp.DIMENSIONS and _is_counts(v, positive_total=True) for d, v in dims.items())
+                for cid, dims in cases.items()))
+
+
+def _attribution_record(record) -> bool:
+    """An attribution record the exporter takes: it rebuilds through usage_attribution.observation unchanged."""
+    try:
+        ua.export([record])
+    except (ua.AttributionError, TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
 # Every field a reader of the run journal indexes or parses, by row kind, with its type (GPT round 13 of #195, F2):
 #   run-start: manifest_sha256, mode (resume, rescore, export), started_at (parsed by resume; exported);
 #   start: cell_id; cell with profile_id, order_condition, sequence, repeat (_base); started_at (parsed by
@@ -824,6 +930,10 @@ def _optional(row: dict, key: str, check) -> bool:
 #   end: cell_id, sequence (sorting), status, sent, provider (provider stops), profile_id (profile stops),
 #     attribution (export), spend (totals), score with dimensions, envelope, mismatch_ids (export), raw_sha256
 #     (rescore), http_status (stops), provider_cost_check (cost stops, reconcile).
+# Round 14 (F1, F2): timestamps are aware instants (_instant_of); a score is checked against the scorer's contract
+# (_score_record) and, across rows, against one key (_check_score_shapes); an attribution record must rebuild through
+# usage_attribution.export unchanged. A field none of these names still fails closed: every reader of a row runs
+# under Journal.reading, and export writes no evidence until the whole build, report included, succeeded.
 # Legacy shapes accepted: a run-start without smoke, a start without charge (before round 8), an end without
 # provider_cost_check (before PR #138).
 JOURNAL_KINDS = ("run-start", "start", "end")
@@ -852,15 +962,13 @@ def _journal_record(event) -> bool:
     return (_is_count(event.get("sequence")) and event.get("status") in STATUSES
             and type(event.get("sent")) is bool and type(event.get("provider")) is str
             and type(event.get("profile_id")) is str
-            and "attribution" in event and (event["attribution"] is None or isinstance(event["attribution"], dict))
+            and "attribution" in event and (event["attribution"] is None or _attribution_record(event["attribution"]))
             and "spend" in event
             and (spend is None or (isinstance(spend, dict) and _is_dollars(spend.get("usd"))
                                    and all(spend.get(k) is None or _is_count(spend[k])
                                            for k in ("input_tokens", "output_tokens"))))
             and "score" in event
-            and (score is None or (isinstance(score, dict) and isinstance(score.get("dimensions"), dict)
-                                   and isinstance(score.get("envelope"), dict)
-                                   and isinstance(score.get("mismatch_ids"), list)))
+            and (score is None or _score_record(score))
             and "raw_sha256" in event and (event["raw_sha256"] is None or type(event["raw_sha256"]) is str)
             and "http_status" in event
             and (event["http_status"] is None or type(event["http_status"]) is int)
@@ -1283,7 +1391,7 @@ class Runner:
         cell = start["cell"]
         base = self._base(cell)
         profile = self.profiles[cell["profile_id"]]
-        started = datetime.fromisoformat(start["started_at"])
+        started = _instant_of(start["started_at"])
         record = self._attribution(base, profile, None, started, None, None, interrupted=True)
         return self._end(base, "interrupted", "interrupted",
                          "the run stopped while this request was in flight; it is never re-sent",
@@ -1471,16 +1579,21 @@ class Runner:
         elif bool(header.get("smoke", False)) != self.smoke:
             raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
                              "smoke run and a full run never share a run id: start a new run id")
-        run_start = datetime.fromisoformat(header["started_at"])
+        with self.journal.reading(header, "resumed"):
+            run_start = _instant_of(header["started_at"])
         ends = self.journal.ends()
         for cell_id, start in self.journal.starts().items():
             if cell_id not in ends:
-                ends[cell_id] = self._record_interrupted(start)
+                with self.journal.reading(start, "resumed"):
+                    ends[cell_id] = self._record_interrupted(start)
         totals = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "usd": 0.0}
         for end in ends.values():
-            settled = _settled(end)
-            for name in totals:
-                totals[name] += settled[name]
+            with self.journal.reading(end, "resumed"):
+                settled = _settled(end)
+                for name in totals:
+                    totals[name] += settled[name]
+        self._provider_stops()  # every row a stop check reads, read once before any cell is sent
+        self._profile_stops()
         try:
             self._run_cells(ends, totals, run_start)
         except KeyboardInterrupt:
@@ -1552,8 +1665,12 @@ class Runner:
         provider in this run id. Read from the journal, so a resume keeps the stop."""
         stops, answered = {}, set()
         for event in self.journal.events:
-            if event["event"] != "end":
-                continue
+            with self.journal.reading(event, "read for provider stops"):
+                self._provider_stop_row(event, stops, answered)
+        return stops
+
+    def _provider_stop_row(self, event: dict, stops: dict, answered: set) -> None:
+        if event["event"] == "end":
             provider = event["provider"]
             profile = self.profiles.get(event.get("profile_id"))
             if (provider not in stops and profile is not None and self._reconciled(profile)
@@ -1566,7 +1683,6 @@ class Runner:
             elif (event.get("http_status") in STOP_HTTP_STATUSES and provider not in answered
                   and provider not in stops):
                 stops[provider] = event
-        return stops
 
     def _profile_stops(self) -> dict:
         """profile id -> the journaled end that stopped it: an HTTP 400/404/422 before any answered cell of that
@@ -1574,16 +1690,17 @@ class Runner:
         resume keeps the stop."""
         stops, answered = {}, set()
         for event in self.journal.events:
-            if event["event"] != "end" or event["profile_id"] in stops:
-                continue
-            pid = event["profile_id"]
-            if (event.get("identity_check") == "mismatch" or self._cost_check_of(event) in ROUTER_COST_STOPS
-                    or event.get("reason_code") in ROUTER_COST_STOPS.values()):
-                stops[pid] = event
-            elif answered_cell(event):
-                answered.add(pid)
-            elif event.get("http_status") in PROFILE_STOP_HTTP_STATUSES and pid not in answered:
-                stops[pid] = event
+            with self.journal.reading(event, "read for profile stops"):
+                if event["event"] != "end" or event["profile_id"] in stops:
+                    continue
+                pid = event["profile_id"]
+                if (event.get("identity_check") == "mismatch" or self._cost_check_of(event) in ROUTER_COST_STOPS
+                        or event.get("reason_code") in ROUTER_COST_STOPS.values()):
+                    stops[pid] = event
+                elif answered_cell(event):
+                    answered.add(pid)
+                elif event.get("http_status") in PROFILE_STOP_HTTP_STATUSES and pid not in answered:
+                    stops[pid] = event
         return stops
 
     @staticmethod
@@ -1779,24 +1896,27 @@ class Runner:
                 exported = {c["cell_id"]: c.get("raw_sha256") for c in (json.loads(x) for x in lines if x.strip())}
             except (OSError, ValueError, KeyError, TypeError):
                 raise RunRefused(f"{self.evidence_dir}/cells.jsonl is unreadable; nothing is re-scored") from None
-            cells, rescored = [], 0
-            for end in sorted(self.journal.ends().values(), key=lambda e: e["sequence"]):
-                if (end["status"] == "completed" and end.get("reason_code") in (None, "unscorable")
-                        and end.get("raw_sha256")):
-                    # the raw file must match the journal (checked in _raw_text) and the exported, committed
-                    # cells.jsonl: a raw file and journal rewritten together still disagree with the export
-                    if exported.get(end["cell_id"]) != end["raw_sha256"]:
-                        raise RunRefused(f"the raw response for {end['cell_id']} does not match the raw_sha256 in "
-                                         "the exported cells.jsonl (or the cell is not exported); nothing is "
-                                         "re-scored")
-                    scored, error = self._score_with(self._raw_text(end), key)
-                    end = {**end, "score": scored, "reason_code": None if error is None else "unscorable",
-                           "reason": None if error is None else
-                           f"the scorer raised {type(error).__name__} on re-score; the answer is kept privately"}
-                    rescored += 1
-                cells.append(end)
-        detail = self._case_detail(cells) if self.private_set else None
-        cells = [guard_export(end) for end in cells]
+            detail = None  # a private run's per-case detail, passed to the report in memory
+            cells, rescored, journaled = [], 0, sorted(self.journal.ends().values(), key=lambda e: e["sequence"])
+            for end in journaled:
+                with self.journal.reading(end, "re-scored"):
+                    if (end["status"] == "completed" and end.get("reason_code") in (None, "unscorable")
+                            and end.get("raw_sha256")):
+                        # the raw file must match the journal (checked in _raw_text) and the exported, committed
+                        # cells.jsonl: a raw file and journal rewritten together still disagree with the export
+                        if exported.get(end["cell_id"]) != end["raw_sha256"]:
+                            raise RunRefused(f"the raw response for {end['cell_id']} does not match the raw_sha256 "
+                                             "in the exported cells.jsonl (or the cell is not exported); nothing is "
+                                             "re-scored")
+                        scored, error = self._score_with(self._raw_text(end), key)
+                        end = {**end, "score": scored, "reason_code": None if error is None else "unscorable",
+                               "reason": None if error is None else
+                               f"the scorer raised {type(error).__name__} on re-score; the answer is kept privately"}
+                        rescored += 1
+                    cells.append(guard_export(end))
+                    if self.private_set and (end.get("score") or {}).get("cases"):
+                        detail = detail or {}
+                        detail[end["cell_id"]] = end["score"]["cases"]
         scan = None
         if self.private_set:
             scan = self.private_text()
@@ -1806,10 +1926,6 @@ class Runner:
         report_path = self.evidence_dir / f"report-rescore-{stamp}.md"
         if cells_path.exists() or report_path.exists():
             raise RunRefused(f"a re-score stamped {stamp} already exists; it is never overwritten")
-        try:
-            import comparison_report as cr
-        except ImportError:
-            from tools import comparison_report as cr
         shown = Path(key_path)
         with contextlib.suppress(ValueError):
             shown = shown.resolve().relative_to(self.root.resolve())
@@ -1821,7 +1937,7 @@ class Runner:
                 + (f" Private task set: {scan.count} exported string(s) that matched private task text were "
                    f"redacted (`{REDACTED}`)." if scan is not None else ""))
         body = "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells)
-        report = cr.build_report(self.evidence_dir, cells=cells, note=note, case_detail=detail)
+        report = self._report(journaled, self.evidence_dir, cells=cells, note=note, case_detail=detail)
         if scan is not None:
             backstop = self.private_text()
             report = backstop.scrub_text(report)
@@ -1838,8 +1954,12 @@ class Runner:
         """Write the tracked-evidence projection: whitelisted metadata only."""
         ends = sorted(self.journal.ends().values(), key=lambda e: e["sequence"])
         header = self.journal.first("run-start")
-        cells = [guard_export(e) for e in ends]
-        records = [e["attribution"] for e in ends if e["attribution"] is not None]
+        cells, records = [], []
+        for end in ends:
+            with self.journal.reading(end, "exported"):
+                cells.append(guard_export(end))
+                if end["attribution"] is not None:
+                    records.append(ua.export([end["attribution"]])[0])
         scan = detail = None
         if self.private_set:  # before any file is written: no per-case detail, no string echoing the cases
             scan = self.private_text()
@@ -1882,26 +2002,50 @@ class Runner:
         if scan is not None:
             run = scan.scrub(run)
             run["private_text_redactions"] = scan.count
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-        (self.evidence_dir / "cells.jsonl").write_text(
-            "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells), encoding="utf-8")
-        (self.evidence_dir / "attribution.jsonl").write_text(ua.to_jsonl(records), encoding="utf-8")
+        # Every file is built, the report included, in a staging directory beside the evidence; the evidence
+        # directory is written only once the whole build succeeded, so a row no validator caught leaves no partial
+        # evidence (GPT round 14 of #195, F2).
+        self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{self.evidence_dir.name}.export-", dir=self.evidence_dir.parent))
+        try:
+            def write(name: str, text: str) -> None:
+                (staging / name).write_text(text, encoding="utf-8")
+            write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
+            write("cells.jsonl", "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells))
+            write("attribution.jsonl", ua.to_jsonl(records))
+            report = self._report(ends, staging, case_detail=detail)
+            if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
+                backstop = self.private_text()
+                report = backstop.scrub_text(report)
+                if backstop.count:
+                    run["private_text_redactions"] += backstop.count
+                    write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
+                    report = self.private_text().scrub_text(self._report(ends, staging, case_detail=detail))
+            write("report.md", report)
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("run.json", "cells.jsonl", "attribution.jsonl", "report.md"):
+                os.replace(staging / name, self.evidence_dir / name)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return run
+
+    def _report(self, ends: list, directory: Path, **options) -> str:
+        """The report for `directory`. A failure to build it is a refusal: it names the journal line of the first
+        end whose cell alone fails it (a row no validator caught), else the run, and nothing is written."""
         try:
             import comparison_report as cr
         except ImportError:
             from tools import comparison_report as cr
-        report = cr.build_report(self.evidence_dir, case_detail=detail)
-        if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
-            backstop = self.private_text()
-            report = backstop.scrub_text(report)
-            if backstop.count:
-                run["private_text_redactions"] += backstop.count
-                (self.evidence_dir / "run.json").write_text(json.dumps(run, indent=1, sort_keys=True) + "\n",
-                                                            encoding="utf-8")
-                report = self.private_text().scrub_text(cr.build_report(self.evidence_dir, case_detail=detail))
-        (self.evidence_dir / "report.md").write_text(report, encoding="utf-8")
-        return run
+        try:
+            return cr.build_report(directory, **options)
+        except ROW_ERRORS as error:
+            cells = options.get("cells")
+            for index, end in enumerate(ends):
+                one = dict(options, cells=[cells[index] if cells is not None else guard_export(end)])
+                with self.journal.reading(end, "reported"):
+                    cr.build_report(directory, **one)
+            raise RunRefused(f"the report cannot be built from this run's journal ({type(error).__name__}); it is "
+                             "kept as found and nothing is written") from None
 
 
 def render_manual(manifest_path: Path, order_id: str, cell_id: str, root: Path = REPO_ROOT) -> str:
