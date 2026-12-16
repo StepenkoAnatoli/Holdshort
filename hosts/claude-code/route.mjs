@@ -2722,10 +2722,18 @@ function bounds(ctx, pr, kind) {
   const rate = outRate(ctx.policy, pr);
   if (rate === null) return null;
   const work = (ctx.tokens * rate) / 1e6;
-  if (kind === 'direct') return { work, review: 0, overhead: 0, allIn: work, rate };
+  // a positive count of tokens at a positive price costs something, but the product can underflow a double to 0 (one
+  // token at 5e-324 per million), which ceil4 leaves at 0, so a Brief of $0 was handed on (GPT review of #193, round 48:
+  // R48-6): the part is named, and Gate 4 refuses it. A price of 0 is a bound of 0, as written
+  const lost = (part, tokens, r, v, whose) => (tokens > 0 && r > 0 && v === 0 ? { part, tokens, rate: r, whose } : null);
+  if (kind === 'direct') return { work, review: 0, overhead: 0, allIn: work, rate, underflow: lost('work', ctx.tokens, rate, work, pr.model) };
   const review = ctx.reviewer ? ctx.reviewer.bound : 0;
-  const overhead = (ctx.policy.economics['delegate-overhead-tokens'] * ctx.leadRate) / 1e6;
-  return { work, review, overhead, allIn: work + review + overhead, rate };
+  const overheadTokens = ctx.policy.economics['delegate-overhead-tokens'];
+  const overhead = (overheadTokens * ctx.leadRate) / 1e6;
+  const underflow = lost('work', ctx.tokens, rate, work, pr.model)
+    ?? (ctx.reviewer ? lost('review', ctx.reviewer.tokens, ctx.reviewer.rate, review, `the reviewer ${ctx.reviewer.id}`) : null)
+    ?? lost('overhead', overheadTokens, ctx.leadRate, overhead, `the lead ${ctx.policy.economics['lead-direct-profile']}`);
+  return { work, review, overhead, allIn: work + review + overhead, rate, underflow };
 }
 
 function isRepair(ctx, pr) {
@@ -2746,6 +2754,8 @@ function gate4(ctx, pr, id, kind, out) {
   // a finite price times the tokens can still overflow a double: an infinite bound read as eligible, and JSON wrote it as
   // null (R43-2)
   if (!Number.isFinite(b.allIn)) return `the all-in bound for ${pr.model} is not a finite number (work ${b.work}, review ${b.review}, overhead ${b.overhead}): it cannot be bounded (no silent infinity)`;
+  // and a positive cost cannot underflow to $0 (R48-6)
+  if (b.underflow) return `the ${b.underflow.part} bound for ${pr.model} underflows to $0 (${b.underflow.tokens} tokens at $${b.underflow.rate} per million output tokens, the price of ${b.underflow.whose}: a positive cost): it cannot be bounded (no silent zero)`;
   out.bounds = b;
   out.note = `cash estimate ${usd(b.allIn)}: estimate only, never a strict cap in this host`;
   if (ctx.usage) {
@@ -2833,7 +2843,8 @@ function reviewerFor(ctx, ids, leadId) {
     if (!why) pool.push(pr);
   }
   pool.sort((a, b) => outRate(ctx.policy, a) - outRate(ctx.policy, b) || (a.id < b.id ? -1 : 1));
-  const reviewer = pool.length ? { id: pool[0].id, bound: (rev['median-tokens'] * outRate(ctx.policy, pool[0])) / 1e6 } : null;
+  // with the tokens and the price the bound is their product of, to name a product that underflows (R48-6)
+  const reviewer = pool.length ? { id: pool[0].id, bound: (rev['median-tokens'] * outRate(ctx.policy, pool[0])) / 1e6, tokens: rev['median-tokens'], rate: outRate(ctx.policy, pool[0]) } : null;
   return { reviewer, walk };
 }
 

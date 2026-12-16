@@ -12427,3 +12427,30 @@ test('GPT review of #193, round 48 (R48-5): the reading age is compared with rea
     'usage 5 ms after the reading: exit 0 latest usage reading 2026-10-17T19:00:00Z (age 0 min, max 0.00008333333333333333): stale; refresh with route.mjs usage'
   ]);
 });
+
+// R48-6: a positive number of tokens at a positive price costs something, but the product can underflow a double: one
+// token at 5e-324 per million output tokens is 0 before ceil4 rounds it, so a Brief of $0 was handed on. Gate 4 now
+// refuses a bound whose work, review or overhead part underflows to 0, as it refuses an unknown price (no silent zero)
+test('GPT review of #193, round 48 (R48-6): a work, review or overhead bound that underflows to $0 is refused at Gate 4', () => {
+  const tiny = (model, over = () => {}) => loadPolicy(policyWith((p) => { p.prices[model].output_rate_per_mtok = 5e-324; over(p); }));
+  const lead = POLICY.profiles.find((x) => x.id === POLICY.economics['lead-direct-profile']).model;
+  const read = [];
+  const walk = (label, policy, over, id) => {
+    const d = computeDecision(req({ taskId: 'r486', ...over }), policy, []);
+    const c = d.candidates[id];
+    read.push(`${label}: ${d.route}; ${id} ${c.eligible ? `eligible, bounds work ${c['work-bound-usd']} review ${c['review-bound-usd']} overhead ${c['overhead-bound-usd']}${d.profile === id ? `, Brief cash ${d.brief.allowance.cash}` : ''}` : `gate ${c['first-failing-gate']}: ${c.reason}`}`);
+  };
+  walk('work: one token at 5e-324', tiny(OPUS.model, (p) => { p.economics['delegate-overhead-tokens'] = 0; }), { estimatedTokens: 1, candidates: ['cc-opus-high'] }, 'cc-opus-high');
+  walk('review: the reviewer at 5e-324', tiny(OPUS.model), { category: 'fix', candidates: ['cc-fable-high', 'cc-opus-high'] }, 'cc-fable-high');
+  walk('overhead: the lead at 5e-324', tiny(lead, (p) => { p.economics['delegate-overhead-tokens'] = 1; }), { estimatedTokens: 1000, candidates: ['cc-opus-high'] }, 'cc-opus-high');
+  // controls: a price of 0 is a bound of $0 (no positive cost to lose), and one token at the fixture's price is kept
+  walk('work: one token at 0', loadPolicy(policyWith((p) => { p.prices[OPUS.model].output_rate_per_mtok = 0; p.economics['delegate-overhead-tokens'] = 0; })), { estimatedTokens: 1, candidates: ['cc-opus-high'] }, 'cc-opus-high');
+  walk('work: one token at the fixture price', loadPolicy(policyWith((p) => { p.economics['delegate-overhead-tokens'] = 0; })), { estimatedTokens: 1, candidates: ['cc-opus-high'] }, 'cc-opus-high');
+  assert.deepEqual(read, [
+    `work: one token at 5e-324: blocked; cc-opus-high gate 4: the work bound for ${OPUS.model} underflows to $0 (1 tokens at $5e-324 per million output tokens, the price of ${OPUS.model}: a positive cost): it cannot be bounded (no silent zero)`,
+    `review: the reviewer at 5e-324: blocked; cc-fable-high gate 4: the review bound for ${POLICY.profiles.find((x) => x.id === 'cc-fable-high').model} underflows to $0 (209000 tokens at $5e-324 per million output tokens, the price of the reviewer cc-opus-high: a positive cost): it cannot be bounded (no silent zero)`,
+    `overhead: the lead at 5e-324: blocked; cc-opus-high gate 4: the overhead bound for ${OPUS.model} underflows to $0 (1 tokens at $5e-324 per million output tokens, the price of the lead ${POLICY.economics['lead-direct-profile']}: a positive cost): it cannot be bounded (no silent zero)`,
+    'work: one token at 0: delegate; cc-opus-high eligible, bounds work 0 review 0 overhead 0, Brief cash 0',
+    'work: one token at the fixture price: delegate; cc-opus-high eligible, bounds work 0 review 0 overhead 0, Brief cash 0.0001'
+  ]);
+});
