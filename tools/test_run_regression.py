@@ -597,7 +597,10 @@ class LocalState(unittest.TestCase):
         comparison, off Windows, at its Path (case folded as PureWindowsPath folds it), and the gate is
         told git's paths are Git for Windows' (GIT_NAMES_ARE_UTF8); the same calls with Python's own
         decoding refuse the other checkout and accept the own one, so the decoding is what decides. Off
-        Windows, where a name may be no UTF-8, such a path is None with the flag and read without it."""
+        Windows, where a name may be no UTF-8, such a path is None with the flag and read without it. Under
+        the ASCII locale main's #204 runs every check in (LC_ALL=C, PYTHONUTF8=0) the file system encoding is
+        ASCII and Python cannot name \u00ca, \u00da or \u00e9, which Python on Windows always can: that half
+        is a subtest skipped there, and the half with a name that is no UTF-8 runs in any locale."""
         real_os = gate.os
 
         class Legacy:
@@ -614,33 +617,41 @@ class LocalState(unittest.TestCase):
         identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
-            mine, theirs = tmp / "mine", tmp / "theirs"
-            for checkout, held in ((mine, "\u00ca"), (theirs, "\u00da")):
-                (tmp / held).mkdir()
-                _git("init", "-q", f"--separate-git-dir={tmp / held / 'repo.git'}", str(checkout), cwd=tmp)
-                _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=checkout)
-            own, linked = tmp / "caf\u00e9" / "checkout", tmp / "linked"
-            own.parent.mkdir()
-            _git("init", "-q", str(own), cwd=tmp)
-            _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=own)
-            _git("worktree", "add", "-q", "--detach", str(linked), cwd=own)
-            read = [windows_path(legacy.fsdecode(str(tmp / held / "repo.git").encode("utf-8")))
-                    for held in ("\u00ca", "\u00da")]
-            self.assertNotEqual(str(read[0]), str(read[1]))
-            self.assertEqual(read[0], read[1], "precondition: the two git directories are read as one")
-            misread = Path(legacy.fsdecode(str(own).encode("utf-8")))
-            self.assertFalse(os.path.lexists(misread.parent), "precondition: the top misread is nowhere")
-            # control: Python's own decoding
-            with self.assertRaises(ValueError):
-                gate.local_state_root(str(theirs), mine)
-            self.assertEqual(gate.local_state_root(str(own), linked), own)
-            with mock.patch.object(gate, "GIT_NAMES_ARE_UTF8", True, create=True), \
-                    mock.patch.object(gate, "os", legacy):
-                with mock.patch.object(gate, "Path", windows_path):
-                    with self.assertRaises(ValueError) as caught:
-                        gate.local_state_root(str(theirs), mine)
-                    self.assertIn("is not a checkout of the repository", str(caught.exception))
+            with self.subTest("Git for Windows' names, as Python on Windows names them"):
+                try:
+                    os.fsencode("\u00ca\u00da\u00e9")
+                except UnicodeEncodeError:
+                    # main's #204: an ASCII locale (LC_ALL=C, PYTHONUTF8=0) gives an ASCII file system encoding,
+                    # in which Python cannot name these characters; Python on Windows always can (its file
+                    # system encoding is UTF-8), and the case is the names Windows gives.
+                    self.skipTest("this Python's file system encoding cannot name \u00ca, \u00da or \u00e9")
+                mine, theirs = tmp / "mine", tmp / "theirs"
+                for checkout, held in ((mine, "\u00ca"), (theirs, "\u00da")):
+                    (tmp / held).mkdir()
+                    _git("init", "-q", f"--separate-git-dir={tmp / held / 'repo.git'}", str(checkout), cwd=tmp)
+                    _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=checkout)
+                own, linked = tmp / "caf\u00e9" / "checkout", tmp / "linked"
+                own.parent.mkdir()
+                _git("init", "-q", str(own), cwd=tmp)
+                _git(*identity, "commit", "-q", "--allow-empty", "-m", "base", cwd=own)
+                _git("worktree", "add", "-q", "--detach", str(linked), cwd=own)
+                read = [windows_path(legacy.fsdecode(str(tmp / held / "repo.git").encode("utf-8")))
+                        for held in ("\u00ca", "\u00da")]
+                self.assertNotEqual(str(read[0]), str(read[1]))
+                self.assertEqual(read[0], read[1], "precondition: the two git directories are read as one")
+                misread = Path(legacy.fsdecode(str(own).encode("utf-8")))
+                self.assertFalse(os.path.lexists(misread.parent), "precondition: the top misread is nowhere")
+                # control: Python's own decoding
+                with self.assertRaises(ValueError):
+                    gate.local_state_root(str(theirs), mine)
                 self.assertEqual(gate.local_state_root(str(own), linked), own)
+                with mock.patch.object(gate, "GIT_NAMES_ARE_UTF8", True, create=True), \
+                        mock.patch.object(gate, "os", legacy):
+                    with mock.patch.object(gate, "Path", windows_path):
+                        with self.assertRaises(ValueError) as caught:
+                            gate.local_state_root(str(theirs), mine)
+                        self.assertIn("is not a checkout of the repository", str(caught.exception))
+                    self.assertEqual(gate.local_state_root(str(own), linked), own)
             if sys.platform != "win32":
                 odd = Path(os.fsdecode(os.fsencode(tmp) + b"/odd\xe9"))
                 try:
