@@ -5,12 +5,15 @@ A1. pin passes on the current tree (12 normative sentences present).
 A2. pin detects a softened skill (simulated breach fails, original intact).
 A3. sample/score round-trips: perfect answers score 1.0, wrong answers fail.
 A4. score of a missing results file fails closed (exit 2), never "agreement 0".
+A5. sample prints on an ASCII console (LC_ALL=C, PYTHONUTF8=0) instead of raising.
 Stdlib only, no network, no model calls — the model-graded run itself stays
 PENDING (see --sample); this suite proves the harness, not the grading.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -82,6 +85,29 @@ with tempfile.TemporaryDirectory() as td:
 # A4 missing results fail closed ----------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
     check("A4 missing results exit 2", sa.cmd_score(Path(td) / "ghost.json", 1.0) == 2)
+
+# A5 an ASCII console ---------------------------------------------------------------
+# LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0 makes stdout ASCII: sample's em dash raised UnicodeEncodeError
+# out of print() after the vignettes were written, so the command died with a traceback instead of returning 0
+
+
+def on_ascii_console(fn, *args):
+    buf = io.BytesIO()
+    console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+    try:
+        with contextlib.redirect_stdout(console):
+            rc = fn(*args)
+            console.flush()
+    except UnicodeEncodeError as e:
+        return f"raised UnicodeEncodeError: {e}", buf.getvalue()
+    return rc, buf.getvalue()
+
+
+with tempfile.TemporaryDirectory() as td:
+    rc, said = on_ascii_console(sa.cmd_sample, Path(td) / "vign.json", 6)
+    check("A5 sample prints on an ASCII console",
+          rc == 0 and said.startswith(b"adherence: wrote ")
+          and said.endswith(b" \\u2014 answer with SKILL.md only, then --score\n"), f"{rc!r} {said!r}")
 
 print(f"\n{'ALL PASS' if failures == 0 else f'{failures} FAILURES'}")
 sys.exit(0 if failures == 0 else 1)

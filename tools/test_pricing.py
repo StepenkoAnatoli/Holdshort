@@ -70,6 +70,28 @@ class FailClosed(unittest.TestCase):
             with self.assertRaises(pricing.UnpriceableProfile):
                 pricing.validate_profile(bad)
 
+    def test_a_listed_cache_write_rate_must_be_valid(self):
+        """A row's or a long-context block's cache-write rate, when listed, is a finite non-negative number."""
+        for bad in (float("nan"), float("inf"), -1, "1.0", True, None):
+            row = copy.deepcopy(HAIKU)
+            row["cache_write_rate_per_mtok"] = bad
+            with self.assertRaises(pricing.UnpriceableProfile, msg=repr(bad)):
+                pricing.validate_profile(row)
+            with self.assertRaises(pricing.UnpriceableProfile, msg=repr(bad)):
+                pricing.cache_write_rate(row, 0)
+            row = copy.deepcopy(HAIKU)
+            row["long_context"]["cache_write_rate_per_mtok"] = bad
+            with self.assertRaises(pricing.UnpriceableProfile, msg=repr(bad)):
+                pricing.validate_profile(row)
+            with self.assertRaises(pricing.UnpriceableProfile, msg=repr(bad)):
+                pricing.cache_write_rate(row, 10 ** 9)
+        row = copy.deepcopy(HAIKU)
+        row["cache_write_rate_per_mtok"] = 1.25
+        row["long_context"]["cache_write_rate_per_mtok"] = 0
+        pricing.validate_profile(row)
+        self.assertEqual(pricing.cache_write_rate(row, 0), 1.25)
+        self.assertEqual(pricing.cache_write_rate(row, 10 ** 9), 0)
+
     def test_dispatcher_blocks_unpriceable_row_before_spend(self):
         bad_prices = copy.deepcopy(PRICES)
         del bad_prices["profiles"]["cloud-C"]["long_context"]
