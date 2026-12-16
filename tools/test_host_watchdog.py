@@ -702,5 +702,140 @@ class Watchdog(unittest.TestCase):
                 self.assertNotIn(fixture, text, "synthetic credential reached a writer")
 
 
+
+# Child output and console lines under an ASCII locale --------------------------------------------------------------
+# LC_ALL=C with Python's UTF-8 safeguards off makes the locale codec ASCII. host_execution decoded the kept output with
+# that codec and errors="replace", so every non-ASCII character a command printed reached .stdout, .stderr, the state
+# file's log_tail and the escalation package as U+FFFD; and host_watchdog's stderr lines (Python's backslashreplace)
+# printed a path's surrogate escapes as \udcXX instead of the path's own bytes.
+ASCII_LOCALE = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+UTF8_LOCALE = {"PYTHONUTF8": "1"}
+import os  # noqa: E402 (here, not with the imports above, so this block stays apart from theirs)
+PRINTS = ("import os; os.write(1, b'caf\\xc3\\xa9 \\xe2\\x80\\x94 \\xe6\\x97\\xa5 ok\\n'); "
+          "os.write(2, b'err \\xc3\\xa9 \\xff \\xc3 end\\n')")
+PROBE = ("import json, sys; sys.path.insert(0, sys.argv[1]); import host_execution as he; "
+         "r = he.run([sys.executable, '-c', sys.argv[2]], 30); "
+         "print(json.dumps({'rc': r.returncode, 'out': r.stdout, 'err': r.stderr}))")
+
+
+# safe_print in a child: plain, non-ASCII, a surrogate-escaped path (b"\xff" is never valid, so every POSIX Python holds
+# it as \udcff), plain; on stdout and stderr, both pipes (block-buffered, so an unflushed text layer shows as disorder)
+SAFE_PRINT = ("import os, sys; sys.path.insert(0, sys.argv[1]); import host_watchdog as wd\n"
+              "for f in (sys.stdout, sys.stderr):\n"
+              "    for line in ('one', 'two \\N{EM DASH} \\N{CJK UNIFIED IDEOGRAPH-65E5}', 'path ' + os.fsdecode(b'st\\xff'), 'three'):\n"
+              "        wd.safe_print(line, file=f)\n")
+
+def in_locale(argv: list, settings: dict, **kw) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
+    env.update(settings)
+    return subprocess.run(argv, capture_output=True, timeout=120, env=env, cwd=REPO, **kw)
+
+
+@unittest.skipIf(sys.platform == "win32", "the C locale and its ASCII codec are POSIX's")
+class AsciiLocale(unittest.TestCase):
+
+    def probe(self, settings: dict) -> dict:
+        done = in_locale([sys.executable, "-c", PROBE, str(REPO / "tools"), PRINTS], settings)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout.decode("ascii").strip().splitlines()[-1])
+
+    def argument(self, arg: bytes) -> str:
+        """arg as a Python under the ASCII locale holds it in sys.argv."""
+        done = in_locale([sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1]))", arg], ASCII_LOCALE)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def test_l1_non_ascii_utf8_output_survives_into_stdout_and_stderr(self):
+        r = self.probe(ASCII_LOCALE)
+        self.assertEqual(r["rc"], 0)
+        self.assertEqual(r["out"], "caf\u00e9 \u2014 \u65e5 ok\n")
+        self.assertEqual(r["err"], "err \u00e9 \ufffd \ufffd end\n")
+
+    def test_l2_invalid_bytes_are_replaced_and_a_utf8_locale_is_unchanged(self):
+        expected = {"rc": 0, "out": b"caf\xc3\xa9 \xe2\x80\x94 \xe6\x97\xa5 ok\n".decode("utf-8", "replace"),
+                    "err": b"err \xc3\xa9 \xff \xc3 end\n".decode("utf-8", "replace")}
+        self.assertEqual(self.probe(UTF8_LOCALE), expected)  # what subprocess's text mode gives under UTF-8
+        self.assertEqual(self.probe(ASCII_LOCALE), expected)
+
+    def test_l3_the_watchdog_keeps_the_text_in_its_state_and_package_and_prints_what_it_was_given(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            name = b"st\xc3\xa9"  # a path whose bytes are not ASCII: under C it reaches Python as surrogate escapes
+            child = [sys.executable, "-c", PRINTS + "; raise SystemExit(1)"]
+            done = in_locale([sys.executable, str(TOOL), "--task-id", "t", "--state", bytes(root) + b"/" + name + b".json",
+                              "--timeout", "30", "--allowance", "0", "--", *child], ASCII_LOCALE)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertNotIn(b"Traceback", done.stdout + done.stderr)
+            # the path as given: its own bytes where Python holds it as surrogate escapes (Linux); on macOS, which
+            # decodes the command line as UTF-8 whatever the locale, a real non-ASCII character, escaped like the rest
+            shown = name if self.argument(name) != "st\u00e9" else b"st\\xe9"
+            self.assertIn(b"package: " + bytes(root) + b"/" + shown + b".blocked.json", done.stderr)
+            self.assertNotIn(b"\\udc", done.stderr)
+            self.assertIn(b"blocked \\u2014 ", done.stderr)  # what an ASCII console cannot hold, escaped, not dropped
+            state = json.loads(Path(os.fsdecode(bytes(root) + b"/" + name + b".json")).read_text(encoding="utf-8"))
+            package = json.loads(Path(os.fsdecode(bytes(root) + b"/" + name + b".blocked.json")).read_text(encoding="utf-8"))
+            for tail in (state["history"][0]["log_tail"], package["log_tail"]):
+                self.assertIn("caf\u00e9 \u2014 \u65e5 ok\n", tail)
+                self.assertIn("err \u00e9 \ufffd \ufffd end\n", tail)
+            # and stdout: a completed task's non-ASCII id prints as its own bytes (Linux, as before); on macOS it is a
+            # real character, escaped (before, it raised UnicodeEncodeError there after the task had run)
+            done = in_locale([sys.executable, str(TOOL), "--task-id", b"caf\xc3\xa9", "--state", str(root / "s.json"),
+                              "--timeout", "30", "--", sys.executable, "-c", "pass"], ASCII_LOCALE)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            shown = b"caf\xc3\xa9" if self.argument(b"caf\xc3\xa9") != "caf\u00e9" else b"caf\\xe9"
+            self.assertIn(b"task " + shown + b" completed", done.stdout)
+            self.assertEqual(done.stderr, b"")
+
+    def test_l4_escaped_lines_keep_their_order_among_plain_ones_on_an_ascii_pipe(self):
+        done = in_locale([sys.executable, "-c", SAFE_PRINT, str(REPO / "tools")], ASCII_LOCALE)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        expected = b"one\ntwo \\u2014 \\u65e5\npath st\xff\nthree\n"
+        self.assertEqual(done.stdout, expected)
+        self.assertEqual(done.stderr, expected)
+
+    def test_l5_a_utf8_console_gets_the_same_bytes_and_a_lone_surrogate_is_never_printable(self):
+        # a UTF-8 console as en_US.UTF-8 gives one: strict stdout (C.UTF-8 alone gets surrogateescape from Python, and
+        # not every machine has en_US.UTF-8); stderr keeps its fixed backslashreplace
+        utf8 = {"LC_ALL": "C.UTF-8", "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8:strict"}
+        seen = in_locale([sys.executable, "-c", "import sys; print(sys.stdout.encoding, sys.stdout.errors, "
+                          "sys.stderr.encoding, sys.stderr.errors)"], utf8)
+        self.assertEqual(seen.stdout.split(), [b"utf-8", b"strict", b"utf-8", b"backslashreplace"], seen.stderr)
+        done = in_locale([sys.executable, "-c", SAFE_PRINT, str(REPO / "tools")], utf8)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        # the non-ASCII line exactly as print() wrote it before; the path as its own bytes, where stdout raised
+        # UnicodeEncodeError (strict) and stderr printed \udcff (backslashreplace)
+        expected = "one\ntwo \N{EM DASH} \N{CJK UNIFIED IDEOGRAPH-65E5}\n".encode("utf-8") + b"path st\xff\nthree\n"
+        self.assertEqual(done.stdout, expected)
+        self.assertEqual(done.stderr, expected)
+
+
+class ConsoleStreams(unittest.TestCase):
+    """safe_print on streams that are not a console's: no bytes underneath, no encoding, or no stream at all."""
+
+    def test_l6_a_stream_without_bytes_gets_escapes_and_nothing_raises(self):
+        class AsciiWrapper:  # a text stream with an encoding and no .buffer, which raises on what it cannot hold
+            encoding = "ascii"
+
+            def __init__(self):
+                self.parts = []
+
+            def write(self, s):
+                self.parts.append(s.encode("ascii").decode("ascii"))
+                return len(s)
+
+            def flush(self):
+                pass
+
+        wrapper = AsciiWrapper()
+        wd.safe_print("a \N{EM DASH} b " + "st\udcff", file=wrapper)
+        self.assertEqual("".join(wrapper.parts), "a \\u2014 b st\\udcff\n")
+        plain = io.StringIO()  # no encoding: printed to as before
+        wd.safe_print("a \N{EM DASH} b", file=plain)
+        self.assertEqual(plain.getvalue(), "a \N{EM DASH} b\n")
+        with patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):  # pythonw
+            wd.safe_print("a \N{EM DASH} b")
+            wd.safe_print("a \N{EM DASH} b", file=sys.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
