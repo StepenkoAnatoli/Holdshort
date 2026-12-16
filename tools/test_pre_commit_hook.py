@@ -245,7 +245,7 @@ def processes() -> list:
             found.append((int(entry), ppid, [a.decode("utf-8", "replace") for a in argv if a]))
         return found
     out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True,
-                         check=True, timeout=30).stdout
+                         encoding="utf-8", errors="replace", check=True, timeout=30).stdout
     for line in out.splitlines():
         parts = line.split(None, 2)
         if len(parts) >= 2:
@@ -275,7 +275,7 @@ def hook_pids(leader: int) -> list:
 def git_version(env) -> tuple[int, int]:
     """The major and minor version of the git these tests run (`git version 2.56.1.windows.2`,
     `git version 2.39.5 (Apple Git-154)`)."""
-    said = subprocess.run(["git", "version"], env=env, capture_output=True, text=True, check=True,
+    said = subprocess.run(["git", "version"], env=env, capture_output=True, text=True, encoding="utf-8", check=True,
                           timeout=60).stdout
     found = re.match(r"git version (\d+)\.(\d+)", said)
     if found is None:
@@ -326,7 +326,7 @@ class Scratch:
     # --- plumbing -------------------------------------------------------------------
     def git(self, *args, check=True, env=None, cwd=None):
         done = subprocess.run(["git", *args], cwd=cwd or self.repo, env=env or self.env,
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
         if check and done.returncode != 0:
             raise AssertionError(f"git {' '.join(args)} failed:\n{done.stdout}{done.stderr}")
         return done
@@ -362,7 +362,7 @@ class Scratch:
         if self.record.exists():
             self.record.unlink()
         return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env,
-                              capture_output=True, text=True, timeout=300,
+                              capture_output=True, text=True, encoding="utf-8", timeout=300,
                               start_new_session=new_session)
 
     def gate_record(self) -> dict:
@@ -540,7 +540,7 @@ class HookCase(unittest.TestCase):
         # stdout and stderr stay open in the hook after git exits, so reading them to the end
         # waits for the hook too.
         proc = subprocess.Popen(["git", *args], cwd=s.repo, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", start_new_session=True)
         finished = False
         try:
             deadline = time.monotonic() + 120
@@ -696,7 +696,7 @@ class OperationsInProgress(HookCase):
                     if s.record.exists():
                         s.record.unlink()
                     done = subprocess.run(["git", "rebase", "-i", upstream], cwd=s.repo, env=env,
-                                          capture_output=True, text=True, timeout=300)
+                                          capture_output=True, text=True, encoding="utf-8", timeout=300)
                     self.assertTrue(s.record.exists(), "git ran the hook for the reword step")
                     picked = s.gate_record()["head"]
                     self.assertEqual(s.out("log", "-1", "--format=%s", picked), "feat", "the gate's HEAD is the pick")
@@ -784,7 +784,7 @@ class OperationsInProgress(HookCase):
                     if s.record.exists():
                         s.record.unlink()
                     started = subprocess.run(["git", "rebase", "-i", upstream], cwd=s.repo, env=env,
-                                             capture_output=True, text=True, timeout=300)
+                                             capture_output=True, text=True, encoding="utf-8", timeout=300)
                     self.assertIn("rebase-merge", s.state(), started.stdout + started.stderr)
                     if case == "a reword the gate refused":
                         self.assertNotEqual(started.returncode, 0)
@@ -797,7 +797,7 @@ class OperationsInProgress(HookCase):
                     if case == "a reword that stopped for a conflict":
                         s.resolve()
                     done = subprocess.run(["git", "rebase", "--continue"], cwd=s.repo, env=env,
-                                          capture_output=True, text=True, timeout=300)
+                                          capture_output=True, text=True, encoding="utf-8", timeout=300)
                     if case == "edit, then a reword":
                         self.assertTrue(s.record.exists(), "git ran the hook for the later reword step")
                         self.assertEqual(s.gate_record()["head"], last, "the gate's HEAD is the pick (fast-forward)")
@@ -848,7 +848,7 @@ class OperationsInProgress(HookCase):
                     if s.record.exists():
                         s.record.unlink()
                     done = subprocess.run(["git", "rebase", "-i", "-r", "--force-rebase", "HEAD~1"], cwd=s.repo,
-                                          env=env, capture_output=True, text=True, timeout=300)
+                                          env=env, capture_output=True, text=True, encoding="utf-8", timeout=300)
                     if form == "merge":
                         self.assertIn("merge side", s.root.joinpath("todo-seen").read_text(encoding="utf-8"),
                                       "precondition: the step is a bare merge")
@@ -874,7 +874,7 @@ class OperationsInProgress(HookCase):
                             message = s.out("log", "-1", "--format=%s")
                             s.record.unlink()
                             resumed = subprocess.run(["git", "rebase", "--continue"], cwd=s.repo, env=env,
-                                                     capture_output=True, text=True, timeout=300)
+                                                     capture_output=True, text=True, encoding="utf-8", timeout=300)
                             self.assertFalse(s.record.exists(), "git runs no hook for the step --continue resumes")
                             self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
                             self.assertNotIn("rebase-merge", s.state(), "the rebase is finished")
@@ -901,7 +901,7 @@ class OperationsInProgress(HookCase):
                 if s.record.exists():
                     s.record.unlink()
                 done = subprocess.run(["git", "rebase", "-i", "HEAD~2"], cwd=s.repo, env=env,
-                                      capture_output=True, text=True, timeout=300)
+                                      capture_output=True, text=True, encoding="utf-8", timeout=300)
                 word = {"squash": "squash", "fixup-c": "fixup -c"}[form]
                 self.assertIn(f"\n{word} ", "\n" + s.root.joinpath("todo-seen").read_text(encoding="utf-8"),
                               "precondition: the second step is a " + word)
@@ -1130,7 +1130,7 @@ class WhatTheGateSees(HookCase):
                     s.git("config", "attr.tree", other)
                 # the source applies here: it is what the hook must not let reach the checkout
                 said = subprocess.run(["git", *args[:-3], "check-attr", "eol", "--", "lines.txt"], cwd=s.repo,
-                                      env=env, capture_output=True, text=True, timeout=60)
+                                      env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
                 ignored = "lines.txt: eol: crlf\n" if attributes else "lines.txt: eol: unspecified\n"
                 wanted = "lines.txt: eol: unspecified\n" if attributes else "lines.txt: eol: crlf\n"
                 self.assertEqual(said.returncode, 0, said.stdout + said.stderr)
@@ -1142,7 +1142,7 @@ class WhatTheGateSees(HookCase):
                 if s.record.exists():
                     s.record.unlink()
                 done = subprocess.run(["git", *args], cwd=s.repo, env=env, capture_output=True, text=True,
-                                      timeout=300)
+                                      encoding="utf-8", timeout=300)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 rec = s.gate_record()
                 self.assertEqual(rec["contents"]["lines.txt"], f"a{eol}b{eol}",
@@ -1598,7 +1598,7 @@ class FailClosed(HookCase):
                 if s.record.exists():
                     s.record.unlink()
                 done = subprocess.run(["git", *args], cwd=s.repo, env=env, capture_output=True,
-                                      text=True, timeout=300)
+                                      text=True, encoding="utf-8", timeout=300)
                 output = done.stdout + done.stderr
                 self.assertNotEqual(done.returncode, 0, output)
                 self.assertIn("does not lead git to the repository this commit uses", output)
@@ -1987,7 +1987,7 @@ class SparseAndSplitIndexes(HookCase):
                 return subprocess.run(
                     ["git", *config, "write-tree"], cwd=s.repo,
                     env=dict(s.env, GIT_INDEX_FILE=str(copy)), capture_output=True,
-                    text=True, check=True, timeout=60).stdout.strip()
+                    text=True, encoding="utf-8", check=True, timeout=60).stdout.strip()
             finally:
                 copy.unlink()
 
@@ -2011,7 +2011,7 @@ class SparseAndSplitIndexes(HookCase):
                     s.record.unlink()
                 run = (["git", "hook", "run", "pre-commit"] if sys.platform == "win32"
                        else [str(s.repo / ".githooks" / "pre-commit")])
-                done = subprocess.run(run, cwd=s.repo, env=env, capture_output=True, text=True,
+                done = subprocess.run(run, cwd=s.repo, env=env, capture_output=True, text=True, encoding="utf-8",
                                       timeout=300)
                 self.assertEqual(done.returncode != 0, gate == "fail", done.stdout + done.stderr)
                 self.assertEqual((gitdir / "index").read_bytes(), index_before,
