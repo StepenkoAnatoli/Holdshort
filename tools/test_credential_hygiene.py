@@ -4132,7 +4132,13 @@ class CredentialHygiene(unittest.TestCase):
         for LF in the commit's, passed all four. The mirror of the last control does not: the working tree's file
         holds a lone CR in a value, where the commit's holds the value without it; still refused. The value is a key
         of its own, not core.abbrev, so that the check's own git, which reads the working tree's file through the
-        include, does not die on it before the comparison is made."""
+        include, does not die on it before the comparison is made.
+
+        Break test of 46390f2, H2: a rule that took a lone CR for a line end (as bytes.splitlines() and Python's
+        universal newlines do), on both sides or on either one, passed all five: in each case with a lone CR, the
+        other copy's value held no line end there either. Two more cases pin it: one copy's value holds a lone CR
+        where the other's holds LF, which git reads as a space, not a line end (`team.name=1  mail = 2` against
+        `team.name=1` and `team.mail=2`); still refused, either way round."""
         lf = b"[core]\n\tabbrev = 9\n"
         for case, working, made, commit, refused in (
                 ("the commit's lines, ending in CRLF", "9", "autocrlf", lf, False),
@@ -4142,7 +4148,13 @@ class CredentialHygiene(unittest.TestCase):
                 ("control: a lone CR in the commit's value, which git reads as a space", "12", "plain",
                  b"[core]\n\tabbrev = 1\r2\n", True),
                 ("control: a lone CR in the working tree's value, which git reads as a space",
-                 "9\n[team]\n\tname = 1\r2", "plain", b"[core]\n\tabbrev = 9\n[team]\n\tname = 12\n", True)):
+                 "9\n[team]\n\tname = 1\r2", "plain", b"[core]\n\tabbrev = 9\n[team]\n\tname = 12\n", True),
+                ("control: a lone CR in the working tree's value where the commit's holds LF",
+                 "9\n[team]\n\tname = 1\r\tmail = 2", "plain",
+                 b"[core]\n\tabbrev = 9\n[team]\n\tname = 1\n\tmail = 2\n", True),
+                ("control: a lone CR in the commit's value where the working tree's holds LF",
+                 "9\n[team]\n\tname = 1\n\tmail = 2", "plain",
+                 b"[core]\n\tabbrev = 9\n[team]\n\tname = 1\r\tmail = 2\n", True)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 env, checkout, tree = self._link_case(tmp)
