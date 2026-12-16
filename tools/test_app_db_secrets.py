@@ -211,11 +211,13 @@ class AppDbSecrets(unittest.TestCase):
         return env
 
     def _run(self, app_dir: Path | None, baseline: Path, *extra: str,
-             env: dict | None = None) -> subprocess.CompletedProcess:
+             env: dict | None = None, encoding: str | None = None) -> subprocess.CompletedProcess:
+        """`encoding`: the output's, where the test sets the check's (PYTHONIOENCODING); else the locale's, as the
+        check writes it."""
         cmd = [sys.executable, str(TOOL), "--baseline", str(baseline), *extra]
         if app_dir is not None:
             cmd += ["--db-dir", str(app_dir)]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+        return subprocess.run(cmd, capture_output=True, text=True, encoding=encoding, timeout=120,
                               env=env or self._env())
 
     # A1 -------------------------------------------------------------------
@@ -333,24 +335,25 @@ class AppDbSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             machine = make_app(tmp / "machine", {"desktop-v2.db": b"x " + FAKE.encode()})
+            # the words as written, on a UTF-8 console in any locale (main's A30 has them on an ASCII one)
             env = self._env(FREEBUFF_APP_DB_DIR=str(machine), USERPROFILE=str(tmp / "machine"),
-                            HOME=str(tmp / "machine"))
+                            HOME=str(tmp / "machine"), PYTHONIOENCODING="utf-8")
             tree = tmp / "tree"
             tree.mkdir()
-            skip = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env)
+            skip = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env, encoding="utf-8")
             self.assertEqual(skip.returncode, 0, skip.stdout + skip.stderr)
             self.assertIn(f"SKIP — the commit in {tree} holds no desktop-v2.* store", skip.stdout)
             make_app(tree, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
-            hit = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env)
+            hit = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env, encoding="utf-8")
             self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
             self.assertIn(str(tree), hit.stdout)
             self.assertIn("anthropic-key", hit.stdout)
             self.assertNotIn("github-pat", hit.stdout, "the machine's store is not read")
             refused = self._run(None, tmp / "b.json", "--committed-tree", str(tree), "--db-dir", str(machine),
-                                env=env)
+                                env=env, encoding="utf-8")
             self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
             relative = subprocess.run([sys.executable, str(TOOL), "--committed-tree", "tree"], cwd=tmp,
-                                      capture_output=True, text=True, timeout=120, env=env)
+                                      capture_output=True, text=True, timeout=120, env=env, encoding="utf-8")
             self.assertEqual(relative.returncode, 2, relative.stdout + relative.stderr)
 
     # A11 ------------------------------------------------------------------
@@ -827,7 +830,7 @@ class AppDbSecrets(unittest.TestCase):
             env = self._env(PYTHONIOENCODING="utf-8", USERPROFILE=str(tmp / "machine"), HOME=str(tmp / "machine"))
             for label, extra in (("the machine", ()), ("the commit", ("--committed-tree", str(tmp / "tree")))):
                 with self.subTest(label):
-                    done = self._run(None, tmp / "b.json", *extra, env=env)
+                    done = self._run(None, tmp / "b.json", *extra, env=env, encoding="utf-8")
                     self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                     self.assertIn("p\\udcff", done.stdout)
                     self.assertIn("anthropic-key", done.stdout)
