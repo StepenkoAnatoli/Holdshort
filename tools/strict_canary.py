@@ -188,12 +188,15 @@ class EnvironmentBlocked(ProbeError):
 
 def _decode(raw: bytes):
     """Parse a response body. List endpoints are legitimate (the commits listing
-    is an array), so an array must survive decoding rather than collapse to {}. """
+    is an array), so an array must survive decoding rather than collapse to {}.
+    A body that cannot be decoded is unavailable: {} . That includes valid JSON
+    nested past Python's recursion limit, which raises RecursionError, not
+    ValueError (GPT review of #202 at ad8e97d)."""
     if not raw:
         return {}
     try:
         return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return {}
 
 

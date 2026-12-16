@@ -1767,12 +1767,15 @@ class LocalGitHub:
     encoding, the socket). The FakeApi alone accepts any path string, which
     hides failures that only happen when a request is built."""
 
-    def __init__(self, api: FakeApi):
+    def __init__(self, api: FakeApi, rewrite=None):
         import http.server
         import json
         import threading
 
         fake = api
+        # rewrite(method, path, raw) -> raw: edits a response's bytes after encoding,
+        # to serve bodies the FakeApi's JSON cannot express.
+        rewrite_body = rewrite or (lambda _method, _path, raw: raw)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -1787,7 +1790,7 @@ class LocalGitHub:
                     self.close_connection = True
                     self.connection.close()
                     return
-                raw = json.dumps(payload).encode()
+                raw = rewrite_body(self.command, self.path, json.dumps(payload).encode())
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -1817,10 +1820,10 @@ class CommitIdsAreValidated(unittest.TestCase):
     first; an invalid one is unavailable evidence. Run through the real client
     on a loopback endpoint."""
 
-    def run_real(self, api):
+    def run_real(self, api, rewrite=None):
         import urllib.request  # noqa: F401  (used by LocalGitHub)
 
-        endpoint = LocalGitHub(api)
+        endpoint = LocalGitHub(api, rewrite)
         self.addCleanup(endpoint.close)
         canary = sc.StrictCanary(endpoint.client, REPO, run_id="test-run", poll_timeout=6.0,
                                  poll_interval=1.0, sleep=lambda _s: None, monotonic=Clock())
@@ -1865,6 +1868,26 @@ class CommitIdsAreValidated(unittest.TestCase):
         canary, code = self.run_real(api)
         self.assertEqual(code, 1)
         self.assertIn("not a commit id", canary.failure)
+        self.assertIn("\nstrict-canary: FAIL", sc.render(canary))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_a_deeply_nested_body_is_unavailable_provenance(self):
+        # GPT's repro (review of ad8e97d): valid JSON nested past Python's
+        # recursion limit in a provenance answer raised RecursionError in
+        # _decode, past run(), so the verdict was lost.
+        api = FakeApi()
+        api.refresh_parents = [HEAD1, "DEEP"]
+        deep = b"[" * 11000 + b"0" + b"]" * 11000
+
+        def rewrite(method, path, raw):
+            if method == "GET" and path.endswith(f"/git/commits/{HEAD2}"):
+                return raw.replace(b'"DEEP"', deep)
+            return raw
+
+        canary, code = self.run_real(api, rewrite)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertTrue(canary.ownership_unresolved)
+        self.assertIn("refreshed-state", " | ".join(canary.steps), "the positive control went on")
         self.assertIn("\nstrict-canary: FAIL", sc.render(canary))
         self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
 
