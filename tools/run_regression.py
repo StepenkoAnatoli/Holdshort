@@ -426,6 +426,22 @@ git_env = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(git_env)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding, as main's tools print since #204. Under an ASCII
+    locale with Python's UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and the em dash of the line
+    that refuses a checkout raised UnicodeEncodeError out of print(): the gate still failed, but with a traceback
+    in place of git's words and the reason. A line the stream can hold prints unchanged; one it cannot is written
+    with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def check_env(environ=None) -> dict:
     """The environment each check runs in: the caller's, minus its command-line git config (in
     its place, core.fsmonitor off), the variables that point git at a repository and an
@@ -446,9 +462,9 @@ def main(argv=()) -> int:
         try:
             root = local_state_root(args.local_state_root)
         except ValueError as e:
-            print(f"REGRESSION GATE: {e} — no check run")
+            _say(f"REGRESSION GATE: {e} — no check run")
             return 1
-        print(f"(local state also audited in {root})")
+        _say(f"(local state also audited in {root})")
     for name, cmd in commands(root):
         print(f"== {name} ==")
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)

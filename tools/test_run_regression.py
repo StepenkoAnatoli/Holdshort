@@ -559,6 +559,32 @@ class LocalState(unittest.TestCase):
                         gate.local_state_root(str(value), main)
                     self.assertIn(gate.LOCAL_STATE_OPTION, str(caught.exception))
 
+    def test_a_refused_checkout_is_told_on_an_ascii_console(self):
+        """main's #204: every check prints on an ASCII console (LC_ALL=C with PYTHONUTF8=0 and
+        PYTHONCOERCECLOCALE=0). The gate's line refusing a checkout ends in an em dash, which raised
+        UnicodeEncodeError out of print() there: the gate still exited 1, but with a traceback in place of
+        the reason and git's words. PYTHONIOENCODING=ascii gives the gate that console in any locale; the
+        line is written with the dash escaped. The control, a UTF-8 console, prints the dash as it is."""
+        with tempfile.TemporaryDirectory() as td:
+            unrelated = Path(td).resolve() / "unrelated"
+            unrelated.mkdir()
+            _git("init", "-q", cwd=unrelated)
+            for value, said in ((str(Path(td).resolve() / "missing"), "is not an absolute path to a directory"),
+                                (str(unrelated), "is not a checkout of the repository")):
+                for encoding, dash in (("ascii", "\\u2014"), ("utf-8", "\u2014")):
+                    with self.subTest(value=value, console=encoding):
+                        done = subprocess.run([sys.executable, str(TOOLS / "run_regression.py"),
+                                               gate.LOCAL_STATE_OPTION, value],
+                                              env=dict(os.environ, PYTHONIOENCODING=encoding),
+                                              capture_output=True, timeout=120)
+                        out, err = (done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace"))
+                        self.assertEqual(done.returncode, 1, out + err)
+                        self.assertNotIn("Traceback", err)
+                        self.assertIn(f"REGRESSION GATE: {gate.LOCAL_STATE_OPTION} ", out)
+                        self.assertIn(said, out)
+                        self.assertIn(f" {dash} no check run", out)
+                        self.assertNotIn("== ", out, "no check may run")
+
     def test_git_s_paths_are_read_as_git_for_windows_prints_them_whatever_python_s_encoding(self):
         """GPT review of af27f30, R35-F2: with Git for Windows the gate read the paths git prints with
         os.fsdecode(), which follows Python's file system encoding: PYTHONLEGACYWINDOWSFSENCODING makes
