@@ -4125,8 +4125,9 @@ class CredentialHygiene(unittest.TestCase):
         out with it (checkout-index under the hook's core.autocrlf=false and core.eol=lf); the check passes.
         Control: the commit's value holds a lone CR, which git reads as a space (`1 2`, which it refuses for
         core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each.
-        (Break test of c89759a, H2: an eol=crlf attribute ends the two copies' lines differently only where the two
-        checkouts read different attributes, as in the third case; one both read ends both in CRLF.)
+        (Break test of 46390f2, H3: an eol=crlf attribute both checkouts read can end the lines as in the third case
+        too, where the working tree's copy was written before it, or by an editor writing LF: `git add` does not
+        rewrite it.)
 
         GPT review of 99331a9, R45-F1: a rule that dropped every CR from the working tree's file, and took only CRLF
         for LF in the commit's, passed all four. The mirror of the last control does not: the working tree's file

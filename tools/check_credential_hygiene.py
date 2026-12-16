@@ -1508,11 +1508,13 @@ def working_tree_differs(committed: Path, raw: str) -> str | None:
     hook, which checks the commit out with core.autocrlf=false and core.eol=lf, holds LF: compared byte for byte,
     every commit of such a checkout whose .git/config includes a tracked config file was refused, and neither
     staging the file (which takes the CRLF off again) nor checking it out (which puts it back) could meet the
-    refusal (break test of 4ef0c36, H1). An eol=crlf attribute ends the two copies' lines differently only where
-    the two checkouts read different attributes: the hook reads the commit's .gitattributes, so a change to it that
-    is not staged, or one the commit makes, ends one copy's lines in CRLF and the other's in LF; one both read
-    (.git/info/attributes, core.attributesFile, or the same .gitattributes) ends both in CRLF (break test of
-    c89759a, H2). Any other difference still fails closed, the stricter, even where git reads the same."""
+    refusal (break test of 4ef0c36, H1). An eol=crlf attribute can end the two copies' lines differently too,
+    whichever attributes the two checkouts read: the hook writes its copy under the commit's .gitattributes and
+    those both read (.git/info/attributes, core.attributesFile), so a commit that adds one ends the hook's copy in
+    CRLF (break test of c89759a, H2); but the working tree's copy holds what last wrote it, which neither `git add`
+    nor a change to the attributes rewrites, so an editor that wrote LF, or a checkout made before the attribute,
+    leaves LF there under one both read too (break test of 46390f2, H3). Any other difference still fails closed,
+    the stricter, even where git reads the same."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(raw, flags)
