@@ -18,13 +18,15 @@ What one run does
 Everything happens on a throwaway branch and pull request that are deleted at
 the end, on every path:
 
-1. Branch off an older commit of `main` and add a disposable marker commit. The
-   head is then *behind* `main` while still carrying a commit `main` lacks — a
-   plain ancestor head cannot be used, because GitHub refuses to open a pull
-   request with no commits between base and head.
-   The new branch ref is read until it is seen at the base before the marker
-   is written on it, and again until it names the marker commit; the compare
-   below names that commit rather than the branch.
+1. Build a disposable marker commit on an older commit of `main` and create the
+   throwaway branch at it. The head is then *behind* `main` while still carrying
+   a commit `main` lacks — a plain ancestor head cannot be used, because GitHub
+   refuses to open a pull request with no commits between base and head.
+   The branch name must be free first (a branch already there exits 3 and is
+   left untouched). The marker commit is made with the git data API before the
+   ref, with a nonce only this invocation knows, so its sha is this run's own;
+   the ref is created at it and read until it is seen there. The compare below
+   names that commit rather than the branch.
 2. Put a green `regression-gate` check run on that head SHA. This precondition
    is what makes the probe mean anything: the refusal must not be explainable as
    "the required check never reported". The check run is created through the API
@@ -45,13 +47,18 @@ the end, on every path:
    obstacle). That separates "staleness was refused" from "this token cannot
    merge anything", which is the failure mode that would make a refusal
    meaningless.
-6. Close the pull request and delete the branch. When a create's response was
-   lost (a transport failure, or a 5xx), the object is looked up instead of
-   created again: the branch by its exact ref, deleted only while it points at
-   the base this run created it from; the pull request by head, closed only
-   when its head, base and title are this run's. Anything else at those names
-   is left in place and reported. Synthetic check runs cannot be deleted; they
-   stay on the throwaway commits, which no branch reaches once it is deleted.
+6. Close the pull request and delete the branch. When a create's outcome is
+   unknown (a lost response, a 5xx, or a pull request answer with no usable
+   number), the object is looked up instead of created again: the branch by its
+   exact ref, deleted only while it points at this run's marker commit; the
+   pull request by head, closed only when exactly one is open with this run's
+   head ref, head commit, base and title. A not-found or empty answer counts as
+   absent only after re-reads until --timeout; even then absence is not proven
+   (GitHub's reads lag its writes), and the report says so. Anything else at
+   those names, a malformed answer, or more than one match is left in place
+   and reported as unresolved cleanup. Synthetic check runs cannot be deleted;
+   they stay on the throwaway commits, which no branch reaches once it is
+   deleted.
 
 The probe never merges on purpose: every path stops at the merge being
 *attempted*. A 2xx from that attempt is treated as a protection regression — the
@@ -68,7 +75,8 @@ Exit status
 2  misconfiguration — no token at all, a --timeout or --poll-interval that is
    not finite and positive (it could not bound a wait), or a GITHUB_RUN_ID or
    GITHUB_RUN_ATTEMPT that is not a positive integer. Nothing is called.
-3  the environment refuses a step the probe needs (token scopes, or a repository
+3  the throwaway branch's name is already taken (it is left untouched), or
+   the environment refuses a step the probe needs (token scopes, or a repository
    policy such as `can_approve_pull_request_reviews=false`, which blocks
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
    That is a configuration gap to close, not a protection verdict, and it is
@@ -88,11 +96,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import http.client
 import json
 import math
 import os
+import secrets
 import sys
 import time
 import urllib.error
@@ -192,11 +200,13 @@ def default_run_id(environ=os.environ) -> str:
     2026-12-08). Both must be positive integers in ASCII digits; anything else
     raises ValueError (the CLI exits 2). A missing or empty GITHUB_RUN_ATTEMPT
     is attempt 1 (a local run that sets only the run id; Actions sets both).
-    Without GITHUB_RUN_ID the label is the UTC time to the second, and
-    GITHUB_RUN_ATTEMPT is not used."""
+    Without GITHUB_RUN_ID the label is the UTC time to the second plus a random
+    8-hex suffix, so two runs in the same second never share it (GPT review of
+    9cbfa8c, F1), and GITHUB_RUN_ATTEMPT is not used. An explicit --run-id is
+    used as given; the probe still refuses a name that is already taken."""
     run_id = environ.get("GITHUB_RUN_ID")
     if not run_id:
-        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
     attempt = environ.get("GITHUB_RUN_ATTEMPT") or "1"
     for name, value in (("GITHUB_RUN_ID", run_id), ("GITHUB_RUN_ATTEMPT", attempt)):
         if not (value.isascii() and value.isdigit() and int(value) > 0):
@@ -267,11 +277,12 @@ class GitHub:
             raise TransportError(f"{method} {path}: {type(exc).__name__}: {exc}") from exc
 
 
-def marker_text(run_id: str) -> str:
+def marker_text(run_id: str, nonce: str = "") -> str:
     return (
         "Disposable marker for the strict-mode canary.\n"
         "\n"
-        f"Written by tools/strict_canary.py (run {run_id}) on a throwaway branch that\n"
+        f"Written by tools/strict_canary.py (run {run_id}"
+        f"{', nonce ' + nonce if nonce else ''}) on a throwaway branch that\n"
         "the probe deletes before it exits. See it on `main` and the branch\n"
         "protection that requires a green `regression-gate` check in strict mode has\n"
         "regressed: a stale base was allowed to merge.\n"
@@ -320,6 +331,9 @@ class StrictCanary:
         self.repo = repo
         self.run_id = run_id or default_run_id()
         self.branch = f"canary/strict-probe-{self.run_id}"
+        # Only this invocation knows it: it makes the marker commit's sha this
+        # run's own, the evidence cleanup needs after a lost create.
+        self.nonce = secrets.token_hex(8)
         self.poll_timeout = poll_timeout
         self.poll_interval = poll_interval
         self._sleep = sleep
@@ -394,9 +408,9 @@ class StrictCanary:
 
     def _probe(self) -> None:
         tip, base = self._pick_base()
-        self._create_branch(base)
-        self._wait_branch_visible(base)
-        self._create_marker_commit()
+        self._check_branch_free()
+        self._create_marker_commit(base)
+        self._create_branch()
         self._wait_marker_on_branch()
         self._assert_behind(tip)
         self._synthetic_green_check(self.head, "pre-merge")
@@ -458,19 +472,34 @@ class StrictCanary:
         self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]}")
         return tip, base
 
-    def _create_branch(self, base: str) -> None:
+    def _check_branch_free(self) -> None:
+        """The name must not be taken before anything is written: a branch
+        already there is not this run's, so the probe stops (exit 3) and leaves
+        it untouched."""
+        status, ref = self.api.call("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
+        if status == 200:
+            seen = _field(_field(ref, "object", {}) or {}, "sha")
+            raise EnvironmentBlocked(
+                f"cannot probe: branch {self.branch} already exists (at "
+                f"{str(seen)[:7] if seen else 'unknown'}); it was left untouched. Use another "
+                "--run-id, or delete it by hand if it is a canary branch left behind"
+            )
+        self._require(status == 404, f"GET git/ref/heads/{self.branch} -> HTTP {status}")
+        self._step("branch-free", self.branch)
+
+    def _create_branch(self) -> None:
         try:
             status, payload = self.api.call(
                 "POST",
                 f"/repos/{self.repo}/git/refs",
-                {"ref": f"refs/heads/{self.branch}", "sha": base},
+                {"ref": f"refs/heads/{self.branch}", "sha": self.head},
             )
         except TransportError:
             # The branch may exist although no answer came back.
-            self.branch_create_unknown = base
+            self.branch_create_unknown = self.head
             raise
         if status >= 500:
-            self.branch_create_unknown = base
+            self.branch_create_unknown = self.head
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot create the throwaway branch (HTTP {status}): the token needs "
@@ -480,20 +509,44 @@ class StrictCanary:
         self.branch_created = True
         self._step("branch-created", self.branch)
 
-    def _create_marker_commit(self) -> None:
-        content = base64.b64encode(marker_text(self.run_id).encode("utf-8")).decode("ascii")
-        status, payload = self.api.call(
-            "PUT",
-            f"/repos/{self.repo}/contents/{MARKER_PATH}",
+    def _create_marker_commit(self, base: str) -> None:
+        """Build the marker commit on the base before any ref points at it. Its
+        message and file carry this invocation's nonce, so its sha is this
+        run's own. Nothing references it until the branch is created, so a
+        lost answer here leaves only an unreachable object."""
+        status, commit = self.api.call("GET", f"/repos/{self.repo}/git/commits/{base}")
+        self._require(status == 200, f"GET git/commits/{base[:7]} -> HTTP {status}")
+        base_tree = _field(_field(commit, "tree", {}) or {}, "sha")
+        self._require(isinstance(base_tree, str) and bool(base_tree), f"base commit {base[:7]} carried no tree")
+        status, tree = self.api.call(
+            "POST",
+            f"/repos/{self.repo}/git/trees",
             {
-                "message": f"canary: disposable strict-mode probe marker (run {self.run_id})",
-                "branch": self.branch,
-                "content": content,
+                "base_tree": base_tree,
+                "tree": [{"path": MARKER_PATH, "mode": "100644", "type": "blob",
+                          "content": marker_text(self.run_id, self.nonce)}],
             },
         )
-        self._require(200 <= status < 300, f"PUT contents/{MARKER_PATH} -> HTTP {status}: {payload}")
-        sha = _field(_field(payload, "commit", {}) or {}, "sha")
-        self._require(bool(sha), "marker commit carried no sha")
+        if status in (401, 403):
+            raise EnvironmentBlocked(
+                f"cannot build the marker commit (HTTP {status}): the token needs `contents: write`"
+            )
+        self._require(200 <= status < 300, f"POST git/trees -> HTTP {status}: {tree}")
+        tree_sha = _field(tree, "sha")
+        self._require(isinstance(tree_sha, str) and bool(tree_sha), "marker tree carried no sha")
+        status, payload = self.api.call(
+            "POST",
+            f"/repos/{self.repo}/git/commits",
+            {
+                "message": f"canary: disposable strict-mode probe marker (run {self.run_id}, "
+                           f"nonce {self.nonce})",
+                "tree": tree_sha,
+                "parents": [base],
+            },
+        )
+        self._require(200 <= status < 300, f"POST git/commits -> HTTP {status}: {payload}")
+        sha = _field(payload, "sha")
+        self._require(isinstance(sha, str) and bool(sha), "marker commit carried no sha")
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
 
@@ -512,24 +565,11 @@ class StrictCanary:
                 return seen
             self._pause(deadline)
 
-    def _wait_branch_visible(self, base: str) -> None:
-        """The marker PUT resolves the branch by name, so a ref that was created
-        but is not visible yet would fail that write. Wait for the ref to be
-        seen at the base it was created from before writing on it."""
-        seen = self._wait_ref(base)
-        self._require(
-            seen == base,
-            f"branch {self.branch} never resolved to the base {base[:7]} within "
-            f"{self.poll_timeout:g}s after it was created (last seen "
-            f"{str(seen)[:7] if seen else 'no ref'}); the marker was not written",
-        )
-        self._step("branch-visible", f"{self.branch} -> {base[:7]}")
-
     def _wait_marker_on_branch(self) -> None:
-        """Wait until the throwaway branch ref names the marker commit. The
-        contents PUT answers with the commit, which proves the commit, not what
-        the next read of the ref sees; the pull request is opened from the ref,
-        so it must be seen to point there."""
+        """Wait until the new branch ref is seen at the marker commit it was
+        created at. The create's answer proves the ref, not what the next read
+        sees; the pull request is opened from the ref, so it must be seen to
+        point there."""
         seen = self._wait_ref(self.head)
         self._require(
             seen == self.head,
@@ -671,9 +711,13 @@ class StrictCanary:
                 "setting, or point this job at a dedicated token via `CANARY_TOKEN`."
             )
         self._require(200 <= status < 300, f"POST pulls -> HTTP {status}: {payload}")
-        self.pr = _field(payload, "number")
+        number = _field(payload, "number")
+        if not (isinstance(number, int) and not isinstance(number, bool) and number > 0):
+            # Created, but this run cannot name it: cleanup looks it up.
+            self.pr_create_unknown = True
+            raise ProbeError(f"POST pulls -> HTTP {status} but the pull request carried no number ({payload})")
+        self.pr = number
         self.pr_url = _field(payload, "html_url")
-        self._require(bool(self.pr), "pull request carried no number")
         self._step("pr-opened", f"#{self.pr} {self.pr_url or ''}".strip())
 
     def _attempt_merge(self) -> None:
@@ -745,54 +789,104 @@ class StrictCanary:
         self.head = new_head
         return new_head
 
+    def _confirm_read(self, read, present) -> tuple[int, object, int]:
+        """Read until `present(status, payload)` holds, the answer is neither
+        200 nor 404, or poll_timeout has passed. One not-found or empty answer
+        is not taken as absence. Returns the last status, payload and the
+        number of reads. Read-only: nothing is created."""
+        deadline = self._monotonic() + self.poll_timeout
+        reads = 0
+        while True:
+            status, payload = read()
+            reads += 1
+            if status not in (200, 404) or present(status, payload) or self._monotonic() >= deadline:
+                return status, payload, reads
+            self._pause(deadline)
+
+    def _unresolved(self, message: str) -> None:
+        self.cleanup_failed = True
+        self._fail(f"cleanup unresolved: {message}")
+
     def _reconcile_lost_creates(self) -> None:
-        """Find what a create whose response was lost may have made. Nothing is
-        created again. The branch name is unique to this run, so the branch is
-        taken as this run's only while it still points at the base it was
-        created from (the marker is written only after a successful create);
-        the pull request only when it is open with this run's head, base and
-        title. Anything else at those names is left in place and reported."""
+        """Find what a create with an unknown outcome may have made, without
+        creating anything again. The branch is this run's only while it points
+        at this run's marker commit (its nonce makes the sha this run's own);
+        the pull request only when exactly one is open with this run's head
+        ref, head commit, base and title. Not found or empty counts as absent
+        only after re-reads until poll_timeout, and the report says absence
+        was not proven. Anything else (another commit at the name, a malformed
+        or failed answer, more than one match) is left in place and reported
+        as unresolved."""
         if self.branch_create_unknown and not self.branch_created:
-            status, ref = self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
-            seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
-            if status == 200 and seen == self.branch_create_unknown:
+            marker = self.branch_create_unknown
+
+            def sha_of(status, ref):
+                return _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
+
+            status, ref, reads = self._confirm_read(
+                lambda: self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}"),
+                lambda st, ref: st == 200,
+            )
+            seen = sha_of(status, ref)
+            if status == 200 and seen == marker:
                 self.branch_created = True
                 self.cleanup.append(f"branch {self.branch} found after its create response was lost")
             elif status == 404:
-                self.cleanup.append(f"branch {self.branch} not found after its create response was lost")
+                self.cleanup.append(
+                    f"branch {self.branch} not found after its create response was lost "
+                    f"({reads} reads over {self.poll_timeout:g}s; absence not proven)"
+                )
             else:
-                self.cleanup_failed = True
-                self._fail(
-                    f"cleanup failed: {self.branch} could not be attributed after its create "
-                    f"response was lost (HTTP {status}, at {str(seen)[:7] if seen else 'unknown'}, "
-                    f"created from {self.branch_create_unknown[:7]}); left in place — delete it "
-                    "by hand if it is a canary branch"
+                self._unresolved(
+                    f"{self.branch} after its create response was lost: HTTP {status}, at "
+                    f"{str(seen)[:7] if seen else 'unknown'}, not this run's marker commit "
+                    f"{marker[:7]}; left in place — delete it by hand if it is a canary branch"
                 )
         if self.pr_create_unknown and self.pr is None:
             owner = self.repo.split("/", 1)[0]
             head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
-            status, pulls = self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+            status, pulls, reads = self._confirm_read(
+                lambda: self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100"),
+                lambda st, body: st == 200 and not (isinstance(body, list) and body == []),
+            )
+            if status != 200:
+                self._unresolved(
+                    f"looking up the pull request after its create response was lost -> HTTP "
+                    f"{status}; deleting the branch closes any pull request it heads"
+                )
+                return
+            if not isinstance(pulls, list) or not all(isinstance(pull, dict) for pull in pulls):
+                self._unresolved(
+                    f"the pull request listing after a lost create was malformed ({str(pulls)[:80]}); "
+                    "nothing was closed"
+                )
+                return
             ours = [
-                pull for pull in (pulls if status == 200 and isinstance(pulls, list) else [])
-                if isinstance(pull, dict)
-                and _field(_field(pull, "head", {}) or {}, "ref") == self.branch
+                pull for pull in pulls
+                if _field(_field(pull, "head", {}) or {}, "ref") == self.branch
+                and _field(_field(pull, "head", {}) or {}, "sha") == self.head
                 and _field(_field(pull, "base", {}) or {}, "ref") == "main"
                 and _field(pull, "title") == pr_title(self.run_id)
                 and isinstance(_field(pull, "number"), int)
+                and not isinstance(_field(pull, "number"), bool)
             ]
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
-            elif status == 200:
-                self.cleanup.append(
-                    f"no pull request of this run found after its create response was lost "
-                    f"({len(ours)} matching)"
+            elif len(ours) > 1:
+                self._unresolved(
+                    f"{len(ours)} open pull requests match this run's head after a lost create "
+                    f"(#{', #'.join(str(p['number']) for p in ours)}); none was closed"
+                )
+            elif pulls:
+                self._unresolved(
+                    f"{len(pulls)} open pull request(s) head {self.branch} but none is this run's; "
+                    "none was closed"
                 )
             else:
-                self.cleanup_failed = True
-                self._fail(
-                    f"cleanup failed: looking up the pull request after its create response was "
-                    f"lost -> HTTP {status}; deleting the branch closes any pull request it heads"
+                self.cleanup.append(
+                    f"no pull request of this run found after its create response was lost "
+                    f"({reads} reads over {self.poll_timeout:g}s; absence not proven)"
                 )
 
     def _cleanup(self) -> None:
