@@ -190,6 +190,7 @@ import errno
 import importlib.util
 import io
 import json
+import locale
 import ntpath
 import os
 import re
@@ -333,6 +334,34 @@ def git_access_errno(path: str) -> int:
     except OSError as e:
         return e.errno
     return 0
+
+
+def os_name(text: str) -> str:
+    """`text`'s UTF-8 bytes (a surrogate standing for the byte it escapes) as the OS hands such a name back to
+    Python, os.fsdecode()'s: `text` itself where the file system encoding is UTF-8, surrogate escapes where it is
+    ASCII (LC_ALL=C with PYTHONUTF8=0, the locale main's #204 runs every check in), in which Python cannot name a
+    character other than ASCII. The same bytes on disk, and to git, either way."""
+    return os.fsdecode(text.encode("utf-8", "surrogateescape"))
+
+
+def _names_text() -> bool:
+    """Whether this Python names a file with characters other than ASCII: not where the file system encoding is
+    ASCII. Python on Windows always does (UTF-8), so a case that stands in for Git for Windows needs it."""
+    try:
+        os.fsencode("\u00e9")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+NAMES_TEXT = _names_text()
+
+
+def shown(text: str) -> str:
+    """`text` as the check writes it on this locale's console, where it escapes what the console cannot hold
+    (main(): errors="backslashreplace"), and as text=True reads it back."""
+    console = locale.getpreferredencoding(False)
+    return text.encode(console, "backslashreplace").decode(console)
 
 
 @contextlib.contextmanager
@@ -1665,7 +1694,8 @@ class CredentialHygiene(unittest.TestCase):
             # beside `é`, which a file system may take for it (GPT review of bfbd312, R26-F1: a name of characters
             # other than ASCII alone may be any name), and fails closed for that reason, not for b. The `x` keeps
             # the name unlike the names the check looks up beside it at the top of the checkout.
-            for n, made in enumerate(("xé/é", "xé/\udca9")):
+            u = os_name("é")      # é's two bytes, as the OS names them (surrogates under an ASCII locale)
+            for n, made in enumerate((f"x{u}/{u}", f"x{u}/\udca9")):
                 with self.subTest(GIT_CONFIG_SYSTEM="./xé/../../b", made=made):
                     tree = tmp / f"tree-bytes-{n}"
                     try:
@@ -1675,14 +1705,14 @@ class CredentialHygiene(unittest.TestCase):
                             raise
                         continue
                     (tree / "b").write_text("not config\n[unclosed\n", encoding="utf-8")
-                    if made == "xé/é":
-                        got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./xé/../../b"},
-                                     refused=f"the commit holds 'é' in {checkout / 'xé'}, a name a file system may "
-                                             "take for '\\udca9'")
+                    if made == f"x{u}/{u}":
+                        got = as_git(tree, {"GIT_CONFIG_SYSTEM": f"./x{u}/../../b"},
+                                     refused=shown(f"the commit holds {u!r} in {checkout / ('x' + u)}, a name a file "
+                                                   "system may take for '\\udca9'"))
                         if sys.platform.startswith("linux"):
                             self.assertEqual(got, 0, "git reads nothing there")
                         continue
-                    got = as_git(tree, {"GIT_CONFIG_SYSTEM": "./xé/../../b"})
+                    got = as_git(tree, {"GIT_CONFIG_SYSTEM": f"./x{u}/../../b"})
                     if sys.platform.startswith("linux"):
                         self.assertEqual(got, 2)
 
@@ -1713,6 +1743,7 @@ class CredentialHygiene(unittest.TestCase):
                   "./\r/../../b", "a\rb/../c", "\x01/x/..", "./\x7f/./b", "./x\x1b/../../y", "\t/..", "./\n/../../b",
                   "?/x/../b", "./a?b/../../c", "\x1f\r/x/../../../b", "a\x01/./b\r/", "./\r", "\x01/./c", "a/\x7f",
                   "x/../\n\r", "./\x1f?/../../y", "\x02\x03/\x04/../\x05", "./\t\x1b/..//\x7f\x10"]
+        corpus = [os_name(value) for value in corpus]     # each value's bytes, as the environment holds them
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
 
@@ -2108,7 +2139,7 @@ class CredentialHygiene(unittest.TestCase):
                 cch.git_normalized(raw, windows=True)
         if sys.platform != "win32":
             # POSIX's own byte names, which os.fsdecode() can give only there: Windows' decodes strictly as UTF-8.
-            self.assertEqual(cch.git_normalized("./\u00e9/../../b", windows=False).encode("utf-8", "surrogateescape"),
+            self.assertEqual(os.fsencode(cch.git_normalized(os_name("./\u00e9/../../b"), windows=False)),
                              b"\xc3\xa9/\xa9/../../b", "POSIX keeps the bytes git opens")
 
     # C40 ------------------------------------------------------------------
@@ -2719,6 +2750,7 @@ class CredentialHygiene(unittest.TestCase):
             ("CONFIG~1", ".config", True),          # a possible short 8.3 name, on every platform (R27-F2)
         )
         for held, looked_up, refused in held_names:
+            held, looked_up = os_name(held), os_name(looked_up)     # surrogates under an ASCII locale: alike too
             with self.subTest(held=held, looked_up=looked_up), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 checkout, tree = tmp / "checkout", tmp / "tree"
@@ -3307,7 +3339,8 @@ class CredentialHygiene(unittest.TestCase):
         checkout its home (the stash-based hook's view): where git dies, the run fails closed, and on Windows it fails
         closed whatever git does."""
         real_os = cch.os
-        held = "inc\u00e9.cfg"
+        text = "inc\u00e9.cfg"
+        held = os_name(text)
 
         class Strict:
             """os, with fsdecode() strict UTF-8 for bytes, as the check reads a name with Git for Windows (git_path());
@@ -3333,9 +3366,12 @@ class CredentialHygiene(unittest.TestCase):
             (tree / held).write_text("[unclosed\n", encoding="utf-8")
             return env, checkout, tree
 
-        for label, spelled, fails in (("UTF-8 (control)", held.encode("utf-8"), "cannot be read as git config"),
+        for label, spelled, fails in (("UTF-8 (control)", text.encode("utf-8"), "cannot be read as git config"),
                                       ("a byte that is no UTF-8", b"inc\xe9.cfg", "a path that is no UTF-8")):
             with self.subTest("strict", include=label), tempfile.TemporaryDirectory() as td:
+                if not NAMES_TEXT:
+                    self.skipTest("Git for Windows' names, which this Python cannot name (an ASCII file system "
+                                  "encoding); Python on Windows always can")
                 tmp = Path(td).resolve()
                 env, checkout, tree = case(tmp, spelled)
                 with mock.patch.object(cch, "os", Strict()):
@@ -3379,6 +3415,9 @@ class CredentialHygiene(unittest.TestCase):
             def fsdecode(value):
                 return value.decode("cp1252", "replace") if isinstance(value, bytes) else real_os.fspath(value)
 
+        if not NAMES_TEXT:
+            self.skipTest("Git for Windows' names, which this Python cannot name (an ASCII file system encoding); "
+                          "Python on Windows always can")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env = env_for(tmp)
