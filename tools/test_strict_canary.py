@@ -182,6 +182,7 @@ class FakeApi:
         self.refresh_parents = [HEAD1, TIP]
         self.main_tip_after_refresh: str | None = None
         self.ancestor_status = "ahead"
+        self.refresh_parents_raw = None  # a raw parents value to return instead, malformed or not
         # Refs left behind by an earlier run: creating one again answers 422.
         self.existing_refs = set(existing_refs)
         self.ref_sha_override: str | None = None  # what an existing ref points at, if not BASE
@@ -245,8 +246,10 @@ class FakeApi:
         if method == "GET" and path.startswith(f"{repo_prefix}/git/commits/"):
             sha = path.rsplit("/", 1)[1]
             parents = {HEAD2: self.refresh_parents, HEAD1: [BASE]}.get(sha, [])
-            return 200, {"sha": sha, "tree": {"sha": "7" * 40},
-                         "parents": [{"sha": parent} for parent in parents]}
+            raw = [{"sha": parent} for parent in parents]
+            if sha == HEAD2 and self.refresh_parents_raw is not None:
+                raw = self.refresh_parents_raw
+            return 200, {"sha": sha, "tree": {"sha": "7" * 40}, "parents": raw}
 
         if method == "POST" and path == f"{repo_prefix}/git/trees":
             self.trees.append(body or {})
@@ -1681,6 +1684,80 @@ class OwnershipIsSticky(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
         self.assertTrue(canary.ownership_unresolved)
+
+
+class ProvenanceKeepsTheVerdict(unittest.TestCase):
+    """GPT review of #202 at 88fc798. F1 (blocking): a malformed parents value
+    raised TypeError past run(), so no verdict was rendered; a transport failure
+    on a provenance-only read aborted the probe. Both are now unavailable
+    provenance: ownership is unresolved (sticky, no branch delete) and the
+    positive control goes on to a rendered verdict. F2: parents must be a list
+    of exactly two objects with usable shas, checked on the raw array. F3: the
+    marker and the pull request body promise deletion only while ownership
+    holds."""
+
+    def assert_rendered_unowned(self, api, canary, code):
+        self.assertEqual(code, 1, canary.failure)
+        self.assertTrue(canary.ownership_unresolved)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertIn("refreshed-state", " | ".join(canary.steps), "the positive control went on")
+        self.assertIn("\nstrict-canary: FAIL", sc.render(canary))
+        self.assertIn("manual cleanup", canary.failure)
+
+    def test_a_malformed_parents_value_is_unavailable_provenance(self):
+        for raw in (7, 3.5, True, "abc", {"sha": HEAD1}):
+            with self.subTest(parents=raw):
+                api = FakeApi()
+                api.refresh_parents_raw = raw
+                canary, code = run_probe(api)
+                self.assert_rendered_unowned(api, canary, code)
+
+    def test_a_transport_failure_on_each_provenance_read_is_unavailable_provenance(self):
+        def failing(match):
+            class Failing(FakeApi):
+                def call(self, method, path, body=None):
+                    if match(self, method, path):
+                        self.calls.append((method, path, body))
+                        raise sc.TransportError(f"{method} {path}: TimeoutError: timed out")
+                    return super().call(method, path, body)
+            return Failing()
+
+        cases = {
+            # main's tip read just before update-branch (the second read of it)
+            "tip before update-branch": lambda api, m, p: (
+                m == "GET" and p.endswith("/commits/main")
+                and len(api.calls_matching("GET", "/commits/main")) >= 1
+                and not api.calls_matching("PUT", "/update-branch")),
+            "the refreshed commit": lambda api, m, p: m == "GET" and p.endswith(f"/git/commits/{HEAD2}"),
+            "tip after the refresh": lambda api, m, p: (
+                m == "GET" and p.endswith("/commits/main") and api.refreshed),
+            "the ancestor compare": lambda api, m, p: (
+                m == "GET" and "/compare/" in p and "/compare/main..." not in p),
+        }
+        for name, match in cases.items():
+            with self.subTest(read=name):
+                api = failing(match)
+                api.refresh_parents = [HEAD1, "c" * 40]  # main moved: every provenance read is used
+                api.main_tip_after_refresh = "e" * 40
+                canary, code = run_probe(api)
+                self.assert_rendered_unowned(api, canary, code)
+
+    def test_parents_with_a_non_object_entry_are_not_owned(self):
+        api = FakeApi()
+        api.refresh_parents_raw = [{"sha": HEAD1}, {"sha": TIP}, "junk"]
+        canary, code = run_probe(api)
+        self.assert_rendered_unowned(api, canary, code)
+
+    def test_a_parent_without_a_usable_sha_is_not_owned(self):
+        api = FakeApi()
+        api.refresh_parents_raw = [{"sha": HEAD1}, {"sha": 5}]
+        canary, code = run_probe(api)
+        self.assert_rendered_unowned(api, canary, code)
+
+    def test_marker_and_pr_body_promise_deletion_only_while_owned(self):
+        for text in (sc.marker_text("run-1", "n"), sc.pr_body("run-1", "canary/strict-probe-run-1", HEAD1, BASE)):
+            self.assertIn("still its own", text)
+            self.assertIn("manual cleanup", text)
 
 
 class DisposableArtifacts(unittest.TestCase):

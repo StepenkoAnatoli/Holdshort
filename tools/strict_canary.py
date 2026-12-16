@@ -15,8 +15,10 @@ watching.
 
 What one run does
 -----------------
-Everything happens on a throwaway branch and pull request that are deleted at
-the end, on every path:
+Everything happens on a throwaway branch and pull request. At the end, on every
+path, the probe closes its own pull request and deletes the branch while it can
+show the branch is still its own (step 6); otherwise it leaves the branch for
+manual cleanup and reports it:
 
 1. Build a disposable marker commit on an older commit of `main` and create the
    throwaway branch at it. The head is then *behind* `main` while still carrying
@@ -60,9 +62,10 @@ the end, on every path:
    re-reads until --timeout; even then absence is not proven (GitHub's reads
    lag its writes). Whenever ownership is uncertain (another commit at the
    name, a failed or malformed answer, more than one match, someone else's
-   pull request on the branch), everything is left in place and reported as
-   unresolved, for manual cleanup, and the doubt is sticky: no later read can
-   authorise the delete. After update-branch the new head is owned only when
+   pull request on the branch), the branch is not deleted and cleanup is
+   reported as unresolved, for manual cleanup; this run's own identified pull
+   request is still closed, and a pull request it cannot identify is not
+   touched. The doubt is sticky: no later read can authorise the delete. After update-branch the new head is owned only when
    it is that update (a merge of main's tip, or a commit main contains, onto
    the previous owned head). Remaining limits: a read followed by a delete is
    not atomic, so a change to the ref between them cannot be excluded; the
@@ -300,7 +303,9 @@ def marker_text(run_id: str, nonce: str = "") -> str:
         "\n"
         f"Written by tools/strict_canary.py (run {run_id}"
         f"{', nonce ' + nonce if nonce else ''}) on a throwaway branch that\n"
-        "the probe deletes before it exits. See it on `main` and the branch\n"
+        "the probe deletes before it exits when it can show the branch is\n"
+        "still its own; otherwise it leaves it for manual cleanup and says so.\n"
+        "See it on `main` and the branch\n"
         "protection that requires a green `regression-gate` check in strict mode has\n"
         "regressed: a stale base was allowed to merge.\n"
     )
@@ -319,7 +324,9 @@ def pr_body(run_id: str, branch: str, head: str, base: str) -> str:
         "It exists to prove Layer 3 of the protection stack is still live: with a green\n"
         "`regression-gate` check sitting on a head that is *behind* `main`, the merge API\n"
         "must refuse; after `update-branch` the same pull request must become mergeable.\n"
-        "The probe then closes this pull request and deletes the branch.\n"
+        "The probe then closes this pull request, and deletes the branch only when it\n"
+        "can show the branch is still its own; otherwise it leaves the branch for\n"
+        "manual cleanup and says so.\n"
         "\n"
         "Nothing here asks anyone to merge it, and the green check on its head is\n"
         "synthetic (the probe places it deliberately) — not a gate result.\n"
@@ -775,8 +782,18 @@ class StrictCanary:
         )
         self._step("merge-refused", f"HTTP {status}: {message}")
 
+    def _provenance_read(self, path: str) -> tuple[int, object]:
+        """A read that only gathers evidence of update-branch's provenance. A
+        transport failure here is unavailable evidence, not a probe failure:
+        it answers status 0, and the caller leaves ownership unresolved while
+        the positive control goes on."""
+        try:
+            return self.api.call("GET", path)
+        except TransportError as exc:
+            return 0, {"message": str(exc)}
+
     def _main_tip(self) -> str | None:
-        status, payload = self.api.call("GET", f"/repos/{self.repo}/commits/main")
+        status, payload = self._provenance_read(f"/repos/{self.repo}/commits/main")
         sha = _field(payload, "sha") if status == 200 else None
         return sha if isinstance(sha, str) and sha else None
 
@@ -786,17 +803,23 @@ class StrictCanary:
         merge whose first parent is the previous owned head and whose second
         is main's tip at the refresh, or a commit main still contains if main
         moved on. Any other shape is not taken as this run's."""
-        status, commit = self.api.call("GET", f"/repos/{self.repo}/git/commits/{new_head}")
+        if main_before is None:
+            return "main's tip could not be read before update-branch"
+        status, commit = self._provenance_read(f"/repos/{self.repo}/git/commits/{new_head}")
         if status != 200:
             return f"GET git/commits/{new_head[:7]} -> HTTP {status}"
-        parents = [_field(parent, "sha") for parent in (_field(commit, "parents") or [])
-                   if isinstance(parent, dict)]
-        if len(parents) != 2 or parents[0] != previous:
+        raw = _field(commit, "parents")
+        # Checked on the raw value: a list of exactly two objects, each with a
+        # usable sha. Nothing is filtered out before counting.
+        if not (isinstance(raw, list) and len(raw) == 2 and all(isinstance(parent, dict) for parent in raw)):
+            return f"{new_head[:7]}'s parents are not two commit objects ({str(raw)[:80]})"
+        parents = [_field(parent, "sha") for parent in raw]
+        if not all(isinstance(sha, str) and sha for sha in parents):
+            return f"{new_head[:7]}'s parents carry no usable sha ({str(raw)[:80]})"
+        if parents[0] != previous:
             return (f"{new_head[:7]} is not a merge onto this run's head {previous[:7]} "
-                    f"(parents {[str(sha)[:7] for sha in parents]})")
+                    f"(parents {[sha[:7] for sha in parents]})")
         merged = parents[1]
-        if not isinstance(merged, str) or not merged:
-            return f"{new_head[:7]}'s second parent is unreadable"
         if merged == main_before:
             return None
         tip = self._main_tip()
@@ -804,7 +827,7 @@ class StrictCanary:
             return "main's tip could not be read to place the merged commit"
         if merged == tip:
             return None
-        status, compare = self.api.call("GET", f"/repos/{self.repo}/compare/{merged}...{tip}")
+        status, compare = self._provenance_read(f"/repos/{self.repo}/compare/{merged}...{tip}")
         if status == 200 and _field(compare, "status") in ("ahead", "identical"):
             return None
         return (f"{new_head[:7]} merged {merged[:7]}, which main {tip[:7]} does not contain "
@@ -853,7 +876,8 @@ class StrictCanary:
         if reason is None:
             self.owned_head = new_head
         else:
-            # The probe goes on (its verdict is about strict mode); the branch
+            # The probe goes on (its verdict is about strict mode), also when the
+            # evidence could not be read at all; the branch
             # stays this run's only at the previous head, and cleanup will
             # leave it in place and report why.
             self.ownership_unresolved = True
@@ -889,8 +913,9 @@ class StrictCanary:
         ref, head commit, base and title. Not found or empty counts as absent
         only after re-reads until poll_timeout, and the report says absence
         was not proven. Anything else (another commit at the name, a malformed
-        or failed answer, more than one match) is left in place and reported
-        as unresolved."""
+        or failed answer, more than one match) is not touched: no pull
+        request is closed and the branch is not deleted, and cleanup is
+        reported as unresolved."""
         if self.branch_create_unknown and not self.branch_created:
             marker = self.branch_create_unknown
 
