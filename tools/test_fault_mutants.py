@@ -6866,6 +6866,42 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r48_f1_the_childs_own_spellings_are_proved_not_rewritten_ones(self):
+        """GPT on 48447fa, F1: the launch proved rewritten operands: its working directory with a "/" appended, and
+        each relative operand joined to that directory's spelling; at the whole-path limit these are other lookups
+        than the child's (a 4,095-byte working directory of "/." components: chdir to it succeeds, stat of it with
+        "/" appended fails with ENAMETOOLONG; a relative script there: stat of "s.py" from inside succeeds, the joined
+        spelling fails). Now the working directory is walked as given, its type and search permission checked
+        apart, and every relative operand walked and looked up from the directory the child enters (a descriptor of
+        it, os.stat with dir_fd), its identity and digest read the same way. Launch-level: the boundary launch is
+        proved, its script's identity and bytes recorded."""
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            Path(td, "s.py").write_text("pass\n", encoding="utf-8")
+            Path(td, "prog").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(Path(td, "prog"), 0o755)
+            cwd = td + "/." * ((4095 - len(td)) // 2)
+            cwd = cwd if len(cwd) == 4095 else td + "/" + "/." * ((4094 - len(td)) // 2)
+            self.assertEqual(len(cwd), 4095)
+            import errno
+            import stat as stat_
+            self.assertTrue(stat_.S_ISDIR(os.stat(cwd).st_mode))  # the child's chdir spelling: fine
+            for spelling in (cwd + "/", cwd + "/s.py"):  # the rewritten ones: too long for one lookup
+                with self.assertRaises(OSError) as caught:
+                    os.stat(spelling)
+                self.assertEqual(caught.exception.errno, errno.ENAMETOOLONG)
+            got = tool._launch_identity(PY, [PY, "s.py"], cwd, None)
+            self.assertEqual(got.get("unproved", []), [])  # GPT's: the boundary launch is proved
+            st = os.stat(Path(td, "s.py"))
+            self.assertEqual(got["script_id"], [st.st_dev, st.st_ino])
+            self.assertEqual(got["script_sha"], hashlib.sha256(b"pass\n").hexdigest())
+            prog = tool._launch_identity(None, ["./prog"], cwd, None)  # a relative program, from the same directory
+            self.assertEqual(prog.get("unproved", []), [])
+            st = os.stat(Path(td, "prog"))
+            self.assertEqual(prog["program_id"], [st.st_dev, st.st_ino])
+            self.assertIn("cwd", tool._launch_identity(PY, [PY, "s.py"], td + "/gone", None).get("unproved", []))
+
     def test_r47_f1_a_working_directory_is_proved_only_where_it_can_be_entered(self):
         """GPT on 56a5a29, F1: an O_PATH open of the working directory needs no search permission on it, so an
         unsearchable directory walked as proved, while chdir and Popen(cwd=...) fail with EACCES. Now the working
@@ -7536,7 +7572,8 @@ class Matcher(unittest.TestCase):
             self.assertEqual(ident["script"], script)
             self.assertIn(link, ident["script_routes"])
             given = tool._launch_identity(None, [PY, "host_keeper.py"], os.path.join(td, "lnk"), None)
-            self.assertIn(os.path.join(td, "lnk"), given["script_routes"])  # the working directory, as given
+            self.assertIn(os.path.join(td, "lnk"), given["routes"])  # the working directory, as given (its own
+            # dependency, kept apart from the script's since GPT on 48447fa, F1)
             k["script_routes"] = ident["script_routes"]
             base = {"event": "os.rename", "kind": "write", "class": "test", "file": "tools/fx.py", "line": 12,
                     "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11,

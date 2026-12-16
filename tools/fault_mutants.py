@@ -4279,7 +4279,7 @@ def _audit_op(real, k: int):
     return op
 
 
-def _walk(path: str | None, search: bool = False) -> tuple:
+def _walk(path: str | None, search: bool = False, start: tuple | None = None) -> tuple:
     """(names, directories, files, proved): a path walked by the kernel itself (GPT on 313010f, F2), one component at a
     time from this process's working directory or the root: each component opened with openat(the directory reached,
     component, O_PATH | O_NOFOLLOW), so the kernel's own search permission and type checks apply at each step; a
@@ -4296,8 +4296,11 @@ def _walk(path: str | None, search: bool = False) -> tuple:
     os.stat of the exact string given succeeds with the identity the walk ended on; or, for an absence, the walk's last
     step and the raw lookup both fail with ENOENT, every earlier step opened. Anything else is unproved: ENOENT before
     the last component, ENOTDIR, EACCES, ELOOP past 40 links, ENAMETOOLONG of the whole string, a raw lookup that
-    disagrees, any error. With search (a working directory), the directory reached must also be searchable: openat of
-    "." in it, as resolving any name inside it needs (GPT on 56a5a29, F1)."""
+    disagrees, any error. With search (a working directory), the walk must end on a directory that is also searchable:
+    openat of "." in it, as resolving any name inside it needs (GPT on 56a5a29, F1). With start (a descriptor of the
+    directory the child enters, and its real path), a relative path is walked and looked up from that directory
+    (os.stat with dir_fd), as the child looks it up once there: never as the working directory's spelling joined to
+    it, a longer string the kernel can refuse (GPT on 48447fa, F1)."""
     if path is None:
         return [], [], [], True
     p = os.fsdecode(path)
@@ -4314,9 +4317,11 @@ def _walk(path: str | None, search: bool = False) -> tuple:
             os.close(at)
         at = fd
         return ident(fd)[0]
+    relative = start is not None and not os.path.isabs(p)
     try:
-        here = os.sep if os.path.isabs(p) else os.getcwd()
-        last = move(os.open(os.sep if os.path.isabs(p) else os.curdir, os.O_PATH | os.O_DIRECTORY))
+        here = os.sep if os.path.isabs(p) else start[1] if relative else os.getcwd()
+        last = move(os.open(os.sep if os.path.isabs(p) else os.curdir, os.O_PATH | os.O_DIRECTORY,
+                            dir_fd=start[0] if relative else None))
         dirs.append(last)
         pending = p.split(os.sep)
         while pending:
@@ -4371,7 +4376,9 @@ def _walk(path: str | None, search: bool = False) -> tuple:
                 proved = False
                 break
             here = name
-        if proved and search and not absent:  # a working directory: it must be searchable itself
+        proved = proved and not (search and absent)  # a working directory must exist
+        if proved and search:  # a working directory: a directory, searchable itself
+            proved = stat.S_ISDIR(ident(at)[1]) and last == ident(at)[0]
             os.close(os.open(os.curdir, os.O_PATH | os.O_DIRECTORY, dir_fd=at))
     except OSError:
         proved = False
@@ -4380,7 +4387,7 @@ def _walk(path: str | None, search: bool = False) -> tuple:
             os.close(at)
     if proved:  # the raw lookup the child makes, on the exact string: parity by construction
         try:
-            st = os.stat(p)
+            st = os.stat(p, dir_fd=start[0] if relative else None)
             proved = not absent and [st.st_dev, st.st_ino] == last
         except FileNotFoundError:
             proved = absent
@@ -5351,12 +5358,13 @@ def _fd_sha(fd: int, size: int) -> str | None:
     return None if os.pread(fd, 1, size) else h.hexdigest()
 
 
-def _file_sha(path: str | None) -> str | None:
+def _file_sha(path: str | None, dir_fd: int | None = None) -> str | None:
     """The sha256 of the regular file path names, read as a completion reads it (COMPLETION_OPEN: never blocking on
     a FIFO, never through a last link, within COMPLETION_LIMIT, exactly its size); None for anything else (GPT on
-    7cc1cbf, F5: the class, a launch's script digest and a line's written digest)."""
+    7cc1cbf, F5: the class, a launch's script digest and a line's written digest). A relative path with dir_fd: from
+    that directory (GPT on 48447fa, F1)."""
     try:
-        fd = os.open(path, COMPLETION_OPEN)
+        fd = os.open(path, COMPLETION_OPEN, dir_fd=dir_fd)
     except (OSError, TypeError, ValueError):
         return None
     try:
@@ -5385,8 +5393,29 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     given_cwd = os.fsdecode(cwd) if cwd is not None else None
     where = os.path.realpath(given_cwd if given_cwd is not None else os.getcwd())
 
+    entered = None  # the directory the child enters (cwd=), opened by the very lookup its chdir makes: a relative
+    if given_cwd is not None:  # name is walked and looked up from it, never joined to the cwd's spelling (GPT on
+        try:  # 48447fa, F1)
+            entered = os.open(given_cwd, os.O_PATH | os.O_DIRECTORY)
+        except (OSError, ValueError):
+            entered = None
+
     def walk(name: str) -> tuple:  # the names (and identities) a child given this working directory reaches name by
-        return _walk(os.path.join(given_cwd, name) if given_cwd is not None else name)
+        if given_cwd is None or os.path.isabs(name):
+            return _walk(name)
+        return _walk(name, start=(entered, where)) if entered is not None else ([], [], [], False)
+
+    def at(name: str, real: str | None) -> tuple:  # a relative name's identity, from the directory entered (F1)
+        if given_cwd is None or os.path.isabs(name) or entered is None:
+            return _ident(real)
+        try:
+            st = os.stat(name, dir_fd=entered)
+            return [st.st_dev, st.st_ino], None
+        except (FileNotFoundError, NotADirectoryError):
+            return None, None
+        except (OSError, ValueError) as e:
+            return None, type(e).__name__
+    known: dict = {}  # a resolved name's identity, taken from the directory entered (F1)
     search = None  # why a name's PATH search is not one this function models (GPT on c53d5cc, F2): refused
 
     routes: list = []  # the names the kernel's walk to each program passes through (_route): what a rename can
@@ -5402,8 +5431,9 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         names.extend(walked[0])
         ids.extend(walked[1])
         files.extend(walked[2])
-    here = _walk(os.path.join(given_cwd if given_cwd is not None else os.getcwd(), ""), search=True)  # the working
-    # directory, searchable (F1); an empty one given (cwd="") is invalid, an omitted one inherited (GPT on 56a5a29); as
+    here = _walk(given_cwd if given_cwd is not None else os.getcwd(), search=True)  # the working directory, as the
+    # child's chdir spells it (no "/" appended: GPT on 48447fa, F1), a searchable directory (GPT on 56a5a29, F1); an
+    # empty one given (cwd="") is invalid, an omitted one inherited; as
     through(here, routes, route_ids, route_files)  # given (or this process's), walked to a directory, always: a
     if not here[3]:  # dependency of the launch whatever its operands' spelling (GPT on 313010f, F3)
         unproved.append("cwd")
@@ -5418,7 +5448,9 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             through(walked, routes, route_ids, route_files)
             if not walked[3]:
                 unproved.append(kind)
-            return os.path.realpath(os.path.join(where, name))
+            real = os.path.realpath(os.path.join(where, name))
+            known[real] = at(name, real)
+            return real
         if env is not None and not any(k in env for k in ("PATH", b"PATH")):
             search = "the child's environment has no PATH (it would search the platform's default)"
             return None
@@ -5441,7 +5473,7 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         return os.path.realpath(found) if found else None
     program = resolve(executable if executable is not None else (argv[0] if argv else None), "program")
     named = resolve(argv[0] if argv else None, "named")  # the program the command itself names, resolved the same way
-    (program_id, e1), (named_id, e2) = _ident(program), _ident(named)
+    (program_id, e1), (named_id, e2) = known.get(program) or _ident(program), known.get(named) or _ident(named)
     out = {"cwd": where, "program": program, "named": named, "program_id": program_id,
            "named_id": named_id}  # what each is, by identity, as the launch was made (GPT on dd618a0, F2)
     if e1 or e2:
@@ -5456,17 +5488,25 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
             through(walked, script_routes, script_route_ids, script_route_files)  # is bound by its own recorded text
         if not walked[3]:  # in its hooked child, never by a walk (GPT on 313010f, F1)
             unproved.append(kind)
-        return os.path.realpath(os.path.join(where, operand)) if operand else None
+        if not operand:
+            return None
+        real = os.path.realpath(os.path.join(where, operand))
+        known[real] = at(operand, real)
+        digests[real] = (_file_sha(operand, entered) if given_cwd is not None and not os.path.isabs(operand)
+                         and entered is not None else _file_sha(real))  # its bytes, read from the directory entered
+        return real
+    digests: dict = {}
     out["script"] = script(argv, "script")
-    out["script_sha"] = _file_sha(out["script"])
-    out["script_id"] = _ident(out["script"])[0]  # its identity then: what a later write could reach (F4)
+    out["script_sha"] = digests.get(out["script"])
+    out["script_id"] = (known.get(out["script"]) or (None, None))[0]  # its identity then: what a later write could
+    # reach (F4)
     if "--" in argv:
         given = argv[argv.index("--") + 1:]
         out["forward_script"] = script(given, "forward_script")
-        out["forward_sha"] = _file_sha(out["forward_script"])
+        out["forward_sha"] = digests.get(out["forward_script"])
         out["forward_program"] = resolve(given[0] if given else None,  # the forwarded command's program, as the
                                          "forward_program")
-        out["forward_program_id"], err = _ident(out["forward_program"])  # child that runs it finds it (F2)
+        out["forward_program_id"], err = known.get(out["forward_program"]) or _ident(out["forward_program"])  # (F2)
         if given and search is None and out["forward_program_id"] is None:  # none: the lookup's own verdict, a
             out["forward_lookup"] = _lookup(os.fsdecode(given[0]), where,  # positive absence only when every
                                             os.get_exec_path(env))[1]  # candidate is missing (GPT on ea76fca, F3)
@@ -5480,6 +5520,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
     out["script_route_ids"] = sorted({tuple(i) for i in script_route_ids})
     out["route_files"] = sorted({tuple(i) for i in route_files})
     out["script_route_files"] = sorted({tuple(i) for i in script_route_files})
+    if entered is not None:
+        os.close(entered)
     return out
 
 
