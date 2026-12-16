@@ -6866,6 +6866,43 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r48_f3_a_path_candidate_skipped_part_way_is_a_modeled_skip_or_unproved(self):
+        """GPT on 48447fa, F3: the PATH loop collected every candidate's dependencies but checked the proof of the one
+        found only: a candidate before it whose walk failed part way (an absent first PATH directory: ENOENT before the
+        last component) was dropped without a word. Now a candidate skipped part way is supported only as the kernel
+        skips it: a missing or non-directory component (ENOENT, ENOTDIR) the raw lookup of the exact string confirms,
+        its names walked to that component and the directories before it kept as dependencies; any other failure (a
+        link loop, ELOOP) leaves the launch unproved. The absent first directory: no refusal, and a directory made at
+        its name during the launch is refused; a PATH entry that is a file: no refusal; a link loop before the program
+        found: unproved. Control: the program found, proved."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            os.mkdir(os.path.join(td, "late"))
+            Path(td, "late", "prog").write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(Path(td, "late", "prog"), 0o755)
+            Path(td, "afile").write_text("", encoding="utf-8")
+            os.symlink("loop", Path(td, "loop"))
+            late, absent = os.path.join(td, "late"), os.path.join(td, "absent")
+
+            def lookup(*entries):
+                return tool._launch_identity(None, ["prog"], td, {"PATH": os.pathsep.join(entries)})
+            skipped = lookup(absent, late)
+            self.assertEqual(skipped["program"], os.path.join(late, "prog"))  # the control: the program found
+            self.assertNotIn("program", skipped.get("unproved", []))  # a missing directory: a modeled skip
+            self.assertIn(absent, skipped["routes"])  # its first failed component, a dependency
+            made = {"event": "os.mkdir", "kind": "recorded", "class": "test", "file": "tools/fx.py", "line": 12,
+                    "pid": 100, "proc": "p", "case": w["launch"]["case"], "inside": [], "caller": None, "t": 11,
+                    "change": True, "target": absent, "names": [absent], "ids": []}
+            r = dict(k, routes=skipped["routes"], route_ids=skipped.get("route_ids", []))
+            got = tool.audit_problems([r, w["spawn"], *completed(made, at=12)], preds, td)[0]
+            self.assertTrue(any("a program it relies on" in p for p in got))  # made during the launch: refused
+            self.assertNotIn("program", lookup(os.path.join(td, "afile"), late).get("unproved", []))  # ENOTDIR
+            self.assertIn("program", lookup(os.path.join(td, "loop"), late).get("unproved", []))  # GPT's class: an
+            # unmodeled failure (ELOOP) of a candidate before the one found
+
     def test_r48_f2_a_link_to_the_root_ends_the_walk_at_the_root(self):
         """GPT on 48447fa, F2: the walk's restart at an absolute link target discarded the root's identity, so a link
         to "/" with nothing after it ended on the previous directory's identity, the raw lookup (the root's) disagreed,

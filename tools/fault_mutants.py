@@ -56,6 +56,7 @@ import ast
 import builtins
 import concurrent.futures
 import contextlib
+import errno
 import functools
 import hashlib
 import inspect
@@ -4280,6 +4281,11 @@ def _audit_op(real, k: int):
 
 
 def _walk(path: str | None, search: bool = False, start: tuple | None = None) -> tuple:
+    """(names, directories, files, proved): _walk_full without its failure."""
+    return _walk_full(path, search, start)[:4]
+
+
+def _walk_full(path: str | None, search: bool = False, start: tuple | None = None) -> tuple:
     """(names, directories, files, proved): a path walked by the kernel itself (GPT on 313010f, F2), one component at a
     time from this process's working directory or the root: each component opened with openat(the directory reached,
     component, O_PATH | O_NOFOLLOW), so the kernel's own search permission and type checks apply at each step; a
@@ -4300,12 +4306,15 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
     openat of "." in it, as resolving any name inside it needs (GPT on 56a5a29, F1). With start (a descriptor of the
     directory the child enters, and its real path), a relative path is walked and looked up from that directory
     (os.stat with dir_fd), as the child looks it up once there: never as the working directory's spelling joined to
-    it, a longer string the kernel can refuse (GPT on 48447fa, F1)."""
+    it, a longer string the kernel can refuse (GPT on 48447fa, F1). Last, the failure: for an unproved walk, the
+    errno it stopped on when the raw lookup of the exact string fails with the same errno (the kernel's own lookup
+    agreeing on why), else None (GPT on 48447fa, F3)."""
+    import errno as errnos
     if path is None:
-        return [], [], [], True
+        return [], [], [], True, None
     p = os.fsdecode(path)
     names, dirs, files, hops = [], [], [], 0
-    proved, absent, last, at = True, False, None, None
+    proved, absent, last, at, stopped = True, False, None, None, None
 
     def ident(fd: int) -> tuple:
         st = os.fstat(fd)
@@ -4331,8 +4340,8 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
             if part in (".", ".."):
                 try:
                     last = move(os.open(part, os.O_PATH | os.O_DIRECTORY, dir_fd=at))
-                except OSError:
-                    proved = False
+                except OSError as e:
+                    proved, stopped = False, e.errno
                     break
                 if part == "..":
                     here = os.path.dirname(here)
@@ -4344,9 +4353,10 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
                 fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=at)
             except FileNotFoundError:
                 proved, absent = proved and not pending, not pending  # the last component absent: an absence
+                stopped = None if absent else errnos.ENOENT
                 break
-            except OSError:
-                proved = False
+            except OSError as e:
+                proved, stopped = False, e.errno
                 break
             try:
                 step, mode = ident(fd)
@@ -4363,7 +4373,7 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
             if stat.S_ISLNK(mode):
                 hops += 1
                 if hops > 40:
-                    proved = False
+                    proved, stopped = False, errnos.ELOOP
                     break
                 target = os.readlink(part, dir_fd=at)
                 if os.path.isabs(target):  # the walk restarts at the root: its identity is where it is now (GPT
@@ -4374,7 +4384,7 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
                 continue
             last = step
             if pending:  # a component, or a trailing "/", follows a file: ENOTDIR
-                proved = False
+                proved, stopped = False, errnos.ENOTDIR
                 break
             here = name
         proved = proved and not (search and absent)  # a working directory must exist
@@ -4386,15 +4396,16 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
     finally:
         if at is not None:
             os.close(at)
-    if proved:  # the raw lookup the child makes, on the exact string: parity by construction
-        try:
-            st = os.stat(p, dir_fd=start[0] if relative else None)
-            proved = not absent and [st.st_dev, st.st_ino] == last
-        except FileNotFoundError:
-            proved = absent
-        except (OSError, ValueError):
-            proved = False
-    return names, dirs, files, proved
+    try:  # the raw lookup the child makes, on the exact string: parity by construction
+        st = os.stat(p, dir_fd=start[0] if relative else None)
+        failed = None
+        proved = proved and not absent and [st.st_dev, st.st_ino] == last
+    except OSError as e:
+        failed = stopped if not proved and stopped is not None and e.errno == stopped else None
+        proved = proved and absent and e.errno == errnos.ENOENT
+    except ValueError:
+        failed, proved = None, False
+    return names, dirs, files, proved, failed
 
 
 def _route(path: str | None) -> list:
@@ -5463,12 +5474,16 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         found = shutil.which(name, path=os.pathsep.join(entries))
         for entry in entries:  # every candidate the lookup tries, in order, up to the one it finds (all of them when
             candidate = os.path.join(entry, name)  # it finds none): an earlier one's absence, or its not being an
-            walked = _walk(candidate)  # executable file, is what made the found one win, and the absence of all of
-            through(walked, routes, route_ids, route_files)  # them is an absence (GPT on 9449a74, F2)
+            walked = _walk_full(candidate)  # executable file, is what made the found one win, and the absence of all
+            through(walked, routes, route_ids, route_files)  # of them is an absence (GPT on 9449a74, F2)
             if found is not None and candidate == found:
                 if not walked[3]:
                     unproved.append(kind)
                 break
+            if not walked[3] and walked[4] not in (errno.ENOENT, errno.ENOTDIR):  # a candidate skipped part way is
+                unproved.append(kind)  # supported only for a missing or non-directory component the raw lookup
+                # confirms: its names walked to that component and the directories before it are its dependencies;
+                # any other failure is no modeled skip (GPT on 48447fa, F3)
         else:
             through(_walk(found), routes, route_ids, route_files)
         return os.path.realpath(found) if found else None
