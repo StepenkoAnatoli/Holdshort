@@ -4116,26 +4116,54 @@ class CredentialHygiene(unittest.TestCase):
         comparison now takes each CRLF for LF on both sides. Git makes the working tree's file (a checkout with
         core.autocrlf=true) and is the oracle: `git config --list -z` of the working tree's file is that of the
         commit's, and the check passes. Control: the working tree's file, checked out alike, holding another value,
-        which git reads otherwise, is still refused."""
-        commit = b"[core]\n\tabbrev = 9\n"
-        for case, working, refused in (("the commit's lines, ending in CRLF", "9", False),
-                                       ("control: CRLF and a value of its own", "12", True)):
+        which git reads otherwise, is still refused.
+
+        Break test of c89759a, H1: those two cases gave the same answers where only the working tree's CRLF was
+        taken for LF, and where every CR was dropped (a pass for a file git reads otherwise), so they did not pin the
+        rule. Two more do. The hook's checkout ends the commit's lines in CRLF, where the working tree holds LF: the
+        commit adds an eol=crlf attribute the working tree's checkout was not made under, and git checks the file
+        out with it (checkout-index under the hook's core.autocrlf=false and core.eol=lf); the check passes.
+        Control: the commit's value holds a lone CR, which git reads as a space (`1 2`, which it refuses for
+        core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each."""
+        lf = b"[core]\n\tabbrev = 9\n"
+        for case, working, made, commit, refused in (
+                ("the commit's lines, ending in CRLF", "9", "autocrlf", lf, False),
+                ("control: CRLF and a value of its own", "12", "autocrlf", lf, True),
+                ("the hook's checkout ending the commit's lines in CRLF, the working tree LF", "9", "attribute", None,
+                 False),
+                ("control: a lone CR in the commit's value, which git reads as a space", "12", "plain",
+                 b"[core]\n\tabbrev = 1\r2\n", True)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 env, checkout, tree = self._link_case(tmp)
                 git = {k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}
                 with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
-                    f.write("[core]\n\tautocrlf = true\n[include]\n\tpath = ../team-c70.cfg\n")
+                    f.write("[core]\n\tautocrlf = true\n" if made == "autocrlf" else "")
+                    f.write("[include]\n\tpath = ../team-c70.cfg\n")
                 (checkout / "team-c70.cfg").write_bytes(f"[core]\n\tabbrev = {working}\n".encode())
+                if made == "attribute":
+                    (checkout / ".gitattributes").write_bytes(b"team-c70.cfg text eol=crlf\n")
+                    subprocess.run(["git", "-C", str(checkout), "add", ".gitattributes"], env=git, check=True,
+                                   capture_output=True, timeout=60)
                 subprocess.run(["git", "-C", str(checkout), "add", "team-c70.cfg"], env=git, check=True,
                                capture_output=True, timeout=60)
-                (checkout / "team-c70.cfg").unlink()
-                subprocess.run(["git", "-C", str(checkout), "checkout", "--", "team-c70.cfg"], env=git, check=True,
-                               capture_output=True, timeout=60)
-                self.assertEqual((checkout / "team-c70.cfg").read_bytes(),
-                                 f"[core]\r\n\tabbrev = {working}\r\n".encode(),
-                                 "precondition: git checks the file out with its lines ending in CRLF")
-                (tree / "team-c70.cfg").write_bytes(commit)
+                if made == "autocrlf":
+                    (checkout / "team-c70.cfg").unlink()
+                    subprocess.run(["git", "-C", str(checkout), "checkout", "--", "team-c70.cfg"], env=git,
+                                   check=True, capture_output=True, timeout=60)
+                    self.assertEqual((checkout / "team-c70.cfg").read_bytes(),
+                                     f"[core]\r\n\tabbrev = {working}\r\n".encode(),
+                                     "precondition: git checks the file out with its lines ending in CRLF")
+                if made == "attribute":
+                    subprocess.run(["git", "-C", str(checkout), "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+                                    "checkout-index", f"--prefix={tree.as_posix()}/", "team-c70.cfg"], env=git,
+                                   check=True, capture_output=True, timeout=60)
+                    self.assertEqual((tree / "team-c70.cfg").read_bytes(), b"[core]\r\n\tabbrev = 9\r\n",
+                                     "precondition: git checks the commit's file out with its lines ending in CRLF")
+                    self.assertEqual((checkout / "team-c70.cfg").read_bytes(), lf,
+                                     "precondition: the working tree's file holds LF")
+                else:
+                    (tree / "team-c70.cfg").write_bytes(commit)
 
                 def listed(where: Path) -> bytes:
                     """git's own reading of the file at `where`."""
