@@ -771,7 +771,10 @@ class LocalState(unittest.TestCase):
         """GPT review of 43b032e, R40-F2: the words _git_path() kept were GIT_SAID_MAX characters and the cut
         between their start and their end on top (1003), and a fatal line with more after it than the end kept fell
         in the cut. git's fatal and error lines now come first, the rest in git's order, and the cut is counted.
-        git answers at the gate's subprocess.run."""
+        Break test of 4ef0c36, H5: an error line longer than the start the cut keeps, before the fatal line (git
+        writes `error: could not expand include path '<path>'` before `fatal: bad config line`), pushed the fatal
+        line into the cut; the fatal line now comes first, then the error lines, each in git's order. git answers at
+        the gate's subprocess.run."""
         with tempfile.TemporaryDirectory() as td:
             own = Path(td).resolve() / "checkout"
             _git("init", "-q", str(own), cwd=Path(td))
@@ -785,7 +788,10 @@ class LocalState(unittest.TestCase):
                 ("the cause between warnings and hints", warnings + fatal + hints,
                  "fatal: the cause git gave; warning: line 0 "),
                 ("an error, the cause, then hints", "error: what git refused\n" + fatal + hints,
-                 "error: what git refused; fatal: the cause git gave; hint: line 0 "),
+                 "fatal: the cause git gave; error: what git refused; hint: line 0 "),
+                ("an error longer than the start kept, the cause, then hints",
+                 f"error: could not expand include path '~u/{'p' * 800}'\n" + fatal + hints,
+                 "fatal: the cause git gave; error: could not expand include path '~u/ppp"),
                 ("few lines, kept whole", "warning: w\n" + fatal + "hint: h\n",
                  "fatal: the cause git gave; warning: w; hint: h"),
             )

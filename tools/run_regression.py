@@ -239,16 +239,18 @@ GIT_SAID_CUT = " … "
 
 
 def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | None:
-    """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there; `why`, where given, then
-    gets what failed, in git's own words where git said it (break test of a03f4bb, H3): every line git wrote, its
-    fatal and error lines first and the rest in git's order, at most GIT_SAID_MAX characters, the cut included:
-    their start and their end. The first line alone was kept, which a warning before git's fatal line hid (GPT
-    review of f536b68, R39-F2); then the cut came on top of GIT_SAID_MAX, and a fatal line with as much after it
-    as the end kept fell in the cut (GPT review of 43b032e, R40-F2). git runs untranslated for them (LC_ALL=C, no
-    LANGUAGE), as the credential check asks git for its words (check_credential_hygiene.git_words_env()): under
-    another locale git translates its `fatal: ` and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git
-    2.43's po/de.po), no line was then told for the cause, and with enough lines around it the cause fell in the
-    cut (break test of 4ef0c36, H4).
+    """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there; `why`, where given, then gets
+    what failed, in git's own words where git said it (break test of a03f4bb, H3): every line git wrote, its fatal lines
+    first, then its error lines, then the rest, each in git's order, at most GIT_SAID_MAX characters, the cut included:
+    their start and their end. The first line alone was kept, which a warning before git's fatal line hid (GPT review of
+    f536b68, R39-F2); then the cut came on top of GIT_SAID_MAX, and a fatal line with as much after it as the end kept
+    fell in the cut (GPT review of 43b032e, R40-F2). git runs untranslated for them (LC_ALL=C, no LANGUAGE), as the
+    credential check asks git for its words (check_credential_hygiene.git_words_env()): under another locale git
+    translates its `fatal: ` and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po), no
+    line was then told for the cause, and with enough lines around it the cause fell in the cut (break test of 4ef0c36,
+    H4). The fatal line comes before the error lines: git writes `error: could not expand include path '<path>'` before
+    its `fatal: bad config line`, and an error line longer than the start the cut keeps pushed the fatal line into the
+    cut (break test of 4ef0c36, H5).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -280,9 +282,8 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         out = out[:-1]  # no Windows path ends in a carriage return
     if done.returncode != 0:
         lines = [line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
-        cause = [line.startswith(("fatal:", "error:")) for line in lines]
-        said = "; ".join([line for line, first in zip(lines, cause) if first]
-                         + [line for line, first in zip(lines, cause) if not first])
+        rank = [0 if line.startswith("fatal:") else 1 if line.startswith("error:") else 2 for line in lines]
+        said = "; ".join(line for _, line in sorted(zip(rank, lines), key=lambda ranked: ranked[0]))
         if len(said) > GIT_SAID_MAX:
             keep = GIT_SAID_MAX - len(GIT_SAID_CUT)
             said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]
