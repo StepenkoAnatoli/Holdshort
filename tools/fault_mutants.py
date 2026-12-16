@@ -4366,8 +4366,9 @@ def _walk(path: str | None, search: bool = False, start: tuple | None = None) ->
                     proved = False
                     break
                 target = os.readlink(part, dir_fd=at)
-                if os.path.isabs(target):
-                    move(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))
+                if os.path.isabs(target):  # the walk restarts at the root: its identity is where it is now (GPT
+                    last = move(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))  # on 48447fa, F2: a link to "/" with
+                    dirs.append(last)  # nothing after it ends there)
                     here = os.sep
                 pending = target.split(os.sep) + pending
                 continue

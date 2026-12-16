@@ -6866,6 +6866,31 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r48_f2_a_link_to_the_root_ends_the_walk_at_the_root(self):
+        """GPT on 48447fa, F2: the walk's restart at an absolute link target discarded the root's identity, so a link
+        to "/" with nothing after it ended on the previous directory's identity, the raw lookup (the root's) disagreed,
+        and a valid working directory was unproved. Now the restart records the root (its identity, among the
+        directories walked) as where the walk is. A terminal link to "/" as the working directory, by its absolute and
+        its relative spelling: proved; an absolute target with components after it: proved, its object the raw
+        lookup's."""
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            os.symlink("/", Path(td, "root"))
+            root = os.stat("/")
+            for spelling in (os.path.join(td, "root"), os.path.relpath(os.path.join(td, "root"))):
+                names, dirs, files, proved = tool._walk(spelling, search=True)
+                self.assertTrue(proved, spelling)  # GPT's: a valid working directory
+                self.assertIn([root.st_dev, root.st_ino], dirs)
+                got = tool._launch_identity(sys.executable, [sys.executable, "-c", "pass"], spelling, None)
+                self.assertNotIn("cwd", got.get("unproved", []), spelling)
+            real = os.path.realpath(sys.executable)
+            through = os.path.join(td, "root") + real  # the absolute target, then the interpreter's components
+            names, dirs, files, proved = tool._walk(through)
+            st = os.stat(real)
+            self.assertTrue(proved)
+            self.assertIn([st.st_dev, st.st_ino], files)
+
     def test_r48_f1_the_childs_own_spellings_are_proved_not_rewritten_ones(self):
         """GPT on 48447fa, F1: the launch proved rewritten operands: its working directory with a "/" appended, and
         each relative operand joined to that directory's spelling; at the whole-path limit these are other lookups
