@@ -3941,5 +3941,83 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(after.returncode, 128, f"git refuses the commit's value ({after.stderr!r})")
                 self.assertIn(b"core.abbrev", after.stderr)
 
+    def test_c69_a_config_worktree_git_does_not_read_is_read_as_a_file_git_leaves_unread(self):
+        """GPT review of 14aef33, R41-F1: repository_config_files() lists <git dir>/config.worktree whether git reads
+        it or not, and git reads it only where the repository's common config file itself sets
+        extensions.worktreeConfig true (an include, the global file or -c set nothing there). H3's fix (break test of
+        43b032e) took every repository file for one git always reads, so a ~user/ include git will not expand, in the
+        checkout's config.worktree with the extension off, refused the commit (rc 2) where git, which leaves that
+        file unread, runs. The file is still read, but where git says the extension is off (worktree_config_read())
+        as a file git may leave unread, as an include under a condition that does not hold is. Git is the oracle for
+        each case: `git config --list` in the checkout exits 0 with the extension unset, false, last set false, or
+        set only in an include or the global file, and the check passes; with it true, or last set true, git cannot
+        run and the check fails closed. Each case asserts that the check still asked git to expand the include."""
+        real = cch.subprocess
+        include = "~holdshort-no-such-user-c69/inc.cfg"
+
+        class Asked:
+            """subprocess, recording each run that asks git to expand a path (`--type=path`)."""
+            def __init__(self):
+                self.paths: list[list[str]] = []
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def run(self, args, *more, **kwargs):
+                if "--type=path" in args:
+                    self.paths.append([str(arg) for arg in args])
+                return real.run(args, *more, **kwargs)
+
+        on = "[extensions]\n\tworktreeConfig = true\n"
+        cases = (
+            # (case, .git/config addition, files beside .git/config, the global file, git reads config.worktree)
+            ("extension unset", "", {}, None, False),
+            ("extension false", "[extensions]\n\tworktreeConfig = false\n", {}, None, False),
+            ("last set false", "[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = false\n", {}, None,
+             False),
+            ("set in an include alone", "[include]\n\tpath = ext-c69.cfg\n", {"ext-c69.cfg": on}, None, False),
+            ("set in the global file alone", "", {}, on, False),
+            ("control: extension true", on, {}, None, True),
+            ("control: last set true", "[extensions]\n\tworktreeConfig = false\n\tworktreeConfig = true\n", {},
+             None, True),
+        )
+        for case, local, beside, global_config, read in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env = env_for(tmp)
+                env.pop("USERPROFILE")
+                env["HOME"] = str(tmp / "caller-home")
+                (tmp / "caller-home").mkdir()
+                checkout, tree = tmp / "checkout", tmp / "tree"
+                subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+                tree.mkdir()
+                if global_config is not None:
+                    (tmp / "global-c69.cfg").write_text(global_config, encoding="utf-8")
+                    env["GIT_CONFIG_GLOBAL"] = str(tmp / "global-c69.cfg")
+                with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write(local)
+                for name, text in beside.items():
+                    (checkout / ".git" / name).write_text(text, encoding="utf-8")
+                (checkout / ".git" / "config.worktree").write_text(f"[include]\n\tpath = {include}\n",
+                                                                     encoding="utf-8")
+                git_home = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "HOME": str(checkout)}
+                git = subprocess.run(["git", "config", "--list"], cwd=checkout, capture_output=True, timeout=60,
+                                     env=git_home)
+                asked = Asked()
+                with mock.patch.object(cch, "subprocess", asked):
+                    done, said = self._run_committed(tmp, env, checkout, tree)
+                if not read:
+                    self.assertEqual(git.returncode, 0, f"precondition: git leaves config.worktree unread "
+                                                        f"({git.stderr!r})")
+                    self.assertTrue(any(include in args for args in asked.paths),
+                                    f"precondition: the check read config.worktree and asked git to expand its "
+                                    f"include ({asked.paths})")
+                    self.assertEqual(done, 0, said)     # as git: the file, and the include in it, left unread
+                    continue
+                if sys.platform != "win32":
+                    self.assertEqual(git.returncode, 128, f"precondition: git reads config.worktree and cannot "
+                                                          f"expand its include ({git.stderr!r})")
+                self.assertEqual(done, 2 if git.returncode else 0, f"git exit {git.returncode}: {said}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

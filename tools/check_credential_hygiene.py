@@ -803,12 +803,34 @@ def repository_path(checkout: Path, env: dict, option: str) -> str:
 
 def repository_config_files(checkout: Path, env: dict) -> list[str]:
     """The repository's own config files where git reads them in `checkout`, as git names them: <common dir>/config
-    and <git dir>/config.worktree (read only with extensions.worktreeConfig; listed either way). A relative name is
+    and <git dir>/config.worktree (read only with extensions.worktreeConfig, worktree_config_read(); listed either
+    way, and read as a file git leaves unread where git does not read it). A relative name is
     relative to `checkout`, as git's own. Each directory is asked for on its own (repository_path()); where git
     finds no repository in `checkout` this fails closed, as the --user-checkout run is a run in a checkout."""
     git_dir = repository_path(checkout, env, "--git-dir")
     common_dir = repository_path(checkout, env, "--git-common-dir")
     return [common_dir + "/config", git_dir + "/config.worktree"]
+
+
+def worktree_config_read(common_config: str, checkout: Path) -> bool:
+    """Whether git reads <git dir>/config.worktree in `checkout`: only where the repository's common config file,
+    `common_config` as repository_config_files() names it, itself sets extensions.worktreeConfig true, its last
+    value winning (setup.c check_repo_format() and handle_extension_v0() read that file alone, with no includes, in
+    a repository of format 0 or 1). Shown with git 2.43: set in an include, the global file, -c or
+    GIT_CONFIG_COUNT, it leaves config.worktree unread. Asked of git's own parser, which reads the one file so
+    (`git config --file <it> --no-includes --type=bool --get`, which -c does not reach either): `false`, or no
+    such key (exit 1, nothing printed), is unread. Any other answer, a value git refuses (which stops git in the
+    checkout) or git not running, is taken as read, the stricter (GPT review of 14aef33, R41-F1)."""
+    try:
+        proc = subprocess.run(["git", "-C", str(checkout), "config", "--file",
+                               user_checkout.raw_path(common_config, checkout), "--no-includes", "--type=bool",
+                               "--get", "extensions.worktreeConfig"], env=git_env(), capture_output=True,
+                              timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if proc.returncode == 1 and not proc.stdout:
+        return False
+    return not (proc.returncode == 0 and proc.stdout.rstrip(b"\r\n") == b"false")
 
 
 def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]:
@@ -1248,8 +1270,9 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     (over every reading, as every condition is taken as met). A %(prefix)/ or ~user/ include whose expansion cannot
     be asked of git (git_expanded()), and on Windows an include path that is no UTF-8, fail closed in any file,
     changed or not; a ~user/ include git would not expand is skipped in a file the commit does not change that git
-    may leave unread (an includeIf on the way to it, its own entry's or one that includes the file, or a file this
-    check's own git does not read), as git leaves it unread there and cannot run where it reads it; elsewhere it
+    may leave unread (an includeIf on the way to it, its own entry's or one that includes the file, a file this
+    check's own git does not read, or a config.worktree git does not read, worktree_config_read()), as git leaves
+    it unread there and cannot run where it reads it; elsewhere it
     fails closed, as that git read it, and git's words then tell of a lookup that failed. One that
     is not there is skipped, as git skips it, and so is a global or XDG file this user may not read (EACCES,
     access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the system file,
@@ -1277,8 +1300,9 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
               below_if: bool = False, literal: bool = True) -> None:
         # the name as git reads it, the lookup's and the visit's identity: a trailing slash or a last `.` requires a
         # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown.
-        # `unread_maybe`: git may leave this file unread, an includeIf lying on the way to it, or the file one this
-        # check reads where its own git, which ran, does not (another of readings()). `below_if`: an includeIf lies
+        # `unread_maybe`: git may leave this file unread, an includeIf lying on the way to it, the file one this
+        # check reads where its own git, which ran, does not (another of readings()), or a config.worktree git does
+        # not read (worktree_config_read()), or a file such a file includes. `below_if`: an includeIf lies
         # on the way to it. `literal`: git reaches it by a path into the checkout, not through HOME (the hook's
         # checkout of the commit is HOME there, and holds the commit's file): the repository's config and what it
         # includes by a relative path, an absolute, ~user/ or %(prefix)/ include, a file a variable names
@@ -1409,11 +1433,17 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                   below_if or if_key, by_path)
 
     repository = repository_config_files(checkout, git_env())
+    # git reads <git dir>/config.worktree only where the common config sets extensions.worktreeConfig: otherwise
+    # it is read here as a file git leaves unread, as an include under a condition that does not hold is. Taken
+    # for one git always reads, a ~user/ include git will not expand there refused the commit where git, leaving
+    # the file unread, runs (GPT review of 14aef33, R41-F1)
+    unread_worktree = {name for name in repository[1:] if not worktree_config_read(repository[0], checkout)}
     # the files this check's own git, which has just run in the checkout, reads (git_env(), as the first of
     # readings()); one that only another reading names may be left unread by git
     own = git_env()
     own_builtin = builtin_system_config(own)
-    own_files = {*git_config_files(own), *repository, *([own_builtin] if own_builtin is not None else [])}
+    own_files = {*git_config_files(own), *(set(repository) - unread_worktree),
+                 *([own_builtin] if own_builtin is not None else [])}
     for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
         genv = git_env(env)
         home = genv.get("HOME")
@@ -1437,7 +1467,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
             visit(name, home, 0, None, name != system, name not in own_files, False,
                   name == system or name not in in_home)
         for name in repository:
-            visit(name, home, 0, None, False, False)
+            visit(name, home, 0, None, False, name in unread_worktree)
     judged_ifs = [where for where, judged in remote_ifs if judged]
     judged_urls = [(where, key) for where, key, judged in urls_below_if if judged]
     if remote_ifs and urls_below_if and (judged_ifs or judged_urls):
