@@ -442,8 +442,10 @@ def _write_private(path: Path, data: bytes) -> str:
 def _check_score_shapes(events: list) -> None:
     """Every scored end of one run was scored against one key: the same per-dimension totals, and, where per-case
     detail is kept, the same case ids each with the same per-dimension totals. The report takes its denominators
-    and case list from the first scored cell and indexes every other by them (GPT round 14 of #195, F2)."""
-    first = None
+    and case list from the first scored cell and indexes every other by them (GPT round 14 of #195, F2). The
+    totals and the case detail have separate baselines, each the first row that holds it: a legacy row without case
+    detail sets no case baseline, so every later case map is still compared (GPT round 15 of #195, F1)."""
+    first = first_cases = None
     for number, event in enumerate(events, 1):
         score = event.get("score") if event.get("event") == "end" else None
         if not score:
@@ -456,12 +458,21 @@ def _check_score_shapes(events: list) -> None:
             raise RunRefused(f"run journal line {number} cannot be read ({type(error).__name__}); it is kept as "
                              "found and the run cannot resume") from None
         if first is None:
-            first = (number, shape)
-        elif shape[0] != first[1][0] or None not in (shape[1], first[1][1]) and shape[1] != first[1][1]:
-            raise RunRefused(f"run journal line {number} holds a score whose totals or cases differ from line "
-                             f"{first[0]}'s; one run is scored against one key, so the journal is kept as found and "
-                             "the run cannot resume")
+            first = (number, shape[0])
+        elif shape[0] != first[1]:
+            raise RunRefused(f"run journal line {number} holds a score whose totals differ from line {first[0]}'s; one "
+                             "run is scored against one key, so the journal is kept as found and the run cannot resume")
+        if shape[1] is None:
+            continue  # a legacy row without case detail
+        if first_cases is None:
+            first_cases = (number, shape[1])
+        elif shape[1] != first_cases[1]:
+            raise RunRefused(f"run journal line {number} holds per-case detail whose cases or totals differ from line "
+                             f"{first_cases[0]}'s; one run is scored against one key, so the journal is kept as found "
+                             "and the run cannot resume")
 
+
+EVIDENCE_FILES = ("run.json", "cells.jsonl", "attribution.jsonl", "report.md")
 
 # What reading a malformed row raises: caught per row by Journal.reading and refused with the row's line.
 ROW_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError, ZeroDivisionError, OverflowError)
@@ -541,8 +552,11 @@ class Journal:
         #195, F2)."""
         try:
             yield
-        except RunRefused:
-            raise
+        except RunRefused as refusal:
+            if "journal line" in str(refusal):
+                raise
+            # a row-specific refusal (an export field too long, say) gets the row's line (GPT round 15 of #195, F2)
+            raise RunRefused(f"run journal line {self.line_of(event)} cannot be {use}: {refusal}") from None
         except ROW_ERRORS as error:
             raise RunRefused(f"run journal line {self.line_of(event)} cannot be {use} ({type(error).__name__}); it "
                              "is kept as found and nothing is written") from None
@@ -934,6 +948,9 @@ def _attribution_record(record) -> bool:
 # (_score_record) and, across rows, against one key (_check_score_shapes); an attribution record must rebuild through
 # usage_attribution.export unchanged. A field none of these names still fails closed: every reader of a row runs
 # under Journal.reading, and export writes no evidence until the whole build, report included, succeeded.
+# Round 15 (F1, F2): the totals and the case detail have separate cross-row baselines; resume and re-score first run
+# validate_journal, the exact export projection built read-only in a private scratch directory, and a row-specific
+# refusal raised while reading a row gets the row's line.
 # Legacy shapes accepted: a run-start without smoke, a start without charge (before round 8), an end without
 # provider_cost_check (before PR #138).
 JOURNAL_KINDS = ("run-start", "start", "end")
@@ -1579,6 +1596,8 @@ class Runner:
         elif bool(header.get("smoke", False)) != self.smoke:
             raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
                              "smoke run and a full run never share a run id: start a new run id")
+        else:
+            self.validate_journal()  # before anything is sent, appended or written
         with self.journal.reading(header, "resumed"):
             run_start = _instant_of(header["started_at"])
         ends = self.journal.ends()
@@ -1881,6 +1900,7 @@ class Runner:
                                  "re-score")
             if header["manifest_sha256"] != self.manifest["manifest_sha256"]:
                 raise RunRefused("this run id was recorded under a different manifest digest")
+            self.validate_journal()  # the journaled rows as exported, before any is re-scored
             if not self._evidence_explicit:
                 self.evidence_dir = Path(self._default_evidence(header["mode"] == "live"))
             existing = self.evidence_dir / "run.json"
@@ -1951,7 +1971,40 @@ class Runner:
     # -- export
 
     def export(self) -> dict:
-        """Write the tracked-evidence projection: whitelisted metadata only."""
+        """Write the tracked-evidence projection: whitelisted metadata only.
+
+        Every file is built, the report included, in a staging directory beside the evidence; the evidence directory
+        is written only once the whole build succeeded, so a row no validator caught leaves no partial evidence (GPT
+        round 14 of #195, F2)."""
+        exported_at = self.wall_fn().isoformat()
+        self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{self.evidence_dir.name}.export-", dir=self.evidence_dir.parent))
+        try:
+            run = self._build_evidence(staging, exported_at)
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            for name in EVIDENCE_FILES:
+                os.replace(staging / name, self.evidence_dir / name)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return run
+
+    def validate_journal(self) -> None:
+        """The read-only pass a resume and a re-score run first, before anything is sent, appended or written: the
+        exact export projection of the journal as it stands (each end's exported cell, its attribution rebuilt, the
+        report), built in a private scratch directory that is then removed. A row the load checks did not catch
+        refuses here with its line (GPT round 15 of #195, F2)."""
+        header = self.journal.first("run-start")
+        if header is None or not any(e["event"] == "end" for e in self.journal.events):
+            return
+        self._guard(self.run_dir)
+        scratch = Path(tempfile.mkdtemp(prefix=".validate-", dir=self.run_dir))
+        try:
+            self._build_evidence(scratch, header["started_at"])
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def _build_evidence(self, directory: Path, exported_at: str) -> dict:
+        """Write run.json, cells.jsonl, attribution.jsonl and report.md into `directory`; returns the run record."""
         ends = sorted(self.journal.ends().values(), key=lambda e: e["sequence"])
         header = self.journal.first("run-start")
         cells, records = [], []
@@ -1980,7 +2033,7 @@ class Runner:
                "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                "task_set_sha256": self.manifest["task_set"]["sha256"],
                "answer_key_sha256": self.manifest["answer_key"]["sha256"],
-               "started_at": header["started_at"], "exported_at": self.wall_fn().isoformat(),
+               "started_at": header["started_at"], "exported_at": exported_at,
                "planned_cells": len(self.schedule), "recorded_cells": len(ends),
                "complete": len(ends) == len(self.schedule), "status_counts": counts,
                "repeats": self.manifest["repeats"],
@@ -2002,31 +2055,20 @@ class Runner:
         if scan is not None:
             run = scan.scrub(run)
             run["private_text_redactions"] = scan.count
-        # Every file is built, the report included, in a staging directory beside the evidence; the evidence
-        # directory is written only once the whole build succeeded, so a row no validator caught leaves no partial
-        # evidence (GPT round 14 of #195, F2).
-        self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=f".{self.evidence_dir.name}.export-", dir=self.evidence_dir.parent))
-        try:
-            def write(name: str, text: str) -> None:
-                (staging / name).write_text(text, encoding="utf-8")
-            write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
-            write("cells.jsonl", "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells))
-            write("attribution.jsonl", ua.to_jsonl(records))
-            report = self._report(ends, staging, case_detail=detail)
-            if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
-                backstop = self.private_text()
-                report = backstop.scrub_text(report)
-                if backstop.count:
-                    run["private_text_redactions"] += backstop.count
-                    write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
-                    report = self.private_text().scrub_text(self._report(ends, staging, case_detail=detail))
-            write("report.md", report)
-            self.evidence_dir.mkdir(parents=True, exist_ok=True)
-            for name in ("run.json", "cells.jsonl", "attribution.jsonl", "report.md"):
-                os.replace(staging / name, self.evidence_dir / name)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+        def write(name: str, text: str) -> None:
+            (directory / name).write_text(text, encoding="utf-8")
+        write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
+        write("cells.jsonl", "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells))
+        write("attribution.jsonl", ua.to_jsonl(records))
+        report = self._report(ends, directory, case_detail=detail)
+        if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
+            backstop = self.private_text()
+            report = backstop.scrub_text(report)
+            if backstop.count:
+                run["private_text_redactions"] += backstop.count
+                write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
+                report = self.private_text().scrub_text(self._report(ends, directory, case_detail=detail))
+        write("report.md", report)
         return run
 
     def _report(self, ends: list, directory: Path, **options) -> str:
