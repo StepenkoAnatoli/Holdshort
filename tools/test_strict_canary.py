@@ -166,6 +166,14 @@ class FakeApi:
         self.pr_duplicates = 0
         self.pulls_gets = 0
         self.pr_post_body: dict | None = None
+        # Other people's open pull requests: dicts with number, title, head and
+        # base. Deleting a branch closes every open pull request that heads it,
+        # as GitHub does; closed_by_delete records which.
+        self.foreign_prs: list[dict] = []
+        self.closed_by_delete: list[int] = []
+        self.pr_closed = False
+        self.stale_after_close = False  # the listing still shows this run's PR after it closed
+        self.pr_number_override = None  # the number the listing reports for this run's PR
         # Refs left behind by an earlier run: creating one again answers 422.
         self.existing_refs = set(existing_refs)
         self.ref_sha_override: str | None = None  # what an existing ref points at, if not BASE
@@ -256,7 +264,8 @@ class FakeApi:
                 if self.ref_lag_status != 200:
                     return self.ref_lag_status, {"message": "Not Found"}
                 return 200, {"ref": name, "object": {"sha": BASE}}
-            return 200, {"ref": name, "object": {"sha": self.ref_sha_override or self.ref_sha}}
+            current = HEAD2 if (self.refreshed and self.ref_sha == HEAD1) else self.ref_sha
+            return 200, {"ref": name, "object": {"sha": self.ref_sha_override or current}}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/compare/"):
             behind, ahead = self.compare
@@ -330,18 +339,28 @@ class FakeApi:
             self.pulls_gets += 1
             if self.pulls_listing_override is not None:
                 return 200, self.pulls_listing_override
-            if not self.pr_opened or self.pulls_gets <= self.pulls_lag:
-                return 200, []
             import urllib.parse
             branch = urllib.parse.unquote(path.split("head=")[1].split("&")[0]).split(":", 1)[1]
-            return 200, [{
-                "number": 99 + i, "state": "open",
-                "title": self.pr_title_override or self.pr_title,
-                "head": {"ref": self.pr_head_override or branch, "sha": self.pr_head_sha_override or HEAD1},
-                "base": {"ref": "main"},
-            } for i in range(1 + self.pr_duplicates)]
+            listed = [dict(pr) for pr in self.foreign_prs
+                      if pr.get("state") == "open" and pr["head"]["ref"] == branch]
+            if self.pulls_gets <= self.pulls_lag:
+                return 200, []
+            ours_open = self.pr_opened and (not self.pr_closed or self.stale_after_close)
+            if ours_open:
+                head_sha = HEAD2 if self.refreshed else HEAD1
+                listed = [{
+                    "number": (self.pr_number_override if self.pr_number_override is not None else 99 + i),
+                    "state": "open",
+                    "title": self.pr_title_override or self.pr_title,
+                    "head": {"ref": self.pr_head_override or branch,
+                             "sha": self.pr_head_sha_override or head_sha},
+                    "base": {"ref": "main"},
+                } for i in range(1 + self.pr_duplicates)] + listed
+            return 200, listed
 
-        if method == "PATCH" and path == f"{repo_prefix}/pulls/99":
+        if method == "PATCH" and path.startswith(f"{repo_prefix}/pulls/"):
+            if path == f"{repo_prefix}/pulls/99" and self.close_status < 300:
+                self.pr_closed = True
             return self.close_status, {}
 
         if method == "PUT" and path == f"{repo_prefix}/pulls/99/merge":
@@ -378,6 +397,15 @@ class FakeApi:
             }
 
         if method == "DELETE" and path.startswith(f"{repo_prefix}/git/refs/heads/"):
+            if self.delete_status < 300:
+                branch = path.split("/git/refs/heads/", 1)[1]
+                for pr in self.foreign_prs:
+                    if pr.get("state") == "open" and pr["head"]["ref"] == branch:
+                        pr["state"] = "closed"
+                        self.closed_by_delete.append(pr["number"])
+                if self.pr_opened and not self.pr_closed:
+                    self.pr_closed = True
+                    self.closed_by_delete.append(99)
             return self.delete_status, {}
 
         raise AssertionError(f"unscripted call: {method} {path}")
@@ -596,6 +624,21 @@ def readback_gets(api: FakeApi, head: str) -> int:
     return count
 
 
+def wait_reads(api: FakeApi) -> int:
+    """How many reads of the throwaway ref the probe's wait made: the GETs that
+    directly follow the ref's create. (Cleanup reads the ref again before any
+    delete; those later reads are not counted.)"""
+    posts = [i for i, c in enumerate(api.calls) if c[0] == "POST" and c[1].endswith("/git/refs")]
+    assert len(posts) == 1, posts
+    count = 0
+    for method, path, _ in api.calls[posts[0] + 1:]:
+        if method == "GET" and "/git/ref/heads/" in path:
+            count += 1
+        else:
+            break
+    return count
+
+
 def run_probe_clocked(api: FakeApi) -> tuple[sc.StrictCanary, int, SleepClock]:
     clock = SleepClock()
     canary = sc.StrictCanary(
@@ -795,33 +838,37 @@ class ReviewRound1(unittest.TestCase):
         api = FakeApi(ref_lag=2)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 0, canary.failure)
-        self.assertEqual(api.marker_ref_gets, 3)
+        self.assertEqual(wait_reads(api), 3)
         self.assertIn("marker-on-branch", " | ".join(canary.steps))
 
     def test_f3_branch_ref_that_404s_while_not_visible_is_waited_for(self):
         api = FakeApi(ref_lag=1, ref_lag_status=404)
         canary, code, _ = run_probe_clocked(api)
         self.assertEqual(code, 0, canary.failure)
-        self.assertEqual(api.marker_ref_gets, 2)
+        self.assertEqual(wait_reads(api), 2)
 
     def test_f3_branch_ref_that_never_shows_the_marker_fails_before_any_pr(self):
         api = FakeApi(ref_lag=None)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
         self.assertIn("never pointed at the marker commit", canary.failure)
-        self.assertEqual(clock.sleeps, [1.0] * 6)
+        self.assertEqual(clock.sleeps[:6], [1.0] * 6)
         self.assertEqual(api.calls_matching("GET", "/compare/"), [])
         self.assertEqual(api.calls_matching("POST", "/check-runs"), [])
         self.assertEqual(api.calls_matching("POST", "/pulls"), [])
-        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        # The ref still reads at the base, not this run's marker: since the
+        # review of b82dafe it is left in place and reported, not deleted.
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.cleanup_failed)
 
     def test_f3_branch_ref_error_other_than_404_fails_at_once(self):
         api = FakeApi(ref_lag=None, ref_lag_status=500)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
-        self.assertIn("HTTP 500", canary.failure)
-        self.assertEqual(api.marker_ref_gets, 1)
-        self.assertEqual(clock.sleeps, [])
+        self.assertTrue(canary.failure.startswith(
+            "GET git/ref/heads/canary/strict-probe-test-run -> HTTP 500"), canary.failure)
+        self.assertEqual(clock.sleeps, [], "no retry in the probe, and cleanup's read stops at once on a 500")
+        self.assertEqual(api.calls_matching("GET", "/compare/"), [])
 
     def test_f3_compare_names_the_marker_commit_not_the_branch(self):
         api = FakeApi()
@@ -880,7 +927,7 @@ class ReviewRound2(unittest.TestCase):
         api = FakeApi(branch_lag=2)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 0, canary.failure)
-        self.assertEqual(api.marker_ref_gets, 3)
+        self.assertEqual(wait_reads(api), 3)
         self.assertEqual(api.marker_puts, 0, "nothing is written on the branch")
         self.assertIn("marker-on-branch", " | ".join(canary.steps))
 
@@ -889,10 +936,13 @@ class ReviewRound2(unittest.TestCase):
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
         self.assertIn("never pointed at the marker commit", canary.failure)
-        self.assertEqual(clock.sleeps, [1.0] * 6)
+        self.assertEqual(clock.sleeps[:6], [1.0] * 6)
         self.assertEqual(api.calls_matching("POST", "/pulls"), [])
-        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1,
-                         "the ref was created, so cleanup deletes it")
+        # The ref was created but never seen at this run's head: cleanup cannot
+        # verify it, so it is left in place and reported (round-7 policy).
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("cleanup unresolved", canary.failure)
 
     def test_branch_read_error_other_than_404_fails_at_once(self):
         class Broken(FakeApi):
@@ -1081,18 +1131,25 @@ class GuardsPinned(unittest.TestCase):
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
         self.assertIn("never pointed at the marker commit", canary.failure)
-        self.assertEqual(clock.sleeps, [1.0] * 6)
+        self.assertEqual(clock.sleeps[:6], [1.0] * 6)
         self.assertEqual(api.calls_matching("POST", "/pulls"), [])
+        # GPT review of b82dafe, F1: the ref read at another commit contradicts
+        # this run's ownership, so cleanup must not delete it by name.
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("cleanup unresolved", canary.failure)
+        self.assertIn("left in place", canary.failure)
+        self.assertTrue(canary.failure.startswith("branch canary/strict-probe-test-run never pointed"))
 
 
 class LostCreateResponse(unittest.TestCase):
     """GPT review of #202 at 9d877ee, F2: a create that succeeded but whose
     response was lost (a transport failure, or a 5xx after the fact) left the
     probe without the branch flag or the PR number, so cleanup could not remove
-    them. Cleanup now looks them up: the branch by its exact ref, deleted only
-    while it still points at the base this run created it from; the PR by head,
-    closed only when its head, base and title are this run's. A create is never
-    retried."""
+    them. Cleanup now looks them up: the branch by its exact ref, taken as this
+    run's only at this run's marker commit (since b82dafe); the PR by head,
+    closed only when its head, head commit, base and title are this run's. A
+    create is never retried."""
 
     def test_branch_whose_create_response_was_lost_is_deleted(self):
         for mode in ("transport", 502):
@@ -1131,7 +1188,7 @@ class LostCreateResponse(unittest.TestCase):
                 self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
                 self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
                 lookup = [c[1] for c in api.calls_matching("GET", "/pulls?")]
-                self.assertEqual(len(lookup), 1)
+                self.assertEqual(len(lookup), 2, "the reconcile, then the check before the delete")
                 self.assertIn("head=o:canary/strict-probe-test-run", lookup[0])
                 self.assertIn("found after its create response was lost", " | ".join(canary.cleanup))
 
@@ -1149,7 +1206,11 @@ class LostCreateResponse(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 1)
         self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
-        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        # A pull request this run cannot claim heads the branch: deleting the
+        # branch would close it, so the branch stays (GPT review of b82dafe, F2).
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.closed_by_delete, [])
+        self.assertTrue(canary.cleanup_failed)
 
     def test_pr_with_another_head_is_not_taken_as_ours(self):
         api = FakeApi(lose_response={"pulls": "transport"})
@@ -1157,7 +1218,11 @@ class LostCreateResponse(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 1)
         self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
-        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        # A pull request this run cannot claim heads the branch: deleting the
+        # branch would close it, so the branch stays (GPT review of b82dafe, F2).
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.closed_by_delete, [])
+        self.assertTrue(canary.cleanup_failed)
 
     def test_a_definite_refusal_is_not_reconciled(self):
         # 422 is an answer, not a lost one: nothing was created by this request,
@@ -1228,7 +1293,7 @@ class RunAttemptInBranchName(unittest.TestCase):
         canary = self.canary_in(api, run_id="123", attempt="2")
         canary.run()
         lookup = [c[1] for c in api.calls_matching("GET", "/pulls?")]
-        self.assertEqual(len(lookup), 1)
+        self.assertEqual(len(lookup), 2, "the reconcile, then the check before the delete")
         self.assertIn("head=o:canary/strict-probe-123-2&", lookup[0])
         self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
 
@@ -1297,6 +1362,8 @@ class OwnershipEvidence(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 1)
         self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertNotIn("found after its create response was lost", " | ".join(canary.cleanup),
+                         "the reconcile itself does not claim a ref at the base")
         self.assertTrue(canary.cleanup_failed)
         self.assertIn("left in place", canary.failure)
         self.assertTrue(canary.failure.startswith("POST git/refs: TimeoutError"), canary.failure)
@@ -1375,6 +1442,7 @@ class ReconcileUncertainty(unittest.TestCase):
         self.assertIn("malformed", canary.failure)
         self.assertTrue(canary.failure.startswith("POST pulls: TimeoutError"), canary.failure)
         self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [], "unresolved: the branch stays")
 
     def test_more_than_one_matching_pr_is_unresolved(self):
         api = FakeApi(lose_response={"pulls": "transport"})
@@ -1386,6 +1454,7 @@ class ReconcileUncertainty(unittest.TestCase):
         self.assertIn("2 open pull requests match this run's head", canary.failure)
         self.assertTrue(canary.failure.startswith("POST pulls: TimeoutError"), canary.failure)
         self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [], "unresolved: the branch stays")
 
     def test_a_pr_at_another_head_commit_is_not_taken_as_ours(self):
         api = FakeApi(lose_response={"pulls": "transport"})
@@ -1395,6 +1464,7 @@ class ReconcileUncertainty(unittest.TestCase):
         self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
         self.assertTrue(canary.cleanup_failed)
         self.assertIn("none is this run's", canary.failure)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [], "unresolved: the branch stays")
 
     def test_a_pr_create_answer_without_a_number_is_reconciled(self):
         api = FakeApi()
@@ -1402,9 +1472,113 @@ class ReconcileUncertainty(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 1)
         self.assertIn("carried no number", canary.failure)
-        self.assertEqual(len(api.calls_matching("GET", "/pulls?")), 1)
+        self.assertEqual(len(api.calls_matching("GET", "/pulls?")), 2, "the reconcile, then the check before the delete")
         self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
         self.assertEqual(len(api.calls_matching("POST", "/pulls")), 1, "never retried")
+
+
+class CleanupOwnership(unittest.TestCase):
+    """GPT review of #202 at b82dafe, F1-F3: every destructive cleanup step
+    goes through one ownership rule. The branch is deleted only when a fresh
+    read shows it at the head this run expects to own (the marker commit, then
+    the head update-branch was seen to move it to) and no open pull request
+    other than this run's own heads it (deleting a branch closes the pull
+    requests it heads). Anything else is left in place and reported as
+    unresolved; the original failure stays first and nothing is re-created."""
+
+    def test_someone_elses_pr_heading_the_branch_keeps_the_branch(self):
+        api = FakeApi()
+        api.foreign_prs = [{"number": 7, "state": "open", "title": "not the canary's",
+                            "head": {"ref": "canary/strict-probe-test-run", "sha": "9" * 40},
+                            "base": {"ref": "main"}}]
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1, "this run's own PR is closed")
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.foreign_prs[0]["state"], "open")
+        self.assertEqual(api.closed_by_delete, [])
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("#7", canary.failure)
+        self.assertIn("left in place", canary.failure)
+
+    def test_after_update_branch_the_branch_is_deleted_at_the_refreshed_head(self):
+        api = FakeApi()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        delete = next(i for i, c in enumerate(api.calls) if c[0] == "DELETE")
+        reads = [i for i, c in enumerate(api.calls[:delete]) if c[0] == "GET" and "/git/ref/heads/" in c[1]]
+        self.assertTrue(reads and reads[-1] > next(i for i, c in enumerate(api.calls) if c[0] == "PATCH"),
+                        "the ref is read again after the PR is closed, before the delete")
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/canary/strict-probe-test-run")[0][1],
+                         f"/repos/{REPO}/git/refs/heads/canary/strict-probe-test-run")
+
+    def test_a_branch_not_at_the_refreshed_head_is_not_deleted(self):
+        class Unmoved(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and "/git/ref/heads/" in path and self.pr_closed:
+                    return 200, {"ref": "refs/heads/x", "object": {"sha": HEAD1}}
+                return status, payload
+
+        api = Unmoved()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn(HEAD2[:7], canary.failure)
+
+    def test_a_branch_that_cannot_be_read_is_not_deleted(self):
+        class Unreadable(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and "/git/ref/heads/" in path and self.pr_closed:
+                    self.calls.append((method, path, body))
+                    return 502, {}
+                return super().call(method, path, body)
+
+        api = Unreadable()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("HTTP 502", canary.failure)
+
+    def test_a_listing_that_still_shows_this_runs_closed_pr_does_not_block_the_delete(self):
+        api = FakeApi()
+        api.stale_after_close = True
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_listing_that_cannot_be_read_before_the_delete_keeps_the_branch(self):
+        class ListingDown(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    return 502, {}
+                return super().call(method, path, body)
+
+        for api in (ListingDown(), FakeApi()):
+            if not isinstance(api, ListingDown):
+                api.pulls_listing_override = {"message": "not a list"}
+            with self.subTest(api=type(api).__name__):
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+                self.assertTrue(canary.cleanup_failed)
+                self.assertIn("could not be listed", canary.failure)
+
+    def test_a_lost_pr_listed_with_a_zero_or_negative_number_is_unresolved(self):
+        for number in (0, -5):
+            with self.subTest(number=number):
+                api = FakeApi(lose_response={"pulls": "transport"})
+                api.pr_number_override = number
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+                self.assertTrue(canary.cleanup_failed)
+                self.assertIn("unresolved", canary.failure)
+                self.assertTrue(canary.failure.startswith("POST pulls: TimeoutError"), canary.failure)
 
 
 class DisposableArtifacts(unittest.TestCase):

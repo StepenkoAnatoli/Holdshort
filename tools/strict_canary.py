@@ -47,18 +47,24 @@ the end, on every path:
    obstacle). That separates "staleness was refused" from "this token cannot
    merge anything", which is the failure mode that would make a refusal
    meaningless.
-6. Close the pull request and delete the branch. When a create's outcome is
-   unknown (a lost response, a 5xx, or a pull request answer with no usable
-   number), the object is looked up instead of created again: the branch by its
-   exact ref, deleted only while it points at this run's marker commit; the
-   pull request by head, closed only when exactly one is open with this run's
-   head ref, head commit, base and title. A not-found or empty answer counts as
-   absent only after re-reads until --timeout; even then absence is not proven
-   (GitHub's reads lag its writes), and the report says so. Anything else at
-   those names, a malformed answer, or more than one match is left in place
-   and reported as unresolved cleanup. Synthetic check runs cannot be deleted;
-   they stay on the throwaway commits, which no branch reaches once it is
-   deleted.
+6. Close this run's pull request, then delete the branch, under one ownership
+   rule: the branch is deleted only when a fresh read shows it at the head this
+   run expects to own (the marker commit, then the head update-branch was seen
+   to move it to) and no open pull request other than this run's own heads it,
+   since deleting a branch closes the pull requests it heads. When a create's
+   outcome is unknown (a lost response, a 5xx, or a pull request answer with no
+   usable number), the object is looked up instead of created again: the
+   branch is this run's only at its marker commit; the pull request only when
+   exactly one is open with this run's head ref, head commit, base, title and a
+   positive number. A not-found or empty answer counts as absent only after
+   re-reads until --timeout; even then absence is not proven (GitHub's reads
+   lag its writes). Whenever ownership is uncertain (another commit at the
+   name, a failed or malformed answer, more than one match, someone else's
+   pull request on the branch), everything is left in place and reported as
+   unresolved, for manual cleanup. A read followed by a delete is not atomic,
+   so a change to the ref between them cannot be excluded. Synthetic check runs
+   cannot be deleted; they stay on the throwaway commits, which no branch
+   reaches once it is deleted.
 
 The probe never merges on purpose: every path stops at the merge being
 *attempted*. A 2xx from that attempt is treated as a protection regression — the
@@ -189,6 +195,11 @@ def _check_runs(payload) -> list[dict]:
     if not isinstance(runs, list):
         return []
     return [run for run in runs if isinstance(run, dict)]
+
+
+def positive_int(value) -> bool:
+    """A usable pull request number: a positive int (not a bool)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def default_run_id(environ=os.environ) -> str:
@@ -347,7 +358,11 @@ class StrictCanary:
         self.pr: int | None = None
         self.pr_url: str | None = None
         self.head: str | None = None
-        self.branch_created = False
+        self.branch_created = False  # this run created the ref, once
+        # The head this run expects its branch to point at: the marker commit
+        # once the ref is created, then the head update-branch was seen to move
+        # it to. A delete needs a fresh read at exactly this head.
+        self.owned_head: str | None = None
         # Set when a create's outcome is unknown (its response was lost in
         # transit, or a 5xx came back): cleanup then looks the object up.
         self.branch_create_unknown: str | None = None  # the base it was created from
@@ -507,6 +522,7 @@ class StrictCanary:
             )
         self._require(200 <= status < 300, f"POST git/refs -> HTTP {status}: {payload}")
         self.branch_created = True
+        self.owned_head = self.head
         self._step("branch-created", self.branch)
 
     def _create_marker_commit(self, base: str) -> None:
@@ -712,7 +728,7 @@ class StrictCanary:
             )
         self._require(200 <= status < 300, f"POST pulls -> HTTP {status}: {payload}")
         number = _field(payload, "number")
-        if not (isinstance(number, int) and not isinstance(number, bool) and number > 0):
+        if not positive_int(number):
             # Created, but this run cannot name it: cleanup looks it up.
             self.pr_create_unknown = True
             raise ProbeError(f"POST pulls -> HTTP {status} but the pull request carried no number ({payload})")
@@ -787,6 +803,7 @@ class StrictCanary:
         )
         self._step("refreshed", f"head {self.head[:7]} -> {new_head[:7]}")
         self.head = new_head
+        self.owned_head = new_head
         return new_head
 
     def _confirm_read(self, read, present) -> tuple[int, object, int]:
@@ -830,6 +847,7 @@ class StrictCanary:
             seen = sha_of(status, ref)
             if status == 200 and seen == marker:
                 self.branch_created = True
+                self.owned_head = marker
                 self.cleanup.append(f"branch {self.branch} found after its create response was lost")
             elif status == 404:
                 self.cleanup.append(
@@ -867,9 +885,14 @@ class StrictCanary:
                 and _field(_field(pull, "head", {}) or {}, "sha") == self.head
                 and _field(_field(pull, "base", {}) or {}, "ref") == "main"
                 and _field(pull, "title") == pr_title(self.run_id)
-                and isinstance(_field(pull, "number"), int)
-                and not isinstance(_field(pull, "number"), bool)
             ]
+            invalid = [pull for pull in ours if not positive_int(_field(pull, "number"))]
+            if invalid:
+                self._unresolved(
+                    f"a pull request matching this run after a lost create carried no usable "
+                    f"number ({_field(invalid[0], 'number')!r}); nothing was closed"
+                )
+                return
             if len(ours) == 1:
                 self.pr = ours[0]["number"]
                 self.cleanup.append(f"PR #{self.pr} found after its create response was lost")
@@ -897,7 +920,7 @@ class StrictCanary:
             if not 200 <= status < 300:
                 self.cleanup_failed = True
                 self._fail(f"cleanup failed: closing PR #{self.pr} -> HTTP {status} {payload}")
-        if self.branch_created:
+        if self.branch_created and self._branch_still_ours():
             status, payload = self._quiet("DELETE", f"/repos/{self.repo}/git/refs/heads/{self.branch}")
             self.cleanup.append(f"delete branch {self.branch}: HTTP {status}")
             if not 200 <= status < 300:
@@ -906,6 +929,48 @@ class StrictCanary:
                     f"cleanup failed: deleting {self.branch} -> HTTP {status} {payload} — a stale "
                     "head with a green check must not be left behind"
                 )
+
+    def _branch_still_ours(self) -> bool:
+        """The one ownership rule every branch delete goes through. Having
+        created the ref once is not enough: a fresh read must show it at the
+        head this run expects to own, and no open pull request other than this
+        run's own may head it (deleting a branch closes the pull requests it
+        heads). Otherwise nothing is deleted and cleanup is reported as
+        unresolved, for manual cleanup. A read followed by a delete is not
+        atomic: a change to the ref between them cannot be excluded."""
+        status, ref, reads = self._confirm_read(
+            lambda: self._quiet("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}"),
+            lambda st, ref: st == 200,
+        )
+        seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
+        expected = self.owned_head
+        if status != 200 or not expected or seen != expected:
+            self._unresolved(
+                f"branch {self.branch} not deleted: it reads HTTP {status}"
+                f"{', at ' + str(seen)[:7] if seen else ''} ({reads} read(s)), not this run's head "
+                f"{str(expected)[:7] if expected else 'unknown'}; left in place for manual cleanup"
+            )
+            return False
+        owner = self.repo.split("/", 1)[0]
+        head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
+        status, pulls = self._quiet("GET", f"/repos/{self.repo}/pulls?head={head}&state=open&per_page=100")
+        if status != 200 or not isinstance(pulls, list) or not all(isinstance(pull, dict) for pull in pulls):
+            self._unresolved(
+                f"branch {self.branch} not deleted: the open pull requests heading it could not be "
+                f"listed (HTTP {status}); left in place for manual cleanup"
+            )
+            return False
+        others = [pull for pull in pulls
+                  if not (self.pr is not None and _field(pull, "number") == self.pr)]
+        if others or len(pulls) >= 100:
+            numbers = ", ".join(f"#{_field(pull, 'number')}" for pull in others[:5]) or "more than one page"
+            self._unresolved(
+                f"branch {self.branch} not deleted: open pull request(s) {numbers} head it and are "
+                "not this run's, and deleting the branch would close them; left in place for "
+                "manual cleanup"
+            )
+            return False
+        return True
 
     def _quiet(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         try:
