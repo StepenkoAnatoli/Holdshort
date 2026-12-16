@@ -4279,7 +4279,7 @@ def _audit_op(real, k: int):
     return op
 
 
-def _walk(path: str | None) -> tuple:
+def _walk(path: str | None, search: bool = False) -> tuple:
     """(names, directories, files, proved): a path walked by the kernel itself (GPT on 313010f, F2), one component at a
     time from this process's working directory or the root: each component opened with openat(the directory reached,
     component, O_PATH | O_NOFOLLOW), so the kernel's own search permission and type checks apply at each step; a
@@ -4296,7 +4296,8 @@ def _walk(path: str | None) -> tuple:
     os.stat of the exact string given succeeds with the identity the walk ended on; or, for an absence, the walk's last
     step and the raw lookup both fail with ENOENT, every earlier step opened. Anything else is unproved: ENOENT before
     the last component, ENOTDIR, EACCES, ELOOP past 40 links, ENAMETOOLONG of the whole string, a raw lookup that
-    disagrees, any error."""
+    disagrees, any error. With search (a working directory), the directory reached must also be searchable: openat of
+    "." in it, as resolving any name inside it needs (GPT on 56a5a29, F1)."""
     if path is None:
         return [], [], [], True
     p = os.fsdecode(path)
@@ -4370,6 +4371,8 @@ def _walk(path: str | None) -> tuple:
                 proved = False
                 break
             here = name
+        if proved and search and not absent:  # a working directory: it must be searchable itself
+            os.close(os.open(os.curdir, os.O_PATH | os.O_DIRECTORY, dir_fd=at))
     except OSError:
         proved = False
     finally:
@@ -5399,7 +5402,8 @@ def _launch_identity(executable, argv: list, cwd, env) -> dict:
         names.extend(walked[0])
         ids.extend(walked[1])
         files.extend(walked[2])
-    here = _walk(os.path.join(given_cwd if given_cwd is not None else os.getcwd(), ""))  # the working directory, as
+    here = _walk(os.path.join(given_cwd if given_cwd is not None else os.getcwd(), ""), search=True)  # the working
+    # directory, searchable (F1); an empty one given (cwd="") is invalid, an omitted one inherited (GPT on 56a5a29); as
     through(here, routes, route_ids, route_files)  # given (or this process's), walked to a directory, always: a
     if not here[3]:  # dependency of the launch whatever its operands' spelling (GPT on 313010f, F3)
         unproved.append("cwd")

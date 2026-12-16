@@ -6866,6 +6866,59 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r47_f1_a_working_directory_is_proved_only_where_it_can_be_entered(self):
+        """GPT on 56a5a29, F1: an O_PATH open of the working directory needs no search permission on it, so an
+        unsearchable directory walked as proved, while chdir and Popen(cwd=...) fail with EACCES. Now the working
+        directory's walk must also open "." inside it (resolving any name in it needs search permission): an
+        unsearchable one, given with all absolute operands, is unproved and the launch refused (run unprivileged).
+        An empty working directory given (cwd="") is invalid, unproved; an omitted one is the inherited one, walked
+        from this process's. Controls: a searchable working directory, and the omitted one."""
+        tool = load_tool()
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            os.chmod(td, 0o755)
+            k = dict(self.keeper(td, w, [PY, "-c", "pass"]), t=10, begins=9)
+            for name, mode in (("closed", 0o666), ("open", 0o755)):
+                os.mkdir(os.path.join(td, name))
+                os.chmod(os.path.join(td, name), mode)
+            argv = [PY, "-E", "-s", k["script"], *KEEPER_ARGS, "--", PY, "-c", "pass"]
+            probe = textwrap.dedent(f"""
+                import importlib.util, json, os
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                os.chdir({td!r})
+                if os.geteuid() == 0:  # the kernel's search permission binds only an unprivileged process
+                    os.setgid(65534)
+                    os.setuid(65534)
+                out = {{}}
+                for name, cwd in (("closed", {td!r} + "/closed"), ("open", {td!r} + "/open"), ("empty", ""),
+                                  ("omitted", None)):
+                    out[name] = fm._launch_identity({PY!r}, {argv!r}, cwd, None).get("unproved", [])
+                try:
+                    os.chdir({td!r} + "/closed")
+                    out["chdir"] = 0
+                except OSError as e:
+                    out["chdir"] = e.errno
+                print(json.dumps(out))
+                """)
+            got = json.loads(subprocess.run([sys.executable, "-I", "-c", probe], check=True, timeout=60,
+                                            capture_output=True, text=True).stdout)
+            import errno
+            self.assertEqual(got["chdir"], errno.EACCES)  # the kernel refuses to enter it
+            self.assertIn("cwd", got["closed"])  # GPT's: unsearchable, all operands absolute: unproved
+            self.assertIn("cwd", got["empty"])  # cwd="": invalid
+            self.assertNotIn("cwd", got["open"])  # control: searchable
+            self.assertNotIn("cwd", got["omitted"])  # control: the inherited one
+
+            def refused(unproved):
+                got_ = tool.audit_problems([dict(k, unproved=unproved), w["spawn"]], preds, td)[0]
+                return any("a program it relies on" in p for p in got_)
+            self.assertTrue(refused(got["closed"]))
+            self.assertTrue(refused(got["empty"]))
+            self.assertFalse(refused(got["open"]))
+
     def test_r47_f2_a_walk_is_proved_only_with_the_raw_lookup_on_the_exact_string(self):
         """GPT on 56a5a29, F2: a component-at-a-time walk has other limits than one lookup: an operand longer than
         PATH_MAX (made of valid components) fails the raw lookup with ENAMETOOLONG yet walked as proved; and a short
