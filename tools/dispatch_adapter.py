@@ -348,6 +348,21 @@ def _http_complete(payload: dict, model: str, key: str,
     return doc
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so main() died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv=None) -> int:
     """Standalone smoke: refuse-without-key / refuse-unapproved-endpoint / consent-only."""
     import argparse
@@ -361,9 +376,9 @@ def main(argv=None) -> int:
         try:
             load_api_key(env_path=REPO_ROOT / ".env")
         except DispatchRefused as e:
-            print(f"key: REFUSED - {e}")
+            _say(f"key: REFUSED - {e}")
             return 2
-        print("key: present (value not echoed)")
+        _say("key: present (value not echoed)")
         return 0
     if args.check == "endpoint":
         try:
@@ -371,12 +386,12 @@ def main(argv=None) -> int:
             build_dispatch_fn(endpoint=args.endpoint, api_key="check",
                               transport=lambda *_: (0, 0))
         except DispatchRefused as e:
-            print(f"endpoint: REFUSED - {e}")
+            _say(f"endpoint: REFUSED - {e}")
             return 2
-        print("endpoint: approved")
+        _say("endpoint: approved")
         return 0
     if args.check == "mapping":
-        print(f"profile→model mapping: {MODEL_FOR_PROFILE}")
+        _say(f"profile→model mapping: {MODEL_FOR_PROFILE}")
         return 0
     return 2
 
