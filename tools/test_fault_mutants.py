@@ -6866,6 +6866,54 @@ class Matcher(unittest.TestCase):
                 self.assertTrue(flagged(*keeper_reports(w, *ends, *tail)), tail)  # disagreeing, doubled, reordered
             self.assertFalse(flagged(*done))  # control: the coherent sequence, its child killed
 
+    def test_r47_f2_a_walk_is_proved_only_with_the_raw_lookup_on_the_exact_string(self):
+        """GPT on 56a5a29, F2: a component-at-a-time walk has other limits than one lookup: an operand longer than
+        PATH_MAX (made of valid components) fails the raw lookup with ENAMETOOLONG yet walked as proved; and a short
+        valid operand of 80 "." components walked unproved under RLIMIT_NOFILE=64 (every descriptor held: EMFILE).
+        Now proved is the conjunction of the walk and the raw lookup the child makes: os.stat of the exact string must
+        succeed with the identity the walk ended on (or both fail with ENOENT at the last component, for an absence),
+        and the walk holds only the directory reached and the step being opened. The overlong operands (long names
+        and "..", and repeated "/./"): unproved, as the raw lookup fails; the 80 "." components under a 64-descriptor
+        limit: proved, the identity the raw lookup's."""
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            (Path(td) / "tools").mkdir()
+            Path(td, "tools", "host_keeper.py").write_text("pass\n", encoding="utf-8")
+            long_name = "a" * 250
+            (Path(td) / long_name).mkdir()
+            cases = {"names": td + ("/" + long_name + "/..") * 17 + "/tools/host_keeper.py",
+                     "dots": td + "/." * 2250 + "/tools/host_keeper.py",
+                     "short": td + "/." * 80 + "/tools/host_keeper.py"}
+            probe = textwrap.dedent(f"""
+                import importlib.util, json, os, resource
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                out = {{}}
+                for name, path in {cases!r}.items():
+                    if name == "short":  # a 64-descriptor limit, as GPT ran it
+                        resource.setrlimit(resource.RLIMIT_NOFILE, (64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+                    try:
+                        st = os.stat(path)
+                        raw = [st.st_dev, st.st_ino]
+                    except OSError as e:
+                        raw = e.errno
+                    walked = fm._walk(path)
+                    out[name] = [raw, walked[-1], walked[2] if len(walked) == 4 else []]
+                print(json.dumps(out))
+                """)
+            got = json.loads(subprocess.run([sys.executable, "-I", "-c", probe], check=True, timeout=120,
+                                            capture_output=True, text=True).stdout)
+            import errno
+            self.assertGreater(len(cases["names"]), 4096)
+            self.assertEqual(got["names"][0], errno.ENAMETOOLONG)
+            self.assertFalse(got["names"][1])  # GPT's: valid components, an overlong whole: unproved
+            self.assertEqual(got["dots"][0], errno.ENAMETOOLONG)
+            self.assertFalse(got["dots"][1])  # repeated "/./": the same
+            raw_id, proved, files = got["short"]
+            self.assertTrue(proved)  # GPT's: 80 "." components under 64 descriptors: proved
+            self.assertIn(raw_id, files)  # its object, the raw lookup's
+
     def test_r46_f4_a_pathname_unix_socket_bind_is_a_name_change(self):
         """GPT on 313010f, F4: socket.bind was ignored unconditionally, though a pathname AF_UNIX bind creates a
         filesystem name; an absent lookup candidate turning into a socket is a change to that recorded absence. Now

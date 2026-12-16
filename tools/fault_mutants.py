@@ -4284,32 +4284,39 @@ def _walk(path: str | None) -> tuple:
     time from this process's working directory or the root: each component opened with openat(the directory reached,
     component, O_PATH | O_NOFOLLOW), so the kernel's own search permission and type checks apply at each step; a
     symbolic link is read and its target's components walked in its place (a ".." after a link applies to the
-    directory the link led to); "." and ".." are opened through the kernel too (openat(dirfd, "..") fails where the
-    directory reached cannot be searched); a component followed by anything, a trailing "/" included, must be a
-    directory. Every name walked is listed, each named in the directory reached so far (its real path), the last
-    included, whether or not it exists: a rename, a removal, a creation or a mode change of any of them, or of a
-    directory above one, can change what the path reaches. The identities (st_dev, st_ino) of each step, by fstat of
-    the descriptor the kernel opened: directories (the start directory included) apart from every other object (a
-    link, an earlier PATH candidate's file, the program or script reached: files); a file written is never compared
-    with the directories (a directory's identity equal to a file's is that number reused). Proved: every step opened;
-    a last component that does not exist (ENOENT) is a recorded absence, still proved; any other failure (ENOENT
-    before the last component, ENOTDIR, EACCES, ELOOP past 40 links, any error) is unproved, and the walk stops
-    there."""
+    directory the link led to); "." and ".." are opened through the kernel too; a component followed by anything, a
+    trailing "/" included, must be a directory. Only the directory reached is held open (and the step being opened):
+    each step's identity is recorded, then the previous descriptor closed (GPT on 56a5a29, F2). Every name walked is
+    listed, each named in the directory reached so far (its real path), the last included, whether or not it exists:
+    a rename, a removal, a creation or a mode change of any of them, or of a directory above one, can change what the
+    path reaches. The identities (st_dev, st_ino) of each step, by fstat of the descriptor the kernel opened:
+    directories (the start directory included) apart from every other object (a link, an earlier PATH candidate's
+    file, the program or script reached: files); a file written is never compared with the directories. Proved, the
+    conjunction of the walk and the raw lookup the child will make (GPT on 56a5a29, F2): every step opened, and
+    os.stat of the exact string given succeeds with the identity the walk ended on; or, for an absence, the walk's last
+    step and the raw lookup both fail with ENOENT, every earlier step opened. Anything else is unproved: ENOENT before
+    the last component, ENOTDIR, EACCES, ELOOP past 40 links, ENAMETOOLONG of the whole string, a raw lookup that
+    disagrees, any error."""
     if path is None:
         return [], [], [], True
     p = os.fsdecode(path)
-    names, dirs, files, proved, hops, held = [], [], [], True, 0, []
+    names, dirs, files, hops = [], [], [], 0
+    proved, absent, last, at = True, False, None, None
 
-    def keep(fd: int) -> tuple:
-        held.append(fd)
+    def ident(fd: int) -> tuple:
         st = os.fstat(fd)
-        return fd, [st.st_dev, st.st_ino], st.st_mode
+        return [st.st_dev, st.st_ino], st.st_mode
+
+    def move(fd: int) -> list:  # the directory reached is now fd: the previous one is closed
+        nonlocal at
+        if at is not None:
+            os.close(at)
+        at = fd
+        return ident(fd)[0]
     try:
-        if os.path.isabs(p):
-            here, (at, ident, _) = os.sep, keep(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))
-        else:
-            here, (at, ident, _) = os.getcwd(), keep(os.open(os.curdir, os.O_PATH | os.O_DIRECTORY))
-        dirs.append(ident)
+        here = os.sep if os.path.isabs(p) else os.getcwd()
+        last = move(os.open(os.sep if os.path.isabs(p) else os.curdir, os.O_PATH | os.O_DIRECTORY))
+        dirs.append(last)
         pending = p.split(os.sep)
         while pending:
             part = pending.pop(0)
@@ -4317,40 +4324,48 @@ def _walk(path: str | None) -> tuple:
                 continue
             if part in (".", ".."):
                 try:
-                    at, ident, _ = keep(os.open(part, os.O_PATH | os.O_DIRECTORY, dir_fd=at))
+                    last = move(os.open(part, os.O_PATH | os.O_DIRECTORY, dir_fd=at))
                 except OSError:
                     proved = False
                     break
                 if part == "..":
                     here = os.path.dirname(here)
-                    dirs.append(ident)
+                    dirs.append(last)
                 continue
             name = os.path.join(here, part)
             names.append(name)
             try:
-                fd, ident, mode = keep(os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=at))
+                fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=at)
             except FileNotFoundError:
-                proved = proved and not pending  # the last component absent: a recorded absence; before it: no proof
+                proved, absent = proved and not pending, not pending  # the last component absent: an absence
                 break
             except OSError:
                 proved = False
                 break
+            try:
+                step, mode = ident(fd)
+            except OSError:
+                os.close(fd)
+                raise
+            if stat.S_ISDIR(mode):
+                dirs.append(step)
+                last = move(fd)
+                here = name
+                continue
+            os.close(fd)
+            files.append(step)
             if stat.S_ISLNK(mode):
-                files.append(ident)
                 hops += 1
                 if hops > 40:
                     proved = False
                     break
                 target = os.readlink(part, dir_fd=at)
                 if os.path.isabs(target):
-                    here, (at, ident, _) = os.sep, keep(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))
+                    move(os.open(os.sep, os.O_PATH | os.O_DIRECTORY))
+                    here = os.sep
                 pending = target.split(os.sep) + pending
                 continue
-            if stat.S_ISDIR(mode):
-                dirs.append(ident)
-                here, at = name, fd
-                continue
-            files.append(ident)
+            last = step
             if pending:  # a component, or a trailing "/", follows a file: ENOTDIR
                 proved = False
                 break
@@ -4358,8 +4373,16 @@ def _walk(path: str | None) -> tuple:
     except OSError:
         proved = False
     finally:
-        for fd in held:
-            os.close(fd)
+        if at is not None:
+            os.close(at)
+    if proved:  # the raw lookup the child makes, on the exact string: parity by construction
+        try:
+            st = os.stat(p)
+            proved = not absent and [st.st_dev, st.st_ino] == last
+        except FileNotFoundError:
+            proved = absent
+        except (OSError, ValueError):
+            proved = False
     return names, dirs, files, proved
 
 
