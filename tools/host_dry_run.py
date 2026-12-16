@@ -84,17 +84,20 @@ def _env(tmp: Path) -> dict:
 
 
 def _git(cwd: Path, *args: str, env: dict) -> subprocess.CompletedProcess:
+    # `git worktree list` and `ls-files` write paths as raw bytes: they are kept as bytes, split on git's own
+    # terminator and read as Python reads a path (task_ids.git_lines), so a run under a non-ASCII or non-UTF-8
+    # directory never fails to decode and P3/P5 compare exact paths, whatever characters the directory holds.
     try:
-        return subprocess.run(["git", *args], cwd=cwd, env=env,
-                              capture_output=True, text=True, timeout=120)
+        return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120)
     except OSError as e:
         raise DryRunFailed(f"fail-closed: git unavailable ({e})") from e
 
 
-def _must(cwd: Path, *args: str, env: dict, what: str) -> str:
+def _must(cwd: Path, *args: str, env: dict, what: str) -> bytes:
     proc = _git(cwd, *args, env=env)
     if proc.returncode != 0:
-        raise DryRunFailed(f"{what} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        raise DryRunFailed(f"{what} failed (exit {proc.returncode}): "
+                           f"{proc.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
     return proc.stdout
 
 
@@ -130,7 +133,7 @@ def spawn_worker(main: Path, wt_root: Path, task_id: str, spec: dict, env: dict,
         raise
     except OSError as e:
         raise DryRunFailed(f"worker I/O failed for {task_id} ({e})") from e
-    if spec["file"] not in check.stdout.splitlines():
+    if spec["file"] not in ti.git_lines(check.stdout):
         raise DryRunFailed(f"acceptance: {spec['file']} missing in {task_id}'s worktree")
     return {"task_id": task_id, "branch": rec["branch"], "path": path}
 
@@ -187,7 +190,7 @@ def run(root: Path, env: dict) -> dict:
     # P3 — git agrees both worktrees are live at once.
     listed = _must(main, "worktree", "list", "--porcelain", env=env, what="worktree list")
     listed_paths = {os.path.normcase(os.path.normpath(line[9:]))
-                    for line in listed.splitlines() if line.startswith("worktree ")}
+                    for line in ti.git_lines(listed) if line.startswith("worktree ")}
     for s in spawned:
         if os.path.normcase(os.path.normpath(s["path"])) not in listed_paths:
             raise DryRunFailed(f"P3 failed: {s['path']} absent from git worktree list")
@@ -227,7 +230,7 @@ def run(root: Path, env: dict) -> dict:
     # P5 — cleanup complete, ledger complete.
     listed_after = _must(main, "worktree", "list", "--porcelain", env=env, what="worktree list")
     remaining_paths = {os.path.normcase(os.path.normpath(line[9:]))
-                       for line in listed_after.splitlines() if line.startswith("worktree ")}
+                       for line in ti.git_lines(listed_after) if line.startswith("worktree ")}
     for s in spawned:
         if os.path.normcase(os.path.normpath(s["path"])) in remaining_paths:
             raise DryRunFailed(f"P5 failed: {s['path']} survives cleanup")
@@ -239,6 +242,21 @@ def run(root: Path, env: dict) -> dict:
             "proofs": ["P1 distinct ids/branches/paths", "P2 checkout isolation",
                        "P3 simultaneous worktrees listed", "P4 both payloads merged exact",
                        "P5 cleanup done, 2 accepted outcomes"]}
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -253,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         except DryRunFailed as e:
             print(f"host_dry_run: FAILED — {e}", file=sys.stderr)
             return 1
-        print(f"host_dry_run: PROVED at {root}: " + "; ".join(report["proofs"]))
+        _say(f"host_dry_run: PROVED at {root}: " + "; ".join(report["proofs"]))
         return 0
     with tempfile.TemporaryDirectory(prefix="host-dry-run-") as td:
         root = Path(td)
@@ -262,8 +280,8 @@ def main(argv: list[str] | None = None) -> int:
         except DryRunFailed as e:
             print(f"host_dry_run: FAILED — {e}", file=sys.stderr)
             return 1
-    print("host_dry_run: PROVED — " + "; ".join(report["proofs"]))
-    print(f"host_dry_run: task ids {report['task_ids'][0]}, {report['task_ids'][1]}")
+    _say("host_dry_run: PROVED — " + "; ".join(report["proofs"]))
+    _say(f"host_dry_run: task ids {report['task_ids'][0]}, {report['task_ids'][1]}")
     return 0
 
 

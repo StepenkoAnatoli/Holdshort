@@ -169,6 +169,26 @@ jobs:
       - name: A git-using test on its own
         run: python tools/test_task_ids.py
 
+  # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
+  # shows: there "x.CSV" and its CSV "x.csv" are one directory entry, and pilot_close must refuse the pair before
+  # either write (tools/test_pilot_close.py). HOLDSHORT_REQUIRE_CASEFOLD makes the test fail, not skip, if this
+  # runner's temporary directory does not fold case. Not a required context.
+  case-insensitive-fs:
+    name: case-insensitive-fs (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: pilot_close refuses a sheet and CSV that one directory entry holds
+        env:
+          HOLDSHORT_REQUIRE_CASEFOLD: "1"
+        run: python tools/test_pilot_close.py -v PilotCloseSheetMode.test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet
+
   # host_watchdog containment on each platform it claims (tools/test_watchdog_containment.py): a timeout leaves no
   # descendant running, the watchdog returns, its memory stays bounded, and the reason states the cleanup it verified.
   # tools/test_watchdog_crash.py adds the supervisor's own death (ADR-0005): nothing left running, the task stopped.

@@ -2,14 +2,20 @@
 """Tests for tools/pilot_close.py — synthetic ledgers, no network."""
 from __future__ import annotations
 
+import contextlib
+import copy
+import errno
 import importlib.util
 import json
 import io
+import os
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("pc", TOOLS / "pilot_close.py")
@@ -21,6 +27,69 @@ pr = importlib.util.module_from_spec(spec2)
 spec2.loader.exec_module(pr)
 
 PRICES = json.loads((TOOLS / "prices-2.json").read_text(encoding="utf-8"))
+
+
+@contextlib.contextmanager
+def disk_full_on_write(nth: int = 1, keep: int = 64):
+    """Files open as usual, but the nth text-mode file opened for writing puts down only its first `keep` characters,
+    flushes them and raises ENOSPC: an offline stand-in for a disk that fills part-way through a write."""
+    real_open = io.open
+    opened = [0]
+
+    class Failing:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, text):
+            self._fh.write(text[:keep])
+            self._fh.flush()
+            raise OSError(errno.ENOSPC, "No space left on device (injected)")
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if any(m in mode for m in "wax") and "b" not in mode:
+            opened[0] += 1
+            if opened[0] == nth:
+                return Failing(fh)
+        return fh
+
+    with mock.patch("builtins.open", failing_open), mock.patch("io.open", failing_open):
+        yield
+
+
+def _can_symlink() -> bool:
+    """Whether this host makes a file symlink: Windows needs a privilege (or Developer Mode) for one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+        return os.path.islink(os.path.join(d, "link"))
+
+
+NEEDS_SYMLINKS = unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege "
+                                                     "or Developer Mode)")
+
+
+def csv_of(sheet_doc: dict) -> bytes:
+    """The CSV a committed sheet derives, as pilot_close writes it."""
+    import csv
+    import gen_live_fill_sheet as gf
+    out = io.StringIO(newline="")
+    w = csv.DictWriter(out, fieldnames=gf.CSV_FIELDS)
+    w.writeheader()
+    w.writerows(gf.csv_rows(sheet_doc))
+    return out.getvalue().encode("utf-8")
 
 
 def e(tid, pid, dec, in_t, out_t, cost):
@@ -84,6 +153,240 @@ class PilotCloseSheetMode(unittest.TestCase):
         mapping.write_text("{}",encoding="utf-8")
         rc=pc.main(["--ledger",str(root/"led.jsonl"),"--with-sheet","--sheet",str(root/"unplaced.json"),"--assignments",str(mapping)])
         self.assertEqual(rc,1)
+
+    # GPT review of #203, same sink class as live_fill_tally: the sheet and its CSV were written to strict UTF-8. A task
+    # id the dispatcher took from an ASCII locale's argv is a surrogate escape (\\udcXX in the ledger), the import
+    # carried it into the sheet, and write_text raised after it had truncated the sheet. The str holds the escape
+    # directly, so this fails in any locale.
+    def test_with_sheet_keeps_a_surrogate_escaped_task_id(self):
+        task = "t\udce9che-1"
+        sheet = Path(self.td.name) / "surrogate.json"
+        entries = [e(task, "cloud-C", "dispatched", 10_000, 1_000, 0.0015)]
+        summary = pc.build_sheet_section(entries, {task: {"arm": "B", "cell": "T-01"}}, sheet)
+        self.assertEqual(summary["ledger_lines_placed"], 1, summary)
+        raw = sheet.read_bytes()
+        cells = json.loads(raw.decode("utf-8"))["cells"]
+        self.assertEqual([o["task_id"] for o in cells["B|T-01"]["observations"] if o.get("task_id")], [task])
+        self.assertIn(b'"task_id": "t\\udce9che-1"', raw)
+        self.assertIn("\u00a7".encode("utf-8"), raw)
+        self.assertIn("t\\udce9che-1", sheet.with_suffix(".csv").read_bytes().decode("utf-8"))
+
+    # The --markdown report on stdout: on an ASCII console (LC_ALL=C with PYTHONUTF8=0) its section sign and em dash
+    # raised UnicodeEncodeError, and on a strict UTF-8 console so did a surrogate-escaped task id in the table
+    def test_markdown_with_sheet_prints_on_ascii_and_utf8_consoles(self):
+        task = "t\udce9che-1"
+        root = Path(self.td.name)
+        ledger, mapping = root / "surrogate.jsonl", root / "map.json"
+        ledger.write_text(json.dumps(e(task, "cloud-C", "dispatched", 10_000, 1_000, 0.0015)) + "\n", encoding="utf-8")
+        mapping.write_text(json.dumps({task: {"arm": "B", "cell": "T-01"}}), encoding="utf-8")
+        for encoding in ("ascii", "utf-8"):
+            with self.subTest(console=encoding):
+                buf = io.BytesIO()
+                console = io.TextIOWrapper(buf, encoding=encoding, errors="strict", newline="\n")
+                with redirect_stdout(console), redirect_stderr(io.StringIO()):
+                    rc = pc.main(["--ledger", str(ledger), "--markdown", "--with-sheet", "--sheet",
+                                  str(root / f"md-{encoding}.json"), "--assignments", str(mapping)])
+                    console.flush()
+                out = buf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertIn(b"| t\\udce9che-1 | 1 |", out)
+                heading = "**Live-fill sheet (\u00a78)** \u2014 0/20 cells filled, 1/80 observations recorded"
+                self.assertIn(heading.encode(encoding, "backslashreplace"), out)
+
+    # GPT review of #203, round 2: the sheet and its CSV were rewritten in place, so a write that failed part-way (a
+    # full disk) left a truncated, half-written file where the evidence had been. Each now goes beside its file and
+    # replaces it only once complete. A new file gets the default mode, as open() gives it.
+    def test_with_sheet_failing_mid_write_leaves_sheet_and_csv_as_they_were(self):
+        root = Path(self.td.name)
+        sheet, csv_file = root / "atomic.json", root / "atomic.csv"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, sheet)
+        if os.name == "posix":
+            umask = os.umask(0)
+            os.umask(umask)
+            for made in (sheet, csv_file):
+                self.assertEqual(stat.S_IMODE(os.stat(made).st_mode), 0o666 & ~umask, made)
+        old_sheet, old_csv = sheet.read_bytes(), csv_file.read_bytes()
+        listing = sorted(p.name for p in root.iterdir())
+        with self.subTest(failing="the sheet's write"):
+            with disk_full_on_write(1), self.assertRaises(OSError):
+                pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual((sheet.read_bytes(), csv_file.read_bytes()), (old_sheet, old_csv))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+        with self.subTest(failing="the CSV's write"):
+            with disk_full_on_write(2), self.assertRaises(OSError):
+                pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(csv_file.read_bytes(), old_csv)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+            replaced = json.loads(sheet.read_text(encoding="utf-8"))      # the sheet's own write completed: whole
+            self.assertEqual(len([o for o in replaced["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
+        # GPT review of #203, round 3: a retry on the same ledger fills nothing new (every line is in the committed
+        # sheet), and the CSV was written only with new lines, so the stale CSV stayed. It is now rebuilt from the
+        # committed sheet whenever it is missing or differs from it.
+        with self.subTest(retry="the same ledger, after the CSV's write failed"):
+            summary = pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(summary["ledger_lines_placed"], 0)
+            self.assertEqual(csv_file.read_bytes(), csv_of(json.loads(sheet.read_text(encoding="utf-8"))))
+        with self.subTest(retry="the same ledger, with the CSV gone"):
+            csv_file.unlink()
+            pc.build_sheet_section(entries, assign, sheet)
+            self.assertEqual(csv_file.read_bytes(), csv_of(json.loads(sheet.read_text(encoding="utf-8"))))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), listing)
+
+    # GPT review of #203, round 3: a symlinked sheet was read through the link but replaced at the link itself, so the
+    # real sheet kept the old evidence while the close reported success. The replace now goes to the file the link
+    # resolves to, as the in-place write it replaced did.
+    @NEEDS_SYMLINKS
+    def test_with_sheet_through_a_symlinked_sheet_updates_the_real_sheet(self):
+        root = Path(self.td.name)
+        (root / "real").mkdir()
+        target, alias = root / "real" / "sheet.json", root / "alias.json"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, target)
+        alias.symlink_to(target)
+        summary = pc.build_sheet_section(entries, assign, alias)
+        self.assertEqual(summary["ledger_lines_placed"], 1)
+        self.assertTrue(alias.is_symlink(), "the alias must still be a link")
+        self.assertEqual(alias.read_bytes(), target.read_bytes())
+        committed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(len([o for o in committed["cells"]["B|T-01"]["observations"] if o.get("task_id")]), 2)
+        self.assertEqual(sorted(p.name for p in (root / "real").iterdir()), ["sheet.csv", "sheet.json"])
+
+    def _assert_refused_unchanged(self, sheet, entries, assign, refusal="are one file"):
+        """The close raises before either write: every name in the sheet's folder keeps its bytes (or stays absent),
+        a link stays the same link, and no temporary file is left."""
+        def state():
+            return {p.name: ("link", os.readlink(p)) if p.is_symlink() else ("file", p.read_bytes())
+                    for p in sheet.parent.iterdir()}
+        before = state()
+        with self.assertRaisesRegex(OSError, refusal):
+            pc.build_sheet_section(entries, assign, sheet)
+        self.assertEqual(state(), before)
+
+    # GPT review of #203, round 4 (F1): the CSV is written to the sheet's name with .csv, after the sheet. Where both
+    # names reach one file, the CSV's replace put the CSV rendering over the committed sheet and the close reported
+    # success; the next close could not parse the sheet. Each case is now refused before either write.
+    @NEEDS_SYMLINKS
+    def test_with_sheet_refuses_a_csv_linked_to_the_sheet(self):
+        root = Path(self.td.name)
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        # The same ledger fills nothing new: the repair path rebuilt the CSV through the link (GPT's case). A new
+        # line: the sheet's replace completed, then the CSV's went over it.
+        for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
+            with self.subTest(close=close):
+                sheet = root / f"linked-{len(lines)}.json"
+                pc.build_sheet_section(entries[:1], assign, sheet)
+                sheet.with_suffix(".csv").unlink()
+                sheet.with_suffix(".csv").symlink_to(sheet.name)
+                self._assert_refused_unchanged(sheet, lines, assign)
+        # The link dangles (no sheet yet): only realpath sees that both names reach one path, as neither exists. The
+        # generated skeleton was written there, then its CSV over it.
+        with self.subTest(close="a new sheet"):
+            (root / "fresh.csv").symlink_to("fresh.json")
+            self._assert_refused_unchanged(root / "fresh.json", entries, assign)
+        # A dangling link to the sheet's name in another case (GPT on d2ea8e0): on a case-insensitive filesystem
+        # (macOS by default) "FOLD.JSON" is the sheet "fold.json", so the CSV's write would land on the sheet.
+        with self.subTest(close="a new sheet, linked in another case"):
+            (root / "fold.csv").symlink_to("FOLD.JSON")
+            self._assert_refused_unchanged(root / "fold.json", entries, assign)
+
+    # The same without a symlink. A sheet named *.csv is its own CSV name (with_suffix). A hard link was already refused
+    # by replace_atomically's link-count rule at 17b4a0e; it now meets os.path.samefile first.
+    def test_with_sheet_refuses_a_csv_that_is_the_sheet(self):
+        import gen_live_fill_sheet as gf
+        root = Path(self.td.name)
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        with self.subTest(sheet="named .csv, new"):
+            self._assert_refused_unchanged(root / "new.csv", entries, assign)
+        with self.subTest(sheet="named .csv, committed, no new line"):
+            (root / "committed.csv").write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+            self._assert_refused_unchanged(root / "committed.csv", [], assign)
+        # GPT on d2ea8e0: a sheet named *.CSV and its CSV *.csv are one directory entry on a case-insensitive
+        # filesystem (macOS by default, Windows), where neither realpath nor samefile can tell before either exists.
+        # Names that fold together under Unicode case folding are refused on every filesystem: "\u017f" (long s)
+        # folds to "s". A name the filesystem encoding cannot hold (an ASCII locale) is not tried.
+        for name in ("upper.CSV", "mixed.Csv", "long-s.c\u017fv"):
+            try:
+                os.fsencode(name)
+            except UnicodeEncodeError:
+                continue
+            with self.subTest(sheet=f"named {name}, new"):
+                self._assert_refused_unchanged(root / name, entries, assign)
+            with self.subTest(sheet=f"named {name}, committed, no new line"):
+                committed = root / f"committed-{name}"
+                committed.write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+                self._assert_refused_unchanged(committed, [], assign)
+        for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
+            with self.subTest(sheet="hard-linked", close=close):
+                sheet = root / f"hard-{len(lines)}.json"
+                pc.build_sheet_section(entries[:1], assign, sheet)
+                sheet.with_suffix(".csv").unlink()
+                os.link(sheet, sheet.with_suffix(".csv"))
+                self._assert_refused_unchanged(sheet, lines, assign, refusal="are one file|hard links")
+
+    # The same on a filesystem that really folds case (GPT on d2ea8e0, and the owner: a real case-insensitive
+    # filesystem, not only folded names). Where the temporary directory folds case (macOS's APFS by default), "fold.CSV"
+    # and its CSV "fold.csv" are one directory entry: the fixture first shows that, then that the close refuses before
+    # either write, a new sheet and a committed one. Elsewhere it skips, or fails when HOLDSHORT_REQUIRE_CASEFOLD=1, as
+    # the case-insensitive-fs CI job (macOS) sets it.
+    def test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet(self):
+        import gen_live_fill_sheet as gf
+        root = Path(self.td.name)
+        probe = root / "probe.CSV"
+        probe.write_bytes(b"probe")
+        folds = (root / "probe.csv").is_file() and os.path.samefile(probe, root / "probe.csv")
+        probe.unlink()
+        if not folds:
+            if os.environ.get("HOLDSHORT_REQUIRE_CASEFOLD") == "1":
+                self.fail(f"HOLDSHORT_REQUIRE_CASEFOLD=1, but {root} does not fold case")
+            self.skipTest(f"{root} does not fold case; the case-insensitive-fs CI job (macOS) runs this")
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        with self.subTest(sheet="new"):
+            self._assert_refused_unchanged(root / "fold.CSV", entries, assign)
+            self.assertFalse((root / "fold.csv").exists())  # nothing written under either spelling
+        with self.subTest(sheet="committed, no new line"):
+            sheet = root / "kept.CSV"
+            sheet.write_text(json.dumps(gf.build_sheet()), encoding="utf-8")
+            self.assertEqual((root / "kept.csv").read_bytes(), sheet.read_bytes())  # one entry under both names
+            self._assert_refused_unchanged(sheet, [], assign)
+            json.loads(sheet.read_text(encoding="utf-8"))  # still the sheet, not its CSV rendering
+
+    # GPT review of #203, round 4 (F2): csv_rows renders slot, repeat and every EMPTY_OBS key of each observation, but
+    # the tally took an empty observation without task_id, slot, repeat, ledger_line_no, gate_runner_route,
+    # rejected_by, accounting_intact or drift_flag, and a recorded one without slot, gate_runner_route, rejected_by or
+    # drift_flag (its fingerprint does not cover them). Rendering the CSV then raised KeyError: on a close that filled
+    # nothing (the CSV repair), or after the sheet's replace had completed (a close that filled a line). The tally now
+    # refuses an observation without one of them, so the close writes neither file and reports the violation.
+    def test_with_sheet_refuses_an_observation_missing_a_rendered_field(self):
+        import gen_live_fill_sheet as gf
+        import live_fill_tally as lft
+        root = Path(self.td.name)
+        sheet, csv_file = root / "fields.json", root / "fields.csv"
+        assign = {"L-001": {"arm": "B", "cell": "T-01"}}
+        entries = entries_completed_one_task()
+        pc.build_sheet_section(entries[:1], assign, sheet)          # B|T-01's first slot recorded, every other empty
+        committed = json.loads(sheet.read_text(encoding="utf-8"))
+        self.assertFalse(lft.empty_observation(committed["cells"]["B|T-01"]["observations"][0]))
+        for field in ("slot", "repeat", *gf.EMPTY_OBS):                # the keys csv_rows reads of an observation
+            for kind, cell in (("empty", "A|T-01"), ("recorded", "B|T-01")):
+                for close, lines in (("no new line", entries[:1]), ("a new line", entries)):
+                    with self.subTest(field=field, observation=kind, close=close):
+                        doc = copy.deepcopy(committed)
+                        del doc["cells"][cell]["observations"][0][field]
+                        text = json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+                        sheet.write_text(text, encoding="utf-8")
+                        csv_file.unlink(missing_ok=True)
+                        summary = pc.build_sheet_section(lines, assign, sheet)
+                        self.assertFalse(summary["integrity_ok"])
+                        self.assertIn(f"{cell}: observation lacks {field}, which its CSV row needs", summary["problems"])
+                        self.assertEqual(summary["ledger_lines_placed"], 0)
+                        self.assertEqual(sheet.read_text(encoding="utf-8"), text)
+                        self.assertFalse(csv_file.exists())
 
     def setUp(self):
         import tempfile
