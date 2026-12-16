@@ -4012,7 +4012,12 @@ class CredentialHygiene(unittest.TestCase):
         GPT review of 4c257ce, R42-F1: git honours the extension only where the same file sets
         core.repositoryformatversion other than -1 (read_repository_format() clears the format otherwise). With the
         extension true and the version not set, or -1, git leaves config.worktree unread and the check passes; with
-        version 1, the control, git reads it and the check fails closed."""
+        version 1, the control, git reads it and the check fails closed.
+        Break test of 4ef0c36, H3: in the controls the check's own git reads config.worktree first and dies on the
+        include, and the check fails closed before it asks worktree_config_read() (asked 0 times), so a
+        worktree_config_read() that always answered False passed them. Each case now asks it directly, as the check
+        asks it (the common config file as git names it, in the case's environment), and its answer must be git's:
+        unread where git runs, read where git dies on the include."""
         real = cch.subprocess
         include = "~holdshort-no-such-user-c69/inc.cfg"
 
@@ -4079,6 +4084,15 @@ class CredentialHygiene(unittest.TestCase):
                 asked = Asked()
                 with mock.patch.object(cch, "subprocess", asked):
                     done, said = self._run_committed(tmp, env, checkout, tree)
+                with mock.patch.dict(os.environ, env):
+                    for name in set(os.environ) - set(env):
+                        del os.environ[name]
+                    if not read:
+                        self.assertEqual(cch.repository_config_files(checkout, cch.git_env())[0], ".git/config",
+                                         "precondition: the common config file as git names it")
+                    answered = cch.worktree_config_read(".git/config", checkout)
+                self.assertIs(answered, read, f"worktree_config_read() answers as git reads config.worktree (git "
+                                              f"exit {git.returncode}: {git.stderr!r})")
                 if not read:
                     self.assertEqual(git.returncode, 0, f"precondition: git leaves config.worktree unread "
                                                         f"({git.stderr!r})")
