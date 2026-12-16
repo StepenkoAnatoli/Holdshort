@@ -252,7 +252,17 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     its `fatal: bad config line`, and an error line longer than the start the cut keeps pushed the fatal line into the
     cut (break test of 4ef0c36, H5). Its lines are split where git ends them, at LF: str.splitlines() also ended one
     at U+2028, U+2029 or U+0085, which git writes as they are, so an include path holding one and then `fatal: `
-    gave a fragment ranked as git's fatal line, and git's own fell in the cut (break test of c89759a, H5).
+    gave a fragment ranked as git's fatal line, and git's own fell in the cut (break test of c89759a, H5). git also
+    writes an LF its message's data holds (usage.c vreportf() keeps LF and TAB; a `\\n` in a quoted config value is
+    one), so a line of the data could still begin `fatal: `, be ranked first and push git's own fatal line into the
+    cut (break test of 46390f2, H1). git dies with one fatal line, in the last message it writes: where more than one
+    line begins `fatal:`, git's own is the last of them where data in an earlier message began the others, and the
+    first where data in the message it died with did. The words then begin with those two, each cut so that both fit
+    in the start the cut keeps, and say so. Where data on both sides of it began one, git's own may still fall in the
+    cut: git gives no other account of where its messages end that reaches this (trace2 reads its settings from the
+    global config before it writes an event, and git can die on that config first). git runs with nothing traced, as
+    the credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a
+    trace line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message.
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -270,8 +280,9 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         if why is not None:
             why.append(reason)
 
-    env = {name: value for name, value in check_env().items() if name.upper() != "LANGUAGE"}
-    env["LC_ALL"] = "C"
+    env = {name: value for name, value in check_env().items()
+           if name.upper() != "LANGUAGE" and not name.upper().startswith("GIT_TRACE")}
+    env.update(LC_ALL="C", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
     try:
         done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
                               capture_output=True, env=env, timeout=60)
@@ -286,11 +297,22 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         wrote = done.stderr.decode("utf-8", "replace").split("\n")      # git ends its lines at LF alone
         lines = [line.strip() for line in wrote if line.strip()]
         rank = [0 if line.startswith("fatal:") else 1 if line.startswith("error:") else 2 for line in lines]
-        said = "; ".join(line for _, line in sorted(zip(rank, lines), key=lambda ranked: ranked[0]))
+        order = sorted(range(len(lines)), key=lambda n: rank[n])
+        keep = GIT_SAID_MAX - len(GIT_SAID_CUT)
+        told = f"git exited {done.returncode}"
+        fatal = [n for n in order if rank[n] == 0]
+        if len(fatal) > 1:      # git dies with one: data in its messages began the rest
+            half = (keep * 3 // 4 - len("; ")) // 2        # both whole in the start the cut keeps
+            for n in (fatal[-1], fatal[0]):
+                if len(lines[n]) > half:
+                    lines[n] = lines[n][:half - len(GIT_SAID_CUT)] + GIT_SAID_CUT
+            order = [fatal[-1], fatal[0]] + [n for n in order if n not in (fatal[-1], fatal[0])]
+            told += (f" and wrote {len(fatal)} lines that begin `fatal:`, where it dies with one; data in its "
+                     f"messages began the others, so the last and the first of them come first")
+        said = "; ".join(lines[n] for n in order)
         if len(said) > GIT_SAID_MAX:
-            keep = GIT_SAID_MAX - len(GIT_SAID_CUT)
             said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]
-        return failed(f"git exited {done.returncode}" + (f": {said}" if said else ""))
+        return failed(told + (f": {said}" if said else ""))
     if not out:
         return failed("git printed no path")
     if not GIT_NAMES_ARE_UTF8:

@@ -824,13 +824,96 @@ class LocalState(unittest.TestCase):
                         rest = [line for line in lines if not line.startswith(("fatal:", "error:"))]
                         self.assertTrue(said.endswith(rest[-1]), said[-200:])     # git's last other line
 
+    def test_git_s_own_fatal_line_is_kept_where_the_data_in_its_messages_begins_another(self):
+        """Break test of 46390f2, H1: git writes an LF that its message's data holds as it is (a `\\n` in a quoted
+        config value), so a line of the data could begin `fatal: `, was ranked first, and git's own fatal line fell
+        in the cut. git dies with one fatal line, in the last message it writes: where more than one line begins
+        `fatal:`, the words begin with the last of them, git's own where data in an earlier message began the
+        others, and the first, git's own where data in the message git died with did; and they say so. Where data on
+        both sides of it began one, they still say so. git answers at the gate's subprocess.run; then real git
+        answers, from the data in a repository's config. Control: the same data with `_` for the LF, one fatal line,
+        ranked first as before. Traced, git gives the same words."""
+        start = (gate.GIT_SAID_MAX - len(gate.GIT_SAID_CUT)) * 3 // 4       # what the cut keeps of their start
+
+        def told(n: int) -> str:
+            return "git exited 128" + (f" and wrote {n} lines that begin `fatal:`, where it dies with one; data in "
+                                       f"its messages began the others, so the last and the first of them come "
+                                       f"first" if n > 1 else "")
+
+        def checked(why: list[str], n: int, holds: str | None, begins: bool = False) -> None:
+            self.assertEqual(len(why), 1, why)
+            exited, said = why[0].split(": ", 1)
+            self.assertEqual(exited, told(n))
+            self.assertLessEqual(len(said), gate.GIT_SAID_MAX, said)
+            if holds is not None:
+                self.assertIn(holds, said[:start], said[:start])
+            if begins:
+                self.assertTrue(said.startswith(holds), said[:200])
+
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            fatal = "fatal: the cause git gave"
+            for case, stderr, n, holds in (
+                    # (case, git's stderr, its lines that begin `fatal:`, git's own, which the start keeps)
+                    ("data in an earlier message",
+                     f"error: could not expand include path '~u/{'a' * 300}\nfatal: {'z' * 800}'\n{fatal}\n", 2,
+                     fatal),
+                    ("data in the message git died with",
+                     f"error: what git refused {'e' * 800}\n{fatal} '/x\nfatal: {'z' * 800}'\n", 2, f"{fatal} '/x"),
+                    ("data on both sides of git's own",
+                     f"error: '{'a' * 300}\nfatal: {'y' * 800}'\n{fatal} '/x\nfatal: {'z' * 800}'\n", 3, None),
+                    ("control: the data with _ for the LF",
+                     f"error: could not expand include path '~u/{'a' * 300}_fatal: {'z' * 800}'\n{fatal}\n", 1,
+                     fatal)):
+                with self.subTest(case=case):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, 128, b"", stderr.encode())
+                        return real_run(cmd, **kwargs)
+
+                    why: list[str] = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                    checked(why, n, holds, begins=n == 1 or case == "data in an earlier message")
+
+        for case, config, n, holds in (
+                ("real git: a value git dies on, its data holding an LF",
+                 '[core]\n\tabbrev = "x\\nfatal: zzz"\n', 2, "fatal: bad numeric config value 'x"),
+                ("real git, control: the same value with _ for the LF",
+                 '[core]\n\tabbrev = "x_fatal: zzz"\n', 1, "fatal: bad numeric config value 'x_fatal: zzz'"),
+                ("real git: an include path git cannot expand, holding an LF",
+                 f'[include]\n\tpath = "~holdshort-no-such-user-h1/{"a" * 300}\\nfatal: {"z" * 800}"\n', 2,
+                 "fatal: bad config line"),
+                ("real git, control: the same path with _ for the LF",
+                 f'[include]\n\tpath = "~holdshort-no-such-user-h1/{"a" * 300}_fatal: {"z" * 800}"\n', 1,
+                 "fatal: bad config line")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                if "include" in config and sys.platform == "win32":
+                    self.skipTest("Git for Windows does not expand ~user/ (no getpwnam())")
+                own = Path(td).resolve() / "checkout"
+                _git("init", "-q", str(own), cwd=Path(td))
+                with open(own / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write(config)
+                why = []
+                self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                checked(why, n, holds, begins=n == 1)
+                if n > 1:
+                    traced = []
+                    with mock.patch.dict(os.environ, {"GIT_TRACE": "1", "GIT_TRACE2": "1",
+                                                      "GIT_TRACE2_EVENT": str(Path(td) / "events")}):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=traced))
+                    self.assertEqual(traced, why, "traced, git gives the same words")
+
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
         """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
         and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po). No line was then told
         for the cause, and with enough lines around it the cause fell in the cut. git now runs with LC_ALL=C and no
         LANGUAGE, as the credential check asks git for its words, and with the rest of check_env() as before. The
         gate's subprocess.run records the environment git is given (this machine may hold no translation of git's
-        to show the words themselves); git runs and answers."""
+        to show the words themselves); git runs and answers. Break test of 46390f2, H1: and untraced, every
+        GIT_TRACE* variable dropped and trace2's three targets off, as for the credential check's words."""
         with tempfile.TemporaryDirectory() as td:
             own = Path(td).resolve() / "checkout"
             _git("init", "-q", str(own), cwd=Path(td))
@@ -843,12 +926,13 @@ class LocalState(unittest.TestCase):
                 return real_run(cmd, **kwargs)
 
             caller = {"LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "LC_MESSAGES": "de_DE.UTF-8",
-                      "LANGUAGE": "de:en"}
+                      "LANGUAGE": "de:en", "GIT_TRACE": "1", "GIT_TRACE2_PERF": "1", "GIT_TRACE_SETUP": "1"}
             with mock.patch.dict(os.environ, caller):
                 with mock.patch.object(gate.subprocess, "run", side_effect=run):
                     self.assertEqual(gate._git_path(own, "--show-toplevel"), own)
-                expected = {name: value for name, value in gate.check_env().items() if name.upper() != "LANGUAGE"}
-            expected["LC_ALL"] = "C"
+                expected = {name: value for name, value in gate.check_env().items()
+                            if name.upper() != "LANGUAGE" and not name.upper().startswith("GIT_TRACE")}
+            expected.update(LC_ALL="C", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
             self.assertEqual(len(given), 1, given)
             self.assertEqual(given[0].get("LC_ALL"), "C")
             self.assertEqual([name for name in given[0] if name.upper() == "LANGUAGE"], [])
