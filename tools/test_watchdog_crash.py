@@ -10585,10 +10585,14 @@ class GroupIdReuse(unittest.TestCase):
 
 
 # What each CleanupFixes probe runs first, in a child process of its own: host_execution imported from the tree's tools
-# (sys.argv[1]), and its helpers. A probe's own children are this probe's, and are collected before it exits, whatever
-# happens: each is registered as soon as it exists (a reader right before its probe's try, a zombie in its probe's list
-# before anything is asked of it), then collected in that try's finally by teardown(), which runs each cleanup step
-# (dispose(), reap()) whatever the others met, none of which needs a signal to succeed
+# (sys.argv[1]), and its helpers. A probe's own children are this probe's: each is registered as soon as it exists (a
+# reader right before its probe's try, a zombie in its probe's list before anything is asked of it), then collected in
+# that try's finally by teardown(). Any cleanup call (closing a pipe, a signal, waitpid, waitid) may fail at any call,
+# so each step of each child is tried whatever another met, none needs a signal, and errors are raised only after every
+# child was tried (dispose(), reap(), release()). A child is collected by waitpid, or by waitid where waitpid fails, so
+# it is collected before the probe exits wherever either is allowed. Where neither is (no collection call allowed), it
+# cannot be: the probe then fails within its bound (10 s a child, inside the test's 120 s), and its children are left
+# to whoever reaps its orphans (the runner's subreaper, or init)
 CLEANUP_PROBE = '''
 import errno, fcntl, json, os, signal, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
@@ -10615,21 +10619,18 @@ def ended(child):  # CHILD's exit status within 10 s, or None: observed only (it
         return None
 
 
-def dispose(child):  # CHILD, a reader of this process's own, collected where it can be, each step whatever the others
-    denied = None    # met: its stdin closed (it ends at that end), SIGKILL tried while unreaped (by pid: its pid names
-    try:             # it until then), its status awaited for 10 s; an error only if it is still uncollected then
+def dispose(child):  # CHILD, a reader of this process's own, collected (release()) unless its Popen collected it,
+    closing = None   # its stdin closed first (it ends at that end), whatever that met; the status given to its Popen,
+    try:             # which then never waits on that pid again. An error, after both, if it is not collected
         child.stdin.close()
-    except OSError as e:
-        denied = e
+    except Exception as e:
+        closing = e
     if child.returncode is None:
         try:
-            child.kill()
-        except OSError as e:
-            denied = e
-    try:
-        child.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"the reader {child.pid} was not collected within 10 s ({denied!r})") from denied
+            status = release(child.pid)
+        except Exception as e:
+            raise RuntimeError(f"the reader: {e} (closing its stdin: {closing!r})") from e
+        child.returncode = 0 if status is None else status  # as its Popen records a status it cannot know (ECHILD)
 
 
 def is_open(fd):  # whether FD is an open descriptor of this process
@@ -10666,43 +10667,66 @@ def left(pid):  # whether PID was still an ended, unreaped child of this process
     return True
 
 
-def collected(pid):  # whether PID, a forked child of this process's, is reaped now (here, or before)
+def collect(pid, met):  # one try at collecting PID, a child of this process's own: (True, its exit status) where it
+    try:                   # is collected now ((True, None) where it was before, elsewhere: ECHILD), (False, None) where
+        got, status = os.waitpid(pid, os.WNOHANG)  # it has not ended. waitpid is tried, then waitid where waitpid
+        return (True, os.waitstatus_to_exitcode(status)) if got == pid else (False, None)  # fails other than with
+    except ChildProcessError:  # ECHILD, as a policy may refuse one call and allow the other. Each failure is put in
+        return True, None      # MET; where both fail, the answer is not known: (None, None)
+    except Exception as e:
+        met.append(e)
     try:
-        return os.waitpid(pid, os.WNOHANG)[0] == pid
+        info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
     except ChildProcessError:
-        return True
+        return True, None
+    except Exception as e:
+        met.append(e)
+        return None, None
+    if info is None:
+        return False, None
+    return True, info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 
 
-def reap(pids):  # each of this process's forked children collected where it can be, whatever happened to the others:
-    left_over = []  # SIGKILL tried while unreaped (by pid: its pid names it until then), its status polled for 10 s;
-    for pid in pids:  # an error, once all are tried, for any still uncollected
-        if collected(pid):
-            continue
-        denied = None
+def release(pid):  # PID, a child of this process's own, collected within 10 s where a collection call allows it,
+    met, signalled = [], False  # whatever any call meets: collect() polled, and SIGKILL sent once, by pid, only right
+    deadline = time.monotonic() + 10  # after collect() answered that it has not ended (unreaped: its pid names it)
+    while True:                       # and only while no call for it has failed (after one, its state is not known).
+        done, status = collect(pid, met)  # Its exit status (None where it was collected before, elsewhere); an
+        if done:                          # error, after 10 s, if it is not collected
+            return status
+        if done is False and not met and not signalled:
+            signalled = True
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception as e:
+                met.append(e)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"the child {pid} was not collected within 10 s; {len(met)} call(s) failed: "
+                               f"{sorted({repr(e) for e in met})}")
+        time.sleep(0.01)
+
+
+def reap(pids):  # each of this process's forked children collected (release()), whatever happened to the others:
+    left_over = []  # an error, once all are tried, naming each not collected
+    for pid in pids:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError as e:
-            denied = e
-        deadline = time.monotonic() + 10
-        while not collected(pid):
-            if time.monotonic() >= deadline:
-                left_over.append([pid, repr(denied)])
-                break
-            time.sleep(0.01)
+            release(pid)
+        except Exception as e:
+            left_over.append(str(e))
     if left_over:
-        raise RuntimeError(f"children not collected within 10 s: {left_over}")
+        raise RuntimeError(f"children not collected: {left_over}")
 
 
 def teardown(failed, *steps):  # each cleanup STEP run whatever the others met. With the probe's body FAILED, their
-    errors = []                # errors are printed and the body's own error goes on; else the first is raised
-    for step in steps:
+    errors = []                # errors are printed and the body's own error goes on; else, after every step, an
+    for step in steps:         # error carrying each is raised
         try:
             step()
         except Exception as e:
             errors.append(e)
             print("teardown:", repr(e), file=sys.stderr)
     if errors and not failed:
-        raise errors[0]
+        raise RuntimeError(f"teardown: {[repr(e) for e in errors]}") from errors[0]
 '''
 
 
