@@ -70,7 +70,11 @@
 # where git lists the working tree's status, untracked files included, before
 # it reads the index; only another process that stages files (an editor, a
 # watcher) can stage there. CI runs the gate again on every pull request and
-# push to main.
+# push to main. A git config file the repository's config includes by a path
+# into the working tree is read there, not from the commit, by every git the
+# gate runs; the credential check refuses the commit where the commit holds
+# that file otherwise, but compares the two once, when it runs, so a change to
+# the working tree's file while the gate runs is not seen either.
 #
 # Two checks audit local state that git does not track (tools/live_fill_sheet.json
 # and .local/messages.db), which the temporary worktree does not hold. The hook

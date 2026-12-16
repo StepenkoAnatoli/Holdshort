@@ -1289,8 +1289,11 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     commit holds that git reads by its path in the checkout, not through HOME (visit()'s `literal`), fails closed,
     once the rest has passed, where the working tree holds it differently or not at all (working_tree_differs()):
     git in the hook's checkout of the commit, another directory with HOME at its root, reads that path in the
-    working tree, so the gate ran with the working tree's file and never read the commit's. The rest is the
-    machine's: the --user-checkout run's git reads it."""
+    working tree, so the gate ran with the working tree's file and never read the commit's. The two are compared
+    once, when this check runs, while the gate's git reads the working tree's file at its own times: a change to it
+    while the gate runs is not seen, and a file that held the commit's bytes for this one read and good values for
+    every other let a value git refuses at use through (break test of c89759a, H4). The rest is the machine's: the
+    --user-checkout run's git reads it."""
     read: list[str] = []
     done: set[tuple[str, str | None, bool, int, bool, bool, bool]] = set()
 
