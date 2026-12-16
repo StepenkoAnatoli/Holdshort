@@ -3876,11 +3876,14 @@ class CredentialHygiene(unittest.TestCase):
         the commit was made, and once checked out git refused to run. A config file the commit holds that git reads
         by its path in the checkout, not through HOME, fails closed where the working tree holds it differently or
         not at all: .git/config's relative include, one nested in it, an absolute include from the commit's
-        .gitconfig, GIT_CONFIG_GLOBAL and XDG_CONFIG_HOME naming files in the checkout. Git is the oracle for the
-        first: in a linked worktree holding the commit's file, with HOME there, git runs on the working tree's file,
-        and in the checkout with the commit's it refuses. Controls, read through HOME, which the hook's checkout of
-        the commit is: the commit's .gitconfig, a relative include from it, a ~/ include from .git/config; and
-        .git/config's include where the working tree holds the commit's bytes."""
+        .gitconfig, GIT_CONFIG_GLOBAL and XDG_CONFIG_HOME naming files in the checkout. Controls, read through HOME,
+        which the hook's checkout of the commit is: the commit's .gitconfig, a relative include from it, a ~/
+        include from .git/config; and .git/config's include where the working tree holds the commit's bytes.
+        Git is the oracle for every case (GPT review of 14aef33, R41-F3: the first alone was asked): the value of
+        core.abbrev git reads in the hook's view, a linked worktree holding the commit's files with HOME there, and
+        in the checkout holding them as once checked out, HOME there. Where the check refuses, the hook's git reads
+        the working tree's value (or none), not the commit's; for each control it reads the commit's. Where the
+        commit holds the value git refuses at use, git runs in the hook's view and refuses in the checkout."""
         good, bad, other = "[core]\n\tabbrev = 12\n", "[core]\n\tabbrev = foo\n", "[core]\n\tabbrev = 9\n"
         cases = (
             # (case, .git/config addition, the commit's files, the working tree's files, environment, refused)
@@ -3924,29 +3927,55 @@ class CredentialHygiene(unittest.TestCase):
                 done, said = self._run_committed(tmp, env, checkout, tree)
                 if refused is None:
                     self.assertEqual(done, 0, said)
-                    continue
-                self.assertEqual(done, 2, said)
-                self.assertRegex(said, re.escape(refused) + r"(, which [^,]+ includes,)? is read by git by its "
-                                       r"path in the checkout, not through HOME")
-                self.assertIn("holds no file there" if not working else "holds it differently from the commit", said)
-                self.assertNotIn("abbrev", said)                    # the file is named, never what it holds
-                if committed.get("team-c68.cfg") != bad:
-                    continue
-                # git, as in the hook: a linked worktree holding the commit's file, HOME there
-                git = {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}}
+                else:
+                    self.assertEqual(done, 2, said)
+                    self.assertRegex(said, re.escape(refused) + r"(, which [^,]+ includes,)? is read by git by its "
+                                           r"path in the checkout, not through HOME")
+                    self.assertIn("holds no file there" if not working else "holds it differently from the commit",
+                                  said)
+                    self.assertNotIn("abbrev", said)                    # the file is named, never what it holds
+                # git, the oracle: the value it reads as in the hook (a linked worktree holding the commit's files,
+                # HOME there), then in the checkout holding them as once checked out
+                git = {k: v.replace("@CHECKOUT@", at) for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}
+                wt = tmp / "wt"
                 subprocess.run(["git", "-C", str(checkout), "-c", "user.name=c68", "-c", "user.email=c68@invalid",
                                 "commit", "-q", "--allow-empty", "-m", "c68"], env=git, check=True, timeout=60)
-                subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach", str(tmp / "wt")],
+                subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach", str(wt)],
                                env=git, check=True, timeout=60)
-                (tmp / "wt" / "team-c68.cfg").write_text(bad, encoding="utf-8")
-                gate = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tmp / "wt", capture_output=True,
-                                      timeout=60, env={**git, "HOME": str(tmp / "wt")})
-                self.assertEqual(gate.returncode, 0, f"git in the worktree reads the working tree's ({gate.stderr!r})")
-                (checkout / "team-c68.cfg").write_text(bad, encoding="utf-8")
-                after = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=checkout, capture_output=True,
-                                       timeout=60, env={**git, "HOME": str(checkout)})
-                self.assertEqual(after.returncode, 128, f"git refuses the commit's value ({after.stderr!r})")
-                self.assertIn(b"core.abbrev", after.stderr)
+
+                def abbrev(where: Path) -> subprocess.CompletedProcess:
+                    return subprocess.run(["git", "config", "--get", "core.abbrev"], cwd=where, capture_output=True,
+                                          timeout=60, env={**git, "HOME": str(where)})
+
+                def held(files: dict) -> str:
+                    """The core.abbrev value `files` hold, or none."""
+                    found = [m.group(1) for text in files.values() for m in [re.search(r"abbrev = (\S+)", text)] if m]
+                    return found[0] if found else ""
+
+                for name, text in committed.items():
+                    (wt / name).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / name).write_text(text.replace("@CHECKOUT@", at), encoding="utf-8")
+                gate = abbrev(wt)
+                self.assertEqual(gate.stdout.decode().strip(), held(working) if refused else held(committed),
+                                 f"the hook's git reads the {'working tree' if refused else 'commit'}'s value "
+                                 f"(exit {gate.returncode}, {gate.stderr!r})")
+                if bad in committed.values():
+                    runs = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=wt, capture_output=True,
+                                          timeout=60, env={**git, "HOME": str(wt)})
+                    self.assertEqual(runs.returncode, 0, f"git in the worktree runs ({runs.stderr!r})")
+                for name, text in committed.items():
+                    (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+                    (checkout / name).write_text(text.replace("@CHECKOUT@", at), encoding="utf-8")
+                after = abbrev(checkout)
+                self.assertEqual(after.stdout.decode().strip(), held(committed),
+                                 f"git reads the commit's value once it is checked out ({after.stderr!r})")
+                if refused is not None:
+                    self.assertNotEqual(gate.stdout, after.stdout, "the hook's git did not read the commit's file")
+                if bad in committed.values():
+                    stops = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=checkout, capture_output=True,
+                                           timeout=60, env={**git, "HOME": str(checkout)})
+                    self.assertEqual(stops.returncode, 128, f"git refuses the commit's value ({stops.stderr!r})")
+                    self.assertIn(b"core.abbrev", stops.stderr)
 
     def test_c69_a_config_worktree_git_does_not_read_is_read_as_a_file_git_leaves_unread(self):
         """GPT review of 14aef33, R41-F1: repository_config_files() lists <git dir>/config.worktree whether git reads
