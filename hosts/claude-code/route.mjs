@@ -523,14 +523,25 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // the Brief the record names is the dispatch's own: a record that agrees with its Outcome on another decision's Brief
   // is not evidence of this dispatch (R48-1)
   if (rec['brief-fingerprint'] !== dispatchBrief(store.records, disp)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} names another Brief than dispatch seq ${disp.seq}, the dispatch it answers`;
+  // the decision the dispatch names is one of the task's, earlier than the dispatch, and the Brief the dispatch carries
+  // (when it carries one) is that decision's: a decision-seq naming no decision fell back to the task's latest decision
+  // for the tier, and a dispatch edited to another Brief with its record and Outcome loaded (GPT review of #193, round
+  // 48: R48-2). A dispatch written before decision-seq was made under the task's latest decision before it
+  const bySeq = Object.hasOwn(disp, 'decision-seq');
+  const dec = decisionOf(store.records, disp);
+  if (bySeq && !dec) return `${ref.path}'s dispatch seq ${disp.seq} names decision seq ${disp['decision-seq']}, which is not an earlier decision of ${ref.task} in ${ledgerPath(dir)}`;
+  if (dec && disp['brief-fingerprint'] != null && disp['brief-fingerprint'] !== dec['brief-fingerprint']) return `${ref.path}'s dispatch seq ${disp.seq} carries another Brief than decision seq ${dec.seq}, the decision it names`;
   if (o.ts != null && isoMs(o.ts) === null) return `${ref.path} has a ts that is not ${ISO_TIME}`;
   const ts = o.ts ?? rec.ts;
   if (isoOf(isoMs(ts)).slice(0, 10) !== ref.date) return `${ref.path} was recorded ${ts}, not on ${ref.date}`;
   const m = store.catMap[ref.task];
   if (!m) return `no decision file for ${ref.task} in ${join(dir, 'decisions')}`;
   if (m.category !== ref.category) return `${ref.task} was decided as ${m.category}, not ${ref.category}`;
-  // the tier of the decision the outcome's dispatch was made under (as learn() counts it), else the task's latest
-  const declared = Object.hasOwn(m.declared, disp['decision-seq']) ? m.declared[disp['decision-seq']] : m.latestDeclared;
+  // the tier of the decision the outcome's dispatch was made under, from that decision's own file, whose Brief is the
+  // ledger decision's (R48-2); a dispatch written before decision-seq, the task's latest (as learn() counts it)
+  if (bySeq && !Object.hasOwn(m.declared, dec.seq)) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
+  if (bySeq && m.briefs[dec.seq] !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
+  const declared = bySeq ? m.declared[dec.seq] : m.latestDeclared;
   const tier = ref.tier ?? 'T1';
   if (declared) {
     if (declared !== tier) return `${ref.task} was decided at ${declared}, not ${tier}`;
@@ -2402,7 +2413,7 @@ function categoryMap(traceDir) {
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
-    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, latestSeq: -1 });
+    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, latestSeq: -1 });
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
@@ -2410,10 +2421,13 @@ function categoryMap(traceDir) {
     const seq = isInt(j['ledger-seq'], 1) ? j['ledger-seq'] : 0;
     const key = `${seq} ${j.request.taskId}`;
     const was = first.get(key);
-    if (!was) first.set(key, { f, category: j.request.category, declared: t ?? null });
-    else if (was.category !== j.request.category || was.declared !== (t ?? null)) {
+    // and in the Brief it records, which a reference checks against its ledger decision (R48-2)
+    const brief = j['brief-fingerprint'] ?? null;
+    if (!was) first.set(key, { f, category: j.request.category, declared: t ?? null, brief });
+    else if (was.category !== j.request.category || was.declared !== (t ?? null) || was.brief !== brief) {
       const said = (c, d) => `${c}, ${d ?? 'no tier'}`;
-      throw new RouterError(4, `decision files ${was.f} and ${f} record task ${JSON.stringify(j.request.taskId)} ${seq ? `at ledger seq ${seq}` : 'without a ledger seq (hand-walked)'} as different decisions (${said(was.category, was.declared)}; ${said(j.request.category, t)}); refusing to choose one by file name`);
+      const how = was.category === j.request.category && was.declared === (t ?? null) ? `${said(was.category, was.declared)}, another Brief` : `${said(was.category, was.declared)}; ${said(j.request.category, t)}`;
+      throw new RouterError(4, `decision files ${was.f} and ${f} record task ${JSON.stringify(j.request.taskId)} ${seq ? `at ledger seq ${seq}` : 'without a ledger seq (hand-walked)'} as different decisions (${how}); refusing to choose one by file name`);
     }
     if (seq >= entry.latestSeq) {
       entry.latestSeq = seq;
@@ -2425,6 +2439,8 @@ function categoryMap(traceDir) {
     if (isInt(j['ledger-seq'], 1)) {
       entry.tiers[j['ledger-seq']] = tier;
       entry.declared[j['ledger-seq']] = t ?? null;
+      // the Brief the file records, which a reference checks against its ledger decision record (R48-2)
+      entry.briefs[j['ledger-seq']] = brief;
     }
   }
   return map;

@@ -12297,3 +12297,57 @@ test('GPT review of #193, round 48 (R48-1): an Outcome names the Brief of the di
     "the Outcome and its record name the first decision's Brief: exit 2 invalid policy: trace/outcomes/two-6.json's outcome record two seq 6 names another Brief than dispatch seq 5, the dispatch it answers"
   ]);
 });
+
+// R48-2: the decision a reference's dispatch names is a decision of the task, earlier than the dispatch, with the Brief
+// the dispatch carries and its own decision file. A decision-seq naming no decision fell back to the task's latest
+// decision for the tier, and a dispatch, record and Outcome edited together to another Brief loaded
+test('GPT review of #193, round 48 (R48-2): a reference\'s dispatch names an earlier decision of its task, with that decision\'s Brief and decision file', () => {
+  refStore();
+  const store = tmp();
+  cpSync(REF_TRACE, join(store, 'trace'), { recursive: true });
+  const ledger = join(store, 'trace', 'ledger.jsonl');
+  const decision = join(store, 'trace', 'decisions', 'ref-t2-1.json');
+  const outcomeFile = join(store, 'trace', 'outcomes', 'ref-t2-3.json');
+  const read = [];
+  const check = (label, prepare) => {
+    const keep = [ledger, decision, outcomeFile].map((f) => [f, readFileSync(f)]);
+    prepare?.();
+    try {
+      read.push(`${label}: loads ${loadPolicy(withLine('cc-opus-high', REF_T2, store))['policy-revision']}`);
+    } catch (e) {
+      read.push(`${label}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${REF_T2}' cannot be resolved: `, '').replaceAll(store, '<store>')}`);
+    }
+    for (const [f, b] of keep) writeFileSync(f, b);
+  };
+  const records = (change) => writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => {
+    if (!l) return l;
+    const r = JSON.parse(l);
+    return r['task-id'] === 'ref-t2' ? JSON.stringify(change(r)) : l;
+  }).join('\n'));
+  const json = (f, change) => writeFileSync(f, JSON.stringify(change(JSON.parse(readFileSync(f, 'utf8')))));
+  const F = 'f'.repeat(64);
+  check('as recorded');
+  check('decision-seq 99', () => records((r) => (r.kind === 'dispatch' ? { ...r, 'decision-seq': 99 } : r)));
+  check('decision-seq 3, the outcome record', () => records((r) => (r.kind === 'dispatch' ? { ...r, 'decision-seq': 3 } : r)));
+  check('the dispatch, its record and the Outcome on another Brief', () => {
+    records((r) => (r.kind === 'dispatch' || r.kind === 'outcome' ? { ...r, 'brief-fingerprint': F } : r));
+    json(outcomeFile, (o) => ({ ...o, 'original-brief-fingerprint': F }));
+  });
+  check('a decision file of another ledger seq', () => json(decision, (j) => ({ ...j, 'ledger-seq': 7 })));
+  check('a decision file with another Brief', () => json(decision, (j) => ({ ...j, 'brief-fingerprint': F })));
+  const twin = join(store, 'trace', 'decisions', 'ref-t2-0.json');
+  check('a second decision file of that seq, sorting first, with another Brief', () => writeFileSync(twin, JSON.stringify({ ...JSON.parse(readFileSync(decision, 'utf8')), 'brief-fingerprint': F })));
+  rmSync(twin);
+  check('the second file removed');
+  const LEDGER = '<store>/trace/ledger.jsonl';
+  assert.deepEqual(read, [
+    'as recorded: loads host-policy-5',
+    `decision-seq 99: exit 2 invalid policy: trace/outcomes/ref-t2-3.json's dispatch seq 2 names decision seq 99, which is not an earlier decision of ref-t2 in ${LEDGER}`,
+    `decision-seq 3, the outcome record: exit 2 invalid policy: trace/outcomes/ref-t2-3.json's dispatch seq 2 names decision seq 3, which is not an earlier decision of ref-t2 in ${LEDGER}`,
+    "the dispatch, its record and the Outcome on another Brief: exit 2 invalid policy: trace/outcomes/ref-t2-3.json's dispatch seq 2 carries another Brief than decision seq 1, the decision it names",
+    'a decision file of another ledger seq: exit 2 invalid policy: no decision file for ref-t2 seq 1 in <store>/trace/decisions',
+    'a decision file with another Brief: exit 2 invalid policy: decision file of ref-t2 seq 1 in <store>/trace/decisions names another Brief than ledger decision seq 1',
+    'a second decision file of that seq, sorting first, with another Brief: exit 2 invalid policy: the outcome store <store>/trace is unreadable (decision files ref-t2-0.json and ref-t2-1.json record task "ref-t2" at ledger seq 1 as different decisions (fix, T2, another Brief); refusing to choose one by file name)',
+    'the second file removed: loads host-policy-5'
+  ]);
+});

@@ -632,7 +632,14 @@ refused as `<path>'s outcome record <task> seq <seq> names another Brief than di
 answers`; round 48: R48-1), have
 been recorded on that day (the Outcome's own `ts`, which must then be a time the adapter reads, else its outcome
 record's; this host's Outcomes carry no `ts`), and the task must have been decided in that
-category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The tier on a reference is
+category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The decision behind the
+reference is the one its dispatch names (`decision-seq`, written on every dispatch since that field): it must be an
+earlier decision record of that task in the ledger, the Brief the dispatch carries must be that decision's, and its
+decision file must be in `decisions/` at that ledger seq with the same Brief; two decision files at one ledger seq that
+differ in their Brief are refused like two that differ in category or tier, and the tier checked below is that
+decision's (GPT review of #193, round 48: R48-2; before, a `decision-seq` naming no decision fell back to the task's
+latest decision). A dispatch written before `decision-seq` stands for the task's latest decision before it, and its
+tier is the task's latest decision file's. The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and
