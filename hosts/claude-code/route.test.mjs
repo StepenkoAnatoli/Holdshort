@@ -12381,3 +12381,27 @@ test('GPT review of #193, round 48 (R48-3): usage proposals compare the observed
     'three of 0.0449999 against 0.05: shown 0.045, 0.045, 0.045; five_hour 0.05 -> 0.0449999 down'
   ]);
 });
+
+// R48-4: an epoch-seconds resetsAt is turned into milliseconds exactly, from the number as written: 1.001 * 1000 is
+// 1000.9999999999999 as doubles, so Math.trunc stored 1.001 s as 1970-01-01T00:00:01Z, a millisecond early
+test('GPT review of #193, round 48 (R48-4): an epoch-seconds resetsAt is read at the millisecond it is written with', () => {
+  const read = [];
+  for (const [resetsAt, now, seven] of [
+    [1.001, '1970-01-01T00:00:00Z', '1970-01-02T00:00:00Z'],
+    // controls: a millisecond the product holds, a fraction of one (dropped, as R45-5 reads it), a millisecond after
+    // the reading ts in 2026
+    [1.002, '1970-01-01T00:00:00Z', '1970-01-02T00:00:00Z'],
+    [1.0015, '1970-01-01T00:00:00Z', '1970-01-02T00:00:00Z'],
+    [1792263600.001, NOW, SEVEN_RESET]
+  ]) {
+    const t = tmp();
+    const r = cli(['usage', writeJson({ windows: { five_hour: { utilization: 0.2, resetsAt }, seven_day: { utilization: 0.05, 'resets-at': seven } } }), '--trace', t, '--now', now, '--policy', USAGE_POLICY_PATH]);
+    read.push(`resetsAt ${resetsAt}: exit ${r.code}${r.code ? ` ${r.stderr.split('\n')[0]}` : `; recorded ${JSON.parse(readFileSync(join(t, 'usage.jsonl'), 'utf8')).windows.five_hour['resets-at']}`}`);
+  }
+  assert.deepEqual(read, [
+    'resetsAt 1.001: exit 0; recorded 1970-01-01T00:00:01.001Z',
+    'resetsAt 1.002: exit 0; recorded 1970-01-01T00:00:01.002Z',
+    'resetsAt 1.0015: exit 0; recorded 1970-01-01T00:00:01.001Z',
+    'resetsAt 1792263600.001: exit 0; recorded 2026-10-17T19:00:00.001Z'
+  ]);
+});

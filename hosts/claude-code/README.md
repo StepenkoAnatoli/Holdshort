@@ -1952,7 +1952,9 @@ as `0 (epoch seconds)`). Exit 2, with nothing appended, when:
 - a `resetsAt` in epoch seconds is after 9999-12-31T23:59:59.999Z, the last time `usage.jsonl` can hold (it is written
   as ISO-8601 with a four-digit year, the form every later read expects). It is checked at the millisecond it is
   written with, the fraction of one dropped, so `1792263600.0005` against a `ts` of 2026-10-17T19:00:00Z is not
-  strictly after it;
+  strictly after it. The milliseconds are counted exactly from the number as written, not from its product with 1000
+  as a double, so `1.001` is 1970-01-01T00:00:01.001Z (GPT review of #193, round 48: R48-4; before, `1.001 * 1000`
+  was 1000.9999999999999 and the time was stored a millisecond early);
 - `ts` is not after the previous reading's `ts` (readings are monotonic, like the ledger clock).
 
 `route.mjs usage` with no file prints the latest reading, its age, and each window's headroom:

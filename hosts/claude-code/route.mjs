@@ -181,9 +181,13 @@ const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 // rounded to a double first, and a start plus it again, so a cap could fall a millisecond after the policy's deadline
 // (GPT review of #193, round 47: R47-1)
 function hoursMs(hours) {
-  const [num, den] = ratioOf(hours);
-  const ms = (num * 3600000n) / den;
+  const ms = scaledFloor(hours, 3600000n);
   return ms > BigInt(LAST_ISO_MS - FIRST_ISO_MS) ? Infinity : Number(ms);
+}
+// a non-negative number as written times a whole unit, rounded down, exactly (a BigInt)
+function scaledFloor(x, unit) {
+  const [num, den] = ratioOf(x);
+  return (num * unit) / den;
 }
 // a finite number exactly as it is written (its shortest decimal form, the one a policy, a reading and a decision
 // print), as a fraction [numerator, denominator] of BigInts with a positive denominator: arithmetic on doubles rounds
@@ -2171,8 +2175,10 @@ function normaliseReading(raw, cfg, ts) {
     let rMs = null;
     const seconds = typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0;
     // at the millisecond isoOf writes, which drops a fraction of one (R45-5): 1792263600.0005 was checked as after the
-    // reading ts 2026-10-17T19:00:00Z and recorded equal to it
-    if (seconds) rMs = Math.trunc(e.resetsAt * 1000);
+    // reading ts 2026-10-17T19:00:00Z and recorded equal to it. The milliseconds are counted exactly from the number as
+    // written (GPT review of #193, round 48: R48-4): 1.001 * 1000 is 1000.9999999999999 as doubles, so 1.001 s was
+    // stored as 1970-01-01T00:00:01Z. A number past a double's range stays Infinity, as the product was
+    if (seconds) rMs = Number(scaledFloor(e.resetsAt, 1000n));
     else if (isoMs(e['resets-at']) !== null) rMs = isoMs(e['resets-at']);
     if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${ISO_TIME})`);
     const shown = seconds ? `${e.resetsAt} (epoch seconds)` : e['resets-at'];
