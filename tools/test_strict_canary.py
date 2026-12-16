@@ -3256,6 +3256,37 @@ class BreakTestE54771b(unittest.TestCase):
                 self.assertIn("\\u2014", text)
 
 
+class BreakTest8c00d58(unittest.TestCase):
+    """Break test of 8c00d58. Each test is red on 8c00d58."""
+
+    MERGED = {"number": 99, "state": "closed", "merged_at": "2026-12-16T00:00:00Z",
+              "base": {"ref": "main"}}
+
+    def test_g1_a_merge_this_run_never_sent_is_not_reported_as_an_accepted_stale_merge(self):
+        # On F1's path the run made no merge request: someone else merged its
+        # pull request. The report said "a stale merge was accepted" as fact.
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], [self.MERGED])
+        self.assertTrue(canary.merged)
+        self.assertEqual(api.calls_matching("PUT", "/merge"), [])
+        report = sc.render(canary)
+        self.assertNotIn("a stale merge was accepted", report)
+        self.assertIn("was merged, though this run sent no merge", report)
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", report)
+
+    def test_g1_control_a_merge_this_run_sent_still_reads_as_accepted(self):
+        class Accepts(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    return 200, {"merged": True, "sha": "c" * 40}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(Accepts())
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("a stale merge was accepted", sc.render(canary))
+
+
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
     reads that only gather evidence of update-branch's provenance are retried

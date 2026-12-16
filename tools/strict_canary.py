@@ -610,6 +610,7 @@ class StrictCanary:
         self.failure: str | None = None
         self.merged = False
         self.merge_unknown = False  # the merge attempt got a 5xx or no answer
+        self.merged_unsent = False  # merged, though this run sent no merge request
         self.check_attempted = False  # a synthetic green check may be on the head
         self.cleanup_failed = False
         self.pr: int | None = None
@@ -1415,6 +1416,7 @@ class StrictCanary:
         # exists to catch, never "already closed".
         if any(_field(pull, "merged_at") or _field(pull, "merged") is True for pull in same):
             self.merged = True
+            self.merged_unsent = True
             self._fail(
                 f"PROTECTION REGRESSED: pull request #{number} of this run, whose create answer was "
                 f"lost, is listed as MERGED. Strict mode may not be enforced. The marker {MARKER_PATH} "
@@ -1532,7 +1534,11 @@ def render(canary: StrictCanary) -> str:
         lines.append(f"  OK   {step}")
     for entry in canary.cleanup:
         lines.append(f"  done {entry}")
-    if canary.merged:
+    if canary.merged and canary.merged_unsent:
+        lines.append("  !!   the canary pull request was merged, though this run sent no merge — "
+                     "protection may not be enforced")
+        lines.append(f"  !!   revert the canary merge; marker: {MARKER_PATH}")
+    elif canary.merged:
         lines.append("  !!   a stale merge was accepted — protection is not being enforced")
         lines.append(f"  !!   revert the canary merge; marker: {MARKER_PATH}")
     elif canary.merge_unknown:
