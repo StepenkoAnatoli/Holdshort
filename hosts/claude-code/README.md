@@ -80,7 +80,11 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    `node docs/orchestration/smartrouter/route.mjs outcome <outcome.json>`. This takes a §10.3 Outcome. Its
    `original-brief-fingerprint` must be the decision's: the Brief of the dispatch the Outcome answers, which is the
    decision that dispatch was made under (a dispatch the lead recorded by hand, with no fingerprint, stands for its
-   decision's; a Brief of another decision of the task is refused, exit 3; GPT review of #193, round 48: R48-1).
+   decision's; a Brief of another decision of the task is refused, exit 3; GPT review of #193, round 48: R48-1). That
+   dispatch must be linked to its decision as a typed reference checks it (below): its `decision-seq` names an earlier
+   decision of the task (or, written before that field, it follows one), and a Brief it carries is that decision's;
+   otherwise the Outcome is refused, exit 3, naming what is wrong, so `outcome` stores no Outcome a reference cannot cite
+   (round 49: R49-5).
    `actual-spend` is `null` in this host, and `owner-profile`
    is a policy profile id or a whole identity tuple (six fields, none holding a comma or a parenthesis or starting or
    ending with white space) whose id is a policy profile's: anything else, a truncated tuple or `( cc-opus-high, ...)`

@@ -12601,3 +12601,31 @@ test('GPT review of #193, round 49 (R49-4): Gate 4 compares the usage projection
     'utilization 0.649999999999771: delegate; cc-opus-high eligible, 229000 tokens'
   ]);
 });
+
+// R49-5: outcome checks a dispatch's link to its decision as a reference does: the decision its decision-seq names is an
+// earlier decision of its task, and a Brief it carries is that decision's. outcome checked the Outcome's Brief against
+// the dispatch's alone, so it recorded an Outcome for a dispatch whose decision-seq named no decision, or which carried
+// another Brief than its decision, that no reference to it could then resolve
+test('GPT review of #193, round 49 (R49-5): outcome refuses a dispatch whose link to its decision a reference refuses', () => {
+  const F = 'f'.repeat(64);
+  const read = [];
+  for (const [label, change, fp] of [
+    ['as recorded', (r) => r, null],
+    ['decision-seq 99', (r) => ({ ...r, 'decision-seq': 99 }), null],
+    ['the dispatch on another Brief', (r) => ({ ...r, 'brief-fingerprint': F }), F]
+  ]) {
+    const trace = tmp();
+    const d = run(req({ taskId: 'r495', now: LATE }), { traceDir: trace });
+    dispatch('r495', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: LATE });
+    const ledger = join(trace, 'ledger.jsonl');
+    writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => (l && JSON.parse(l).kind === 'dispatch' ? JSON.stringify(change(JSON.parse(l))) : l)).join('\n'));
+    try {
+      read.push(`${label}: recorded seq ${recordOutcome(outcome({ 'task-id': 'r495', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': fp ?? d.briefFingerprint }), { traceDir: trace, policyPath: POLICY_PATH, now: LATE }).seq}`);
+    } catch (e) { read.push(`${label}: exit ${e.code} ${e.message}`); }
+  }
+  assert.deepEqual(read, [
+    'as recorded: recorded seq 3',
+    'decision-seq 99: exit 3 dispatch seq 2 of cc-opus-high names decision seq 99, which is not an earlier decision of r495: an Outcome is recorded for a dispatch made under an earlier decision of its task, with that decision\'s Brief',
+    'the dispatch on another Brief: exit 3 dispatch seq 2 of cc-opus-high carries another Brief than decision seq 1, the decision it names: an Outcome is recorded for a dispatch made under an earlier decision of its task, with that decision\'s Brief'
+  ]);
+});

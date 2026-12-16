@@ -573,11 +573,8 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // for the tier, and a dispatch edited to another Brief with its record and Outcome loaded (GPT review of #193, round
   // 48: R48-2). A dispatch written before decision-seq was made under the task's latest decision before it
   const bySeq = Object.hasOwn(disp, 'decision-seq');
-  const dec = decisionOf(store.records, disp);
-  if (bySeq && !dec) return `${ref.path}'s dispatch seq ${disp.seq} names decision seq ${disp['decision-seq']}, which is not an earlier decision of ${ref.task} in ${ledgerPath(dir)}`;
-  // a dispatch written before decision-seq was made under the task's decision before it, which must stand (R49-3)
-  if (!dec) return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, follows no decision of ${ref.task} in ${ledgerPath(dir)}: a dispatch is made under an earlier decision of its task`;
-  if (disp['brief-fingerprint'] != null && disp['brief-fingerprint'] !== dec['brief-fingerprint']) return `${ref.path}'s dispatch seq ${disp.seq} carries another Brief than decision seq ${dec.seq}, the decision it names`;
+  const { dec, why } = dispatchLink(store.records, disp, ` in ${ledgerPath(dir)}`);
+  if (why) return `${ref.path}'s dispatch seq ${disp.seq}${why}`;
   if (o.ts != null && isoMs(o.ts) === null) return `${ref.path} has a ts that is not ${ISO_TIME}`;
   const ts = o.ts ?? rec.ts;
   if (isoOf(isoMs(ts)).slice(0, 10) !== ref.date) return `${ref.path} was recorded ${ts}, not on ${ref.date}`;
@@ -2426,6 +2423,19 @@ function decisionOf(records, disp) {
   const earlier = records.filter((r) => r.kind === 'decision' && r['task-id'] === disp['task-id'] && r.seq < disp.seq);
   return Object.hasOwn(disp, 'decision-seq') ? earlier.find((r) => r.seq === disp['decision-seq']) ?? null : earlier.at(-1) ?? null;
 }
+// what is wrong with a dispatch's link to its decision, null when nothing is: the decision its decision-seq names must
+// be an earlier decision of its task (R48-2), one written before that field follows a decision of its task (R49-3), and
+// a Brief it carries must be that decision's. outcome and a reference check it alike: outcome checked the Outcome's
+// Brief against the dispatch's alone, so it recorded an Outcome for a dispatch whose decision-seq named no decision,
+// which no reference to it could then resolve (GPT review of #193, round 49: R49-5). `where` names the ledger
+function dispatchLink(records, disp, where = '') {
+  const dec = decisionOf(records, disp);
+  const task = disp['task-id'];
+  if (Object.hasOwn(disp, 'decision-seq') && !dec) return { dec, why: ` names decision seq ${disp['decision-seq']}, which is not an earlier decision of ${task}${where}` };
+  if (!dec) return { dec, why: `, written without decision-seq, follows no decision of ${task}${where}: a dispatch is made under an earlier decision of its task` };
+  if (disp['brief-fingerprint'] != null && disp['brief-fingerprint'] !== dec['brief-fingerprint']) return { dec, why: ` carries another Brief than decision seq ${dec.seq}, the decision it names` };
+  return { dec, why: null };
+}
 // the Brief a dispatch was handed, the one its Outcome names: its own fingerprint, or, for a dispatch that carries none
 // (one the lead recorded by hand), its decision's; none for a decision without a Brief (GPT review of #193, round 48:
 // R48-1)
@@ -3329,6 +3339,9 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   assertClock(st, now, o['task-id']);
   const disp = st.dispatched.get(ownerId);
   if (!disp) throw refused(`no dispatch of ${ownerId} recorded for task ${o['task-id']}; an outcome must reference a dispatch`);
+  // the dispatch's link to its decision, as a reference to this Outcome will check it (R49-5)
+  const { why } = dispatchLink(st.records, disp);
+  if (why) throw refused(`dispatch seq ${disp.seq} of ${ownerId}${why}: an Outcome is recorded for a dispatch made under an earlier decision of its task, with that decision's Brief`);
   // the Outcome answers this dispatch, so it names this dispatch's Brief (dispatchBrief). Any Brief recorded for the task
   // let an accepted Outcome name a first decision's Brief for the dispatch of a second (GPT review of #193, round 48:
   // R48-1)
