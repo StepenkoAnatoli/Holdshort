@@ -234,6 +234,18 @@ def apfs_refused(e: OSError) -> bool:
     return False
 
 
+def link_refused(e: OSError) -> bool:
+    """Whether `e`, raised by os.symlink(), says this host makes no link: Windows grants this account no right to
+    one (ERROR_PRIVILEGE_NOT_HELD, 1314), or a POSIX file system or system call makes none (EPERM, EOPNOTSUPP,
+    ENOSYS, as symlink(2) gives them). The one failure a test that needs a link skips on; anything else (EIO,
+    ENOSPC, EEXIST, EACCES, ...) is no want of links, and is raised by the caller (GPT review of 4c257ce,
+    R42-F2)."""
+    if sys.platform == "win32":
+        return getattr(e, "winerror", None) == 1314
+    return e.errno in {errno.EPERM, errno.ENOSYS, *(getattr(errno, n) for n in ("EOPNOTSUPP", "ENOTSUP")
+                                                    if hasattr(errno, n))}
+
+
 def listing(*entries: tuple[str, str]) -> str:
     """A cmdkey-style listing (target, user) with the real block structure."""
     blocks = []
@@ -3598,6 +3610,17 @@ class CredentialHygiene(unittest.TestCase):
         for text in (FAKE_PAT, *hidden):
             self.assertNotIn(text, said)
 
+    def _link_or_skip(self, target, link: Path, why: str = "") -> None:
+        """os.symlink(target, link), or a skip where this host makes no link (link_refused()); any other failure
+        is raised (GPT review of 4c257ce, R42-F2). The skip names the link and the system's words, not the target,
+        which may be a credential's text."""
+        try:
+            os.symlink(target, link)
+        except OSError as e:
+            if not link_refused(e):
+                raise
+            self.skipTest(f"no link here: {link}: {e.strerror}{why}")
+
     def test_c64_a_link_the_commit_holds_is_refused_wherever_a_lookup_meets_it(self):
         """Break test of a03f4bb, H2: a checkout with core.symlinks=false (Git for Windows' usual setting; any
         checkout may set it) holds a link the commit holds as a regular file of the link's target text, and git
@@ -3645,21 +3668,20 @@ class CredentialHygiene(unittest.TestCase):
                 # git, asked for a link symlink() cannot make here, says "unable to create symlink", exits 1 and
                 # writes no file: no link here, as for the cases below; check=True made it an error (break test of
                 # 43b032e, H5). Only where a link cannot be made beside it: where one can, git's failure is not for
-                # want of links, and any failure was a skip (GPT review of 14aef33, R41-F2)
-                try:
-                    os.symlink("../shared/credentials", tmp / "can-link-c64")
-                except OSError as e:
-                    self.skipTest(f"no link here: {e}; git could not make one either "
-                                  f"({made.stderr.decode(errors='replace').strip()})")
-                self.fail(f"git checkout-index failed where a link can be made (exit {made.returncode}): "
-                          f"{made.stderr.decode(errors='replace').strip()}")
+                # want of links, and any failure was a skip (GPT review of 14aef33, R41-F2). The link asked of
+                # Python is the one git was asked for, its target and its place, and only a refusal of links
+                # (link_refused()) skips: any other failure fails the test (GPT review of 4c257ce, R42-F2)
+                said = made.stderr.decode(errors="replace").strip()
+                tree.mkdir(parents=True, exist_ok=True)
+                self._link_or_skip(line, tree / ".git-credentials", f"; git could not make one either ({said})")
+                self.fail(f"git checkout-index failed where a link can be made (exit {made.returncode}): {said}")
             if not os.path.islink(tree / ".git-credentials"):
                 # a git that wrote no link and said nothing: the target's text as a file, as main's view holds it
                 done, said = self._run_committed(tmp, env, checkout, tree)
                 self.assertEqual(done, 1, said)
                 self.assertNotIn(FAKE_PAT, said)
             else:
-                self._refused_unread(tmp, env, checkout, tree, ".git-credentials", "shared/credentials")
+                self._refused_unread(tmp, env, checkout, tree, ".git-credentials", line)    # the link's target
         cases = (
             # (case, the commit's entries: name -> a link's target or a file's text, the working tree's, refused)
             ("core.symlinks=true, the same link in the working tree", {".git-credentials": ("link", line)},
@@ -3693,20 +3715,14 @@ class CredentialHygiene(unittest.TestCase):
                         if kind == "file":
                             (root / name).write_text(content, encoding="utf-8")
                             continue
-                        try:
-                            os.symlink(content, root / name)
-                        except OSError as e:
-                            self.skipTest(f"no link here: {e}")
+                        self._link_or_skip(content, root / name)
                 hidden = [content for kind, content in commit.values() if kind == "link"]
                 self._refused_unread(tmp, env, checkout, tree, refused, *hidden)
         with self.subTest(case="a link entry of the commit's secrets dir: flagged by name"), \
                 tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             env, checkout, tree = self._secrets_dir_case(tmp, "router-key-file")
-            try:
-                os.symlink("nowhere-c64", tree / ".secrets" / "holdshort" / "linked-key")
-            except OSError as e:
-                self.skipTest(f"no link here: {e}")
+            self._link_or_skip("nowhere-c64", tree / ".secrets" / "holdshort" / "linked-key")
             done, said = self._run_committed(tmp, env, checkout, tree)
             self.assertEqual(done, 1, said)
             self.assertIn("committed-credential: commit:plaintext-file:linked-key", said)
@@ -3717,10 +3733,7 @@ class CredentialHygiene(unittest.TestCase):
             env, checkout, tree = self._link_case(tmp)
             (tmp / "outside").mkdir()
             (tmp / "outside" / "creds").write_text(line + "\n", encoding="utf-8")
-            try:
-                os.symlink(tmp / "outside" / "creds", checkout / ".git-credentials")
-            except OSError as e:
-                self.skipTest(f"no link here: {e}")
+            self._link_or_skip(tmp / "outside" / "creds", checkout / ".git-credentials")
             done, said = self._run_committed(tmp, env, checkout, tree)
             self.assertEqual(done, 0, said)                 # the commit holds nothing there
             own = self._user_run(tmp, env, checkout)

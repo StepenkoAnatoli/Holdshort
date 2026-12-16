@@ -64,6 +64,13 @@ RAW = {
 }
 
 
+def windows_link_refused(e: OSError) -> bool:
+    """Whether `e`, raised by os.symlink(), is Windows refusing this account a link (ERROR_PRIVILEGE_NOT_HELD,
+    1314): the one failure the tests that need a link skip on. Any other failure, and any failure elsewhere, is
+    raised by the caller (GPT review of 4c257ce, R42-F2: a skip on any OSError hid other failures)."""
+    return sys.platform == "win32" and getattr(e, "winerror", None) == 1314
+
+
 def fresh_db(td: Path) -> Path:
     p = td / "m.db"
     ms.open_store(p).close()
@@ -216,7 +223,7 @@ class MessageSchema(unittest.TestCase):
             try:
                 os.symlink(Path(td) / "elsewhere.db", nowhere)
             except OSError as e:
-                if sys.platform != "win32":
+                if not windows_link_refused(e):
                     raise
                 self.skipTest(f"this Windows account may not make a link: {e}")
             with self.subTest(kind="a link that leads nowhere"):
@@ -372,7 +379,7 @@ class MessageSchema(unittest.TestCase):
             try:
                 os.symlink(Path(td) / "nowhere-wal", Path(f"{real}-wal"))
             except OSError as e:
-                if sys.platform != "win32":
+                if not windows_link_refused(e):
                     raise
                 self.skipTest(f"this Windows account may not make a link: {e}")
             with self.subTest(wal="a link that leads nowhere"):
