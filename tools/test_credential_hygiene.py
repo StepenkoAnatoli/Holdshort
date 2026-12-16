@@ -4126,7 +4126,13 @@ class CredentialHygiene(unittest.TestCase):
         Control: the commit's value holds a lone CR, which git reads as a space (`1 2`, which it refuses for
         core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each.
         (Break test of c89759a, H2: an eol=crlf attribute ends the two copies' lines differently only where the two
-        checkouts read different attributes, as in the third case; one both read ends both in CRLF.)"""
+        checkouts read different attributes, as in the third case; one both read ends both in CRLF.)
+
+        GPT review of 99331a9, R45-F1: a rule that dropped every CR from the working tree's file, and took only CRLF
+        for LF in the commit's, passed all four. The mirror of the last control does not: the working tree's file
+        holds a lone CR in a value, where the commit's holds the value without it; still refused. The value is a key
+        of its own, not core.abbrev, so that the check's own git, which reads the working tree's file through the
+        include, does not die on it before the comparison is made."""
         lf = b"[core]\n\tabbrev = 9\n"
         for case, working, made, commit, refused in (
                 ("the commit's lines, ending in CRLF", "9", "autocrlf", lf, False),
@@ -4134,7 +4140,9 @@ class CredentialHygiene(unittest.TestCase):
                 ("the hook's checkout ending the commit's lines in CRLF, the working tree LF", "9", "attribute", None,
                  False),
                 ("control: a lone CR in the commit's value, which git reads as a space", "12", "plain",
-                 b"[core]\n\tabbrev = 1\r2\n", True)):
+                 b"[core]\n\tabbrev = 1\r2\n", True),
+                ("control: a lone CR in the working tree's value, which git reads as a space",
+                 "9\n[team]\n\tname = 1\r2", "plain", b"[core]\n\tabbrev = 9\n[team]\n\tname = 12\n", True)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 env, checkout, tree = self._link_case(tmp)
