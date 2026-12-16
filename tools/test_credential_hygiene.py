@@ -3987,7 +3987,11 @@ class CredentialHygiene(unittest.TestCase):
         as a file git may leave unread, as an include under a condition that does not hold is. Git is the oracle for
         each case: `git config --list` in the checkout exits 0 with the extension unset, false, last set false, or
         set only in an include or the global file, and the check passes; with it true, or last set true, git cannot
-        run and the check fails closed. Each case asserts that the check still asked git to expand the include."""
+        run and the check fails closed. Each case asserts that the check still asked git to expand the include.
+        GPT review of 4c257ce, R42-F1: git honours the extension only where the same file sets
+        core.repositoryformatversion other than -1 (read_repository_format() clears the format otherwise). With the
+        extension true and the version not set, or -1, git leaves config.worktree unread and the check passes; with
+        version 1, the control, git reads it and the check fails closed."""
         real = cch.subprocess
         include = "~holdshort-no-such-user-c69/inc.cfg"
 
@@ -4013,10 +4017,15 @@ class CredentialHygiene(unittest.TestCase):
              False),
             ("set in an include alone", "[include]\n\tpath = ext-c69.cfg\n", {"ext-c69.cfg": on}, None, False),
             ("set in the global file alone", "", {}, on, False),
+            ("format version not set", on, {}, None, False),
+            ("format version -1", on, {}, None, False),
             ("control: extension true", on, {}, None, True),
             ("control: last set true", "[extensions]\n\tworktreeConfig = false\n\tworktreeConfig = true\n", {},
              None, True),
+            ("control: format version 1", on, {}, None, True),
         )
+        # the version each case gives core.repositoryformatversion in place of git init's 0 (None: none at all)
+        versions = {"format version not set": None, "format version -1": "-1", "control: format version 1": "1"}
         for case, local, beside, global_config, read in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
@@ -4032,6 +4041,13 @@ class CredentialHygiene(unittest.TestCase):
                     env["GIT_CONFIG_GLOBAL"] = str(tmp / "global-c69.cfg")
                 with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
                     f.write(local)
+                if case in versions:
+                    config = (checkout / ".git" / "config").read_text(encoding="utf-8")
+                    self.assertIn("\trepositoryformatversion = 0\n", config, "precondition: git init's version")
+                    version = versions[case]
+                    config = config.replace("\trepositoryformatversion = 0\n",
+                                            "" if version is None else f"\trepositoryformatversion = {version}\n")
+                    (checkout / ".git" / "config").write_text(config, encoding="utf-8")
                 for name, text in beside.items():
                     (checkout / ".git" / name).write_text(text, encoding="utf-8")
                 (checkout / ".git" / "config.worktree").write_text(f"[include]\n\tpath = {include}\n",

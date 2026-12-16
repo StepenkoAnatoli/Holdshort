@@ -814,23 +814,32 @@ def repository_config_files(checkout: Path, env: dict) -> list[str]:
 
 def worktree_config_read(common_config: str, checkout: Path) -> bool:
     """Whether git reads <git dir>/config.worktree in `checkout`: only where the repository's common config file,
-    `common_config` as repository_config_files() names it, itself sets extensions.worktreeConfig true, its last
-    value winning (setup.c check_repo_format() and handle_extension_v0() read that file alone, with no includes, in
-    a repository of format 0 or 1). Shown with git 2.43: set in an include, the global file, -c or
-    GIT_CONFIG_COUNT, it leaves config.worktree unread. Asked of git's own parser, which reads the one file so
-    (`git config --file <it> --no-includes --type=bool --get`, which -c does not reach either): `false`, or no
-    such key (exit 1, nothing printed), is unread. Any other answer, a value git refuses (which stops git in the
-    checkout) or git not running, is taken as read, the stricter (GPT review of 14aef33, R41-F1)."""
-    try:
-        proc = subprocess.run(["git", "-C", str(checkout), "config", "--file",
-                               user_checkout.raw_path(common_config, checkout), "--no-includes", "--type=bool",
-                               "--get", "extensions.worktreeConfig"], env=git_env(), capture_output=True,
-                              timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return True
-    if proc.returncode == 1 and not proc.stdout:
+    `common_config` as repository_config_files() names it, itself sets extensions.worktreeConfig true and sets
+    core.repositoryformatversion, other than -1, each its last value winning (setup.c check_repo_format() and
+    handle_extension_v0() read that file alone, with no includes; read_repository_format() clears the format, the
+    extension with it, where the version is -1 or not set). Shown with git 2.43: set in an include, the global file,
+    -c or GIT_CONFIG_COUNT, the extension leaves config.worktree unread, and so it does with the version not set or
+    -1 (GPT review of 4c257ce, R42-F1); a version above 1 leaves the repository unread. Asked of git's own parser,
+    which reads the one file so (`git config --file <it> --no-includes --type=int|bool --get`, which -c does not
+    reach either): the version not set (exit 1, nothing printed) or -1, or the extension `false` or not set, is
+    unread. Any other answer, a value git refuses (which stops git in the checkout) or git not running, is taken as
+    read, the stricter (GPT review of 14aef33, R41-F1)."""
+    def ask(key: str, kind: str) -> bytes | None:
+        """The key's last value as git reads it as `kind`, b"" where it is not set, None for any other answer."""
+        try:
+            proc = subprocess.run(["git", "-C", str(checkout), "config", "--file",
+                                   user_checkout.raw_path(common_config, checkout), "--no-includes",
+                                   f"--type={kind}", "--get", key], env=git_env(), capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode == 1 and not proc.stdout:
+            return b""
+        value = proc.stdout.rstrip(b"\r\n")
+        return value if proc.returncode == 0 and value else None
+
+    if ask("core.repositoryformatversion", "int") in (b"", b"-1"):
         return False
-    return not (proc.returncode == 0 and proc.stdout.rstrip(b"\r\n") == b"false")
+    return ask("extensions.worktreeConfig", "bool") not in (b"", b"false")
 
 
 def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]:
