@@ -773,8 +773,10 @@ class LocalState(unittest.TestCase):
         in the cut. git's fatal and error lines now come first, the rest in git's order, and the cut is counted.
         Break test of 4ef0c36, H5: an error line longer than the start the cut keeps, before the fatal line (git
         writes `error: could not expand include path '<path>'` before `fatal: bad config line`), pushed the fatal
-        line into the cut; the fatal line now comes first, then the error lines, each in git's order. git answers at
-        the gate's subprocess.run."""
+        line into the cut; the fatal line now comes first, then the error lines, each in git's order. Break test of
+        c89759a, H5: git's lines end at LF, and str.splitlines() ended one at U+2028 too, which git writes as it is,
+        so an include path holding U+2028 and then `fatal: ` gave a fragment ranked as git's fatal line, and git's
+        own fell in the cut; the lines are now split at LF alone. git answers at the gate's subprocess.run."""
         with tempfile.TemporaryDirectory() as td:
             own = Path(td).resolve() / "checkout"
             _git("init", "-q", str(own), cwd=Path(td))
@@ -792,6 +794,9 @@ class LocalState(unittest.TestCase):
                 ("an error longer than the start kept, the cause, then hints",
                  f"error: could not expand include path '~u/{'p' * 800}'\n" + fatal + hints,
                  "fatal: the cause git gave; error: could not expand include path '~u/ppp"),
+                ("an error line holding U+2028 and then `fatal: `, the cause, then hints",
+                 f"error: could not expand include path '~u/{'a' * 300}\u2028fatal: {'z' * 800}'\n" + fatal + hints,
+                 "fatal: the cause git gave; error: could not expand include path '~u/aaa"),
                 ("few lines, kept whole", "warning: w\n" + fatal + "hint: h\n",
                  "fatal: the cause git gave; warning: w; hint: h"),
             )
@@ -809,13 +814,14 @@ class LocalState(unittest.TestCase):
                     exited, said = why[0].split(": ", 1)
                     self.assertEqual(exited, "git exited 128")
                     self.assertTrue(said.startswith(begins), said[:200])
-                    whole = len(stderr.splitlines()) < 10
+                    lines = [line for line in stderr.split("\n") if line]        # git's lines end at LF
+                    whole = len(lines) < 10
                     if whole:
                         self.assertEqual(said, begins)
                     else:
                         self.assertEqual(len(said), gate.GIT_SAID_MAX, said)
                         self.assertEqual(said.count(gate.GIT_SAID_CUT), 1, said)
-                        rest = [line for line in stderr.splitlines() if not line.startswith(("fatal:", "error:"))]
+                        rest = [line for line in lines if not line.startswith(("fatal:", "error:"))]
                         self.assertTrue(said.endswith(rest[-1]), said[-200:])     # git's last other line
 
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):

@@ -250,7 +250,9 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     line was then told for the cause, and with enough lines around it the cause fell in the cut (break test of 4ef0c36,
     H4). The fatal line comes before the error lines: git writes `error: could not expand include path '<path>'` before
     its `fatal: bad config line`, and an error line longer than the start the cut keeps pushed the fatal line into the
-    cut (break test of 4ef0c36, H5).
+    cut (break test of 4ef0c36, H5). Its lines are split where git ends them, at LF: str.splitlines() also ended one
+    at U+2028, U+2029 or U+0085, which git writes as they are, so an include path holding one and then `fatal: `
+    gave a fragment ranked as git's fatal line, and git's own fell in the cut (break test of c89759a, H5).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -281,7 +283,8 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
     if done.returncode != 0:
-        lines = [line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+        wrote = done.stderr.decode("utf-8", "replace").split("\n")      # git ends its lines at LF alone
+        lines = [line.strip() for line in wrote if line.strip()]
         rank = [0 if line.startswith("fatal:") else 1 if line.startswith("error:") else 2 for line in lines]
         said = "; ".join(line for _, line in sorted(zip(rank, lines), key=lambda ranked: ranked[0]))
         if len(said) > GIT_SAID_MAX:
