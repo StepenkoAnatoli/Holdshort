@@ -1364,7 +1364,10 @@ class StrictCanary:
                         f"this run was found by head, base and title ({reads} reads over "
                         f"{self.poll_timeout:g}s); nothing was closed"
                     )
-            else:
+            elif not self._closed_pr_found(pulls):
+                # The create got no answer: a pull request may exist all the
+                # same, and may already be closed or merged. A merged one is
+                # the regression; a closed one needs no closing.
                 self.cleanup.append(
                     f"no pull request of this run found after its create response was lost "
                     f"({reads} reads over {self.poll_timeout:g}s; absence not proven)"
@@ -1385,8 +1388,8 @@ class StrictCanary:
         ]
 
     def _closed_pr_found(self, open_listing) -> bool:
-        """After a 2xx create with no usable number and no open pull request on
-        the branch: True if exactly one pull request of this run is in the
+        """After a create whose answer was lost (a 2xx with no usable number,
+        or no answer at all) and no open pull request on the branch: True if exactly one pull request of this run is in the
         closed listing, with a usable number and state "closed", and every
         other entry that bears its number, in either listing and however
         incomplete, agrees: none in the open listing, none with another state.

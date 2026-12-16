@@ -3262,6 +3262,28 @@ class BreakTest8c00d58(unittest.TestCase):
     MERGED = {"number": 99, "state": "closed", "merged_at": "2026-12-16T00:00:00Z",
               "base": {"ref": "main"}}
 
+    def _lost_without_status(self, closed_listing):
+        class LostWithoutStatus(FakeApi):
+            # The create gets no answer at all (no status), yet the pull
+            # request exists; it is not in the open listing.
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("POST pulls: TimeoutError: timed out")
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    if "state=closed" not in path:
+                        return 200, []
+                    ref = path.split("%3A", 1)[-1].split(":", 1)[-1].split("&")[0]
+                    return 200, [dict(pull, title=self.pr_title, head={"ref": ref, "sha": HEAD1})
+                                 for pull in closed_listing]
+                return super().call(method, path, body)
+
+        api = LostWithoutStatus()
+        canary, code, _ = run_probe_clocked(api)
+        return api, canary, code
+
     def test_g1_a_merge_this_run_never_sent_is_not_reported_as_an_accepted_stale_merge(self):
         # On F1's path the run made no merge request: someone else merged its
         # pull request. The report said "a stale merge was accepted" as fact.
@@ -3285,6 +3307,26 @@ class BreakTest8c00d58(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(canary.merged)
         self.assertIn("a stale merge was accepted", sc.render(canary))
+
+    def test_g2_a_create_with_no_answer_whose_pr_was_merged_is_a_regression(self):
+        # F1's merged check ran only after a 2xx create with a lost body. With
+        # no answer at all the closed listing was never read: merged=False,
+        # no alarm, no revert instruction.
+        api, canary, code = self._lost_without_status([self.MERGED])
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+        self.assertTrue(api.calls_matching("GET", "state=closed"))
+
+    def test_g2_controls_closed_is_already_closed_and_none_is_absence_not_proven(self):
+        closed = dict(self.MERGED, merged_at=None)
+        api, canary, code = self._lost_without_status([closed])
+        self.assertFalse(canary.merged)
+        self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+        api, canary, code = self._lost_without_status([])
+        self.assertFalse(canary.merged)
+        self.assertTrue(any("absence not proven" in entry for entry in canary.cleanup))
 
 
 class MergeOf202(unittest.TestCase):
