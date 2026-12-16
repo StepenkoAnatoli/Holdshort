@@ -1551,6 +1551,24 @@ def render(canary: StrictCanary) -> str:
     return "\n".join(lines)
 
 
+def _say(text: str, **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII
+    locale with Python's UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) stdout is
+    ASCII, and the report's em dash raised UnicodeEncodeError out of print():
+    a traceback and exit 1 in place of the run's own code (3, 0 or the FAIL's
+    1) and its report. A line the stream can hold prints unchanged; one it
+    cannot is written with backslash escapes for what it cannot hold, as the
+    repository's other tools do."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Self-prove the strict-mode stale-base refusal.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO),
@@ -1572,25 +1590,25 @@ def main(argv: list[str] | None = None) -> int:
 
     problem = polling_error(args.timeout, args.poll_interval) or target_error(args.repo, args.api_root)
     if problem:
-        print(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
+        _say(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
         return 2
     run_id = args.run_id
     if run_id is not None and run_id_error(run_id):
-        print(f"strict-canary: {run_id_error(run_id)} — refusing to start", file=sys.stderr)
+        _say(f"strict-canary: {run_id_error(run_id)} — refusing to start", file=sys.stderr)
         return 2
     if run_id is None:
         try:
             run_id = default_run_id()
         except ValueError as exc:
-            print(f"strict-canary: {exc} — refusing to start", file=sys.stderr)
+            _say(f"strict-canary: {exc} — refusing to start", file=sys.stderr)
             return 2
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
-        print("strict-canary: no token in GH_TOKEN/GITHUB_TOKEN — refusing to guess", file=sys.stderr)
+        _say("strict-canary: no token in GH_TOKEN/GITHUB_TOKEN — refusing to guess", file=sys.stderr)
         return 2
     if not _TOKEN_RE.fullmatch(token):
-        print("strict-canary: the token in GH_TOKEN/GITHUB_TOKEN holds whitespace, a newline or a "
+        _say("strict-canary: the token in GH_TOKEN/GITHUB_TOKEN holds whitespace, a newline or a "
               "non-ASCII character, so it cannot be sent as a header (the value is not shown) — "
               "refusing to start", file=sys.stderr)
         return 2
@@ -1603,7 +1621,7 @@ def main(argv: list[str] | None = None) -> int:
         poll_interval=args.poll_interval,
     )
     code = canary.run()
-    print(render(canary))
+    _say(render(canary))
     return code
 
 

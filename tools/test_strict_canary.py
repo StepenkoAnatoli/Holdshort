@@ -3219,6 +3219,37 @@ class BreakTestE54771b(unittest.TestCase):
         self.assertFalse(canary.merged)
         self.assertIn("PR #99 was created and is already closed", canary.cleanup)
 
+    def test_f2_the_report_prints_on_an_ascii_console_and_keeps_the_exit_code(self):
+        # LC_ALL=C with PYTHONUTF8=0 gives an ASCII stdout; the report's em
+        # dash raised UnicodeEncodeError out of print(): exit 1 and a
+        # traceback in place of the run's own code and report.
+        import contextlib
+        import os
+        from unittest import mock
+
+        class NameTaken(FakeApi):
+            # The branch name is already taken: CANNOT PROBE (exit 3) at once.
+            def call(self, method, path, body=None):
+                if method == "GET" and "/git/ref/heads/" in path:
+                    self.calls.append((method, path, body))
+                    return 200, {"object": {"sha": "f" * 40}}
+                return super().call(method, path, body)
+
+        for api, expected in ((FakeApi(), 0), (NameTaken(), 3)):
+            with self.subTest(expected=expected):
+                raw = io.BytesIO()
+                out = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}), \
+                        mock.patch.object(sc, "GitHub", lambda *a, **k: api), \
+                        contextlib.redirect_stdout(out):
+                    code = sc.main(["--repo", REPO, "--run-id", "test-run",
+                                    "--timeout", "60", "--poll-interval", "0.01"])
+                out.flush()
+                self.assertEqual(code, expected)
+                text = raw.getvalue().decode("ascii")
+                self.assertIn("strict-canary: ", text)
+                self.assertIn("\\u2014", text)
+
 
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
