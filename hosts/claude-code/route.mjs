@@ -565,7 +565,9 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   const bySeq = Object.hasOwn(disp, 'decision-seq');
   const dec = decisionOf(store.records, disp);
   if (bySeq && !dec) return `${ref.path}'s dispatch seq ${disp.seq} names decision seq ${disp['decision-seq']}, which is not an earlier decision of ${ref.task} in ${ledgerPath(dir)}`;
-  if (dec && disp['brief-fingerprint'] != null && disp['brief-fingerprint'] !== dec['brief-fingerprint']) return `${ref.path}'s dispatch seq ${disp.seq} carries another Brief than decision seq ${dec.seq}, the decision it names`;
+  // a dispatch written before decision-seq was made under the task's decision before it, which must stand (R49-3)
+  if (!dec) return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, follows no decision of ${ref.task} in ${ledgerPath(dir)}: a dispatch is made under an earlier decision of its task`;
+  if (disp['brief-fingerprint'] != null && disp['brief-fingerprint'] !== dec['brief-fingerprint']) return `${ref.path}'s dispatch seq ${disp.seq} carries another Brief than decision seq ${dec.seq}, the decision it names`;
   if (o.ts != null && isoMs(o.ts) === null) return `${ref.path} has a ts that is not ${ISO_TIME}`;
   const ts = o.ts ?? rec.ts;
   if (isoOf(isoMs(ts)).slice(0, 10) !== ref.date) return `${ref.path} was recorded ${ts}, not on ${ref.date}`;
@@ -573,10 +575,19 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   if (!m) return `no decision file for ${ref.task} in ${join(dir, 'decisions')}`;
   if (m.category !== ref.category) return `${ref.task} was decided as ${m.category}, not ${ref.category}`;
   // the tier of the decision the outcome's dispatch was made under, from that decision's own file, whose Brief is the
-  // ledger decision's (R48-2); a dispatch written before decision-seq, the task's latest (as learn() counts it)
-  if (bySeq && !Object.hasOwn(m.declared, dec.seq)) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
-  if (bySeq && m.briefs[dec.seq] !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
-  const declared = bySeq ? m.declared[dec.seq] : m.latestDeclared;
+  // ledger decision's (R48-2). A dispatch written before decision-seq was made under the task's decision before it, read
+  // from its file as well when it has one; a hand-walked decision has none (its file names no ledger seq), and that file
+  // stands for it only when it is the task's one decision and no file of the task names a ledger seq, so that the file is
+  // that decision's. The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was
+  // cited at a later decision's T3 (GPT review of #193, round 49: R49-3)
+  const filed = Object.hasOwn(m.declared, dec.seq);
+  if (bySeq && !filed) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
+  if (filed && m.briefs[dec.seq] !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
+  if (!filed) {
+    const n = store.records.filter((r) => r.kind === 'decision' && r['task-id'] === ref.task).length;
+    if (n !== 1 || m.latestSeq !== 0) return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}; the task's other decision files do not tell its tier (${ref.task} has ${n} decision${n === 1 ? '' : 's'} in ${ledgerPath(dir)}, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`;
+  }
+  const declared = filed ? m.declared[dec.seq] : m.latestDeclared;
   const tier = ref.tier ?? 'T1';
   if (declared) {
     if (declared !== tier) return `${ref.task} was decided at ${declared}, not ${tier}`;
@@ -2554,11 +2565,14 @@ function learn(policy, records, catMap, reference = () => null) {
     const entry = typeof m === 'string' ? { category: m, tier: 'T1', tiers: {}, declared: {}, latestDeclared: null } : m;
     const cat = entry?.category ?? 'unknown';
     const d = dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`);
-    // the tier of the decision the dispatch was made under, else the task's (a dispatch recorded without decision-seq)
+    // the decision the dispatch was made under: the one its decision-seq names, or, for a dispatch recorded without
+    // decision-seq, the task's decision before it, not the task's latest (GPT review of #193, round 49: R49-3)
+    const ds = d ? (Object.hasOwn(d, 'decision-seq') ? d['decision-seq'] : decisionOf(records, d)?.seq) : undefined;
+    // that decision's tier, else the task's (a decision with no file at its ledger seq: a hand-walked one)
     // an own entry only (R41-1): the ledger admits a positive integer, but a caller may give records it never read
-    const tier = (d && entry?.tiers && Object.hasOwn(entry.tiers, d['decision-seq']) ? entry.tiers[d['decision-seq']] : null) || entry?.tier || 'T1';
+    const tier = (ds !== undefined && entry?.tiers && Object.hasOwn(entry.tiers, ds) ? entry.tiers[ds] : null) || entry?.tier || 'T1';
     // the tier that decision declares, null for none: a typed reference to this outcome carries it, or none (E1, E7)
-    const declared = (d && entry?.declared && Object.hasOwn(entry.declared, d['decision-seq']) ? entry.declared[d['decision-seq']] : entry?.latestDeclared) ?? null;
+    const declared = (ds !== undefined && entry?.declared && Object.hasOwn(entry.declared, ds) ? entry.declared[ds] : entry?.latestDeclared) ?? null;
     const label = tiered && cat !== 'unknown' ? `${cat}@${tier}` : cat;
     const s = ownEntry(ownEntry(stats, pid, () => ({})), label, () => ({ ...Object.fromEntries(OUTCOMES.map((o) => [o, 0])), deviations: 0 }));
     s[value] += 1;

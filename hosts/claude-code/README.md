@@ -640,8 +640,13 @@ earlier decision record of that task in the ledger, the Brief the dispatch carri
 decision file must be in `decisions/` at that ledger seq with the same Brief; two decision files at one ledger seq that
 differ in their Brief are refused like two that differ in category or tier, and the tier checked below is that
 decision's (GPT review of #193, round 48: R48-2; before, a `decision-seq` naming no decision fell back to the task's
-latest decision). A dispatch written before `decision-seq` stands for the task's latest decision before it, and its
-tier is the task's latest decision file's. The tier on a reference is
+latest decision). A dispatch written before `decision-seq` stands for the task's latest decision before it (there must
+be one), and its tier is that decision's file's, at its ledger seq; a hand-walked decision has no such file (its file
+names no ledger seq), and its file stands for it only when it is the task's one decision in the ledger and no file of
+the task names a ledger seq, as for the committed `sr-host-build`, `sr-host-review` and `gsi-u5-rereview4`; otherwise
+the reference is refused, since the task's other files do not tell that decision's tier (GPT review of #193, round 49:
+R49-3; before, the task's latest decision file stood for every such dispatch, so an outcome of a first decision at T2
+was cited, and counted, at a later decision's T3). The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and
@@ -2303,8 +2308,9 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
 3. **The learning loop reads the tier of the dispatch's own decision.** D7 says per task; Item 3 has the lead raise a
    tier and decide the same task again after a `verification-failed` outcome, and a per-task tier would then count the
    first, failed dispatch at the raised tier, hiding a demotion of the lower one. `learn()` reads the dispatch's
-   `decision-seq` and that decision file's tier, falling back to the task's for a dispatch recorded without one (the
-   hand-walked records). Pinned by a test; the lead may revert to the per-task reading.
+   `decision-seq` and that decision file's tier; for a dispatch recorded without one, the task's decision before it,
+   and the task's tier only when that decision has no file at its ledger seq (the hand-walked records; R49-3). Pinned
+   by a test; the lead may revert to the per-task reading.
 4. **Every pre-revision outcome counts at T1.** By D7 a decision without a tier counts at T1, so `rate` on the
    committed ledger under host-policy-5 shows `cc-opus-high build-ui@T1`, `fix@T1`, `review@T1` (15 outcomes, no
    proposals), while the re-declaration reads those units as T2 or T3. Under rule 5 a fail at T1 is a fail at every

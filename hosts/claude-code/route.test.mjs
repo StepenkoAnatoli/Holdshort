@@ -12518,3 +12518,65 @@ test('GPT review of #193, round 49 (R49-2): a reference\'s outcome record answer
     "outcome seq 2 answering dispatch seq 3: exit 2 invalid policy: trace/outcomes/ref-t2-2.json's outcome record ref-t2 seq 2 answers dispatch seq 3, recorded after it: an Outcome answers a dispatch recorded before it"
   ]);
 });
+
+// R49-3: a dispatch written before decision-seq counts, and is cited, at the tier of the decision it was made under,
+// the task's decision before it, not the task's latest. The resolver and learn() read the task's latest decision file for
+// every such dispatch, so an outcome of a first decision at T2 counted, and was cited, at a later decision's T3. With no
+// file at that decision's seq (a hand-walked decision), the task's latest file stands for it only when the task has that
+// one decision in the ledger and no file of it names a ledger seq
+test('GPT review of #193, round 49 (R49-3): a dispatch written before decision-seq counts at the tier of the decision before it', () => {
+  const store = tmp();
+  const trace = join(store, 'trace');
+  const pol = loadPolicy(HP5_OFF_PATH);
+  const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+  const decideAt = (tier, over = {}) => decide(reqFor(pol, 'fix', { taskId: 'r493', difficultyTier: tier, now: LATE, ...over }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+  // decision seq 1 at T2, dispatch 2, accepted 3, decision seq 4 at T3 for another unit; the dispatch's decision-seq dropped
+  const first = decideAt('T2');
+  dispatch('r493', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+  recordOutcome(outcome({ 'task-id': 'r493', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+  decideAt('T3', { unit: 'new-unit' });
+  const ledger = join(trace, 'ledger.jsonl');
+  writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => {
+    if (!l) return l;
+    const { 'decision-seq': _, ...r } = JSON.parse(l);
+    return r.kind === 'dispatch' ? JSON.stringify(r) : l;
+  }).join('\n'));
+  const read = [];
+  const learnt = (label) => {
+    const r = rate({ traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE });
+    read.push(`${label}: rate counts ${Object.entries(r.stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+  };
+  const cite = (label, tier) => {
+    const line = `outcome: r493 fix@${tier} accepted 2026-10-18 (trace/outcomes/r493-3.json)`;
+    try { read.push(`${label}, cited at ${tier}: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${label}, cited at ${tier}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '').replaceAll(store, '<store>')}`); }
+  };
+  learnt('both decisions filed');
+  cite('both decisions filed', 'T2');
+  cite('both decisions filed', 'T3');
+  // the first decision's file gone: its tier cannot be told from the task's latest file, which is the second decision's
+  rmSync(join(trace, 'decisions', 'r493-1.json'));
+  cite('the first decision\'s file gone', 'T3');
+  // controls: one decision, hand-walked (its file names no ledger seq): the file stands for it, as for the committed
+  // sr-host-build, sr-host-review and gsi-u5-rereview4
+  const once = tmp();
+  refStore();
+  cpSync(REF_TRACE, join(once, 'trace'), { recursive: true });
+  const onceLedger = join(once, 'trace', 'ledger.jsonl');
+  writeFileSync(onceLedger, readFileSync(onceLedger, 'utf8').split('\n').map((l) => {
+    if (!l) return l;
+    const { 'decision-seq': _, ...r } = JSON.parse(l);
+    return r.kind === 'dispatch' ? JSON.stringify(r) : l;
+  }).join('\n'));
+  const file = join(once, 'trace', 'decisions', 'ref-t2-1.json');
+  const { 'ledger-seq': _, ...hand } = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify(hand));
+  try { read.push(`one hand-walked decision, cited at T2: loads ${loadPolicy(withLine('cc-opus-high', REF_T2, once))['policy-revision']}`); } catch (e) { read.push(`one hand-walked decision, cited at T2: exit ${e.code} ${e.message}`); }
+  const DECISIONS = '<store>/trace/decisions';
+  assert.deepEqual(read, [
+    'both decisions filed: rate counts fix@T2 accepted 1',
+    'both decisions filed, cited at T2: loads host-policy-5',
+    'both decisions filed, cited at T3: exit 2 invalid policy: r493 was decided at T2, not T3',
+    `the first decision's file gone, cited at T3: exit 2 invalid policy: trace/outcomes/r493-3.json's dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in ${DECISIONS}; the task's other decision files do not tell its tier (r493 has 2 decisions in <store>/trace/ledger.jsonl, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`,
+    'one hand-walked decision, cited at T2: loads host-policy-5'
+  ]);
+});
