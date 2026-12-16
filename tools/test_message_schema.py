@@ -235,7 +235,14 @@ class MessageSchema(unittest.TestCase):
     def test_t13_a_store_below_a_link_loop_fails(self):
         with tempfile.TemporaryDirectory() as td:
             loop = Path(td).resolve() / "loop"
-            os.symlink("loop", loop)
+            # both halves need the loop: Windows' answer is emulated below a real one (GPT review of 4ef0c36,
+            # R43-F1: T10 and T14 skip where Windows refuses this account a link, and T13 raised)
+            try:
+                os.symlink("loop", loop)
+            except OSError as e:
+                if not windows_link_refused(e):
+                    raise
+                self.skipTest(f"this Windows account may not make a link: {e}")
             store = loop / "messages.db"
             r = self._guard(store)
             self.assertEqual(r.returncode, 1, r.stdout)
