@@ -1500,12 +1500,16 @@ def working_tree_differs(committed: Path, raw: str) -> str | None:
     there for git to read as the commit's; a read that fails cannot tell, and is taken as a difference.
 
     git's config reader reads CRLF as LF before anything else (config.c get_next_char(); the same `git config
-    --list` of either, shown with git 2.43), so the same bytes but for that are the same file to git. A working tree
-    holds a text file's lines ending in CRLF where the commit holds LF under core.autocrlf=true (Git for Windows'
-    default) or an eol=crlf attribute, and the hook checks the commit out with LF: compared byte for byte, every
-    commit of such a checkout whose .git/config includes a tracked config file was refused, and neither staging the
-    file (which takes the CRLF off again) nor checking it out (which puts it back) could meet the refusal (break
-    test of 4ef0c36, H1). Any other difference still fails closed, the stricter, even where git reads the same."""
+    --list` of either, shown with git 2.43), so the same bytes but for that are the same file to git. Under
+    core.autocrlf=true (Git for Windows' default) a working tree holds a text file's lines ending in CRLF where the
+    hook, which checks the commit out with core.autocrlf=false and core.eol=lf, holds LF: compared byte for byte,
+    every commit of such a checkout whose .git/config includes a tracked config file was refused, and neither
+    staging the file (which takes the CRLF off again) nor checking it out (which puts it back) could meet the
+    refusal (break test of 4ef0c36, H1). An eol=crlf attribute ends the two copies' lines differently only where
+    the two checkouts read different attributes: the hook reads the commit's .gitattributes, so a change to it that
+    is not staged, or one the commit makes, ends one copy's lines in CRLF and the other's in LF; one both read
+    (.git/info/attributes, core.attributesFile, or the same .gitattributes) ends both in CRLF (break test of
+    c89759a, H2). Any other difference still fails closed, the stricter, even where git reads the same."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(raw, flags)

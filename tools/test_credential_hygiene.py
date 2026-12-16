@@ -4108,8 +4108,8 @@ class CredentialHygiene(unittest.TestCase):
 
     def test_c70_a_config_file_the_working_tree_holds_with_crlf_line_ends_is_held_as_the_commit_holds_it(self):
         """Break test of 4ef0c36, H1: working_tree_differs() (C68) compared bytes. Under core.autocrlf=true (Git for
-        Windows' default) or an eol=crlf attribute the working tree holds a text file's lines ending in CRLF where
-        the commit, and the hook's checkout of it (core.autocrlf=false, core.eol=lf), hold LF: every commit of a
+        Windows' default) the working tree holds a text file's lines ending in CRLF where the commit, and the hook's
+        checkout of it (core.autocrlf=false, core.eol=lf), hold LF: every commit of a
         checkout whose .git/config includes a tracked config file was refused, the file "held differently from the
         commit", though git reads the same values from both, and neither remedy the refusal named could be met
         (staging takes the CRLF off again, a checkout puts it back). git's config reader reads CRLF as LF, so the
@@ -4124,7 +4124,9 @@ class CredentialHygiene(unittest.TestCase):
         commit adds an eol=crlf attribute the working tree's checkout was not made under, and git checks the file
         out with it (checkout-index under the hook's core.autocrlf=false and core.eol=lf); the check passes.
         Control: the commit's value holds a lone CR, which git reads as a space (`1 2`, which it refuses for
-        core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each."""
+        core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each.
+        (Break test of c89759a, H2: an eol=crlf attribute ends the two copies' lines differently only where the two
+        checkouts read different attributes, as in the third case; one both read ends both in CRLF.)"""
         lf = b"[core]\n\tabbrev = 9\n"
         for case, working, made, commit, refused in (
                 ("the commit's lines, ending in CRLF", "9", "autocrlf", lf, False),
