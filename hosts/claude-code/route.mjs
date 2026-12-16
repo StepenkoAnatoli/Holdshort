@@ -200,6 +200,23 @@ function ratioOf(x) {
 }
 // a / b compared with c / d (positive denominators): negative, zero or positive
 const compareRatio = ([a, b], [c, d]) => { const l = a * d; const r = c * b; return l < r ? -1 : l > r ? 1 : 0; };
+// a fraction [n, d] with n >= 0 rounded, a half up (as Math.round and toPrecision round), to `places` decimals or, with
+// `significant`, to that many significant digits, as the double nearest that decimal: a value computed from doubles
+// first carries their rounding (0.8000000000000002 - 0.8 is 1.1102230246251565e-16, not 2e-16), so a value shown or
+// proposed from an exact one is rounded from it (GPT review of #193, round 49: R49-1)
+function ratioRounded([n, d], places, significant = false) {
+  if (n === 0n) return 0;
+  const at = (k) => (k >= 0 ? [n * 10n ** BigInt(k), d] : [n, d * 10n ** BigInt(-k)]);
+  let k = places;
+  if (significant) {
+    // n / d * 10^k between 10^(places - 1) and 10^places, from an estimate within a digit or two
+    const lo = 10n ** BigInt(places - 1);
+    k = places - (n.toString().length - d.toString().length);
+    for (let q = at(k)[0] / at(k)[1]; q < lo || q >= lo * 10n; q = at(k)[0] / at(k)[1]) k += q < lo ? 1 : -1;
+  }
+  const [a, b] = at(k);
+  return Number(`${(2n * a + b) / (2n * b)}e${-k}`);
+}
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
@@ -3329,7 +3346,8 @@ function statusLocked(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_
 // and counted.
 // Proposals: upward at once when the max observed exceeds the current by more than 10 % (the conservative direction);
 // downward only when the last three observations are all below 90 % of the current, to the highest of the three.
-const proposable = (c) => Number(c.toPrecision(12));
+// A proposal carries the exact coefficient to 12 significant digits (R49-1)
+const proposable = (ratio) => ratioRounded(ratio, 12, true);
 // a coefficient validatePolicy accepts (R44-1): above 0, its headroom 1 / c finite at 4 decimals, at most 1e6
 const coefficientValid = (c) => c > 0 && Number.isFinite(round4(1 / c)) && c <= 1e6;
 function usageLearning(cfg, readings, records) {
@@ -3362,28 +3380,29 @@ function usageLearning(cfg, readings, records) {
       // is skipped and counted, never learnt from
       if (!Number.isSafeInteger(tokens)) { skipped['inexact-tokens'] += 1; continue; }
       if (tokens === 0) { skipped['zero-tokens'] += 1; continue; }
-      const delta = rb.utilization - ra.utilization;
-      // the coefficient exactly, (b - a) * 1e6 / tokens, from the utilizations as written (R48-3)
+      // the change and the coefficient exactly, b - a and (b - a) * 1e6 / tokens, from the utilizations as written (R48-3)
       const [an, ad] = ratioOf(ra.utilization);
       const [bn, bd] = ratioOf(rb.utilization);
-      const ratio = [(bn * ad - an * bd) * 1000000n, ad * bd * BigInt(tokens)];
+      const delta = [bn * ad - an * bd, ad * bd];
+      const ratio = [delta[0] * 1000000n, delta[1] * BigInt(tokens)];
       // utilization that fell under one resets-at (a rolling window shedding old usage, or a mistaken paste) says
       // nothing about what the tokens cost: skipped and counted, never a negative coefficient (SW-3)
       if (ratio[0] < 0n) { skipped['negative-delta'] += 1; continue; }
-      // shown at 6 decimals, compared unrounded (GPT review of #193, round 47: R47-5), and exactly (R48-3)
-      const o = { from: a.ts, to: b.ts, delta: round6(delta), tokens, coefficient: round6(delta / (tokens / 1e6)) };
+      // shown at 6 decimals, compared unrounded (GPT review of #193, round 47: R47-5), and exactly (R48-3); shown from the
+      // exact values too, not from the subtraction of doubles (R49-1)
+      const o = { from: a.ts, to: b.ts, delta: ratioRounded(delta, 6), tokens, coefficient: ratioRounded(ratio, 6) };
       observed.push(o);
-      exact.set(o, { value: delta / (tokens / 1e6), ratio });
+      exact.set(o, ratio);
     }
     const current = w['utilization-per-mtok'];
     // the thresholds, 110 % and 90 % of the current coefficient as written, exactly (R48-3): 0.24 * 1.1 and the
     // coefficient 0.546 - 0.282 are both 0.264 written, but 0.26400000000000007 as doubles, so exactly 10 % above was
     // proposed up, and three of exactly 90 % of 0.05 down
     const [cn, cd] = ratioOf(current);
-    const above = (o) => compareRatio(exact.get(o).ratio, [cn * 11n, cd * 10n]) > 0;
-    const below = (o) => compareRatio(exact.get(o).ratio, [cn * 9n, cd * 10n]) < 0;
+    const above = (o) => compareRatio(exact.get(o), [cn * 11n, cd * 10n]) > 0;
+    const below = (o) => compareRatio(exact.get(o), [cn * 9n, cd * 10n]) < 0;
     // the observation whose coefficient is the greatest, by the exact value
-    const greatest = (list) => list.reduce((m, o) => (compareRatio(exact.get(o).ratio, exact.get(m).ratio) > 0 ? o : m));
+    const greatest = (list) => list.reduce((m, o) => (compareRatio(exact.get(o), exact.get(m)) > 0 ? o : m));
     // only observations after the last ratification bear on the current coefficient: the all-history maximum
     // would propose going straight back up after a ratified downward change (SW-5)
     const ratMs = w['ratified-at'] ? isoMs(w['ratified-at']) : null;
@@ -3391,19 +3410,20 @@ function usageLearning(cfg, readings, records) {
     const max = considered.length ? Math.max(...considered.map((o) => o.coefficient)) : null;
     setOwn(usage, name, { observed, considered: considered.length, 'ratified-at': w['ratified-at'] ?? null, 'max-observed': max, current, skipped });
     const last = considered.slice(-3);
-    // the thresholds read the coefficients unrounded and exact (R48-3), and a proposal carries one to 12 significant
-    // digits, which drops the subtraction's noise (0.6 - 0.41 is 0.18999999999999995) and keeps what a reading can show
-    // (R47-5): at 6 decimals, 0.2640001 against 0.24 read as 0.264, not more than 10 % above, and 4.9e-7 against 1e-7
-    // as 0. Whether a proposal is made is decided exactly; the value it carries is formatted apart
+    // the thresholds read the coefficients unrounded and exact (R48-3), and a proposal carries the exact one to 12
+    // significant digits, as many as a policy needs and fewer than a reading can show (R47-5): at 6 decimals, 0.2640001
+    // against 0.24 read as 0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0. Both the proposal and its value
+    // come from the exact coefficient: from the subtraction of doubles, 0.8000000000000002 - 0.8 against 1.5e-16 per
+    // Mtok was above the threshold and below the current, so no proposal was made (GPT review of #193, round 49: R49-1)
     const top = considered.length ? greatest(considered) : null;
-    const topExact = top ? exact.get(top).value : null;
-    const lastExact = last.length ? exact.get(greatest(last)).value : null;
-    if (top && above(top) && proposable(topExact) > current) {
-      proposals.push({ window: name, from: current, to: proposable(topExact), direction: 'up', reason: 'max observed exceeds the current by more than 10 %; upward at once' });
-    } else if (last.length === 3 && last.every(below) && proposable(lastExact) > 0 && proposable(lastExact) < current && coefficientValid(proposable(lastExact))) {
+    const up = top ? proposable(exact.get(top)) : null;
+    const down = last.length ? proposable(exact.get(greatest(last))) : null;
+    if (top && above(top) && up > current) {
+      proposals.push({ window: name, from: current, to: up, direction: 'up', reason: 'max observed exceeds the current by more than 10 %; upward at once' });
+    } else if (last.length === 3 && last.every(below) && down > 0 && down < current && coefficientValid(down)) {
       // validatePolicy refuses a coefficient <= 0, or one so small its headroom is not finite, so none is ever proposed
       // (SW-3, R44-1)
-      proposals.push({ window: name, from: current, to: proposable(lastExact), direction: 'down', reason: 'the last three observations are all below 90 % of the current; downward slowly' });
+      proposals.push({ window: name, from: current, to: down, direction: 'down', reason: 'the last three observations are all below 90 % of the current; downward slowly' });
     }
   }
   return { usage, proposals };

@@ -12454,3 +12454,36 @@ test('GPT review of #193, round 48 (R48-6): a work, review or overhead bound tha
     'work: one token at the fixture price: delegate; cc-opus-high eligible, bounds work 0 review 0 overhead 0, Brief cash 0.0001'
   ]);
 });
+
+// R49-1: a proposal carries the exact coefficient, to 12 significant digits, and is made on it. The thresholds were exact
+// (R48-3), but the value a proposal carries, and the check that it moves the coefficient, came from the subtraction of
+// doubles: 0.8000000000000002 - 0.8 is 1.1102230246251565e-16, so 2e-16 per Mtok, above 110 % of 1.5e-16, made no
+// proposal, and three observations of 2e-16, 1e-16 and 1e-16 against 3e-16 proposed 1.11022302463e-16, not 2e-16
+test('GPT review of #193, round 49 (R49-1): a usage proposal carries the exact observed coefficient', () => {
+  const read = [];
+  const learnt = (label, five, coefficient) => {
+    const trace = tmp();
+    readingAt(trace, at(0), five[0], 0.05);
+    for (let n = 1; n < five.length; n += 1) {
+      unitAt(trace, `r491-${n}`, at(30 * n - 15), 1000000);
+      readingAt(trace, at(30 * n), five[n], 0.05);
+    }
+    const r = rate({ traceDir: trace, policyPath: usagePolicy((u) => { u.windows.five_hour['utilization-per-mtok'] = coefficient; }), now: at(600) });
+    const u = r.stats.usage.five_hour;
+    read.push(`${label}: shown ${u.observed.map((o) => `${o.delta}/${o.coefficient}`).join(', ')}; ${r.usageProposals.filter((p) => p.window === 'five_hour').map((p) => `${p.from} -> ${p.to} ${p.direction}`).join('; ') || 'no proposal'}`);
+  };
+  learnt('0.8 then 0.8000000000000002 against 1.5e-16', [0.8, 0.8000000000000002], 1.5e-16);
+  learnt('2e-16, 1e-16 and 1e-16 against 3e-16', [0.8, 0.8000000000000002, 0.8000000000000003, 0.8000000000000004], 3e-16);
+  // controls: the threshold read exactly at this scale (2e-16 is above 110 % of 1.818181818181818e-16, under 110 % of
+  // 1.8181818181818182e-16), and a coefficient of ordinary size carried as before (R48-3)
+  learnt('0.8 then 0.8000000000000002 against 1.818181818181818e-16', [0.8, 0.8000000000000002], 1.818181818181818e-16);
+  learnt('0.8 then 0.8000000000000002 against 1.8181818181818182e-16', [0.8, 0.8000000000000002], 1.8181818181818182e-16);
+  learnt('0.282 then 0.5460001 against 0.24', [0.282, 0.5460001], 0.24);
+  assert.deepEqual(read, [
+    '0.8 then 0.8000000000000002 against 1.5e-16: shown 0/0; 1.5e-16 -> 2e-16 up',
+    '2e-16, 1e-16 and 1e-16 against 3e-16: shown 0/0, 0/0, 0/0; 3e-16 -> 2e-16 down',
+    '0.8 then 0.8000000000000002 against 1.818181818181818e-16: shown 0/0; 1.818181818181818e-16 -> 2e-16 up',
+    '0.8 then 0.8000000000000002 against 1.8181818181818182e-16: shown 0/0; no proposal',
+    '0.282 then 0.5460001 against 0.24: shown 0.264/0.264; 0.24 -> 0.2640001 up'
+  ]);
+});

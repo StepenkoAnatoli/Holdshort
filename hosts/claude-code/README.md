@@ -2123,7 +2123,11 @@ one to 12 significant digits (GPT review of #193, round 47: R47-5: at 6 decimals
 coefficient is `(b - a) * 1e6 / tokens` from the two utilizations as the readings write them, and 110 % and 90 % are
 of the current coefficient as the policy writes it (GPT review of #193, round 48: R48-3: as doubles, 0.546 - 0.282 is
 0.26400000000000007, so exactly 10 % above 0.24 was proposed up, and three of exactly 90 % of 0.05 down). Whether a
-proposal is made is decided exactly; the value it carries is the 12-digit form above. The lead ratifies by editing the policy, as for every other proposal.
+proposal is made is decided exactly, and the value it carries is the exact coefficient to 12 significant digits; the
+stats' `delta` and `coefficient` are the exact values at 6 decimals (GPT review of #193, round 49: R49-1: from doubles,
+0.8000000000000002 - 0.8 is 1.1102230246251565e-16, so 2e-16 per Mtok against a current 1.5e-16 crossed the threshold
+but made no proposal, and three observations of 2e-16, 1e-16 and 1e-16 against 3e-16 proposed 1.11022302463e-16, not
+2e-16). The lead ratifies by editing the policy, as for every other proposal.
 
 **`ratified-at`.** Each window may carry `ratified-at` (ISO-8601): the time the lead last ratified its
 coefficient. `rate` considers only observations whose later reading is after it for the upward maximum and
