@@ -3896,7 +3896,9 @@ class CredentialHygiene(unittest.TestCase):
         core.abbrev git reads in the hook's view, a linked worktree holding the commit's files with HOME there, and
         in the checkout holding them as once checked out, HOME there. Where the check refuses, the hook's git reads
         the working tree's value (or none), not the commit's; for each control it reads the commit's. Where the
-        commit holds the value git refuses at use, git runs in the hook's view and refuses in the checkout."""
+        commit holds the value git refuses at use, git runs in the hook's view and refuses in the checkout. Each
+        answer of git's is its exit as well as its words: 0 with the value where one is set, 1 with nothing where
+        none is, so that no failure of git's passes for a value missing (GPT review of 4c257ce, R42-F3)."""
         good, bad, other = "[core]\n\tabbrev = 12\n", "[core]\n\tabbrev = foo\n", "[core]\n\tabbrev = 9\n"
         cases = (
             # (case, .git/config addition, the commit's files, the working tree's files, environment, refused)
@@ -3965,13 +3967,19 @@ class CredentialHygiene(unittest.TestCase):
                     found = [m.group(1) for text in files.values() for m in [re.search(r"abbrev = (\S+)", text)] if m]
                     return found[0] if found else ""
 
+                def answer(value: str) -> tuple[int, str]:
+                    """What `git config --get` answers where `value` is set (exit 0 and the value) or none is
+                    (exit 1, nothing)."""
+                    return (0, value) if value else (1, "")
+
                 for name, text in committed.items():
                     (wt / name).parent.mkdir(parents=True, exist_ok=True)
                     (wt / name).write_text(text.replace("@CHECKOUT@", at), encoding="utf-8")
                 gate = abbrev(wt)
-                self.assertEqual(gate.stdout.decode().strip(), held(working) if refused else held(committed),
+                self.assertEqual((gate.returncode, gate.stdout.decode().strip()),
+                                 answer(held(working) if refused else held(committed)),
                                  f"the hook's git reads the {'working tree' if refused else 'commit'}'s value "
-                                 f"(exit {gate.returncode}, {gate.stderr!r})")
+                                 f"({gate.stderr!r})")
                 if bad in committed.values():
                     runs = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=wt, capture_output=True,
                                           timeout=60, env={**git, "HOME": str(wt)})
@@ -3980,7 +3988,7 @@ class CredentialHygiene(unittest.TestCase):
                     (checkout / name).parent.mkdir(parents=True, exist_ok=True)
                     (checkout / name).write_text(text.replace("@CHECKOUT@", at), encoding="utf-8")
                 after = abbrev(checkout)
-                self.assertEqual(after.stdout.decode().strip(), held(committed),
+                self.assertEqual((after.returncode, after.stdout.decode().strip()), answer(held(committed)),
                                  f"git reads the commit's value once it is checked out ({after.stderr!r})")
                 if refused is not None:
                     self.assertNotEqual(gate.stdout, after.stdout, "the hook's git did not read the commit's file")
