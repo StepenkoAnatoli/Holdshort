@@ -115,6 +115,7 @@ import http.client
 import json
 import math
 import os
+import re
 import secrets
 import sys
 import time
@@ -204,6 +205,17 @@ def _check_runs(payload) -> list[dict]:
     if not isinstance(runs, list):
         return []
     return [run for run in runs if isinstance(run, dict)]
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def is_commit_id(value) -> bool:
+    """A full commit id: 40 lowercase hex digits (SHA-1) or 64 (SHA-256). An id
+    read from an answer is checked before it is compared or built into a URL;
+    anything else (a non-ASCII string among them, which http.client cannot
+    encode into a request line) is not a commit id."""
+    return isinstance(value, str) and _COMMIT_ID.fullmatch(value) is not None
 
 
 def positive_int(value) -> bool:
@@ -795,7 +807,7 @@ class StrictCanary:
     def _main_tip(self) -> str | None:
         status, payload = self._provenance_read(f"/repos/{self.repo}/commits/main")
         sha = _field(payload, "sha") if status == 200 else None
-        return sha if isinstance(sha, str) and sha else None
+        return sha if is_commit_id(sha) else None
 
     def _update_provenance(self, new_head: str, previous: str, main_before: str | None) -> str | None:
         """Why `new_head` cannot be shown to be this run's update-branch, or
@@ -814,8 +826,8 @@ class StrictCanary:
         if not (isinstance(raw, list) and len(raw) == 2 and all(isinstance(parent, dict) for parent in raw)):
             return f"{new_head[:7]}'s parents are not two commit objects ({str(raw)[:80]})"
         parents = [_field(parent, "sha") for parent in raw]
-        if not all(isinstance(sha, str) and sha for sha in parents):
-            return f"{new_head[:7]}'s parents carry no usable sha ({str(raw)[:80]})"
+        if not all(is_commit_id(sha) for sha in parents):
+            return f"{new_head[:7]}'s parents are not both commit ids ({ascii(raw)[:80]})"
         if parents[0] != previous:
             return (f"{new_head[:7]} is not a merge onto this run's head {previous[:7]} "
                     f"(parents {[sha[:7] for sha in parents]})")
@@ -862,6 +874,10 @@ class StrictCanary:
             get_status, pr = self.api.call("GET", f"/repos/{self.repo}/pulls/{self.pr}")
             self._require(get_status == 200, f"GET pulls/{self.pr} -> HTTP {get_status}")
             new_head = _field(_field(pr, "head", {}) or {}, "sha") or self.head
+            if not is_commit_id(new_head):
+                # The head feeds this probe's own later requests, not only the
+                # provenance reads, so an invalid one fails the probe.
+                raise ProbeError(f"GET pulls/{self.pr}: the head is not a commit id ({ascii(new_head)[:60]})")
             if new_head != self.head or self._monotonic() >= deadline:
                 break
             self._pause(deadline)

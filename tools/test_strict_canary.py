@@ -48,6 +48,7 @@ import importlib.util
 import io
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -1758,6 +1759,120 @@ class ProvenanceKeepsTheVerdict(unittest.TestCase):
         for text in (sc.marker_text("run-1", "n"), sc.pr_body("run-1", "canary/strict-probe-run-1", HEAD1, BASE)):
             self.assertIn("still its own", text)
             self.assertIn("manual cleanup", text)
+
+
+class LocalGitHub:
+    """A real HTTP endpoint on loopback that serves a FakeApi, so the probe runs
+    through the real GitHub client and urllib (request construction, URL
+    encoding, the socket). The FakeApi alone accepts any path string, which
+    hides failures that only happen when a request is built."""
+
+    def __init__(self, api: FakeApi):
+        import http.server
+        import json
+        import threading
+
+        fake = api
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _serve(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length)) if length else None
+                try:
+                    status, payload = fake.call(self.command, self.path, body)
+                except sc.TransportError:
+                    self.close_connection = True
+                    self.connection.close()
+                    return
+                raw = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        self.client = sc.GitHub("tok", api_root=f"http://127.0.0.1:{self.server.server_address[1]}",
+                                timeout=5.0, opener=opener)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+
+class CommitIdsAreValidated(unittest.TestCase):
+    """GPT review of #202 at efc916c, F1: a provenance answer could carry a
+    non-hex, non-ASCII commit id; built into the next request's URL it raised
+    UnicodeError in http.client, past run(), and the verdict was lost. Every
+    provenance commit id is now checked against the full hex commit-id format
+    first; an invalid one is unavailable evidence. Run through the real client
+    on a loopback endpoint."""
+
+    def run_real(self, api):
+        import urllib.request  # noqa: F401  (used by LocalGitHub)
+
+        endpoint = LocalGitHub(api)
+        self.addCleanup(endpoint.close)
+        canary = sc.StrictCanary(endpoint.client, REPO, run_id="test-run", poll_timeout=6.0,
+                                 poll_interval=1.0, sleep=lambda _s: None, monotonic=Clock())
+        return canary, canary.run()
+
+    def test_the_real_client_runs_a_clean_probe(self):
+        canary, code = self.run_real(FakeApi())
+        self.assertEqual(code, 0, canary.failure)
+
+    def test_a_non_ascii_parent_id_is_unavailable_provenance(self):
+        api = FakeApi()
+        api.refresh_parents = [HEAD1, "\u00e9" * 40]
+        canary, code = self.run_real(api)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertTrue(canary.ownership_unresolved)
+        self.assertIn("refreshed-state", " | ".join(canary.steps), "the positive control went on")
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertIn("\nstrict-canary: FAIL", sc.render(canary))
+
+    def test_a_non_ascii_main_tip_is_unavailable_provenance(self):
+        api = FakeApi()
+        api.refresh_parents = [HEAD1, "c" * 40]
+        api.main_tip_after_refresh = "\u00e9" * 40
+        canary, code = self.run_real(api)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertTrue(canary.ownership_unresolved)
+        self.assertIn("refreshed-state", " | ".join(canary.steps))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertIn("\nstrict-canary: FAIL", sc.render(canary))
+
+    def test_a_non_hex_refreshed_head_fails_the_probe_with_a_rendered_verdict(self):
+        # The refreshed head feeds the probe's own later requests, not only the
+        # provenance reads, so an invalid one fails the probe: rendered, no crash.
+        class OddHead(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and path.endswith("/pulls/99") and self.refreshed:
+                    payload = dict(payload, head={"sha": "\u00e9" * 40})
+                return status, payload
+
+        api = OddHead()
+        canary, code = self.run_real(api)
+        self.assertEqual(code, 1)
+        self.assertIn("not a commit id", canary.failure)
+        self.assertIn("\nstrict-canary: FAIL", sc.render(canary))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_commit_id_format(self):
+        for good in ("a" * 40, "0123456789abcdef" * 4, "f" * 64):
+            self.assertTrue(sc.is_commit_id(good), good)
+        for bad in ("", "a" * 39, "a" * 41, "A" * 40, "g" * 40, "\u00e9" * 40, 40, None, "a" * 63):
+            self.assertFalse(sc.is_commit_id(bad), bad)
 
 
 class DisposableArtifacts(unittest.TestCase):
