@@ -3644,8 +3644,15 @@ class CredentialHygiene(unittest.TestCase):
             if made.returncode != 0:
                 # git, asked for a link symlink() cannot make here, says "unable to create symlink", exits 1 and
                 # writes no file: no link here, as for the cases below; check=True made it an error (break test of
-                # 43b032e, H5)
-                self.skipTest(f"no link here: git could not make one ({made.stderr.decode(errors='replace').strip()})")
+                # 43b032e, H5). Only where a link cannot be made beside it: where one can, git's failure is not for
+                # want of links, and any failure was a skip (GPT review of 14aef33, R41-F2)
+                try:
+                    os.symlink("../shared/credentials", tmp / "can-link-c64")
+                except OSError as e:
+                    self.skipTest(f"no link here: {e}; git could not make one either "
+                                  f"({made.stderr.decode(errors='replace').strip()})")
+                self.fail(f"git checkout-index failed where a link can be made (exit {made.returncode}): "
+                          f"{made.stderr.decode(errors='replace').strip()}")
             if not os.path.islink(tree / ".git-credentials"):
                 # a git that wrote no link and said nothing: the target's text as a file, as main's view holds it
                 done, said = self._run_committed(tmp, env, checkout, tree)
