@@ -1495,9 +1495,17 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
 
 def working_tree_differs(committed: Path, raw: str) -> str | None:
     """How the working tree's file at `raw`, the one git reads by that path, differs from the commit's at
-    `committed`: None where both are regular files of the same bytes. A lookup that fails, or ends at anything but
-    a regular file (opened without blocking, so a FIFO there stops nothing), holds no file there for git to read
-    as the commit's; a read that fails cannot tell, and is taken as a difference."""
+    `committed`: None where both are regular files of the same bytes, each CRLF taken for LF. A lookup that fails,
+    or ends at anything but a regular file (opened without blocking, so a FIFO there stops nothing), holds no file
+    there for git to read as the commit's; a read that fails cannot tell, and is taken as a difference.
+
+    git's config reader reads CRLF as LF before anything else (config.c get_next_char(); the same `git config
+    --list` of either, shown with git 2.43), so the same bytes but for that are the same file to git. A working tree
+    holds a text file's lines ending in CRLF where the commit holds LF under core.autocrlf=true (Git for Windows'
+    default) or an eol=crlf attribute, and the hook checks the commit out with LF: compared byte for byte, every
+    commit of such a checkout whose .git/config includes a tracked config file was refused, and neither staging the
+    file (which takes the CRLF off again) nor checking it out (which puts it back) could meet the refusal (break
+    test of 4ef0c36, H1). Any other difference still fails closed, the stricter, even where git reads the same."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(raw, flags)
@@ -1515,7 +1523,8 @@ def working_tree_differs(committed: Path, raw: str) -> str | None:
     finally:
         if fd >= 0:
             os.close(fd)
-    return None if here == there else "holds it differently from the commit"
+    return None if here.replace(b"\r\n", b"\n") == there.replace(b"\r\n", b"\n") \
+        else "holds it differently from the commit"
 
 
 def committed_findings(tree: Path, checkout: Path) -> tuple[list[Finding], list[str]]:

@@ -4092,5 +4092,52 @@ class CredentialHygiene(unittest.TestCase):
                                                           f"expand its include ({git.stderr!r})")
                 self.assertEqual(done, 2 if git.returncode else 0, f"git exit {git.returncode}: {said}")
 
+    def test_c70_a_config_file_the_working_tree_holds_with_crlf_line_ends_is_held_as_the_commit_holds_it(self):
+        """Break test of 4ef0c36, H1: working_tree_differs() (C68) compared bytes. Under core.autocrlf=true (Git for
+        Windows' default) or an eol=crlf attribute the working tree holds a text file's lines ending in CRLF where
+        the commit, and the hook's checkout of it (core.autocrlf=false, core.eol=lf), hold LF: every commit of a
+        checkout whose .git/config includes a tracked config file was refused, the file "held differently from the
+        commit", though git reads the same values from both, and neither remedy the refusal named could be met
+        (staging takes the CRLF off again, a checkout puts it back). git's config reader reads CRLF as LF, so the
+        comparison now takes each CRLF for LF on both sides. Git makes the working tree's file (a checkout with
+        core.autocrlf=true) and is the oracle: `git config --list -z` of the working tree's file is that of the
+        commit's, and the check passes. Control: the working tree's file, checked out alike, holding another value,
+        which git reads otherwise, is still refused."""
+        commit = b"[core]\n\tabbrev = 9\n"
+        for case, working, refused in (("the commit's lines, ending in CRLF", "9", False),
+                                       ("control: CRLF and a value of its own", "12", True)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                env, checkout, tree = self._link_case(tmp)
+                git = {k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}
+                with open(checkout / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write("[core]\n\tautocrlf = true\n[include]\n\tpath = ../team-c70.cfg\n")
+                (checkout / "team-c70.cfg").write_bytes(f"[core]\n\tabbrev = {working}\n".encode())
+                subprocess.run(["git", "-C", str(checkout), "add", "team-c70.cfg"], env=git, check=True,
+                               capture_output=True, timeout=60)
+                (checkout / "team-c70.cfg").unlink()
+                subprocess.run(["git", "-C", str(checkout), "checkout", "--", "team-c70.cfg"], env=git, check=True,
+                               capture_output=True, timeout=60)
+                self.assertEqual((checkout / "team-c70.cfg").read_bytes(),
+                                 f"[core]\r\n\tabbrev = {working}\r\n".encode(),
+                                 "precondition: git checks the file out with its lines ending in CRLF")
+                (tree / "team-c70.cfg").write_bytes(commit)
+
+                def listed(where: Path) -> bytes:
+                    """git's own reading of the file at `where`."""
+                    return subprocess.run(["git", "config", "--file", str(where), "--list", "-z"], env=git,
+                                          check=True, capture_output=True, timeout=60).stdout
+
+                self.assertEqual(listed(checkout / "team-c70.cfg") == listed(tree / "team-c70.cfg"), not refused,
+                                 "git reads the working tree's file as the commit's only where the values match")
+                done, said = self._run_committed(tmp, env, checkout, tree)
+                if refused:
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("team-c70.cfg in the commit is read by git by its path in the checkout", said)
+                    self.assertIn("holds it differently from the commit", said)
+                else:
+                    self.assertEqual(done, 0, said)
+                    self.assertIn("team-c70.cfg in the commit", said)        # read, and passed
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
