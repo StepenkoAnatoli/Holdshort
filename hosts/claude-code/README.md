@@ -2114,7 +2114,11 @@ value only when the last three observations are all below 90 % of the current, a
 those three (downward slowly), and never a value the policy refuses (<= 0, or so small its headroom is not a finite
 number). The stats show each coefficient at 6 decimals; the thresholds read them unrounded, and a proposal carries
 one to 12 significant digits (GPT review of #193, round 47: R47-5: at 6 decimals, 0.2640001 against 0.24 read as
-0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0). The lead ratifies by editing the policy, as for every other proposal.
+0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0). The thresholds are compared exactly: each
+coefficient is `(b - a) * 1e6 / tokens` from the two utilizations as the readings write them, and 110 % and 90 % are
+of the current coefficient as the policy writes it (GPT review of #193, round 48: R48-3: as doubles, 0.546 - 0.282 is
+0.26400000000000007, so exactly 10 % above 0.24 was proposed up, and three of exactly 90 % of 0.05 down). Whether a
+proposal is made is decided exactly; the value it carries is the 12-digit form above. The lead ratifies by editing the policy, as for every other proposal.
 
 **`ratified-at`.** Each window may carry `ratified-at` (ISO-8601): the time the lead last ratified its
 coefficient. `rate` considers only observations whose later reading is after it for the upward maximum and

@@ -12351,3 +12351,33 @@ test('GPT review of #193, round 48 (R48-2): a reference\'s dispatch names an ear
     'the second file removed: loads host-policy-5'
   ]);
 });
+
+// R48-3: the thresholds are exact. 0.546 - 0.282 is 0.26400000000000007 as doubles, so 0.264 per Mtok, exactly 10 % above
+// 0.24, was proposed up; 0.057 - 0.012 (and the next two pairs) fell below 0.045, so exactly 90 % of 0.05 was proposed
+// down. The readings and the policy's coefficient are read as written, the tokens as a count
+test('GPT review of #193, round 48 (R48-3): usage proposals compare the observed coefficients with the thresholds exactly', () => {
+  const read = [];
+  const learnt = (label, five, policyPath = USAGE_POLICY_PATH) => {
+    const trace = tmp();
+    readingAt(trace, at(0), five[0], 0.05);
+    for (let n = 1; n < five.length; n += 1) {
+      unitAt(trace, `r483-${n}`, at(30 * n - 15), 1000000);
+      readingAt(trace, at(30 * n), five[n], 0.05 + 0.06 * n);
+    }
+    const r = rate({ traceDir: trace, policyPath, now: at(600) });
+    const u = r.stats.usage.five_hour;
+    read.push(`${label}: shown ${u.observed.map((o) => o.coefficient).join(', ')}; ${r.usageProposals.map((p) => `${p.window} ${p.from} -> ${p.to} ${p.direction}`).join('; ') || 'no proposal'}`);
+  };
+  const at005 = usagePolicy((u) => { u.windows.five_hour['utilization-per-mtok'] = 0.05; });
+  learnt('0.282 then 0.546 against 0.24 (exactly 10 % above)', [0.282, 0.546]);
+  learnt('three of 0.045 against 0.05 (exactly 90 %)', [0.012, 0.057, 0.102, 0.147], at005);
+  // controls: just past each threshold, a proposal
+  learnt('0.282 then 0.5460001 against 0.24', [0.282, 0.5460001]);
+  learnt('three of 0.0449999 against 0.05', [0.012, 0.0569999, 0.1019998, 0.1469997], at005);
+  assert.deepEqual(read, [
+    '0.282 then 0.546 against 0.24 (exactly 10 % above): shown 0.264; no proposal',
+    'three of 0.045 against 0.05 (exactly 90 %): shown 0.045, 0.045, 0.045; no proposal',
+    '0.282 then 0.5460001 against 0.24: shown 0.264; five_hour 0.24 -> 0.2640001 up',
+    'three of 0.0449999 against 0.05: shown 0.045, 0.045, 0.045; five_hour 0.05 -> 0.0449999 down'
+  ]);
+});

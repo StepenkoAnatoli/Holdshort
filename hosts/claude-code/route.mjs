@@ -181,11 +181,21 @@ const isoOf = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 // rounded to a double first, and a start plus it again, so a cap could fall a millisecond after the policy's deadline
 // (GPT review of #193, round 47: R47-1)
 function hoursMs(hours) {
-  const [, int, frac = '', exp = '0'] = /^(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(hours));
-  const e = Number(exp) - frac.length;
-  const ms = e >= 0 ? BigInt(int + frac) * 3600000n * 10n ** BigInt(e) : BigInt(int + frac) * 3600000n / 10n ** BigInt(-e);
+  const [num, den] = ratioOf(hours);
+  const ms = (num * 3600000n) / den;
   return ms > BigInt(LAST_ISO_MS - FIRST_ISO_MS) ? Infinity : Number(ms);
 }
+// a finite number exactly as it is written (its shortest decimal form, the one a policy, a reading and a decision
+// print), as a fraction [numerator, denominator] of BigInts with a positive denominator: arithmetic on doubles rounds
+// at each step, so a value on a threshold could be read on either side of it (R47-1; GPT review of #193, round 48: R48-3)
+function ratioOf(x) {
+  const [, sign, int, frac = '', exp = '0'] = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(x));
+  const n = (sign ? -1n : 1n) * BigInt(int + frac);
+  const e = Number(exp) - frac.length;
+  return e >= 0 ? [n * 10n ** BigInt(e), 1n] : [n, 10n ** BigInt(-e)];
+}
+// a / b compared with c / d (positive denominators): negative, zero or positive
+const compareRatio = ([a, b], [c, d]) => { const l = a * d; const r = c * b; return l < r ? -1 : l > r ? 1 : 0; };
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
@@ -3328,15 +3338,27 @@ function usageLearning(cfg, readings, records) {
       if (!Number.isSafeInteger(tokens)) { skipped['inexact-tokens'] += 1; continue; }
       if (tokens === 0) { skipped['zero-tokens'] += 1; continue; }
       const delta = rb.utilization - ra.utilization;
+      // the coefficient exactly, (b - a) * 1e6 / tokens, from the utilizations as written (R48-3)
+      const [an, ad] = ratioOf(ra.utilization);
+      const [bn, bd] = ratioOf(rb.utilization);
+      const ratio = [(bn * ad - an * bd) * 1000000n, ad * bd * BigInt(tokens)];
       // utilization that fell under one resets-at (a rolling window shedding old usage, or a mistaken paste) says
       // nothing about what the tokens cost: skipped and counted, never a negative coefficient (SW-3)
-      if (delta < 0) { skipped['negative-delta'] += 1; continue; }
-      // shown at 6 decimals, compared unrounded (GPT review of #193, round 47: R47-5)
+      if (ratio[0] < 0n) { skipped['negative-delta'] += 1; continue; }
+      // shown at 6 decimals, compared unrounded (GPT review of #193, round 47: R47-5), and exactly (R48-3)
       const o = { from: a.ts, to: b.ts, delta: round6(delta), tokens, coefficient: round6(delta / (tokens / 1e6)) };
       observed.push(o);
-      exact.set(o, delta / (tokens / 1e6));
+      exact.set(o, { value: delta / (tokens / 1e6), ratio });
     }
     const current = w['utilization-per-mtok'];
+    // the thresholds, 110 % and 90 % of the current coefficient as written, exactly (R48-3): 0.24 * 1.1 and the
+    // coefficient 0.546 - 0.282 are both 0.264 written, but 0.26400000000000007 as doubles, so exactly 10 % above was
+    // proposed up, and three of exactly 90 % of 0.05 down
+    const [cn, cd] = ratioOf(current);
+    const above = (o) => compareRatio(exact.get(o).ratio, [cn * 11n, cd * 10n]) > 0;
+    const below = (o) => compareRatio(exact.get(o).ratio, [cn * 9n, cd * 10n]) < 0;
+    // the observation whose coefficient is the greatest, by the exact value
+    const greatest = (list) => list.reduce((m, o) => (compareRatio(exact.get(o).ratio, exact.get(m).ratio) > 0 ? o : m));
     // only observations after the last ratification bear on the current coefficient: the all-history maximum
     // would propose going straight back up after a ratified downward change (SW-5)
     const ratMs = w['ratified-at'] ? isoMs(w['ratified-at']) : null;
@@ -3344,14 +3366,16 @@ function usageLearning(cfg, readings, records) {
     const max = considered.length ? Math.max(...considered.map((o) => o.coefficient)) : null;
     setOwn(usage, name, { observed, considered: considered.length, 'ratified-at': w['ratified-at'] ?? null, 'max-observed': max, current, skipped });
     const last = considered.slice(-3);
-    // the thresholds read the coefficients unrounded, and a proposal carries one to 12 significant digits, which drops
-    // the subtraction's noise (0.6 - 0.41 is 0.18999999999999995) and keeps what a reading can show (R47-5): at 6
-    // decimals, 0.2640001 against 0.24 read as 0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0
-    const topExact = considered.length ? Math.max(...considered.map((o) => exact.get(o))) : null;
-    const lastExact = last.length ? Math.max(...last.map((o) => exact.get(o))) : null;
-    if (topExact !== null && topExact > current * 1.1 && proposable(topExact) > current) {
+    // the thresholds read the coefficients unrounded and exact (R48-3), and a proposal carries one to 12 significant
+    // digits, which drops the subtraction's noise (0.6 - 0.41 is 0.18999999999999995) and keeps what a reading can show
+    // (R47-5): at 6 decimals, 0.2640001 against 0.24 read as 0.264, not more than 10 % above, and 4.9e-7 against 1e-7
+    // as 0. Whether a proposal is made is decided exactly; the value it carries is formatted apart
+    const top = considered.length ? greatest(considered) : null;
+    const topExact = top ? exact.get(top).value : null;
+    const lastExact = last.length ? exact.get(greatest(last)).value : null;
+    if (top && above(top) && proposable(topExact) > current) {
       proposals.push({ window: name, from: current, to: proposable(topExact), direction: 'up', reason: 'max observed exceeds the current by more than 10 %; upward at once' });
-    } else if (last.length === 3 && last.every((o) => exact.get(o) < current * 0.9) && proposable(lastExact) > 0 && proposable(lastExact) < current && coefficientValid(proposable(lastExact))) {
+    } else if (last.length === 3 && last.every(below) && proposable(lastExact) > 0 && proposable(lastExact) < current && coefficientValid(proposable(lastExact))) {
       // validatePolicy refuses a coefficient <= 0, or one so small its headroom is not finite, so none is ever proposed
       // (SW-3, R44-1)
       proposals.push({ window: name, from: current, to: proposable(lastExact), direction: 'down', reason: 'the last three observations are all below 90 % of the current; downward slowly' });
