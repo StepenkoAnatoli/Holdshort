@@ -26,6 +26,12 @@
        one moved before the destructive steps refuses with nothing removed
   S24. a registry write failing after the worktree is removed is reported as partial, and a second cleanup finishes
   S25. a merged branch checked out in another worktree refuses cleanup before anything is removed
+  S26. a git launch failure or timeout at the removal, the branch delete or the config removal is FailClosed, never
+       an escaping exception: an intact worktree keeps its Brief, a removal confirmed by what is left carries on, a
+       later step's failure is reported as partial with the registry kept, and a second cleanup finishes
+  S27. a worktree moved (attached or detached) or removed outside cleanup is refused for reconciliation, not taken as
+       removed
+  S28. a branch checked out elsewhere after cleanup's first read is kept (re-read before the delete)
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -34,6 +40,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -588,8 +595,14 @@ class SpawnWorker(unittest.TestCase):
     # second cleanup, finding the worktree gone, finishes the rest.
     def test_s24_a_failed_registry_write_is_reported_and_a_second_cleanup_finishes(self):
         rec, wp = self._merged_worker()
-        with mock.patch.object(sw, "save_registry", side_effect=OSError("disk full")), \
-                self.assertRaises(sw.FailClosed) as refused:
+        real_save, saves = sw.save_registry, []
+
+        def failing_last(path, doc):  # the progress mark is written; the unregistering write fails
+            saves.append(path)
+            if len(saves) > 1:
+                raise OSError("disk full")
+            real_save(path, doc)
+        with mock.patch.object(sw, "save_registry", failing_last), self.assertRaises(sw.FailClosed) as refused:
             sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
         self.assertIn("worktree removed", str(refused.exception))
         self.assertIn("run cleanup again", str(refused.exception))
@@ -600,6 +613,14 @@ class SpawnWorker(unittest.TestCase):
         self.assertNotIn("a3f9c1d2", json.loads(self.reg.read_text())["workers"])
         gone = _git(self.repo, "for-each-ref", f"refs/heads/{rec['branch']}", env=self.env)
         self.assertEqual(gone.stdout, "")
+        other, owp = self._merged_worker("b4e0d2e3")  # the progress mark's own write failing removes nothing
+        registry = self.reg.read_bytes()
+        tip = _git(self.repo, "rev-parse", f"refs/heads/{other['branch']}", env=self.env).stdout.strip()
+        with mock.patch.object(sw, "save_registry", side_effect=OSError("disk full")), \
+                self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "b4e0d2e3", env=self.env)
+        self.assertIn("nothing removed", str(refused.exception))
+        self._untouched(other, owp, registry, tip)
 
     # S25 ---------------------------------------------------------------------
     # `git branch -D` refuses a branch checked out in another worktree, and it ran after the worker's worktree was
@@ -613,6 +634,136 @@ class SpawnWorker(unittest.TestCase):
             sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
         self.assertIn("checked out in another worktree", str(refused.exception))
         self._untouched(rec, wp, registry, tip)
+
+
+    def _failing_git(self, match, how: str, real_first: bool = False):
+        """subprocess.run, failing once the first time git is run with args starting with `match`: raising OSError
+        (git could not be started) or TimeoutExpired, after running the real call when `real_first`. Everything else,
+        this test's own git included, runs as usual."""
+        real, hit = subprocess.run, []
+
+        def fake(cmd, *a, **kw):
+            if not hit and isinstance(cmd, list) and tuple(cmd[1:1 + len(match)]) == match:
+                hit.append(cmd)
+                if real_first:
+                    real(cmd, *a, **kw)
+                if how == "launch":
+                    raise FileNotFoundError(2, "No such file or directory", "git")
+                raise subprocess.TimeoutExpired(cmd, 120)
+            return real(cmd, *a, **kw)
+        return mock.patch.object(sw.subprocess, "run", fake), hit
+
+    def _registered(self, task_id: str) -> bool:
+        return task_id in json.loads(self.reg.read_text())["workers"]
+
+    def _branch(self, rec: dict) -> str:
+        return subprocess.run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{rec['branch']}"], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True).stdout.strip()
+
+    # S26 ---------------------------------------------------------------------
+    # cleanup handled a git call that ran and failed, not one that could not be started (_git raised FailClosed past
+    # the Brief's restore) or timed out (TimeoutExpired escaped _git, cleanup and the CLI), and it took a failed
+    # removal to have left the worktree intact without looking. Each is FailClosed now: the worktree's actual state is
+    # read before the Brief is written back, anything uncertain or done is reported, the worker stays registered,
+    # and a second cleanup finishes.
+    def test_s26_a_git_launch_failure_or_timeout_is_reported_and_recoverable(self):
+        rec, wp = self._merged_worker()
+        tip = self._branch(rec)
+        failing, hit = self._failing_git(("worktree", "remove"), "launch")
+        with failing, self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertTrue(hit)
+        self.assertIn("worktree is kept", str(refused.exception))
+        self.assertTrue((wp / "HOLDSHORT_BRIEF.json").is_file(), "an intact worktree keeps its Brief")
+        self.assertTrue((wp / "f.txt").is_file())
+        self.assertTrue(self._registered("a3f9c1d2"))
+        self.assertEqual(self._branch(rec), tip)
+
+        # A timeout after git did remove the worktree: what is left is read, the removal is confirmed (the worktree,
+        # its directory and its git directory all gone), and cleanup carries on.
+        failing, hit = self._failing_git(("worktree", "remove"), "timeout", real_first=True)
+        with failing:
+            done = sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertTrue(hit)
+        self.assertEqual((done["worktree_removed"], done["branch_deleted"], done["resumed"]), (True, True, False), done)
+        self.assertFalse(wp.exists())
+        self.assertFalse(self._registered("a3f9c1d2"))
+        self.assertEqual(self._branch(rec), "")
+
+        for task_id, match in (("b4e0d2e3", ("update-ref", "--no-deref", "-d")),
+                               ("c5f1e3a4", ("config", "--local", "--remove-section"))):
+            with self.subTest(step=match[0]):
+                other, owp = self._merged_worker(task_id)
+                _git(self.repo, "config", f"branch.{other['branch']}.remote", "origin", env=self.env)
+                failing, hit = self._failing_git(match, "timeout")
+                with failing, self.assertRaises(sw.FailClosed) as refused:
+                    sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self.assertTrue(hit)
+                self.assertIn("worktree removed", str(refused.exception))
+                self.assertIn("run cleanup again", str(refused.exception))
+                self.assertTrue(self._registered(task_id))
+                done = sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self.assertTrue(done["resumed"], done)
+                self.assertFalse(self._registered(task_id))
+                self.assertEqual(self._branch(other), "")
+                left = subprocess.run(["git", "config", "--get", f"branch.{other['branch']}.remote"], cwd=self.repo,
+                                      env=self.env, capture_output=True, text=True)
+                self.assertEqual(left.stdout, "", "the configuration goes on the second cleanup")
+
+    # S27 ---------------------------------------------------------------------
+    # A worktree missing from git's list and from its registered path was taken as one an earlier cleanup removed:
+    # a checkout moved with `git worktree move` (detached, so no branch points at it) was unregistered and its branch
+    # deleted while it lived on. Only a cleanup that recorded it started, and whose worktree's own git directory is
+    # gone, is resumed; anything else is refused for reconciliation, and nothing is removed.
+    def test_s27_a_moved_or_externally_removed_worktree_is_refused_for_reconciliation(self):
+        for task_id, detach in (("a3f9c1d2", True), ("b4e0d2e3", False)):
+            with self.subTest(detached=detach):
+                rec, wp = self._merged_worker(task_id)
+                moved = self.tmp / f"moved-{task_id}"
+                _git(self.repo, "worktree", "move", str(wp), str(moved), env=self.env)
+                if detach:
+                    _git(moved, "checkout", "-q", "--detach", env=self.env)
+                registry = self.reg.read_bytes()
+                tip = self._branch(rec)
+                with self.assertRaises(sw.FailClosed) as refused:
+                    sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self.assertIn("nothing removed", str(refused.exception))
+                self.assertEqual(self.reg.read_bytes(), registry)
+                self.assertEqual(self._branch(rec), tip)
+                self.assertTrue((moved / "HOLDSHORT_BRIEF.json").is_file())
+        rec, wp = self._merged_worker("c5f1e3a4")
+        shutil.rmtree(wp)
+        _git(self.repo, "worktree", "prune", env=self.env)
+        registry = self.reg.read_bytes()
+        with self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "c5f1e3a4", env=self.env)
+        self.assertIn("reconcile", str(refused.exception))
+        self.assertEqual(self.reg.read_bytes(), registry, "an ambiguous missing checkout stays registered")
+        self.assertTrue(self._branch(rec))
+
+    # S28 ---------------------------------------------------------------------
+    # The branch's other checkouts were read once, before anything was removed, and update-ref deletes a branch
+    # however it is checked out: one checked out elsewhere after that read was deleted. The list is read again just
+    # before the delete, and a branch in use is kept.
+    def test_s28_a_branch_checked_out_after_the_first_read_is_kept(self):
+        rec, wp = self._merged_worker()
+        tip = self._branch(rec)
+        late = self.tmp / "late"
+        real, hit = subprocess.run, []
+
+        def fake(cmd, *a, **kw):
+            if not hit and isinstance(cmd, list) and cmd[1:3] == ["worktree", "remove"]:
+                hit.append(cmd)
+                real(["git", "worktree", "add", "-q", "--force", str(late), rec["branch"]], cwd=self.repo,
+                     env=self.env, check=True, capture_output=True)
+            return real(cmd, *a, **kw)
+        with mock.patch.object(sw.subprocess, "run", fake), self.assertRaises(sw.FailClosed) as refused:
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self.assertTrue(hit)
+        self.assertIn("checked out in another worktree", str(refused.exception))
+        self.assertEqual(self._branch(rec), tip, "the branch in use is kept")
+        self.assertTrue((late / "f.txt").is_file())
+        self.assertTrue(self._registered("a3f9c1d2"))
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 BRIEF_FILENAME = "HOLDSHORT_BRIEF.json"
 SPAWN_BASE = "refs/heads/main"  # each worker starts from the branch main, named in full
+GIT_TIMEOUT_S = 120
 
 
 def _load(name: str, path: Path):
@@ -77,10 +78,14 @@ def _git(cwd: Path, *args: str, env: dict | None = None) -> subprocess.Completed
     # ("HEAD is now at ... <subject>"), are kept as raw bytes and read as Python reads a path where they are read:
     # never a decode error on a legitimate repository, and a ref split from `for-each-ref` exactly
     # (task_ids.git_ref_names), so it compares equal only to the ref it names.
+    # A git that cannot be started, or does not finish in time, is FailClosed like any other git failure: a
+    # TimeoutExpired escaped every caller and the CLI, past cleanup's recovery.
     try:
-        return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=120)
+        return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, timeout=GIT_TIMEOUT_S)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
+    except subprocess.TimeoutExpired as e:
+        raise FailClosed(f"git {args[0] if args else ''} did not finish within {GIT_TIMEOUT_S} s") from e
 
 
 def _must(cwd: Path, *args: str, env: dict | None, what: str) -> bytes:
@@ -258,40 +263,70 @@ def _has_branch_config(repo: Path, branch: str, env: dict | None) -> bool:
     return any(record.split("\n", 1)[0].startswith(prefix) for record in ti.git_records(listed.stdout))
 
 
+def _worktree_state(repo: Path, path: Path, gitdir: str, env: dict | None) -> str:
+    """What is left of a worktree after a removal that failed or did not finish: "intact" (git lists it, its
+    directory and its git directory are there), "gone" (none of them), or "partial: ..." naming what is left."""
+    try:
+        listed = any(_same_path(tree["path"], path) for tree in _worktrees(repo, env))
+    except FailClosed as e:
+        return f"unknown: the worktree list could not be read ({e})"
+    parts = {"listed by git": listed, "directory": path.is_dir(), "git directory": os.path.isdir(gitdir)}
+    if all(parts.values()):
+        return "intact"
+    if not any(parts.values()) and not os.path.lexists(path):
+        return "gone"
+    return "partial: " + ", ".join(f"{name} {'present' if there else 'absent'}" for name, there in parts.items())
+
+
 def cleanup(repo: Path, registry_path: Path, task_id: str, *,
             base: str = "main", allow_unmerged: bool = False,
             env: dict | None = None) -> dict:
     """Retract brief, remove worktree, delete branch iff merged. Returns what was done.
 
     Everything that can refuse is settled before anything is removed: the base (resolved once, to a commit); the
-    branch's tip and whether that commit is in the base; the worktree (listed by git, not locked, clean apart from
-    the untracked Brief); and, for a branch to be deleted, that no other worktree has it checked out. The tip is
-    read again just before the first removal. A refusal leaves the worktree, its Brief, the branch and the registry
-    entry as they were; a worktree `git worktree remove` still refuses keeps its Brief, written back.
+    branch's tip and whether that commit is in the base; the worktree (listed by git at its registered path, not
+    locked, clean apart from the untracked Brief); and, for a branch to be deleted, that no other worktree has it
+    checked out. The tip is read again just before the first removal. A refusal leaves the worktree, its Brief, the
+    branch and the registry entry as they were.
 
-    The removals follow in order: the Brief, the worktree, the branch (only at the tip its merge check read, so a
-    commit landing in between keeps it), its configuration, the registry entry. One failing after the worktree is
-    removed raises FailClosed naming what was done, and the worker stays registered: running cleanup again finds the
-    worktree gone and carries on from the branch ("resumed" in what it returns). Cleanups of one registry are run
-    one at a time, as the host's lifecycle runs them."""
+    Then cleanup records in the registry that it has started, with the worktree's own git directory (which `git
+    worktree move` keeps and `git worktree remove` deletes), and removes in order: the Brief, the worktree, the
+    branch (only at the tip its merge check read, so a commit landing in between keeps it, and only if no worktree
+    has it checked out when the list is read again just before), its configuration, the registry entry. A removal
+    git does not finish (an exit, a launch failure, a timeout) is followed by a look at what is left: an intact
+    worktree gets its Brief back. Any failure after something was removed, or when what is left is uncertain, raises
+    FailClosed naming it, and the worker stays registered: running cleanup again resumes when the recorded start is
+    there and that git directory is gone ("resumed" in what it returns). A worktree missing from its registered path
+    with no recorded start, or whose git directory is still there (moved), is refused for reconciliation by hand.
+
+    Spawn and cleanup of one registry run one at a time, and nothing else checks out or moves a worker's branch or
+    worktree while its cleanup runs: the host's lifecycle is serial. The second read of the worktree list narrows,
+    but cannot close, the window in which another checkout of the branch could start before it is deleted."""
     reg = load_registry(registry_path)
     rec = reg["workers"].get(task_id)
     if rec is None:
         raise Refused(f"no registry entry for {task_id!r} — refusing blind cleanup")
     path, branch = Path(rec["path"]), rec["branch"]
     ref = f"refs/heads/{branch}"
+    started = rec.get("cleanup")
     merged_into = _base_commit(repo, base, env)
     trees = _worktrees(repo, env)
     ours = [tree for tree in trees if _same_path(tree["path"], path)]
     if len(ours) > 1:
         raise FailClosed(f"worktree {path} is listed {len(ours)} times — refusing cleanup, nothing removed")
-    resumed = not ours  # an earlier cleanup removed the worktree and stopped part-way
-    if resumed and os.path.lexists(path):
-        raise FailClosed(f"{path} is not a worktree git lists — refusing cleanup, nothing removed")
-    if ours and not path.is_dir():
+    resumed = not ours  # an earlier cleanup removed the worktree and stopped part-way, if its record says so
+    if resumed:
+        gitdir = started.get("gitdir") if isinstance(started, dict) else None
+        if not isinstance(gitdir, str) or not gitdir:
+            raise FailClosed(f"worktree {path} is not where the registry has it, and no cleanup of it was started: "
+                             f"moved, or removed outside cleanup — reconcile by hand; nothing removed")
+        if os.path.lexists(gitdir) or os.path.lexists(path):
+            raise FailClosed(f"worktree {path} is not where the registry has it, but its git directory {gitdir} or "
+                             f"its path is still there: moved, not removed — reconcile by hand; nothing removed")
+    elif not path.is_dir():
         raise FailClosed(f"worktree {path} is missing but git still lists it — run `git worktree prune`, then "
                          f"cleanup again; nothing removed")
-    if ours and ours[0]["locked"]:
+    elif ours[0]["locked"]:
         raise FailClosed(f"worktree {path} is locked — unlock it (`git worktree unlock`) before cleanup; "
                          f"nothing removed")
     # The branch's tip, read once by its full ref name, and whether that commit is in the base. `git branch --merged`
@@ -332,22 +367,45 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         if dirt:
             raise FailClosed(f"worktree {path} has uncommitted content ({'; '.join(dirt)[:200]}) — commit or stash "
                              f"it before cleanup")
+        gitdir = ti.git_path(_must(path, "rev-parse", "--absolute-git-dir", env=env, what="worktree git directory"))
+        if not os.path.isdir(gitdir) or _same_path(gitdir, path):
+            raise FailClosed(f"worktree {path}: its git directory {gitdir!r} is not a linked worktree's — refusing "
+                             f"cleanup, nothing removed")
         if _branch_tip(repo, branch, env) != tip:
             raise FailClosed(f"{branch} moved during cleanup's checks — refusing cleanup, nothing removed; run it "
                              f"again")
+        rec["cleanup"] = {"gitdir": gitdir}
+        try:
+            save_registry(registry_path, reg)
+        except OSError as e:
+            raise FailClosed(f"registry write failed ({e}) — refusing cleanup, nothing removed") from e
         brief = path / BRIEF_FILENAME
         kept = brief.read_bytes() if brief.is_file() and not brief.is_symlink() else None
-        brief.unlink(missing_ok=True)  # environment, never branch content
-        removed = _git(repo, "worktree", "remove", str(path), env=env)
-        if removed.returncode != 0:
-            restored = "its Brief written back"
-            if kept is not None:
-                try:
-                    brief.write_bytes(kept)
-                except OSError as e:
-                    restored = f"its Brief NOT written back ({e})"
-            raise FailClosed(f"worktree remove {task_id} failed (exit {removed.returncode}): "
-                             f"{removed.stderr.decode(**ti.GIT_PATH_TEXT).strip()} — the worktree is kept, {restored}")
+        try:
+            brief.unlink(missing_ok=True)  # environment, never branch content
+        except OSError as e:
+            raise FailClosed(f"the Brief could not be retracted ({e}) — refusing cleanup, nothing removed") from e
+        try:
+            removed = _git(repo, "worktree", "remove", str(path), env=env)
+            failure = (None if removed.returncode == 0 else
+                       f"exit {removed.returncode}: {removed.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+        except FailClosed as e:
+            failure = str(e)
+        if failure is not None:
+            state = _worktree_state(repo, path, gitdir, env)
+            if state == "intact":
+                restored = "its Brief written back"
+                if kept is not None and not brief.exists():
+                    try:
+                        brief.write_bytes(kept)
+                    except OSError as e:
+                        restored = f"its Brief NOT written back ({e})"
+                raise FailClosed(f"worktree remove {task_id} failed ({failure}) — the worktree is kept, {restored}; "
+                                 f"the worker stays registered")
+            if state != "gone":
+                raise FailClosed(f"cleanup of {task_id} stopped part-way: worktree remove did not finish ({failure}), "
+                                 f"and what is left is uncertain ({state}); the Brief is not written back. The worker "
+                                 f"stays registered: reconcile the worktree, then run cleanup again")
     done = ["the worktree was already removed" if resumed else "worktree removed"]
 
     def partial(what: str) -> FailClosed:
@@ -361,8 +419,18 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         # keeps a branch a commit landed on in between. `git branch -d` checked a branch against its upstream, or
         # HEAD, never against the base (a worker that pushed and then committed again, or a branch merged into a
         # base other than HEAD, was refused there after its worktree was gone), and `branch -D` deleted whatever tip
-        # the branch had by then.
-        deleted = _git(repo, "update-ref", "--no-deref", "-d", ref, tip, env=env)
+        # the branch had by then. update-ref does not refuse a branch checked out elsewhere, as `branch -D` did: the
+        # worktree list is read again just before.
+        try:
+            busy = [tree["path"] for tree in _worktrees(repo, env) if tree["branch"] == ref]
+        except FailClosed as e:
+            raise partial(f"{branch} kept: the worktree list could not be read again ({e})") from e
+        if busy:
+            raise partial(f"{branch} kept: it is checked out in another worktree ({busy[0]})")
+        try:
+            deleted = _git(repo, "update-ref", "--no-deref", "-d", ref, tip, env=env)
+        except FailClosed as e:
+            raise partial(f"the delete of {branch} did not finish ({e}); whether it is deleted is not known") from e
         if deleted.returncode != 0:
             raise partial(f"{branch} kept, not deleted (exit {deleted.returncode}: "
                           f"{deleted.stderr.decode(**ti.GIT_PATH_TEXT).strip()}) — it moved after its merge check, "
@@ -370,7 +438,10 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
         branch_deleted = True
         done.append("branch deleted")
     if drop_config:
-        dropped = _git(repo, "config", "--local", "--remove-section", f"branch.{branch}", env=env)
+        try:
+            dropped = _git(repo, "config", "--local", "--remove-section", f"branch.{branch}", env=env)
+        except FailClosed as e:
+            raise partial(f"the removal of its configuration branch.{branch} did not finish ({e})") from e
         if dropped.returncode != 0:
             raise partial(f"its configuration branch.{branch} not removed (exit {dropped.returncode}: "
                           f"{dropped.stderr.decode(**ti.GIT_PATH_TEXT).strip()})")
