@@ -4814,7 +4814,8 @@ def _audit_event(event, args):
                        "class": c, "argv": _audit_argv(args[1]),
                        "executable": os.fsdecode(args[0]) if args[0] is not None else None, "python": sys.executable,
                        "python_id": _AUDIT.get("python_id"),
-                       "unhooked": _audit_unhooked(args[3]), "spawn": _AUDIT["spawning"].get(threading.get_ident()),
+                       "unhooked": _audit_unhooked(args[3]), "hook_ready": _audit_hook_ready(args[3]),
+                       "spawn": _AUDIT["spawning"].get(threading.get_ident()),
                        "tests": _audit_frames(frame), **_launch_identity(args[0], _audit_argv(args[1]), args[2],
                                                                           args[3])})
         return  # a launch by the code under test, or the tool: recorded only to tell which children run the hook
@@ -4921,6 +4922,7 @@ def _audit_event(event, args):
                 rec["argv"] = _audit_argv(args[1])
                 rec["executable"] = os.fsdecode(args[0]) if args[0] is not None else None
                 rec["unhooked"] = _audit_unhooked(args[3])
+                rec["hook_ready"] = _audit_hook_ready(args[3])
                 rec["python"] = sys.executable
                 rec["python_id"] = _AUDIT.get("python_id")
                 rec["spawn"] = _AUDIT["spawning"].get(threading.get_ident())
@@ -5007,6 +5009,33 @@ def _audit_argv(argv) -> list[str]:
 def _audit_unhooked(env) -> bool:
     """A child given this environment cannot run the hook (its PYTHONPATH lacks the trace's site directory)."""
     return env is not None and _AUDIT["site"] not in str(env.get("PYTHONPATH", "")).split(os.pathsep)
+
+
+HOOK_ENV = ("PYTHONPATH", "PYTHONUNBUFFERED", "PYTHONHASHSEED", "PYTHONDONTWRITEBYTECODE")  # the PYTHON* variables a
+# hook-ready environment may set: none of them chooses or runs code before site (#187's trial of 6208d75)
+
+
+def _hook_path(site: str, outer: str | None) -> str:
+    """The PYTHONPATH a traced process gives its children: the trace's site directory first, then the outer one's
+    entries, never an empty entry (an empty entry is the working directory, searched before the standard library:
+    an encodings package there runs before site, and so before the hook's first record: #187's trial of 6208d75)."""
+    return os.pathsep.join([site, *[e for e in (outer or "").split(os.pathsep) if e]])
+
+
+def _audit_hook_ready(env) -> bool:
+    """A Python child given this environment (env=, else this process's own), with no interpreter option, writes the
+    hook's starting record before any code but its interpreter's own startup runs: its PYTHONPATH is exactly the
+    trace's site directory (no other entry, an empty one included), its trace directory is this one, and it sets no
+    PYTHON* variable but HOOK_ENV (#187's trial of 6208d75). Limit, as for every child: what CPython runs before
+    site imports sitecustomize (the installed interpreter's own .pth files) is outside the evidence."""
+    try:
+        items = {os.fsdecode(k): os.fsdecode(v) for k, v in (os.environ if env is None else env).items()}
+    except (AttributeError, TypeError, ValueError):
+        return False
+    trace = items.get("HOLDSHORT_ACT_TRACE")
+    return (items.get("PYTHONPATH") == _AUDIT["site"] and trace is not None
+            and os.path.join(trace, "site") == _AUDIT["site"]
+            and all(k in HOOK_ENV for k in items if k.startswith("PYTHON")))
 
 
 def _audit_code(filename: str):
@@ -5761,6 +5790,19 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
             return None
         return {"pid": lines[1]["pid"], "exit": exits[-1]}
 
+    def hookless_end(r: dict, given: list, s: dict | None) -> bool:
+        """A Python command the verified keeper was handed, whose child left no record at all, ran none of its own
+        code when, by positive evidence, it would have written the hook's starting record before any (#187's trial of
+        6208d75: the watchdog's 0.1 s timeout ended the command 0.09 ms after its start, before its interpreter
+        reached site): the keeper launch's environment, which the keeper hands on with LC_CTYPE alone changed, was
+        hook-ready as the launch was made (_audit_hook_ready); the command is the tracing interpreter given -c first,
+        no other option (none skips site or the environment); and the keeper's own coherent report (keeper_outcome)
+        gives the command's reaped status as a signal's. A started command writes its record first, before any
+        import, and one whose hook fails exits HOOK_FAILED: with no record, a signal ended it before."""
+        status = keeper_exit(s)
+        return (r.get("hook_ready") is True and len(given) >= 3 and given[1] == "-c"
+                and type(status) is int and status < 0)
+
     def keeper_exit(s: dict | None) -> int | None:
         """The verified keeper's own report of its command's reaped status for this keeper launch, from a coherent
         sequence: the forwarded child's end as the process that reaped it saw it (GPT on ea76fca, F1). None when it
@@ -6370,7 +6412,10 @@ def audit_problems(audit: list[dict], preds: dict[str, dict], root: str, head: d
                                         "child stopped before its code ran, and no report of the keeper's shows it "
                                         f"killed there (its reaped status: {status}); the keeper's own exit is no "
                                         "evidence of its child's end (GPT on ea76fca, F1)")
-                    if shown != 1:
+                    if shown == 0 and hookless_end(r, given, s):  # killed before its hook's first record: none
+                        counts.setdefault(test, {}).setdefault("Python command stopped before its hook", 0)  # of
+                        counts[test]["Python command stopped before its hook"] += 1  # its code ran (#187's trial)
+                    elif shown != 1:
                         problems.append(f"AUDIT	{r.get('case', '-')}	{place} of {str(argv)[:120]}: a repository "
                                         f"program given a Python command whose child shows {shown} hooked starts, "
                                         "not one: what it ran would go unchecked (GPT on eeed58f, F2)")
@@ -6697,7 +6742,8 @@ def harness(out: Path, trace_dir: Path | None, names: list[str]) -> int:
     if trace_dir is not None:
         os.environ["HOLDSHORT_ACT_TRACE"] = str(trace_dir)
         os.environ["HOLDSHORT_ACT_ROOT"] = str(ROOT)
-        os.environ["PYTHONPATH"] = os.pathsep.join([str(trace_dir / "site"), os.environ.get("PYTHONPATH", "")])
+        os.environ["PYTHONPATH"] = _hook_path(str(trace_dir / "site"), os.environ.get("PYTHONPATH"))  # no empty
+        # entry (#187's trial of 6208d75)
         os.environ["HOLDSHORT_ACT_FILES"] = os.pathsep.join(FILES)
         audit_install(str(trace_dir), str(ROOT), FILES, False)  # before any test module is imported
         _thread_cases()

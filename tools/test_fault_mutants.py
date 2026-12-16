@@ -6928,6 +6928,81 @@ class Matcher(unittest.TestCase):
             self.assertTrue(proved)
             self.assertIn([st.st_dev, st.st_ino], files)
 
+    def test_r49_f3_a_forwarded_command_killed_before_its_hook_ran_none_of_its_code(self):
+        """#187's trial of 6208d75: the watchdog's "timeout" row (--timeout 0.1) ended the keeper's command 0.09 ms
+        after the keeper reported its start (the keeper's own startup had used the rest of the 0.1 s under load), so
+        the child left no record at all, and "0 hooked starts" was flagged. Reproduced: 2 of 3 traced runs of that
+        test under eight busy loops. Now a command with no record is accepted only on positive evidence that it would
+        have written the hook's starting record before any code of its own: the keeper launch's environment
+        hook-ready as the launch was made, the tracing interpreter given -c first, and the keeper's coherent report
+        of the command's reaped status, a signal's. The trial's evidence, exactly: accepted, counted. Controls, each
+        flagged: an environment not hook-ready or not recorded; an option before -c; a status not a signal's; no
+        coherent report."""
+        preds, w = world()
+        with tempfile.TemporaryDirectory() as td:
+            given = [PY, "-c", "import time; time.sleep(10)"]
+            k = dict(self.keeper(td, w, given), hook_ready=True)
+            trial = [k, w["spawn"], *keeper_killed(w)]  # hello, the command's pid, the timeout, cleanup (exit -15)
+            got, counts = load_tool().audit_problems(trial, preds, td)[:2]
+            self.assertEqual(got, [])  # the trial's: no start, no handshake, killed
+            self.assertEqual(counts[w["launch"]["case"].split(" ")[0]]["Python command stopped before its hook"], 1)
+            for label, records in (
+                    ("not hook-ready", [dict(k, hook_ready=False), w["spawn"], *keeper_killed(w)]),
+                    ("not recorded", [dict(k, hook_ready=None), w["spawn"], *keeper_killed(w)]),
+                    ("an option first", [dict(self.keeper(td, w, [PY, "-E", *given[1:]]), hook_ready=True),
+                                         w["spawn"], *keeper_killed(w)]),
+                    ("-S", [dict(self.keeper(td, w, [PY, "-S", *given[1:]]), hook_ready=True), w["spawn"],
+                            *keeper_killed(w)]),
+                    ("an exit", [k, w["spawn"], *keeper_killed(w, status=0)]),
+                    ("hook failed", [k, w["spawn"], *keeper_killed(w, status=97)]),
+                    ("no report", [k, w["spawn"]]),
+                    ("an open report", [k, w["spawn"], *keeper_killed(w)[:-1]])):
+                with self.subTest(label=label):
+                    got = load_tool().audit_problems(records, preds, td)[0]
+                    self.assertTrue(any("whose child shows 0 hooked starts" in p for p in got), got)
+
+    def test_r49_f3_a_hook_ready_environment_runs_nothing_before_the_hook(self):
+        """The evidence behind #187's trial fix: a hook-ready environment is exactly the trace's site directory on
+        PYTHONPATH, this trace directory, and no PYTHON* variable but HOOK_ENV. The harness gave children PYTHONPATH
+        "<site>:", whose empty entry CPython makes the working directory, searched before the standard library: an
+        encodings package there runs before site, and so before the hook (shown on a real process); _hook_path now
+        gives no empty entry."""
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            site = os.path.join(td, "trace", "site")
+            self.assertEqual(tool._hook_path(site, None), site)
+            self.assertEqual(tool._hook_path(site, ""), site)
+            self.assertEqual(tool._hook_path(site, "/a::/b:"), os.pathsep.join([site, "/a", "/b"]))
+            os.makedirs(site)
+            os.makedirs(os.path.join(td, "cwd", "encodings"))
+            marker = os.path.join(td, "ran")
+            Path(td, "cwd", "encodings", "__init__.py").write_text(
+                f"import os\nos.close(os.open({marker!r}, os.O_CREAT | os.O_WRONLY, 0o600))\nraise SystemExit(5)\n",
+                encoding="utf-8")  # before site, no builtins.open yet: os alone
+            base = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON") and k != "OPENROUTER_API_KEY"}
+            for path, ran in ((site + os.pathsep, True), (tool._hook_path(site, ""), False)):  # the old, the new
+                with self.subTest(path=path):
+                    subprocess.run([sys.executable, "-c", "pass"], cwd=os.path.join(td, "cwd"), timeout=60,
+                                   env=dict(base, PYTHONPATH=path), capture_output=True)
+                    self.assertEqual(os.path.exists(marker), ran)
+                    if ran:
+                        os.remove(marker)
+            saved = tool._AUDIT.get("site")
+            tool._AUDIT["site"] = site
+            try:
+                ready = dict(base, PYTHONPATH=site, HOLDSHORT_ACT_TRACE=os.path.dirname(site), PYTHONUNBUFFERED="1")
+                self.assertTrue(tool._audit_hook_ready(ready))
+                for change in ({"PYTHONPATH": site + os.pathsep}, {"PYTHONPATH": "/a" + os.pathsep + site},
+                               {"HOLDSHORT_ACT_TRACE": td}, {"PYTHONWARNINGS": "error"}, {"PYTHONSTARTUP": "/x.py"},
+                               {"PYTHONHOME": td}):
+                    with self.subTest(change=change):
+                        self.assertFalse(tool._audit_hook_ready(dict(ready, **change)))
+                self.assertFalse(tool._audit_hook_ready({k: v for k, v in ready.items() if k != "PYTHONPATH"}))
+                self.assertTrue(tool._audit_hook_ready({os.fsencode(k): os.fsencode(v) for k, v in ready.items()}))
+            finally:
+                tool._AUDIT["site"] = saved
+
     def test_r49_f2_a_forwarded_missing_relative_program_is_looked_up_as_the_child_spells_it(self):
         """GPT on 6208d75, F2: the forwarded command's absence check joined the working directory's spelling to a
         relative operand and looked that longer string up: near the whole-path limit, with a missing last component,
