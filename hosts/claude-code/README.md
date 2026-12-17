@@ -430,8 +430,11 @@ ledger frozen at that commit.
 
 **The learning loop and `rate`** (D7, D8). Under an enforced policy the outcome streams are per (profile, category,
 tier): `qualification-stats.json` keys read `fix@T1`, the demotion proposal `demote <profile> from <category>@T<k>:
-...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`. An outcome counts at the tier of the
-decision its dispatch was made under; a decision without a tier (every one before host-policy-5) counts at `T1`. A
+...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`. An outcome counts in the category and at
+the tier of the decision its dispatch was made under, under any policy; a decision without a tier (every one before
+host-policy-5) counts at `T1`. The category was the task's latest decision's until the thirteenth break test of #193
+(F7): a fix decided at T2, dispatched and accepted, then the same task decided as a review, counted `review@T2`, a
+pair no decision had, and a reference to it loaded as a review and was refused as the fix it was. A
 calibration observation's task object (`pin`, `fix`, `review`) may carry `"tier": "T2" | "T3"` (run 4 will); its
 `CALIBRATION` line then reads `<category>@T<k>` and counts apart. Runs 1-3 carry none and print as before. The split
 applies under any policy, tiered or not: an observation's tier is a fact of the cell, not of the policy, so under an
@@ -639,15 +642,18 @@ that Brief must be the one its dispatch was handed, so a record and file that ag
 refused as `<path>'s outcome record <task> seq <seq> names another Brief than dispatch seq <d>, the dispatch it
 answers`; round 48: R48-1), have
 been recorded on that day (the Outcome's own `ts`, which must then be a time the adapter reads, else its outcome
-record's; this host's Outcomes carry no `ts`, and `outcome` refuses one that is not a time on its record's day), and the task must have been decided in that
-category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The decision behind the
+record's; this host's Outcomes carry no `ts`, and `outcome` refuses one that is not a time on its record's day), and the decision its dispatch was made
+under must be in that category (its decision file under the store's `decisions/`, as `categoryMap()` reads it; the
+task's latest decision until the thirteenth break test of #193: F7, refused as `<task> was decided as <category>, not
+<category>, at decision seq <n>, which its dispatch seq <d> was made under`). The decision behind the
 reference is the one its dispatch names (`decision-seq`, written on every dispatch since that field): it must be an
 earlier decision record of that task in the ledger, the Brief the dispatch carries must be that decision's, and its
 decision file must be in `decisions/` at that ledger seq with the same Brief; two decision files at one ledger seq that
-differ in their Brief are refused like two that differ in category or tier, and the tier checked below is that
-decision's (GPT review of #193, round 48: R48-2; before, a `decision-seq` naming no decision fell back to the task's
-latest decision). A dispatch written before `decision-seq` stands for the task's latest decision before it (there must
-be one), and its tier is that decision's file's, at its ledger seq; a hand-walked decision has no such file (its file
+differ in their Brief are refused like two that differ in category or tier, and the category checked above and the tier
+checked below are that decision's (GPT review of #193, round 48: R48-2; before, a `decision-seq` naming no decision
+fell back to the task's latest decision). A dispatch written before `decision-seq` stands for the task's latest
+decision before it (there must be one), and its category and tier are that decision's file's, at its ledger seq; a
+hand-walked decision has no such file (its file
 names no ledger seq), and its file stands for it only when it is the task's one decision in the ledger and no file of
 the task names a ledger seq, as for the committed `sr-host-build`, `sr-host-review` and `gsi-u5-rereview4`; otherwise
 the reference is refused, since the task's other files do not tell that decision's tier (GPT review of #193, round 49:
@@ -1631,7 +1637,8 @@ decisions, which bind where the proposal leaves a choice:
   streams by (profile, category, tier); the proposals and the stats keys carry `@T<k>`; untiered output unchanged.
   One step past the per-task wording, by the builder's choice: an outcome counts at the tier of the decision its
   dispatch was made under, so a failed T1 dispatch followed by a raised-tier decision of the same task stays a T1
-  failure (policy finding 3 below).
+  failure (policy finding 3 below). The category followed in the thirteenth break test of #193 (F7): an outcome
+  counts in the category of that decision, not the task's latest.
 - **D8.** `rate`: the CALIBRATION lines of runs 1-3 keep their format; a task carrying `tier` T2 or T3 counts and
   prints apart as `<category>@T<k>`. The split applies under any policy, untiered included (D8 is unconditional; D1's
   "exactly as before" holds for every committed observation, none of which carries a tier).
@@ -1647,7 +1654,8 @@ evidence') under the lead's decisions, which bind where the proposal leaves a ch
   `outcome: <task-id> <category>[@T<k>] accepted <ISO date> (<path>)`, the path relative to the policy file's directory,
   never to `--trace` (the proposal names the `--trace` store; E1 overrides it). Checked for form from the policy alone,
   then resolved: exists, an Outcome of that task, `accepted`, recorded that day (the Outcome's `ts`, else its outcome
-  record), decided in that category (`categoryMap()`), the tier equal to a tiered decision's, or any tier with
+  record), decided in that category (`categoryMap()`; the decision its dispatch was made under since F7 of the
+  thirteenth break test of #193), the tier equal to a tiered decision's, or any tier with
   `would be T<k> by the table` against a pre-tier decision. One check beyond E1's list, by the builder's choice: the
   Outcome's `owner-profile` must be the referencing profile (policy finding 4). One from fix round 1 (F2): the
   outcome record must be the latest of its dispatch, as `rate` counts it. Unresolvable: exit 2 naming the entry.
@@ -2340,7 +2348,8 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
 3. **The learning loop reads the tier of the dispatch's own decision.** D7 says per task; Item 3 has the lead raise a
    tier and decide the same task again after a `verification-failed` outcome, and a per-task tier would then count the
    first, failed dispatch at the raised tier, hiding a demotion of the lower one. `learn()` reads the dispatch's
-   `decision-seq` and that decision file's tier; for a dispatch recorded without one, the task's decision before it,
+   `decision-seq` and that decision file's tier, and its category (thirteenth break test of #193: F7); for a dispatch
+   recorded without one, the task's decision before it,
    and the task's tier only when that decision has no file at its ledger seq (the hand-walked records; R49-3). Pinned
    by a test; the lead may revert to the per-task reading.
 4. **Every pre-revision outcome counts at T1.** By D7 a decision without a tier counts at T1, so `rate` on the

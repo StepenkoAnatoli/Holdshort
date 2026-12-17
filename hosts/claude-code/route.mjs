@@ -586,7 +586,6 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   if (isoOf(isoMs(ts)).slice(0, 10) !== ref.date) return `${ref.path} was recorded ${ts}, not on ${ref.date}`;
   const m = store.catMap[ref.task];
   if (!m) return `no decision file for ${ref.task} in ${join(dir, 'decisions')}`;
-  if (m.category !== ref.category) return `${ref.task} was decided as ${m.category}, not ${ref.category}`;
   // the tier of the decision the outcome's dispatch was made under, from that decision's own file, whose Brief is the
   // ledger decision's (R48-2). A dispatch written before decision-seq was made under the task's decision before it, read
   // from its file as well when it has one; a hand-walked decision has none (its file names no ledger seq), and that file
@@ -600,6 +599,10 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
     const n = store.records.filter((r) => r.kind === 'decision' && r['task-id'] === ref.task).length;
     if (n !== 1 || m.latestSeq !== 0) return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}; the task's other decision files do not tell its tier (${ref.task} has ${n} decision${n === 1 ? '' : 's'} in ${ledgerPath(dir)}, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`;
   }
+  // the category of that decision, as its tier: the task's latest category was checked, so a fix's outcome was cited as a
+  // review once the task was decided again as one, and refused as the fix it was (thirteenth break test of #193: F7)
+  const category = filed ? m.categories[dec.seq] : m.category;
+  if (category !== ref.category) return `${ref.task} was decided as ${category}, not ${ref.category}, at decision seq ${dec.seq}, which its dispatch seq ${disp.seq} was made under`;
   const declared = filed ? m.declared[dec.seq] : m.latestDeclared;
   const tier = ref.tier ?? 'T1';
   if (declared) {
@@ -2525,9 +2528,9 @@ function counters(st, calls = st.callsUsed, repairs = st.repairsUsed) {
   return { 'calls-used': calls, 'calls-limit': st.callsLimit, 'cash-spent': null, 'cash-cap': null, 'repairs-used': repairs, 'repairs-allowed': st.repairsAllowed };
 }
 
-// per task: the category and the difficulty tier from its decision files (D7), and the tier of each decision by its ledger
-// seq, so an outcome counts at the tier of the decision its dispatch was made under. A decision without a tier (every
-// one before host-policy-5, or under an untiered policy) counts at T1
+// per task: the category and the difficulty tier from its decision files (D7), and the category and tier of each decision
+// by its ledger seq, so an outcome counts in the category and at the tier of the decision its dispatch was made under. A
+// decision without a tier (every one before host-policy-5, or under an untiered policy) counts at T1
 function categoryMap(traceDir) {
   const dir = join(traceDir, 'decisions');
   // a task id is a key of its own: the map has no prototype, so an id named like a member of Object.prototype
@@ -2551,7 +2554,7 @@ function categoryMap(traceDir) {
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
-    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, latestSeq: -1 });
+    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1 });
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
@@ -2579,6 +2582,9 @@ function categoryMap(traceDir) {
       entry.declared[j['ledger-seq']] = t ?? null;
       // the Brief the file records, which a reference checks against its ledger decision record (R48-2)
       entry.briefs[j['ledger-seq']] = brief;
+      // and its category: a task decided again in another category (a fix, then a review) is two decisions, and an outcome
+      // counts in the category of its dispatch's (thirteenth break test of #193: F7)
+      entry.categories[j['ledger-seq']] = j.request.category;
     }
   }
   return map;
@@ -2644,12 +2650,14 @@ function learn(policy, records, catMap, reference = () => null) {
     // an own entry only: a caller's map may be a plain object (computeDecision's default, the recheck's), whose inherited
     // members are no task's (H1)
     const m = Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
-    const entry = typeof m === 'string' ? { category: m, tier: 'T1', tiers: {}, declared: {}, latestDeclared: null } : m;
-    const cat = entry?.category ?? 'unknown';
+    const entry = typeof m === 'string' ? { category: m, tier: 'T1', tiers: {}, declared: {}, categories: {}, latestDeclared: null } : m;
     const d = dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`);
     // the decision the dispatch was made under: the one its decision-seq names, or, for a dispatch recorded without
     // decision-seq, the task's decision before it, not the task's latest (GPT review of #193, round 49: R49-3)
     const ds = d ? (Object.hasOwn(d, 'decision-seq') ? d['decision-seq'] : decisionOf(records, d)?.seq) : undefined;
+    // that decision's category, as its tier below: the task's latest category counted a fix's outcome as a review when the
+    // task was decided again as one, with the fix's tier, a pair no decision had (thirteenth break test of #193: F7)
+    const cat = (ds !== undefined && entry?.categories && Object.hasOwn(entry.categories, ds) ? entry.categories[ds] : null) ?? entry?.category ?? 'unknown';
     // that decision's tier, else the task's (a decision with no file at its ledger seq: a hand-walked one)
     // an own entry only (R41-1): the ledger admits a positive integer, but a caller may give records it never read
     const tier = (ds !== undefined && entry?.tiers && Object.hasOwn(entry.tiers, ds) ? entry.tiers[ds] : null) || entry?.tier || 'T1';

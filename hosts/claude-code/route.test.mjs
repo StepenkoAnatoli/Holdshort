@@ -8245,7 +8245,7 @@ test('E1: a reference\'s form is checked from the policy alone (exit 2): the lit
 test('E1: an unresolvable reference is an invalid policy (exit 2, naming the profile and the entry): a wrong category, a non-accepted outcome, a missing file, a tier other than its tiered decision\'s, a pre-tier decision without the "would be" wording, a wrong date, another profile\'s or another task\'s outcome, a file that is not an Outcome', () => {
   refStore();
   const cannot = (id, line, why) => exit2(() => loadPolicy(withLine(id, line)), new RegExp(`^invalid policy: profile ${id} evidence '${esc(line)}' cannot be resolved: ${why}$`));
-  cannot('cc-opus-high', 'outcome: ref-t2 review@T2 accepted 2026-10-18 (trace/outcomes/ref-t2-3.json)', esc('ref-t2 was decided as fix, not review'));
+  cannot('cc-opus-high', 'outcome: ref-t2 review@T2 accepted 2026-10-18 (trace/outcomes/ref-t2-3.json)', esc('ref-t2 was decided as fix, not review, at decision seq 1, which its dispatch seq 2 was made under'));
   cannot('cc-opus-high', 'outcome: ref-fail fix@T2 accepted 2026-10-18 (trace/outcomes/ref-fail-3.json)', esc('trace/outcomes/ref-fail-3.json records outcome verification-failed, not accepted'));
   cannot('cc-opus-high', 'outcome: ref-t2 fix@T2 accepted 2026-10-18 (trace/outcomes/ref-t2-9.json)', `${esc('trace/outcomes/ref-t2-9.json does not exist (resolved against the policy file\'s directory ')}.+\\)`);
   cannot('cc-opus-high', 'outcome: ref-t2 fix@T3 accepted 2026-10-18 (trace/outcomes/ref-t2-3.json)', esc('ref-t2 was decided at T2, not T3'));
@@ -10854,8 +10854,10 @@ test('GPT review of #193, round 39 (R39-1): a stored request nested so its decis
 // request may name any category, so one named like a member of Object.prototype found the inherited member under ??=:
 // under an untiered policy, a task last decided in such a category made rate and every later decide on the trace an
 // unexpected error (exit 1), and "__proto__" counted the outcome on Object.prototype itself. Through the CLI, so a run of
-// the old code changes no object of this process
-test('eleventh break test of #193 (H1c): an outcome whose task was last decided in a category named like an Object.prototype member counts under that category, and rate and decide read the trace', () => {
+// the old code changes no object of this process. Since the thirteenth break test (F7) an outcome counts in the category of
+// its dispatch's decision, not the task's latest: the later decision in such a category breaks no read of the trace, and
+// the dispatch's decision in it (as a policy naming the category decides it) counts the outcome under it
+test('eleventh break test of #193 (H1c): an outcome decided in a category named like an Object.prototype member counts under that category, and rate and decide read the trace', () => {
   for (const cat of ['constructor', 'toString', '__proto__']) {
     const t = tmp();
     assert.equal(cli(['decide', writeJson(req({ taskId: 'h1c', category: 'fix' })), '--trace', t]).code, 0, `${cat}: decide`);
@@ -10869,7 +10871,16 @@ test('eleventh break test of #193 (H1c): an outcome whose task was last decided 
     assert.equal(readdirSync(join(t, 'decisions')).length, 2, cat);
     const r = cli(['rate', '--trace', t, '--now', NOW]);
     assert.equal(r.code, 0, `${cat}: rate: ${r.stderr}`);
-    // the outcome counts under the category its task was last decided in, as for any category: an own key, "__proto__" too
+    // the outcome counts in its dispatch's decision's category, fix (F7)
+    const fixed = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).stats['cc-opus-high'];
+    assert.deepEqual(Object.keys(fixed), ['fix'], `${cat}: ${JSON.stringify(fixed)}`);
+    // that decision in the category: the outcome counts under it, as for any category: an own key, "__proto__" too
+    const file = join(t, 'decisions', 'h1c-1.json');
+    const j = JSON.parse(readFileSync(file, 'utf8'));
+    j.request.category = cat;
+    writeFileSync(file, `${JSON.stringify(j, null, 1)}\n`);
+    const r2 = cli(['rate', '--trace', t, '--now', NOW]);
+    assert.equal(r2.code, 0, `${cat}: rate: ${r2.stderr}`);
     const stats = JSON.parse(readFileSync(join(t, 'qualification-stats.json'), 'utf8')).stats['cc-opus-high'];
     assert.deepEqual(Object.keys(stats), [cat], `${cat}: ${JSON.stringify(stats)}`);
     assert.equal(stats[cat].accepted, 1, cat);
@@ -11081,8 +11092,10 @@ test('GPT review of #193, round 41 (R41-1): a ledger record\'s decision-seq or d
 // name sorted last, not from its latest decision: "<task>-10.json" sorts before "<task>-9.json", so a task whose latest
 // decision was its tenth record or later was read in the category of an earlier one (rate counted its outcomes there, and a
 // typed reference was checked against it), and a hand-walked file, which predates every decision route.mjs writes, outranked
-// a later decision whenever its name ("hand-<task>.json") sorted after the task's own
-test('twelfth break test of #193 (H1): a task is read in the category of its latest decision by ledger seq, not of the decision file whose name sorts last', () => {
+// a later decision whenever its name ("hand-<task>.json") sorted after the task's own. Since the thirteenth break test (F7)
+// an outcome counts in the category of its dispatch's decision, read from the file at that decision's ledger seq, so no
+// later file, whatever its name, sets it
+test('twelfth break test of #193 (H1): an outcome is read in the category of its decision by ledger seq, not of the decision file whose name sorts last', () => {
   const read = [];
   for (const reviewAt of [9, 10, 11]) {
     const trace = tmp();
@@ -11103,8 +11116,9 @@ test('twelfth break test of #193 (H1): a task is read in the category of its lat
     const r = rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW });
     read.push(`${task}: ${Object.keys(r.stats.stats['cc-opus-high'] ?? {}).join(',')}`);
   }
-  // the latest decision: review at seqs 9, 10 and 11; fix, the decision at seq 1, over either hand-walked file
-  assert.deepEqual(read, ['seq 9: review', 'seq 10: review', 'seq 11: review', 'aa-h1: fix', 'zz-h1: fix']);
+  // fix, the decision at seq 1 the outcome's dispatch was made under, over the review at seqs 9, 10 and 11 (F7) and over
+  // either hand-walked file
+  assert.deepEqual(read, ['seq 9: fix', 'seq 10: fix', 'seq 11: fix', 'aa-h1: fix', 'zz-h1: fix']);
 });
 
 // twelfth break test of #193 (H3): the policy check of the lead-direct price read `>= 0`, which JavaScript also answers
@@ -12841,5 +12855,33 @@ test('thirteenth break test of #193 (H13): a resetsAt that JSON reads as Infinit
     '"resetsAt":-1e309,"resets-at":"2026-10-17T23:00:00Z": exit 0 usage reading recorded: 2026-10-17T19:00:00Z five_hour 0.2 (resets 2026-10-17T23:00:00Z), seven_day 0.05 (resets 2026-10-23T19:00:00Z); appended',
     // control: epoch seconds in range
     '"resetsAt":1792278000: exit 0 usage reading recorded: 2026-10-17T19:00:00Z five_hour 0.2 (resets 2026-10-17T23:00:00Z), seven_day 0.05 (resets 2026-10-23T19:00:00Z); appended'
+  ]);
+});
+
+// thirteenth break test of #193 (F7): an outcome counted, and was cited, in its task's latest category with its dispatch's
+// tier, a pair no decision had: a fix decided at T2, dispatched and accepted, then the same task decided as a review at T3,
+// counted review@T2, and a reference to it loaded as review, not as fix. The category, like the tier (R49-3), is the
+// decision's the dispatch was made under
+test('thirteenth break test of #193 (F7): an outcome counts, and is cited, in the category of the decision its dispatch was made under', () => {
+  const store = tmp();
+  const trace = join(store, 'trace');
+  const pol = loadPolicy(HP5_OFF_PATH);
+  const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+  const first = decide(reqFor(pol, 'fix', { taskId: 'f7', difficultyTier: 'T2', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+  dispatch('f7', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+  recordOutcome(outcome({ 'task-id': 'f7', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+  // the same task decided again, in another category, never dispatched
+  decide(reqFor(pol, 'review', { taskId: 'f7', difficultyTier: 'T3', now: LATE, unit: 'review-unit' }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+  const read = [];
+  const r = rate({ traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE });
+  read.push(`rate counts ${Object.entries(r.stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+  for (const cat of ['fix', 'review']) {
+    const line = `outcome: f7 ${cat}@T2 accepted 2026-10-18 (trace/outcomes/f7-3.json)`;
+    try { read.push(`cited as ${cat}@T2: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`cited as ${cat}@T2: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '')}`); }
+  }
+  assert.deepEqual(read, [
+    'rate counts fix@T2 accepted 1',
+    'cited as fix@T2: loads host-policy-5',
+    'cited as review@T2: exit 2 invalid policy: f7 was decided as fix, not review, at decision seq 1, which its dispatch seq 2 was made under'
   ]);
 });
