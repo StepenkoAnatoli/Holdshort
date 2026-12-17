@@ -2085,7 +2085,7 @@ WRITE_NAME_FORMS = {
 }
 # The suffixes, and the names without one, of every non-.py file the host suites write (tools/test_fault_mutants.py
 # checks they write exactly these); a .py name is a script's carrier.
-WRITTEN_SUFFIXES = frozenset({".auth", ".bin", ".json", ".lock", ".log", ".paused", ".returned", ".tmp", ".txt",
+WRITTEN_SUFFIXES = frozenset({".auth", ".bin", ".csv", ".json", ".lock", ".log", ".paused", ".returned", ".tmp", ".txt",
                               ".1", ".bak", "a-fifo", "elsewhere", "grok", "ledger-fifo", "made-through-the-link",
                               "q1-elsewhere", "q35-release", "ran", "tools"})
 # A launch: a literal list whose first element is sys.executable, then these flags only, then "-c" and a literal
@@ -3650,6 +3650,16 @@ STARRED_CALLS: dict[tuple[str, str, str], tuple[int, str]] = {
     ('tools/test_host_watchdog.py',
      'observed.run',
      'fn(*a, **k)'): (1, _FORWARD),
+    # #187's real-mode work
+    ('tools/test_grok_host.py',
+     'IncompleteMock.dispatch',
+     'super().dispatch(*a, **k)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'BreakTest3d215f8.test_h7_after_two_child_refusals_the_next_decision_is_refused_unused_not_burned.wrapped',
+     'orig(cmd, task_id, state, timeout, **kw)'): (1, _FORWARD),
+    ('tools/test_grok_host.py',
+     'BreakTest3d215f8.test_gpt15_n5_a_length_cut_mock_reply_needs_a_message_and_the_mock_marker',
+     "self.serve('length', **kw)"): (1, _ROW),
 }
 UNPACKING_REFUSED = {"open", "builtins.open", "io.open", "os.open", "os.fdopen", "os.rename", "os.replace", "os.link",
                      "os.symlink", "os.system", "os.popen", "os.truncate", "os.remove", "os.unlink"}
@@ -7085,6 +7095,9 @@ CONTROL_CASES: dict[tuple[str, str], str] = {
     **_rows("OwnerDecisions46fa979.test_o5_a_ledger_another_user_owns_or_can_write_is_refused",
             "input: the file's real mode, set before the call (only another owner is substituted, by site o5/fstat)",
             "ledger writable by group", "ledger writable by others", "auth ledger writable by others"),
+    **_rows("IncompleteMock.test_i3_an_unverified_or_incomplete_reply_spends_no_watchdog_repair",
+            "control: a successful \"stop\" reply spends no repair (its no-act branch), beside the faulted outcomes",
+            {"finish": "stop"}),
 }
 
 
@@ -7170,6 +7183,29 @@ def _b(test: str, *rows) -> dict[tuple[str, str], tuple[str, ...]]:
 
 
 B_ROWS: dict[tuple[str, str], tuple[str, ...]] = {
+    # #187's mock-reply tables: each row serves its own reply shape through the incomplete-mock server
+    **_b('test_grok_host.BreakTest3d215f8.test_gpt15_an_empty_error_object_in_a_mock_reply_is_an_error',
+         ({'finish': 'stop'}, ('incomplete-mock/shape',)),
+         ({'finish': 'length'}, ('incomplete-mock/shape',))),
+    **_b('test_grok_host.BreakTest3d215f8.test_gpt15_n5_a_length_cut_mock_reply_needs_a_message_and_the_mock_marker',
+         ('no message', ('incomplete-mock/shape',)),
+         ('not marked MOCK', ('incomplete-mock/shape',))),
+    **_b('test_grok_host.BreakTest3d215f8.test_gpt20_an_error_on_the_mock_reply_choice_is_an_error',
+         ({'finish': 'stop'}, ('incomplete-mock/shape',)),
+         ({'finish': 'length'}, ('incomplete-mock/shape',))),
+    **_b('test_grok_host.IncompleteMock.test_i2_an_unknown_or_missing_mock_finish_reason_is_not_a_success',
+         ({'finish': None}, ('incomplete-mock/shape',)),
+         ({'finish': 'content_filter'}, ('incomplete-mock/shape',)),
+         ({'finish': 1}, ('incomplete-mock/shape',))),
+    **_b('test_grok_host.IncompleteMock.test_i3_an_unverified_or_incomplete_reply_spends_no_watchdog_repair',
+         ({'finish': 'content_filter'}, ('incomplete-mock/shape',)),
+         ({'finish': 'length'}, ('incomplete-mock/shape',))),
+    **_b('test_grok_host.IncompleteMock.test_i4_a_mock_reply_from_another_model_is_not_a_success',
+         ({'model': 'different-model'}, ('incomplete-mock/shape',)),
+         ({'model': ''}, ('incomplete-mock/shape',))),
+    **_b('test_grok_host.IncompleteMock.test_i5_a_malformed_stop_mock_reply_is_not_a_success',
+         ({'case': 'no message'}, ('incomplete-mock/shape',)),
+         ({'case': 'content null'}, ('incomplete-mock/shape',))),
     # GPT on 5a84be7, F7: tables whose rows share their acts and supply different values while the code under
     # test runs (a bound, a stat result, a broken copy, a repeated failure): live substitutions, so B
     **_b('test_grok_host.BreakTest742.test_h2_a_module_that_cannot_be_loaded_is_a_refusal_whatever_the_error',
