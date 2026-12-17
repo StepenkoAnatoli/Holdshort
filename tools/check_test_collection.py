@@ -4,7 +4,8 @@ q62 were merged into a function of test_grok_host.py and never ran).
 For each unittest suite of the grok and watchdog hosts that the gate runs (SUITES; other suites in the gate run their
 checks at import and are not unittest modules), every function named test* is located, and only these places are
 accepted (GPT round 25 on #187, F7: any other place is refused, never ignored):
-- in a module-level class, directly in its body or inside a block of it (if, try, with, for, while): the definition
+- in a module-level class, directly in its body or inside any statement of it (if, try, with, for, while, match/case
+  ...; every node is walked, GPT round 26 on #187, F2: match/case branches were not): the definition
   itself must be collected. A collected test counts for a definition only when its method resolves (through
   decorators' __wrapped__) to that definition's code, by file and first line, so a name collected under another class,
   a definition a later one replaced, or one set to None in its own class while another class keeps the name, is
@@ -33,8 +34,6 @@ SUITES = ("tools/test_grok_host.py", "tools/test_grok_review_fixes.py", "tools/t
 
 
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
-BLOCKS = (ast.If, ast.Try, ast.With, ast.For, ast.While, ast.AsyncWith, ast.AsyncFor) + (
-    (ast.TryStar,) if hasattr(ast, "TryStar") else ())
 
 
 def first_line(node):
@@ -48,12 +47,12 @@ def written_tests(tree):
     out = []
 
     def visit(node, chain):
+        # every child node, whatever field holds it (a match statement's branches are in .cases, not .body: GPT round
+        # 26 on #187, F2); the chain keeps every enclosing node, of which place() reads the definitions
         for child in ast.iter_child_nodes(node):
             if isinstance(child, FUNCS) and child.name.startswith("test"):
                 out.append(place(child, chain))
-            if isinstance(child, FUNCS + (ast.ClassDef,)) or isinstance(child, BLOCKS) or isinstance(
-                    child, ast.ExceptHandler) or hasattr(child, "body"):
-                visit(child, chain + [child])
+            visit(child, chain + [child])
 
     def place(fn, chain):
         line = first_line(fn)

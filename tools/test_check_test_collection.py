@@ -90,6 +90,29 @@ class Fixtures(unittest.TestCase):
         self.assertIn("module-level function", got[0])
         self.assertIn("nested in function helper", got[1])
 
+    def test_a_test_in_a_match_case_branch_is_located(self):
+        # GPT round 26 on #187, F2: ast.Match keeps its branches in .cases, not .body, so a test defined in a match/case
+        # branch of a test class was never located: neither checked when made, nor refused when never made
+        got = self.problems("""
+            import unittest
+            MODE = "fast"
+            class A(unittest.TestCase):
+                match MODE:
+                    case "fast":
+                        def test_made(self):
+                            pass
+                    case "slow":
+                        def test_never_made(self):
+                            pass
+                    case _:
+                        class Nested(unittest.TestCase):
+                            def test_nested(self):
+                                pass
+            """)
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("A.test_never_made (line 10)", got[0])
+        self.assertIn("nested in class A", got[1])
+
     def test_inheritance_overrides_decorators_and_a_case_run_by_a_test_are_accepted(self):
         got = self.problems("""
             import unittest
