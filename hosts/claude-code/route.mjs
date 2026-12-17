@@ -104,13 +104,19 @@ export function canonicalJson(v) { return JSON.stringify(sortKeys(v)); }
 // in this repository nests 7 deep
 export const MAX_JSON_DEPTH = 64;
 export const MAX_TRACE_JSON_DEPTH = 2 * MAX_JSON_DEPTH;
-// whether a JSON value nests objects and arrays more than `limit` deep: a scalar is 0 deep, [] and {} 1, [[]] 2
+// whether a JSON value nests objects and arrays more than `limit` deep: a scalar is 0 deep, [] and {} 1, [[]] 2. An object
+// is walked again only where it is met deeper than before: one that a value built in code holds in many places (JSON text
+// holds none) was walked once per path to it, 2^40 times for 40 levels of two keys that hold one object, which a reading
+// given to computeDecision now meets (R53-F1); now at most `limit` times, and one that holds itself nests without end
 export function nestsDeeper(value, limit) {
+  const deepest = new Map();
   const stack = [[value, 0]];
   while (stack.length) {
     const [v, above] = stack.pop();
     if (v === null || typeof v !== 'object') continue;
     if (above + 1 > limit) return true;
+    if (deepest.has(v) && deepest.get(v) >= above) continue;
+    deepest.set(v, above);
     for (const x of Array.isArray(v) ? v : Object.values(v)) if (x !== null && typeof x === 'object') stack.push([x, above + 1]);
   }
   return false;
@@ -1083,7 +1089,7 @@ function validateLedgerRecord(r) {
   return null;
 }
 
-function validateRequest(r, policy) {
+function validateRequest(r, policy, depth) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
   // a list with a hole, which no request file holds, before any check reads one: the checks below pass a hole over
@@ -1091,6 +1097,10 @@ function validateRequest(r, policy) {
   // Brief was handed on holding a null acceptance check, and candidates [, "cc-opus-high"] threw a TypeError (R52-F1)
   const hole = holeIn(r);
   if (hole !== null) fail(holeText(hole));
+  // then its depth, as decide reads a request (checkInputDepth), before Gate 1's scan and the fingerprints walk it by
+  // recursion: computeDecision decided a request nested 65 deep that decide refuses, and one nested 100000 deep, or one
+  // that holds itself, threw "RangeError: Maximum call stack size exceeded" (GPT review of #193, round 53: R53-F1)
+  if (nestsDeeper(r, depth)) throw invalid(`the request ${nestedMore(depth)}, so nothing is read from it or written`);
   if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
   // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
   // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
@@ -3083,10 +3093,17 @@ function reviewerFor(ctx, ids, leadId) {
 // ---------------------------------------------------------------------------------------------
 // decision
 // ---------------------------------------------------------------------------------------------
-export function computeDecision(req, policy, records = [], catMap = {}, { probe = null, readings = [] } = {}) {
-  // the policy as loadPolicy checks it, and the readings as usageAt reads them, so that a value either refuses is refused
-  // here with its reason, not met as a TypeError where it is used (thirteenth break test of #193: F12: a reading
-  // utilization of Infinity threw "TypeError: object null is not iterable")
+// the policy as loadPolicy checks it, the readings as usageAt reads usage.jsonl and the request as decide reads it, so that
+// a value one of them refuses is refused here with its reason, not met as a TypeError where it is used (thirteenth break
+// test of #193: F12: a reading utilization of Infinity threw "TypeError: object null is not iterable"), or decided where
+// they refuse it (GPT review of #193, round 53: R53-F1: a reading nested 129 deep, or one that holds itself, was decided)
+export function computeDecision(req, policy, records = [], catMap = {}, opts = {}) {
+  return decision(req, policy, records, catMap, opts, MAX_JSON_DEPTH);
+}
+// the decision, with the request nested at most `requestDepth` deep: MAX_JSON_DEPTH for computeDecision and decide; the
+// recheck re-walks the request a decision file stored, which that file's read bounds at MAX_TRACE_JSON_DEPTH - 1, with
+// the project-stop state (at most MAX_JSON_DEPTH) in it
+function decision(req, policy, records, catMap, { probe = null, readings = [] } = {}, requestDepth) {
   checkPolicyObject(policy, null, POLICY_FROZEN.has(policy));
   if (!Array.isArray(readings)) throw invalid('invalid usage readings: expected a list of usage readings, as usage.jsonl holds');
   // a hole first, then every index: forEach passed a hole over, which latestReading's for...of then read as undefined
@@ -3094,9 +3111,11 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   const gap = holeIn(readings, 'readings');
   if (gap !== null) throw invalid(`invalid usage readings: ${holeText(gap)}`);
   for (let i = 0; i < readings.length; i += 1) {
+    // as usageAt reads a line: its depth (R53-F1), then its shape
+    if (nestsDeeper(readings[i], MAX_TRACE_JSON_DEPTH)) throw invalid(`invalid usage readings: reading ${i} ${nestedMore(MAX_TRACE_JSON_DEPTH)}, as usage.jsonl's reader refuses a line that does (a value that holds itself nests without end)`);
     if (!usageRecord(readings[i])) throw invalid(`invalid usage readings: reading ${i} is not a usage reading as usage.jsonl holds (a ts, and per window a utilization, a number in [0, 1], and a resets-at; ts and resets-at ${ISO_TIME})`);
   }
-  validateRequest(req, policy);
+  validateRequest(req, policy, requestDepth);
   const tiering = requestTier(req, policy);
   const optIns = optInsOf(policy, req.hostOptIns);
   const category = Object.hasOwn(policy.categories, req.category) ? policy.categories[req.category] : null;
@@ -3361,7 +3380,7 @@ function recheck({ traceDir, policy, records, readings, taskId, dec, route, prof
   // of a speculative set) are its own consumption, not changed evidence; dispatch counts them against the slots itself
   const own = (r) => r['task-id'] === taskId && r.kind === 'dispatch' && r['decision-seq'] === dec.seq;
   // the stop rules are re-walked with the lead's current state, never the snapshot taken at decide time
-  const again = computeDecision({ ...stored.request, now, projectStop }, policy, records.filter((r) => !own(r)), {}, { probe: deviation ? profileId : null, readings });
+  const again = decision({ ...stored.request, now, projectStop }, policy, records.filter((r) => !own(r)), {}, { probe: deviation ? profileId : null, readings }, MAX_TRACE_JSON_DEPTH - 1);
   if (deviation) {
     // a deviation is allowed only to a profile that passes Gates 1-4 on the same request (spec-v2 §11.2, §11.10, §12)
     const p = again.probe;

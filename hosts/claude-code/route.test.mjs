@@ -13109,7 +13109,8 @@ test('GPT review of #193, round 52 (R52-F1): computeDecision refuses a list with
   });
   const qualified = [{ ts: QUALIFIED_NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': isoAt(Date.parse(QUALIFIED_NOW) + 4 * HOUR) }, seven_day: { utilization: 0.05, 'resets-at': isoAt(Date.parse(QUALIFIED_NOW) + 144 * HOUR) } } }];
   const suite = (p) => p['verification-contracts']['full-suite comparison vs baseline']['any-of'][0].argv;
-  // controls the walk must finish: a reading that holds itself, and one holding a value nested 100000 deep
+  // the walk must finish on a reading that holds itself and on one holding a value nested 100000 deep: each is then
+  // refused for its depth, as usage.jsonl's reader refuses such a line (GPT review of #193, round 53: R53-F1)
   const self = reading();
   self.again = self;
   const deep = reading();
@@ -13142,6 +13143,7 @@ test('GPT review of #193, round 52 (R52-F1): computeDecision refuses a list with
   }
   const hole = (what, path) => `RouterError 2 invalid ${what}: ${path} is a hole, an index of a list with no entry, which JSON cannot hold`;
   const checks = `(checks ${JSON.stringify(checksFor('fix').map((c) => c.command))})`;
+  const tooDeep = 'RouterError 2 invalid usage readings: reading 0 nests objects and arrays more than 128 deep, as usage.jsonl\'s reader refuses a line that does (a value that holds itself nests without end)';
   assert.deepEqual(read, [
     `readings new Array(1): ${hole('usage readings', 'readings[0]')}`,
     `readings [, r]: ${hole('usage readings', 'readings[0]')}`,
@@ -13154,8 +13156,8 @@ test('GPT review of #193, round 52 (R52-F1): computeDecision refuses a list with
     `request: a credential-shaped key holding [, 1]: ${hole('request', '<key>[0]')}`,
     `policy: the full-suite contract argv [python3, <hole>], a check python3 evil.py: ${hole('policy', 'verification-contracts.full-suite comparison vs baseline.any-of[0].argv[1]')}`,
     `no hole: delegate ${checks}`,
-    `a reading that holds itself: delegate ${checks}`,
-    `a reading nested 100000 deep: delegate ${checks}`,
+    `a reading that holds itself: ${tooDeep}`,
+    `a reading nested 100000 deep: ${tooDeep}`,
     'the full-suite contract as committed, a check python3 evil.py: blocked (verification prerequisite missing: full-suite comparison vs baseline)'
   ]);
   assert.deepEqual(leaks(read.join('\n')), []);   // the credential-shaped key is named '<key>', never given
@@ -13217,4 +13219,84 @@ test('R52-A1: a policy whose category or profile is not an object is refused by 
     assert.ok(r.stderr.includes(reason.replace('RouterError 2 ', '')), r.stderr);
     assert.doesNotMatch(r.stderr, /unexpected error|TypeError|    at /);
   }
+});
+
+// GPT review of #193, round 53 (R53-F1): F12 said computeDecision checks the readings it is given as usage.jsonl is read,
+// but usageAt refuses a line nested more than 128 deep (MAX_TRACE_JSON_DEPTH) before it reads its shape, and
+// computeDecision did not: a reading 129 deep, or one that holds itself, was decided. The request was read the same way:
+// decide refuses one nested more than 64 deep (MAX_JSON_DEPTH), computeDecision decided one 65 deep, and threw
+// "RangeError: Maximum call stack size exceeded" on one 100000 deep or one that holds itself. Each is now checked as its
+// reader checks it, and refused with the reader's reason; one at the bound is read by both. The policy was already
+// checked as loadPolicy checks it (checkPolicyObject): pinned here at its bound too
+test('GPT review of #193, round 53 (R53-F1): computeDecision refuses a reading, a request or a policy nested deeper than its reader reads, and reads one at the bound, as the reader does', () => {
+  // an object n deep: {} is 1 deep, {"a":{}} 2
+  const nested = (n) => { const top = {}; let at = top; for (let i = 1; i < n; i += 1) at = (at.a = {}); return top; };
+  const outcome = (fn) => { try { const d = fn(); return d.route ?? `read ${d.length}`; } catch (e) { return `${e.constructor.name} ${e.code ?? ''} ${e.message}`; } };
+  const reading = (n) => ({ ts: NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': FIVE_RESET }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } }, extra: nested(n - 1) });
+  const usagePolicy = loadPolicy(USAGE_POLICY_PATH);
+  const fix = (over = {}) => req({ taskId: 'r53-1', category: 'fix', candidates: ['cc-opus-high'], ...over });
+  const read = [];
+  for (const n of [128, 129]) {
+    // the readings: the reading's JSON text as usage.jsonl's one line, read by usageAt, and the same object given
+    const t = tmp();
+    writeFileSync(join(t, 'usage.jsonl'), `${JSON.stringify(reading(n))}\n`);
+    read.push(`a reading ${n} deep: usage.jsonl: ${outcome(() => route.readUsage(t)).replace(t, '<trace>')}`);
+    read.push(`a reading ${n} deep: computeDecision: ${outcome(() => computeDecision(fix(), usagePolicy, [], {}, { readings: [reading(n)] }))}`);
+  }
+  for (const n of [64, 65]) {
+    // the request: decide, which checks it before anything else, and computeDecision, given the same object
+    const request = fix({ extra: nested(n - 1) });
+    read.push(`a request ${n} deep: decide: ${outcome(() => decide(request, { traceDir: tmp(), policyPath: POLICY_PATH }))}`);
+    read.push(`a request ${n} deep: computeDecision: ${outcome(() => computeDecision(request, loadPolicy(POLICY_PATH), []))}`);
+  }
+  for (const n of [64, 65]) {
+    // the policy: its JSON text as a policy file, read by loadPolicy, and the object that text holds
+    const path = policyWith((p) => { p.extra = nested(n - 1); });
+    read.push(`a policy ${n} deep: loadPolicy: ${outcome(() => ({ route: (loadPolicy(path), 'loaded') }))}`);
+    read.push(`a policy ${n} deep: computeDecision: ${outcome(() => computeDecision(fix(), JSON.parse(readFileSync(path, 'utf8')), []))}`);
+  }
+  // a value that holds itself, which no JSON text gives: refused as nesting without end
+  const selfReading = reading(1);
+  selfReading.again = selfReading;
+  const selfRequest = fix();
+  selfRequest.again = selfRequest;
+  const selfPolicy = loadPolicy(POLICY_PATH);
+  selfPolicy.again = selfPolicy;
+  read.push(`a reading that holds itself: computeDecision: ${outcome(() => computeDecision(fix(), usagePolicy, [], {}, { readings: [selfReading] }))}`);
+  read.push(`a request that holds itself: computeDecision: ${outcome(() => computeDecision(selfRequest, loadPolicy(POLICY_PATH), []))}`);
+  read.push(`a policy that holds itself: computeDecision: ${outcome(() => computeDecision(fix(), selfPolicy, []))}`);
+  const reader = 'RouterError 4 usage.jsonl line 1 nests objects and arrays more than 128 deep; refusing to read or append (<trace>/usage.jsonl)';
+  const readings = "RouterError 2 invalid usage readings: reading 0 nests objects and arrays more than 128 deep, as usage.jsonl's reader refuses a line that does (a value that holds itself nests without end)";
+  const request = 'RouterError 2 the request nests objects and arrays more than 64 deep, so nothing is read from it or written';
+  const policy = 'RouterError 2 the policy nests objects and arrays more than 64 deep, so nothing is read from it or written';
+  assert.deepEqual(read, [
+    'a reading 128 deep: usage.jsonl: read 1',
+    'a reading 128 deep: computeDecision: delegate',
+    `a reading 129 deep: usage.jsonl: ${reader}`,
+    `a reading 129 deep: computeDecision: ${readings}`,
+    'a request 64 deep: decide: delegate',
+    'a request 64 deep: computeDecision: delegate',
+    `a request 65 deep: decide: ${request}`,
+    `a request 65 deep: computeDecision: ${request}`,
+    'a policy 64 deep: loadPolicy: loaded',
+    'a policy 64 deep: computeDecision: delegate',
+    `a policy 65 deep: loadPolicy: ${policy}`,
+    `a policy 65 deep: computeDecision: ${policy}`,
+    `a reading that holds itself: computeDecision: ${readings}`,
+    `a request that holds itself: computeDecision: ${request}`,
+    `a policy that holds itself: computeDecision: ${policy}`
+  ]);
+  // an object a reading holds in many places, which no JSON text gives but a value built in code can: the depth check walks
+  // it once per depth it is met at, not once per path to it (20 levels of two keys that hold one object are 2^20 paths;
+  // at 40 levels the walk did not end). Each object counts the walks that list its keys, through a Proxy that changes
+  // nothing else
+  let walks = 0;
+  const counted = (o) => new Proxy(o, { ownKeys: (target) => { walks += 1; return Reflect.ownKeys(target); } });
+  let shared = counted({});
+  for (let i = 0; i < 20; i += 1) shared = counted({ a: shared, b: shared });
+  assert.equal(outcome(() => computeDecision(fix(), usagePolicy, [], {}, { readings: [{ ...reading(1), extra: shared }] })), 'delegate');
+  assert.ok(walks > 0 && walks <= 21 * 128, `the 21 objects were walked ${walks} times`);
+  // the recheck re-walks the request a decision file stored, which that file's read bounds at 127 deep, with the
+  // project-stop state in it: the round-38 and round-39 tests dispatch a stored request 127 deep and a project-stop state
+  // 64 deep, so the recheck keeps that bound (the suite passing them pins it)
 });

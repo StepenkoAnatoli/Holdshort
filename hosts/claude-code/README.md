@@ -669,17 +669,27 @@ the host's declaration: when the task's decision carries `difficulty-tier` the t
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and
 the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`, `usage`; E7). `computeDecision`,
-exported, checks the policy object it is given as `loadPolicy` does, a typed reference by its form only (it is resolved
-against the policy file's directory, which only `loadPolicy` knows), and the readings it is given as `usage.jsonl` is
-read: a policy changed after loading, or never loaded, and a reading `usage.jsonl` could not hold are refused (exit 2)
-with that reason, not met as a TypeError where a value is used (thirteenth break test of #193: F12). A list with a
-hole, an index with no entry, which JSON cannot hold but a list built in code can (`new Array(1)`, `[, x]`), is refused
-first (exit 2), named by its path, in the policy, the request and the readings: the checks passed a hole over, and their
-uses read it as undefined, or, in a verification contract's argv, as any word (GPT review of #193, round 52: R52-F1).
-The ledger records and the category map it is given are not checked. In a policy file or object alike, a category or a
-profile that is not an object (`null`, a number, a string, a boolean, a list) is refused by its name or its index, exit 2:
-a `null` one was read for its fields, and every command that loads the policy stopped on a TypeError, exit 1 (found in
-the audit for round 52: R52-A1).
+exported, checks each value it is given as the reader of that value checks it: the policy object as `loadPolicy` does, a
+typed reference by its form only (it is resolved against the policy file's directory, which only `loadPolicy` knows);
+each reading as `usage.jsonl`'s reader reads a line, nested at most 128 deep (`MAX_TRACE_JSON_DEPTH`), then a usage
+reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON_DEPTH`). A policy changed after
+loading, or never loaded, and a reading or a request its reader would refuse are refused (exit 2) with the reader's
+reason: not met as a TypeError where a value is used (thirteenth break test of #193: F12), nor decided where the reader
+refuses it (GPT review of #193, round 53: R53-F1: a reading 129 deep and a request 65 deep were decided, and a request
+100000 deep threw a RangeError). The dispatch recheck reads the request a decision file stored, the project-stop state
+added to it, to 127 deep, the bound that file's read already holds it to. The values it checks are JSON-shaped, what
+`JSON.parse` returns: objects, lists, strings, numbers, booleans and null. Two things no JSON text holds are refused
+anyway: a value that holds itself, as nesting without end, and a list with a hole, an index with no entry (`new
+Array(1)`, `[, x]`), which is refused first (exit 2), named by its path, in the policy, the request and the readings:
+the checks passed a hole over, and their uses read it as undefined, or, in a verification contract's argv, as any word
+(GPT review of #193, round 52: R52-F1). Anything else no JSON text gives (an accessor, a symbol or non-enumerable key, a
+Proxy, a Map or a Set, a function, a BigInt, `undefined`) is outside that contract: no check looks for it, and it is
+read as JavaScript reads it. An object a value holds in more than one place, which no JSON text gives either, is walked
+by the depth check once for each depth it is met at, not once for each path to it; the credential scans of the request
+(Gate 1) and of the policy walk it once for each path. The ledger records and the category map it is given are not
+checked. In a policy file or object alike, a category or a profile that is not an object (`null`, a number, a string, a
+boolean, a list) is refused by its name or its index, exit 2: a `null` one was read for its fields, and every command
+that loads the policy stopped on a TypeError, exit 1 (found in the audit for round 52: R52-A1).
 
 **Supported entries** (E2). Under a policy that carries the top-level key `"evidence": "typed"` (the adopting switch,
 in the shape of revision 5's `"difficulty-tiers"`; any other value is exit 2; absent, the old behaviour, so the
