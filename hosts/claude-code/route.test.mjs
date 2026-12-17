@@ -12885,3 +12885,76 @@ test('thirteenth break test of #193 (F7): an outcome counts, and is cited, in th
     'cited as review@T2: exit 2 invalid policy: f7 was decided as fix, not review, at decision seq 1, which its dispatch seq 2 was made under'
   ]);
 });
+
+// thirteenth break test of #193 (F9): learn fell back to the task's latest decision file wherever the decision a dispatch
+// was made under had no file at its ledger seq, so an outcome the reference check refuses as untold (R49-3) was counted at
+// a later decision's tier: a fix decided at T2, dispatched without decision-seq and accepted, then decided again at T3,
+// counted fix@T3 once the first file was hand-walked or gone. Such an outcome is now unknown, as one without a decision
+// file is: counted under "unknown", in no proposal. The task's one hand-walked decision still tells its file, as the
+// reference check reads it
+test('thirteenth break test of #193 (F9): an outcome whose dispatch\'s decision no file tells is counted as unknown, not at the task\'s latest tier', () => {
+  const read = [];
+  const counts = (trace, label) => {
+    const r = rate({ traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE });
+    read.push(`${label}: rate counts ${Object.entries(r.stats.stats['cc-opus-high']).map(([k, v]) => `${k} ${Object.entries(v).filter(([, n]) => n).map(([o, n]) => `${o} ${n}`).join(' ')}`).join(', ')}`);
+  };
+  const build = (strip) => {
+    const store = tmp();
+    const trace = join(store, 'trace');
+    const pol = loadPolicy(HP5_OFF_PATH);
+    const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+    const decideAt = (tier, over = {}) => decide(reqFor(pol, 'fix', { taskId: 'f9', difficultyTier: tier, now: LATE, ...over }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+    const first = decideAt('T2');
+    dispatch('f9', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+    recordOutcome(outcome({ 'task-id': 'f9', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+    decideAt('T3', { unit: 'new-unit' });
+    if (strip) {
+      const ledger = join(trace, 'ledger.jsonl');
+      writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => {
+        if (!l) return l;
+        const { 'decision-seq': _, ...r } = JSON.parse(l);
+        return r.kind === 'dispatch' ? JSON.stringify(r) : l;
+      }).join('\n'));
+    }
+    return trace;
+  };
+  // control: both decisions filed
+  counts(build(true), 'without decision-seq, both decisions filed');
+  // the first decision hand-walked (its file names no ledger seq), or its file gone: the task's other file, the T3
+  // decision's, does not tell it
+  const hand = build(true);
+  const file = join(hand, 'decisions', 'f9-1.json');
+  const { 'ledger-seq': _, ...walked } = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify(walked));
+  counts(hand, 'without decision-seq, the first decision hand-walked');
+  const gone = build(true);
+  rmSync(join(gone, 'decisions', 'f9-1.json'));
+  counts(gone, 'without decision-seq, the first decision\'s file gone');
+  // a dispatch with decision-seq whose decision's file is gone: the reference check refuses it as well
+  const named = build(false);
+  rmSync(join(named, 'decisions', 'f9-1.json'));
+  counts(named, 'with decision-seq, its decision\'s file gone');
+  // an outcome whose dispatch-seq names no dispatch of the ledger: no decision is told
+  const lost = build(false);
+  const lostLedger = join(lost, 'ledger.jsonl');
+  writeFileSync(lostLedger, readFileSync(lostLedger, 'utf8').split('\n').map((l) => (l && JSON.parse(l).kind === 'outcome' ? JSON.stringify({ ...JSON.parse(l), 'dispatch-seq': 9 }) : l)).join('\n'));
+  counts(lost, 'an outcome naming no dispatch');
+  // control: the task's one decision, hand-walked, tells its file (the committed sr-host-build, sr-host-review and
+  // gsi-u5-rereview4)
+  const once = build(true);
+  rmSync(join(once, 'decisions', 'f9-4.json'));
+  const onceLedger = join(once, 'ledger.jsonl');
+  writeFileSync(onceLedger, readFileSync(onceLedger, 'utf8').split('\n').filter((l) => !l || JSON.parse(l).seq !== 4).join('\n'));
+  const onceFile = join(once, 'decisions', 'f9-1.json');
+  const { 'ledger-seq': __, ...onceWalked } = JSON.parse(readFileSync(onceFile, 'utf8'));
+  writeFileSync(onceFile, JSON.stringify(onceWalked));
+  counts(once, 'without decision-seq, the task\'s one decision hand-walked');
+  assert.deepEqual(read, [
+    'without decision-seq, both decisions filed: rate counts fix@T2 accepted 1',
+    'without decision-seq, the first decision hand-walked: rate counts unknown accepted 1',
+    'without decision-seq, the first decision\'s file gone: rate counts unknown accepted 1',
+    'with decision-seq, its decision\'s file gone: rate counts unknown accepted 1',
+    'an outcome naming no dispatch: rate counts unknown accepted 1',
+    'without decision-seq, the task\'s one decision hand-walked: rate counts fix@T2 accepted 1'
+  ]);
+});

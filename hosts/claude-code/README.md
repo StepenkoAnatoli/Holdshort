@@ -434,7 +434,13 @@ tier): `qualification-stats.json` keys read `fix@T1`, the demotion proposal `dem
 the tier of the decision its dispatch was made under, under any policy; a decision without a tier (every one before
 host-policy-5) counts at `T1`. The category was the task's latest decision's until the thirteenth break test of #193
 (F7): a fix decided at T2, dispatched and accepted, then the same task decided as a review, counted `review@T2`, a
-pair no decision had, and a reference to it loaded as a review and was refused as the fix it was. A
+pair no decision had, and a reference to it loaded as a review and was refused as the fix it was. Both are read from
+that decision's file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written
+before `decision-seq`, the task's file when that decision is the task's one decision, hand-walked. An outcome no such
+file tells (its decision's file gone, a hand-walked decision beside others, an outcome with no dispatch) counts under
+`unknown`, as one whose task has no decision file does, and enters no proposal (thirteenth break test of #193: F9;
+before, the task's latest decision file stood in, so such an outcome counted at a later decision's tier while its
+reference was refused). A
 calibration observation's task object (`pin`, `fix`, `review`) may carry `"tier": "T2" | "T3"` (run 4 will); its
 `CALIBRATION` line then reads `<category>@T<k>` and counts apart. Runs 1-3 carry none and print as before. The split
 applies under any policy, tiered or not: an observation's tier is a fact of the cell, not of the policy, so under an
@@ -2349,8 +2355,9 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
    tier and decide the same task again after a `verification-failed` outcome, and a per-task tier would then count the
    first, failed dispatch at the raised tier, hiding a demotion of the lower one. `learn()` reads the dispatch's
    `decision-seq` and that decision file's tier, and its category (thirteenth break test of #193: F7); for a dispatch
-   recorded without one, the task's decision before it,
-   and the task's tier only when that decision has no file at its ledger seq (the hand-walked records; R49-3). Pinned
+   recorded without one, the task's decision before it, and the task's one hand-walked file only when that decision
+   has no file at its ledger seq and is the task's one decision (the hand-walked records; R49-3); an outcome no file
+   tells counts as `unknown` (thirteenth break test of #193: F9; before, at the task's latest tier). Pinned
    by a test; the lead may revert to the per-task reading.
 4. **Every pre-revision outcome counts at T1.** By D7 a decision without a tier counts at T1, so `rate` on the
    committed ledger under host-policy-5 shows `cc-opus-high build-ui@T1`, `fix@T1`, `review@T1` (15 outcomes, no

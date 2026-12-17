@@ -592,18 +592,18 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // stands for it only when it is the task's one decision and no file of the task names a ledger seq, so that the file is
   // that decision's. The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was
   // cited at a later decision's T3 (GPT review of #193, round 49: R49-3)
-  const filed = Object.hasOwn(m.declared, dec.seq);
-  if (bySeq && !filed) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
-  if (filed && m.briefs[dec.seq] !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
-  if (!filed) {
+  // learn reads the same file (decisionFileOf), so an outcome is counted only where it can be cited (F9)
+  const decFile = decisionFileOf(store.records, m, disp);
+  if (!decFile && bySeq) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
+  if (!decFile) {
     const n = store.records.filter((r) => r.kind === 'decision' && r['task-id'] === ref.task).length;
-    if (n !== 1 || m.latestSeq !== 0) return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}; the task's other decision files do not tell its tier (${ref.task} has ${n} decision${n === 1 ? '' : 's'} in ${ledgerPath(dir)}, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`;
+    return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}; the task's other decision files do not tell its tier (${ref.task} has ${n} decision${n === 1 ? '' : 's'} in ${ledgerPath(dir)}, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`;
   }
+  if (decFile.filed && decFile.brief !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
   // the category of that decision, as its tier: the task's latest category was checked, so a fix's outcome was cited as a
   // review once the task was decided again as one, and refused as the fix it was (thirteenth break test of #193: F7)
-  const category = filed ? m.categories[dec.seq] : m.category;
-  if (category !== ref.category) return `${ref.task} was decided as ${category}, not ${ref.category}, at decision seq ${dec.seq}, which its dispatch seq ${disp.seq} was made under`;
-  const declared = filed ? m.declared[dec.seq] : m.latestDeclared;
+  if (decFile.category !== ref.category) return `${ref.task} was decided as ${decFile.category}, not ${ref.category}, at decision seq ${dec.seq}, which its dispatch seq ${disp.seq} was made under`;
+  const declared = decFile.declared;
   const tier = ref.tier ?? 'T1';
   if (declared) {
     if (declared !== tier) return `${ref.task} was decided at ${declared}, not ${tier}`;
@@ -2494,6 +2494,23 @@ function dispatchLink(records, disp, where = '') {
 // R48-1)
 const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf(records, disp)?.['brief-fingerprint'] ?? null;
 
+// the decision file that tells the category and tier of the decision a dispatch was made under, from its task's
+// categoryMap entry, or null when none does: the file at that decision's ledger seq; for a dispatch written before
+// decision-seq whose decision has none (a hand-walked decision, whose file names no ledger seq), the task's file when that
+// decision is the task's one decision in the ledger and no file of the task names a ledger seq, so that the file is that
+// decision's (R49-3). The reference check and learn read it alike: learn fell back to the task's latest decision file
+// wherever the decision had no file at its seq, so an outcome whose citation is refused as untold was counted at a later
+// decision's tier (thirteenth break test of #193: F9)
+function decisionFileOf(records, entry, disp) {
+  const dec = decisionOf(records, disp);
+  if (!entry || typeof entry !== 'object' || !dec) return null;
+  if (entry.declared && Object.hasOwn(entry.declared, dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
+  if (Object.hasOwn(disp, 'decision-seq')) return null;
+  const n = records.filter((r) => r.kind === 'decision' && r['task-id'] === disp['task-id']).length;
+  if (n !== 1 || entry.latestSeq !== 0) return null;
+  return { dec, filed: false, category: entry.category, tier: entry.tier, declared: entry.latestDeclared, brief: null };
+}
+
 function taskState(records, taskId, policy) {
   const recs = records.filter((r) => r['task-id'] === taskId);
   const strict = policy.accounting.strict;
@@ -2650,19 +2667,18 @@ function learn(policy, records, catMap, reference = () => null) {
     // an own entry only: a caller's map may be a plain object (computeDecision's default, the recheck's), whose inherited
     // members are no task's (H1)
     const m = Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
-    const entry = typeof m === 'string' ? { category: m, tier: 'T1', tiers: {}, declared: {}, categories: {}, latestDeclared: null } : m;
     const d = dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`);
-    // the decision the dispatch was made under: the one its decision-seq names, or, for a dispatch recorded without
-    // decision-seq, the task's decision before it, not the task's latest (GPT review of #193, round 49: R49-3)
-    const ds = d ? (Object.hasOwn(d, 'decision-seq') ? d['decision-seq'] : decisionOf(records, d)?.seq) : undefined;
-    // that decision's category, as its tier below: the task's latest category counted a fix's outcome as a review when the
-    // task was decided again as one, with the fix's tier, a pair no decision had (thirteenth break test of #193: F7)
-    const cat = (ds !== undefined && entry?.categories && Object.hasOwn(entry.categories, ds) ? entry.categories[ds] : null) ?? entry?.category ?? 'unknown';
-    // that decision's tier, else the task's (a decision with no file at its ledger seq: a hand-walked one)
-    // an own entry only (R41-1): the ledger admits a positive integer, but a caller may give records it never read
-    const tier = (ds !== undefined && entry?.tiers && Object.hasOwn(entry.tiers, ds) ? entry.tiers[ds] : null) || entry?.tier || 'T1';
-    // the tier that decision declares, null for none: a typed reference to this outcome carries it, or none (E1, E7)
-    const declared = (ds !== undefined && entry?.declared && Object.hasOwn(entry.declared, ds) ? entry.declared[ds] : entry?.latestDeclared) ?? null;
+    // the decision the dispatch was made under (the one its decision-seq names, or, for a dispatch recorded without
+    // decision-seq, the task's decision before it, not the task's latest: GPT review of #193, round 49: R49-3), read from
+    // its file: its category (the task's latest category counted a fix's outcome as a review when the task was decided
+    // again as one, with the fix's tier, a pair no decision had: thirteenth break test of #193, F7), its tier, and the
+    // tier it declares, null for none (a typed reference to this outcome carries it, or none: E1, E7). A map entry that is
+    // a bare category (a caller's own map) is that category at T1. With no file that tells it, the outcome is unknown, as
+    // one without a decision file is: it falls back to no other decision's (F9)
+    const file = typeof m === 'string' ? { category: m, tier: 'T1', declared: null } : d ? decisionFileOf(records, m, d) : null;
+    const cat = file?.category ?? 'unknown';
+    const tier = file?.tier ?? 'T1';
+    const declared = file?.declared ?? null;
     const label = tiered && cat !== 'unknown' ? `${cat}@${tier}` : cat;
     const s = ownEntry(ownEntry(stats, pid, () => ({})), label, () => ({ ...Object.fromEntries(OUTCOMES.map((o) => [o, 0])), deviations: 0 }));
     s[value] += 1;
