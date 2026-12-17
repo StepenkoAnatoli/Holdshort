@@ -912,7 +912,10 @@ class LocalState(unittest.TestCase):
         others, and the first, git's own where data in the message git died with did; and they say so. Where data on
         both sides of it began one, they still say so. git answers at the gate's subprocess.run; then real git
         answers, from the data in a repository's config. Control: the same data with `_` for the LF, one fatal line,
-        ranked first as before. Traced, git gives the same words."""
+        ranked first as before. Traced, git gives the same words. Break test of 05fd206, H2: the two were each cut at
+        their end, and whether or not git's words fitted; where data in the message git died with began a line, that
+        line ends git's message, and the key, file and reason git died on were lost. Now all of git's words are kept
+        where they fit, and where they do not each of the two keeps its start and its end."""
         start = (gate.GIT_SAID_MAX - len(gate.GIT_SAID_CUT)) * 3 // 4       # what the cut keeps of their start
 
         def told(n: int) -> str:
@@ -920,7 +923,7 @@ class LocalState(unittest.TestCase):
                                        f"its messages began the others, so the last and the first of them come "
                                        f"first" if n > 1 else "")
 
-        def checked(why: list[str], n: int, holds: str | None, begins: bool = False) -> None:
+        def checked(why: list[str], n: int, holds: str | None, begins: bool = False, whole: str = "") -> None:
             self.assertEqual(len(why), 1, why)
             exited, said = why[0].split(": ", 1)
             self.assertEqual(exited, told(n))
@@ -929,6 +932,9 @@ class LocalState(unittest.TestCase):
                 self.assertIn(holds, said[:start], said[:start])
             if begins:
                 self.assertTrue(said.startswith(holds), said[:200])
+            if whole:       # git's words fit: none of them is cut
+                self.assertNotIn(gate.GIT_SAID_CUT, said)
+                self.assertIn(whole, said)
 
         with tempfile.TemporaryDirectory() as td:
             own = Path(td).resolve() / "checkout"
@@ -946,7 +952,11 @@ class LocalState(unittest.TestCase):
                      f"error: '{'a' * 300}\nfatal: {'y' * 800}'\n{fatal} '/x\nfatal: {'z' * 800}'\n", 3, None),
                     ("control: the data with _ for the LF",
                      f"error: could not expand include path '~u/{'a' * 300}_fatal: {'z' * 800}'\n{fatal}\n", 1,
-                     fatal)):
+                     fatal),
+                    ("data in the message git died with, its end git's key, file and reason",
+                     f"error: what git refused\nfatal: bad numeric config value 'x\nfatal: {'z' * 1000}' for "
+                     f"'core.abbrev' in file .git/config: invalid unit\n", 2,
+                     "' for 'core.abbrev' in file .git/config: invalid unit; fatal: bad numeric config value 'x")):
                 with self.subTest(case=case):
                     def run(cmd, **kwargs):
                         if cmd[:3] == ["git", "-C", str(own)]:
@@ -963,6 +973,8 @@ class LocalState(unittest.TestCase):
                  '[core]\n\tabbrev = "x\\nfatal: zzz"\n', 2, "fatal: bad numeric config value 'x"),
                 ("real git, control: the same value with _ for the LF",
                  '[core]\n\tabbrev = "x_fatal: zzz"\n', 1, "fatal: bad numeric config value 'x_fatal: zzz'"),
+                ("real git: that value, its data 400 characters, all of git's words fitting",
+                 f'[core]\n\tabbrev = "x\\nfatal: {"z" * 400}"\n', 2, "' for 'core.abbrev' in file"),
                 ("real git: an include path git cannot expand, holding an LF",
                  f'[include]\n\tpath = "~holdshort-no-such-user-h1/{"a" * 300}\\nfatal: {"z" * 800}"\n', 2,
                  "fatal: bad config line"),
@@ -978,7 +990,7 @@ class LocalState(unittest.TestCase):
                     f.write(config)
                 why = []
                 self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
-                checked(why, n, holds, begins=n == 1)
+                checked(why, n, holds, begins=n == 1, whole=f"fatal: {'z' * 400}'" if "fitting" in case else "")
                 if n > 1:
                     traced = []
                     with mock.patch.dict(os.environ, {"GIT_TRACE": "1", "GIT_TRACE2": "1",

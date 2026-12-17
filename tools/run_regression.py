@@ -257,8 +257,11 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     one), so a line of the data could still begin `fatal: `, be ranked first and push git's own fatal line into the
     cut (break test of 46390f2, H1). git dies with one fatal line, in the last message it writes: where more than one
     line begins `fatal:`, git's own is the last of them where data in an earlier message began the others, and the
-    first where data in the message it died with did. The words then begin with those two, each cut so that both fit
-    in the start the cut keeps, and say so. Where data on both sides of it began one, git's own may still fall in the
+    first where data in the message it died with did. The words then begin with those two, and say so; where all of
+    git's words do not fit, each of the two is cut in its middle, keeping its start and its end, so that both fit in
+    the start the cut keeps. Each was cut at its end, and whether or not git's words fitted: where data in the
+    message git died with began a line, that line ends git's message, and the key, file and reason git died on were
+    lost (break test of 05fd206, H2). Where data on both sides of it began one, git's own may still fall in the
     cut: git gives no other account of where its messages end that reaches this (trace2 reads its settings from the
     global config before it writes an event, and git can die on that config first). git runs with nothing traced, as
     the credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a
@@ -302,14 +305,17 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         told = f"git exited {done.returncode}"
         fatal = [n for n in order if rank[n] == 0]
         if len(fatal) > 1:      # git dies with one: data in its messages began the rest
-            half = (keep * 3 // 4 - len("; ")) // 2        # both whole in the start the cut keeps
-            for n in (fatal[-1], fatal[0]):
-                if len(lines[n]) > half:
-                    lines[n] = lines[n][:half - len(GIT_SAID_CUT)] + GIT_SAID_CUT
             order = [fatal[-1], fatal[0]] + [n for n in order if n not in (fatal[-1], fatal[0])]
             told += (f" and wrote {len(fatal)} lines that begin `fatal:`, where it dies with one; data in its "
                      f"messages began the others, so the last and the first of them come first")
         said = "; ".join(lines[n] for n in order)
+        if len(said) > GIT_SAID_MAX and len(fatal) > 1:
+            half = (keep * 3 // 4 - len("; ")) // 2        # both whole in the start the cut keeps
+            for n in (fatal[-1], fatal[0]):
+                if len(lines[n]) > half:                    # its start and its end, as the words' cut keeps
+                    head = (half - len(GIT_SAID_CUT)) // 2
+                    lines[n] = lines[n][:head] + GIT_SAID_CUT + lines[n][-(half - len(GIT_SAID_CUT) - head):]
+            said = "; ".join(lines[n] for n in order)
         if len(said) > GIT_SAID_MAX:
             said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]
         return failed(told + (f": {said}" if said else ""))
