@@ -2058,7 +2058,10 @@ sum does not fit, the route is not speculative: the best single candidate is cho
 A speculative decision's `usage-tokens` is that sum, so `dispatch` re-checks the sum for each member.
 
 The decision file carries
-`usage: { reading-ts, reading-age-minutes, dispatched-not-in-reading-tokens, windows: { <w>: { utilization, resets-at, projected, headroom-mtok } } }`.
+`usage: { reading-ts, reading-age-minutes, reading-age-ms, dispatched-not-in-reading-tokens, windows: { <w>: { utilization, resets-at, projected, headroom-mtok } } }`.
+`reading-age-minutes` is the reading's age at 2 decimals, and `reading-age-ms` the same age in whole milliseconds, the
+unit Gate 4 compares with `reading-max-age-minutes`; both are `null` with no reading (thirteenth break test of #193:
+F10: a reading refused as stale at 1800001 ms against 30 minutes was recorded as 30 minutes alone).
 `projected` is the chosen profile's projection (the set's, for speculative), `null` when the route is blocked.
 `headroom-mtok` is the window's headroom (below), `null` for a window that has reset since the reading, which says
 nothing about the new window, as `usage` withholds it (thirteenth break test of #193: H7). It

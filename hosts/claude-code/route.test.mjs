@@ -5753,7 +5753,7 @@ test('Gate 4 usage step 1: no reading, or a reading older than reading-max-age-m
     assert.equal(missing.decision.candidates[id].reason, 'usage reading missing', id);
   }
   assert.equal(missing.decision.candidates['cc-sonnet-high']['first-failing-gate'], 2); // earlier gates keep their reasons
-  assert.deepEqual(missing.decision.usage, { 'reading-ts': null, 'reading-age-minutes': null, 'dispatched-not-in-reading-tokens': null, windows: {} });
+  assert.deepEqual(missing.decision.usage, { 'reading-ts': null, 'reading-age-minutes': null, 'reading-age-ms': null, 'dispatched-not-in-reading-tokens': null, windows: {} });
   assert.equal(missing.record['usage-tokens'], null);
   usageCli(trace, rateLimitInfo(NOW), NOW);
   const atLimit = decideOn(req({ taskId: 'g4-2', now: isoAt(NOW_MS + 30 * MIN) }), trace);
@@ -5809,7 +5809,7 @@ test('Gate 4 usage step 3: under the limit the decision carries the usage block,
   assert.equal(core.decision['usage-tokens'], 545000);
   assert.equal(core.record['usage-tokens'], 545000);
   assert.deepEqual(core.decision.usage, {
-    'reading-ts': NOW, 'reading-age-minutes': 6, 'dispatched-not-in-reading-tokens': 0,
+    'reading-ts': NOW, 'reading-age-minutes': 6, 'reading-age-ms': 6 * MIN, 'dispatched-not-in-reading-tokens': 0,
     windows: {
       five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z', projected: 0.3308, 'headroom-mtok': 2.7083 },
       seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z', projected: 0.0827, 'headroom-mtok': 13.3333 }
@@ -12985,5 +12985,29 @@ test('thirteenth break test of #193 (F8): the headroom shown and recorded is rou
     'five_hour: utilization 0.85005, headroom -0.0001 Mtok ((0.9 - 0.05 - 0.85005) / 1); recorded -0.0001; cc-opus-high gate 4: usage window five_hour: projected 1.0791 > 0.85 (stop-at 0.9 - lead-reserve 0.05)',
     // control: at the limit exactly, 0
     'five_hour: utilization 0.85, headroom 0 Mtok ((0.9 - 0.05 - 0.85) / 0.24); recorded 0; cc-opus-high gate 4: usage window five_hour: projected 0.905 > 0.85 (stop-at 0.9 - lead-reserve 0.05)'
+  ]);
+});
+
+// thirteenth break test of #193 (F10): the decision recorded a reading's age in minutes at 2 decimals only, so a reading
+// refused as stale for an age of 1800001 ms against 30 minutes was recorded as "reading-age-minutes": 30, which reads as
+// within the limit. The age is now recorded in whole milliseconds as well, the unit Gate 4 compares
+test('thirteenth break test of #193 (F10): the decision records the reading age in milliseconds beside the minutes', () => {
+  const read = [];
+  for (const ms of [1800001, 1800299, 1799999, 1860000]) {
+    const trace = tmp();
+    usageCli(trace, rateLimitInfo(NOW), NOW);
+    const d = decideOn(req({ taskId: 'f10', now: isoAt(NOW_MS + ms) }), trace);
+    const u = d.decision.usage;
+    read.push(`${ms} ms: ${d.route}, ${d.decision.candidates['cc-opus-high'].reason ?? 'cc-opus-high eligible'}; recorded ${u['reading-age-minutes']} min, ${u['reading-age-ms']} ms`);
+  }
+  const none = decideOn(req({ taskId: 'f10-none' }), tmp());
+  read.push(`no reading: recorded ${none.decision.usage['reading-age-minutes']} min, ${none.decision.usage['reading-age-ms']} ms`);
+  assert.deepEqual(read, [
+    '1800001 ms: blocked, usage reading stale: age 30 min (1800001 ms) > 30; refresh with route.mjs usage; recorded 30 min, 1800001 ms',
+    '1800299 ms: blocked, usage reading stale: age 30 min (1800299 ms) > 30; refresh with route.mjs usage; recorded 30 min, 1800299 ms',
+    // controls: within the limit, and a whole minute past it
+    '1799999 ms: delegate, cc-opus-high eligible; recorded 30 min, 1799999 ms',
+    '1860000 ms: blocked, usage reading stale: age 31 min > 30; refresh with route.mjs usage; recorded 31 min, 1860000 ms',
+    'no reading: recorded null min, null ms'
   ]);
 });

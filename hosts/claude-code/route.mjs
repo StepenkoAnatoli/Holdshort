@@ -2428,9 +2428,11 @@ function usageWalk(cfg, reading, nowMs, { total: tokens, text }, deadlineMs, sin
 }
 
 // the decision's usage block: the reading, its age, and per window the projection for the chosen profile (null if blocked),
-// as usageWalk rounded it from the exact value (R50-1)
+// as usageWalk rounded it from the exact value (R50-1). The age in minutes at 2 decimals, and in whole milliseconds, the
+// unit Gate 4 compares with reading-max-age-minutes: a reading refused as stale at 1800001 ms against 30 minutes was
+// recorded as 30 minutes alone, which reads as within the limit (thirteenth break test of #193: F10)
 function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
-  if (!reading) return { 'reading-ts': null, 'reading-age-minutes': null, 'dispatched-not-in-reading-tokens': null, windows: {} };
+  if (!reading) return { 'reading-ts': null, 'reading-age-minutes': null, 'reading-age-ms': null, 'dispatched-not-in-reading-tokens': null, windows: {} };
   const windows = {};
   for (const [name, w] of Object.entries(cfg.windows)) {
     const r = ownValue(reading.windows, name);
@@ -2443,7 +2445,7 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
     const reset = !(nowMs < isoMs(r['resets-at']));
     setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? ownValue(chosenProjected, name) : null, 'headroom-mtok': since.inexact || since.unknown || reset ? null : headroomMtok(name, w, r.utilization, since.tokens) });
   }
-  return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown || since.inexact ? null : since.tokens, windows };
+  return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'reading-age-ms': nowMs - isoMs(reading.ts), 'dispatched-not-in-reading-tokens': since.unknown || since.inexact ? null : since.tokens, windows };
 }
 
 export function usageSummary(opts = {}) {
