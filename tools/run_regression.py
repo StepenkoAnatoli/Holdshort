@@ -494,8 +494,11 @@ def _say(text: str = "", **kw) -> None:
     test of 05fd206, H1). A line the stream can hold prints unchanged; one it cannot is written with backslash escapes
     for what it cannot hold, and only for that: each character is written as itself where the stream writes it as
     itself, that is where it encodes, or where it is a byte Python decoded as a surrogate and the stream's
-    surrogateescape writes back. surrogatepass was taken as writing it back too, and writes the surrogate's own code
-    (with UTF-8 ED B3 83 for U+DCC3), neither the byte nor an escape, a surrogate below U+DC80 too (break test of
+    surrogateescape writes back; each where it stands in the line: tried a character at a time, a character a codec
+    encodes only with the one before it was escaped, such as the mark of \u304b\u309a (U+304B U+309A, one code in
+    euc_jis_2004, shift_jisx0213 and iso2022_jp_3) where another character of the line failed (GPT review of 4171b61,
+    R48-F1; break test of 4171b61, H7). surrogatepass was taken as writing it back too, and writes the surrogate's own
+    code (with UTF-8 ED B3 83 for U+DCC3), neither the byte nor an escape, a surrogate below U+DC80 too (break test of
     4171b61, H5). The line was escaped whole: under the ASCII locale, where a path's bytes are such surrogates, the em
     dash of a refusal had the checkout's name shown as `caf\\udcc3\\udca9` where the stream would have written its bytes
     (break test of 05fd206, H4). And the stream's own errors decided whether to escape at all, so a stream that replaces
@@ -516,7 +519,16 @@ def _say(text: str = "", **kw) -> None:
                 except UnicodeEncodeError:
                     return ch.encode(encoding, "backslashreplace").decode(encoding)
 
-            text = "".join(map(written, text))
+            shown, rest = [], text
+            while True:     # each character tried where it stands in the line, and what fails there escaped
+                try:
+                    rest.encode(encoding, back)
+                    break
+                except UnicodeEncodeError as e:
+                    end = max(e.end, e.start + 1)
+                    shown += [rest[:e.start], "".join(map(written, rest[e.start:end]))]
+                    rest = rest[end:]
+            text = "".join(shown) + rest
     print(text, **kw)
 
 

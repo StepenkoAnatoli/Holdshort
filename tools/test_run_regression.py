@@ -636,8 +636,11 @@ class LocalState(unittest.TestCase):
         checkout's name shown as `caf\\udcc3\\udca9`; and a stream that replaces (`ascii:replace`) wrote the em
         dash as `?`. Each character is now written as itself where the stream writes it as itself, and escaped
         otherwise. Break test of 4171b61, H5: a stream whose errors are surrogatepass was taken as writing a
-        surrogate back, and wrote the surrogate's own code (UTF-8's ED B3 83 for U+DCC3); it is now escaped there. A
-        stream of each kind receives the line. Controls: a line the stream holds whole is written unchanged, and a
+        surrogate back, and wrote the surrogate's own code (UTF-8's ED B3 83 for U+DCC3); it is now escaped there. GPT
+        review of 4171b61, R48-F1 (break test of 4171b61, H7): each character was tried alone, so where another
+        character of the line failed, the mark of \u304b\u309a (one code in euc_jis_2004 and iso2022_jp_3) was
+        escaped; each is now tried where it stands in the line, and a mark after an escape is escaped. A stream of
+        each kind receives the line. Controls: a line the stream holds whole is written unchanged, and a
         surrogate surrogateescape cannot write back (below U+DC80) is escaped."""
         line = "(caf\udcc3\udca9-\u0142) \u2014 no check run"
         for encoding, errors, said, written in (
@@ -650,6 +653,9 @@ class LocalState(unittest.TestCase):
                 ("utf-8", "surrogatepass", line,
                  b"(caf\\udcc3\\udca9-" + "\u0142) \u2014 no check run\n".encode("utf-8")),
                 ("utf-8", "surrogatepass", "below: \udc41", b"below: \\udc41\n"),
+                ("euc_jis_2004", "strict", "\u304b\u309a \u2014 x", b"\xa4\xf7 \\u2014 x\n"),
+                ("iso2022_jp_3", "strict", "\u304b\u309a \u2014 x", b"\x1b$(O$w\x1b(B \\u2014 x\n"),
+                ("euc_jis_2004", "strict", "\u2014\u309a", b"\\u2014\\u309a\n"),
                 ("ascii", "surrogateescape", "control: \udc41 \udcc3", b"control: \\udc41 \xc3\n"),
                 ("ascii", "replace", "control: a line it holds", b"control: a line it holds\n"),
                 ("utf-8", "strict", "control: \u2014", "control: \u2014\n".encode("utf-8"))):
