@@ -12802,3 +12802,21 @@ test('thirteenth break test of #193 (H10): the usage summary names readings late
   // control: a reading at --now is the latest one at or before it
   assert.match(at.stdout, /^latest usage reading 2026-10-17T19:00:00Z \(age 0 min, max 30\)$/m);
 });
+
+// thirteenth break test of #193 (H12): a resets-at with a UTC offset that is not after the reading ts was named in UTC
+// ("2026-10-17T18:00:00Z" for "2026-10-17T20:00:00+02:00"), though the checks name the time in the form it was read from
+test('thirteenth break test of #193 (H12): a resets-at not after the reading ts is named as given; epoch seconds as the millisecond checked', () => {
+  const seven = { utilization: 0.05, 'resets-at': isoAt(NOW_MS + 144 * HOUR) };
+  const read = [];
+  for (const five of [{ 'resets-at': '2026-10-17T20:00:00+02:00' }, { 'resets-at': '2026-10-17T19:00:00.000Z' }, { resetsAt: 1792263600.0005 }, { 'resets-at': '2026-10-17T22:00:00+02:00' }]) {
+    const r = usageCli(tmp(), { windows: { five_hour: { utilization: 0.2, ...five }, seven_day: seven } }, NOW);
+    read.push(`${JSON.stringify(five)}: exit ${r.code} ${(r.stderr || r.stdout).trim()}`);
+  }
+  assert.deepEqual(read, [
+    '{"resets-at":"2026-10-17T20:00:00+02:00"}: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-17T20:00:00+02:00 is not strictly after the reading ts 2026-10-17T19:00:00Z',
+    '{"resets-at":"2026-10-17T19:00:00.000Z"}: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-17T19:00:00.000Z is not strictly after the reading ts 2026-10-17T19:00:00Z',
+    '{"resetsAt":1792263600.0005}: exit 2 route.mjs: invalid usage reading: five_hour resets-at 2026-10-17T19:00:00Z is not strictly after the reading ts 2026-10-17T19:00:00Z',
+    // control: an offset time after the reading ts is recorded as given
+    '{"resets-at":"2026-10-17T22:00:00+02:00"}: exit 0 usage reading recorded: 2026-10-17T19:00:00Z five_hour 0.2 (resets 2026-10-17T22:00:00+02:00), seven_day 0.05 (resets 2026-10-23T19:00:00Z)'
+  ]);
+});

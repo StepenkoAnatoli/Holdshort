@@ -1953,7 +1953,8 @@ omitted, `ts` is the clock, and `usage` says so on stderr:
 `route.mjs: note: no --now, so the reading's ts is the clock (<ts>); pass --now <the rate_limit_event's own timestamp>, because staleness is measured from ts`. Only the windows the policy names are
 recorded. A window's time is read from `resetsAt` when that is a number above 0 (epoch seconds, written as ISO-8601
 in UTC), else from `resets-at` (ISO-8601, written as given), and the checks below and their messages name the time in
-the form it was read from. A `resetsAt` of 0 or less is not a time: the window falls back to `resets-at`, which is
+the form it was read from: a `resets-at` as given (thirteenth break test of #193: H12; one with an offset was named in
+UTC), and epoch seconds not after `ts` as the millisecond they are checked at. A `resetsAt` of 0 or less is not a time: the window falls back to `resets-at`, which is
 then the time checked, named and written (before, it was written as `isoOf` made it, so `9999-12-31T23:59:59-01:00`
 was recorded as `+010000-01-01T00:59:59Z`, which every later read refused, and a `resets-at` too far out was named
 as `0 (epoch seconds)`). Exit 2, with nothing appended, when:

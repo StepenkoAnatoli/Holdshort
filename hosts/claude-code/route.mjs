@@ -2242,7 +2242,10 @@ function normaliseReading(raw, cfg, ts) {
     else if (isoMs(e['resets-at']) !== null) rMs = isoMs(e['resets-at']);
     if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${ISO_TIME})`);
     const shown = seconds ? `${e.resetsAt} (epoch seconds)` : e['resets-at'];
-    if (!(rMs > tsMs)) fail(`${name} resets-at ${rMs > 0 && rMs < 8.64e15 ? isoOf(rMs) : shown} is not strictly after the reading ts ${ts}`);
+    // named in the form it was read from: an ISO-8601 resets-at as given, epoch seconds as the millisecond they are checked
+    // at (R45-5). A resets-at with an offset, "2026-10-17T20:00:00+02:00", was named as "2026-10-17T18:00:00Z"
+    // (thirteenth break test of #193: H12)
+    if (!(rMs > tsMs)) fail(`${name} resets-at ${seconds && rMs > 0 && rMs < 8.64e15 ? isoOf(rMs) : shown} is not strictly after the reading ts ${ts}`);
     // a rolling window resets within one window length of any moment in it (catches milliseconds pasted as seconds)
     if (rMs - tsMs > w['length-seconds'] * 1000) fail(`${name} resets-at ${shown} is more than one window length (${w['length-seconds']} s) after the reading ts ${ts}`);
     // epoch seconds are written as the time isoOf makes of them, which must be one usage.jsonl can hold and usageAt
