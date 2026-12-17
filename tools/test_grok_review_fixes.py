@@ -3898,31 +3898,70 @@ class GPT17_ReviewOf722752b(Base):
         return OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t", **kw)
 
     def test_r17_1_an_abandoned_log_write_never_lands_in_a_recycled_descriptor(self):
+        # GPT round 26 on #187, F3: the clock used to jump inside the log worker while _bounded computed its wait on
+        # the caller's thread, so by scheduling the caller could wait for the worker to finish and the test passed
+        # without an abandoned write. Now no step depends on scheduling: the pre-send log write is held in its worker
+        # until the test releases it; the transport's starter returns only when its worker has ended or is that held
+        # write, and then moves the clock past the deadline before _bounded computes its wait, which therefore has
+        # nothing left. The write is still pending at the refusal, and is released only after unrelated descriptors
+        # have taken the freed numbers
         OR = load("openrouter.py")
         OR.OPENER_FACTORY = Recorder(payload=reply()).factory
         real = OR._write_log
-        n = []
-        clock = StillClock().install(OR)  # the deadline passes exactly when the log write starts (F5's class)
+        clock = StillClock().install(OR)
         deadline = clock.now + 600
+        release, changed = threading.Event(), threading.Event()
+        log_worker, late = [], []
 
-        def slow(fd, entry):
-            n.append(1)
-            if len(n) == 1:
-                clock.jump_past(deadline)  # the caller's bounded wait now has nothing left: it abandons this write
-                time.sleep(1.0)
+        def held(fd, entry):
+            if not log_worker:  # the first log write, before the send
+                log_worker.append(threading.current_thread())
+                changed.set()
+                if not release.wait(10):
+                    raise AssertionError("the held log write was never released")
+                late.append(fd)  # it runs only now, after the caller abandoned it
             return real(fd, entry)
-        OR._write_log = slow
+
+        class Watched(threading.Thread):
+            def start(self):
+                target, done = self._target, threading.Event()
+
+                def run(*a, **k):
+                    try:
+                        target(*a, **k)
+                    finally:
+                        done.set()
+                        changed.set()
+                self._target = run
+                super().start()
+                while not done.is_set() and not (log_worker and log_worker[0] is self):
+                    if not changed.wait(30):
+                        raise AssertionError("a transport worker neither ended nor reached the held write")
+                    changed.clear()
+                if log_worker and log_worker[0] is self and not done.is_set():
+                    clock.jump_past(deadline)  # on the caller's thread, before _bounded reads the clock
+        OR.threading = SimpleNamespace(**{k: getattr(threading, k) for k in dir(threading) if not k.startswith("__")})
+        OR.threading.Thread = Watched
+        OR._write_log = held
+        other = self.dir / "unrelated.txt"
         try:
             with self.assertRaises(OR.BudgetError):
                 self._chat(OR, deadline_at=deadline)
-            self.assertEqual(n, [1], "the pre-send log write never started")
-            other = self.dir / "unrelated.txt"
+            self.assertEqual(len(log_worker), 1, "the pre-send log write never started")
+            self.assertTrue(log_worker[0].is_alive(), "the log write was not pending when the call was refused")
+            self.assertEqual(late, [], "the log write ran before it was released")
             fds = [os.open(other, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) for _ in range(4)]  # reuse fd numbers
-            time.sleep(1.5)
-            for fd in fds:
-                os.close(fd)
+            try:
+                release.set()
+                log_worker[0].join(30)
+                self.assertFalse(log_worker[0].is_alive(), "the released log write never ended")
+                self.assertEqual(len(late), 1, "the abandoned write did not run after its release")
+            finally:
+                for fd in fds:
+                    os.close(fd)
         finally:
-            OR._write_log = real
+            release.set()
+            OR._write_log, OR.threading = real, threading
         self.assertEqual(other.read_text(encoding="utf-8"), "", "the late log line went into an unrelated file")
 
     def test_r17_2_a_failure_while_building_the_request_releases_and_names_the_reservation(self):

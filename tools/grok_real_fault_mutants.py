@@ -345,7 +345,8 @@ def run(path, cls, tests):
 # the pauses and interleaves of the deadline tests (#185 round 20, F4): each mutant removes the pause and keeps its
 # marker; the test's handshake (the hold entered, the call returned while held, the held wait returned on release)
 # must then fail
-G13, G15, G16 = "GPT13_ReviewOf849d164", "GPT15_ReviewOf30c998f", "GPT16_ReviewOf7587d98"
+G13, G15, G16, G17 = ("GPT13_ReviewOf849d164", "GPT15_ReviewOf30c998f", "GPT16_ReviewOf7587d98",
+                      "GPT17_ReviewOf722752b")
 PAUSES = [
  ("P1 the late reply's clock jump", "LateByClock", "open",
   [(G13, "test_f3_a_reply_completing_after_the_deadline_is_a_timeout"),
@@ -367,6 +368,10 @@ PAUSES = [
  ("P6 the slow pre-send log write", G16, "test_r16_2_a_slow_pre_send_log_write_is_bounded",
   [(G16, "test_r16_2_a_slow_pre_send_log_write_is_bounded")],
   "waited.append(release.wait(BLOCK_S))", "waited.append(True)"),
+ ("P7 the held pre-send log write, abandoned (GPT round 26, F3)", G17,
+  "test_r17_1_an_abandoned_log_write_never_lands_in_a_recycled_descriptor",
+  [(G17, "test_r17_1_an_abandoned_log_write_never_lands_in_a_recycled_descriptor")],
+  "clock.jump_past(deadline)  # on the caller's thread, before _bounded reads the clock", "pass"),
 ]
 ROWS = ROWS + reply_rows() + PAUSES
 if sys.argv[1:]:  # only the rows whose id starts with one of the arguments
