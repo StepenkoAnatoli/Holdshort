@@ -641,8 +641,14 @@ class LocalState(unittest.TestCase):
         character of the line failed, the mark of \u304b\u309a (one code in euc_jis_2004 and iso2022_jp_3) was
         escaped; each is now tried where it stands in the line, and a mark after an escape is escaped. A stream of
         each kind receives the line. Controls: a line the stream holds whole is written unchanged, and a
-        surrogate surrogateescape cannot write back (below U+DC80) is escaped."""
+        surrogate surrogateescape cannot write back (below U+DC80) is escaped. iso2022_jp_3's codec is the oracle
+        for its case: Python 3.10.12's (Ubuntu 22.04, CI's Git 2.34 job) cannot encode the pair, and fails at the
+        mark, so the stream cannot write it and it is escaped there; its euc_jis_2004 encodes the pair."""
         line = "(caf\udcc3\udca9-\u0142) \u2014 no check run"
+        try:
+            jp3 = "\u304b\u309a \\u2014 x\n".encode("iso2022_jp_3")
+        except UnicodeEncodeError:
+            jp3 = "\u304b\\u309a \\u2014 x\n".encode("iso2022_jp_3")
         for encoding, errors, said, written in (
                 ("ascii", "surrogateescape", line, b"(caf\xc3\xa9-\\u0142) \\u2014 no check run\n"),
                 ("ascii", "replace", line, b"(caf\\udcc3\\udca9-\\u0142) \\u2014 no check run\n"),
@@ -654,7 +660,7 @@ class LocalState(unittest.TestCase):
                  b"(caf\\udcc3\\udca9-" + "\u0142) \u2014 no check run\n".encode("utf-8")),
                 ("utf-8", "surrogatepass", "below: \udc41", b"below: \\udc41\n"),
                 ("euc_jis_2004", "strict", "\u304b\u309a \u2014 x", b"\xa4\xf7 \\u2014 x\n"),
-                ("iso2022_jp_3", "strict", "\u304b\u309a \u2014 x", b"\x1b$(O$w\x1b(B \\u2014 x\n"),
+                ("iso2022_jp_3", "strict", "\u304b\u309a \u2014 x", jp3),
                 ("euc_jis_2004", "strict", "\u2014\u309a", b"\\u2014\\u309a\n"),
                 ("ascii", "surrogateescape", "control: \udc41 \udcc3", b"control: \\udc41 \xc3\n"),
                 ("ascii", "replace", "control: a line it holds", b"control: a line it holds\n"),
