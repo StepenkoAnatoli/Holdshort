@@ -499,10 +499,13 @@ def _say(text: str = "", **kw) -> None:
     euc_jis_2004, shift_jisx0213 and iso2022_jp_3) where another character of the line failed (GPT review of 4171b61,
     R48-F1; break test of 4171b61, H7). surrogatepass was taken as writing it back too, and writes the surrogate's own
     code (with UTF-8 ED B3 83 for U+DCC3), neither the byte nor an escape, a surrogate below U+DC80 too (break test of
-    4171b61, H5). The line was escaped whole: under the ASCII locale, where a path's bytes are such surrogates, the em
-    dash of a refusal had the checkout's name shown as `caf\\udcc3\\udca9` where the stream would have written its bytes
-    (break test of 05fd206, H4). And the stream's own errors decided whether to escape at all, so a stream that replaces
-    (`ascii:replace`) wrote the em dash as `?` (GPT review of 05fd206, F1)."""
+    4171b61, H5). Only where the file system's names are decoded with surrogateescape (POSIX) is such a surrogate a
+    byte, as _named() asks: elsewhere (Windows, whose names are decoded with surrogatepass, *unverified*) it is one the
+    name holds, and a stream whose errors are surrogateescape wrote it as the byte it encodes, U+DCC3 as the byte C3
+    under cp1252 (break test of 4171b61, H6). The line was escaped whole: under the ASCII locale, where a path's bytes
+    are such surrogates, the em dash of a refusal had the checkout's name shown as `caf\\udcc3\\udca9` where the stream
+    would have written its bytes (break test of 05fd206, H4). And the stream's own errors decided whether to escape at
+    all, so a stream that replaces (`ascii:replace`) wrote the em dash as `?` (GPT review of 05fd206, F1)."""
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
@@ -510,7 +513,9 @@ def _say(text: str = "", **kw) -> None:
             text.encode(encoding)
         except UnicodeEncodeError:
             errors = getattr(stream, "errors", None)
-            back = "surrogateescape" if errors == "surrogateescape" else "strict"
+            # a surrogate is a byte Python decoded only where names are decoded with surrogateescape (POSIX)
+            byte = errors == "surrogateescape" and sys.getfilesystemencodeerrors() == "surrogateescape"
+            back = "surrogateescape" if byte else "strict"
 
             def written(ch: str) -> str:
                 try:

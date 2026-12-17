@@ -662,9 +662,31 @@ class LocalState(unittest.TestCase):
             with self.subTest(stream=f"{encoding}:{errors}", said=said):
                 raw = io.BytesIO()
                 stream = io.TextIOWrapper(raw, encoding=encoding, errors=errors, newline="\n")
-                gate._say(said, file=stream)
+                # names decoded as on POSIX, where a surrogate is a byte Python decoded (Windows: see the next test)
+                with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
+                    gate._say(said, file=stream)
                 stream.flush()
                 self.assertEqual(raw.getvalue(), written)
+
+    def test_say_writes_a_surrogate_back_only_where_it_is_a_byte_python_decoded(self):
+        """Break test of 4171b61, H6: _say() wrote a surrogate back through a stream whose errors are surrogateescape
+        wherever it ran. A surrogate is a byte Python decoded only where the file system's names are decoded with
+        surrogateescape (POSIX); where they are decoded otherwise (Windows: surrogatepass) it is one the name holds,
+        and it was written as the byte it encodes: U+DCC3 as C3 under cp1252, bytes that are not UTF-8 under UTF-8.
+        It is now escaped there, as _named() leaves repr() there. Controls: the same lines and streams where names
+        are decoded with surrogateescape write the bytes back."""
+        for encoding, said, own, byte in (
+                ("cp1252", "x\udcc3y \u0142", b"x\\udcc3y \\u0142\n", b"x\xc3y \\u0142\n"),
+                ("utf-8", "caf\udcc3\udca9 \u2014", b"caf\\udcc3\\udca9 \xe2\x80\x94\n", b"caf\xc3\xa9 \xe2\x80\x94\n"),
+                ("ascii", "caf\udcc3\udca9 \u2014", b"caf\\udcc3\\udca9 \\u2014\n", b"caf\xc3\xa9 \\u2014\n")):
+            for names, written in (("surrogatepass", own), ("surrogateescape", byte)):
+                with self.subTest(stream=f"{encoding}:surrogateescape", names=names):
+                    raw = io.BytesIO()
+                    stream = io.TextIOWrapper(raw, encoding=encoding, errors="surrogateescape", newline="\n")
+                    with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value=names):
+                        gate._say(said, file=stream)
+                    stream.flush()
+                    self.assertEqual(raw.getvalue(), written)
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
