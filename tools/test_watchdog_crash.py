@@ -9184,8 +9184,10 @@ class GroupIdReuse(unittest.TestCase):
         refused before it sweeps, so a sweep that went by pids or by /proc could not see the owner; the stand-in had
         replaced own_start, which no sweep has read since a lock owns a hook, so the row ran as the first: the break
         test of 77f09aa, H7; it then wrapped only six calls, so pathlib's reads, this file's alive() among them, still
-        saw the owner: the break test of f92b645, H1), and from a PID namespace of its own (unshare, where one can be
-        made). The owner's files must all be left. Once the owner has ended (killed:
+        saw the owner: the break test of f92b645, H1), again with /proc absent (each of those reads answered ENOENT, as
+        for a process outside the sweep's PID view: a sweep that took only ENOENT for an owner's end, and kept the files
+        on EACCES, passed the refusal alone: the break test of f92b645, H2), and from a PID namespace of its own
+        (unshare, where one can be made). The owner's files must all be left. Once the owner has ended (killed:
         this test's own unreaped child), a sweep removes them all, and only them: another .pth and a .pth without a lock
         are left. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
         (a dead claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep
@@ -9211,8 +9213,11 @@ class GroupIdReuse(unittest.TestCase):
                              "fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a claim of its own under way\n"
                              "print(json.dumps(files), flush=True)\n"
                              "sys.stdin.read()\n")
-        sweeper = load + ("if sys.argv[4] == 'hidden':  # the owner in no process this sweep can see: /proc refused\n"
+        sweeper = load + ("if sys.argv[4].startswith('hidden'):  # the owner in no process this sweep can see\n"
                           "    import builtins, io, os, pathlib\n"
+                          "    # /proc refused (EACCES), or absent (ENOENT: as for a process outside the sweep's view)\n"
+                          "    refusal, code = ((PermissionError, 13) if sys.argv[4] == 'hidden' else\n"
+                          "                     (FileNotFoundError, 2))\n"
                           "    def refusing(real):\n"
                           "        def call(*args, **kwargs):\n"
                           "            path = args[0] if args else kwargs.get('path', kwargs.get('file', ''))\n"
@@ -9220,7 +9225,7 @@ class GroupIdReuse(unittest.TestCase):
                           "            if name:  # //proc, /proc/../proc and a relative path too\n"
                           "                name = '/' + os.path.normpath(os.path.join(os.getcwd(), name)).lstrip('/')\n"
                           "            if name == '/proc' or name.startswith('/proc/'):\n"
-                          "                raise PermissionError(13, 'a stand-in: /proc refused', name)\n"
+                          "                raise refusal(code, f'a stand-in: {refusal.__name__}', name)\n"
                           "            return real(*args, **kwargs)\n"
                           "        return call\n"
                           "    reads = (io.open, os.open, os.listdir, os.scandir,  # builtins.open is io.open\n"
@@ -9240,7 +9245,7 @@ class GroupIdReuse(unittest.TestCase):
                           "                 'os.listdir(\"/proc\")', 'os.scandir(\"/proc\")'):\n"
                           "        try:  # the stand-in shown in effect before the sweep\n"
                           "            eval(read)\n"
-                          "        except PermissionError:\n"
+                          "        except refusal:\n"
                           "            continue\n"
                           "        raise SystemExit(f'the stand-in let a read of /proc through: {read}')\n"
                           "print(json.dumps(m.remove_left_hooks(sys.argv[3])))\n")
@@ -9260,7 +9265,7 @@ class GroupIdReuse(unittest.TestCase):
             rows = [("as it is", ())]
             if _shutil.which("unshare"):
                 rows.append(("in a PID namespace of its own", ("unshare", "-rpf", "--mount-proc")))
-            rows.append(("hidden", ()))
+            rows += [("hidden", ()), ("hidden, /proc absent", ())]
             for how, prefix in rows:
                 with self.subTest(sweeper=how):
                     if prefix:  # by the probe protocol every namespace test keeps (need_namespace): only an identified
