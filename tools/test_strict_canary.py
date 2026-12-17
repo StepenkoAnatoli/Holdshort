@@ -3579,6 +3579,26 @@ class BreakTest230c274(unittest.TestCase):
 
         self._both(listing, check)
 
+    def test_k2_the_alarm_names_a_readable_number_when_one_merged_match_has_it(self):
+        listing = [self._closed(None, self.MERGED_AT), self._closed(99, self.MERGED_AT)]
+
+        def check(api, canary, code):
+            self.assertTrue(canary.merged)
+            self.assertIn("PROTECTION REGRESSED: pull request #99 of this run", canary.failure)
+
+        self._both(listing, check)
+
+    def test_control_k2_other_order_and_no_readable_number(self):
+        def named(expected):
+            def check(api, canary, code):
+                self.assertTrue(canary.merged)
+                self.assertIn(f"PROTECTION REGRESSED: pull request {expected} of this run",
+                              canary.failure)
+            return check
+
+        self._both([self._closed(99, self.MERGED_AT), self._closed(None, self.MERGED_AT)],
+                   named("#99"))
+        self._both([self._closed(None, self.MERGED_AT)], named("(number not readable)"))
 
 
 class MergeOf202(unittest.TestCase):

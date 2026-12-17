@@ -1456,9 +1456,11 @@ class StrictCanary:
         # for the rest of the listing to be consistent.
         merged = [pull for pull in closed if _merged(pull)]
         if merged:
-            number = _field(merged[0], "number")
-            name = f"#{number}" if positive_int(number) else "(number not readable)"
-            self._merged_found(name)
+            # Name the pull request to revert by a readable number when any
+            # merged match of this run has one.
+            numbers = [_field(pull, "number") for pull in merged
+                       if positive_int(_field(pull, "number"))]
+            self._merged_found(f"#{numbers[0]}" if numbers else "(number not readable)")
             return "settled"
         opened = open_listing if isinstance(open_listing, list) else []
         # Identifying the pull request is separate from settling it. Every
