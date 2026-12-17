@@ -58,9 +58,12 @@ manual cleanup and reports it:
    usable number), the object is looked up instead of created again: the
    branch is this run's only at its marker commit; the pull request only when
    exactly one is open with this run's head ref, head commit, base, title and a
-   positive number. A not-found or empty answer counts as absent only after
-   re-reads until --timeout; even then absence is not proven (GitHub's reads
-   lag its writes). Whenever ownership is uncertain (another commit at the
+   positive number. When no open one is found, the closed listing is read:
+   a merged pull request of this run there is PROTECTION REGRESSED (exit 1,
+   with the revert instruction), one closed pull request of this run needs no
+   closing, and one shown there but not settled is unresolved. A not-found or
+   empty answer counts as absent only after re-reads until --timeout; even
+   then absence is not proven (GitHub's reads lag its writes). Whenever ownership is uncertain (another commit at the
    name, a failed or malformed answer, more than one match, someone else's
    pull request on the branch), the branch is not deleted and cleanup is
    reported as unresolved, for manual cleanup; this run's own identified pull
@@ -78,7 +81,8 @@ manual cleanup and reports it:
 The probe never merges on purpose: every path stops at the merge being
 *attempted*. A 2xx from that attempt is treated as a protection regression — the
 run fails loudly, names the pull request, and warns that the marker file may now
-be on `main`. The marker is one inert line, so the blast radius is a revertible
+be on `main`. So is this run's pull request found merged after its create
+answer was lost, though this run sent no merge. The marker is one inert line, so the blast radius is a revertible
 commit and the failure itself is the alarm.
 
 Exit status
@@ -1282,9 +1286,11 @@ class StrictCanary:
         creating anything again. The branch is this run's only while it points
         at this run's marker commit (its nonce makes the sha this run's own);
         the pull request only when exactly one is open with this run's head
-        ref, head commit, base and title. Not found or empty counts as absent
-        only after re-reads until poll_timeout, and the report says absence
-        was not proven. Anything else (another commit at the name, a malformed
+        ref, head commit, base and title. With no open one, the closed listing
+        decides (_closed_pr_found): merged is PROTECTION REGRESSED, one cleanly
+        closed needs no closing, one shown but not settled is unresolved. Not
+        found or empty counts as absent only after re-reads until
+        poll_timeout, and the report says absence was not proven. Anything else (another commit at the name, a malformed
         or failed answer, more than one match) is not touched: no pull
         request is closed and the branch is not deleted, and cleanup is
         reported as unresolved."""
