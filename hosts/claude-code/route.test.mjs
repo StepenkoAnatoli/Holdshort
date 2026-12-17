@@ -12786,3 +12786,19 @@ test('thirteenth break test of #193 (H7): no headroom is recorded for a window t
     '+20 min: five_hour: utilization 0.8, resets 2026-10-17T19:10:00Z: reset since the reading; refresh with route.mjs usage; recorded five_hour null, seven_day 13.3333'
   ]);
 });
+
+// thirteenth break test of #193 (H10): the usage summary said "no usage reading recorded" when usage.jsonl held readings
+// that were all later than --now, which the summary, like a decision at that time, does not use
+test('thirteenth break test of #193 (H10): the usage summary names readings later than --now, not "no usage reading recorded"', () => {
+  const trace = tmp();
+  const none = cli(['usage', '--trace', trace, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+  assert.equal(usageCli(trace, rateLimitInfo(NOW), NOW).code, 0);
+  assert.equal(usageCli(trace, rateLimitInfo(isoAt(NOW_MS + 60000)), isoAt(NOW_MS + 60000)).code, 0);
+  const before = cli(['usage', '--trace', trace, '--now', isoAt(NOW_MS - 60000), '--policy', USAGE_POLICY_PATH]);
+  const at = cli(['usage', '--trace', trace, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+  const path = join(trace, 'usage.jsonl');
+  assert.deepEqual([none.code, none.stdout], [0, `no usage reading recorded in ${path}; paste one with route.mjs usage <reading.json>\n`]);
+  assert.deepEqual([before.code, before.stdout], [0, `no usage reading at or before 2026-10-17T18:59:00Z in ${path} (2 later); paste one with route.mjs usage <reading.json>\n`]);
+  // control: a reading at --now is the latest one at or before it
+  assert.match(at.stdout, /^latest usage reading 2026-10-17T19:00:00Z \(age 0 min, max 30\)$/m);
+});

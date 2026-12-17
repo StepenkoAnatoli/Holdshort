@@ -2434,7 +2434,12 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
   const cfg = usageConfig(loadPolicy(policyPath));
   const readings = absent ? [] : readUsage(traceDir);
   const r = latestReading(readings, nowMs);
-  if (!r) return { reading: null, text: `no usage reading recorded in ${usagePath(traceDir)}; paste one with route.mjs usage <reading.json>\n` };
+  // what was observed: none recorded, or none at or before now, the readings all later, which a decision at now does not
+  // use either; it said "no usage reading recorded" for both (thirteenth break test of #193: H10)
+  if (!r) {
+    const none = readings.length ? `no usage reading at or before ${now} in ${usagePath(traceDir)} (${readings.length} later)` : `no usage reading recorded in ${usagePath(traceDir)}`;
+    return { reading: null, text: `${none}; paste one with route.mjs usage <reading.json>\n` };
+  }
   const age = nowMs - isoMs(r.ts);
   const max = cfg['reading-max-age-minutes'];
   const lines = [`latest usage reading ${r.ts} (age ${ageText(age, cfg)}, max ${max})${age > maxAgeMs(cfg) ? `: stale; ${USAGE_REFRESH}` : ''}`];

@@ -1982,7 +1982,9 @@ latest usage reading 2026-10-17T19:00:22Z (age 9.63 min, max 30)
 is at most `reading-max-age-minutes` (30) after it. It stops counting for a window the moment that window's
 `resets-at` passes: a reading from before a reset says nothing about the new window (fail-closed). When either
 happens, `route.mjs usage` with no file reports it (`stale; refresh with route.mjs usage`, or
-`reset since the reading`). A decision uses the latest reading at or before its own `now`, never a later one.
+`reset since the reading`). A decision uses the latest reading at or before its own `now`, never a later one; with
+none, `usage` says `no usage reading recorded in <path>` when the file holds none, and `no usage reading at or before
+<now> in <path> (N later)` when all its readings are later (thirteenth break test of #193: H10).
 
 **The rule.** The standing rule (user, 2026-10-14) stops work at 0.90 of the weekly window, and this host applies
 the same threshold to the five-hour window. Each window also keeps a `lead-reserve` for the lead's own work, which
