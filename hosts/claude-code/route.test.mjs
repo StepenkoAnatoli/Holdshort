@@ -13300,3 +13300,86 @@ test('GPT review of #193, round 53 (R53-F1): computeDecision refuses a reading, 
   // project-stop state in it: the round-38 and round-39 tests dispatch a stored request 127 deep and a project-stop state
   // 64 deep, so the recheck keeps that bound (the suite passing them pins it)
 });
+
+// GPT review of #193, round 53 (R53-F2): the policy's checks walked it for its depth and for credentials before looking
+// for a hole, and those walks read a list up to its nominal length, holes included, where the hole check stops at the
+// first missing index: an unused new Array(100) in the policy cost 100 steps before its hole was named, and new
+// Array(2 ** 32 - 1) more than a minute. decide, usage, dispatch and outcome checked their input's depth before any hole
+// check too, and the last three had none. Each input's hole check now runs first, and the depth walk stops at a list's
+// first hole
+test('GPT review of #193, round 53 (R53-F2): each input is checked for a hole before its depth and credential walks, so a list of 2 ** 32 - 1 empty indexes costs a few steps', () => {
+  const result = (fn) => { try { const d = fn(); return typeof d === 'object' && d !== null ? d.route ?? (d.seq === undefined ? 'done' : 'recorded') : String(d); } catch (e) { return `${e.constructor.name} ${e.code ?? ''} ${e.message}`; } };
+  // new Array(2 ** 32 - 1) behind a Proxy that counts each look at it (an index, its length, its keys) and stops a walk
+  // past 1000 of them: what reads it is then counted, not timed
+  const counted = () => {
+    const c = { steps: 0 };
+    const step = () => { c.steps += 1; if (c.steps > 1000) throw new Error('walked more than 1000 indexes of new Array(2 ** 32 - 1)'); };
+    c.list = new Proxy(new Array(2 ** 32 - 1), {
+      get: (t, k, r) => { step(); return Reflect.get(t, k, r); },
+      has: (t, k) => { step(); return Reflect.has(t, k); },
+      getOwnPropertyDescriptor: (t, k) => { step(); return Reflect.getOwnPropertyDescriptor(t, k); },
+      ownKeys: (t) => { step(); return Reflect.ownKeys(t); }
+    });
+    return c;
+  };
+  const reading = () => ({ ts: NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': FIVE_RESET }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } });
+  const policy = () => JSON.parse(readFileSync(POLICY_PATH, 'utf8'));
+  const usagePolicy = loadPolicy(USAGE_POLICY_PATH);
+  const fix = (over = {}) => req({ taskId: 'r53-2', category: 'fix', candidates: ['cc-opus-high'], ...over });
+  const at = { traceDir: tmp(), policyPath: POLICY_PATH, now: NOW };
+  // each input that reaches route.mjs, given a list of 2 ** 32 - 1 empty indexes where an unused field may stand
+  const inputs = (list) => [
+    ['computeDecision, the policy', () => { const p = policy(); p.meta = list(); return computeDecision(fix(), p, []); }],
+    ['computeDecision, the request', () => computeDecision(fix({ meta: list() }), loadPolicy(POLICY_PATH), [])],
+    ['computeDecision, a reading', () => computeDecision(fix(), usagePolicy, [], {}, { readings: [{ ...reading(), meta: list() }] })],
+    ['decide, the request', () => decide(fix({ meta: list() }), { traceDir: tmp(), policyPath: POLICY_PATH })],
+    ['usage, the reading', () => route.recordUsage({ ...reading(), meta: list() }, { traceDir: tmp(), policyPath: USAGE_POLICY_PATH, now: NOW })],
+    ['outcome, the Outcome', () => recordOutcome({ ...outcome({ 'task-id': 'r53-2' }), meta: list() }, { ...at, traceDir: tmp() })],
+    ['dispatch, the project-stop state', () => dispatch('r53-2', 'cc-opus-high', { ...at, traceDir: tmp(), projectStop: { ...CLEAR, meta: list() } })],
+    ['nestsDeeper', () => route.nestsDeeper(list(), route.MAX_JSON_DEPTH)],
+    ['holeIn', () => route.holeIn(list())]
+  ];
+  const hole = 'meta[0] is a hole, an index of a list with no entry, which JSON cannot hold';
+  const refused = [
+    `computeDecision, the policy: RouterError 2 invalid policy: ${hole}`,
+    `computeDecision, the request: RouterError 2 invalid request: ${hole}`,
+    `computeDecision, a reading: RouterError 2 invalid usage readings: readings[0].${hole}`,
+    `decide, the request: RouterError 2 invalid request: ${hole}`,
+    `usage, the reading: RouterError 2 invalid usage reading: ${hole}`,
+    `outcome, the Outcome: RouterError 2 invalid Outcome (spec-v2 §10.3): ${hole}`,
+    `dispatch, the project-stop state: RouterError 2 invalid project-stop state: ${hole}`,
+    'nestsDeeper: false',
+    'holeIn: [0]'
+  ];
+  const lists = [];
+  const seen = inputs(() => { const c = counted(); lists.push(c); return c.list; }).map(([name, fn]) => `${name}: ${result(fn)}`);
+  assert.deepEqual(seen, refused);
+  assert.deepEqual(lists.map((c) => c.steps <= 8), lists.map(() => true), `steps: ${lists.map((c) => c.steps).join(', ')}`);
+  // the order at the boundary: a value with a hole and a second fault is refused for the hole (the policy's credential
+  // scan and depth walk, and decide's depth walk, ran first and named the other fault); a usage reading, an Outcome and
+  // the project-stop state passed their checks with a hole (the reading was recorded)
+  const deep = (n) => { const top = {}; let a = top; for (let i = 1; i < n; i += 1) a = (a.a = {}); return top; };
+  const order = [
+    ['computeDecision, a policy with a hole and a credential', () => { const p = policy(); p.meta = [, 'x']; p.note = SECRET['bearer-token']; return computeDecision(fix(), p, []); }],
+    ['computeDecision, a policy with a hole, 65 deep', () => { const p = policy(); p.meta = [, 'x']; p.extra = deep(64); return computeDecision(fix(), p, []); }],
+    ['decide, a request with a hole, 65 deep', () => decide(fix({ meta: [, 'x'], extra: deep(64) }), { traceDir: tmp(), policyPath: POLICY_PATH })],
+    ['usage, a reading with a hole', () => route.recordUsage({ ...reading(), meta: [, 'x'] }, { traceDir: tmp(), policyPath: USAGE_POLICY_PATH, now: NOW })],
+    ['outcome, an Outcome with a hole', () => recordOutcome({ ...outcome({ 'task-id': 'r53-2' }), meta: [, 'x'] }, { ...at, traceDir: tmp() })],
+    ['dispatch, a project-stop state with a hole', () => dispatch('r53-2', 'cc-opus-high', { ...at, traceDir: tmp(), projectStop: { ...CLEAR, meta: [, 'x'] } })]
+  ].map(([name, fn]) => `${name}: ${result(fn)}`);
+  assert.deepEqual(order, [
+    `computeDecision, a policy with a hole and a credential: RouterError 2 invalid policy: ${hole}`,
+    `computeDecision, a policy with a hole, 65 deep: RouterError 2 invalid policy: ${hole}`,
+    `decide, a request with a hole, 65 deep: RouterError 2 invalid request: ${hole}`,
+    `usage, a reading with a hole: RouterError 2 invalid usage reading: ${hole}`,
+    `outcome, an Outcome with a hole: RouterError 2 invalid Outcome (spec-v2 §10.3): ${hole}`,
+    `dispatch, a project-stop state with a hole: RouterError 2 invalid project-stop state: ${hole}`
+  ]);
+  // and the list itself, without the Proxy: the same refusals, all of them within a few seconds
+  const started = Date.now();
+  assert.deepEqual(inputs(() => new Array(2 ** 32 - 1)).map(([name, fn]) => `${name}: ${result(fn)}`), refused);
+  assert.ok(Date.now() - started < 10000, `${Date.now() - started} ms`);
+  // a list with entries before its first hole is walked up to it: its depth is still read there
+  assert.equal(route.nestsDeeper([deep(64), , 'x'], route.MAX_JSON_DEPTH), true);
+  assert.equal(route.nestsDeeper([deep(63), , 'x'], route.MAX_JSON_DEPTH), false);
+});

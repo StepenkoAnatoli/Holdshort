@@ -107,7 +107,10 @@ export const MAX_TRACE_JSON_DEPTH = 2 * MAX_JSON_DEPTH;
 // whether a JSON value nests objects and arrays more than `limit` deep: a scalar is 0 deep, [] and {} 1, [[]] 2. An object
 // is walked again only where it is met deeper than before: one that a value built in code holds in many places (JSON text
 // holds none) was walked once per path to it, 2^40 times for 40 levels of two keys that hold one object, which a reading
-// given to computeDecision now meets (R53-F1); now at most `limit` times, and one that holds itself nests without end
+// given to computeDecision now meets (R53-F1); now at most `limit` times, and one that holds itself nests without end. A
+// list is walked up to its first hole: every input's hole check runs before this walk and refuses one, and for...of read
+// each index up to the list's nominal length, 2^32 - 1 of them for new Array(2 ** 32 - 1) (GPT review of #193, round
+// 53: R53-F2)
 export function nestsDeeper(value, limit) {
   const deepest = new Map();
   const stack = [[value, 0]];
@@ -117,13 +120,24 @@ export function nestsDeeper(value, limit) {
     if (above + 1 > limit) return true;
     if (deepest.has(v) && deepest.get(v) >= above) continue;
     deepest.set(v, above);
-    for (const x of Array.isArray(v) ? v : Object.values(v)) if (x !== null && typeof x === 'object') stack.push([x, above + 1]);
+    for (const x of Array.isArray(v) ? entriesBeforeHole(v) : Object.values(v)) if (x !== null && typeof x === 'object') stack.push([x, above + 1]);
   }
   return false;
 }
+function entriesBeforeHole(list) {
+  const entries = [];
+  for (let i = 0; i < list.length && Object.hasOwn(list, i); i += 1) entries.push(list[i]);
+  return entries;
+}
 const nestedMore = (limit) => `nests objects and arrays more than ${limit} deep`;
-// what the lead gives route.mjs is refused first, named, as invalid input (exit 2)
-function checkInputDepth(value, what) {
+// what the lead gives route.mjs is refused first, named, as invalid input (exit 2): a list with a hole, then its depth,
+// before any other walk. The hole check stops at a list's first missing index, where the depth walk and the credential
+// scan read up to its nominal length: the credential scan alone walked new Array(2 ** 32 - 1) for more than a minute
+// before the policy's hole was named (GPT review of #193, round 53: R53-F2). `invalidAs` begins the hole's reason, as
+// the input's own checks begin theirs
+function checkInputDepth(value, what, invalidAs) {
+  const hole = holeIn(value);
+  if (hole !== null) throw invalid(`${invalidAs}${holeText(hole)}`);
   if (nestsDeeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
 }
 // the first hole in a value, an index of a list with no entry, as its path ('profiles[1]', 'readings[0]'), else null.
@@ -541,16 +555,15 @@ export function loadPolicy(path = DEFAULT_POLICY) {
 // (baseDir null), a typed reference is checked for its form only: it is resolved against the policy file's directory,
 // which only loadPolicy knows
 function checkPolicyObject(p, baseDir, frozen) {
-  checkInputDepth(p, 'the policy');
+  // a list with a hole, which no policy file holds, before any check reads one: isStrArray's every passed a hole over,
+  // and the profile loop's for...of read it as undefined (R52-F1: profiles[1] a hole threw "Cannot read properties of
+  // undefined (reading 'id')"); and before the depth walk and the credential scan, which read a list to its nominal
+  // length (R53-F2)
+  checkInputDepth(p, 'the policy', 'invalid policy: ');
   // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
   // is refused before anything uses it (GPT review of #193, round 4)
   const found = secretFindings(p);
   if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
-  // a list with a hole, which no policy file holds, before any check reads one: isStrArray's every passed a hole over,
-  // and the profile loop's for...of read it as undefined (R52-F1: profiles[1] a hole threw "Cannot read properties of
-  // undefined (reading 'id')")
-  const hole = holeIn(p);
-  if (hole !== null) throw invalid(`invalid policy: ${holeText(hole)}`);
   validatePolicy(p, baseDir, frozen);
 }
 
@@ -2367,7 +2380,7 @@ export function recordUsage(raw, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'usage', () => recordUsageLocked(raw, opts), { waitMs: opts.lockWaitMs });
 }
 function recordUsageLocked(raw, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
-  checkInputDepth(raw, 'the usage reading');
+  checkInputDepth(raw, 'the usage reading', 'invalid usage reading: ');
   // the reading's note is written to usage.jsonl as given and its values are printed in messages (GPT review of #193,
   // round 3)
   const found = secretFindings(raw);
@@ -3312,7 +3325,7 @@ export function decide(req, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
 }
 function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
-  checkInputDepth(req, 'the request');
+  checkInputDepth(req, 'the request', 'invalid request: ');
   const policy = loadPolicy(policyPath);
   const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
@@ -3423,9 +3436,9 @@ function dispatchLocked(taskId, profileId, { policyPath = DEFAULT_POLICY, traceD
   // the reason is written to the ledger and printed as given (break test of #193: H11)
   if (isStr(deviation) && secretClassesOf(deviation).length) throw invalid(`--deviation is shaped like a credential (${secretClassesOf(deviation).join(', ')}); it is written to the ledger as given, so nothing is written`);
   // gates.md binding item 3 rechecks current permission: Gate 1's project stops are part of it, so no default
-  // its depth first, as for every input, then its shape (GPT review of #193, round 39: R39-2; the shape check read it
-  // first, so a malformed state nested too deeply was named as malformed)
-  checkInputDepth(projectStop, 'the project-stop state');
+  // a hole and its depth first, as for every input (R53-F2), then its shape (GPT review of #193, round 39: R39-2; the
+  // shape check read it first, so a malformed state nested too deeply was named as malformed)
+  checkInputDepth(projectStop, 'the project-stop state', 'invalid project-stop state: ');
   if (!isProjectStop(projectStop)) throw invalid(`dispatch needs the current project-stop state: ${PROJECT_STOP_USAGE} (missing or malformed; each of redSuite, gateOff, researchGateFailing a boolean)`);
   const policy = loadPolicy(policyPath);
   const pr = policy.profiles.find((p) => p.id === profileId);
@@ -3515,7 +3528,7 @@ export function recordOutcome(o, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'outcome', () => recordOutcomeLocked(o, opts), { waitMs: opts.lockWaitMs });
 }
 function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now = new Date().toISOString() } = {}) {
-  checkInputDepth(o, 'the Outcome');
+  checkInputDepth(o, 'the Outcome', 'invalid Outcome (spec-v2 §10.3): ');
   validateOutcome(o);
   checkTaskId(o['task-id']);
   // the Outcome is written to trace/outcomes/ as given (GPT review of #193, round 3)
