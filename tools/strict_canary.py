@@ -60,12 +60,15 @@ manual cleanup and reports it:
    exactly one is open with this run's head ref, head commit, base, title and a
    positive number. A not-found or empty answer from those lookups counts as
    absent only after re-reads until --timeout; even then absence is not
-   proven (GitHub's reads lag its writes). When no open pull request of this
-   run is found, the closed listing is then read once (with the usual read
-   retries, not re-read until --timeout): merged evidence for this run's pull
-   request there is PROTECTION REGRESSED (exit 1, with the revert
-   instruction), one cleanly closed pull request of this run needs no
-   closing, and one shown there but not settled is unresolved. If the closed
+   proven (GitHub's reads lag its writes). The closed listing is read
+   only when the open listing is read and is empty; an open listing that
+   cannot be read, is malformed, or holds only pull requests that are not
+   this run's leaves cleanup unresolved without it. The closed listing is
+   read once (with the usual read retries, not re-read until --timeout):
+   merged evidence for this run's pull request there is PROTECTION
+   REGRESSED (exit 1, with the revert instruction), one cleanly closed pull
+   request of this run needs no closing, and one shown there but not
+   settled is unresolved. If the closed
    listing shows none or cannot be read, a 2xx create leaves cleanup
    unresolved (the pull request exists), while a create with no answer at all
    is reported as "absence not proven" and the branch delete is left to the
@@ -1294,8 +1297,11 @@ class StrictCanary:
         the pull request only when exactly one is open with this run's head
         ref, head commit, base and title. Not found or empty counts as absent
         only after re-reads until poll_timeout, and the report says absence
-        was not proven. With no open one, the closed listing, read once with
-        the usual read retries, decides (_closed_pr_found): merged is
+        was not proven. The closed listing is consulted only when the open
+        listing is read and is empty; an unreadable or malformed open listing,
+        or one holding only pull requests that are not this run's, is
+        unresolved without it. Then the closed listing, read once with the
+        usual read retries, decides (_closed_pr_found): merged is
         PROTECTION REGRESSED, one cleanly closed needs no closing, one shown
         but not settled is unresolved. When it shows none or cannot be read,
         a 2xx create is unresolved, and a create with no answer at all is

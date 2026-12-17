@@ -3535,6 +3535,10 @@ class ReviewRound9afd91f(unittest.TestCase):
         listing = [self._closed(99), dict(self._closed(99), merged_at=self.MERGED_AT)]
         self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
 
+    def test_f2_the_docstrings_say_the_closed_lookup_needs_an_empty_open_listing(self):
+        for doc in (sc.__doc__, sc.StrictCanary._reconcile_lost_creates.__doc__):
+            text = " ".join(doc.split())
+            self.assertTrue("only when the open listing is read and is empty" in text)
 
 
 class MergeOf202(unittest.TestCase):
