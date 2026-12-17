@@ -6548,8 +6548,9 @@ class GroupIdReuse(unittest.TestCase):
                     raise subprocess.TimeoutExpired(self.args, timeout)
             return Stuck
 
-        def fds():
-            return len(os.listdir("/proc/self/fd")) if LINUX else 0
+        def fds():  # this process's open descriptors: /dev/fd where there is no /proc (macOS, where this test runs
+            # too: it counted 0 there, so a descriptor left open passed; the break test of 77f09aa, H10)
+            return len(os.listdir("/proc/self/fd" if LINUX else "/dev/fd"))
         sigsys = -int(signal.SIGSYS)
         passing = {"trap_works": True, "trap_probe": {"marker": "opened", "returncode": sigsys},
                    "timeout": ["verified", ""], "exit": ["none-left", ""]}
