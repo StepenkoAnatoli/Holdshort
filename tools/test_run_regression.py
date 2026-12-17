@@ -1109,6 +1109,72 @@ class LocalState(unittest.TestCase):
                         self.assertIsNone(gate._git_path(own, "--show-toplevel", why=said))
                     self.assertEqual(said, [why])
 
+    def test_the_end_of_the_message_git_died_with_is_kept_wherever_its_line_ranks(self):
+        """Break test of 4171b61, H1: the line git writes last ends the message it died with and holds the key, file
+        and reason it died on, and it was kept only where it came last in the order or was a second line that begins
+        `fatal:`. Where it began `error:` (data in a config value) and another line came after it in the order, such
+        as a line of the data that began with a TAB and then `fatal:` (ranked with the rest since 05fd206, H5; on
+        05fd206 a second fatal line, which came first), or git's one fatal line was longer than the start the cut
+        keeps and another line came after it, the key, file and reason fell in the cut. The line git wrote last now
+        comes last where it does not begin `fatal:`, and the fatal lines that come first fit in the start the cut
+        keeps. git answers at the gate's subprocess.run; then real git answers, from the data in a repository's
+        config (Git 2.34 names no file: `' for 'core.abbrev': invalid unit`). Controls: the middle line begins
+        `error:` too, kept before; and words that fit are given in git's order."""
+        value = "fatal: bad numeric config value 'x"
+        end = "' for 'core.abbrev' in file .git/config: invalid unit"
+
+        def checked(why: list[str], begins: str) -> None:
+            self.assertEqual(len(why), 1, why)
+            exited, said = why[0].split(": ", 1)
+            self.assertEqual(exited, "git exited 128")
+            self.assertLessEqual(len(said), gate.GIT_SAID_MAX, said)
+            self.assertTrue(said.startswith(begins), said[:200])
+            for word in ("' for 'core.abbrev'", "invalid unit"):
+                self.assertIn(word, said)
+
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            for case, stderr, begins in (
+                    ("the line that ends git's message begins `error:`, another after it in the order",
+                     f"{value}\n{'r' * 300}\nerror: {'A' * 800}{end}\n", value),
+                    ("that line begins `error:`, and one with a TAB, then `fatal:`, before it",
+                     f"{value}\n\tfatal: {'r' * 300}\nerror: {'A' * 800}{end}\n", value),
+                    ("git's one fatal line, longer than the start the cut keeps, then another",
+                     f"warning: {'w' * 300}\nfatal: bad numeric config value '{'v' * 800}{end}\n",
+                     "fatal: bad numeric config value 'vvv"),
+                    ("control: the middle line begins `error:` too",
+                     f"{value}\nerror: {'r' * 300}\nerror: {'A' * 800}{end}\n", value),
+                    ("words that fit, in git's order", f"{value}\nr\nerror: A{end}\n", value)):
+                with self.subTest(case=case):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, 128, b"", stderr.encode())
+                        return real_run(cmd, **kwargs)
+
+                    why: list[str] = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                    checked(why, begins)
+                    if case.startswith("words that fit"):
+                        self.assertEqual(why, [f"git exited 128: {value}; r; error: A{end}"])
+
+        for case, data in (("real git: the line that ends git's message begins `error:`",
+                            f"x\\n{'r' * 300}\\nerror: {'A' * 800}"),
+                           ("real git: and one with a TAB, then `fatal:`, before it",
+                            f"x\\n\\tfatal: {'r' * 300}\\nerror: {'A' * 800}"),
+                           ("real git, control: the middle line begins `error:` too",
+                            f"x\\nerror: {'r' * 300}\\nerror: {'A' * 800}")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                own = Path(td).resolve() / "checkout"
+                _git("init", "-q", str(own), cwd=Path(td))
+                with open(own / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write(f'[core]\n\tabbrev = "{data}"\n')
+                why = []
+                self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                checked(why, value)
+
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
         """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
         and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po). No line was then told

@@ -241,7 +241,8 @@ GIT_SAID_CUT = " … "
 def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | None:
     """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there; `why`, where given, then gets
     what failed, in git's own words where git said it (break test of a03f4bb, H3): every line git wrote, its fatal lines
-    first, then its error lines, then the rest, each in git's order, at most GIT_SAID_MAX characters, the cut included:
+    first, then its error lines, then the rest, each in git's order (the line git wrote last apart, as said below), at
+    most GIT_SAID_MAX characters, the cut included:
     their start and their end. The first line alone was kept, which a warning before git's fatal line hid (GPT review of
     f536b68, R39-F2); then the cut came on top of GIT_SAID_MAX, and a fatal line with as much after it as the end kept
     fell in the cut (GPT review of 43b032e, R40-F2). git runs untranslated for them (LC_ALL=C, no LANGUAGE), as the
@@ -261,14 +262,20 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     git's words do not fit, each of the two is cut in its middle, keeping its start and its end, so that both fit in
     the start the cut keeps. Each was cut at its end, and whether or not git's words fitted: where data in the
     message git died with began a line, that line ends git's message, and the key, file and reason git died on were
-    lost (break test of 05fd206, H2). Where data on both sides of it began one, git's own may still fall in the
-    cut: git gives no other account of where its messages end that reaches this (trace2 reads its settings from the
-    global config before it writes an event, and git can die on that config first). git runs with nothing traced, as
-    the credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a
-    trace line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message.
-    The lines are ranked as git wrote them, and the note says only what was observed: a data line beginning with a
-    TAB and then `fatal:` was counted, as its blanks came off first; and a git ended by a signal was told as `git
-    exited -6`, which dies with one fatal line, a line it may never have written (break test of 05fd206, H5).
+    lost (break test of 05fd206, H2). The line git wrote last ends the message git died with, and holds the key, file
+    and reason it died on: where that line does not begin `fatal:`, it comes last, so the end the cut keeps is its end;
+    and where git's words do not fit, the lines that begin `fatal:` and come first are cut in their middle, one alone
+    too, so that they fit in the start the cut keeps. Where that line began `error:` and another line came after it in
+    the order (since H5, a line of the data that begins with a TAB and then `fatal:` is one), or git's one fatal line
+    was longer than the start the cut keeps and another line came after it, the key, file and reason git died on fell in
+    the cut (break test of 4171b61, H1). Where data on both sides of it began one, git's own may still fall in the cut:
+    git gives no other account of where its messages end that reaches this (trace2 reads its settings from the global
+    config before it writes an event, and git can die on that config first). git runs with nothing traced, as the
+    credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a trace
+    line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message. The lines
+    are ranked as git wrote them, and the note says only what was observed: a data line beginning with a TAB and then
+    `fatal:` was counted, as its blanks came off first; and a git ended by a signal was told as `git exited -6`, which
+    dies with one fatal line, a line it may never have written (break test of 05fd206, H5).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -311,19 +318,24 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         told = (f"git exited {done.returncode}" if done.returncode >= 0 else
                 f"git was ended by signal {-done.returncode}")
         fatal = [n for n in order if rank[n] == 0]
+        lead = [fatal[-1], fatal[0]] if len(fatal) > 1 else fatal
         if len(fatal) > 1:      # git writes one at most: data in its messages began the rest
-            order = [fatal[-1], fatal[0]] + [n for n in order if n not in (fatal[-1], fatal[0])]
             told += (f" and wrote {len(fatal)} lines that begin `fatal:`, where it dies with one; data in its "
                      f"messages began the others, so the last and the first of them come first" if died else
                      f" and wrote {len(fatal)} lines that begin `fatal:`, where it writes one at most; data in its "
                      f"messages began at least {len(fatal) - 1}, so the last and the first of them come first")
+        # the line git wrote last ends the message it died with (die() writes that message last, and nothing is
+        # traced), and holds the key, file and reason it died on: where that line does not begin `fatal:`, it comes
+        # last, so that the end the cut keeps is its end (break test of 4171b61, H1)
+        last = [len(lines) - 1] if fatal and len(lines) - 1 not in lead else []
+        order = lead + [n for n in order if n not in lead and n not in last] + last
         said = "; ".join(lines[n] for n in order)
-        if len(said) > GIT_SAID_MAX and len(fatal) > 1:
-            half = (keep * 3 // 4 - len("; ")) // 2        # both whole in the start the cut keeps
-            for n in (fatal[-1], fatal[0]):
-                if len(lines[n]) > half:                    # its start and its end, as the words' cut keeps
-                    head = (half - len(GIT_SAID_CUT)) // 2
-                    lines[n] = lines[n][:head] + GIT_SAID_CUT + lines[n][-(half - len(GIT_SAID_CUT) - head):]
+        if len(said) > GIT_SAID_MAX and len(order) > 1 and lead:
+            share = (keep * 3 // 4 - len("; ") * (len(lead) - 1)) // len(lead)   # all whole in the start the cut keeps
+            for n in lead:
+                if len(lines[n]) > share:                   # its start and its end, as the words' cut keeps
+                    head = (share - len(GIT_SAID_CUT)) // 2
+                    lines[n] = lines[n][:head] + GIT_SAID_CUT + lines[n][-(share - len(GIT_SAID_CUT) - head):]
             said = "; ".join(lines[n] for n in order)
         if len(said) > GIT_SAID_MAX:
             said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]
