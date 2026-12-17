@@ -682,6 +682,67 @@ class LocalState(unittest.TestCase):
             self.assertIn(b"/caf\xc3\xa9/checkout) \\u2014 no check run", done.stdout)
             self.assertNotIn(b"\\udc", done.stdout)
 
+    def test_named_quotes_a_name_as_repr_and_leaves_its_bytes(self):
+        """Break test of 4171b61, H2: _named() is repr() with each byte Python decoded as a surrogate left as it is,
+        where the file system's names are decoded with surrogateescape, for _say() to write back. Controls: a
+        backslash of the name followed by `udcc3` stays doubled, a surrogate below U+DC80 (no byte) stays escaped,
+        and where the file system's names are decoded otherwise (Windows: surrogatepass) repr() stands."""
+        for value, named in (("plain 'quote'", "\"plain 'quote'\""),
+                             ("caf\udcc3\udca9", "'caf\udcc3\udca9'"),
+                             ("a\\udcc3 \udcc3", "'a\\\\udcc3 \udcc3'"),
+                             ("a\\\udcc3", "'a\\\\\udcc3'"),
+                             ("below \udc41", "'below \\udc41'"),
+                             ("line\nend\udcff", "'line\\nend\udcff'")):
+            with self.subTest(value=value):
+                with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
+                    self.assertEqual(gate._named(value), named)
+                with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogatepass"):
+                    self.assertEqual(gate._named(value), repr(value))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
+    def test_the_user_s_checkout_is_named_by_its_bytes_under_the_ascii_locale(self):
+        """Break test of 4171b61, H2: the hook names the user's checkout with LOCAL_STATE_OPTION, and the refusals of
+        local_state_root() and the failure summary quoted it with repr(), which escapes the surrogates Python holds
+        its bytes as under main's ASCII locale: those lines showed `caf\\udcc3\\udca9` where the `== name ==`
+        lines wrote its bytes (05fd206's H4 test covers the gate's own checkout). The gate runs from an ASCII-named
+        copy and refuses an unrelated checkout at such a name; then a driver runs it on a checkout at such a name,
+        with a check that fails there. The name is written as its bytes, and nothing as `\\udc`."""
+        name = os.fsdecode("caf\u00e9".encode("utf-8"))
+        drive = ("import importlib.util, sys\n"
+                 "from pathlib import Path\n"
+                 "spec = importlib.util.spec_from_file_location('rr', sys.argv[1])\n"
+                 "rr = importlib.util.module_from_spec(spec); spec.loader.exec_module(rr)\n"
+                 "rr.local_state_root = lambda value: Path(value)\n"
+                 "fails = \"import sys; sys.exit(3 if '--sheet' in sys.argv else 0)\"\n"
+                 "rr.CHECKS = [('live_fill_sheet_integrity', [sys.executable, '-c', fails])]\n"
+                 "sys.exit(rr.main([rr.LOCAL_STATE_OPTION, sys.argv[2]]))\n")
+        with tempfile.TemporaryDirectory() as td:
+            own, theirs = Path(td).resolve() / "own", Path(td).resolve() / name / "checkout"
+            (own / "tools").mkdir(parents=True)
+            theirs.mkdir(parents=True)
+            for file in ("run_regression.py", "git_env.py"):
+                shutil.copy2(TOOLS / file, own / "tools" / file)
+            _git("init", "-q", cwd=own)
+            _git("init", "-q", cwd=theirs)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+            env.update(LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+            shown = os.fsencode(str(theirs))
+            self.assertIn(b"/caf\xc3\xa9/checkout", shown)
+            for case, cmd, said in (
+                    ("a refusal", [str(own / "tools" / "run_regression.py"), gate.LOCAL_STATE_OPTION, str(theirs)],
+                     b"REGRESSION GATE: " + gate.LOCAL_STATE_OPTION.encode() + b" '" + shown +
+                     b"' is not a checkout of the repository the gate runs in ("),
+                    ("the failure summary", ["-c", drive, str(own / "tools" / "run_regression.py"), str(theirs)],
+                     b"REGRESSION GATE: 1 failure(s): [('live_fill_sheet_integrity (local state in " + shown +
+                     b")', 3)]")):
+                with self.subTest(case=case):
+                    done = subprocess.run([sys.executable, *cmd], env=env, capture_output=True, timeout=120)
+                    self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                    self.assertNotIn(b"Traceback", done.stderr)
+                    self.assertIn(said, done.stdout)
+                    self.assertNotIn(b"\\udc", done.stdout)
+
     def test_git_s_paths_are_read_as_git_for_windows_prints_them_whatever_python_s_encoding(self):
         """GPT review of af27f30, R35-F2: with Git for Windows the gate read the paths git prints with
         os.fsdecode(), which follows Python's file system encoding: PYTHONLEGACYWINDOWSFSENCODING makes

@@ -128,6 +128,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -365,6 +366,20 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         return failed("git printed a path that is no UTF-8")
 
 
+def _named(value: str) -> str:
+    """repr() of a name the file system gave, or of a value naming one, with each byte Python decoded as a surrogate
+    left as it is, for _say() to write back where the console does. repr() escapes those surrogates, so under the
+    ASCII locale the refusals and the failure summary named the user's checkout (the one LOCAL_STATE_OPTION names,
+    which the hook passes) as `caf\\udcc3\\udca9`, where the `== name ==` lines wrote its bytes (break test of
+    4171b61, H2). Only where the file system's names are decoded with surrogateescape (POSIX) is such a surrogate a
+    byte; elsewhere repr() stands."""
+    shown = repr(value)
+    if sys.getfilesystemencodeerrors() != "surrogateescape":
+        return shown
+    # an escape repr() wrote follows an even number of backslashes, as repr() doubles each backslash of the name
+    return re.sub(r"(?<!\\)((?:\\\\)*)\\udc([89a-f][0-9a-f])", lambda m: m[1] + chr(0xDC00 + int(m[2], 16)), shown)
+
+
 def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     """The checkout named by LOCAL_STATE_OPTION, checked.
 
@@ -373,24 +388,24 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     redirected checks would pass on it."""
     root = Path(value)
     if not root.is_absolute() or not root.is_dir():
-        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not an absolute path to a directory")
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)} is not an absolute path to a directory")
     # Where git gives no answer, the refusal says so, in git's words, and does not say what it could not tell:
     # "is not the top of a git checkout" was given for a malformed global config (under the hook, a .gitconfig the
     # commit holds) and for a checkout git refuses as another user's (break test of a03f4bb, H3)
     why: list[str] = []
     top = _git_path(root, "--show-toplevel", why=why)
     if top is None:
-        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r}: git could not tell whether it is the top of a git "
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)}: git could not tell whether it is the top of a git "
                          f"checkout ({why[0]})")
     # One string too: git takes core.worktree, which may name another directory than `root`, such as its sibling
     # `Repo` where `root` is `repo`, one to Windows' Path (GPT review of 57a5f91, R37-F1)
     if str(top) != str(root.resolve()):
-        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not the top of a git checkout")
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)} is not the top of a git checkout")
     theirs = _git_path(root, "--git-common-dir", why=why)
     mine = _git_path(gate_checkout, "--git-common-dir", why=why)
     if theirs is None or mine is None:
-        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r}: git could not name the git directory of "
-                         + (f"{value!r}" if theirs is None else f"the gate's checkout ({gate_checkout})")
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)}: git could not name the git directory of "
+                         + (_named(value) if theirs is None else f"the gate's checkout ({gate_checkout})")
                          + f" ({why[0]})")
     # One git directory only where the resolved names are one string: on Windows Path's equality folds case, while
     # NTFS lets a directory be case sensitive, so `<x>/Repo.git` and `<x>/repo.git` of two repositories were one
@@ -399,7 +414,7 @@ def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
     # a resolution that fails, as resolve() does not require one), the checkout is refused, never taken for
     # another's (GPT review of 57a5f91, R37-F2). On POSIX the comparison is the one Path made.
     if str(theirs) != str(mine):
-        raise ValueError(f"{LOCAL_STATE_OPTION} {value!r} is not a checkout of the repository "
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)} is not a checkout of the repository "
                          f"the gate runs in ({gate_checkout})")
     return root
 
@@ -538,7 +553,8 @@ def main(argv=()) -> int:
             break  # fail-fast: report the first failure, don't cascade noise
 
     if failures:
-        _say(f"\nREGRESSION GATE: {len(failures)} failure(s): {failures}")
+        listed = ", ".join(f"({_named(name)}, {code})" for name, code in failures)     # as the list's repr()
+        _say(f"\nREGRESSION GATE: {len(failures)} failure(s): [{listed}]")
         return 1
     _say("\nREGRESSION GATE: all checks PASS")
     return 0
