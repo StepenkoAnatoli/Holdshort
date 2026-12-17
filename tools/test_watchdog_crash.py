@@ -4477,6 +4477,8 @@ if _row.endswith('its open answers EBADF'):  # a stand-in for a defect: neither 
     os.pidfd_open = _ebadf_open
 if _row == 'no pidfd_open':
     del os.pidfd_open
+    if hasattr(subprocess, '_CAN_USE_PIDFD_OPEN'):  # as subprocess (3.15) finds it at its import where there is none
+        subprocess._CAN_USE_PIDFD_OPEN = False
 _ppids = {'parent lost before the pin': [_parent], 'parent lost during the wait': [_parent, _parent]}.get(_row)
 if _ppids is not None:
     os.getppid = lambda: _ppids.pop(0) if _ppids else 1
