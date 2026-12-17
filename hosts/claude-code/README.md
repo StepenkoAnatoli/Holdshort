@@ -11,9 +11,9 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 
 | File | What it is |
 |---|---|
-| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-9` (the four fable profiles re-bound to `claude-fable-5-2` on calibration-4, -9 and -10, the hold lifted for medium and high, review blocked for all four, and a 5-2 price row, section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'; since `host-policy-8` calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)', with the owner's amendment A1, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
+| `host-policy.json` | The host's declared inputs: harness, authorization, accounting mode, prices, categories, profiles with qualification evidence, economics constants, opt-ins. Edited only by the lead. Current revision: `host-policy-10` (the `verification-contracts` block Gate 3 reads, section 'Verification contracts (host-policy-10)'; since `host-policy-9` the four fable profiles re-bound to `claude-fable-5-2` on calibration-4, -9 and -10, the hold lifted for medium and high, review blocked for all four, and a 5-2 price row, section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'; since `host-policy-8` calibration run 4's grade entries and the qualifications the rules allow on them, section 'Calibration run 4 (host-policy-8)', with the owner's amendment A1, section 'Amendment A1'; since `host-policy-7` `rate` reads a calibration task object's category and the gate task, section 'Calibration task categories'; calibration-first evidence since `host-policy-6`: every qualification backed by a typed evidence entry, section 'Calibration-first evidence'; difficulty tiers enforced since `host-policy-5`, section 'Difficulty tiers'). |
 | `route.mjs` | The adapter: CLI plus named exports. Node built-ins only. |
-| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. |
+| `route.test.mjs` | `node --test` suite, one test per Holdshort fixture it mirrors, plus the three golden hand-walked decisions. The base tests and the goldens run on `host-policy-1`, the usage-window and host-policy-2 tests on `host-policy-2`, the host-policy-3 tests on `host-policy-3`, the host-policy-4 tests on `host-policy-4`, the host-policy-5 tests on `host-policy-5`, the host-policy-6 tests on `host-policy-6`, the host-policy-7 tests on `host-policy-7`, the host-policy-8 tests on `host-policy-8`, the host-policy-9 tests on `host-policy-9` (the fixtures below), the live policy on its own tests. Since host-policy-6 the tests write the live policy's derivatives beside a copy of the committed store, because its typed references resolve against the policy file's directory. Since host-policy-10 a copy or derivative of revisions 1-9 is written under a `trace/policies/` folder: an unchanged copy keeps the archived text rule of Gate 3 as its frozen copy does, and a changed one, which is read structurally, carries a contract per verification name (`run '<name>'`, expect `pass`) that the tests' checks satisfy (section 'Verification contracts (host-policy-10)'). |
 | `trace/ledger.jsonl` | The Outcome Ledger: spec-v2 §10.5 records, append-only, never rewritten. |
 | `trace/decisions/<task>-<seq>.json` | One file per decision: the request, input and policy digests, the per-candidate gate walkthrough with reasons, the chosen profile, estimates vs accounting, the Brief. `hand-*.json` are the lead's hand-walked decisions from before the adapter existed. |
 | `trace/policies/host-policy-1.json` | The policy before revision 2, byte-identical to the one the hand-walked decisions and `sr-policy-2-1` were decided under. A test fixture, never edited: the goldens decide against it with `--policy`. It lives apart from `trace/decisions/`, whose `<task>-<seq>.json` names belong to decisions (a fixture there would block a task named `host-policy` at seq 1). `sr-policy-2-1`'s Brief names the fixture's first path, `trace/decisions/host-policy-1.json`; the decision file is a record and is not rewritten. |
@@ -24,6 +24,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 | `trace/policies/host-policy-6.json` | The policy before revision 7 (tiered, typed evidence, the renamed upstream block `holdshort`), byte-identical to the live policy when `sr-policy-7` started from it (sha256 `4dfbb063...`). A test fixture, never edited: the host-policy-6 assertions (its table, its typed support, its routing, the evidence section's routing consequence, ADR-0003's frozen copy) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-7.json` | The policy before revision 8 (revision 6 plus the three G4 lines), byte-identical to the live policy when the host-policy-8 ratification started from it (sha256 `9ed52225...`). A test fixture, never edited: the host-policy-7 assertions (its diff from revision 6, its routing, G3's grade-entry support) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-8.json` | The policy before revision 9 (revision 8 with amendment A1), byte-identical to the live policy when the host-policy-9 ratification started from it (sha256 `72c6714a...`). A test fixture, never edited: the host-policy-8 assertions (its diff from revision 7, A1, its grade entries, its routing, the fable hold, its table) and the runs-1-3 rate tests run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
+| `trace/policies/host-policy-9.json` | The policy before revision 10 (the Fable re-bind), byte-identical to the live policy when host-policy-10 started from it (sha256 `82f58ce6...`). A test fixture, never edited: the host-policy-9 assertions (its diff from revision 8, the 5-2 grade entries, its routing, the README section and table) run on it. It has no `verification-contracts`, so it keeps Gate 3's archived text rule. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/outcomes/<task>-<seq>.json` | The §10.3 Outcome objects that outcome records point at. Since host-policy-6 also the outcome store the policy's typed production references resolve against (section 'Calibration-first evidence'). |
 | `trace/calibration-<n>/` | A graded calibration run: `observations.json` (per profile: the pin, fix and review grades, since run 4 a gate grade and each task's category, and the tokens used), `results-table.md`, the lead's notes. Evidence for the qualification rules, read by `rate`, never written to the ledger. |
 | `trace/usage.jsonl` | The usage readings (the subscription's five-hour and seven-day windows) pasted by the lead with `route.mjs usage`. Append-only, never rewritten, separate from the ledger. |
@@ -77,11 +78,30 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    `branch-hint`).
 5. **Record the outcome** when the unit ends, from observed evidence, never from the agent's self-report:
    `node docs/orchestration/smartrouter/route.mjs outcome <outcome.json>`. This takes a §10.3 Outcome. Its
-   `original-brief-fingerprint` must be the decision's, `actual-spend` is `null` in this host, and `owner-profile`
-   is the profile id or its exact identity tuple. The adapter adds `actual-spend-basis: "estimate-only"` to the
+   `original-brief-fingerprint` must be the decision's: the Brief of the dispatch the Outcome answers, which is the
+   decision that dispatch was made under (a dispatch the lead recorded by hand, with no fingerprint, stands for its
+   decision's; a Brief of another decision of the task is refused, exit 3; GPT review of #193, round 48: R48-1). That
+   dispatch must be linked to its decision as a typed reference checks it (below): its `decision-seq` names an earlier
+   decision of the task (or, written before that field, it follows one), and a Brief it carries is that decision's;
+   otherwise the Outcome is refused, exit 3, naming what is wrong, so `outcome` stores no Outcome a reference cannot cite
+   (round 49: R49-5). An Outcome's own `ts`, which §10.3 does not define and this host never writes, must likewise be a
+   time the adapter reads on the day `outcome` writes its record (`--now`): a reference dates the Outcome by it, and
+   `rate` offers the day of its record; any other `ts` is refused, exit 2 (thirteenth break test of #193: H4).
+   `actual-spend` is `null` in this host, and `owner-profile`
+   is a policy profile id or a whole identity tuple (six fields, none holding a comma or a parenthesis or starting or
+   ending with white space) whose id is a policy profile's: anything else, a truncated tuple or `( cc-opus-high, ...)`
+   say, is refused (exit 2), and a policy profile whose fields would make such a tuple is refused at load. The task's next request reads its previous result's owner in the same two
+   forms, and a typed reference reads it the same way, so every Outcome `outcome` stores is one the next request reads.
+   The converse does not hold, by design: the request also reads the whole tuple of a profile the policy no longer has
+   (a previous result is history, recorded under an earlier policy), while `outcome` records a new Outcome only for a
+   current profile (exit 2, `is not a policy profile`). A ledger record names its profile by a whole identity tuple, or
+   `null` for a blocked decision; a record that names it in any other form is not read (exit 4), so no reader takes a
+   profile id from the text before a comma of a malformed one. It names its task by an id `taskId` admits
+   (`[A-Za-z0-9][A-Za-z0-9._-]*`, at most 128 characters) and its `brief-fingerprint` as 64 hex digits or `null`; a
+   hand-edited `__proto__`, `../t`, `t ` or a list holding a fingerprint is not read either (exit 4). The adapter adds `actual-spend-basis: "estimate-only"` to the
    stored copy when the Outcome has none or a `null` one (Holdshort Item 4). A supplied `"estimate-only"` is kept, and
    any other basis is refused (exit 2), because upstream `conform_spec.py` refuses it. Put the unit's total tokens in the additive
-   `evidence.actual-tokens` (an integer, or `null` when unknown). The outcome record carries it as `tokens`, and
+   `evidence.actual-tokens` (an integer from 0 to 2^53 - 1, the largest a double holds exactly, or `null` when unknown). The outcome record carries it as `tokens`, and
    `rate` uses it to check the usage coefficients.
 6. **Re-route on failure.** Decide again with `previousResult` set to that Outcome. One same-profile repair is
    allowed per task. After that, the same profile is refused at Gate 4 and the decision falls to another
@@ -96,33 +116,238 @@ profile; it also bounds who may review), `allowDirect` (default true), `hostOptI
 (the only way to reach `speculative`, and only with the host opt-in; it also raises the difficulty floor to T3), `requiredIsolation` (a lower bound on the
 §6 lattice) and `difficultyTier` (`"T1" | "T2" | "T3"`, section 'Difficulty tiers'). Every command takes `--trace <dir>` and `--policy <file>`. `dispatch`, `outcome`, `rate` and `usage`
 also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `--deviation <reason>`.
+Every time the adapter reads (`now`, `deadline`, `--now`, a reading's `resets-at`, a ledger record's `ts`, a window's
+`ratified-at`) is ISO-8601 at a UTC time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z, the times it can
+write back in the same four-digit form; an offset can move a four-digit year outside them
+(`9999-12-31T23:00:00-02:00` is 10000-01-01T01:00:00Z), and such a time is refused (exit 2, or exit 4 in a trace
+file), so a deadline capped from `now` is always one the ledger can hold. Its date is a calendar day:
+`2026-11-31T12:00:00Z` is refused, not read as 2026-12-01 as JavaScript's `Date.parse` reads it. It is read to the
+millisecond, so a digit past the millisecond must be 0 (`.100000` is read, `.0001` is refused): `Date.parse` drops those
+digits, which made two instants one, and `9999-12-31T23:59:59.9999Z` a time inside the range. A `resetsAt` in epoch
+seconds is the exception: it is read at the millisecond `usage` writes it with, the fraction of one dropped.
 
 Exit codes: 0 done; 2 invalid input, including a `now` earlier than the task's latest ledger event (the task clock
 is monotonic), a `difficultyTier` below the floor under an enforced policy, and a usage reading `usage` refuses; 3 refused; 4 ledger integrity (an unparseable or non-§10.5 line,
-a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`).
-The adapter refuses to append to a ledger it cannot read; it never skips a line. When writing a
+a seq gap, or a last line with no trailing newline; the same for an unparseable or unterminated `usage.jsonl`, or a line of it that is not a reading as `usage` writes one, a utilization outside [0, 1] included; a line of either, a decision
+file or a calibration run's `observations.json` that nests objects and arrays more than 128 deep (`MAX_TRACE_JSON_DEPTH`, which
+leaves room for an input 64 deep that `route.mjs` wrote into it; an Outcome a policy's typed reference names that is nested that
+deeply makes the policy invalid, exit 2, instead); either file
+standing and unreadable, such as a folder of that name or a link that leads nowhere, which is never read as no file, or one
+longer than the longest string this Node can make (`buffer.constants.MAX_STRING_LENGTH`), which cannot be read as text, or
+neither a file nor a folder, such as a FIFO or a socket, which is not read), a write or append that failed, and a trace lock that
+could not be taken, or released after a command that otherwise succeeded (below; a command that failed keeps its own
+exit code, and its message names the lock or folder left).
+The adapter refuses to append to a ledger it cannot read; it never skips a line. An append that fails (a full disk,
+a ledger it cannot write) is exit 4, and this run tries to leave `ledger.jsonl` or `usage.jsonl` as it was: the
+message says what it found when it read the file back and looked at its path, and what to check (below). The append opens the file once
+and keeps it open: what the file held, the append, its read-back and its undo all go through that descriptor, so an undo
+acts only on the file this run appended to. This run tries to cut a part-written line off only when the file still
+begins with all it held and everything after is that line's own beginning (so a line another run appended meanwhile is never cut; a line another
+process appends between that read-back and the cut is cut with it, as `node:fs` has no truncate-only-if-unchanged). A
+file is created, by an exclusive create, only when the run read none, and is then this run's new one, which this run
+tries to remove again even when nothing reached it, then looks at the path again: the message says what stood there,
+nothing, the file or another entry, failed removal or not (another process may remove the file first, failing this
+run's removal, so a removal that fails need not leave the file standing);
+one the run read is opened without creating one, so a link that leads nowhere fails the append rather than begin a file
+where it points. The descriptor must hold a regular file, the one the run read (a link put at
+the path to that same file still is; a store the command appends to stays open from its read until the command ends, so a
+file made at the path after it was removed cannot take its inode number, and one read for anything else is closed at
+once), and what it holds, read through the descriptor as far as one byte
+past what the run read, must be byte for byte what the run read before it built the line: a ledger or `usage.jsonl`
+another process changed, replaced (by another file, even one with the same bytes, or by a FIFO or a device), removed or
+created between that read and the append (a git checkout of the committed trace) is not appended to and is left as it
+is (exit 4, nothing recorded); a change between that comparison and the write is not seen. The ledger, `usage.jsonl`, the
+lock and every other file read while the lock is held (the policy, the decision files, a calibration run's
+observations, an Outcome a typed reference names) are read through a descriptor opened without blocking, and only when
+it holds a regular file, so a FIFO, a socket or a device put at the path, before the read or as it is made, is never
+read and never holds the lock; each is read as far as the size it had when it was opened, and an undo's read-back as far
+as one byte past the file with the whole line, so no read goes on while another process keeps writing to the file. The
+append's own open of the file it read, for writing, is made without blocking too: on Linux, such an open waits while
+another process holds a lease on the file (`fcntl` `F_SETLEASE`), up to the lease-break time (45 s by default), and the
+lock would be held meanwhile; it fails at once instead (`EAGAIN`, exit 4, nothing recorded). Every other file the
+adapter opens for writing is created exclusively, so it is no file that stood and holds no lease. A digest of a file
+read while the lock is held (`rate`'s `ledger-sha256` and `usage-sha256`, a decision's `policy-sha256`) is of the bytes
+that read took, never of a second read. A request, an Outcome or a usage reading named on the command line is read
+before the lock is taken, as given (a pipe, as from `<(...)`, is read whole).
+The file is then read back through the descriptor, and the append is taken as undone only when the file read back byte
+for byte as it held and its path then named it, or, for a file this run created, when nothing stood at the path when it
+was looked at; only then is the decision or Outcome file written with that line removed again, so that no file stands
+without its ledger line and the same command can run again (if the removal fails too, the message says what was found,
+and the lead removes the file only on finding it still this run's and no whole ledger line recording it). The message
+says what the read-back and the look showed when they were made, and asks for the ledger (or `usage.jsonl`) to be
+checked before the next run: another process may write the line back to the same file after them, and the run cannot
+tell. Only where nothing was written (what comes before the append failed, or the file was not what the run read) does
+the message say nothing is recorded. It is removed only while its path
+names the file this run wrote, held open until then: one another process removed meanwhile is said to be gone, and one
+it put at the path is left as it is, and the message says so; a file put at the path between that look and the removal
+is removed too (`node:fs` has no remove-only-if-it-is-this-one, as for the lock below). When the whole line was written
+and the file held it when it was read back after this run tried to cut it off (the cut may have failed, or worked
+and another process then wrote the line back before the read-back), the message says so, and that the decision or Outcome
+file, kept for that line, was at its path when it was looked at, and asks for both to be checked: another process may
+cut the line off after the read-back, and the run cannot tell. When the path did not name the file appended to when it
+was looked at (another process removed or replaced it meanwhile), what stood there is left as it is, and the message
+says what the look showed: for a file this run created, that the entry at its path was not that file (a link put there
+may lead to it); for one it read, that the path did not lead to it. An append that succeeds is checked once its line is
+written, before the file is closed: if the path did not lead to that file when it was looked at (a link to it still
+does), or that cannot be read, the command refuses (exit 4), and the message says so; the line was written to that file,
+which is left as it is. The check is made once; a change after it comes after the record, as any later change to the
+trace does. When the file, read back, held neither what it held before the append nor that with the whole line after
+it (the message says what the read-back showed, and that the undo is not confirmed, not that a cut failed: one that
+worked, followed by another process changing the file before the read-back, reads the same), when a file this run
+created was read back empty and its path named it after this run tried to remove it, or when the file could not be read
+back or closed, or was read back and its path could not then be looked at, the message says so. In
+each of these cases the decision or Outcome file is kept, and the lead removes it only if no whole ledger line records
+it. The file may end with part of the line, which the next run refuses, or with all of it, except a file this run
+created that was read back empty: it held no part of the line then, and the next run reads it as a file with no
+lines. Whatever the
+append left, the decision or Outcome file is looked at through the descriptor held from its write before the message
+speaks of it: one another process removed meanwhile is said to be gone, one it put at the path is left as it is and not
+named for removal, and one whose path cannot be looked at is left, to be checked before the next run. A file is
+written whole or not at all: a decision or Outcome file whose own write or close fails (a full disk, a file size limit)
+is removed again, exit 4, and `qualification-stats.json` is written beside itself and renamed over, so a failed write
+does not replace it (the message says the stats were not replaced by this run, not that they are as they were: another
+process may have changed them). Where the copy was not then found at its path as this run's (another entry there, the
+copy gone, or still with a directory entry elsewhere, or its path not looked at), it may stand at the stats' path, so
+the message asks for the stats to be checked too; a decision or Outcome file asks only for itself, where it may stand
+elsewhere. A file this run created is removed after such a failure only while its path names it, looked at
+while the file is still open: one another process put at the path is left as it is, one it removed is said to be gone,
+and one whose path cannot be looked at is left and named; one put at the path between that look and the removal is
+removed too. A removal that fails because nothing stood at the path (`ENOENT`, `ENOTDIR`) leaves a file put there since
+as another's, left as it is and not named for removal. A path found empty, by that removal or by a look, shows only that
+nothing stood there then: the file is said to be gone only when the descriptor held on it shows it has no name left in
+any folder. One that still has a name is said to still have a directory entry, without saying how it came to have it
+(its folder moved and put back, or a second link made and the first removed), is not removed, and is left to be checked
+before the next run. A file this run did remove from its path (after a failed write, a failed append, or a failed rename
+of the copy) is said to be removed again only when that descriptor then shows it has no name left: another process may
+have given it a second name meanwhile (the copy at the stats' path, say), which the removal leaves. Then it is said to
+still have a directory entry, or, if its link count cannot be read, that whether it still exists could not be checked,
+and it is left to be checked before the next run (for the copy, with the stats). A removal that fails for another reason
+(`EPERM`, say) shows only that the file may still stand: its path and its link count are looked at again, and it is named
+for removal only where its path named the file this run wrote and the count then read was 1. Each look is said as what
+it showed when it was made: another process may move the file, put another at its path or give it a second name between
+them, or after them, so the lead is told to remove the file only if its path still names the file this run wrote, with
+no other name, and otherwise to check it (and so, after an append whose result is uncertain, for a decision or Outcome
+file that is kept). Otherwise the message says what that look found (another entry at its path, the path empty
+and the file with no name left or with one elsewhere, a second name, or a look that could not be made), the file is left
+as it is, and the checks are asked for as above: for the copy, the stats as well. Wherever the entry at the path of a
+file this run wrote is found not to be that file (another file, or a link, which may lead to it), before a removal or
+after one that failed, the descriptor's link count says whether the file this run wrote still has a name: one it still
+has, or a count that cannot be read, is said, and the file is
+to be checked, as another process may have given it a second name first (a decision file in `decisions/`, without its
+ledger line). A path that named the file when looked at again, whose count then read is 0, is said to disagree with it,
+and is left to be checked. An entry at the path that is not the file this run wrote (a link put there may lead to it
+under a second name) is not taken for that file: after a whole ledger line read back after this run tried to cut it
+off, the line this run
+wrote is said to be without the file this run wrote only where that file has no name left. The same look decides a
+write that succeeded: a decision or
+Outcome file is recorded, and the copy renamed, only if its path names the file this run wrote when it is looked at. One
+another process removed or replaced after its write and before that look, or whose path cannot be looked at, is a failed
+write (exit 4, nothing recorded, the stats not replaced by this run), left as it is or said to be gone. An entry at its
+path that is not the file this run wrote is said not to have been that file when it was looked at, not to have replaced
+it: a link put there may still lead to it. The look is made once, before
+the ledger line is appended: a file removed or replaced after it is recorded all the same, as after any later change to
+the trace (a later dispatch refuses a decision file that is missing, and a later decide one that does not parse). The copy of `qualification-stats.json` is held open from its
+write, and renamed over the stats, or removed after a failed rename, only while its path names it: one another process
+put there is left as it is, and the message says the stats were not replaced by this run (not that they are as they
+were: another process may have renamed this run's copy over them) and asks for both to be checked. A rename that reports a failure may have taken effect all
+the same, even when the copy stands at its own path again (another process may have moved it back from the stats'
+path), so after every failed rename the stats are looked at through the copy's descriptor, and the message says what
+that look shows: the copy this run wrote, another entry, nothing, or a look that failed. An entry at the stats' path, or
+at the copy's, that is not the copy (a link put there may lead to it under a second name) is said not to be the copy
+when it was looked at, not taken for it. It does not say which process put
+it there, and the stats are never said to be as they were (exit 4 in each case). A copy that is not this run's at its own
+path, or cannot be looked at, is left as it is, the message says what both looks found, and both are left to be checked.
+A copy that still stands at its own path is removed, as before, and the stats are left to be checked. On either branch,
+when the entry at the stats' path was not found to be the copy this run wrote, the message says that whether the rename took effect is not known. A file put at the copy's path between that look and the
+rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
+is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
+do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
+be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. One exception: a
+`decisions` in the trace that is a file, not a folder, is an unexpected error (exit 1, its path redacted) for `decide`
+and `rate`, which list it before anything is written, unless the policy's typed references name that trace as their
+outcome store: the policy is checked against that store first, so it is invalid (exit 2), the store named with the
+error's code. The lock makes a missing trace folder
+one folder at a time, so it knows which it made (one another run made meanwhile is not its own); a folder another run
+removes meanwhile is looked for and made again, up to three looks. When the lock is not taken, or the command wrote
+nothing, it removes again only the folders it made, and only while empty. One that stands empty and
+cannot be removed is named, for the lead to remove if it is still empty (another run may have put its lock in it
+since); one that holds anything stays. One run
+at a time holds a trace: every command creates `route.lock` in the trace folder (exclusively) before it reads the trace
+and removes it after its last write, so two runs never read the same ledger and append the same seq. A run that meets
+the lock waits up to 10 s, then refuses (exit 4) and writes nothing. Its first try is made whatever the wait, so a wait of
+0 takes a free lock; it makes no later try once its wait is over, and a lock taken by a later try that ended after the
+wait was over is removed again, unwritten, before the run refuses. A writer whose trace folder is removed as it tries
+(another run's refusal removing the folder it made) makes the folder again, and its next try follows the same rule: with
+a wait of 0, it refuses and says to run the command again. A run killed while holding it leaves it, and every
+later run refuses, naming the lock's pid, command and start time (or `unreadable`, for a lock that stands and cannot
+be read, such as a link that leads nowhere, or is not read, such as a FIFO), until the lead removes it once no run is in
+progress.
+A run killed after creating a decision or Outcome file and before appending its line leaves that file too: the next run
+that records the same seq of that task refuses to overwrite it (exit 4), and the lead removes it (no ledger line names
+it). `rate` killed between writing its copy of `qualification-stats.json` and renaming it leaves
+`qualification-stats.json.<pid>.tmp` beside it: a later `rate` refuses it only when it runs under the same pid (exit 4),
+and otherwise the copy stays, unread, until the lead removes it.
+Never remove `route.lock` while a run may hold it: that lets two runs write the trace. The lock holds the run's pid,
+command, start time and an owner id, no credential-shaped line, and git ignores it (`.gitignore`), so `git clean -fd`,
+`git stash -u` and `git add -A` neither remove a lock a run holds nor commit a stale one. A run keeps its lock open from
+its create to its release, and removes it only while the path names the file it holds, whatever that file holds by then
+(its own lock truncated or rewritten in place is removed). A lock removed by hand and taken by another run is left, and
+so is anything else another process put at the path (a folder, a link, a FIFO, a socket, a file), but `node:fs` has no
+atomic compare-and-remove, and a lock retaken between that check and the removal is removed too. A removal that fails
+because nothing stood at the path is taken to leave the lock gone (its folder is the trace, and moving a trace while a
+run holds it is unsupported), and one another run took since is left, not named. A lock that could not
+be written or removed is named, for the lead to remove, and one whose path could not be looked at is named, to be
+removed only if no run is in progress. A removal that fails for another reason than an empty path is named from the look
+made before it, as the lock's descriptor is closed first: a lock removed and retaken between them is named too, which
+is the unsupported case above (unlike a file this run wrote, which is looked at again). Folders are known as this run's by path, for the same reason: one
+this run made, then another process removed and made again meanwhile, is taken for this run's and removed if empty. A
+`ledger.jsonl` or `usage.jsonl` this run created, and removes again after a failed append, is known by path the same way:
+it is removed only while the path names that file, and a file put at the path between that check and the removal is
+removed too. `status` and the usage summary take no lock on a trace that does not exist, read nothing in it and create
+nothing; if a writer creates the trace meanwhile, they read it once more under the lock, within the same wait, and if
+that pass too finds no trace and the path stands again after it, they refuse (exit 4) rather than read it a third time. A
+trace path that stands and leads to no folder (a link that leads nowhere, a link loop) is not a trace that does not exist:
+they refuse it (exit 4), as the writers do. Limits:
+the lock relies on the filesystem's exclusive create, which some network filesystems do not make atomic; `status` and
+the usage summary need write access to an existing trace (on a read-only one they refuse, exit 4, rather than read
+without the lock); on Windows a lock being removed while another process reads it can fail the next create with EPERM,
+which refuses (exit 4) rather than proceed; a policy's typed references read the outcome store
+beside the policy file
+without that store's lock when the command runs on another trace (`--trace`), so a run recording into that store at the
+same moment can make it unreadable for that instant, refused as an invalid policy (exit 2): run the command again; and a
+run waits with `Atomics.wait`, so a program that calls the exported functions in-process blocks for up to 10 s on a
+held lock (a `lockWaitMs` it passes must be a finite number of milliseconds, 0 or more, else exit 2; the wait is
+measured on a monotonic clock, so a step of the wall clock does not stretch it). When writing a
 ledger line by hand, end it with a newline: the adapter refuses an unterminated last line rather than append onto
-it, and the fix is to add the missing newline, which changes no record.
+it, and cannot tell a line written by hand from one an append failed to finish. The lead keeps a copy of the ledger
+and changes it only once it knows where the last line came from. A line written by hand gets the missing newline if it
+is a whole record, which changes no record, and is removed if it is part of one. A line an append failed to finish is
+removed, even one that reads as a whole record, since an append can fail with only its newline unwritten; it can be one
+only after a command's append to `ledger.jsonl` that wrote before it failed (a command whose message says nothing was
+appended or nothing is recorded, or says no more of `ledger.jsonl` than that it cannot append to it, wrote nothing; any
+other message leaves open whether it wrote: one that says `ledger.jsonl` was read back as it was before the append
+follows an append that wrote nothing and one whose part was cut off alike). A line whose origin is not known is left as
+it is, and the ledger stays refused.
 
 ## Enforced vs advisory in this host
 
 | Concern | Status | Where |
 |---|---|---|
-| Permissions, data classes, project stops | **enforced**: Gate 1 denies before anything else; a forbidden data class never reaches Gate 2. A request that declares no data class is invalid (exit 2): every dispatch transmits at least the objective and sources. `dispatch` re-walks Gate 1 with the project-stop state the lead passes as `--project-stop` (required), never with the snapshot taken at decide time | `decide`, `dispatch` |
-| Capability qualification and fingerprint freshness | **enforced**: declared `qualified-for`, `qualified-at`, `expires`, `headroom-tested`; equality with `expires` is expiry | `decide` |
+| Permissions, data classes, project stops | **enforced**: Gate 1 denies before anything else; a forbidden data class never reaches Gate 2. A request that declares no data class is invalid (exit 2): every dispatch transmits at least the objective and sources. A credential-shaped value anywhere in the request (the `tools/check_secrets.py` patterns, mirrored in `route.mjs` as `SECRET_PATTERNS` and drift-tested against it) denies every candidate at Gate 1 whatever data classes are declared: a brief never carries credentials. The scan finds never less than `check_secrets.py` finds, under any Python's Unicode version: the patterns are translated with Python's whitespace (JavaScript's, U+001C to U+001F and U+0085, and every code point this Node has unassigned), Python's two extra case partners of `i` under `(?i)` (U+0130, U+0131) and a word boundary wherever some Python's `\b` could be one; a construct the translation does not know is refused when `route.mjs` loads, and a test compares each piece with the python3 at hand over every code point. A key and its value are also read as the one line the decision file writes them on (`"password": "..."`), as `check_secrets.py` reads a line, and the unit as the Brief's branch hint it becomes (`build/<unit lower-cased>`). The reason names the pattern classes and the field paths, never the value (a path that is credential-shaped once its keys are joined is redacted); the decision file, stdout and the ledger keep a redacted copy of the request (`[redacted: <class>]`; two keys that redact alike are numbered, `#2`, so no entry is lost), and `inputs-sha256` is of that copy. A credential-shaped `taskId` or candidate id, a `taskId` that is credential-shaped once a sequence number follows it (it names `<id>-<seq>.json`) or a `difficultyTier` is exit 2 with the value redacted, since ids are printed and written as given; a policy, request or `--project-stop` that is not JSON is exit 2 without the text near the error, since a part of a credential matches no pattern and could not be redacted. `dispatch`, `status` and `outcome` refuse a credential-shaped task id, and `dispatch` a credential-shaped `--deviation` reason, which the ledger keeps as given. On the command line, any credential-shaped word (a file's path, an id, an option's name or value) is exit 2 before anything is read or written, since a word can be printed or written as given; every line `route.mjs` prints is redacted as `check_secrets.py` reads it (a path built from the working directory included), a file that cannot be read is named with its error code, not Node's message, which repeats the path, and an unexpected error is printed redacted with exit 1. An Outcome, a usage reading or a policy that holds a credential-shaped value is exit 2 and nothing is written: their fields are stored or printed as given (a policy's in a binding such as `harness: <id>@<version>`). A request, an Outcome, a usage reading, a policy or the project-stop state that nests objects and arrays more than 64 deep (`MAX_JSON_DEPTH`; the deepest JSON committed here nests 7 deep) is exit 2 the same way, named, before Gate 1 or any other step reads it, so the bound is the same for every shape and on every Node. Only a list with a hole, an index with no entry, is looked for before it (exit 2, named by its path): that check stops at a list's first missing index, where the depth walk and the credential scan read a list to its nominal length, holes included (GPT review of #193, round 53: R53-F2). And every file `route.mjs` writes (a decision file, `ledger.jsonl`, an Outcome's copy, `usage.jsonl`, `qualification-stats.json`) is checked line by line before anything of the operation is written, for a value no input check covers (a calibration run's `observations.json`) or a line joined from clean parts: one credential-shaped line is exit 2, nothing written; `route.lock` holds only a pid, a command, a time and an owner id, none credential-shaped. `dispatch` re-walks Gate 1 with the project-stop state the lead passes as `--project-stop` (required), never with the snapshot taken at decide time | `decide`, `dispatch` |
+| Capability qualification and fingerprint freshness | **enforced**: declared `qualified-for`, `qualified-at`, `expires`, `headroom-tested`; a profile qualifies from `qualified-at` (the start of that day, for a day) until `expires`: before `qualified-at` Gate 2 fails it (`qualified-at <date> not reached`), equality with `expires` is expiry, and a `qualified-at` not before `expires` is refused (exit 2); each date a calendar day (`YYYY-MM-DD`) or a time as above, or `null` (unqualified), else the policy is refused and Gate 2 fails the profile | `decide` |
 | Difficulty tier (host-policy-5) | **enforced** under `"difficulty-tiers": "enforced"`: a declared `difficultyTier` below the mechanical floor is exit 2; Gate 2 passes a profile only at the request's tier or above; the required reviewer is walked at `review@T1`; the tier is printed (`DifficultyTier`) and recorded on the decision, the Brief and the ledger decision record, so `dispatch`'s recheck binds it. Whether the declared tier is honest is **the lead's duty** (the rubric in 'Difficulty tiers') | `decide`, `dispatch`, lead |
-| Verification prerequisites | **enforced**: every category check must be named in `acceptanceChecks`; a required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
+| Verification prerequisites | **enforced** structurally (host-policy-10): the policy's `verification-contracts` gives each verification name a contract, and a name with no contract blocks Gate 3, as does a category with no verification. A command contract is one or more alternatives, each an argv prefix and the exact `expect`; a check satisfies it only when its `command` is one plain argv (no operator, redirection, expansion, unquoted pathname pattern, brace or tilde, comment or control character, as a POSIX shell would read it) that starts with an alternative's argv, the words after it are what may follow it (the alternative's `extra-args`: nothing, operands only, one or more operands, or anything; an option is never an operand), and its `expect` is that alternative's, character for character. Text that names the verification satisfies nothing (`echo unittest` does not satisfy `unittest`). A review contract is satisfied by the required reviewer. Only a frozen copy of revisions 1-9 (a policy under `trace/policies/` with no contracts, with the content it was frozen with: a relabelled or edited copy is structural) keeps the archived text rule, a case-insensitive match of the name in a check's command or expect, so its goldens stand. A required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
 | Call slots (6 per task) | **enforced**: `used + 1 <= limit` in `decide` and again in `dispatch` | `decide`, `dispatch` |
 | Same-profile repairs (1 per task) | **enforced**: counted from the ledger by identity (harness, provider, model, effort, config); renaming a profile in the policy does not reset them | `decide`, `dispatch` |
 | Reconcile first | **enforced**: `dispatch` refuses while an earlier dispatch of the task has no later outcome naming its dispatch seq, whatever profile either names, so two workers never own one task and no provider switch follows effects of unknown acceptance (SKILL.md 'Hard prohibitions', spec-v2 §7, §12). The other members of the same speculative decision are the only exception | `dispatch` |
-| Deadline | **enforced**: `now` strictly before; capped at 12 h from the task's first ledger event | `decide`, `dispatch` |
+| Deadline | **enforced**: `now` strictly before; capped at 12 h from the task's first ledger event (the policy's `deadline-per-task-hours`, counted exactly in milliseconds from the value as written and rounded down, so the cap is never later than the policy allows), the millisecond written being the one compared | `decide`, `dispatch` |
 | Pre-dispatch recheck | **enforced**: `dispatch` re-runs Gates 1-5 on the stored request with the current policy, `now` and project-stop state; the decided profile must still be eligible and still the route's choice, and the recomputed Brief must have the decided brief fingerprint, so the worker is never handed an allowance (calls, attempts, deadline, cash) that no longer matches the task (gates.md 'Qualification, freshness and pre-dispatch binding' items 3-4). A host deviation is bound the same way: it is handed the decided Brief, so its record carries that fingerprint, the same comparison refuses it when the Brief changed, and its same-profile repair status must match the decided profile's, since the Brief's `attempts` assume it (re-review finding R3-1). A decision record with no decision file behind it is unknown evidence and is refused | `dispatch` |
 | Lead-direct profile | **enforced**: the lead profile is walked only as `direct`, eligible up to `direct-max-tokens` (Gate 5); `dispatch` refuses it as a delegated worker, `--deviation` or not | `decide`, `dispatch` |
 | Isolation | **enforced as a lower bound**: `worktree+branch` for delegated work; a stronger requirement than the host's capability is denied at Gate 1 | `decide` |
-| Cash | **advisory**: the conservative bound (tokens x output rate) is computed, recorded and printed, never a cap. The Uncertainty line always says `cash: estimate only, no host accounting (subscription); not a strict cap` | `decide` |
+| Cash | **advisory**: the conservative bound (tokens x output rate) is computed, recorded and printed, never a cap. The Uncertainty line always says `cash: estimate only, no host accounting (subscription); not a strict cap`. The Brief's `allowance.cash` and a speculative set's `shared-budget.cash` (also that decision's `all-in-bound-usd`) are the computed bound rounded **up** to four decimals, never to the nearest, so a positive bound is never handed on as less: one token at $20 per million is $0.00002 and a Brief of $0.0001, not $0 (GPT review of #193, round 47: R47-6). The bound they are rounded from is exact, the sum of its parts, each a count of tokens at a price as written, so a bound of four decimals is handed on as itself: the double sum of $0.64 and $1.00, 1.6400000000000001, was handed on as $1.6401 beside an `all-in-bound-usd` of 1.64 (thirteenth break test of #193: F11). A candidate's bounds and a direct or delegate decision's `all-in-bound-usd` are shown to the nearest $0.0001, and the Reservations line to the cent | `decide` |
 | Cash markers (Holdshort Item 4) | **written**: Item 4 is accepted upstream (2026-10-18): a `null` cash counter or spend is conformant only beside its `estimate-only` marker. While `host-policy.json`'s `accounting.mode` is `"estimate-only"`, every record the adapter appends carries `counters["cash-basis"]: "estimate-only"` beside its `null` `cash-spent` and `cash-cap`. An Outcome whose `evidence.actual-spend` is `null` and that names no basis (absent or `null`) is stored (`trace/outcomes/<task>-<seq>.json`) with `evidence["actual-spend-basis"]: "estimate-only"`. A supplied `"estimate-only"` is kept, any other basis is refused (exit 2, the only value upstream accepts), a `null` basis is never stored, and a non-null spend gets no marker. The outcome record carries the stored basis as `actual-spend-basis`, beside `tokens`. Decision files and `status` keep the six §10.5 counters. The ledger is append-only, so lines written before the markers stay unmarked, and `conform_spec.py --record` keeps refusing them | `decide`, `dispatch`, `outcome` |
 | Usage windows | **enforced when configured**: fresh reading required; projection against stop-at - lead-reserve in decide and dispatch. Gate 4 fails a candidate with no reading at or before `now`, a reading older than `reading-max-age-minutes`, a window reset since the reading, or a projection over any window's limit, counting the `usage-tokens` of every dispatch the reading does not hold (recorded after it, or in flight from before it). `dispatch` re-checks at its `--now` against the decision's `usage-tokens` and those dispatches (section 'Usage windows') | `decide`, `dispatch` |
-| Unknown price | **enforced, by host choice**: a profile whose model has no price fails Gate 4 (`unknown price for <model>: the bound cannot be computed (no silent zero)`), though cash is not a cap here (friction item 15) | `decide` |
+| Unknown price | **enforced, by host choice**: a profile whose model has no price fails Gate 4 (`unknown price for <model>: the bound cannot be computed (no silent zero)`), though cash is not a cap here (friction item 15). So does a bound whose work, review or overhead part is a positive count of tokens at a positive price that a double underflows to $0 (one token at `5e-324` per million): `the <part> bound for <model> underflows to $0 (<n> tokens at $<rate> per million output tokens, the price of <whose>: a positive cost): it cannot be bounded (no silent zero)` (GPT review of #193, round 48: R48-6; before, its Brief carried `allowance.cash` 0). A price of 0 is a bound of $0, as written | `decide` |
 | Speculative and nested delegation | **off**: speculative needs the opt-in plus `uncertainty: "high"`; a nested opt-in is refused with a note, because this host cannot produce or enforce a NestedBrief (§14) | `decide` |
 | Speculative shared budget | **enforced** when opted in: the decision record stores the set's `shared-budget.calls` as `speculative-calls`; `dispatch` refuses once the decision has that many dispatches, and refuses any profile outside the set, `--deviation` or not (spec-v2 §8.4) | `decide`, `dispatch` |
 | Counters across task-id renames | **the lead's duty**: the adapter keys every counter by `taskId`, so a renamed task would start from zero. Never rename a task to get slots back (spec-v2 §11.9) | lead |
@@ -205,8 +430,17 @@ ledger frozen at that commit.
 
 **The learning loop and `rate`** (D7, D8). Under an enforced policy the outcome streams are per (profile, category,
 tier): `qualification-stats.json` keys read `fix@T1`, the demotion proposal `demote <profile> from <category>@T<k>:
-...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`. An outcome counts at the tier of the
-decision its dispatch was made under; a decision without a tier (every one before host-policy-5) counts at `T1`. A
+...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`. An outcome counts in the category and at
+the tier of the decision its dispatch was made under, under any policy; a decision without a tier (every one before
+host-policy-5) counts at `T1`. The category was the task's latest decision's until the thirteenth break test of #193
+(F7): a fix decided at T2, dispatched and accepted, then the same task decided as a review, counted `review@T2`, a
+pair no decision had, and a reference to it loaded as a review and was refused as the fix it was. Both are read from
+that decision's file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written
+before `decision-seq`, the task's file when that decision is the task's one decision, hand-walked. An outcome no such
+file tells (its decision's file gone, a hand-walked decision beside others, an outcome with no dispatch) counts under
+`unknown`, as one whose task has no decision file does, and enters no proposal (thirteenth break test of #193: F9;
+before, the task's latest decision file stood in, so such an outcome counted at a later decision's tier while its
+reference was refused). A
 calibration observation's task object (`pin`, `fix`, `review`) may carry `"tier": "T2" | "T3"` (run 4 will); its
 `CALIBRATION` line then reads `<category>@T<k>` and counts apart. Runs 1-3 carry none and print as before. The split
 applies under any policy, tiered or not: an observation's tier is a fact of the cell, not of the policy, so under an
@@ -404,13 +638,62 @@ and then **resolved**: the file must lie inside the policy file's directory (F1)
 that task, be `accepted`, be owned by the referencing profile, be the **latest outcome record of its dispatch** (one
 outcome per dispatch, spec-v2 §10.5 and decision-trace.md §4, the rule `rate` counts by: a later outcome record for
 the same dispatch supersedes it whatever its value, and the reference is refused as `<path> is superseded by outcome
-record <task> seq <n> (<value>) for the same dispatch (seq <d>)`; F2), have been recorded on that day (the Outcome's own `ts`, else its outcome record `<task> seq
-<seq>` in the store's `ledger.jsonl`; this host's Outcomes carry no `ts`), and the task must have been decided in that
-category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The tier on a reference is
+record <task> seq <n> (<value>) for the same dispatch (seq <d>)`; F2), be **backed by its outcome record** `<task> seq
+<seq>` in the store's `ledger.jsonl` (that record must exist, answer a dispatch of the referencing profile recorded
+before it, as `outcome` records one, and agree with the file on its result, its owner and its
+`original-brief-fingerprint`: a record answering a later dispatch is refused as `<path>'s outcome record <task> seq
+<seq> answers dispatch seq <d>, recorded after it`, GPT review of #193, round 49: R49-2; an Outcome file written into `outcomes/`
+with no record behind it, or edited after `outcome` wrote it, is refused; GPT review of #193, round 47: R47-3; and
+that Brief must be the one its dispatch was handed, so a record and file that agree on another decision's Brief are
+refused as `<path>'s outcome record <task> seq <seq> names another Brief than dispatch seq <d>, the dispatch it
+answers`; round 48: R48-1), have
+been recorded on that day (the Outcome's own `ts`, which must then be a time the adapter reads, else its outcome
+record's; this host's Outcomes carry no `ts`, and `outcome` refuses one that is not a time on its record's day), and the decision its dispatch was made
+under must be in that category (its decision file under the store's `decisions/`, as `categoryMap()` reads it; the
+task's latest decision until the thirteenth break test of #193: F7, refused as `<task> was decided as <category>, not
+<category>, at decision seq <n>, which its dispatch seq <d> was made under`). The decision behind the
+reference is the one its dispatch names (`decision-seq`, written on every dispatch since that field): it must be an
+earlier decision record of that task in the ledger, the Brief the dispatch carries must be that decision's, and its
+decision file must be in `decisions/` at that ledger seq with the same Brief; two decision files at one ledger seq that
+differ in their Brief are refused like two that differ in category or tier, and the category checked above and the tier
+checked below are that decision's (GPT review of #193, round 48: R48-2; before, a `decision-seq` naming no decision
+fell back to the task's latest decision). A dispatch written before `decision-seq` stands for the task's latest
+decision before it (there must be one), and its category and tier are that decision's file's, at its ledger seq; a
+hand-walked decision has no such file (its file
+names no ledger seq), and its file stands for it only when it is the task's one decision in the ledger and no file of
+the task names a ledger seq, as for the committed `sr-host-build`, `sr-host-review` and `gsi-u5-rereview4`; otherwise
+the reference is refused, since the task's other files do not tell that decision's tier (GPT review of #193, round 49:
+R49-3; before, the task's latest decision file stood for every such dispatch, so an outcome of a first decision at T2
+was cited, and counted, at a later decision's T3). The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and
-the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`, `usage`; E7).
+the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`, `usage`; E7). `computeDecision`,
+exported, checks each value it is given as the reader of that value checks it: the policy object as `loadPolicy` does, a
+typed reference by its form only (it is resolved against the policy file's directory, which only `loadPolicy` knows);
+each reading as `usage.jsonl`'s reader reads a line, nested at most 128 deep (`MAX_TRACE_JSON_DEPTH`), then a usage
+reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON_DEPTH`). A policy changed after
+loading, or never loaded, and a reading or a request its reader would refuse are refused (exit 2) with the reader's
+reason: not met as a TypeError where a value is used (thirteenth break test of #193: F12), nor decided where the reader
+refuses it (GPT review of #193, round 53: R53-F1: a reading 129 deep and a request 65 deep were decided, and a request
+100000 deep threw a RangeError). The dispatch recheck reads the request a decision file stored, the project-stop state
+added to it, to 127 deep, the bound that file's read already holds it to. The values it checks are JSON-shaped, what
+`JSON.parse` returns: objects, lists, strings, numbers, booleans and null. Two things no JSON text holds are refused
+anyway: a value that holds itself, as nesting without end, and a list with a hole, an index with no entry (`new
+Array(1)`, `[, x]`), which is refused before any other check walks the value (exit 2), named by its path, in the policy,
+the request and the readings, and in what `decide`, `usage`, `outcome` and `dispatch` are given: the checks passed a
+hole over, and their uses read it as undefined, or, in a verification contract's argv, as any word (GPT review of #193,
+round 52: R52-F1); and the depth walk and the policy's credential scan, which ran before that check, read a list to its
+nominal length, holes included, so an unused `new Array(2 ** 32 - 1)` in a policy took more than a minute to be refused
+(round 53: R53-F2). The depth walk now also stops at a list's first hole. Anything else no JSON text gives (an accessor,
+a symbol or non-enumerable key, a Proxy, a Map or a Set, a function, a BigInt, `undefined`) is outside that contract: no
+check looks for it, and it is read as JavaScript reads it. An object a value holds in more than one place, which no JSON
+text gives either, is walked by the depth check once for each depth it is met at, not once for each path to it; the
+credential scans of the request (Gate 1) and of the policy walk it once for each path. The ledger records and the
+category map it is given are not checked. In a policy file or object alike, a category or a profile that is not an
+object (`null`, a number, a string, a boolean, a list) is refused by its name or its index, exit 2: a `null` one was
+read for its fields, and every command that loads the policy stopped on a TypeError, exit 1 (found in the audit for
+round 52: R52-A1).
 
 **Supported entries** (E2). Under a policy that carries the top-level key `"evidence": "typed"` (the adopting switch,
 in the shape of revision 5's `"difficulty-tiers"`; any other value is exit 2; absent, the old behaviour, so the
@@ -979,13 +1262,115 @@ are eligible. A `fix` declared `T1` (193000 tokens) still goes to `cc-haiku-high
   5-1 line left typed; medium's and high's `qualified-for` failing validation without their 5-2 calibration lines; the
   routing sweep above; max still held, red first; the table below; and `rate` on the committed trace.
 
+## Verification contracts (host-policy-10)
+
+Gate 3 (gates.md: required checks available before start) used to count a verification name as satisfied when the
+name appeared anywhere in a check's command or expect, so `{"command": "echo unittest", "expect": "done"}` satisfied
+`unittest`. From host-policy-10 the policy says what each name is, and `decide` checks the structure, not the words.
+
+**The contract.** `verification-contracts` follows `categories` and maps each verification name to one contract. Every
+key is named, so a misspelt one is refused (exit 2), and a contract for a name no category lists is refused too.
+
+```json
+"typecheck": {"kind": "command", "any-of": [
+  {"argv": ["npm", "run", "typecheck"], "expect": "exit 0", "extra-args": "none"},
+  {"argv": ["node", "--check"], "expect": "exit 0", "extra-args": "one-or-more-operands"}]},
+"refute-first review": {"kind": "review"}
+```
+
+- A **command contract** is satisfied by an acceptance check whose `command` is one plain argv that starts with an
+  alternative's `argv`, whose words after that argv are what the alternative's `"extra-args"` admits, and whose
+  `expect` is that alternative's, character for character. Plain means what a POSIX shell would run as one command
+  with the words as written: words split on spaces and tabs, quotes and backslashes removed as the shell removes them,
+  and no unquoted `; & | < > ( )`, no unquoted `* ? [ ] { } ~` (a pathname pattern, a brace or a tilde, which the shell
+  expands before the program sees its argv), no `$` or backtick outside single quotes, no comment, line break or other
+  control character, no unterminated quote. So `node --test a.test.mjs` with `"expect": "exit 0"` satisfies
+  `the new tests green`; `node --test || true`, `echo node --test`, `NODE_OPTIONS=x node --test`, `node --test *.mjs`
+  and `node --test a.test.mjs` with another expect do not.
+- **`"extra-args"`**, required in every alternative, says what may follow the argv: `"none"` (nothing: the argv is the
+  whole command), `"operands"` (words that are not options: none starts with `-`, none is empty and none holds
+  `* ? [ ] { }`, even quoted, nor an extglob's `@(`, `+(` or `!(`, since `node --test` expands such a word itself from
+  Node 22 on and one that matches no file runs no test and exits 0; a `(` alone is no pattern. So a file whose name holds
+  one of them, such as `sample@(v1).mjs`, cannot be named in such a check, which then satisfies nothing: rename the file),
+  `"one-or-more-operands"` (the same, and at least one) or `"any"`. An option that skips
+  or narrows the run satisfies nothing where the contract admits operands only: `npm run typecheck --if-present` (exit 0
+  when the script is missing), `node --test --test-name-pattern='^NEVER_MATCH$'`, `npx vitest run -t never`,
+  `--passWithNoTests`. A file checker or a new test needs its file: `node --check` alone exits 0 having checked nothing,
+  and `node --test` alone in a folder with no test file exits 0.
+- **`"not-operands"`**, optional with `"operands"` or `"one-or-more-operands"`, lists words that are no operand for that
+  alternative, in any letter case: `python3 -m unittest discover` is the runner alone, so the unittest alternatives list
+  `discover`.
+- A **review contract** is satisfied by the required independent reviewer (drawn from the candidates, never the lead),
+  never by a check.
+- A name with **no contract** blocks Gate 3: `<name> (no verification contract in the policy)`. A category with no
+  verification blocks too.
+
+**The contracts of host-policy-10** (a draft for the owner's ratification, from the commands the ledger's decisions
+record: they name their test files; the test runners are `npx vitest run`, `node --test` and `python3 -m unittest`):
+
+| Name | Alternatives (argv prefix) | After the argv | Expect |
+|---|---|---|---|
+| `typecheck` | `npm run typecheck` | nothing | `exit 0` |
+| | `node --check`, `python3 -m py_compile` | one or more operands | `exit 0` |
+| `lint` | `npm run lint`, `python3 tools/check_secrets.py` | nothing | `exit 0` |
+| | `npx eslint` | one or more operands | `exit 0` |
+| `unit tests red-first` | the three test runners | one or more operands | `red before the change, exit 0 after` |
+| `the new tests green, guard-removal proofs` | the three test runners | one or more operands | `exit 0; each guard removal turns a new test red` |
+| `full-suite comparison vs baseline` | `python3 tools/run_regression.py` | nothing | `REGRESSION GATE: all checks PASS` |
+| | the three test runners | nothing | `no test that passed on the baseline fails` |
+| `red-first pin per finding` | the three test runners | one or more operands | `each new test red before its fix, exit 0 after` |
+| `the new tests green` | the three test runners | one or more operands | `exit 0` |
+| `guard-removal proof` | the three test runners | one or more operands | `each guard removal turns a new test red` |
+| `refute-first review`, `fresh re-review` | review contract | | the required reviewer |
+
+Each `python3 -m unittest` alternative that takes one or more operands lists `"not-operands": ["discover"]`.
+
+No contract: `findings carry reproductions; proofs re-run`, `preflight PASS`, `handoff 0`, `refute-first verifier`,
+`lead reads the diff` and `the lead reads the diff`. They are not commands (a reading, a preflight, a handoff count, a
+verifier), so `review`, `research-collect`, `docs-mechanical` and `pin-tests` block at Gate 3 under the live policy
+until the owner defines them.
+
+**Frozen copies keep the old rule.** A policy loaded from `trace/policies/` (the fixture-root rule, E1) whose revision
+is `host-policy-1` to `host-policy-9`, that has no `verification-contracts`, and whose content is the content that
+revision was frozen with keeps the archived text rule, a case-insensitive match of the name in a check's command or
+expect, so the hand-walked goldens and every archived revision's tests stand unchanged. The content is the identity, not
+the folder or the label: the sha256 of the policy's canonical JSON must be its frozen copy's, or that copy's with the
+`usage-windows` block removed (the feature-off form the tests read); `route.mjs` holds the 18 digests as
+`ARCHIVED_CONTENT_SHA256` and a test pins them to `trace/policies/host-policy-<n>.json`. So a relabelled or edited copy
+is read structurally, wherever it is placed, as is every other policy: the live policy, a copy outside
+`trace/policies/`, any revision from 10, and any policy with contracts. The content is checked at each decision, so a
+loaded copy that a caller edits in memory is read structurally too. The folder is matched as spelled, `trace/policies`
+in lower case: on a case-insensitive filesystem another spelling opens the same file but is no frozen copy, so Gate 3
+reads it structurally (with no contracts every name blocks) or its references do not resolve. The tests' changed copies
+of revisions 1-9 carry a contract per name (`run '<name>'` with expect `pass`) so their checks still satisfy Gate 3.
+
+**The routing consequence.** A sweep of revision 9 (frozen copy) against revision 10 (every category, every tier and
+undeclared, every breakpoint; the default candidates and each profile alone) gives each request the revision-9 prose
+checks plus one check per command contract. `build-core`, `build-ui`, `build-tests` and `fix` decide exactly as under
+revision 9, candidate by candidate; `review`, `research-collect`, `docs-mechanical` and `pin-tests` are blocked, every
+candidate that passed Gates 1-2 failing Gate 3 on its uncontracted names; the prose checks alone block every category.
+The stored build request (`trace/decisions/hand-sr-host-build.json`) as written is blocked: its checks name the
+verification in prose, and expects such as `exit 0 (lint)` are not the contract's `exit 0`.
+
+### How host-policy-10 was applied
+
+- **J1.** Revision 9 is frozen as `trace/policies/host-policy-9.json`, the live policy's bytes when this revision
+  started (sha256 `82f58ce6...`). The revision-9 tests run on the fixture.
+- **J2.** The live policy is revision 9 plus `"policy-revision": "host-policy-10"` and the `verification-contracts`
+  block after `categories`. Nothing else changes: profiles, prices, categories and economics are revision 9's.
+- **J3.** `trace/qualification-stats.json` is regenerated by `rate`; only its `policy-revision` changes.
+- **J4.** The next Fable ratification, planned as host-policy-10, becomes host-policy-11 (docs/HANDOFF.md). The frozen
+  PLAN and LAUNCH packets keep the number they were written with.
+- **J5.** The tests pin these: the fixture's digest, the diff from revision 9 key by key, the contracts as drafted,
+  the sweep above, what satisfies a contract and what does not, and the frozen-copy rule (red first on the old code).
+
 ## Qualification table
 
 Status of every row: **host-declared, reviewer: lead, expires 2027-01-15**. None of this is an independent review.
 Qualification is declared by the host, never inferred from price or label (gates.md, 'Qualification, freshness and
 pre-dispatch binding').
 
-Each profile's `reviewer` and `qualified-at` under host-policy-9, the live policy (tested against it):
+Each profile's `reviewer` and `qualified-at` under host-policy-9, whose profiles the live policy (host-policy-10) keeps (tested against it):
 
 | reviewer | profiles (`qualified-at`) |
 |---|---|
@@ -1283,7 +1668,8 @@ decisions, which bind where the proposal leaves a choice:
   streams by (profile, category, tier); the proposals and the stats keys carry `@T<k>`; untiered output unchanged.
   One step past the per-task wording, by the builder's choice: an outcome counts at the tier of the decision its
   dispatch was made under, so a failed T1 dispatch followed by a raised-tier decision of the same task stays a T1
-  failure (policy finding 3 below).
+  failure (policy finding 3 below). The category followed in the thirteenth break test of #193 (F7): an outcome
+  counts in the category of that decision, not the task's latest.
 - **D8.** `rate`: the CALIBRATION lines of runs 1-3 keep their format; a task carrying `tier` T2 or T3 counts and
   prints apart as `<category>@T<k>`. The split applies under any policy, untiered included (D8 is unconditional; D1's
   "exactly as before" holds for every committed observation, none of which carries a tier).
@@ -1299,7 +1685,8 @@ evidence') under the lead's decisions, which bind where the proposal leaves a ch
   `outcome: <task-id> <category>[@T<k>] accepted <ISO date> (<path>)`, the path relative to the policy file's directory,
   never to `--trace` (the proposal names the `--trace` store; E1 overrides it). Checked for form from the policy alone,
   then resolved: exists, an Outcome of that task, `accepted`, recorded that day (the Outcome's `ts`, else its outcome
-  record), decided in that category (`categoryMap()`), the tier equal to a tiered decision's, or any tier with
+  record), decided in that category (`categoryMap()`; the decision its dispatch was made under since F7 of the
+  thirteenth break test of #193), the tier equal to a tiered decision's, or any tier with
   `would be T<k> by the table` against a pre-tier decision. One check beyond E1's list, by the builder's choice: the
   Outcome's `owner-profile` must be the referencing profile (policy finding 4). One from fix round 1 (F2): the
   outcome record must be the latest of its dispatch, as `rate` counts it. Unresolvable: exit 2 naming the entry.
@@ -1324,9 +1711,9 @@ evidence') under the lead's decisions, which bind where the proposal leaves a ch
   store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)` and the proposal
   carries no `references`.
 
-### The table (host-policy-9, the live policy)
+### The table (host-policy-9, the live policy's profiles)
 
-Revision 9's profiles, in policy order (section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'). Only the four
+Revision 9's profiles, in policy order; host-policy-10 keeps them unchanged (section 'Fable re-bind on claude-fable-5-2 (host-policy-9)'). Only the four
 fable rows change from the host-policy-8 table below; the calibration-1..3 grades of the fable profiles ran
 `claude-fable-5-1` and are history. A `-` is a cell the profile did not run.
 
@@ -1544,10 +1931,14 @@ writes the policy.
   `PROPOSAL qualify <id> for <category>[@T<k>]: 3 accepted while unqualified (host deviations: ...); not applied — the lead ratifies by editing host-policy.json; typed evidence to paste: "outcome: <task> <category>[@T<k>] accepted <YYYY-MM-DD> (<path>)", ...`.
   With `--trace` outside the policy file's directory there is nothing to paste: the line ends with
   `; no typed evidence to paste: the outcome store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)`.
+  For a policy under `trace/policies/` that directory is the one holding `trace/`, where E1 resolves its references
+  (since host-policy-10; before, `rate` used the file's own folder and could offer lines E1 resolves elsewhere).
 - It proposes a **`headroom-tested` raise** when an accepted outcome (the latest per dispatch) completed more tokens
   than its profile's current value:
   `PROPOSAL profiles.<id>.headroom-tested: <current> -> <tokens rounded up to the next thousand> (accepted outcome <task> completed <tokens> tokens); not applied — the lead ratifies by editing host-policy.json`.
-  One proposal per profile, from its largest accepted run; unknown tokens propose nothing. It never moves a route:
+  One proposal per profile, from its largest accepted run; unknown tokens propose nothing. The rounded value is at most
+  2^53 - 1, the largest count a double holds exactly: a run of 2^53 - 1 tokens proposes 9007199254740991, not
+  9007199254741000, which `decide` would read as no tested headroom once ratified. It never moves a route:
   `decide` routes by `headroom-tested` as it stands. (The first sr-policy-3 decision was blocked on a stale
   headroom that nothing proposed: `cc-opus-high` had completed 770527 tokens at 514000.) The proposals are written
   under `headroom-proposals` in `qualification-stats.json`.
@@ -1599,12 +1990,26 @@ This appends `{ ts, windows: { <w>: { utilization, resets-at } }, source: "rate_
 from `ts`, so an event pasted 83 minutes after it happened is stale at once, as it should be. When `--now` is
 omitted, `ts` is the clock, and `usage` says so on stderr:
 `route.mjs: note: no --now, so the reading's ts is the clock (<ts>); pass --now <the rate_limit_event's own timestamp>, because staleness is measured from ts`. Only the windows the policy names are
-recorded. Exit 2, with nothing appended, when:
+recorded. A window's time is read from `resetsAt` when that is a number above 0 (epoch seconds, written as ISO-8601
+in UTC), else from `resets-at` (ISO-8601, written as given), and the checks below and their messages name the time in
+the form it was read from: a `resets-at` as given (thirteenth break test of #193: H12; one with an offset was named in
+UTC), and epoch seconds not after `ts` as the millisecond they are checked at. A `resetsAt` of 0 or less is not a time: the window falls back to `resets-at`, which is
+then the time checked, named and written (before, it was written as `isoOf` made it, so `9999-12-31T23:59:59-01:00`
+was recorded as `+010000-01-01T00:59:59Z`, which every later read refused, and a `resets-at` too far out was named
+as `0 (epoch seconds)`). Exit 2, with nothing appended, when:
 
 - a policy window is missing from the reading;
 - a utilization is not a number in [0, 1];
+- a `resetsAt` is a number past a double's range (JSON reads `1e309` as `Infinity`): it is not passed over for
+  `resets-at` (thirteenth break test of #193: H13; before, a `resets-at` beside it was recorded instead);
 - a `resets-at` is not strictly after `ts`, or is more than one window length (`length-seconds`) after it. A rolling
   window cannot reset later than that, and the check catches epoch milliseconds pasted as seconds;
+- a `resetsAt` in epoch seconds is after 9999-12-31T23:59:59.999Z, the last time `usage.jsonl` can hold (it is written
+  as ISO-8601 with a four-digit year, the form every later read expects). It is checked at the millisecond it is
+  written with, the fraction of one dropped, so `1792263600.0005` against a `ts` of 2026-10-17T19:00:00Z is not
+  strictly after it. The milliseconds are counted exactly from the number as written, not from its product with 1000
+  as a double, so `1.001` is 1970-01-01T00:00:01.001Z (GPT review of #193, round 48: R48-4; before, `1.001 * 1000`
+  was 1000.9999999999999 and the time was stored a millisecond early);
 - `ts` is not after the previous reading's `ts` (readings are monotonic, like the ledger clock).
 
 `route.mjs usage` with no file prints the latest reading, its age, and each window's headroom:
@@ -1619,7 +2024,9 @@ latest usage reading 2026-10-17T19:00:22Z (age 9.63 min, max 30)
 is at most `reading-max-age-minutes` (30) after it. It stops counting for a window the moment that window's
 `resets-at` passes: a reading from before a reset says nothing about the new window (fail-closed). When either
 happens, `route.mjs usage` with no file reports it (`stale; refresh with route.mjs usage`, or
-`reset since the reading`). A decision uses the latest reading at or before its own `now`, never a later one.
+`reset since the reading`). A decision uses the latest reading at or before its own `now`, never a later one; with
+none, `usage` says `no usage reading recorded in <path>` when the file holds none, and `no usage reading at or before
+<now> in <path> (N later)` when all its readings are later (thirteenth break test of #193: H10).
 
 **The rule.** The standing rule (user, 2026-10-14) stops work at 0.90 of the weekly window, and this host applies
 the same threshold to the five-hour window. Each window also keeps a `lead-reserve` for the lead's own work, which
@@ -1628,11 +2035,20 @@ see 'Measured coefficients (run 2)'). Gate 4 runs after its call, repair, deadli
 requires, in this order:
 
 1. a reading exists at or before `now`, and `now - ts <= reading-max-age-minutes`. Otherwise it fails with
-   `usage reading missing`, or `usage reading stale: age N min > 30; refresh with route.mjs usage`;
+   `usage reading missing`, or `usage reading stale: age N min > 30; refresh with route.mjs usage`. The limit is
+   counted in whole milliseconds, rounded down, exactly from the number as written, here and in the summary `usage`
+   prints (GPT review of #193, round 48: R48-5: `8.333333333333333e-5` minutes is 4.9999999999999998 ms, but its
+   product with 60000 as a double is 5, so a reading 5 ms old passed as fresh). `N` is the age in minutes at 2
+   decimals, followed by the age in milliseconds, `N min (M ms)`, here and in the summary, when the minutes shown would
+   compare with the limit otherwise than the age does (round 49: R49-6: a reading 5 ms old was refused as `age 0 min >
+   0.00008333333333333333`);
 2. no window has reset since the reading (`now < resets-at` for each window). Otherwise:
    `usage window <w> reset at <iso> after the reading; refresh with route.mjs usage`;
 3. for each window,
-   `projected = utilization + ((dispatched + tokens) / 1e6) x utilization-per-mtok <= stop-at - lead-reserve`.
+   `projected = utilization + ((dispatched + tokens) / 1e6) x utilization-per-mtok <= stop-at - lead-reserve`,
+   compared exactly from the reading and the policy as written and the tokens as a count (GPT review of #193, round
+   49: R49-4: the doubles' difference was allowed 1e-12, so 0.65 + 229000 tokens at 1e-12 per Mtok, which is
+   0.650000000000229, passed a limit of 0.9 - 0.25).
    `tokens` is the count the cash bound uses: the work alone for direct, and work + the required reviewer's
    median (for categories whose verification names a review) + `delegate-overhead-tokens` for a delegate.
    `dispatched` is the sum of the `usage-tokens` of every dispatch, of any task, recorded at or before `now` that
@@ -1645,7 +2061,8 @@ requires, in this order:
    A dispatch stops counting only at a reading taken at or after its outcome. A newer reading alone does not
    release a unit still running, and neither does an outcome alone. So record the outcome, then paste a fresh
    reading. Otherwise:
-   `usage window <w>: projected P > S (stop-at X - lead-reserve Y); resets <iso>`, with
+   `usage window <w>: projected P > S (stop-at X - lead-reserve Y); resets <iso>`, `P` and `S` at 4 decimals, or both
+   as the decimals they are when 4 decimals would not tell `P` above `S` (`projected 0.650000000000229 > 0.65`), with
    ` (with N tokens dispatched and not in the reading)` after `P` when `dispatched` is not zero, followed by
    `; defer until the reset` when the window resets before the task deadline. A dispatch counted here with no
    `usage-tokens` (recorded while the feature was off) is unknown, and Gate 4 fails closed:
@@ -1666,11 +2083,20 @@ sum does not fit, the route is not speculative: the best single candidate is cho
 A speculative decision's `usage-tokens` is that sum, so `dispatch` re-checks the sum for each member.
 
 The decision file carries
-`usage: { reading-ts, reading-age-minutes, dispatched-not-in-reading-tokens, windows: { <w>: { utilization, resets-at, projected, headroom-mtok } } }`.
-`projected` is the chosen profile's projection (the set's, for speculative), `null` when the route is blocked. It
+`usage: { reading-ts, reading-age-minutes, reading-age-ms, dispatched-not-in-reading-tokens, windows: { <w>: { utilization, resets-at, projected, headroom-mtok } } }`.
+`reading-age-minutes` is the reading's age at 2 decimals, and `reading-age-ms` the same age in whole milliseconds, the
+unit Gate 4 compares with `reading-max-age-minutes`; both are `null` with no reading (thirteenth break test of #193:
+F10: a reading refused as stale at 1800001 ms against 30 minutes was recorded as 30 minutes alone).
+`projected` is the chosen profile's projection (the set's, for speculative), `null` when the route is blocked.
+`headroom-mtok` is the window's headroom (below), `null` for a window that has reset since the reading, which says
+nothing about the new window, as `usage` withholds it (thirteenth break test of #193: H7). It
 also carries `usage-tokens`, the tokens projected for the chosen profile (the set's sum, for speculative). The decision ledger record carries `usage-tokens` as an additive
 field. The Gate 4 note in the walkthrough names the binding window (`usage window five_hour binds: projected
-0.2273 <= 0.65` for a default `build-core` unit against the reading above). Uncertainty says
+0.2273 <= 0.65` for a default `build-core` unit against the reading above). `projected`, and the note's two numbers,
+are the exact projection and limit of step 3 rounded to 4 decimals, a half up, so they never read against the
+comparison, and the binding window is the one with the least exact slack (GPT review of #193, round 50: R50-1: from
+the doubles, 0.0000271 + 229000 tokens at 0.0001 per Mtok against 0.00417 - 0.00412, both exactly 0.00005, was
+admitted with the note `projected 0.0001 <= 0`). Uncertainty says
 `usage windows: coefficients host-declared (<coefficient-basis>)`.
 
 `dispatch` re-checks steps 1-3 at its `--now`, against the decision's `usage-tokens` plus every dispatch the
@@ -1683,7 +2109,13 @@ with exit 3 and the same reason text, e.g.
 The pre-dispatch recheck walks Gate 4 with the readings as well, so a host deviation is held to the windows too.
 
 **Headroom.** `headroom-mtok = (stop-at - lead-reserve - utilization) / utilization-per-mtok - dispatched / 1e6`:
-the million sub-agent tokens the window still admits after the dispatches the reading does not hold (step 3).
+the million sub-agent tokens the window still admits after the dispatches the reading does not hold (step 3). It is
+counted exactly from the policy and the reading as written and the tokens as a count (GPT review of #193, round 50:
+R50-2: from doubles, the division multiplied the subtraction's rounding, so `(0.3 - 0.1 - 0.2) / 1e-16` was -0.2776
+Mtok, not 0), and rounded once to 4 decimals, down, toward minus infinity, so it never shows more than Gate 4 admits: a
+window just past its limit shows -0.0001, and only a window exactly at its limit shows 0 (thirteenth break test of
+#193: F8; rounded a half up until then, it showed 0.229 Mtok at utilization 0.79505 under stop-at 0.9, lead-reserve 0.05
+and 0.24 per Mtok, where a unit of 229000 tokens is refused, and 0 for a window just past its limit).
 Against the reading above, five_hour admits (0.90 - 0.25 - 0.20) / 0.05 = 9 Mtok: sixteen default `build-core`
 delegations (545k tokens each: 316k work + 209k review + 20k overhead; a seventeenth would bring the total to 9.265).
 Gate 4 counts them: each dispatch lowers the headroom the next decision and dispatch see, and keeps lowering it
@@ -1692,6 +2124,21 @@ that runs longer than `reading-max-age-minutes` therefore stays in the accountin
 staleness rule forces. seven_day admits (0.90 - 0.10 - 0.05) / 0.015 = 50 Mtok. `route.mjs usage` with no file
 prints `dispatched and not in the reading: N tokens (A since the reading, B in flight from before it)` and
 subtracts N from each window's headroom.
+When N would pass 2^53 - 1, the largest count a double holds exactly, it is not a count: `usage` prints
+`dispatched and not in the reading: past 2^53 - 1 tokens, which a double does not hold exactly; not counted, and no headroom is computed`
+and each window's line `headroom not computed`, the decision file writes `dispatched-not-in-reading-tokens` and each `headroom-mtok` as
+`null`, and the decision is blocked and the dispatch refused (exit 3) with
+`usage reading <ts>: the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly; they cannot be projected; refresh with route.mjs usage`.
+A dispatch the reading does not hold whose `usage-tokens` are unknown (recorded with the feature off) leaves the
+headroom unknown too: after its `dispatched and not in the reading: unknown (...)` line, `usage` prints each window's
+line with `headroom not computed (a dispatch not in the reading has unknown usage-tokens)`, and the decision file writes
+each `headroom-mtok` as `null`, as it writes `dispatched-not-in-reading-tokens` (thirteenth break test of #193: H6; the
+headroom left that dispatch out). Gate 4 refuses such a decision, as step 3 says.
+The tokens a decision projects are a sum too (work + review + brief overhead; a speculative set's members), and one past
+2^53 - 1 is named by its operands, never printed as a total: a candidate is refused with `usage tokens to project, work
+9007199254740989 + review 0 + brief overhead 4, total past 2^53 - 1, which a double does not hold exactly; they cannot be
+projected`, and a speculative set that does not fit says `the set's summed usage projection does not fit: usage tokens to
+project, <member> <tokens> + <member> <tokens>, total past 2^53 - 1, ...`.
 
 What the gate cannot see is the lead's own work, which is never dispatched. The `lead-reserve` is the margin for
 that alone, and on this host it is the larger cost: run 2 measured about 0.40 of five_hour per hour of active lead
@@ -1737,20 +2184,34 @@ coarse observations:
 The first observation divides by recorded sub-agent tokens only, while the lead's own unrecorded tokens moved the
 window too, so it overstates the coefficient, which is the safe direction. The second fixes only the ratio between
 the windows. A coefficient must be a finite number > 0: unknown is not allowed, because a window with no coefficient
-cannot be projected.
+cannot be projected. It must also keep the headroom (below) a finite number at 4 decimals, which `1 / coefficient`
+bounds, so a coefficient below about `5.6e-305` is refused, and be at most `1e6`: a larger one says one token uses
+more than the whole window, which no pair of readings can show.
 
 **Learning the coefficients.** `rate` pairs consecutive readings. For each pair with no reset of the window between
-them (same `resets-at`, not passed by the later reading), it computes
+them (the same `resets-at` instant, however each reading writes it, not passed by the later reading), it computes
 `observed = (u2 - u1) / (T / 1e6)`, where `T` sums the `tokens` of the outcome records with `ts` in `(ts1, ts2]`
 (one outcome per dispatch). A pair is skipped and counted under `skipped` when any outcome in it has unknown tokens,
-when `T` = 0 (only unrecorded tokens moved the window), or when utilization fell under one `resets-at`
+when `T` is past 2^53 - 1 (`inexact-tokens`: each count is at most that, their sum need not be, and a double does not
+hold it exactly), when `T` = 0 (only unrecorded tokens moved the window), or when utilization fell under one `resets-at`
 (`negative-delta`: a rolling window shedding old usage, or a mistaken paste, says nothing about what the tokens
 cost). `qualification-stats.json` gets
 `usage: { <w>: { observed: [{ from, to, delta, tokens, coefficient }], max-observed, current, skipped } }`. `rate`
 prints `PROPOSAL usage-windows.windows.<w>.utilization-per-mtok: <current> -> <max-observed>` when the maximum
 observed exceeds the current by more than 10 % (upward at once: the conservative direction). It proposes a lower
 value only when the last three observations are all below 90 % of the current, and then proposes the highest of
-those three (downward slowly), and never a value <= 0, which the policy refuses. The lead ratifies by editing the policy, as for every other proposal.
+those three (downward slowly), and never a value the policy refuses (<= 0, or so small its headroom is not a finite
+number). The stats show each coefficient at 6 decimals; the thresholds read them unrounded, and a proposal carries
+one to 12 significant digits (GPT review of #193, round 47: R47-5: at 6 decimals, 0.2640001 against 0.24 read as
+0.264, not more than 10 % above, and 4.9e-7 against 1e-7 as 0). The thresholds are compared exactly: each
+coefficient is `(b - a) * 1e6 / tokens` from the two utilizations as the readings write them, and 110 % and 90 % are
+of the current coefficient as the policy writes it (GPT review of #193, round 48: R48-3: as doubles, 0.546 - 0.282 is
+0.26400000000000007, so exactly 10 % above 0.24 was proposed up, and three of exactly 90 % of 0.05 down). Whether a
+proposal is made is decided exactly, and the value it carries is the exact coefficient to 12 significant digits; the
+stats' `delta` and `coefficient` are the exact values at 6 decimals (GPT review of #193, round 49: R49-1: from doubles,
+0.8000000000000002 - 0.8 is 1.1102230246251565e-16, so 2e-16 per Mtok against a current 1.5e-16 crossed the threshold
+but made no proposal, and three observations of 2e-16, 1e-16 and 1e-16 against 3e-16 proposed 1.11022302463e-16, not
+2e-16). The lead ratifies by editing the policy, as for every other proposal.
 
 **`ratified-at`.** Each window may carry `ratified-at` (ISO-8601): the time the lead last ratified its
 coefficient. `rate` considers only observations whose later reading is after it for the upward maximum and
@@ -1758,6 +2219,39 @@ the three-in-a-row downward rule, so a ratified downward change is not followed 
 older history (re-review finding SW-5). Ratify by editing the coefficient and `ratified-at` together. Pairs
 of readings with a unit in flight at either reading are skipped as `spanning` (SW-8): a unit's tokens are
 recorded whole at its outcome, so such a pair cannot say what they cost.
+
+## Policy findings (host-policy-10)
+
+1. **A contract fixes the argv, what follows it and the expect; not which files.** Options are refused where an
+   alternative admits operands only, so `npm run typecheck --if-present` (no script: exit 0), a name filter that matches
+   nothing and `--passWithNoTests` satisfy nothing, and a file checker or a new test names its file. Which operands
+   remains open: `npx eslint` on a file the change did not touch, or `node --test` on a file that defines no test (node
+   runs it as one test, exit 0 if it loads), satisfy their contracts and check nothing of the change. The scope of a
+   check stays the brief's and the reviewer's to judge. The full suite is the runner alone, so a contract cannot tell
+   whether the runner finds the repository's tests: `node --test` where there is no node test file, or
+   `python3 -m unittest` where nothing is discovered (Python 3.10 and 3.11 exit 0 on `Ran 0 tests`; 3.12 exits 5),
+   satisfies the full-suite contract and compares nothing; the brief names the repository's runner.
+2. **An environment prefix satisfies nothing.** `NODE_OPTIONS=--max-old-space-size=2048 npm run typecheck` and
+   `TMPDIR=$(mktemp -d) npx vitest run` start with the assignment, not the command; the ledger records both. The
+   environment belongs to the harness, or the owner adds an alternative.
+3. **The expect is matched exactly.** The ledger's expects are prose (`exit 0 (lint)`, `lint exit 0`); a brief now
+   copies the contract's expect.
+4. **MoonAliza's full-suite comparison has no alternative.** It ran `bash <path>/gate.sh` with `compare.py`, a
+   machine-specific path and a pipeline; `npx vitest run` with `no test that passed on the baseline fails` stands for it.
+5. **Four categories block until the owner defines their names**: `review`, `research-collect`, `docs-mechanical` and
+   `pin-tests` (above).
+6. **The skill's text does not say it yet.** A brief never carries credentials, and Gate 1 here denies a
+   credential-shaped value whatever data classes are declared, but `skills/holdshort/SKILL.md` and
+   `references/gates.md` are unchanged: both are policy sources that the six frozen comparison manifests
+   (`tools/comparison/manifest-*.json`) and their task set pin by digest, and the harness refuses a changed source
+   (`policy source changed after freeze`). Adding the line needs the owner's decision on a new freeze.
+7. **Gate 1 denies a little more than `check_secrets.py`.** Where Pythons could differ, the scan takes the wider
+   reading: a position next to a non-ASCII letter or digit can be a word boundary, and a code point this Node has
+   unassigned counts as whitespace; U+FEFF is whitespace to JavaScript and not to Python. So `ésk-` followed by 24 key
+   characters, a key that ends in a non-ASCII letter, or `token` and U+FEFF before `=`, is denied here and passed by
+   `check_secrets.py` on this python3; the corpus test lists each such string for the python3 at hand (U+1E030, a letter
+   from Unicode 15.0, is unassigned to Python 3.10 and 3.11, so their `\b` reads a boundary next to it too). A brief
+   that puts a credential-shaped run of characters right after a non-ASCII letter is reworded.
 
 ## Policy findings (host-policy-9)
 
@@ -1891,8 +2385,11 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
 3. **The learning loop reads the tier of the dispatch's own decision.** D7 says per task; Item 3 has the lead raise a
    tier and decide the same task again after a `verification-failed` outcome, and a per-task tier would then count the
    first, failed dispatch at the raised tier, hiding a demotion of the lower one. `learn()` reads the dispatch's
-   `decision-seq` and that decision file's tier, falling back to the task's for a dispatch recorded without one (the
-   hand-walked records). Pinned by a test; the lead may revert to the per-task reading.
+   `decision-seq` and that decision file's tier, and its category (thirteenth break test of #193: F7); for a dispatch
+   recorded without one, the task's decision before it, and the task's one hand-walked file only when that decision
+   has no file at its ledger seq and is the task's one decision (the hand-walked records; R49-3); an outcome no file
+   tells counts as `unknown` (thirteenth break test of #193: F9; before, at the task's latest tier). Pinned
+   by a test; the lead may revert to the per-task reading.
 4. **Every pre-revision outcome counts at T1.** By D7 a decision without a tier counts at T1, so `rate` on the
    committed ledger under host-policy-5 shows `cc-opus-high build-ui@T1`, `fix@T1`, `review@T1` (15 outcomes, no
    proposals), while the re-declaration reads those units as T2 or T3. Under rule 5 a fail at T1 is a fail at every
