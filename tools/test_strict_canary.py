@@ -3329,6 +3329,43 @@ class BreakTest8c00d58(unittest.TestCase):
         self.assertTrue(any("absence not proven" in entry for entry in canary.cleanup))
 
 
+
+class BreakTest2109f16(unittest.TestCase):
+    """Break test of 2109f16. Each test is red on 2109f16."""
+
+    MERGED = BreakTest8c00d58.MERGED
+    SECOND = {"number": 100, "state": "closed", "merged_at": None, "base": {"ref": "main"}}
+
+    def test_j1_a_merged_entry_in_an_unsettled_closed_listing_still_raises_the_alarm(self):
+        # The create got no answer; the closed listing holds a merged entry of
+        # this run that _closed_pr_found rejected before looking at merged_at
+        # (a second match, or no usable number): "absence not proven", the
+        # branch deleted, merged=False and no revert instruction.
+        for listing in ([self.MERGED, self.SECOND], [dict(self.MERGED, number=None)]):
+            with self.subTest(listing=listing):
+                api, canary, code = BreakTest8c00d58._lost_without_status(self, listing)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.merged)
+                self.assertIn("PROTECTION REGRESSED", canary.failure)
+                self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+                self.assertFalse(any("absence not proven" in entry for entry in canary.cleanup))
+        # The same after a 2xx create whose body was lost.
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], [self.MERGED, self.SECOND])
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+
+    def test_j1_an_unsettled_closed_listing_after_no_answer_is_unresolved_not_absent(self):
+        # Two closed matches of this run, neither merged: found, not settled.
+        # The branch stays, and cleanup is a failure, as after a 2xx create.
+        api, canary, code = BreakTest8c00d58._lost_without_status(
+            self, [dict(self.MERGED, merged_at=None), self.SECOND])
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.merged)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertFalse(any("absence not proven" in entry for entry in canary.cleanup))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
     reads that only gather evidence of update-branch's provenance are retried

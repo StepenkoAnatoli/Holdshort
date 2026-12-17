@@ -1358,13 +1358,23 @@ class StrictCanary:
                 # The create answered 2xx, so a pull request exists: no open
                 # one found is not absence. Only a closed one, shown closed by
                 # every entry that bears its number, settles it.
-                if not self._closed_pr_found(pulls):
+                if self._closed_pr_found(pulls) != "settled":
                     self._unresolved(
                         f"the pull request was created (2xx) but no open or closed pull request of "
                         f"this run was found by head, base and title ({reads} reads over "
                         f"{self.poll_timeout:g}s); nothing was closed"
                     )
-            elif not self._closed_pr_found(pulls):
+            elif (closed := self._closed_pr_found(pulls)) == "unsettled":
+                # The create got no answer, and the closed listing shows a
+                # pull request of this run that it does not settle (more than
+                # one, no usable number, a state that disagrees): found, so
+                # absence is no longer the question.
+                self._unresolved(
+                    f"no open pull request of this run was found after its create response was "
+                    f"lost, and the closed listing shows one it does not settle ({reads} reads "
+                    f"over {self.poll_timeout:g}s); nothing was closed"
+                )
+            elif closed != "settled":
                 # The create got no answer: a pull request may exist all the
                 # same, and may already be closed or merged. A merged one is
                 # the regression; a closed one needs no closing.
@@ -1387,47 +1397,63 @@ class StrictCanary:
             and _field(pull, "title") == pr_title(self.run_id)
         ]
 
-    def _closed_pr_found(self, open_listing) -> bool:
+    def _closed_pr_found(self, open_listing) -> str:
         """After a create whose answer was lost (a 2xx with no usable number,
-        or no answer at all) and no open pull request on the branch: True if exactly one pull request of this run is in the
-        closed listing, with a usable number and state "closed", and every
+        or no answer at all) and no open pull request on the branch, read the
+        closed listing. "settled" when an entry of this run there, or one
+        bearing its number, is merged (PROTECTION REGRESSED, whatever else
+        the listings say), or when exactly one pull request of this run is in
+        the closed listing, with a usable number and state "closed", and every
         other entry that bears its number, in either listing and however
-        incomplete, agrees: none in the open listing, none with another state.
-        Then it needs no closing. Anything else leaves the failure to the
-        caller."""
+        incomplete, agrees: none in the open listing, none with another state
+        (it needs no closing). "unsettled" when the listing shows this run's
+        pull request but not in that form; "absent" when it shows none or
+        cannot be read. The caller decides what the last two mean."""
         owner = self.repo.split("/", 1)[0]
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
         if status != 200 or not isinstance(pulls, list):
-            return False
+            return "absent"
+        closed = self._this_runs_prs(pulls)
+        if not closed:
+            return "absent"
+        # GitHub's state=closed listing holds merged pull requests too. A
+        # canary pull request that was merged is the regression this probe
+        # exists to catch, never "already closed", and the alarm does not wait
+        # for the rest of the listing to be consistent.
+        merged = [pull for pull in closed if _merged(pull)]
+        if merged:
+            number = _field(merged[0], "number")
+            name = f"#{number}" if positive_int(number) else "(number not readable)"
+            self._merged_found(name)
+            return "settled"
         # Uniqueness first, then state: a listing with one closed and one open
         # entry for this run is contradictory, not proof of closing.
-        closed = self._this_runs_prs(pulls)
         if len(closed) != 1 or not positive_int(_field(closed[0], "number")) \
                 or _field(closed[0], "state") != "closed":
-            return False
+            return "unsettled"
         number = closed[0]["number"]
         opened = open_listing if isinstance(open_listing, list) else []
         same = [
             pull for listing in (opened, pulls)
             for pull in listing if isinstance(pull, dict) and _field(pull, "number") == number
         ]
+        if any(_merged(pull) for pull in same):
+            self._merged_found(f"#{number}")
+            return "settled"
         if any(pull in opened for pull in same) or any(_field(pull, "state") != "closed" for pull in same):
-            return False
-        # GitHub's state=closed listing holds merged pull requests too. A
-        # canary pull request that was merged is the regression this probe
-        # exists to catch, never "already closed".
-        if any(_field(pull, "merged_at") or _field(pull, "merged") is True for pull in same):
-            self.merged = True
-            self.merged_unsent = True
-            self._fail(
-                f"PROTECTION REGRESSED: pull request #{number} of this run, whose create answer was "
-                f"lost, is listed as MERGED. Strict mode may not be enforced. The marker {MARKER_PATH} "
-                "may now be on main — revert the canary merge."
-            )
-            return True
+            return "unsettled"
         self.cleanup.append(f"PR #{number} was created and is already closed")
-        return True
+        return "settled"
+
+    def _merged_found(self, name: str) -> None:
+        self.merged = True
+        self.merged_unsent = True
+        self._fail(
+            f"PROTECTION REGRESSED: pull request {name} of this run, whose create answer was "
+            f"lost, is listed as MERGED. Strict mode may not be enforced. The marker {MARKER_PATH} "
+            "may now be on main — revert the canary merge."
+        )
 
     def _cleanup(self) -> None:
         self._reconcile_lost_creates()
@@ -1527,6 +1553,10 @@ class StrictCanary:
         except TransportError as exc:
             self.cleanup_failed = True
             return 0, {"message": str(exc)}
+
+
+def _merged(pull) -> bool:
+    return bool(_field(pull, "merged_at")) or _field(pull, "merged") is True
 
 
 def render(canary: StrictCanary) -> str:
