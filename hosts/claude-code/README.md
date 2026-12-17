@@ -676,7 +676,10 @@ with that reason, not met as a TypeError where a value is used (thirteenth break
 hole, an index with no entry, which JSON cannot hold but a list built in code can (`new Array(1)`, `[, x]`), is refused
 first (exit 2), named by its path, in the policy, the request and the readings: the checks passed a hole over, and their
 uses read it as undefined, or, in a verification contract's argv, as any word (GPT review of #193, round 52: R52-F1).
-The ledger records and the category map it is given are not checked.
+The ledger records and the category map it is given are not checked. In a policy file or object alike, a category or a
+profile that is not an object (`null`, a number, a string, a boolean, a list) is refused by its name or its index, exit 2:
+a `null` one was read for its fields, and every command that loads the policy stopped on a TypeError, exit 1 (found in
+the audit for round 52: R52-A1).
 
 **Supported entries** (E2). Under a policy that carries the top-level key `"evidence": "typed"` (the adopting switch,
 in the shape of revision 5's `"difficulty-tiers"`; any other value is exit 2; absent, the old behaviour, so the

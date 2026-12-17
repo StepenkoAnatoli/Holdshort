@@ -721,6 +721,9 @@ function validatePolicy(p, baseDir, frozen = false) {
     // learn() counts the outcome of a task with no decision file under "unknown" and proposes nothing there, so a category
     // of that name was counted without its tier, beside those outcomes, and never proposed for (twelfth break test of #193: H5)
     if (id === 'unknown') fail('category "unknown" is reserved: rate counts there the outcomes of a task with no decision file');
+    // a category is an object: a null one was read for its verification, and every command that loads the policy stopped
+    // on a TypeError, exit 1, where an invalid policy exits 2 (found in the audit for GPT review of #193, round 52: R52-A1)
+    if (c === null || typeof c !== 'object' || Array.isArray(c)) fail(`category ${id} must be an object (verification, required-tools, median-tokens, risk); got ${c === null ? 'null' : Array.isArray(c) ? 'a list' : typeof c}`);
     if (!isStrArray(c.verification) || !isStrArray(c['required-tools']) || !isInt(c['median-tokens'], 1) || !isStr(c.risk)) fail(`category ${id} incomplete`);
   }
   if (p['verification-contracts'] !== undefined) validateContracts(p['verification-contracts'], p.categories, fail);
@@ -729,7 +732,9 @@ function validatePolicy(p, baseDir, frozen = false) {
   const stores = new Map();
   // per profile, what its typed evidence supports (E2): PASS grade entries and resolved references, by category and tier
   const supports = new Map();
-  for (const pr of p.profiles) {
+  for (const [i, pr] of p.profiles.entries()) {
+    // and a profile is one: a null one was read for its id, with the same TypeError (R52-A1)
+    if (pr === null || typeof pr !== 'object' || Array.isArray(pr)) fail(`profiles[${i}] must be an object (a profile); got ${pr === null ? 'null' : Array.isArray(pr) ? 'a list' : typeof pr}`);
     if (!isStr(pr.id) || !isStr(pr.model) || !isStr(pr.effort) || !isStr(pr.config) || !isStrArray(pr['qualified-for'])) fail(`profile ${pr.id} incomplete`);
     // the ledger records a profile by its identity tuple and reads it back by the text before the first comma, trimmed
     // (tupleId), so an id with a comma or an edge space was decided, then dispatched and closed as another id (twelfth

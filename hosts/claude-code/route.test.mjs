@@ -13164,3 +13164,57 @@ test('GPT review of #193, round 52 (R52-F1): computeDecision refuses a list with
   assert.equal(route.holeIn({ a: [1, [2, , 3]], b: [, 1] }), 'a[1][1]');
   assert.equal(route.holeIn({ a: [1, 2], b: { c: 'x' } }), null);
 });
+
+// Found in the audit for GPT review of #193, round 52 (R52-A1): validatePolicy read each category's verification and each
+// profile's id before checking the value was an object, so a policy file with a category or a profile of null stopped
+// every command that loads it on "TypeError: Cannot read properties of null", exit 1 ("unexpected error"), where an
+// invalid policy is refused, exit 2. A number, a string, a boolean or a list was refused, but as "category fix incomplete"
+// or "profile undefined incomplete". Each is now refused as not an object, by its name or its index
+test('R52-A1: a policy whose category or profile is not an object is refused by name, exit 2, from a file, from computeDecision and from the CLI', () => {
+  const committed = () => JSON.parse(readFileSync(COMMITTED_POLICY_PATH, 'utf8'));
+  const written = (mutate) => {
+    const p = committed();
+    mutate(p);
+    const path = join(tmp(), 'host-policy.json');
+    writeFileSync(path, JSON.stringify(p, null, 2));
+    return path;
+  };
+  const outcome = (fn) => {
+    try { fn(); return 'loaded'; } catch (e) { return `${e.constructor.name} ${e.code ?? ''} ${e.message}`; }
+  };
+  const read = [];
+  for (const v of [null, 0, 'x', true, []]) {
+    read.push(`category fix := ${JSON.stringify(v)}: ${outcome(() => loadPolicy(written((p) => { p.categories.fix = v; })))}`);
+    read.push(`profiles[0] := ${JSON.stringify(v)}: ${outcome(() => loadPolicy(written((p) => { p.profiles[0] = v; })))}`);
+  }
+  // controls: an object that lacks its fields is refused as before, and the committed policy loads
+  read.push(`category fix := {}: ${outcome(() => loadPolicy(written((p) => { p.categories.fix = {}; })))}`);
+  read.push(`profiles[0] := {}: ${outcome(() => loadPolicy(written((p) => { p.profiles[0] = {}; })))}`);
+  read.push(`as committed: ${outcome(() => loadPolicy(COMMITTED_POLICY_PATH))}`);
+  // computeDecision checks a policy it is given in code the same way
+  const usage = (mutate) => { const p = loadPolicy(USAGE_POLICY_PATH); mutate(p); return p; };
+  const decide = (policy) => outcome(() => computeDecision(req({ taskId: 'r52a1', category: 'fix', candidates: ['cc-opus-high'] }), policy, [], {}, {}));
+  read.push(`computeDecision, profiles[1] := null: ${decide(usage((p) => { p.profiles[1] = null; }))}`);
+  read.push(`computeDecision, category fix := null: ${decide(usage((p) => { p.categories.fix = null; }))}`);
+  const cat = (v) => `RouterError 2 invalid policy: category fix must be an object (verification, required-tools, median-tokens, risk); got ${v}`;
+  const prof = (i, v) => `RouterError 2 invalid policy: profiles[${i}] must be an object (a profile); got ${v}`;
+  assert.deepEqual(read, [
+    `category fix := null: ${cat('null')}`, `profiles[0] := null: ${prof(0, 'null')}`,
+    `category fix := 0: ${cat('number')}`, `profiles[0] := 0: ${prof(0, 'number')}`,
+    `category fix := "x": ${cat('string')}`, `profiles[0] := "x": ${prof(0, 'string')}`,
+    `category fix := true: ${cat('boolean')}`, `profiles[0] := true: ${prof(0, 'boolean')}`,
+    `category fix := []: ${cat('a list')}`, `profiles[0] := []: ${prof(0, 'a list')}`,
+    'category fix := {}: RouterError 2 invalid policy: category fix incomplete',
+    'profiles[0] := {}: RouterError 2 invalid policy: profile undefined incomplete',
+    'as committed: loaded',
+    `computeDecision, profiles[1] := null: ${prof(1, 'null')}`,
+    `computeDecision, category fix := null: ${cat('null')}`
+  ]);
+  // from the CLI: every command that loads the policy exits 2 with the reason, no stack trace
+  for (const [mutate, reason] of [[(p) => { p.profiles[0] = null; }, prof(0, 'null')], [(p) => { p.categories.fix = null; }, cat('null')]]) {
+    const r = cli(['rate', '--trace', tmp(), '--now', NOW, '--policy', written(mutate)]);
+    assert.equal(r.code, 2, r.stderr);
+    assert.ok(r.stderr.includes(reason.replace('RouterError 2 ', '')), r.stderr);
+    assert.doesNotMatch(r.stderr, /unexpected error|TypeError|    at /);
+  }
+});
