@@ -3541,6 +3541,46 @@ class ReviewRound9afd91f(unittest.TestCase):
             self.assertTrue("only when the open listing is read and is empty" in text)
 
 
+class BreakTest230c274(unittest.TestCase):
+    """Break test of 230c274. Each test is red on 230c274, except those named
+    control_, which pin behaviour that must not change."""
+
+    MERGED_AT = ReviewRound071af82.MERGED_AT
+
+    def _both(self, listing, check):
+        ReviewRound9afd91f._both(self, listing, check)
+
+    def _lost(self, listing, with_status):
+        return ReviewRound071af82._lost(self, listing, with_status)
+
+    def _assert_unresolved(self, api, canary, code):
+        ReviewRound071af82._assert_unresolved(self, api, canary, code)
+
+    def _closed(self, number, merged_at=None):
+        return {"number": number, "state": "closed", "merged_at": merged_at}
+
+    def test_k1_any_malformed_number_blocks_settling_already_closed(self):
+        # A string "99" passed both the merged-evidence rule (not a positive
+        # int) and the same-number guard ("99" != 99): the listing settled
+        # as "already closed", the branch was deleted, no alarm.
+        for bad in ("99", 99.0, None, True, -99):
+            for merged_at in (None, self.MERGED_AT):
+                listing = [self._closed(99),
+                           dict(self._closed(bad, merged_at), raw=True)]
+                with self.subTest(number=bad, merged_at=merged_at):
+                    self._both(listing, self._assert_unresolved)
+
+    def test_control_a_clean_listing_still_settles_as_already_closed(self):
+        listing = [self._closed(99), dict(self._closed(99), raw=True)]
+
+        def check(api, canary, code):
+            self.assertFalse(canary.merged)
+            self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+
+        self._both(listing, check)
+
+
+
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
     reads that only gather evidence of update-branch's provenance are retried

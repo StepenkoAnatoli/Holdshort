@@ -1436,8 +1436,9 @@ class StrictCanary:
         full match of this run bears and that is merged. Also "settled" when
         exactly one pull request of this run is in the closed listing, with a
         usable number and state "closed", and every other entry that bears its
-        number agrees: none in the open listing, none with another state, none
-        with a malformed number (it needs no closing). "unsettled" when the
+        number agrees (none in the open listing, none with another state) and
+        no entry in either listing has a malformed number (it needs no
+        closing). "unsettled" when the
         listing shows this run's pull request but not in either form;
         "absent" when it shows none or cannot be read. The caller decides
         what the last two mean."""
@@ -1486,9 +1487,12 @@ class StrictCanary:
             pull for listing in (opened, pulls)
             for pull in listing if isinstance(pull, dict) and _field(pull, "number") == number
         ]
-        # A malformed entry bearing the number contradicts the listing:
-        # nothing is settled by it.
-        if not all(positive_int(_field(pull, "number")) for pull in same):
+        # "Already closed" needs a clean listing: any entry, in either
+        # listing, whose number is not a positive int ("99", 99.0, null, true,
+        # -99) may be this pull request in a form == cannot see, so nothing
+        # is settled while one is there.
+        if not all(isinstance(pull, dict) and positive_int(_field(pull, "number"))
+                   for listing in (opened, pulls) for pull in listing):
             return "unsettled"
         # Then state: a listing with one closed and one open entry for this
         # run is contradictory, not proof of closing.
