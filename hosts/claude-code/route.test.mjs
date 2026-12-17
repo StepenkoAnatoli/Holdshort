@@ -5736,7 +5736,7 @@ test('usage: with no file it prints the latest reading, its age and each window\
   assert.equal(s.code, 0, s.stderr);
   assert.match(s.stdout, /^latest usage reading 2026-10-17T19:00:00Z \(age 12 min, max 30\)$/m);
   // (stop-at - lead-reserve - utilization) / utilization-per-mtok
-  assert.match(s.stdout, /^ {2}five_hour: utilization 0\.6, resets 2026-10-17T23:00:00Z, headroom 1\.0417 Mtok \(\(0\.9 - 0\.05 - 0\.6\) \/ 0\.24\)$/m);
+  assert.match(s.stdout, /^ {2}five_hour: utilization 0\.6, resets 2026-10-17T23:00:00Z, headroom 1\.0416 Mtok \(\(0\.9 - 0\.05 - 0\.6\) \/ 0\.24\)$/m);
   assert.match(s.stdout, /^ {2}seven_day: utilization 0\.05, resets 2026-10-23T19:00:00Z, headroom 13\.3333 Mtok \(\(0\.9 - 0\.05 - 0\.05\) \/ 0\.06\)$/m);
   const stale = cli(['usage', '--trace', trace, '--now', isoAt(NOW_MS + 31 * MIN), '--policy', USAGE_POLICY_PATH]);
   assert.match(stale.stdout, /^latest usage reading 2026-10-17T19:00:00Z \(age 31 min, max 30\): stale; refresh with route\.mjs usage$/m);
@@ -12714,10 +12714,10 @@ test('GPT review of #193, round 50 (R50-2): the headroom is computed exactly and
     'five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom 0 Mtok ((0.3 - 0.1 - 0.2) / 1e-16); recorded 0',
     'five_hour: utilization 0.19999999999999998, resets 2026-10-17T23:00:00Z, headroom 0.2 Mtok ((0.3 - 0.1 - 0.19999999999999998) / 1e-16); recorded 0.2',
     'five_hour: utilization 0.19999999999999996, resets 2026-10-17T23:00:00Z, headroom 0.4 Mtok ((0.3 - 0.1 - 0.19999999999999996) / 1e-16); recorded 0.4',
-    // a utilization over the limit: a negative headroom, rounded a half up as Math.round rounds
+    // a utilization over the limit: a negative headroom, rounded down (thirteenth break test of #193: F8)
     'five_hour: utilization 0.25, resets 2026-10-17T23:00:00Z, headroom -500000000000000 Mtok ((0.3 - 0.1 - 0.25) / 1e-16); recorded -500000000000000',
-    // control: the default window, as before
-    'five_hour: utilization 0.6, resets 2026-10-17T23:00:00Z, headroom 1.0417 Mtok ((0.9 - 0.05 - 0.6) / 0.24); recorded 1.0417'
+    // control: the default window; 0.25 / 0.24 is 1.041666.., rounded down (F8)
+    'five_hour: utilization 0.6, resets 2026-10-17T23:00:00Z, headroom 1.0416 Mtok ((0.9 - 0.05 - 0.6) / 0.24); recorded 1.0416'
   ]);
 });
 
@@ -12956,5 +12956,34 @@ test('thirteenth break test of #193 (F9): an outcome whose dispatch\'s decision 
     'with decision-seq, its decision\'s file gone: rate counts unknown accepted 1',
     'an outcome naming no dispatch: rate counts unknown accepted 1',
     'without decision-seq, the task\'s one decision hand-walked: rate counts fix@T2 accepted 1'
+  ]);
+});
+
+// thirteenth break test of #193 (F8): the headroom was rounded a half up, so it could show more than Gate 4 admits: at
+// utilization 0.79505 it read 0.229 Mtok while a unit of 229000 tokens was refused (projected 0.85001 > 0.85), and a window
+// just past its limit read 0. It is now rounded down at 4 decimals: never more than the window admits, and a window past
+// its limit reads a negative headroom, as one far past it already did
+test('thirteenth break test of #193 (F8): the headroom shown and recorded is rounded down at 4 decimals, never more than Gate 4 admits', () => {
+  const unit = usagePolicy((u) => { Object.assign(u.windows.five_hour, { 'utilization-per-mtok': 1 }); });
+  const read = [];
+  for (const [five, policy] of [[0.79505, USAGE_POLICY_PATH], [0.795, USAGE_POLICY_PATH], [0.85001, USAGE_POLICY_PATH], [0.85005, unit], [0.85, USAGE_POLICY_PATH]]) {
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW, { five }), NOW, policy).code, 0);
+    const s = cli(['usage', '--trace', trace, '--now', NOW, '--policy', policy]);
+    const d = decideOn(req({ taskId: 'f8' }), trace, policy);
+    const c = d.decision.candidates['cc-opus-high'];
+    read.push(`${s.stdout.split('\n').find((l) => l.startsWith('  five_hour: ')).trim().replace(', resets 2026-10-17T23:00:00Z', '')}; recorded ${d.decision.usage.windows.five_hour['headroom-mtok']}; cc-opus-high ${c.eligible ? 'eligible' : `gate ${c['first-failing-gate']}: ${c.reason.replace(/; resets .*$/, '')}`}`);
+  }
+  assert.deepEqual(read, [
+    // 0.054950 / 0.24 is 0.228958..: 0.2289, and the unit of 229000 tokens is past it
+    'five_hour: utilization 0.79505, headroom 0.2289 Mtok ((0.9 - 0.05 - 0.79505) / 0.24); recorded 0.2289; cc-opus-high gate 4: usage window five_hour: projected 0.85001 > 0.85 (stop-at 0.9 - lead-reserve 0.05)',
+    // control: 0.055 / 0.24 is 0.229166..: 0.2291, and the unit is within it
+    'five_hour: utilization 0.795, headroom 0.2291 Mtok ((0.9 - 0.05 - 0.795) / 0.24); recorded 0.2291; cc-opus-high eligible',
+    // just past the limit: -0.0000416.. reads -0.0001, not 0
+    'five_hour: utilization 0.85001, headroom -0.0001 Mtok ((0.9 - 0.05 - 0.85001) / 0.24); recorded -0.0001; cc-opus-high gate 4: usage window five_hour: projected 0.905 > 0.85 (stop-at 0.9 - lead-reserve 0.05)',
+    // an exact half past the limit, at 1 per Mtok: -0.00005 reads -0.0001, not 0
+    'five_hour: utilization 0.85005, headroom -0.0001 Mtok ((0.9 - 0.05 - 0.85005) / 1); recorded -0.0001; cc-opus-high gate 4: usage window five_hour: projected 1.0791 > 0.85 (stop-at 0.9 - lead-reserve 0.05)',
+    // control: at the limit exactly, 0
+    'five_hour: utilization 0.85, headroom 0 Mtok ((0.9 - 0.05 - 0.85) / 0.24); recorded 0; cc-opus-high gate 4: usage window five_hour: projected 0.905 > 0.85 (stop-at 0.9 - lead-reserve 0.05)'
   ]);
 });

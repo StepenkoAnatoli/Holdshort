@@ -204,7 +204,8 @@ const compareRatio = ([a, b], [c, d]) => { const l = a * d; const r = c * b; ret
 // `significant`, to that many significant digits, as the double nearest that decimal: a value computed from doubles
 // first carries their rounding (0.8000000000000002 - 0.8 is 1.1102230246251565e-16, not 2e-16), so a value shown or
 // proposed from an exact one is rounded from it (GPT review of #193, round 49: R49-1). A negative fraction at `places`
-// decimals rounds a half toward +infinity, as Math.round does (a negative headroom, R50-2); at significant digits, its
+// decimals rounds a half toward +infinity, as Math.round does (a negative headroom did, R50-2, until the thirteenth break
+// test of #193 rounded it down: F8, ratioFloor); at significant digits, its
 // magnitude is rounded, as toPrecision rounds
 // a fraction [n, d] whose denominator is a power of ten (as ratioOf's are, and their sums and products), as the decimal
 // it is, unrounded: a value shown where its rounded form would not tell it from the value it is compared with
@@ -232,6 +233,14 @@ function ratioRounded([n, d], places, significant = false) {
   const q = 2n * a + b;
   const f = q / (2n * b) - (q < 0n && q % (2n * b) !== 0n ? 1n : 0n);
   return Number(`${f}e${-k}`);
+}
+// a fraction [n, d] (d > 0) rounded down, toward minus infinity, to `places` decimals, as the double nearest that decimal:
+// a value shown as what a limit admits is never more than it (thirteenth break test of #193: F8)
+function ratioFloor([n, d], places) {
+  const a = n * 10n ** BigInt(places);
+  // BigInt division truncates toward zero, which is the floor only for a quotient >= 0
+  const f = a / d - (a < 0n && a % d !== 0n ? 1n : 0n);
+  return Number(`${f}e${-places}`);
 }
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
@@ -2301,9 +2310,11 @@ function latestReading(readings, nowMs) {
 }
 
 // the headroom, (stop-at - lead-reserve - u) / utilization-per-mtok - since / 1e6 Mtok, counted exactly from the policy
-// and the reading as written and the tokens as a count, and rounded once to 4 decimals, a half up: from doubles, the
-// division multiplied the subtraction's rounding, so (0.3 - 0.1 - 0.2) / 1e-16 was -0.2776 Mtok, not 0 (GPT review of
-// #193, round 50: R50-2).
+// and the reading as written and the tokens as a count, and rounded once to 4 decimals: from doubles, the division
+// multiplied the subtraction's rounding, so (0.3 - 0.1 - 0.2) / 1e-16 was -0.2776 Mtok, not 0 (GPT review of #193, round
+// 50: R50-2). Rounded down, so it is never more than Gate 4 admits: a half up showed 0.229 Mtok at utilization 0.79505,
+// where a unit of 229000 tokens is refused, and 0 for a window just past its limit, which now shows -0.0001 (thirteenth
+// break test of #193: F8).
 // checked before it is written (R44-1): the policy's coefficients and the readings are checked where they are read, but a
 // policy given to computeDecision as an object is not loaded, and JSON writes a non-finite headroom as null
 function headroomMtok(name, w, u, since = 0) {
@@ -2314,7 +2325,7 @@ function headroomMtok(name, w, u, since = 0) {
     // stop-at - lead-reserve - u is left / d; divided by cn / cd, less since / 1e6
     const d = sd * ld * ud;
     const left = sn * ld * ud - ln * sd * ud - un * sd * ld;
-    h = ratioRounded([left * cd * 1000000n - BigInt(since) * d * cn, d * cn * 1000000n], 4);
+    h = ratioFloor([left * cd * 1000000n - BigInt(since) * d * cn, d * cn * 1000000n], 4);
   }
   if (!Number.isFinite(h)) throw invalid(`usage window ${name}: the headroom (${w['stop-at']} - ${w['lead-reserve']} - ${u}) / ${w['utilization-per-mtok']} - ${since} / 1e6 Mtok is not a finite number at 4 decimals; it is not written (JSON writes Infinity as null)`);
   return h;
