@@ -91,6 +91,7 @@ import ast
 import errno
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -627,6 +628,59 @@ class LocalState(unittest.TestCase):
                         self.assertIn(f"{shown}) ==", out)
                         self.assertIn("REGRESSION GATE: all checks PASS" if mode == "pass" else
                                       "REGRESSION GATE: 1 failure(s)", out)
+
+    def test_say_escapes_only_what_the_stream_cannot_write_as_itself(self):
+        """Break test of 05fd206, H4, and GPT review of 05fd206, F1: _say() escaped the whole line where any of it
+        failed the stream's own errors, and nothing where those errors replace. Under the ASCII locale a path's bytes
+        are surrogates that the stream's surrogateescape writes back, yet the em dash of a refusal had the
+        checkout's name shown as `caf\\udcc3\\udca9`; and a stream that replaces (`ascii:replace`) wrote the em
+        dash as `?`. Each character is now written as itself where the stream writes it as itself, and escaped
+        otherwise. A stream of each kind receives the line. Controls: a line the stream holds whole is written
+        unchanged, and a surrogate surrogateescape cannot write back (below U+DC80) is escaped."""
+        line = "(caf\udcc3\udca9-\u0142) \u2014 no check run"
+        for encoding, errors, said, written in (
+                ("ascii", "surrogateescape", line, b"(caf\xc3\xa9-\\u0142) \\u2014 no check run\n"),
+                ("ascii", "replace", line, b"(caf\\udcc3\\udca9-\\u0142) \\u2014 no check run\n"),
+                ("ascii", "strict", line, b"(caf\\udcc3\\udca9-\\u0142) \\u2014 no check run\n"),
+                ("cp1252", "strict", line, b"(caf\\udcc3\\udca9-\\u0142) \x97 no check run\n"),
+                ("utf-8", "surrogateescape", line, "(caf\u00e9-\u0142) \u2014 no check run\n".encode("utf-8")),
+                ("utf-8", "strict", line, b"(caf\\udcc3\\udca9-" + "\u0142) \u2014 no check run\n".encode("utf-8")),
+                ("ascii", "surrogateescape", "control: \udc41 \udcc3", b"control: \\udc41 \xc3\n"),
+                ("ascii", "replace", "control: a line it holds", b"control: a line it holds\n"),
+                ("utf-8", "strict", "control: \u2014", "control: \u2014\n".encode("utf-8"))):
+            with self.subTest(stream=f"{encoding}:{errors}", said=said):
+                raw = io.BytesIO()
+                stream = io.TextIOWrapper(raw, encoding=encoding, errors=errors, newline="\n")
+                gate._say(said, file=stream)
+                stream.flush()
+                self.assertEqual(raw.getvalue(), written)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
+    def test_a_refusal_names_the_gate_s_checkout_by_its_bytes_under_the_ascii_locale(self):
+        """Break test of 05fd206, H4: under main's ASCII locale (LC_ALL=C, PYTHONUTF8=0, PYTHONCOERCECLOCALE=0)
+        the name of the gate's checkout decodes as surrogates, which the stream writes back as the name's bytes,
+        but the em dash of the refusal had the whole line escaped, and the checkout shown as
+        `caf\\udcc3\\udca9`. The gate runs from a checkout at such a name and refuses an unrelated one: the name
+        is now written as its bytes and the dash escaped."""
+        name = os.fsdecode("caf\u00e9".encode("utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            own, unrelated = Path(td).resolve() / name / "checkout", Path(td).resolve() / "unrelated"
+            (own / "tools").mkdir(parents=True)
+            unrelated.mkdir()
+            for file in ("run_regression.py", "git_env.py"):
+                shutil.copy2(TOOLS / file, own / "tools" / file)
+            _git("init", "-q", cwd=own)
+            _git("init", "-q", cwd=unrelated)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+            env.update(LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+            done = subprocess.run([sys.executable, str(own / "tools" / "run_regression.py"),
+                                   gate.LOCAL_STATE_OPTION, str(unrelated)], env=env, capture_output=True, timeout=120)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertNotIn(b"Traceback", done.stderr)
+            self.assertIn(b"is not a checkout of the repository the gate runs in (", done.stdout)
+            self.assertIn(b"/caf\xc3\xa9/checkout) \\u2014 no check run", done.stdout)
+            self.assertNotIn(b"\\udc", done.stdout)
 
     def test_git_s_paths_are_read_as_git_for_windows_prints_them_whatever_python_s_encoding(self):
         """GPT review of af27f30, R35-F2: with Git for Windows the gate read the paths git prints with

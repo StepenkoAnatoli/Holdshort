@@ -441,14 +441,30 @@ def _say(text: str = "", **kw) -> None:
     (macOS under that locale decodes names as UTF-8 and writes ASCII; Windows writes a pipe in its ANSI code page),
     `== name ==` raised after every check before it had passed, and the commit was refused with a traceback (break
     test of 05fd206, H1). A line the stream can hold prints unchanged; one it cannot is written with backslash
-    escapes for what it cannot hold."""
+    escapes for what it cannot hold, and only for that: each character is written as itself where the stream writes
+    it as itself, that is where it encodes, or where it is a byte Python decoded as a surrogate and the stream's
+    surrogateescape (or surrogatepass) writes back. The line was escaped whole: under the ASCII locale, where a
+    path's bytes are such surrogates, the em dash of a refusal had the checkout's name shown as `caf\\udcc3\\udca9`
+    where the stream would have written its bytes (break test of 05fd206, H4). And the stream's own errors decided
+    whether to escape at all, so a stream that replaces (`ascii:replace`) wrote the em dash as `?` (GPT review of
+    05fd206, F1)."""
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
         try:
-            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+            text.encode(encoding)
         except UnicodeEncodeError:
-            text = text.encode(encoding, "backslashreplace").decode(encoding)
+            errors = getattr(stream, "errors", None)
+            back = errors if errors in ("surrogateescape", "surrogatepass") else "strict"
+
+            def written(ch: str) -> str:
+                try:
+                    ch.encode(encoding, back)
+                    return ch
+                except UnicodeEncodeError:
+                    return ch.encode(encoding, "backslashreplace").decode(encoding)
+
+            text = "".join(map(written, text))
     print(text, **kw)
 
 
