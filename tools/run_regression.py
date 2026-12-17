@@ -268,9 +268,11 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     too, so that they fit in the start the cut keeps. Where that line began `error:` and another line came after it in
     the order (since H5, a line of the data that begins with a TAB and then `fatal:` is one), or git's one fatal line
     was longer than the start the cut keeps and another line came after it, the key, file and reason git died on fell in
-    the cut (break test of 4171b61, H1). Where data on both sides of it began one, git's own may still fall in the cut:
-    git gives no other account of where its messages end that reaches this (trace2 reads its settings from the global
-    config before it writes an event, and git can die on that config first). git runs with nothing traced, as the
+    the cut (break test of 4171b61, H1). Each of those is cut only by what they exceed that start together, the shorter
+    whole where it fits in half of it: each was cut to half, so a line that would have fitted beside a short one lost
+    its middle (break test of 4171b61, H4). Where data on both sides of it began one, git's own may still fall in the
+    cut: git gives no other account of where its messages end that reaches this (trace2 reads its settings from the
+    global config before it writes an event, and git can die on that config first). git runs with nothing traced, as the
     credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a trace
     line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message. The lines
     are ranked as git wrote them, and the note says only what was observed: a data line beginning with a TAB and then
@@ -331,11 +333,15 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
         order = lead + [n for n in order if n not in lead and n not in last] + last
         said = "; ".join(lines[n] for n in order)
         if len(said) > GIT_SAID_MAX and len(order) > 1 and lead:
-            share = (keep * 3 // 4 - len("; ") * (len(lead) - 1)) // len(lead)   # all whole in the start the cut keeps
-            for n in lead:
+            room = keep * 3 // 4 - len("; ") * (len(lead) - 1)     # all whole in the start the cut keeps
+            # each cut only by what they exceed it together: the shorter whole where it fits in its share, and the
+            # longer given what the shorter leaves (break test of 4171b61, H4)
+            for i, n in enumerate(sorted(lead, key=lambda n: len(lines[n]))):
+                share = room // (len(lead) - i)
                 if len(lines[n]) > share:                   # its start and its end, as the words' cut keeps
                     head = (share - len(GIT_SAID_CUT)) // 2
                     lines[n] = lines[n][:head] + GIT_SAID_CUT + lines[n][-(share - len(GIT_SAID_CUT) - head):]
+                room -= len(lines[n])
             said = "; ".join(lines[n] for n in order)
         if len(said) > GIT_SAID_MAX:
             said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]

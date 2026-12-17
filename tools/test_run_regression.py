@@ -1175,6 +1175,51 @@ class LocalState(unittest.TestCase):
                 self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
                 checked(why, value)
 
+    def test_the_fatal_lines_that_come_first_are_cut_only_by_what_they_exceed_together(self):
+        """Break test of 4171b61, H4: where git's words did not fit, each of the fatal lines that come first was cut
+        to half of the start the cut keeps, so a line that would have fitted beside a short one lost its middle. Each
+        is now cut only by what they exceed that start together: the shorter whole where it fits in half of it, the
+        longer given what it leaves. git answers at the gate's subprocess.run. Controls: two lines each longer than
+        half are each cut, keeping its start and its end; and words that fit are not cut."""
+        start = (gate.GIT_SAID_MAX - len(gate.GIT_SAID_CUT)) * 3 // 4       # what the cut keeps of their start
+        own = "fatal: bad numeric config value 'x"
+        reason = "' for 'core.abbrev' in file .git/config: invalid unit"
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(checkout), cwd=Path(td))
+            real_run = subprocess.run
+            for case, mine, data, error, whole in (
+                    # (case, git's own fatal line, the data's, which ends git's message, an error line before them,
+                    # whether the data's line is kept whole)
+                    ("a long line beside a short one, both fitting the start", own,
+                     f"fatal: {'z' * 300}MIDDLE{'z' * 150}{reason}", f"error: what git refused {'e' * 600}", True),
+                    ("control: two lines each longer than half", own + "o" * 500,
+                     f"fatal: {'z' * 300}MIDDLE{'z' * 500}{reason}", f"error: what git refused {'e' * 600}", False),
+                    ("control: words that fit", own, f"fatal: {'z' * 300}MIDDLE{reason}", "error: e", True)):
+                with self.subTest(case=case):
+                    stderr = f"{error}\n{mine}\n{data}\n"
+
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(checkout)]:
+                            return subprocess.CompletedProcess(cmd, 128, b"", stderr.encode())
+                        return real_run(cmd, **kwargs)
+
+                    why: list[str] = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(checkout, "--show-toplevel", why=why))
+                    self.assertEqual(len(why), 1, why)
+                    said = why[0].split(": ", 1)[1]
+                    self.assertLessEqual(len(said), gate.GIT_SAID_MAX, said)
+                    lead = said[:start]
+                    self.assertTrue(lead.startswith(data[:100]), lead[:200])        # git's own and the data's,
+                    self.assertIn(reason + "; " + own, lead)                        # each with its end, first
+                    if whole:
+                        self.assertIn(data, said)
+                        self.assertEqual(said.count(gate.GIT_SAID_CUT), 0 if case == "control: words that fit" else 1)
+                    else:
+                        self.assertNotIn("MIDDLE", said)
+                        self.assertEqual(lead.count(gate.GIT_SAID_CUT), 2, lead)
+
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
         """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
         and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po). No line was then told
