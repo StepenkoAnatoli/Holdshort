@@ -290,7 +290,14 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     `replace`. With code page 1252 the git directories `<x>/\u00ca` and `<x>/\u00da` were read
     as `<x>/\u00c3\u0160` and `<x>/\u00c3\u0161`, which Windows' paths take for one, so an
     unrelated checkout was taken for one of the gate's repository; and a checkout whose path is
-    not ASCII was refused."""
+    not ASCII was refused.
+
+    git's words where it fails are read as its paths are (os.fsdecode(); with Git for Windows as
+    UTF-8, a byte that is no UTF-8 replaced), so a path git names in them is the path Python
+    names, and _say() writes its bytes back where the console does. They were read as UTF-8
+    with `replace`: a byte of a path that is no UTF-8 became U+FFFD, and the `git config
+    --global --add safe.directory '<path>'` git gives for a checkout it refuses as another
+    user's named another directory (break test of 4171b61, H3)."""
     def failed(reason: str) -> None:
         if why is not None:
             why.append(reason)
@@ -309,7 +316,9 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
     if done.returncode != 0:
-        wrote = [line for line in done.stderr.decode("utf-8", "replace").split("\n") if line.strip()]  # at LF alone
+        # read as git's paths are, so a path git names is the path Python names (break test of 4171b61, H3)
+        words = done.stderr.decode("utf-8", "replace") if GIT_NAMES_ARE_UTF8 else os.fsdecode(done.stderr)
+        wrote = [line for line in words.split("\n") if line.strip()]  # at LF alone
         lines = [line.strip() for line in wrote]
         # ranked as git wrote them: git begins its own `fatal: ` and `error: ` at the line's start, where a line of
         # its messages' data may begin with blanks (break test of 05fd206, H5)

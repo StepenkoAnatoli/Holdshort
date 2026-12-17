@@ -1220,6 +1220,56 @@ class LocalState(unittest.TestCase):
                         self.assertNotIn("MIDDLE", said)
                         self.assertEqual(lead.count(gate.GIT_SAID_CUT), 2, lead)
 
+    def test_a_path_in_git_s_words_is_the_path_python_names(self):
+        """Break test of 4171b61, H3: git's words were read as UTF-8 with `replace`, so a byte of a path that is no
+        UTF-8 became U+FFFD, and the `git config --global --add safe.directory '<path>'` git gives for a checkout it
+        refuses as another user's named another directory. They are now read as git's paths are: os.fsdecode(), and
+        UTF-8 with Git for Windows. git answers at the gate's subprocess.run; then, on Linux as root, real git refuses
+        a checkout another user owns. Control: a UTF-8 path, read as before where Python's file system encoding is
+        UTF-8."""
+        def named(path: bytes) -> str:
+            return path.decode("utf-8", "replace") if gate.GIT_NAMES_ARE_UTF8 else os.fsdecode(path)
+
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            for case, path in (("a path that is no UTF-8", b"/x/lat\xe9"),
+                               ("control: a UTF-8 path", b"/x/caf\xc3\xa9")):
+                with self.subTest(case=case):
+                    stderr = (b"fatal: detected dubious ownership in repository at '" + path + b"'\nTo add an "
+                              b"exception for this directory, call:\n\n\tgit config --global --add safe.directory '"
+                              + path + b"'\n")
+
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, 128, b"", stderr)
+                        return real_run(cmd, **kwargs)
+
+                    why: list[str] = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                    self.assertEqual(why, [f"git exited 128: fatal: detected dubious ownership in repository at "
+                                           f"'{named(path)}'; To add an exception for this directory, call:; git "
+                                           f"config --global --add safe.directory '{named(path)}'"])
+                    if not gate.GIT_NAMES_ARE_UTF8:
+                        self.assertNotIn("\ufffd", why[0])
+
+        if not (sys.platform.startswith("linux") and os.geteuid() == 0):
+            self.skipTest("real git refuses another user's checkout to a test that can make one: Linux, as root")
+        with tempfile.TemporaryDirectory() as td:
+            theirs = os.fsencode(str(Path(td).resolve())) + b"/lat\xe9"
+            _git("init", "-q", os.fsdecode(theirs), cwd=Path(td))
+            for top, dirs, files in os.walk(theirs):
+                for entry in [top] + [os.path.join(top, n) for n in dirs + files]:
+                    os.lchown(entry, 54321, 54321)
+            why = []
+            if gate._git_path(Path(os.fsdecode(theirs)), "--show-toplevel", why=why) is not None:
+                self.skipTest("git here does not refuse a checkout another user owns (safe.directory)")
+            self.assertIn("dubious ownership", why[0])
+            self.assertIn(f"'{os.fsdecode(theirs)}'", why[0])
+            self.assertNotIn("\ufffd", why[0])
+
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
         """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
         and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po). No line was then told
