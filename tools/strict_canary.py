@@ -1423,15 +1423,18 @@ class StrictCanary:
     def _closed_pr_found(self, open_listing) -> str:
         """After a create whose answer was lost (a 2xx with no usable number,
         or no answer at all) and no open pull request on the branch, read the
-        closed listing. "settled" when an entry of this run there, or one
-        bearing its number, is merged (PROTECTION REGRESSED, whatever else
-        the listings say), or when exactly one pull request of this run is in
-        the closed listing, with a usable number and state "closed", and every
-        other entry that bears its number, in either listing and however
-        incomplete, agrees: none in the open listing, none with another state
-        (it needs no closing). "unsettled" when the listing shows this run's
-        pull request but not in that form; "absent" when it shows none or
-        cannot be read. The caller decides what the last two mean."""
+        closed listing. "settled" when merged evidence about this run's pull
+        request is there (PROTECTION REGRESSED, whatever else the listings
+        say): a full match of this run that is merged, or an entry, in either
+        listing and however incomplete, whose number is a positive int that a
+        full match of this run bears and that is merged. Also "settled" when
+        exactly one pull request of this run is in the closed listing, with a
+        usable number and state "closed", and every other entry that bears its
+        number agrees: none in the open listing, none with another state, none
+        with a malformed number (it needs no closing). "unsettled" when the
+        listing shows this run's pull request but not in either form;
+        "absent" when it shows none or cannot be read. The caller decides
+        what the last two mean."""
         owner = self.repo.split("/", 1)[0]
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
@@ -1450,25 +1453,35 @@ class StrictCanary:
             name = f"#{number}" if positive_int(number) else "(number not readable)"
             self._merged_found(name)
             return "settled"
-        # Uniqueness and a usable number first: they say which pull request
-        # the other entries can be evidence about.
+        opened = open_listing if isinstance(open_listing, list) else []
+        # Identifying the pull request is separate from settling it. Every
+        # positive-int number a full match of this run bears names a pull
+        # request of this run (its head commit carries this run's nonce),
+        # however many full matches there are and whether or not they agree.
+        # Merged evidence under one of those numbers outranks any state that
+        # disagrees with it. Only an entry whose own number is a positive int
+        # is evidence: 99.0 == 99 in Python, but a malformed number says
+        # nothing about #99.
+        ours = {_field(pull, "number") for pull in closed if positive_int(_field(pull, "number"))}
+        evidence = [
+            pull for listing in (opened, pulls) for pull in listing
+            if isinstance(pull, dict) and positive_int(_field(pull, "number"))
+            and _field(pull, "number") in ours and _merged(pull)
+        ]
+        if evidence:
+            self._merged_found(f"#{_field(evidence[0], 'number')}")
+            return "settled"
+        # Settling a pull request as already closed keeps the strict gate:
+        # exactly one full match, with a usable number.
         if len(closed) != 1 or not positive_int(_field(closed[0], "number")):
             return "unsettled"
         number = closed[0]["number"]
-        opened = open_listing if isinstance(open_listing, list) else []
         same = [
             pull for listing in (opened, pulls)
             for pull in listing if isinstance(pull, dict) and _field(pull, "number") == number
         ]
-        # Merged evidence about that number outranks any state that
-        # disagrees with it, the candidate's own included. Only an entry
-        # whose number is itself a positive int is evidence: 99.0 == 99 in
-        # Python, but a malformed number says nothing about #99.
-        if any(_merged(pull) for pull in same if positive_int(_field(pull, "number"))):
-            self._merged_found(f"#{number}")
-            return "settled"
         # A malformed entry bearing the number contradicts the listing:
-        # nothing is settled by it, in either direction.
+        # nothing is settled by it.
         if not all(positive_int(_field(pull, "number")) for pull in same):
             return "unsettled"
         # Then state: a listing with one closed and one open entry for this

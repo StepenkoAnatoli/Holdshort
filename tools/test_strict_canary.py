@@ -3462,6 +3462,81 @@ class ReviewRound071af82(unittest.TestCase):
         self.assertNotIn("Each test is red on 8c00d58", BreakTest8c00d58.__doc__)
 
 
+class ReviewRound9afd91f(unittest.TestCase):
+    """GPT review of 9afd91f. Each test is red on 9afd91f, except those named
+    control_, which pin behaviour that must not change."""
+
+    MERGED_AT = ReviewRound071af82.MERGED_AT
+
+    def _lost(self, listing, with_status):
+        return ReviewRound071af82._lost(self, listing, with_status)
+
+    def _both(self, listing, check):
+        """Run `check(api, canary, code)` on both lost-create paths."""
+        for with_status in (True, False):
+            with self.subTest(with_status=with_status):
+                check(*self._lost(listing, with_status))
+
+    def _assert_alarm(self, canary, code, number):
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn(f"PROTECTION REGRESSED: pull request #{number} of this run", canary.failure)
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+
+    def _assert_unresolved(self, api, canary, code):
+        ReviewRound071af82._assert_unresolved(self, api, canary, code)
+
+    def _closed(self, number):
+        return {"number": number, "state": "closed", "merged_at": None}
+
+    def _raw_merged(self, number):
+        return {"raw": True, "number": number, "state": "closed", "merged_at": self.MERGED_AT}
+
+    # How the full matches of this run can identify the number, and what
+    # merged evidence under that number does in each case.
+
+    def test_f1_duplicate_full_matches_of_one_number_still_read_its_merged_evidence(self):
+        # GPT's case: two identical full matches of #99, closed and
+        # unmerged, and an incomplete #99 that is merged.
+        listing = [self._closed(99), self._closed(99), self._raw_merged(99)]
+        self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
+
+    def test_f1_full_matches_that_disagree_on_the_number_read_evidence_for_each(self):
+        # #99 and #100 are both this run's (head commit with its nonce);
+        # merged evidence under either is evidence about this run's PR.
+        for evidence in (100, 99):
+            listing = [self._closed(99), self._closed(100), self._raw_merged(evidence)]
+            self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, evidence))
+
+    def test_f1_a_full_match_without_a_usable_number_does_not_hide_one_that_has_it(self):
+        listing = [self._closed(None), self._closed(99), self._raw_merged(99)]
+        self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
+
+    def test_control_no_usable_number_in_any_full_match_means_no_companion_evidence(self):
+        # With no number to tie it to, a merged companion row is about no
+        # known pull request of this run: unresolved, no alarm.
+        listing = [self._closed(None), self._raw_merged(99)]
+        self._both(listing, self._assert_unresolved)
+
+    def test_control_evidence_under_another_number_is_not_this_runs(self):
+        listing = [self._closed(99), self._closed(99), self._raw_merged(101)]
+        self._both(listing, self._assert_unresolved)
+
+    def test_control_a_malformed_companion_number_is_still_no_evidence(self):
+        listing = [self._closed(99), self._closed(99), self._raw_merged(99.0)]
+        self._both(listing, self._assert_unresolved)
+
+    def test_control_duplicates_without_merged_evidence_never_settle_as_already_closed(self):
+        for listing in ([self._closed(99), self._closed(99)],
+                        [self._closed(99), self._closed(100)]):
+            self._both(listing, self._assert_unresolved)
+
+    def test_control_a_merged_full_match_still_raises_the_alarm_directly(self):
+        listing = [self._closed(99), dict(self._closed(99), merged_at=self.MERGED_AT)]
+        self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
+
+
+
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
     reads that only gather evidence of update-branch's provenance are retried
