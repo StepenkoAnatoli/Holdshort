@@ -13011,3 +13011,22 @@ test('thirteenth break test of #193 (F10): the decision records the reading age 
     'no reading: recorded null min, null ms'
   ]);
 });
+
+// thirteenth break test of #193 (F11): the Brief's allowance.cash was the all-in bound's double sum rounded up at 4
+// decimals, so the double's error was rounded up with it: 32000 tokens to cc-opus-high, $0.64 of work and $1.00 of brief
+// overhead, summed to 1.6400000000000001 and were handed on as $1.6401 beside an all-in-bound-usd of 1.64. The bound is
+// now summed exactly from its parts, the tokens times the prices as written, and the cash is that sum rounded up
+test('thirteenth break test of #193 (F11): the Brief\'s cash is the exact all-in bound rounded up, so it equals a bound of 4 decimals', () => {
+  const read = [];
+  for (const estimatedTokens of [32000, 30000, 32001]) {
+    const d = run(req({ taskId: 'f11', estimatedTokens }), { traceDir: tmp() });
+    read.push(`${estimatedTokens} tokens: ${d.route}; all-in-bound-usd ${d.decision['all-in-bound-usd']}; allowance.cash ${d.brief.allowance.cash}`);
+  }
+  assert.deepEqual(read, [
+    '32000 tokens: delegate; all-in-bound-usd 1.64; allowance.cash 1.64',
+    // control: a sum the doubles hold exactly
+    '30000 tokens: delegate; all-in-bound-usd 1.6; allowance.cash 1.6',
+    // control: an exact bound of 1.64002 is shown to the nearest $0.0001 and handed on rounded up (R47-6)
+    '32001 tokens: delegate; all-in-bound-usd 1.64; allowance.cash 1.6401'
+  ]);
+});

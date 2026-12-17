@@ -124,17 +124,6 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function briefFingerprint(brief) { return sha256(canonicalJson(brief)); }
 const round4 = (x) => Math.round(x * 1e4) / 1e4;
 const round6 = (x) => Math.round(x * 1e6) / 1e6;
-// a cash bound written into a Brief or a speculative set's shared budget (a speculative decision's all-in-bound-usd):
-// the computed amount rounded up to the four decimals those carry, never to the nearest, so a positive bound is never
-// handed on as less, $0 included. A candidate's bounds, and a direct or delegate decision's all-in-bound-usd, stay
-// shown to the nearest $0.0001 (GPT review of #193, round 47: R47-6). Where a double has no four decimals left (above
-// about $9e11) the computed amount is kept as it is
-const ceil4 = (x) => {
-  const r = round4(x);
-  if (r >= x) return r;
-  const up = round4(r + 1e-4);
-  return up >= x ? up : x;
-};
 const usd = (x) => `$${x.toFixed(2)}`;
 const isStr = (v) => typeof v === 'string' && v.length > 0;
 const isStrArray = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
@@ -242,6 +231,27 @@ function ratioFloor([n, d], places) {
   const f = a / d - (a < 0n && a % d !== 0n ? 1n : 0n);
   return Number(`${f}e${-places}`);
 }
+// a cash bound written into a Brief or a speculative set's shared budget (a speculative decision's all-in-bound-usd): the
+// exact bound [n, d] (n >= 0, d > 0) rounded up to the four decimals those carry, never to the nearest, so a positive
+// bound is never handed on as less, $0 included. A candidate's bounds, and a direct or delegate decision's
+// all-in-bound-usd, stay shown to the nearest $0.0001 (GPT review of #193, round 47: R47-6). Rounded up from the exact
+// sum of its parts, not from their double sum, whose error was rounded up with it: $0.64 + $1.00 summed to
+// 1.6400000000000001 and a Brief of $1.6401 beside a bound of 1.64 (thirteenth break test of #193: F11). The double nearest
+// that decimal, or, where doubles are spaced wider than its last place (above about $9e11) and that one is below the
+// bound, the next double up, so the cash is never less than the bound
+function cashCeil([n, d], places = 4) {
+  const a = n * 10n ** BigInt(places);
+  const x = Number(`${a / d + (a % d !== 0n ? 1n : 0n)}e${-places}`);
+  if (!Number.isFinite(x) || compareRatio(ratioOf(x), [n, d]) >= 0) return x;
+  const v = new DataView(new ArrayBuffer(8));
+  v.setFloat64(0, x);
+  v.setBigUint64(0, v.getBigUint64(0) + 1n);
+  return v.getFloat64(0);
+}
+// a part of a cash bound exactly, as a fraction: a count of tokens at a price per million tokens, the price as written
+// (F11)
+const tokensAt = (tokens, rate) => { const [rn, rd] = ratioOf(rate); return [BigInt(tokens) * rn, rd * 1000000n]; };
+const addRatio = ([a, b], [c, d]) => [a * d + c * b, b * d];
 function slug(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'unit';
 }
@@ -2877,17 +2887,21 @@ function bounds(ctx, pr, kind) {
   if (rate === null) return null;
   const work = (ctx.tokens * rate) / 1e6;
   // a positive count of tokens at a positive price costs something, but the product can underflow a double to 0 (one
-  // token at 5e-324 per million), which ceil4 leaves at 0, so a Brief of $0 was handed on (GPT review of #193, round 48:
+  // token at 5e-324 per million), which the cash then rounded up from the double left at 0, so a Brief of $0 was handed
+  // on (GPT review of #193, round 48:
   // R48-6): the part is named, and Gate 4 refuses it. A price of 0 is a bound of 0, as written
   const lost = (part, tokens, r, v, whose) => (tokens > 0 && r > 0 && v === 0 ? { part, tokens, rate: r, whose } : null);
-  if (kind === 'direct') return { work, review: 0, overhead: 0, allIn: work, rate, underflow: lost('work', ctx.tokens, rate, work, pr.model) };
+  // the bound exactly, from the counts and the prices as written, which the cash handed on is rounded up from (F11)
+  const workExact = tokensAt(ctx.tokens, rate);
+  if (kind === 'direct') return { work, review: 0, overhead: 0, allIn: work, rate, underflow: lost('work', ctx.tokens, rate, work, pr.model), allInExact: workExact };
   const review = ctx.reviewer ? ctx.reviewer.bound : 0;
   const overheadTokens = ctx.policy.economics['delegate-overhead-tokens'];
   const overhead = (overheadTokens * ctx.leadRate) / 1e6;
   const underflow = lost('work', ctx.tokens, rate, work, pr.model)
     ?? (ctx.reviewer ? lost('review', ctx.reviewer.tokens, ctx.reviewer.rate, review, `the reviewer ${ctx.reviewer.id}`) : null)
     ?? lost('overhead', overheadTokens, ctx.leadRate, overhead, `the lead ${ctx.policy.economics['lead-direct-profile']}`);
-  return { work, review, overhead, allIn: work + review + overhead, rate, underflow };
+  const allInExact = addRatio(addRatio(workExact, ctx.reviewer ? tokensAt(ctx.reviewer.tokens, ctx.reviewer.rate) : [0n, 1n]), tokensAt(overheadTokens, ctx.leadRate));
+  return { work, review, overhead, allIn: work + review + overhead, rate, underflow, allInExact };
 }
 
 function isRepair(ctx, pr) {
@@ -2959,8 +2973,8 @@ function evaluate(ctx, id, kind) {
   if (fail) return { id, kind, eligible: false, 'first-failing-gate': fail.gate, reason: fail.reason, walkthrough };
   const b = out.bounds;
   return {
-    id, kind, eligible: true, 'all-in-bound-usd': round4(b.allIn), 'work-bound-usd': round4(b.work),
-    'review-bound-usd': round4(b.review), 'overhead-bound-usd': round4(b.overhead), walkthrough, _allIn: b.allIn, _rate: b.rate,
+    id, kind, eligible: true, 'all-in-bound-usd': ratioRounded(b.allInExact, 4), 'work-bound-usd': round4(b.work),
+    'review-bound-usd': round4(b.review), 'overhead-bound-usd': round4(b.overhead), walkthrough, _allIn: b.allIn, _allInExact: b.allInExact, _rate: b.rate,
     _effort: effortRank(pr.effort), _usage: out.usage ?? null
   };
 }
@@ -3083,7 +3097,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
       chosen = set[0];
       specSet = {
         candidates: set.map((r) => ({ profile: r.id, weight: 1.0 })), 'max-parallel': set.length,
-        'shared-budget': { cash: ceil4(set.reduce((s, r) => s + r._allIn, 0)), calls: set.length, 'cash-basis': 'estimate-only' },
+        'shared-budget': { cash: cashCeil(set.reduce((s, r) => addRatio(s, r._allInExact), [0n, 1n])), calls: set.length, 'cash-basis': 'estimate-only' },
         'cancel-policy': 'first-success', 'winner-owns': true
       };
       validateSpeculativeSet(specSet, { callsRemaining: slots });
@@ -3127,7 +3141,7 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
       'non-goals': nonGoals,
       isolation,
       'branch-hint': branchHint(req.unit),
-      allowance: { cash: route === 'speculative' ? specSet['shared-budget'].cash : ceil4(chosen._allIn), calls: st.callsLimit - st.callsUsed, deadline: deadlineIso, 'cash-basis': 'estimate-only' },
+      allowance: { cash: route === 'speculative' ? specSet['shared-budget'].cash : cashCeil(chosen._allInExact), calls: st.callsLimit - st.callsUsed, deadline: deadlineIso, 'cash-basis': 'estimate-only' },
       attempts: st.repairsAllowed - st.repairsUsed - repair,
       'stop-triggers': [
         `verification failure -> outcome record, then a fresh decision; at most ${st.repairsAllowed} same-profile repair per task`,
