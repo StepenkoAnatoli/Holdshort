@@ -2040,7 +2040,9 @@ A speculative decision's `usage-tokens` is that sum, so `dispatch` re-checks the
 
 The decision file carries
 `usage: { reading-ts, reading-age-minutes, dispatched-not-in-reading-tokens, windows: { <w>: { utilization, resets-at, projected, headroom-mtok } } }`.
-`projected` is the chosen profile's projection (the set's, for speculative), `null` when the route is blocked. It
+`projected` is the chosen profile's projection (the set's, for speculative), `null` when the route is blocked.
+`headroom-mtok` is the window's headroom (below), `null` for a window that has reset since the reading, which says
+nothing about the new window, as `usage` withholds it (thirteenth break test of #193: H7). It
 also carries `usage-tokens`, the tokens projected for the chosen profile (the set's sum, for speculative). The decision ledger record carries `usage-tokens` as an additive
 field. The Gate 4 note in the walkthrough names the binding window (`usage window five_hour binds: projected
 0.2273 <= 0.65` for a default `build-core` unit against the reading above). `projected`, and the note's two numbers,

@@ -2416,8 +2416,11 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
     if (!r) continue;
     // no headroom where the tokens dispatched and not in the reading are not a known count: past 2^53 - 1 (R45-1), or with
     // a dispatch whose usage-tokens are unknown, which the headroom left out, so a window was shown its full headroom
-    // beside dispatched-not-in-reading-tokens null (thirteenth break test of #193: H6)
-    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? ownValue(chosenProjected, name) : null, 'headroom-mtok': since.inexact || since.unknown ? null : headroomMtok(name, w, r.utilization, since.tokens) });
+    // beside dispatched-not-in-reading-tokens null (thirteenth break test of #193: H6). None either for a window reset
+    // since the reading, which says nothing about the new window: the usage summary withheld it, the decision recorded
+    // the old window's (thirteenth break test of #193: H7)
+    const reset = !(nowMs < isoMs(r['resets-at']));
+    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? ownValue(chosenProjected, name) : null, 'headroom-mtok': since.inexact || since.unknown || reset ? null : headroomMtok(name, w, r.utilization, since.tokens) });
   }
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown || since.inexact ? null : since.tokens, windows };
 }

@@ -12765,3 +12765,24 @@ test('thirteenth break test of #193 (H6): no headroom is shown or recorded while
     'control: decided with the windows: five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom 2.4793 Mtok ((0.9 - 0.05 - 0.2) / 0.24 - 0.229 dispatched and not in the reading) | seven_day: utilization 0.05, resets 2026-10-23T19:00:00Z, headroom 13.1043 Mtok ((0.9 - 0.05 - 0.05) / 0.06 - 0.229 dispatched and not in the reading); recorded 229000, 2.4793, 13.1043'
   ]);
 });
+
+// thirteenth break test of #193 (H7): a decision recorded the headroom of a window that had reset since the reading, the
+// old window's, though the reading says nothing about the new one; the usage summary withholds it ("reset since the
+// reading"). It is recorded as null
+test('thirteenth break test of #193 (H7): no headroom is recorded for a window that has reset since the reading', () => {
+  const read = [];
+  const trace = tmp();
+  assert.equal(usageCli(trace, rateLimitInfo(NOW, { five: 0.8, fiveResetMs: 10 * 60000 }), NOW).code, 0);
+  // control +5 min: before the reset; +10 min: at it (equality is a reset); +20 min: after it
+  for (const min of [5, 10, 20]) {
+    const at = isoAt(NOW_MS + min * 60000);
+    const s = cli(['usage', '--trace', trace, '--now', at, '--policy', USAGE_POLICY_PATH]);
+    const w = decideOn(req({ taskId: `h7-${min}`, now: at }), trace).decision.usage.windows;
+    read.push(`+${min} min: ${s.stdout.split('\n').find((l) => l.startsWith('  five_hour: ')).trim()}; recorded five_hour ${w.five_hour['headroom-mtok']}, seven_day ${w.seven_day['headroom-mtok']}`);
+  }
+  assert.deepEqual(read, [
+    '+5 min: five_hour: utilization 0.8, resets 2026-10-17T19:10:00Z, headroom 0.2083 Mtok ((0.9 - 0.05 - 0.8) / 0.24); recorded five_hour 0.2083, seven_day 13.3333',
+    '+10 min: five_hour: utilization 0.8, resets 2026-10-17T19:10:00Z: reset since the reading; refresh with route.mjs usage; recorded five_hour null, seven_day 13.3333',
+    '+20 min: five_hour: utilization 0.8, resets 2026-10-17T19:10:00Z: reset since the reading; refresh with route.mjs usage; recorded five_hour null, seven_day 13.3333'
+  ]);
+});
