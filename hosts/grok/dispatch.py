@@ -122,6 +122,13 @@ TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID
 # under both locks. Files of two generations, or one file without its partner, are refused (nothing reserved, issued
 # or sent): a ledger is started afresh by moving both files aside together.
 GENERATION_LINE_BYTES = len("generation ") + 32 + 1
+# Real mode's format marker (GPT round 27 on #187, R27-F1): real mode writes this record in the ledger, right after its
+# generation record, when it creates a pair (or finds one holding nothing but its generation records), and uses no
+# pair without it. Pairs written before the "unsettled" class may record a verified reply whose settlement failed as
+# "completed" (cost "-"), which would reset a task's repair count, and no reader can tell that line from a settled
+# one: such a pair is refused in real mode, never reinterpreted (start a fresh pair). Mock mode neither writes nor
+# needs it; a mock pair without it is unchanged.
+REAL_FORMAT_RECORD = "format real-2"
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
@@ -720,8 +727,10 @@ def _sync_dir_chain(d: Path) -> None:
 
 def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
-    else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size). Both files must
-    begin with the same "generation <32 hex>" record (see Capacity); after it the ledger holds one reservation per line,
+    else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size, real_format).
+    Both files must begin with the same "generation <32 hex>" record (see Capacity); the ledger may then hold real
+    mode's REAL_FORMAT_RECORD, once, as its second record (real_format); after it the ledger holds one reservation per
+    line,
     "<64-hex decision hash> <task id>" (see Job identity), each decision reserved once, and the auth ledger only the
     records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex decision> <64 hex auth.json sha256>" (a new
     nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
@@ -734,7 +743,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     auth_path = _auth_ledger(path)
     issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
     committed, previous = set(), []  # previous: the auth record read last
-    agen, lgen = [], []
+    agen, lgen, marked, ledger_records = [], [], [], []
 
     def generation(name, parts, box):
         if box:
@@ -772,7 +781,11 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
 
     def ledger_entry(parts):
         # one reservation per line, a decision hash and its task id, each decision reserved once (GPT on 26570ad, 7)
+        ledger_records.append(1)
         if generation(path.name, parts, lgen):
+            return
+        if " ".join(parts) == REAL_FORMAT_RECORD and len(ledger_records) == 2:  # right after the generation record
+            marked.append(True)
             return
         if len(parts) != 2 or not HEX64.fullmatch(parts[0]) or not TASK_ID.fullmatch(parts[1]) or parts[0] in reserved:
             raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
@@ -807,7 +820,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
                       "(was the ledger replaced without its .auth?); refusing")
     return types.SimpleNamespace(generation=lgen[0], reserved=reserved, jobs=jobs, issued=issued, consumed=consumed,
-                                 outcomes=outcomes, committed=committed, ledger_size=ledger_size, auth_size=auth_size)
+                                 outcomes=outcomes, committed=committed, ledger_size=ledger_size, auth_size=auth_size,
+                                 real_format=bool(marked))
 
 
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -938,7 +952,7 @@ def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
     return issued_decisions <= reserved
 
 
-def _reserve(path: Path, h: str, job: str):
+def _reserve(path: Path, h: str, job: str, real: bool = False):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
     (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
@@ -949,7 +963,10 @@ def _reserve(path: Path, h: str, job: str):
     refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
     after the hash is reserved or the child started. The generation returned is the one the issuance must find.
     job, the decision's task id, is reserved with the hash in one line; a task id with an earlier dispatch not known to
-    have stopped before its request is refused (OSError) before anything is recorded (see Job identity)."""
+    have stopped before its request is refused (OSError) before anything is recorded (see Job identity).
+    real (real mode): the pair must carry REAL_FORMAT_RECORD; a new pair, or one holding nothing but its generation
+    records, gets it here, and any other pair without it is refused (OSError) before anything is recorded (GPT round 27
+    on #187, R27-F1)."""
     auth_path = _auth_ledger(path)
     with _flocked(path, auth_path) as (ledger_fd, auth_fd):
         pair = _read_pair(path, ledger_fd, auth_fd)
@@ -957,14 +974,30 @@ def _reserve(path: Path, h: str, job: str):
             gen = secrets.token_hex(16)
             _append_line(auth_path, f"generation {gen}", auth_fd)  # each flushed as it is written
             _append_line(path, f"generation {gen}", ledger_fd)
+            if real:
+                _append_line(path, REAL_FORMAT_RECORD, ledger_fd)
             _sync_dir_chain(path.parent)  # the pair's names, and the directories on the way to them
             pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
-                                         outcomes={}, committed=set(), ledger_size=GENERATION_LINE_BYTES,
-                                         auth_size=GENERATION_LINE_BYTES)
+                                         outcomes={}, committed=set(), auth_size=GENERATION_LINE_BYTES,
+                                         ledger_size=GENERATION_LINE_BYTES + (len(REAL_FORMAT_RECORD) + 1 if real
+                                                                              else 0),
+                                         real_format=real)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
+            if real and not pair.real_format:  # nothing recorded yet: real mode marks it as its own
+                _append_line(path, REAL_FORMAT_RECORD, ledger_fd)
+                pair.ledger_size += len(REAL_FORMAT_RECORD) + 1
+                pair.real_format = True
             os.fsync(auth_fd)
             os.fsync(ledger_fd)
             _sync_dir_chain(path.parent)
+        if real and not pair.real_format:
+            raise OSError(f"ledger pair {path.name} and {auth_path.name} was not written by this real mode (it has no "
+                          f"{REAL_FORMAT_RECORD!r} record): it may predate the \"unsettled\" outcome class, whose "
+                          "earlier \"completed\" lines cannot be trusted to reset a task's repair count. Start a fresh "
+                          "ledger pair for real mode: stop every dispatcher using this one, move both files aside "
+                          "together and keep them as the record of its dispatches (spend stays in the spend ledger), "
+                          "and follow \"Real mode's ledger pairs\" in hosts/grok/README.md first; nothing reserved, "
+                          "issued or sent; refusing")
         if h in pair.reserved:
             return None
         if not TASK_ID.fullmatch(job):
@@ -2234,7 +2267,9 @@ def main(argv=None) -> int:
             why = real_supervisor_problem(args)
         generation = None
         if why is None:
-            generation = _reserve(args.ledger, dec["decision-sha256"], dec["task-id"])
+            # real=True in real mode only: mock mode calls it as #185 did (its tests wrap _reserve with three arguments)
+            generation = (_reserve(args.ledger, dec["decision-sha256"], dec["task-id"], real=True)
+                          if args.real_openrouter else _reserve(args.ledger, dec["decision-sha256"], dec["task-id"]))
             if generation is None:
                 why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used

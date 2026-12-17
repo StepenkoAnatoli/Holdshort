@@ -5679,6 +5679,100 @@ class Coord26_RealOutcomes(Base):
         a = self.used.with_name(self.used.name + ".auth")
         self.assertNotIn(dec3["decision-sha256"], self.used.read_text() + a.read_text(), "the refusal reserved it")
 
+    def test_a_ledger_pair_from_before_the_unsettled_class_is_refused_in_real_mode(self):
+        # GPT round 27 on #187, R27-F1: a pair written before "unsettled" may record a verified reply whose settlement
+        # failed as "completed" (cost "-"), which resets the repair count; the reader cannot tell it from a settled one.
+        # Real mode therefore uses only pairs it marked when it created them (the "format real-2" record) and refuses
+        # any other before any reservation or request, without reinterpreting old lines. Here: a cut-off reply, then
+        # its repair recorded "completed" with cost "-" and no marker, as the old writer left it; a third decision
+        self.fresh()
+        cut = Recorder(payload=dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]))
+        _, child1, dec1, D, OR = self.run_one(cut)
+        self.assertEqual(child1, D.RESPONSE_UNVERIFIED, self.out)
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=15000))
+        rc2, _, D, OR = self.dispatch(bp, pp, dp, rec=Recorder(payload=reply()))
+        self.assertEqual(rc2, 0, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["length", "completed"])
+        auth = self.used.with_name(self.used.name + ".auth")
+        old = [ln for ln in self.used.read_text().splitlines() if not ln.startswith("format ")]
+        self.used.write_text("".join(ln + "\n" for ln in old))  # no marker, as the old writer left the pair
+        lines = auth.read_text().splitlines()
+        lines = [" ".join(ln.split()[:9] + ["-"]) if ln.startswith("outcome ") and ln.split()[4] == "completed"
+                 else ln for ln in lines]  # its settlement failed: cost "-"
+        auth.write_text("".join(ln + "\n" for ln in lines))
+        spent = OR.spent_micro(self.spend)
+        bp, pp, dp, dec3 = self.decided(brief=self.brief(estimatedTokens=17000))
+        self.assertEqual(dec3["task-id"], dec1["task-id"])
+        rec3 = Recorder(payload=reply())
+        rc3, _, D, OR = self.dispatch(bp, pp, dp, rec=rec3)
+        self.assertEqual((rc3, rec3.calls), (D.REFUSED, []), self.out)
+        self.assertIn("Start a fresh ledger pair", self.out)
+        self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
+        self.assertNotIn(dec3["decision-sha256"], self.used.read_text() + auth.read_text(), "the refusal reserved it")
+
+    def test_real_mode_marks_the_pairs_it_creates_and_mock_mode_never_needs_the_mark(self):
+        # GPT round 27 on #187, R27-F1: the marker is written with a new pair (or added to a pair holding nothing but
+        # its generation records, an interrupted start), right after the ledger's generation record; mock mode writes
+        # none and accepts pairs with or without it
+        self.fresh()
+        rc, child, dec, D, OR = self.run_one(Recorder(payload=reply()))
+        self.assertEqual((rc, child), (0, 0), self.out)
+        lines = self.used.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("generation "), lines)
+        self.assertEqual(lines[1], D.REAL_FORMAT_RECORD, lines)
+        self.assertEqual(sum(ln == D.REAL_FORMAT_RECORD for ln in lines), 1, lines)
+        auth = self.used.with_name(self.used.name + ".auth")
+        self.assertNotIn("format ", auth.read_text())
+        # an interrupted start: only the generation records; real mode adds its marker and proceeds
+        self.fresh()
+        gen, auth = "0" * 32, self.used.with_name(self.used.name + ".auth")
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        for f in (self.used, auth):
+            f.write_text(f"generation {gen}\n")
+            f.chmod(0o600)  # as the dispatcher creates them
+        rc, child, dec, D, OR = self.run_one(Recorder(payload=reply()))
+        self.assertEqual((rc, child), (0, 0), self.out)
+        self.assertEqual(self.used.read_text().splitlines()[:2], [f"generation {gen}", D.REAL_FORMAT_RECORD])
+        # the reader takes the marker only right after the generation record, once
+        with D._flocked(self.used, auth) as (lfd, afd):
+            self.assertTrue(D._read_pair(self.used, lfd, afd).real_format)
+        text = self.used.read_text()
+        for name, bad in (("twice", text + D.REAL_FORMAT_RECORD + "\n"),
+                          ("after a reservation", text.replace(D.REAL_FORMAT_RECORD + "\n", "")
+                           + D.REAL_FORMAT_RECORD + "\n"),
+                          ("another version", text.replace(D.REAL_FORMAT_RECORD, "format real-9"))):
+            with self.subTest(name):
+                self.used.write_text(bad)
+                with D._flocked(self.used, auth) as (lfd, afd), self.assertRaises(OSError):
+                    D._read_pair(self.used, lfd, afd)
+        self.used.write_text(text)
+        # only the ledger holds it: the auth ledger, after its generation record, never does
+        atext = auth.read_text()
+        first, rest = atext.split("\n", 1)
+        with self.subTest("in the auth ledger"):
+            auth.write_text(f"{first}\n{D.REAL_FORMAT_RECORD}\n{rest}")
+            with D._flocked(self.used, auth) as (lfd, afd), self.assertRaises(OSError):
+                D._read_pair(self.used, lfd, afd)
+        auth.write_text(atext)
+
+    def test_real_mode_refuses_a_pair_mock_mode_made(self):
+        # GPT round 27 on #187, R27-F1 (the coordinator): a pair mock mode created and reserved in carries no marker;
+        # real mode refuses it before any reservation or request, as it does a pair from before the unsettled class
+        self.fresh()
+        D = load("dispatch.py")
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        self.assertIsNotNone(D._reserve(self.used, "a" * 64, "mock-task"))  # mock mode's call: no real=
+        self.assertNotIn("format ", self.used.read_text())
+        before = (self.used.read_text(), self.used.with_name(self.used.name + ".auth").read_text())
+        bp, pp, dp, dec = self.decided()
+        rec = Recorder(payload=reply())
+        rc, _, D, OR = self.dispatch(bp, pp, dp, rec=rec)
+        self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+        self.assertIn("start a fresh ledger pair for real mode", self.out.lower())
+        self.assertIn("keep them as the record of its dispatches", self.out)
+        self.assertEqual((self.used.read_text(), self.used.with_name(self.used.name + ".auth").read_text()), before,
+                         "the refused pair was changed")
+
     def test_a_rate_limit_whose_settlement_failed_is_never_repaired(self):
         # GPT round 25 on #187, F2: the one repairable rejection (429) is withheld its repair too when the spend ledger
         # could not settle it; it stays "rejected" (released), the child exits REJECTED_FINAL, nothing is sent again

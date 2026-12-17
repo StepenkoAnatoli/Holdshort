@@ -842,6 +842,33 @@ opt-in OpenRouter real mode described below.
   authorization lifetime is not enough. A pair that is
   incomplete (a half pair), mixes generations or holds a record this
   dispatcher does not write is refused as damaged, not as legacy.
+- Real mode's ledger pairs (GPT round 27 on #187, R27-F1). Real mode writes
+  a `format real-2` record in the ledger, right after its generation record,
+  when it creates a pair (or finds one holding nothing but its generation
+  records), and uses no pair without it: any other pair is refused before
+  anything is reserved, issued or sent. A pair written before the
+  `unsettled` class may record a verified reply whose settlement failed as
+  `completed` (cost `-`), which would reset its task's repair count, and no
+  reader can tell that line from a settled one, so old lines are never
+  reinterpreted. Real mode has run through OpenRouter, so such pairs may
+  exist; the owner accepts that real mode needs a fresh pair after this
+  change (2026-12-17). Mock mode neither writes nor needs the record; a mock
+  pair is unchanged, and real mode refuses a pair mock mode made too.
+  What starting fresh costs: every spend bound (STOP_AT_USD, HARD_CAP_USD,
+  and every reservation still charged at its worst case) lives in the spend
+  ledger, `spend.jsonl`, which is a separate file and stays: no spend limit
+  loses history. The replay pair's own history is what a fresh pair
+  forgets: (a) which decisions were used, so an old decision that is still
+  eligible could be reserved and sent again; (b) tasks blocked by an
+  unresolved dispatch (whose request may have run); (c) each task's repair
+  count; (d) content-filtered tasks, final in the old pair. Before starting
+  one: stop every dispatcher using the pair, move both files aside together
+  and keep them as the record of its dispatches; for (a), follow the steps
+  for a legacy or full ledger above (resume only when every potentially
+  attempted decision has expired, or is excluded with any queued work that
+  can recreate it); for (b) to (d), reconcile the old pair's blocked,
+  repaired and content-filtered task ids by hand, or exclude them from
+  dispatch.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed
