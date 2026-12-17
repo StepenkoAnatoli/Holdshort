@@ -9180,13 +9180,16 @@ class GroupIdReuse(unittest.TestCase):
         of a lock it can take at once. Here two runners share a site-packages directory of this test's: an owner, a
         disposable process of this test's, claims a hook there (its lock, .pth and hook files) and holds it; a second
         runner, another, sweeps it: as it is, with the owner hidden from its PID view (a stand-in: every read of /proc
-        refused in the sweeper, so a sweep that went by pids could not see the owner; the stand-in had replaced
-        own_start, which no sweep has read since a lock owns a hook, so the row ran as the first: the break test of
-        77f09aa, H7), and from a PID namespace of its own (unshare, where one can be made). The owner's files must all
-        be left. Once the owner has ended (killed: this test's own unreaped child), a sweep removes them all, and only
-        them: another .pth and a .pth without a lock are left. A claim's temporary lock file goes by the same rule
-        (GPT's seventy-fourth review, F1): one nobody holds (a dead claim's) is removed by the first sweep; one the
-        owner holds (a claim under way) is left by every sweep while the owner runs, and removed once it has ended."""
+        in the sweeper's own process refused, through open, io.open, os and pathlib's own copies (3.10), and shown
+        refused before it sweeps, so a sweep that went by pids or by /proc could not see the owner; the stand-in had
+        replaced own_start, which no sweep has read since a lock owns a hook, so the row ran as the first: the break
+        test of 77f09aa, H7; it then wrapped only six calls, so pathlib's reads, this file's alive() among them, still
+        saw the owner: the break test of f92b645, H1), and from a PID namespace of its own (unshare, where one can be
+        made). The owner's files must all be left. Once the owner has ended (killed:
+        this test's own unreaped child), a sweep removes them all, and only them: another .pth and a .pth without a lock
+        are left. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
+        (a dead claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep
+        while the owner runs, and removed once it has ended."""
         import shutil as _shutil
         site_dir = self.dir / "shared-site-packages"
         site_dir.mkdir()
@@ -9209,17 +9212,37 @@ class GroupIdReuse(unittest.TestCase):
                              "print(json.dumps(files), flush=True)\n"
                              "sys.stdin.read()\n")
         sweeper = load + ("if sys.argv[4] == 'hidden':  # the owner in no process this sweep can see: /proc refused\n"
-                          "    import builtins, os\n"
+                          "    import builtins, io, os, pathlib\n"
                           "    def refusing(real):\n"
                           "        def call(*args, **kwargs):\n"
                           "            path = args[0] if args else kwargs.get('path', kwargs.get('file', ''))\n"
                           "            name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ''\n"
+                          "            if name:  # //proc, /proc/../proc and a relative path too\n"
+                          "                name = '/' + os.path.normpath(os.path.join(os.getcwd(), name)).lstrip('/')\n"
                           "            if name == '/proc' or name.startswith('/proc/'):\n"
                           "                raise PermissionError(13, 'a stand-in: /proc refused', name)\n"
                           "            return real(*args, **kwargs)\n"
                           "        return call\n"
-                          "    builtins.open, os.open, os.listdir, os.scandir, os.stat, os.readlink = map(\n"
-                          "        refusing, (builtins.open, os.open, os.listdir, os.scandir, os.stat, os.readlink))\n"
+                          "    reads = (io.open, os.open, os.listdir, os.scandir,  # builtins.open is io.open\n"
+                          "             os.stat, os.lstat, os.access, os.readlink)\n"
+                          "    stand_ins = [(real, refusing(real)) for real in reads]\n"
+                          "    accessor = getattr(pathlib, '_NormalAccessor', None)  # 3.10: its own copies\n"
+                          "    for where in filter(None, (builtins, io, os, accessor)):\n"
+                          "        for attr, value in list(vars(where).items()):\n"
+                          "            for real, stand_in in stand_ins:\n"
+                          "                if value is real:\n"
+                          "                    stand = staticmethod(stand_in) if where is accessor else stand_in\n"
+                          "                    setattr(where, attr, stand)\n"
+                          "    for read in ('open(\"/proc/self/stat\")',\n"
+                          "                 'pathlib.Path(\"/proc/self/stat\").read_text()',\n"
+                          "                 'os.access(\"/proc/self\", os.F_OK)',\n"
+                          "                 'os.stat(\"/proc/self\")', 'os.lstat(\"/proc/self\")',\n"
+                          "                 'os.listdir(\"/proc\")', 'os.scandir(\"/proc\")'):\n"
+                          "        try:  # the stand-in shown in effect before the sweep\n"
+                          "            eval(read)\n"
+                          "        except PermissionError:\n"
+                          "            continue\n"
+                          "        raise SystemExit(f'the stand-in let a read of /proc through: {read}')\n"
                           "print(json.dumps(m.remove_left_hooks(sys.argv[3])))\n")
         args = [str(ROOT / "tools"), str(Path(__file__).resolve()), str(site_dir)]
         owner = subprocess.Popen([sys.executable, "-c", owner_code, *args], stdin=subprocess.PIPE,
