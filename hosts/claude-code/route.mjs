@@ -2414,7 +2414,10 @@ function usageBlock(cfg, reading, nowMs, chosenProjected, since) {
   for (const [name, w] of Object.entries(cfg.windows)) {
     const r = ownValue(reading.windows, name);
     if (!r) continue;
-    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? ownValue(chosenProjected, name) : null, 'headroom-mtok': since.inexact ? null : headroomMtok(name, w, r.utilization, since.tokens) });
+    // no headroom where the tokens dispatched and not in the reading are not a known count: past 2^53 - 1 (R45-1), or with
+    // a dispatch whose usage-tokens are unknown, which the headroom left out, so a window was shown its full headroom
+    // beside dispatched-not-in-reading-tokens null (thirteenth break test of #193: H6)
+    setOwn(windows, name, { utilization: r.utilization, 'resets-at': r['resets-at'], projected: chosenProjected ? ownValue(chosenProjected, name) : null, 'headroom-mtok': since.inexact || since.unknown ? null : headroomMtok(name, w, r.utilization, since.tokens) });
   }
   return { 'reading-ts': reading.ts, 'reading-age-minutes': minutesOf(nowMs - isoMs(reading.ts)), 'dispatched-not-in-reading-tokens': since.unknown || since.inexact ? null : since.tokens, windows };
 }
@@ -2442,6 +2445,8 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
     if (!x) { lines.push(`  ${name}: not in the reading; ${USAGE_REFRESH}`); continue; }
     if (!(nowMs < isoMs(x['resets-at']))) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}: reset since the reading; ${USAGE_REFRESH}`); continue; }
     if (since.inexact) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom not computed (the tokens dispatched and not in the reading total past 2^53 - 1)`); continue; }
+    // a dispatch whose usage-tokens are unknown: the headroom would leave it out (H6)
+    if (since.unknown) { lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom not computed (a dispatch not in the reading has unknown usage-tokens)`); continue; }
     lines.push(`  ${name}: utilization ${x.utilization}, resets ${x['resets-at']}, headroom ${headroomMtok(name, w, x.utilization, since.tokens)} Mtok ((${w['stop-at']} - ${w['lead-reserve']} - ${x.utilization}) / ${w['utilization-per-mtok']}${minus})`);
   }
   return { reading: r, text: `${lines.join('\n')}\n` };

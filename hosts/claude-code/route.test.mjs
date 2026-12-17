@@ -12742,3 +12742,26 @@ test('thirteenth break test of #193 (H4): outcome refuses an Outcome whose own t
     'ts null: stored; cited on 2026-10-18: loads host-policy-5'
   ]);
 });
+
+// thirteenth break test of #193 (H6): with a dispatch not in the reading whose usage-tokens are unknown (recorded while the
+// feature was off), the usage summary said "dispatched and not in the reading: unknown" and then gave each window its
+// full headroom, and a decision recorded that headroom beside dispatched-not-in-reading-tokens null: the headroom left the
+// dispatch out. It is not computed then, as for a total past 2^53 - 1
+test('thirteenth break test of #193 (H6): no headroom is shown or recorded while a dispatch not in the reading has unknown usage-tokens', () => {
+  const policy = usagePolicy();
+  const read = [];
+  for (const [label, decidedUnder] of [['decided with the feature off', POLICY_PATH], ['control: decided with the windows', policy]]) {
+    const trace = tmp();
+    assert.equal(usageCli(trace, rateLimitInfo(NOW), NOW, policy).code, 0);
+    decide(req({ taskId: 'h6', now: isoAt(NOW_MS + 60000) }), { traceDir: trace, policyPath: decidedUnder });
+    dispatch('h6', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: decidedUnder, now: isoAt(NOW_MS + 120000) });
+    const at = isoAt(NOW_MS + 180000);
+    const s = cli(['usage', '--trace', trace, '--now', at, '--policy', policy]);
+    const u = decideOn(req({ taskId: 'h6b', now: at }), trace, policy).decision.usage;
+    read.push(`${label}: ${s.stdout.split('\n').filter((l) => /^ {2}(five_hour|seven_day): /.test(l)).map((l) => l.trim()).join(' | ')}; recorded ${u['dispatched-not-in-reading-tokens']}, ${u.windows.five_hour['headroom-mtok']}, ${u.windows.seven_day['headroom-mtok']}`);
+  }
+  assert.deepEqual(read, [
+    'decided with the feature off: five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom not computed (a dispatch not in the reading has unknown usage-tokens) | seven_day: utilization 0.05, resets 2026-10-23T19:00:00Z, headroom not computed (a dispatch not in the reading has unknown usage-tokens); recorded null, null, null',
+    'control: decided with the windows: five_hour: utilization 0.2, resets 2026-10-17T23:00:00Z, headroom 2.4793 Mtok ((0.9 - 0.05 - 0.2) / 0.24 - 0.229 dispatched and not in the reading) | seven_day: utilization 0.05, resets 2026-10-23T19:00:00Z, headroom 13.1043 Mtok ((0.9 - 0.05 - 0.05) / 0.06 - 0.229 dispatched and not in the reading); recorded 229000, 2.4793, 13.1043'
+  ]);
+});

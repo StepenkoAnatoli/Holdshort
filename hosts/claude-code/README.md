@@ -2077,6 +2077,11 @@ When N would pass 2^53 - 1, the largest count a double holds exactly, it is not 
 and each window's line `headroom not computed`, the decision file writes `dispatched-not-in-reading-tokens` and each `headroom-mtok` as
 `null`, and the decision is blocked and the dispatch refused (exit 3) with
 `usage reading <ts>: the tokens dispatched and not in the reading total past 2^53 - 1, which a double does not hold exactly; they cannot be projected; refresh with route.mjs usage`.
+A dispatch the reading does not hold whose `usage-tokens` are unknown (recorded with the feature off) leaves the
+headroom unknown too: after its `dispatched and not in the reading: unknown (...)` line, `usage` prints each window's
+line with `headroom not computed (a dispatch not in the reading has unknown usage-tokens)`, and the decision file writes
+each `headroom-mtok` as `null`, as it writes `dispatched-not-in-reading-tokens` (thirteenth break test of #193: H6; the
+headroom left that dispatch out). Gate 4 refuses such a decision, as step 3 says.
 The tokens a decision projects are a sum too (work + review + brief overhead; a speculative set's members), and one past
 2^53 - 1 is named by its operands, never printed as a total: a candidate is refused with `usage tokens to project, work
 9007199254740989 + review 0 + brief overhead 4, total past 2^53 - 1, which a double does not hold exactly; they cannot be
