@@ -58,15 +58,21 @@ manual cleanup and reports it:
    usable number), the object is looked up instead of created again: the
    branch is this run's only at its marker commit; the pull request only when
    exactly one is open with this run's head ref, head commit, base, title and a
-   positive number. When no open one is found, the closed listing is read:
-   a merged pull request of this run there is PROTECTION REGRESSED (exit 1,
-   with the revert instruction), one closed pull request of this run needs no
-   closing, and one shown there but not settled is unresolved. A not-found or
-   empty answer counts as absent only after re-reads until --timeout; even
-   then absence is not proven (GitHub's reads lag its writes). Whenever ownership is uncertain (another commit at the
-   name, a failed or malformed answer, more than one match, someone else's
-   pull request on the branch), the branch is not deleted and cleanup is
-   reported as unresolved, for manual cleanup; this run's own identified pull
+   positive number. A not-found or empty answer from those lookups counts as
+   absent only after re-reads until --timeout; even then absence is not
+   proven (GitHub's reads lag its writes). When no open pull request of this
+   run is found, the closed listing is then read once (with the usual read
+   retries, not re-read until --timeout): merged evidence for this run's pull
+   request there is PROTECTION REGRESSED (exit 1, with the revert
+   instruction), one cleanly closed pull request of this run needs no
+   closing, and one shown there but not settled is unresolved. If the closed
+   listing shows none or cannot be read, a 2xx create leaves cleanup
+   unresolved (the pull request exists), while a create with no answer at all
+   is reported as "absence not proven" and the branch delete is left to the
+   ownership rule above. Otherwise, whenever ownership is uncertain (another
+   commit at the name, a failed or malformed answer, more than one match,
+   someone else's pull request on the branch), the branch is not deleted and
+   cleanup is reported as unresolved, for manual cleanup; this run's own identified pull
    request is still closed, and a pull request it cannot identify is not
    touched. The doubt is sticky: no later read can authorise the delete. After update-branch the new head is owned only when
    it is that update (a merge of main's tip, or a commit main contains, onto
@@ -1286,14 +1292,18 @@ class StrictCanary:
         creating anything again. The branch is this run's only while it points
         at this run's marker commit (its nonce makes the sha this run's own);
         the pull request only when exactly one is open with this run's head
-        ref, head commit, base and title. With no open one, the closed listing
-        decides (_closed_pr_found): merged is PROTECTION REGRESSED, one cleanly
-        closed needs no closing, one shown but not settled is unresolved. Not
-        found or empty counts as absent only after re-reads until
-        poll_timeout, and the report says absence was not proven. Anything else (another commit at the name, a malformed
-        or failed answer, more than one match) is not touched: no pull
-        request is closed and the branch is not deleted, and cleanup is
-        reported as unresolved."""
+        ref, head commit, base and title. Not found or empty counts as absent
+        only after re-reads until poll_timeout, and the report says absence
+        was not proven. With no open one, the closed listing, read once with
+        the usual read retries, decides (_closed_pr_found): merged is
+        PROTECTION REGRESSED, one cleanly closed needs no closing, one shown
+        but not settled is unresolved. When it shows none or cannot be read,
+        a 2xx create is unresolved, and a create with no answer at all is
+        "absence not proven", leaving the branch delete to the ownership
+        checks. Anything else (another commit at the name, a malformed or
+        failed answer, more than one match) is not touched: no pull request
+        is closed and the branch is not deleted, and cleanup is reported as
+        unresolved."""
         if self.branch_create_unknown and not self.branch_created:
             marker = self.branch_create_unknown
 

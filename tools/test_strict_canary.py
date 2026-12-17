@@ -3257,7 +3257,8 @@ class BreakTestE54771b(unittest.TestCase):
 
 
 class BreakTest8c00d58(unittest.TestCase):
-    """Break test of 8c00d58. Each test is red on 8c00d58."""
+    """Break test of 8c00d58. The G1 and G2 tests are red on 8c00d58; the G1
+    control is not."""
 
     MERGED = {"number": 99, "state": "closed", "merged_at": "2026-12-16T00:00:00Z",
               "base": {"ref": "main"}}
@@ -3456,6 +3457,9 @@ class ReviewRound071af82(unittest.TestCase):
         # Nothing of this run in the closed listing keeps the old wording.
         api, canary, code = self._lost([], True)
         self.assertIn("no open or closed pull request", canary.failure)
+
+    def test_f4_the_break_test_class_docstring_matches_the_changelog(self):
+        self.assertNotIn("Each test is red on 8c00d58", BreakTest8c00d58.__doc__)
 
 
 class MergeOf202(unittest.TestCase):
