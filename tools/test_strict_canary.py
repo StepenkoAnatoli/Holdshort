@@ -3426,6 +3426,26 @@ class ReviewRound071af82(unittest.TestCase):
                 self.assertIn("PROTECTION REGRESSED: pull request #99", canary.failure)
                 self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
 
+    def test_f2_a_malformed_number_is_no_merge_evidence_and_settles_nothing(self):
+        # 99.0 == 99 in Python. A record numbered 99.0 is not evidence about
+        # pull request #99: no alarm, and the listing is not settled either.
+        full = {"number": 99, "state": "closed", "merged_at": None}
+        for odd in ({"raw": True, "number": 99.0, "state": "open", "merged_at": self.MERGED_AT},
+                    {"raw": True, "number": 99.0, "state": "closed", "merged_at": None}):
+            for with_status in (True, False):
+                with self.subTest(odd=odd, with_status=with_status):
+                    api, canary, code = self._lost([full, odd], with_status)
+                    self._assert_unresolved(api, canary, code)
+
+    def test_f2_control_a_well_formed_closed_listing_still_settles(self):
+        full = {"number": 99, "state": "closed", "merged_at": None}
+        for with_status in (True, False):
+            with self.subTest(with_status=with_status):
+                api, canary, code = self._lost(
+                    [full, {"raw": True, "number": 99, "state": "closed", "merged_at": None}], with_status)
+                self.assertFalse(canary.merged)
+                self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+
 
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The

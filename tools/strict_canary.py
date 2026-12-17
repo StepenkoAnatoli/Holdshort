@@ -1444,10 +1444,16 @@ class StrictCanary:
             for pull in listing if isinstance(pull, dict) and _field(pull, "number") == number
         ]
         # Merged evidence about that number outranks any state that
-        # disagrees with it, the candidate's own included.
-        if any(_merged(pull) for pull in same):
+        # disagrees with it, the candidate's own included. Only an entry
+        # whose number is itself a positive int is evidence: 99.0 == 99 in
+        # Python, but a malformed number says nothing about #99.
+        if any(_merged(pull) for pull in same if positive_int(_field(pull, "number"))):
             self._merged_found(f"#{number}")
             return "settled"
+        # A malformed entry bearing the number contradicts the listing:
+        # nothing is settled by it, in either direction.
+        if not all(positive_int(_field(pull, "number")) for pull in same):
+            return "unsettled"
         # Then state: a listing with one closed and one open entry for this
         # run is contradictory, not proof of closing.
         if _field(closed[0], "state") != "closed" or any(pull in opened for pull in same) \
