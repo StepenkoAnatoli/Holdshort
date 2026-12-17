@@ -3911,7 +3911,14 @@ class GPT17_ReviewOf722752b(Base):
         clock = StillClock().install(OR)
         deadline = clock.now + 600
         release, changed = threading.Event(), threading.Event()
-        log_worker, late = [], []
+        log_worker, late, call_fd = [], [], []
+        real_open = OR._open_log
+
+        def opened(path, *a, **k):  # the call's own request-log descriptor: the number this test needs recycled
+            fd = real_open(path, *a, **k)
+            if path == self.log:
+                call_fd.append(fd)
+            return fd
 
         def held(fd, entry):
             if not log_worker:  # the first log write, before the send
@@ -3942,7 +3949,7 @@ class GPT17_ReviewOf722752b(Base):
                     clock.jump_past(deadline)  # on the caller's thread, before _bounded reads the clock
         OR.threading = SimpleNamespace(**{k: getattr(threading, k) for k in dir(threading) if not k.startswith("__")})
         OR.threading.Thread = Watched
-        OR._write_log = held
+        OR._write_log, OR._open_log = held, opened
         other = self.dir / "unrelated.txt"
         try:
             with self.assertRaises(OR.BudgetError):
@@ -3952,6 +3959,11 @@ class GPT17_ReviewOf722752b(Base):
             self.assertEqual(late, [], "the log write ran before it was released")
             fds = [os.open(other, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) for _ in range(4)]  # reuse fd numbers
             try:
+                # GPT round 27 on #187, R27-F2: the call's own log descriptor, closed when the call was refused, is
+                # one of the numbers now held by the unrelated file, so the late write is tested against a recycled
+                # number (the worker's private duplicate stays open until it ends, and is not required to be reused)
+                self.assertEqual(len(call_fd), 1, "the call opened no request log, or more than one")
+                self.assertIn(call_fd[0], fds, "the call's log descriptor was not recycled by the unrelated file")
                 release.set()
                 log_worker[0].join(30)
                 self.assertFalse(log_worker[0].is_alive(), "the released log write never ended")
@@ -3961,7 +3973,7 @@ class GPT17_ReviewOf722752b(Base):
                     os.close(fd)
         finally:
             release.set()
-            OR._write_log, OR.threading = real, threading
+            OR._write_log, OR.threading, OR._open_log = real, threading, real_open
         self.assertEqual(other.read_text(encoding="utf-8"), "", "the late log line went into an unrelated file")
 
     def test_r17_2_a_failure_while_building_the_request_releases_and_names_the_reservation(self):
