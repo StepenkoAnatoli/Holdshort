@@ -450,7 +450,8 @@ class RealDispatch(Base):
         self.assertNotIn("metadata", body)
         est = OR.prompt_tokens_estimate(body)
         self.assertLessEqual(OR.worst_case_micro(est, body["max_tokens"], price), round(dec["all-in-bound-usd"] * 1e6))
-        gen = D._reserve(self.ledger, given["decision-sha256"], given["task-id"])  # #185: the pair's generation
+        # #185: the pair's generation; real=True, real mode's own pair (GPT round 28 on #187, R28-F1)
+        gen = D._reserve(self.ledger, given["decision-sha256"], given["task-id"], real=True)
         self.assertTrue(gen)
         auth = D.issue(args, given, body, price, generation=gen).auth  # #185: issue() returns the issued identity
         self.assertEqual(D.send_child(["--send-child", str(auth)]), 0)
@@ -480,7 +481,8 @@ class RealDispatch(Base):
                                policy_doc=json.loads(pp.read_text()))
         body, price, why = D.real_plan(args, json.loads(bp.read_text()), dec, live_check=False)
         self.assertIsNone(why)
-        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"])  # #185: the pair's generation
+        # #185: the pair's generation; real=True, real mode's own pair (GPT round 28 on #187, R28-F1)
+        gen = D._reserve(self.ledger, dec["decision-sha256"], dec["task-id"], real=True)
         self.assertTrue(gen)
         auth = D.issue(args, dec, body, price, generation=gen).auth  # #185: issue() returns the issued identity
         # #185: a consuming child that refuses before any request closes its authorization for good (exit 6)

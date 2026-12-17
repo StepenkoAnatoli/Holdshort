@@ -853,7 +853,15 @@ opt-in OpenRouter real mode described below.
   reinterpreted. Real mode has run through OpenRouter, so such pairs may
   exist; the owner accepts that real mode needs a fresh pair after this
   change (2026-12-17). Mock mode neither writes nor needs the record; a mock
-  pair is unchanged, and real mode refuses a pair mock mode made too.
+  pair is unchanged. Mixed-mode histories are not supported (GPT round 28
+  on #187, R28-F1): a mock completion settles nothing, yet in a real pair it
+  would count as a completed dispatch. So the two modes never share a pair:
+  real mode refuses a pair mock mode made, mock mode refuses a pair real
+  mode marked (use a separate ledger for mock dispatch, `--ledger`), and
+  every writer of the pair (the reservation, the issued record, the child's
+  consumption, and every outcome, closures included) checks its own mode
+  against the marker under both locks before it appends, so a mismatch
+  leaves both files unchanged.
   What starting fresh costs: every spend bound (STOP_AT_USD, HARD_CAP_USD,
   and every reservation still charged at its worst case) lives in the spend
   ledger, `spend.jsonl`, which is a separate file and stays: no spend limit

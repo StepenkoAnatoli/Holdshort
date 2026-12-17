@@ -5785,6 +5785,68 @@ class Coord26_RealOutcomes(Base):
         self.assertEqual((self.used.read_text(), self.used.with_name(self.used.name + ".auth").read_text()), before,
                          "the refused pair was changed")
 
+    def test_the_two_modes_never_write_to_one_pair(self):
+        # GPT round 28 on #187, R28-F1: mixed-mode histories are not supported. A mock completion settles nothing, yet
+        # in a real pair it would count as a completed dispatch. Every writer of the pair checks its own mode against
+        # the pair's marker, under both locks, before it appends: the reservation, the issued record, the child's
+        # consumption and the outcome (the parent's and the child's closure, and every reply's). A mismatch is
+        # refused and leaves both files byte-identical; the ordinary unmarked mock path is the control
+        D = load("dispatch.py")
+        nonce, sha, made = "1" * 32, "2" * 64, []
+
+        def snapshot(L):
+            return L.read_bytes(), L.with_name(L.name + ".auth").read_bytes()
+
+        def pair_with(real, stage):
+            """A pair one mode wrote, its first dispatch taken to stage: reserved, issued or consumed."""
+            made.append(1)
+            L = self.dir / f"mode-{len(made)}-{real}-{stage}" / "ledger.txt"
+            L.parent.mkdir()
+            gen = D._reserve(L, "a" * 64, "task-a", real=True) if real else D._reserve(L, "a" * 64, "task-a")
+            if stage in ("issued", "consumed"):
+                D._record_issued(L, gen, nonce, "a" * 64, sha, real=real)
+            if stage == "consumed":
+                self.assertIsNone(D._consume(L, gen, nonce, "a" * 64, sha, real=real))
+            return L, gen
+
+        for real in (True, False):
+            other = not real
+            with self.subTest(pair="real" if real else "mock", writer="reservation"):
+                L, gen = pair_with(real, "reserved")
+                before = snapshot(L)
+                with self.assertRaises(OSError) as cm:
+                    D._reserve(L, "b" * 64, "task-b", real=other)
+                self.assertIn("separate ledger for mock dispatch" if real else "fresh ledger pair", str(cm.exception))
+                self.assertEqual(snapshot(L), before)
+            with self.subTest(pair="real" if real else "mock", writer="issued record"):
+                L, gen = pair_with(real, "reserved")
+                before = snapshot(L)
+                with self.assertRaises(OSError):
+                    D._record_issued(L, gen, nonce, "a" * 64, sha, real=other)
+                self.assertEqual(snapshot(L), before)
+            with self.subTest(pair="real" if real else "mock", writer="consumption"):
+                L, gen = pair_with(real, "issued")
+                before = snapshot(L)
+                self.assertIsNotNone(D._consume(L, gen, nonce, "a" * 64, sha, real=other))
+                self.assertEqual(snapshot(L), before)
+            for cls, stage, kw in (("closed", "issued", {}), ("closed", "consumed", {"consumed_here": True}),
+                                   ("completed", "consumed", {})):
+                with self.subTest(pair="real" if real else "mock", writer=f"outcome {cls} after {stage}"):
+                    L, gen = pair_with(real, stage)
+                    before = snapshot(L)
+                    args = (cls,) if cls == "closed" else (cls, "200", "c" * 64, "900")
+                    with self.assertRaises(OSError):
+                        D._record_outcome(L, gen, nonce, "a" * 64, sha, *args, real=other, **kw)
+                    self.assertEqual(snapshot(L), before)
+        with self.subTest("control: the ordinary unmarked mock path"):
+            L, gen = pair_with(False, "consumed")
+            self.assertNotIn(D.REAL_FORMAT_RECORD, L.read_text())
+            self.assertTrue(D._record_outcome(L, gen, nonce, "a" * 64, sha, "completed", "200", "c" * 64, "900"))
+        with self.subTest("control: real mode on its own pair"):
+            L, gen = pair_with(True, "consumed")
+            self.assertTrue(D._record_outcome(L, gen, nonce, "a" * 64, sha, "completed", "200", "c" * 64, "900",
+                                              real=True))
+
     def test_a_rate_limit_whose_settlement_failed_is_never_repaired(self):
         # GPT round 25 on #187, F2: the one repairable rejection (429) is withheld its repair too when the spend ledger
         # could not settle it; it stays "rejected" (released), the child exits REJECTED_FINAL, nothing is sent again

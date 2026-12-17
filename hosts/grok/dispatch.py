@@ -129,6 +129,26 @@ GENERATION_LINE_BYTES = len("generation ") + 32 + 1
 # one: such a pair is refused in real mode, never reinterpreted (start a fresh pair). Mock mode neither writes nor
 # needs it; a mock pair without it is unchanged.
 REAL_FORMAT_RECORD = "format real-2"
+
+
+def _mode_problem(pair, real: bool, path: Path):
+    """Why a writer of this mode (real, or mock) may not write to this pair, or None (GPT round 28 on #187, R28-F1): the
+    two modes never share a pair. Mixed-mode histories are not supported: a mock "completed" settles nothing, yet it
+    would count as a completed dispatch in a real pair's job checks. Every writer checks it under both locks, before
+    anything is appended."""
+    if real and not pair.real_format:
+        return (f"ledger pair {path.name} and {_auth_ledger(path).name} was not written by this real mode (it has no "
+                f"{REAL_FORMAT_RECORD!r} record): it may predate the \"unsettled\" outcome class, whose earlier "
+                "\"completed\" lines cannot be trusted to reset a task's repair count, or mock mode made it. Start a "
+                "fresh ledger pair for real mode: stop every dispatcher using this one, move both files aside together "
+                "and keep them as the record of its dispatches (spend stays in the spend ledger), and follow \"Real "
+                "mode's ledger pairs\" in hosts/grok/README.md first; nothing reserved, issued or sent; refusing")
+    if not real and pair.real_format:
+        return (f"ledger pair {path.name} and {_auth_ledger(path).name} is real mode's (it carries "
+                f"{REAL_FORMAT_RECORD!r}): mock dispatch never writes to it, since mixed-mode histories are not "
+                "supported (a mock completion settles nothing); use a separate ledger for mock dispatch (--ledger); "
+                "nothing reserved, issued, consumed or recorded; refusing")
+    return None
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
@@ -966,7 +986,8 @@ def _reserve(path: Path, h: str, job: str, real: bool = False):
     have stopped before its request is refused (OSError) before anything is recorded (see Job identity).
     real (real mode): the pair must carry REAL_FORMAT_RECORD; a new pair, or one holding nothing but its generation
     records, gets it here, and any other pair without it is refused (OSError) before anything is recorded (GPT round 27
-    on #187, R27-F1)."""
+    on #187, R27-F1). Mock mode (real False, the default) refuses a pair that carries it (_mode_problem; GPT round 28
+    on #187, R28-F1)."""
     auth_path = _auth_ledger(path)
     with _flocked(path, auth_path) as (ledger_fd, auth_fd):
         pair = _read_pair(path, ledger_fd, auth_fd)
@@ -990,14 +1011,9 @@ def _reserve(path: Path, h: str, job: str, real: bool = False):
             os.fsync(auth_fd)
             os.fsync(ledger_fd)
             _sync_dir_chain(path.parent)
-        if real and not pair.real_format:
-            raise OSError(f"ledger pair {path.name} and {auth_path.name} was not written by this real mode (it has no "
-                          f"{REAL_FORMAT_RECORD!r} record): it may predate the \"unsettled\" outcome class, whose "
-                          "earlier \"completed\" lines cannot be trusted to reset a task's repair count. Start a fresh "
-                          "ledger pair for real mode: stop every dispatcher using this one, move both files aside "
-                          "together and keep them as the record of its dispatches (spend stays in the spend ledger), "
-                          "and follow \"Real mode's ledger pairs\" in hosts/grok/README.md first; nothing reserved, "
-                          "issued or sent; refusing")
+        mode = _mode_problem(pair, real, path)
+        if mode:
+            raise OSError(mode)
         if h in pair.reserved:
             return None
         if not TASK_ID.fullmatch(job):
@@ -1538,7 +1554,8 @@ def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation:
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
     try:
-        _record_issued(args.ledger, generation, nonce, dec["decision-sha256"], _sha(auth_bytes))
+        _record_issued(args.ledger, generation, nonce, dec["decision-sha256"], _sha(auth_bytes),
+                       real=args.real_openrouter)
     except OSError:  # nothing was issued: leave no authorization files behind
         for name in ("auth.json", "payload.json"):
             with contextlib.suppress(OSError):
@@ -1550,7 +1567,7 @@ def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation:
                                  decision=dec["decision-sha256"], auth_sha=_sha(auth_bytes))
 
 
-def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str) -> None:
+def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, real: bool = False) -> None:
     """Append the issued record under both locks, only if the pair still has the generation the decision was reserved
     under, the decision is reserved in it, and no authorization was issued for it yet: one issued authorization per
     decision and pair (GPT on 26570ad, 1; GPT on cf46401, 1 and 3: either file rotated between the reservation and
@@ -1561,6 +1578,9 @@ def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, aut
         if pair is None or pair.generation != generation:
             raise OSError(f"ledger pair {ledger.name} changed since decision {decision} was reserved (another "
                           "generation); nothing issued; refusing")
+        mode = _mode_problem(pair, real, ledger)  # real: this writer's mode (GPT round 28 on #187, R28-F1)
+        if mode:
+            raise OSError(mode)
         if decision not in pair.reserved:
             raise OSError(f"decision {decision} is not reserved in ledger {ledger.name}; nothing issued; refusing")
         if any(d == decision for d, _ in pair.issued.values()):
@@ -1569,7 +1589,7 @@ def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, aut
 
 
 def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str,
-             appended: list | None = None):
+             appended: list | None = None, real: bool = False):
     """Record the authorization as consumed, under both locks, in the pair of the generation it was issued in: why the
     child must not send, or None. appended: receives True as soon as the consumed record is written and flushed, so a
     caller still knows it consumed when releasing the locks then raises (GPT on cf46401, 5)."""
@@ -1578,6 +1598,9 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation:
             return "the ledger pair changed since this authorization was issued (another generation)"
+        mode = _mode_problem(pair, real, ledger)  # real: the authorization's mode (GPT round 28 on #187, R28-F1)
+        if mode:
+            return mode
         if pair.issued.get(nonce) != (decision, auth_sha):
             return "authorization was not issued by a dispatching parent"
         if nonce in pair.consumed:
@@ -1631,7 +1654,7 @@ def _recorded_report(rc: int, task: str, what: str, exc: Exception, st) -> str |
 
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
                     status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False,
-                    request_id: str = "-", cost: str = "-") -> bool:
+                    request_id: str = "-", cost: str = "-", real: bool = False) -> bool:
     """Append the dispatch's terminal outcome under both locks, flushed, then its commit marker once that flush
     succeeded (see Job identity and resolution, COMMITTED_LINE_BYTES): True when it is recorded and committed (now, or
     the same record before). An outcome found without its marker is never committed later: False. "closed" closes the
@@ -1645,6 +1668,9 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation or pair.issued.get(nonce) != (decision, auth_sha):
             return False
+        mode = _mode_problem(pair, real, ledger)  # real: this writer's mode (GPT round 28 on #187, R28-F1)
+        if mode:
+            raise OSError(mode)
         if nonce in pair.outcomes:  # recorded before: it counts only if committed, and is never committed later
             o = pair.outcomes[nonce]
             return (nonce in pair.committed
@@ -1687,11 +1713,12 @@ def child_verify(auth_path: Path):
         identity = types.SimpleNamespace(ledger=ledger, generation=auth["ledger-generation"], nonce=auth["nonce"],
                                          decision=auth["decision-sha256"], auth_sha=_sha(auth_bytes),
                                          # #187: real mode's recheck takes the lifetime from here, never a new read
-                                         created_at=auth.get("created-at"), ttl_s=auth.get("ttl-s"))
+                                         created_at=auth.get("created-at"), ttl_s=auth.get("ttl-s"),
+                                         real=auth["mode"] == "real")
         appended = []
         try:
             prob = _consume(identity.ledger, identity.generation, identity.nonce, identity.decision, identity.auth_sha,
-                            appended)
+                            appended, real=identity.real)
         except OSError as exc:
             if not appended:  # before the consumption: not this child's to report
                 raise
@@ -2019,7 +2046,8 @@ def _close_consumed(consumed) -> bool:
     mode)."""
     with contextlib.suppress(OSError):
         return _record_outcome(consumed.ledger, consumed.generation, consumed.nonce, consumed.decision,
-                               consumed.auth_sha, "closed", consumed_here=True)
+                               consumed.auth_sha, "closed", consumed_here=True,
+                               real=getattr(consumed, "real", False))  # #185's tests build a mock identity without it
     return False
 
 
@@ -2406,7 +2434,7 @@ def _complete(args, dec: dict, issued, rc: int) -> int:
     if changed is not None:
         return _report_changed(rc, task, issued, changed)
     try:
-        closed = _record_outcome(ledger, generation, nonce, h, auth_sha, "closed")
+        closed = _record_outcome(ledger, generation, nonce, h, auth_sha, "closed", real=args.real_openrouter)
     except OSError as exc:
         # the closure failed partway (a write, a flush or the lock release): report what the ledger now holds, from
         # the same snapshot as the response path (GPT on ee48513, F1)
@@ -2753,7 +2781,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             generation, nonce, h, auth_sha = outcome
             try:
                 if not _record_outcome(args.ledger, generation, nonce, h, auth_sha, cls, status, _sha(raw),
-                                       str(len(raw)), request_id=rid, cost=cost):
+                                       str(len(raw)), request_id=rid, cost=cost, real=True):
                     unknown = "the ledger holds another outcome for this authorization"
             except OSError as exc:
                 # what the ledger now holds and what its job checks say, from one snapshot read again under its
