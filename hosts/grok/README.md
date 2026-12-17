@@ -689,11 +689,15 @@ opt-in OpenRouter real mode described below.
       Records written before this decision keep their class (an earlier
       `unverified` outcome is not reinterpreted).
     - A failed settlement is local bookkeeping: the reply keeps its own class
-      (`completed`, `length`, `unverified`, `content_filtered` or
-      `rejected`) with cost `-`, the
-      reservation stays at its worst case, the parent reports the failure,
-      and nothing is repaired: a class that would be repair-eligible exits 8
-      instead of 7 (released, never repaired).
+      (`length`, `unverified`, `content_filtered` or `rejected`) with cost
+      `-`, the reservation stays at its worst case, the parent reports the
+      failure, and nothing is repaired: a class that would be repair-eligible
+      exits 8 instead of 7 (released, never repaired).
+    - `unsettled`: what would be `completed`, but its settlement failed or
+      its record notes an error. Its cost is `-` (the reservation stays at
+      its worst case), the child exits 8 (released, never repaired), and it
+      never resets the repair count: only `completed` starts a new run (GPT
+      round 26 on #187, F1: it was recorded `completed`, which did).
     - `rejected`: an explicit provider rejection, HTTP 400, 401, 402, 403,
       404, 413, 422 or 429 with its whole error body an error object
       (OpenRouter's documented refusals), read whole and consistently framed
@@ -776,13 +780,13 @@ opt-in OpenRouter real mode described below.
     by hand, never by sending again.
   - Repairs: after a `closed`, `unverified` or `length` outcome one repair
     may follow (a fresh decision); the ledger counts these since the task's
-    last `completed` outcome, so a new watchdog state directory never
-    restores the allowance, and a later rerun after a `completed` outcome
-    starts a new run. After a `content_filtered` outcome (real mode) the
+    last `completed` outcome (an `unsettled` one counts like any other), so a
+    new watchdog state directory never restores the allowance, and a later
+    rerun after a `completed` outcome starts a new run. After a `content_filtered` outcome (real mode) the
     task id is never admitted again. The child exits 0 (completed), 7
     (unverified, length or a 429 rejection), 8 (any other rejection, a
-    content-filtered reply, or a repair-eligible reply whose settlement
-    failed: released, never repaired), 6 (closed before sending) or 5
+    content-filtered or unsettled reply, or a repair-eligible reply whose
+    settlement failed: released, never repaired), 6 (closed before sending) or 5
     (anything else), and the
     supervisor is invoked with `--repair-exit-code 6 --repair-exit-code 7`:
     any other exit is terminal there. The exit code alone never admits a

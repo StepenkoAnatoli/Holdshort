@@ -5397,7 +5397,7 @@ class Coord26_RealOutcomes(Base):
         # never repaired (GPT round 25 on #187, F2: "length" exited 7, a repair exit)
         D0 = load("dispatch.py")
         for name, payload, cls, crc in (
-                ("stop", reply(), "completed", 0),
+                ("stop", reply(), "unsettled", D0.REJECTED_FINAL),  # GPT round 26 on #187, F1: never "completed"
                 ("length", dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]),
                  "length", D0.REJECTED_FINAL),
                 ("content_filter", dict(reply(), choices=[{"message": {"content": "part"},
@@ -5544,6 +5544,68 @@ class Coord26_RealOutcomes(Base):
                                str(D.REAL_RECORD_MAX_BYTES), "r" * 128, "9" * D.COST_DIGITS)
         self.assertLessEqual(len(line) + 1, D.OUTCOME_LINE_BYTES)  # the capacity accounting holds the longest class
         self.assertGreaterEqual(D.OUTCOME_LINE_BYTES, len(line.replace("content_filtered", "x" * longest)) + 1)
+
+    def test_unsettled_is_a_valid_outcome_line_with_no_cost_and_exits_final(self):
+        # GPT round 26 on #187, F1: the class a verified "stop" reply takes when its settlement failed
+        D = load("dispatch.py")
+        minimal = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+        self.assertEqual(D.MIN_RESPONSE_BYTES["unsettled"], len(json.dumps(minimal, separators=(",", ":"))))
+        self.fresh()
+        self.run_one(Recorder(payload=reply()))  # a real child's record of a verified, settled reply
+        record = json.loads(sorted((self.dir / "state").glob("dispatch-*/response.json"))[-1].read_text())
+        self.assertEqual(D.classify_real(record)[0], "completed")
+        for name, broken in (("not settled", dict(record, settled=False)),
+                             ("an error noted", dict(record, error="settlement failed after the call")),
+                             ("minimal reply", dict(record, response=minimal, settled=False))):
+            with self.subTest(name):
+                self.assertEqual(D.classify_real(broken)[0::4], ("unsettled", "-"))
+        self.assertEqual(D.child_exit("unsettled"), D.REJECTED_FINAL)
+        self.assertEqual(D.child_exit("unsettled", "200", repairable=False), D.REJECTED_FINAL)
+        self.assertGreaterEqual(max(map(len, D.OUTCOME_CLASSES)), len("unsettled"))
+        # an unsettled outcome line never carries a cost: its settlement failed
+        nonce, decision = "a" * 32, "b" * 64
+        issued, consumed = {nonce: (decision,)}, {nonce}
+        for cost, ok in (("-", True), ("1700", False)):
+            with self.subTest(cost=cost):
+                parts = D._outcome_line(nonce, decision, "task", "unsettled", "200", "c" * 64, "900", "-",
+                                        cost).split(" ")
+                self.assertIs(D._outcome_ok(parts, issued, consumed, {}), ok)
+
+    def test_a_failed_settlement_never_restores_the_repair_allowance(self):
+        # GPT round 26 on #187, F1: a complete, verified "stop" reply whose settlement failed was recorded "completed",
+        # and _job_problem counts the repair allowance from the last "completed" outcome: the failed settlement reset
+        # it. Its own class, "unsettled", resolves the dispatch (released, never repaired) and resets nothing: after a
+        # cut-off reply (one repair allowed) and that repair, a third dispatch of the task is refused before any
+        # reservation or request
+        self.fresh()
+        cut = Recorder(payload=dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]))
+        rc1, child1, dec1, D, OR = self.run_one(cut)
+        self.assertEqual((child1, len(cut.calls)), (D.RESPONSE_UNVERIFIED, 1), self.out)
+        child = []
+
+        def unsettled(D, OR):
+            real = D.send_child
+            D.send_child = lambda argv: child.append(real(argv)) or child[-1]
+            OR.settle = self._raising("settlement failure", lambda: OSError(28, "No space left on device"))
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=15000))
+        self.assertEqual(dec2["task-id"], dec1["task-id"])
+        rec = Recorder(payload=reply())
+        rc2, _, D, OR = self.dispatch(bp, pp, dp, rec=rec, prepare=unsettled)
+        self.assertFired("settlement failure")
+        self.assertEqual((child, len(rec.calls)), ([D.REJECTED_FINAL], 1), self.out)
+        self.assertNotEqual(rc2, 0, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["length", "unsettled"])
+        self.assertEqual(self.outcomes()[1][9], "-")  # its cost unknown: the reservation stays at its worst case
+        bp, pp, dp, dec3 = self.decided(brief=self.brief(estimatedTokens=17000))
+        self.assertEqual(dec3["task-id"], dec1["task-id"])
+        spent = OR.spent_micro(self.spend)
+        rec3 = Recorder(payload=reply())
+        rc3, _, D, OR = self.dispatch(bp, pp, dp, rec=rec3)
+        self.assertEqual((rc3, rec3.calls), (D.REFUSED, []), self.out)
+        self.assertIn("used its repair allowance", self.out)
+        self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
+        a = self.used.with_name(self.used.name + ".auth")
+        self.assertNotIn(dec3["decision-sha256"], self.used.read_text() + a.read_text(), "the refusal reserved it")
 
     def test_a_rate_limit_whose_settlement_failed_is_never_repaired(self):
         # GPT round 25 on #187, F2: the one repairable rejection (429) is withheld its repair too when the spend ledger

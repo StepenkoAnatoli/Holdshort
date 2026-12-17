@@ -143,7 +143,11 @@ REAL_RECORD_MAX_BYTES = 6 * 16 * 1024 * 1024 + 1024 * 1024
 # It is final: the child exits REJECTED_FINAL (never repaired), and _job_problem refuses any further dispatch of its
 # task id, whatever repair allowance is left; a retry needs a new task id. Real mode only (#185's mock set leaves the
 # filter unresolved).
-OUTCOME_CLASSES = ("closed", "completed", "unverified", "length", "rejected", "content_filtered")
+# "unsettled" (#187, GPT round 26 on #187, F1): a reply that would be "completed" (200, whole, verified, finishing
+# "stop") whose local bookkeeping failed (bookkeeping_ok: not settled in the spend ledger, or an error noted in the
+# record). Its cost is always "-" (the reservation stays at its worst case); the child exits REJECTED_FINAL (resolved,
+# never repaired), and it never resets the repair count: only "completed" does. Real mode only.
+OUTCOME_CLASSES = ("closed", "completed", "unverified", "length", "rejected", "content_filtered", "unsettled")
 REJECTION_STATUSES = ("400", "401", "402", "403", "404", "413", "422", "429")  # openrouter.REJECTION_STATUSES
 REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 COST_DIGITS = 16
@@ -164,8 +168,9 @@ REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance ro
 # outcomes that resolve a dispatch, and release its task id: "closed" (the authorization closed for good before any
 # request: by the child that consumed it and refused, or by the parent for one no child consumed), "completed" (HTTP
 # 200, the whole body, a valid chat completion that passes local verification), "unverified" (the same, failing local
-# verification) and "length" (a valid completion cut at its token limit); in real mode also "rejected" and
-# "content_filtered" (#187; the latter final: its task id is never admitted again). Anything else leaves the dispatch unresolved
+# verification) and "length" (a valid completion cut at its token limit); in real mode also "rejected",
+# "content_filtered" (#187; final: its task id is never admitted again) and "unsettled" (a verified reply whose
+# settlement failed; never a new run). Anything else leaves the dispatch unresolved
 # and its task id blocked: a lost connection, a timeout, a kill, a truncated or malformed body, a 200 carrying an error,
 # any other status (502 and 504 included), an artifact that cannot be read, or a completion record that could not be
 # written. Repairs: after "closed", "unverified" or "length" one more dispatch of the task may follow (REPAIR_ALLOWANCE,
@@ -818,6 +823,9 @@ MIN_RESPONSE_BYTES = {cls: len(json.dumps(body, separators=(",", ":"))) for cls,
 # out of MIN_RESPONSE_BODIES, which #185 pins to the mock classify()
 MIN_RESPONSE_BYTES["content_filtered"] = len(json.dumps(
     {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}, separators=(",", ":")))
+# and "unsettled": the shortest reply classify_real() takes as a verified "stop" (GPT round 26 on #187, F1)
+MIN_RESPONSE_BYTES["unsettled"] = len(json.dumps(
+    {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}, separators=(",", ":")))
 
 
 def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
@@ -835,6 +843,8 @@ def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
         return False
     if cls == "closed":
         return (status, digest, length, request_id, cost) == ("-", "-", "-", "-", "-")
+    if cls == "unsettled" and cost != "-":  # its settlement failed: never a proven cost (GPT round 26 on #187, F1)
+        return False
     wanted = REJECTION_STATUSES if cls == "rejected" else ("200",)
     # a mock body is at most RESPONSE_MAX_BYTES and a real record at most REAL_RECORD_MAX_BYTES (#187): the outcome
     # line does not say which mode wrote it, so the larger bound holds both; a rejection's record has no minimum body
@@ -876,6 +886,8 @@ def _job_problem(pair, job: str, path: Path):
             return (f"task {job} ended with a content-filtered reply in ledger {path.name} (decision {d}): a "
                     "content-filtered outcome is final, and the task id is not dispatched again; a deliberate retry "
                     "needs a new task id (see hosts/grok/README.md)")
+        # only a verified, settled success starts a new run: "unsettled" (its settlement failed) counts like any other
+        # outcome that ended without one (GPT round 26 on #187, F1)
         since_completed = 0 if o.cls == "completed" else since_completed + 1
     if since_completed > REPAIR_ALLOWANCE:
         return (f"task {job} has used its repair allowance in ledger {path.name}: {since_completed} dispatches since "
@@ -1794,6 +1806,8 @@ def child_exit(cls, status: str = "-", repairable: bool = True) -> int:
     REJECTED_FINAL: resolved, never repaired (GPT round 25 on #187, F2)."""
     if cls == "completed":
         return 0
+    if cls == "unsettled":
+        return REJECTED_FINAL  # a verified reply whose settlement failed: resolved, never repaired (GPT r26, F1)
     if cls == "rejected":
         rc = RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
     elif cls == "content_filtered":
@@ -1904,8 +1918,11 @@ def classify_real(r: dict, dec: dict | None = None):
       settled in the spend ledger and no error in the record;
     - length: the same, finishing "length";
     - unverified: the same complete, error-free completion from another model or provider. A settlement that
-      failed, or an error noted in the record, keeps the reply's own class with cost "-": local bookkeeping never
-      makes a reply repairable;
+      failed, or an error noted in the record, keeps the class of a length, unverified or content_filtered reply,
+      with cost "-": local bookkeeping never makes a reply repairable;
+    - unsettled: what would be completed, but its local bookkeeping failed (bookkeeping_ok: not settled, or an error
+      noted in the record); its cost "-"; resolved, never repaired, and it never resets the repair count (GPT round 26
+      on #187, F1: it was "completed", which did);
     - content_filtered: the same complete, error-free completion from the decision's model and provider, finishing
       "content_filter": final (the owner's decision of 2026-12-12; #185's mock set leaves the filter unresolved);
     - rejected: an explicit provider rejection, an HTTP status in openrouter.REJECTION_STATUSES whose whole error body
@@ -1956,6 +1973,9 @@ def classify_real(r: dict, dec: dict | None = None):
         return "content_filtered", "a complete reply stopped by a content filter (final)", "200", rid, cost
     if finish == "length":
         return "length", "a valid completion cut at its token limit", "200", rid, cost
+    if not bookkeeping_ok(r):
+        return ("unsettled", "a complete, verified reply whose local settlement or record failed (its cost unknown)",
+                "200", rid, "-")
     return "completed", "a complete, verified reply", "200", rid, cost
 
 
