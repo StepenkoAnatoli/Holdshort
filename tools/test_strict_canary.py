@@ -3446,6 +3446,17 @@ class ReviewRound071af82(unittest.TestCase):
                 self.assertFalse(canary.merged)
                 self.assertIn("PR #99 was created and is already closed", canary.cleanup)
 
+    def test_f3_the_2xx_path_says_found_but_unsettled_not_none_found(self):
+        two = [{"number": 99, "state": "closed", "merged_at": None},
+               {"number": 100, "state": "closed", "merged_at": None}]
+        api, canary, code = self._lost(two, True)
+        self._assert_unresolved(api, canary, code)
+        self.assertNotIn("no open or closed pull request", canary.failure)
+        self.assertIn("the closed listing shows one it does not settle", canary.failure)
+        # Nothing of this run in the closed listing keeps the old wording.
+        api, canary, code = self._lost([], True)
+        self.assertIn("no open or closed pull request", canary.failure)
+
 
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The

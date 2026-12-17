@@ -1364,7 +1364,14 @@ class StrictCanary:
                 # The create answered 2xx, so a pull request exists: no open
                 # one found is not absence. Only a closed one, shown closed by
                 # every entry that bears its number, settles it.
-                if self._closed_pr_found(pulls) != "settled":
+                closed = self._closed_pr_found(pulls)
+                if closed == "unsettled":
+                    self._unresolved(
+                        f"the pull request was created (2xx) but no open one of this run was found, "
+                        f"and the closed listing shows one it does not settle ({reads} reads over "
+                        f"{self.poll_timeout:g}s); nothing was closed"
+                    )
+                elif closed != "settled":
                     self._unresolved(
                         f"the pull request was created (2xx) but no open or closed pull request of "
                         f"this run was found by head, base and title ({reads} reads over "
