@@ -123,7 +123,10 @@ Exit status
    retried, and the merge attempt keeps its own rules: a 2xx is a regression and
    only HTTP 405 is the refusal. Three kinds of read are retried but never exit
    3: cleanup's lookups (one that never answers is a cleanup failure, exit 1,
-   and the branch is left in place), the reads that only gather evidence of
+   and the branch is left in place, with one exception: after a pull request
+   create that got no answer at all and an empty open listing, a closed
+   listing that never answers is reported as "absence not proven" and the
+   branch delete is left to the ownership checks, as step 6 says), the reads that only gather evidence of
    update-branch's provenance (one that never answers leaves ownership
    unresolved) and the diagnostic check-runs listing added to a failed positive
    control (one that never answers is said so; the verdict stays).
@@ -1306,10 +1309,11 @@ class StrictCanary:
         but not settled is unresolved. When it shows none or cannot be read,
         a 2xx create is unresolved, and a create with no answer at all is
         "absence not proven", leaving the branch delete to the ownership
-        checks. Anything else (another commit at the name, a malformed or
-        failed answer, more than one match) is not touched: no pull request
-        is closed and the branch is not deleted, and cleanup is reported as
-        unresolved."""
+        checks; that closed listing is the one lookup whose failure does not
+        by itself keep the branch. Anything else (another commit at the
+        name, a malformed or failed answer, more than one match) is not
+        touched: no pull request is closed and the branch is not deleted, and
+        cleanup is reported as unresolved."""
         if self.branch_create_unknown and not self.branch_created:
             marker = self.branch_create_unknown
 
@@ -1438,10 +1442,9 @@ class StrictCanary:
         usable number and state "closed", and every other entry that bears its
         number agrees (none in the open listing, none with another state) and
         no entry in either listing has a malformed number (it needs no
-        closing). "unsettled" when the
-        listing shows this run's pull request but not in either form;
-        "absent" when it shows none or cannot be read. The caller decides
-        what the last two mean."""
+        closing). "unsettled" when the listing shows this run's pull request
+        but not in either form; "absent" when it shows none or cannot be
+        read. The caller decides what the last two mean."""
         owner = self.repo.split("/", 1)[0]
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
