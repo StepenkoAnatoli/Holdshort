@@ -193,6 +193,7 @@ import json
 import locale
 import ntpath
 import os
+import random
 import re
 import subprocess
 import sys
@@ -4209,16 +4210,15 @@ class CredentialHygiene(unittest.TestCase):
         commit's, and the check passes. Control: the working tree's file, checked out alike, holding another value,
         which git reads otherwise, is still refused.
 
-        Break test of c89759a, H1: those two cases gave the same answers where only the working tree's CRLF was
-        taken for LF, and where every CR was dropped (a pass for a file git reads otherwise), so they did not pin the
-        rule. Two more do. The hook's checkout ends the commit's lines in CRLF, where the working tree holds LF: the
-        commit adds an eol=crlf attribute the working tree's checkout was not made under, and git checks the file
-        out with it (checkout-index under the hook's core.autocrlf=false and core.eol=lf); the check passes.
+        Break test of c89759a, H1: those two cases gave the same answers where only the working tree's CRLF was taken
+        for LF, and where every CR was dropped (a pass for a file git reads otherwise), so they did not pin the rule.
+        Two more tell those two apart. The hook's checkout ends the commit's lines in CRLF, where the working tree holds
+        LF: the commit adds an eol=crlf attribute the working tree's checkout was not made under, and git checks the
+        file out with it (checkout-index under the hook's core.autocrlf=false and core.eol=lf); the check passes.
         Control: the commit's value holds a lone CR, which git reads as a space (`1 2`, which it refuses for
-        core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each.
-        (Break test of 46390f2, H3: an eol=crlf attribute both checkouts read can end the lines as in the third case
-        too, where the working tree's copy was written before it, or by an editor writing LF: `git add` does not
-        rewrite it.)
+        core.abbrev), where the working tree's holds 12; still refused. git's own listing is the oracle in each. (Break
+        test of 46390f2, H3: an eol=crlf attribute both checkouts read can end the lines as in the third case too, where
+        the working tree's copy was written before it, or by an editor writing LF: `git add` does not rewrite it.)
 
         GPT review of 99331a9, R45-F1: a rule that dropped every CR from the working tree's file, and took only CRLF
         for LF in the commit's, passed all four. The mirror of the last control does not: the working tree's file
@@ -4227,10 +4227,14 @@ class CredentialHygiene(unittest.TestCase):
         include, does not die on it before the comparison is made.
 
         Break test of 46390f2, H2: a rule that took a lone CR for a line end (as bytes.splitlines() and Python's
-        universal newlines do), on both sides or on either one, passed all five: in each case with a lone CR, the
-        other copy's value held no line end there either. Two more cases pin it: one copy's value holds a lone CR
+        universal newlines do), on both sides or on either one, passed all five: in each case with a lone CR, the other
+        copy's value held no line end there either. Two more cases tell those apart: one copy's value holds a lone CR
         where the other's holds LF, which git reads as a space, not a line end (`team.name=1  mail = 2` against
-        `team.name=1` and `team.mail=2`); still refused, either way round."""
+        `team.name=1` and `team.mail=2`); still refused, either way round.
+
+        Break test of 05fd206, H3: nor did the seven pin the rule. A rule that read a lone CR as a blank on both sides
+        passed them all, where git keeps a CR inside quotes (`name = "1\\r2"` lists `1\\r2`, `"1 2"` lists `1 2`). C74
+        pins the rule against git's own reading of a generated corpus."""
         lf = b"[core]\n\tabbrev = 9\n"
         for case, working, made, commit, refused in (
                 ("the commit's lines, ending in CRLF", "9", "autocrlf", lf, False),
@@ -4352,6 +4356,94 @@ class CredentialHygiene(unittest.TestCase):
             self.assertEqual(alias.read_bytes(), target.read_bytes())
             self.assertEqual(cch.load_baseline(target), {"git:https://example.com": "class=x; triaged", "second": "class=y"})
             self.assertEqual(os.listdir(Path(td) / "real"), ["baseline.json"])
+
+    # C74 ------------------------------------------------------------------
+    def test_c74_files_git_reads_differently_are_never_held_the_same(self):
+        """Break test of 05fd206, H3: C70's cases, each added to tell one wrong rule from working_tree_differs()'s,
+        still passed a rule that read a lone CR as a blank on both sides, where git keeps a CR inside quotes
+        (`name = "1\\r2"` lists `1\\r2`, `"1 2"` lists `1 2`). A corpus made from a fixed seed now pins the rule
+        against git's own reading. Each family is a config file whose value holds three slots, each a line end (LF,
+        CRLF, a lone CR), a blank, a tab, a digit, a backslash, an escape, a continuation or a comment, the value
+        quoted or not; and the files with one slot changed to another line end or blank, or emptied. git reads each
+        file alone (`git config --file F --list -z`), and those it refuses are left out. Of every two files of a
+        family git reads, either way round, where git's listings differ working_tree_differs() does not hold them
+        the same. Every file git reads that holds no CR is held the same as that file with its lines ending in CRLF,
+        and git reads the two alike.
+
+        Precondition, so that the corpus keeps its power: for each of these rules, which take two files git reads
+        differently for the same file, the corpus holds such a pair, so that it fails each rule as it fails no
+        right one. A rule that drops each line's trailing blanks is not named: no pair here tells it from git,
+        which drops them too outside quotes and reads no line that ends inside quotes or in a backslash and a
+        blank (`bad config line`)."""
+        def crlf(b: bytes) -> bytes:
+            return b.replace(b"\r\n", b"\n")
+
+        wrong = {   # (the commit's bytes, the working tree's bytes) -> taken for the same file
+            "a lone CR read as a blank, on both sides":
+                lambda c, w: crlf(c).replace(b"\r", b" ") == crlf(w).replace(b"\r", b" "),
+            "a tab read as a blank, on both sides":
+                lambda c, w: crlf(c).replace(b"\t", b" ") == crlf(w).replace(b"\t", b" "),
+            "a lone CR read as LF, on both sides":
+                lambda c, w: crlf(c).replace(b"\r", b"\n") == crlf(w).replace(b"\r", b"\n"),
+            "bytes.splitlines(), on both sides": lambda c, w: c.splitlines() == w.splitlines(),
+            "a lone CR read as LF in the commit's copy only": lambda c, w: crlf(c).replace(b"\r", b"\n") == crlf(w),
+            "a lone CR read as LF in the working tree's copy only":
+                lambda c, w: crlf(c) == crlf(w).replace(b"\r", b"\n"),
+            "every CR dropped, on both sides": lambda c, w: c.replace(b"\r", b"") == w.replace(b"\r", b""),
+            "every CR dropped from the working tree's copy, CRLF read as LF in the commit's":
+                lambda c, w: crlf(c) == w.replace(b"\r", b""),
+        }
+        slots = ["1", "2", " ", "\t", "\r", "\n", "\r\n", "\\", "\\n", ";", "\\\n"]
+        changed = [" ", "\t", "\r", "\n", "\r\n", ""]
+        rng = random.Random(74)
+
+        def made(value: list[str], quoted: bool) -> bytes:
+            q = '"' if quoted else ""
+            return f'[team]\n\tname = {q}a{"".join(value)}b{q}\n\tmail = c\n'.encode()
+
+        families = []
+        for _ in range(16):
+            quoted, value = rng.random() < 0.5, [rng.choice(slots) for _ in range(3)]
+            families.append([made(value, quoted)] + [made(value[:i] + [alt] + value[i + 1:], quoted)
+                                                     for i in range(3) for alt in changed if alt != value[i]])
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env["LC_ALL"] = "C"
+        with tempfile.TemporaryDirectory() as td:
+            where: dict[bytes, Path] = {}
+            read: dict[bytes, bytes | None] = {}
+
+            def listed(b: bytes) -> bytes | None:
+                """git's own reading of a file holding `b`; None where git refuses it."""
+                if b not in where:
+                    where[b] = Path(td) / f"c74-{len(where)}.cfg"
+                    where[b].write_bytes(b)
+                    r = subprocess.run(["git", "config", "--file", str(where[b]), "--list", "-z"], env=env,
+                                       capture_output=True, timeout=60)
+                    read[b] = r.stdout if r.returncode == 0 else None
+                return read[b]
+
+            held_same, power = [], {name: 0 for name in wrong}
+            for family in families:
+                readable = [b for b in family if listed(b) is not None]
+                for committed in readable:
+                    for working in readable:
+                        if committed == working or read[committed] == read[working]:
+                            continue
+                        if cch.working_tree_differs(where[committed], str(where[working])) is None:
+                            held_same.append((committed, working))
+                        for name, rule in wrong.items():
+                            power[name] += rule(committed, working)
+            self.assertEqual(held_same[:5], [], f"{len(held_same)} pairs git reads differently held the same")
+            self.assertEqual([name for name, n in power.items() if not n], [],
+                             f"precondition: the corpus fails each wrong rule ({power})")
+            crlf_files = [b for b in list(read) if read[b] is not None and b"\r" not in b]
+            self.assertGreater(len(crlf_files), 10, "precondition: the corpus holds files without a CR")
+            for b in crlf_files:
+                ended = b.replace(b"\n", b"\r\n")
+                self.assertEqual(listed(ended), read[b], f"precondition: git reads CRLF as LF ({b!r})")
+                self.assertIsNone(cch.working_tree_differs(where[b], str(where[ended])), b)
+                self.assertIsNone(cch.working_tree_differs(where[ended], str(where[b])), b)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
