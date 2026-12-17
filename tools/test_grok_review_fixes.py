@@ -5561,9 +5561,42 @@ class Coord26_RealOutcomes(Base):
         self.assertEqual(self.outcomes(), [])
         self.assertNotEqual(rc, 0, self.out)
         self.assertEqual(len(rec.calls), 1, self.out)
+        # GPT round 26 on #187, F4: never reported final when its outcome is not recorded
+        self.assertNotIn("final", self.out)
         rc2, out2, _ = self.again()
         self.assertNotEqual(rc2, 0, out2)
         self.assertIn("job blocked", out2)
+
+    def test_a_filtered_reply_is_reported_final_only_when_classified_and_recorded(self):
+        # GPT round 26 on #187, F4: report_real said "that outcome is final" from the finish_reason and identity alone.
+        # A filter finish whose message has no string content is no recognised completion (classify_real: None), and a
+        # content_filtered outcome whose write fails is not recorded: either way the task stays unresolved, and the
+        # report must not call the outcome final (it said so, then "the outcome is unknown")
+        unrecognised = self.filtered()
+        unrecognised["choices"][0]["message"] = {"refusal": "declined"}
+
+        def unwritten(D, OR):
+            real = D._record_outcome
+
+            def fail(*a, **k):
+                if "content_filtered" in a:
+                    self.fire("filtered outcome write")
+                    raise OSError(28, "No space left on device")
+                return real(*a, **k)
+            D._record_outcome = fail
+        for name, payload, prepare in (("no string content", unrecognised, None),
+                                       ("its outcome write fails", self.filtered(), unwritten)):
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=payload)
+                rc, child, dec, D, OR = self.run_one(rec, prepare=prepare)
+                if prepare is not None:
+                    self.assertFired("filtered outcome write")
+                self.assertEqual(len(rec.calls), 1, self.out)
+                self.assertEqual(self.outcomes(), [])
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertNotIn("final", self.out)
+                self.assertIn("unknown", self.out)
 
     def test_content_filtered_is_a_valid_outcome_line_and_never_admits_its_task(self):
         D = load("dispatch.py")

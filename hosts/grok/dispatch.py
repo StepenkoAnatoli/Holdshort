@@ -2703,7 +2703,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
     if "refused" in r:
         print(shown(f"REFUSED in child (budget): {r['refused']}"))
         return BUDGET_RC
-    unknown, reported = None, False
+    unknown, reported, cls = None, False, None
     if outcome is not None:
         try:  # only a record at the child's completion point for this authorization is evidence (_published_record)
             # the identity issued (#185's issue() identity, carried by _complete), never read back from auth.json
@@ -2790,8 +2790,10 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
         elif r.get("identity-ok") is True and not identity:
             print(shown(f"the reported model or provider is not this decision's ({r['model-reported']!r}, "
                         f"{r['provider-reported']!r})"))
-        elif r.get("status") == 200 and r.get("identity-ok") is True and finish == "content_filter":
-            # final (the owner's decision of 2026-12-12): classify_real's content_filtered
+        elif outcome is not None and cls == "content_filtered" and unknown is None:
+            # final (the owner's decision of 2026-12-12), said only of a reply classify_real takes as content_filtered
+            # whose outcome is durably recorded (GPT round 26 on #187, F4: the finish and identity alone were enough,
+            # so an unrecognised or unrecorded reply was called final, then unknown)
             print("the reply was stopped by a content filter: that outcome is final, and this task id is not "
                   "dispatched again (a deliberate retry needs a new task id)")
         elif r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
