@@ -480,20 +480,33 @@ export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && ar
 // a loaded policy's sha256, of the bytes it was parsed from: a decision binds the policy it was made under, not the
 // file as a second read finds it (GPT review of #193, round 17, the class of R17-1: the digest was of a second read)
 const POLICY_SHA256 = new WeakMap();
+// a loaded policy read from its frozen copy under <root>/trace/policies/, which validatePolicy reads by (host-policy-6's
+// old key), so computeDecision checks it again as it was loaded (F12)
+const POLICY_FROZEN = new WeakSet();
 export function loadPolicy(path = DEFAULT_POLICY) {
   const { json: p, bytes } = readJsonBytes(path, 'policy', true);
+  // typed production references resolve against the policy file's directory, never against --trace (E1)
+  const root = policyRoot(path);
+  const frozen = root !== dirname(resolve(path));
+  checkPolicyObject(p, root, frozen);
+  if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
+  if (frozen) POLICY_FROZEN.add(p);
+  POLICY_SHA256.set(p, sha256(bytes));
+  return p;
+}
+
+// the checks loadPolicy makes of the object it parsed, and computeDecision of the object it is given, which a caller may
+// have changed after loading it, or never loaded (thirteenth break test of #193: F12: deadline-per-task-hours true, given
+// to computeDecision, threw "TypeError: object null is not iterable" where loadPolicy refuses it). With no directory
+// (baseDir null), a typed reference is checked for its form only: it is resolved against the policy file's directory,
+// which only loadPolicy knows
+function checkPolicyObject(p, baseDir, frozen) {
   checkInputDepth(p, 'the policy');
   // the policy's values are printed and written as given (a binding, a profile tuple, a reason): a credential-shaped one
   // is refused before anything uses it (GPT review of #193, round 4)
   const found = secretFindings(p);
   if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
-  // typed production references resolve against the policy file's directory, never against --trace (E1)
-  const root = policyRoot(path);
-  const frozen = root !== dirname(resolve(path));
-  validatePolicy(p, root, frozen);
-  if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
-  POLICY_SHA256.set(p, sha256(bytes));
-  return p;
+  validatePolicy(p, baseDir, frozen);
 }
 
 // the form of a typed production reference (E1), from the policy alone: null when the line is well formed, else the reason
@@ -717,7 +730,7 @@ function validatePolicy(p, baseDir, frozen = false) {
       if (e.startsWith('outcome:')) {
         const { ref, why } = referenceForm(e, p.categories);
         if (why) fail(`profile ${pr.id} evidence '${e}' ${why}`);
-        const unresolved = resolveReference(ref, pr, baseDir, stores, (id) => p.profiles.some((x) => x?.id === id));
+        const unresolved = baseDir === null ? null : resolveReference(ref, pr, baseDir, stores, (id) => p.profiles.some((x) => x?.id === id));
         if (unresolved) fail(`profile ${pr.id} evidence '${e}' cannot be resolved: ${unresolved}`);
         typedSupport.push({ category: ref.category, tier: tierRank(ref.tier ?? 'T1') });
         continue;
@@ -2208,6 +2221,12 @@ function usageConfig(policy) {
 export function readUsage(traceDir = DEFAULT_TRACE) {
   return usageAt(traceDir).readings;
 }
+// a usage reading as recordUsage writes it: a ts, and per window a utilization, a finite number in [0, 1] (JSON reads 1e309
+// as Infinity, and the headroom derived from it was written as null: R44-1), and a resets-at. usageAt reads usage.jsonl by
+// it, and computeDecision the readings it is given (F12)
+const usageRecord = (rec) => Boolean(rec) && isoMs(rec.ts) !== null && Boolean(rec.windows) && typeof rec.windows === 'object'
+  && Object.values(rec.windows).every((w) => w && Number.isFinite(w.utilization) && w.utilization >= 0 && w.utilization <= 1 && isoMs(w['resets-at']) !== null);
+
 // as ledgerAt, for usage.jsonl
 function usageAt(traceDir, keep = false) {
   const path = usagePath(traceDir);
@@ -2221,11 +2240,7 @@ function usageAt(traceDir, keep = false) {
     let rec;
     try { rec = JSON.parse(line); } catch { throw new RouterError(4, `usage.jsonl line ${i + 1} is unparseable; refusing to read or append (${path})`); }
     if (nestsDeeper(rec, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `usage.jsonl line ${i + 1} ${nestedMore(MAX_TRACE_JSON_DEPTH)}; refusing to read or append (${path})`);
-    // a utilization as recordUsage writes it, a finite number in [0, 1]: JSON reads 1e309 as Infinity, and the headroom
-    // derived from it was written as null (R44-1)
-    const ok = rec && isoMs(rec.ts) !== null && rec.windows && typeof rec.windows === 'object'
-      && Object.values(rec.windows).every((w) => w && Number.isFinite(w.utilization) && w.utilization >= 0 && w.utilization <= 1 && isoMs(w['resets-at']) !== null);
-    if (!ok) throw new RouterError(4, `usage.jsonl line ${i + 1} is not a usage reading; refusing to read or append (${path})`);
+    if (!usageRecord(rec)) throw new RouterError(4, `usage.jsonl line ${i + 1} is not a usage reading; refusing to read or append (${path})`);
     return rec;
   });
   return { readings, read };
@@ -2325,8 +2340,8 @@ function latestReading(readings, nowMs) {
 // 50: R50-2). Rounded down, so it is never more than Gate 4 admits: a half up showed 0.229 Mtok at utilization 0.79505,
 // where a unit of 229000 tokens is refused, and 0 for a window just past its limit, which now shows -0.0001 (thirteenth
 // break test of #193: F8).
-// checked before it is written (R44-1): the policy's coefficients and the readings are checked where they are read, but a
-// policy given to computeDecision as an object is not loaded, and JSON writes a non-finite headroom as null
+// checked before it is written (R44-1), since JSON writes a non-finite headroom as null: the policy's coefficients and the
+// readings are checked where they are read, and computeDecision checks those it is given (F12), so this is a second check
 function headroomMtok(name, w, u, since = 0) {
   const parts = [w['stop-at'], w['lead-reserve'], u, w['utilization-per-mtok']];
   let h = NaN;
@@ -2814,7 +2829,7 @@ function gate1(ctx, pr, id, kind) {
 }
 
 // Gate 2's fingerprint. It fails closed on a date that is not a day or a time (GPT review of #193, round 46: R46-1):
-// loadPolicy refuses one, and a policy object given to computeDecision without it is read the same way
+// loadPolicy refuses one, and computeDecision a policy object that holds one (F12), so this is a second check
 function fingerprintProblem(nowMs, pr) {
   for (const f of ['qualified-at', 'expires']) {
     if (pr[f] === undefined || pr[f] === null) return `missing or stale capability fingerprint (${f} null)`;
@@ -3020,6 +3035,14 @@ function reviewerFor(ctx, ids, leadId) {
 // decision
 // ---------------------------------------------------------------------------------------------
 export function computeDecision(req, policy, records = [], catMap = {}, { probe = null, readings = [] } = {}) {
+  // the policy as loadPolicy checks it, and the readings as usageAt reads them, so that a value either refuses is refused
+  // here with its reason, not met as a TypeError where it is used (thirteenth break test of #193: F12: a reading
+  // utilization of Infinity threw "TypeError: object null is not iterable")
+  checkPolicyObject(policy, null, POLICY_FROZEN.has(policy));
+  if (!Array.isArray(readings)) throw invalid('invalid usage readings: expected a list of usage readings, as usage.jsonl holds');
+  readings.forEach((r, i) => {
+    if (!usageRecord(r)) throw invalid(`invalid usage readings: reading ${i} is not a usage reading as usage.jsonl holds (a ts, and per window a utilization, a number in [0, 1], and a resets-at; ts and resets-at ${ISO_TIME})`);
+  });
   validateRequest(req, policy);
   const tiering = requestTier(req, policy);
   const optIns = optInsOf(policy, req.hostOptIns);

@@ -668,7 +668,11 @@ was cited, and counted, at a later decision's T3). The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and
-the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`, `usage`; E7).
+the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`, `usage`; E7). `computeDecision`,
+exported, checks the policy object it is given as `loadPolicy` does, a typed reference by its form only (it is resolved
+against the policy file's directory, which only `loadPolicy` knows), and the readings it is given as `usage.jsonl` is
+read: a policy changed after loading, or never loaded, and a reading `usage.jsonl` could not hold are refused (exit 2)
+with that reason, not met as a TypeError where a value is used (thirteenth break test of #193: F12).
 
 **Supported entries** (E2). Under a policy that carries the top-level key `"evidence": "typed"` (the adopting switch,
 in the shape of revision 5's `"difficulty-tiers"`; any other value is exit 2; absent, the old behaviour, so the

@@ -11427,7 +11427,8 @@ test('GPT review of #193, round 44 (R44-1): a coefficient or a recorded utilizat
     const r = cli(['decide', writeJson(req({ taskId: 'r441u' })), '--trace', trace, '--policy', USAGE_POLICY_PATH]);
     read.push(`usage.jsonl utilization ${u}: exit ${r.code} ${r.code === 0 ? `headroom-mtok ${JSON.stringify(headroomOf(trace, 'r441u'))}` : (r.stderr || r.stdout).split('\n')[0].replace(trace, '<trace>')}`);
   }
-  // a policy object computeDecision is given as it is, not loaded: the headroom is checked where it is computed
+  // a policy object changed after loadPolicy read it: computeDecision checks it as loadPolicy does (thirteenth break test of
+  // #193: F12; before, headroomMtok refused the headroom where it was computed)
   const policy = loadPolicy(USAGE_POLICY_PATH);
   policy['usage-windows'].windows.five_hour['utilization-per-mtok'] = 1e-310;
   const readings = [{ ts: NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': FIVE_RESET }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } }];
@@ -11445,7 +11446,7 @@ test('GPT review of #193, round 44 (R44-1): a coefficient or a recorded utilizat
     '1000000: loads; blocked, five_hour headroom-mtok 0',
     '10000000: 2 invalid policy: usage-windows.windows.five_hour.utilization-per-mtok 10000000 is more than 1e6: it says one token uses more than the whole window, which no pair of readings can show',
     notReading('1e309'), notReading('1.5'), notReading('-0.1'),
-    'computeDecision with 1e-310: 2 usage window five_hour: the headroom (0.9 - 0.05 - 0.2) / 1e-310 - 0 / 1e6 Mtok is not a finite number at 4 decimals; it is not written (JSON writes Infinity as null)'
+    `computeDecision with ${small(1e-310)}`
   ]);
 });
 
@@ -11803,8 +11804,9 @@ test('GPT review of #193, round 45 (R45-5): every time read is from 0000-01-01T0
 
 // a qualification date that is not a calendar day passed Gate 2: "2026-13-01" parsed to NaN, and `now >= NaN` is false, so
 // the profile was never expired; an impossible day such as "2027-02-30" rolled over to another day, and a qualified-at was
-// checked only for being truthy. Each is refused where the policy is loaded, and Gate 2 fails a policy object that holds
-// one; a null qualification stays unqualified, and a request time on an impossible day is refused
+// checked only for being truthy. Each is refused where the policy is loaded, and where computeDecision is given a policy
+// object that holds one (thirteenth break test of #193: F12; before, Gate 2 failed it closed); a null qualification stays
+// unqualified, and a request time on an impossible day is refused
 test('GPT review of #193, round 46 (R46-1): a qualification date or a request time that is not a calendar day is refused, never read as unexpired', () => {
   const read = [];
   const opusWith = (set) => (p) => Object.assign(p.profiles.find((x) => x.id === 'cc-opus-high'), set);
@@ -11827,12 +11829,16 @@ test('GPT review of #193, round 46 (R46-1): a qualification date or a request ti
       read.push(`${label}: ${e.message}`);
     }
   }
-  // a policy object computeDecision is given without loadPolicy: Gate 2 fails it closed
+  // a policy object changed after loadPolicy read it: computeDecision checks it as loadPolicy does (F12)
   for (const [label, set] of [['object expires month 13', { expires: '2026-13-01' }], ['object qualified-at a number', { 'qualified-at': 1 }]]) {
     const policy = loadPolicy(policyWith(opusWith({ 'qualified-at': '2026-10-17', expires: '2027-01-15' })));
     opusWith(set)(policy);
-    const c = computeDecision(req({ candidates: ['cc-opus-high'] }), policy, []).candidates['cc-opus-high'];
-    read.push(`${label}: ${c.eligible ? 'eligible' : `gate ${c['first-failing-gate']}: ${c.reason}`}`);
+    try {
+      const c = computeDecision(req({ candidates: ['cc-opus-high'] }), policy, []).candidates['cc-opus-high'];
+      read.push(`${label}: ${c.eligible ? 'eligible' : `gate ${c['first-failing-gate']}: ${c.reason}`}`);
+    } catch (e) {
+      read.push(`${label}: ${e.code} ${e.message}`);
+    }
   }
   for (const [label, over] of [['deadline 31 November', { deadline: '2026-11-31T12:00:00Z' }], ['now 31 September', { now: '2026-09-31T19:00:00Z' }]]) {
     try {
@@ -11855,8 +11861,8 @@ test('GPT review of #193, round 46 (R46-1): a qualification date or a request ti
     'expires null: loaded; gate 2: missing or stale capability fingerprint (expires null)',
     'calendar days: loaded; eligible',
     'expires 29 February 2028: loaded; eligible',
-    'object expires month 13: gate 2: missing or stale capability fingerprint (expires "2026-13-01" is not a calendar day or a time)',
-    'object qualified-at a number: gate 2: missing or stale capability fingerprint (qualified-at 1 is not a calendar day or a time)',
+    `object expires month 13: 2 invalid policy: profile cc-opus-high expires must be ${DAY}; got "2026-13-01"`,
+    `object qualified-at a number: 2 invalid policy: profile cc-opus-high qualified-at must be ${DAY}; got 1`,
     `deadline 31 November: exit 2 invalid request: deadline must be ${RANGE}`,
     `now 31 September: exit 2 invalid request: now must be ${RANGE}`
   ]);
@@ -13028,5 +13034,51 @@ test('thirteenth break test of #193 (F11): the Brief\'s cash is the exact all-in
     '30000 tokens: delegate; all-in-bound-usd 1.6; allowance.cash 1.6',
     // control: an exact bound of 1.64002 is shown to the nearest $0.0001 and handed on rounded up (R47-6)
     '32001 tokens: delegate; all-in-bound-usd 1.64; allowance.cash 1.6401'
+  ]);
+});
+
+// thirteenth break test of #193 (F12): computeDecision, exported, read the policy and the readings it was given as loadPolicy
+// and usageAt had checked them, so a value either refuses was met where it was used: deadline-per-task-hours true, or a
+// reading utilization of Infinity, threw "TypeError: object null is not iterable". Both are now checked first, a loaded
+// policy changed afterwards and a policy object never loaded alike, and refused with loadPolicy's and usageAt's reasons
+test('thirteenth break test of #193 (F12): computeDecision refuses a policy or a reading loadPolicy or usageAt would refuse, with a RouterError', () => {
+  const read = [];
+  const reading = (u) => ({ ts: NOW, windows: { five_hour: { utilization: u, 'resets-at': FIVE_RESET }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } });
+  const loaded = (mutate = () => {}) => { const p = loadPolicy(USAGE_POLICY_PATH); mutate(p); return p; };
+  // the fixture policy edited (so not the frozen content Gate 3 reads by the archived text rule, which holds only for a
+  // policy loaded from trace/policies/) and written with its verification contracts, then parsed, never loaded
+  const unloaded = (mutate = () => {}) => {
+    const p = JSON.parse(readFileSync(policyWith((q) => { q.harness.version = 'f12'; }), 'utf8'));
+    mutate(p);
+    return p;
+  };
+  const hours = (p) => { p.accounting.strict['deadline-per-task-hours'] = true; };
+  for (const [label, policy, readings] of [
+    ['loaded, then deadline-per-task-hours true', loaded(hours), [reading(0.2)]],
+    ['never loaded, deadline-per-task-hours true', unloaded(hours), []],
+    ['reading utilization Infinity', loaded(), [reading(Infinity)]],
+    ['reading utilization "0.2"', loaded(), [reading('0.2')]],
+    ['readings null', loaded(), null],
+    // controls: as loaded, with a reading usageAt reads; and a policy object never loaded that loadPolicy would accept
+    ['loaded, reading 0.2', loaded(), [reading(0.2)]],
+    ['never loaded, as committed', unloaded(), []]
+  ]) {
+    try {
+      const d = computeDecision(req({ taskId: 'f12', category: 'fix', candidates: ['cc-opus-high'] }), policy, [], {}, { readings });
+      read.push(`${label}: ${d.route}${d.route === 'blocked' ? `, ${d.candidates['cc-opus-high'].reason}` : ''}`);
+    } catch (e) {
+      read.push(`${label}: ${e.constructor.name} ${e.code ?? ''} ${e.message}`);
+    }
+  }
+  const notReading = (i) => `RouterError 2 invalid usage readings: reading ${i} is not a usage reading as usage.jsonl holds (a ts, and per window a utilization, a number in [0, 1], and a resets-at; ts and resets-at ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond)`;
+  const HOURS = 'RouterError 2 invalid policy: accounting.strict.deadline-per-task-hours must be a finite number > 0 (hours; a boolean, a string or a list is not read as one)';
+  assert.deepEqual(read, [
+    `loaded, then deadline-per-task-hours true: ${HOURS}`,
+    `never loaded, deadline-per-task-hours true: ${HOURS}`,
+    `reading utilization Infinity: ${notReading(0)}`,
+    `reading utilization "0.2": ${notReading(0)}`,
+    'readings null: RouterError 2 invalid usage readings: expected a list of usage readings, as usage.jsonl holds',
+    'loaded, reading 0.2: delegate',
+    'never loaded, as committed: delegate'
   ]);
 });
