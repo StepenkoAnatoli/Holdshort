@@ -1427,6 +1427,15 @@ class Crash(unittest.TestCase):
             # refused, or its Python has no pidfd_open (above): nothing is sent, and the reason says so
             self.assertIn("nothing was signalled", state["terminal_reason"])
             self.assertTrue(alive(child), "nothing was signalled, yet the command is gone")
+            if LINUX:  # on Linux an unmet prerequisite, once the checks above have run: the kill this test is named
+                # for was not made, so it skips, or fails with HOLDSHORT_REQUIRE_SECCOMP=1, as pidfds_unusable says
+                # (the break test of 77f09aa, H2: it passed here, in strict mode too); elsewhere (macOS: no pidfd)
+                # this is the platform's own outcome, and passes
+                why = ("the keeper's Python has no pidfd_open" if opened == "missing" else
+                       f"the keeper's pidfd_open of the command was refused here: {answered(opened)}")
+                if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+                    self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+                self.skipTest(why)
             return
         self.assertTrue(gone_within(child, 10), f"the command {child} survived its keeper")
         if reach == "sent":  # Linux 6.9 or later: the command's group, through its pidfd
@@ -5827,9 +5836,12 @@ class GroupIdReuse(unittest.TestCase):
                                      f"the keeper's open of the command was answered {answered(opened)}: {r}")
                     kind, why = command_kill_expected(r["command_kills"][0], old, r["child"])
                     if kind == "unavailable":  # the keeper's own open of the command was refused, or its Python has no
-                        # pidfd_open (above): nothing is sent, and the reason says so
+                        # pidfd_open (above): nothing is sent, and the reason says so; then, as R9, an identified unmet
+                        # prerequisite (the break test of 77f09aa, H2: this row passed here, in strict mode too)
                         self.assertIn("nothing was signalled", r["error"] or "", r)
                         self.assertTrue(r["command_alive"], r)
+                        self.pidfds_unusable("the keeper's Python has no pidfd_open" if opened == "missing" else
+                                             f"the keeper's pidfd_open of the command was refused here: {answered(opened)}")
                     elif kind in REFUSED_KILL_WORDS:  # refused: production says so, then an identified unmet
                         # prerequisite skips, once the checks above have run
                         self.assertIn(REFUSED_KILL_WORDS[kind], r["error"] or "", r)
