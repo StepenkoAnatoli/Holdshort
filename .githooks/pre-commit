@@ -1,43 +1,418 @@
 #!/usr/bin/env bash
-# Pre-commit hook: no commit is created unless the full regression gate passes
-# on the exact content being committed (HEAD + index). Fail-closed: any
-# stash failure, gate failure, or restore failure aborts the commit.
+# Pre-commit hook: `git commit` creates no commit unless the full regression
+# gate passes on the content being committed (HEAD + the index git is
+# committing), as the index holds it at the hook's last check: git reads the
+# index again after the hook exits (see "A plain `git commit`" below for what
+# that leaves open). Git runs this hook for `git commit` alone, which also ends
+# a merge, cherry-pick or revert that stopped for a conflict (with
+# `git commit` or the command's --continue), and which an interactive rebase
+# runs for a `reword` step that applies cleanly, and with --rebase-merges for a
+# `merge` step without -C (tools/test_pre_commit_hook.py, run by CI on git 2.34
+# to 2.56). It runs then as an amend of the commit the step has made (the gate's
+# HEAD), and a refusal stops the rebase with that commit in place. A merge git
+# completes on its own, any other cherry-pick, revert or rebase step that
+# applies cleanly (a `squash` or `fixup -c` step too, which writes a new
+# message), and the step `git rebase --continue` resumes (one that stopped for a
+# conflict, which it commits with the step's own message, a reword's new one, or
+# one this hook refused, which it keeps as it is, with its old message) run no
+# pre-commit hook: nothing gates them here, and CI runs the gate on every pull
+# request and every push to main.
+# Fail-closed: a failure to build that content, a gate failure, a change to that
+# content before the hook's last check, a signal, or a failure to clean up after
+# the gate refuses the commit. Besides git and python3 the hook runs only mktemp,
+# cp and rm, and decides nothing on whether another command could run.
+#
+# How: git names the index it is committing in GIT_INDEX_FILE (a temporary
+# index for `commit -a` and `commit -- <paths>`). `git write-tree` on a copy of
+# that index gives the tree this commit records. The tree is checked out in
+# full in a throwaway linked worktree, and the gate runs there. The worktree
+# starts at HEAD; a first commit has no HEAD, so it starts at a temporary root
+# commit of the empty tree, which nothing refers to. Sparse checkout is off in
+# that worktree, and the hook checks that every file the tree records is there.
+#
+# The files are checked out as CI's checkout makes them, whatever the user's
+# config says: symbolic links as links (core.symlinks), and line endings as
+# committed (core.autocrlf, core.eol), except where the repository's
+# .gitattributes ask for a conversion, which CI makes too. A submodule is
+# recorded by the commit it points at: its directory is empty in the gate's
+# checkout, as in CI's (no submodules are fetched), whatever submodule.recurse
+# says, and the hook's last check compares that commit. Replacement objects
+# (refs/replace, which CI does not fetch) are applied nowhere: not to the
+# gate's checkout, and not to what the gate reads through git, history
+# included (GIT_NO_REPLACE_OBJECTS=1). Filter drivers, and attributes from
+# outside the repository (core.attributesFile, .git/info/attributes), still
+# apply, as in the user's own checkout; the repository's .gitattributes name no
+# filter. The repository's own attributes are read from the tree being
+# committed, as CI's checkout reads them: never from a tree named in
+# GIT_ATTR_SOURCE (Git 2.41 and later) or attr.tree (2.43), which the hook clears or
+# overrides, and which made the checkout's line endings that tree's.
+#
+# Nothing in the user's checkout is touched: not its files (staged, unstaged or
+# untracked), not its index or stash, and not the state of a merge,
+# cherry-pick, revert or rebase in progress (MERGE_HEAD, MERGE_MSG, MERGE_MODE,
+# CHERRY_PICK_HEAD, REVERT_HEAD, rebase-merge/). The hook adds objects to the
+# repository (the tree, and for a first commit the temporary commit), as
+# `git add` does, and an entry under .git/worktrees that it removes with its
+# worktree. It writes its copy of the index whole, so a split index gains no
+# shared index file, and it adds its worktree with absolute paths, so the
+# repository's config is left as it was. Reading a split index sets its shared
+# index file's modification time to now, as every git command that reads the
+# index does (`git commit` included), so that the file is not pruned.
+#
+# A plain `git commit` does not hold the index lock while its hooks run: once
+# the hook exits, git reads the index again and commits what it reads then
+# (builtin/commit.c prepare_to_commit(), the same in Git 2.34 and 2.43), so
+# anything staged while the gate ran would be committed without being gated.
+# The hook's last check, after its worktree is removed, compares that index
+# with the gated tree, and a difference refuses the commit. Content staged
+# after that check and before git's own read is not caught: git gives a hook
+# no lock to hold. That stretch is longest for a commit that opens an editor,
+# where git lists the working tree's status, untracked files included, before
+# it reads the index; only another process that stages files (an editor, a
+# watcher) can stage there. CI runs the gate again on every pull request and
+# push to main. A git config file the repository's config includes by a path
+# into the working tree is read there, not from the commit, by every git the
+# gate runs; the credential check refuses the commit where the commit holds
+# that file otherwise, but compares the two once, when it runs, so a change to
+# the working tree's file while the gate runs is not seen either.
+#
+# Two checks audit local state that git does not track (tools/live_fill_sheet.json
+# and .local/messages.db), which the temporary worktree does not hold. The hook
+# passes the user's checkout to the gate with --local-state-root, and
+# tools/run_regression.py runs those checks on that checkout as well as on the
+# worktree. Two more audit the user's machine through a home directory
+# (credential_hygiene, app_db_secrets). The stash-based hook's HOME, the user's
+# checkout, showed them both the staged tree (the stash left the index there)
+# and what git does not track in it (.git-credentials, .secrets/, .config/),
+# and credential_hygiene read the git config that applies to the user's
+# checkout: its branch (includeIf "onbranch:"), its paths ("gitdir:", a
+# relative GIT_CONFIG_GLOBAL). With the option each runs twice, in the worktree
+# with the gate's environment like every other check: on the user's checkout
+# (--user-checkout), which the check takes as its home, and credential_hygiene
+# as the place it reads git config, after Python has started; and on the
+# committed tree (--committed-tree), at each place that run reads, and at the
+# default home-relative ones, each looked up as the filesystem would in the
+# user's checkout with the commit in it (tools/user_checkout.py). The
+# calibration evidence check likewise takes relative pack roots from the
+# user's checkout, and reads them in the commit too.
+#
+# The hook used to isolate the staged tree with `git stash push
+# --include-untracked --keep-index` in the user's checkout. The stash's reset
+# deleted that state: a merge commit then died on the missing MERGE_HEAD, and
+# committing again recorded one parent where two were meant
+# (tools/test_pre_commit_hook.py).
+#
+# The gate runs with HOME set to the root of the checkout it runs in (the
+# temporary worktree), so ~/.gitconfig is not read there. Its tests read no
+# personal git config at all: tools/git_env.py points GIT_CONFIG_GLOBAL, which
+# stands for ~/.gitconfig and $XDG_CONFIG_HOME/git/config alike, at an empty
+# file. Its checks read an XDG_CONFIG_HOME or GIT_CONFIG_GLOBAL the caller set,
+# and the two home checks above, run on the user's checkout, take it as their
+# home: its .gitconfig as ~/.gitconfig, as under the stash-based hook. Where
+# USERPROFILE is set (Windows), they take it as the home instead of HOME, so
+# there they read the user's real home, and credential_hygiene, which reads the
+# user's git config on purpose, the real ~/.gitconfig.
+#
+# Neither the gate nor its checkout inherits any variable that points git at a
+# repository or a part of one (`git rev-parse --local-env-vars`: GIT_DIR,
+# GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG, ...): a
+# test's `git config` in its own scratch repository would otherwise write the
+# user's. Config given on git's command line is kept; the gate drops it for its
+# checks (tools/git_env.py, which drops both kinds for every check and test).
+# The one such variable the hook sets is GIT_NO_REPLACE_OBJECTS=1, for its own
+# git commands and the gate's alike, as tools/git_env.py sets it for every check
+# and test.
+#
+# No file system monitor runs for the hook's git or the gate's. core.fsmonitor,
+# from any config file or git's command line, names a program git runs, or
+# (true, on macOS and Windows) a daemon git starts and leaves running, for the
+# worktree of every git that reads an index: the user's setting ran from the
+# hook's own commands in its temporary worktree and from every git the gate ran
+# there. The hook adds the setting `git -c core.fsmonitor=` gives (an empty
+# value, which turns it off) after the caller's command-line config, for its
+# git and the gate's, and tools/git_env.py gives it to every check and test in
+# place of the caller's.
+#
+# A checkout must lead git to its repository by its .git (a directory, or a
+# file such as `git worktree add` and `git init --separate-git-dir` make): git
+# must find, from the checkout, the git directory and the common directory the
+# commit uses. With either named only from outside (GIT_DIR, GIT_COMMON_DIR or
+# --git-dir, with core.worktree or --work-tree) the hook refuses the commit:
+# the gate finds the user's repository from the user's checkout
+# (--local-state-root), and would otherwise have to trust a git directory
+# passed beside it. The stash-based hook before it had no such check: its
+# own git commands no longer found the repository (or found another one), so it
+# either refused at its stash or ran the gate on the working tree, not on the
+# staged content.
+#
+# Paths are read from git whole: a checkout's path may end in a newline or a
+# carriage return.
 set -u
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-cd "$REPO_ROOT"
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-export HOME="$REPO_ROOT"
+
+refuse() {
+  echo "pre-commit: $* — commit refused" >&2
+  exit 1
+}
+
+NL='
+'
+# git_path ARGS...: run `git ARGS` (which prints one path) and set GOT to that
+# path, whole. A command substitution drops every newline at the end of its
+# output, and a path may end in one: the dot keeps them, and only git's own
+# newline comes off. Fails as git fails.
+git_path() {
+  GOT="$(git "$@" && echo .)" || return 1
+  GOT="${GOT%.}"
+  GOT="${GOT%"$NL"}"
+}
+
+# Read with the environment git gave the hook, before it is cleared below.
+# The index git is committing. git may name it relative to the directory it
+# started the hook in, so it is made absolute before the hook moves.
+IDX="${GIT_INDEX_FILE:-}"
+if [ -z "$IDX" ]; then
+  git_path rev-parse --git-path index || refuse "cannot find the index being committed"
+  IDX="$GOT"
+fi
+case "$IDX" in
+  /* | [A-Za-z]:[\\/]*) ;;
+  *) IDX="$PWD/$IDX" ;;
+esac
+git_path rev-parse --show-toplevel || refuse "cannot find the working tree's root"
+REPO_ROOT="$GOT"
+cd "$REPO_ROOT" || refuse "cannot enter $REPO_ROOT"
+git_path rev-parse --absolute-git-dir || refuse "cannot find the repository's git directory"
+OWN_GIT_DIR="$GOT"
+git_path rev-parse --path-format=absolute --git-common-dir \
+  || refuse "cannot find the repository's common git directory"
+OWN_COMMON_DIR="$GOT"
 GATE="tools/run_regression.py"
-[ -f "$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
 # python3, not `python`: many distributions ship only the former, and a missing
 # interpreter must refuse the commit rather than skip the gate.
 PY="$(command -v python3 || command -v python || true)"
 [ -n "$PY" ] || { echo "pre-commit: no python3 on PATH — commit refused" >&2; exit 1; }
 
-UNSTAGED=$(git diff --name-only)
-UNTRACKED=$(git ls-files --others --exclude-standard)
-STASHED=0
-if [ -n "$UNSTAGED$UNTRACKED" ]; then
-  git stash push -q --include-untracked --keep-index || {
-    echo "pre-commit: could not isolate staged tree — commit refused" >&2
-    exit 1
-  }
-  STASHED=1
+# Only an unborn branch (a first commit) may lack a HEAD commit. `rev-parse -q
+# --verify` exits 1 for a name that does not resolve; any other failure is an
+# error, not an answer.
+HEAD_EXIT=0
+HEAD_OID="$(git rev-parse -q --verify 'HEAD^{commit}')" || HEAD_EXIT=$?
+if [ "$HEAD_EXIT" -ne 0 ]; then
+  [ "$HEAD_EXIT" -eq 1 ] || refuse "cannot read HEAD (git rev-parse exit $HEAD_EXIT)"
+  HEAD_REF="$(git symbolic-ref -q HEAD)" || refuse "HEAD does not name a commit"
+  REF_EXIT=0
+  git rev-parse -q --verify "$HEAD_REF" >/dev/null || REF_EXIT=$?
+  [ "$REF_EXIT" -eq 1 ] || refuse "HEAD does not name a commit"
+  HEAD_OID=""
 fi
 
+# Neither the gate nor the gate's checkout may follow the user's repository
+# through the variables git reads to find a repository or a part of one:
+# GIT_INDEX_FILE would point every git command at the commit's index, and
+# GIT_COMMON_DIR or GIT_CONFIG a test's `git config` at the user's config.
+# Config from git's command line stays.
+LOCAL_VARS="$(git rev-parse --local-env-vars)" || refuse "cannot list git's repository variables"
+for VAR in $LOCAL_VARS; do
+  case "$VAR" in
+    GIT_CONFIG_PARAMETERS | GIT_CONFIG_COUNT) ;;
+    *) unset "$VAR" || refuse "cannot clear $VAR" ;;
+  esac
+done
+# No replacement object (refs/replace, which CI does not fetch) is applied by
+# any git from here on: the hook's, in the gate's checkout, or the gate's own,
+# which reads history (tools/check_calibration_evidence.py). It is what git's
+# --no-replace-objects sets.
+export GIT_NO_REPLACE_OBJECTS=1
+# Nor does a tree the caller names in GIT_ATTR_SOURCE stand in for the
+# repository's .gitattributes, for the hook's git or the gate's (see the top of
+# this file; the gate's checkout reads them from the tree being committed).
+unset GIT_ATTR_SOURCE || refuse "cannot clear GIT_ATTR_SOURCE"
+# Nor does a file system monitor run, for the hook's git from here on or the
+# gate's (see the top of this file). Git reads this variable after every config
+# file, and the caller's command-line config in it comes first: the hook's
+# setting is read last.
+GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'core.fsmonitor='"
+export GIT_CONFIG_PARAMETERS
+# From here git finds the repository from the checkout, as the gate does
+# (--local-state-root): the checkout must lead to it by its .git (a directory,
+# or a file as `git worktree add` and `git init --separate-git-dir` make). A
+# git or common directory named only from outside (GIT_DIR, GIT_COMMON_DIR or
+# --git-dir, with core.worktree or --work-tree) is refused here rather than
+# half-way through.
+FOUND_GIT_DIR=""
+FOUND_COMMON_DIR=""
+if git_path rev-parse --absolute-git-dir; then
+  FOUND_GIT_DIR="$GOT"
+  git_path rev-parse --path-format=absolute --git-common-dir && FOUND_COMMON_DIR="$GOT"
+fi
+[ -n "$FOUND_GIT_DIR" ] && [ "$FOUND_GIT_DIR" = "$OWN_GIT_DIR" ] \
+  && [ -n "$FOUND_COMMON_DIR" ] && [ "$FOUND_COMMON_DIR" = "$OWN_COMMON_DIR" ] \
+  || refuse "the checkout $REPO_ROOT does not lead git to the repository this commit uses" \
+       "(git directory $OWN_GIT_DIR, common directory $OWN_COMMON_DIR): it is named from" \
+       "outside the checkout (GIT_DIR, GIT_COMMON_DIR, --git-dir or core.worktree); commit" \
+       "with git finding it from the checkout's own .git"
+
+PARENT=""
+WT=""
+ADMIN=""
+SIGNALLED=""
+# Removes the gate's worktree and the hook's temporary directory, and says what
+# it could not remove. A signal must not stop the removal half-way, so the
+# removal ignores HUP, INT and TERM. The hook itself records a signal that
+# arrives meanwhile, and the caller refuses the commit for it.
+# The removal decides by exit status: `rm -rf` exits 0 only when its path is
+# gone, and `git worktree remove` fails when it cannot delete the worktree (it
+# still drops the worktree's entry under .git/worktrees). `[ -e ]` alone would
+# not do: it is false for a path that exists where the hook may not look.
+cleanup() {
+  trap 'SIGNALLED=129' HUP
+  trap 'SIGNALLED=130' INT
+  trap 'SIGNALLED=143' TERM
+  REMOVE_EXIT=0
+  (
+    trap '' HUP INT TERM
+    failed=0
+    if [ -n "$WT" ]; then
+      # Before ADMIN is known, `git worktree add` has not finished: git removes
+      # what it made when it fails, and the worktree may never have existed.
+      git worktree remove --force "$WT" >/dev/null 2>&1 \
+        || { rm -rf "$WT"; git worktree remove --force "$WT" >/dev/null 2>&1; } \
+        || [ -z "$ADMIN" ] || failed=1
+    fi
+    if [ -n "$PARENT" ]; then rm -rf "$PARENT" || failed=1; fi
+    exit "$failed"
+  ) || REMOVE_EXIT=$?
+  CLEANUP_FAILED=""
+  if [ "$REMOVE_EXIT" -ne 0 ] || { [ -n "$PARENT" ] && [ -e "$PARENT" ]; }; then
+    CLEANUP_FAILED=" $PARENT"
+  fi
+  if [ -n "$ADMIN" ] && [ -e "$ADMIN" ]; then CLEANUP_FAILED="$CLEANUP_FAILED $ADMIN"; fi
+  if [ -n "$CLEANUP_FAILED" ]; then
+    echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
+         "(remove it with: git worktree remove --force $WT; rm -rf $PARENT)" >&2
+  fi
+  PARENT=""; WT=""; ADMIN=""
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [ -z "$CLEANUP_FAILED" ]
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+TMPBASE="${TMPDIR:-/tmp}"
+PARENT="$(mktemp -d "${TMPBASE%/}/holdshort-pre-commit.XXXXXX")" \
+  || refuse "cannot make a temporary directory for the gate"
+case "$PARENT" in
+  /*) ;;
+  *) PARENT="$PWD/$PARENT" ;;
+esac
+
+# The tree this commit records, from a copy of the index: `git write-tree` locks
+# the index it reads and may rewrite it, and the hook neither waits on another
+# git command's lock nor writes the user's index (or, for `commit -a`, git's own
+# lock file). With core.splitIndex=false the copy is written whole, never as a
+# new shared index file in the user's git directory.
+cp "$IDX" "$PARENT/index" \
+  && TREE="$(GIT_INDEX_FILE="$PARENT/index" git -c core.splitIndex=false write-tree)" \
+  || refuse "cannot read the content being committed (git write-tree failed)"
+
+if [ -n "$HEAD_OID" ]; then
+  BASE="$HEAD_OID"
+  ON="on HEAD ${HEAD_OID:0:12}"
+else
+  # A fixed identity and date: the commit does not depend on the user's config,
+  # and commit.gpgSign does not ask for a key.
+  EMPTY_TREE="$(git mktree </dev/null)" \
+    && BASE="$(GIT_AUTHOR_NAME=pre-commit GIT_AUTHOR_EMAIL=pre-commit@localhost \
+                GIT_AUTHOR_DATE='@1000000000 +0000' GIT_COMMITTER_NAME=pre-commit \
+                GIT_COMMITTER_EMAIL=pre-commit@localhost GIT_COMMITTER_DATE='@1000000000 +0000' \
+                git commit-tree --no-gpg-sign -m "pre-commit: base for a first commit's gate" \
+                "$EMPTY_TREE" </dev/null)" \
+    || refuse "cannot make a base commit for the gate's worktree"
+  ON="as a first commit"
+fi
+
+WT="$PARENT/${PARENT##*/}"
+# worktree.useRelativePaths=false: with it true (Git 2.48+), adding a worktree
+# sets extensions.relativeWorktrees in the repository's config, which Git
+# before 2.48 refuses to read. Older Git ignores the setting.
+git -c worktree.useRelativePaths=false worktree add -q --detach --no-checkout "$WT" "$BASE" \
+  || refuse "cannot add the gate's temporary worktree"
+git_path -C "$WT" rev-parse --absolute-git-dir || refuse "cannot find the gate's temporary worktree"
+ADMIN="$GOT"
+# read-tree below overwrites an index and its files: it must reach the new
+# worktree's, never the user's.
+WT_PREFIX="?"
+git_path -C "$WT" rev-parse --show-prefix && WT_PREFIX="$GOT"
+{ [ -z "$WT_PREFIX" ] && [ "$ADMIN" != "$OWN_GIT_DIR" ]; } \
+  || refuse "the gate's temporary worktree is not a separate worktree"
+
+# git in the gate's worktree, reading it whole. A new linked worktree can
+# inherit sparse checkout, which would leave files out of the checkout (and the
+# gate would pass without them); the sparse index and core.ignoreStat would
+# hide them from the checks below. Links and line endings as CI checks them out,
+# with the repository's attributes as the tree being committed holds them
+# (GIT_ATTR_SOURCE, which overrides an attr.tree in any config; a Git older
+# than 2.41 reads neither), and no submodule checked out (see the top of this
+# file).
+wt_git() {
+  GIT_ATTR_SOURCE="$TREE" git -C "$WT" -c core.sparseCheckout=false -c index.sparse=false \
+    -c core.ignoreStat=false -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
+}
+wt_git read-tree --no-recurse-submodules --no-sparse-checkout --reset -u "$TREE" \
+  || refuse "cannot check out the content being committed"
+CHECKED="$(wt_git write-tree)" && [ "$CHECKED" = "$TREE" ] \
+  || refuse "the gate's checkout does not hold the content being committed"
+# Every entry is an ordinary checked-out file ("H"): none skipped by sparse
+# checkout ("S") or assumed unchanged (lower case). And every file is there,
+# as its entry says: `update-index --refresh` fails on a missing or changed one.
+# The listing has one entry per line (ls-files quotes a name holding a newline),
+# and the shell matches it itself: no command that could fail to run decides it.
+LISTING="$(wt_git ls-files -t -v)" || refuse "cannot list the gate's checkout"
+case "$NL$LISTING" in
+  *"$NL"[!H]* | *"$NL"H[!\ ]*)
+    refuse "the gate's checkout leaves tracked files out (sparse checkout or skipped entries)" ;;
+esac
+wt_git update-index --refresh >/dev/null \
+  || refuse "the gate's checkout does not hold every file being committed"
+[ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
+
+echo "pre-commit: running the regression gate on the content being committed" \
+     "(tree ${TREE:0:12} $ON) in a temporary worktree"
 GATE_EXIT=0
-"$PY" "$GATE" || GATE_EXIT=$?
+(cd "$WT" && HOME="$WT" "$PY" "$GATE" --local-state-root "$REPO_ROOT") || GATE_EXIT=$?
 
-if [ "$STASHED" -eq 1 ]; then
-  git stash pop -q || {
-    echo "pre-commit: gate ran but worktree restore FAILED —" \
-         "your unstaged changes are in 'git stash list'; commit REFUSED" >&2
-    exit 1
-  }
+WT_SHOWN="$WT"
+if ! cleanup; then
+  echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree $WT_SHOWN" \
+       "was not removed — commit refused" >&2
+  exit 1
 fi
-
+if [ -n "$SIGNALLED" ]; then
+  echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
+  exit "$SIGNALLED"
+fi
 if [ "$GATE_EXIT" -ne 0 ]; then
   echo "pre-commit: regression gate FAILED (exit $GATE_EXIT) — commit refused" >&2
   exit 1
 fi
+# Last, with nothing of the hook's left to remove: the index git reads once the
+# hook exits must hold the tree the gate checked. Read-only, and no lock: what
+# is staged after this check is not seen (see "A plain `git commit`" above).
+# Intent-to-add entries are left out, as `git write-tree` and `git commit` leave
+# them out; submodule commits are compared whatever the config says.
+DIFF_EXIT=0
+GIT_INDEX_FILE="$IDX" git diff-index --cached --quiet --ignore-submodules=none \
+  --ita-invisible-in-index "$TREE" -- || DIFF_EXIT=$?
+if [ "$DIFF_EXIT" -eq 1 ]; then
+  refuse "the index changed while the gate ran: the gate checked tree ${TREE:0:12}," \
+    "and the index no longer holds it; commit again so the gate checks what is staged now"
+elif [ "$DIFF_EXIT" -ne 0 ]; then
+  refuse "cannot compare the index with the tree the gate checked (git diff-index exit $DIFF_EXIT)"
+fi
+trap - EXIT
 echo "pre-commit: regression gate PASS — commit allowed"
+exit 0

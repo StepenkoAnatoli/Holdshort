@@ -79,6 +79,45 @@ failure). Exit 0 only when ALL pass; nonzero reports which check failed first.
 Extra checks can be added to CHECKS; keep order cheap→expensive for fast
 feedback.
 
+Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
+content being committed, with HOME set to that worktree, and passes the user's checkout with
+--local-state-root. The option must name the top of a checkout of the same repository as the
+gate's own, or the gate fails before any check runs. Every check still runs in the checkout
+the gate runs in, with the gate's environment (its own files, the programs PATH finds,
+Python's setup); the option only adds arguments that name what a check audits. With it:
+  * the checks in LOCAL_STATE_ARGS audit local state git does not track (the live-fill sheet,
+    the messages store), which that worktree does not hold. Each runs twice: as always, on
+    the checkout the gate runs in (where a tracked copy of that state is the committed one),
+    and again on the named checkout;
+  * the checks in HOME_CHECKS audit the user's machine through a home directory (USERPROFILE,
+    else HOME) and paths in their environment: credentials and their git and gh config, the
+    app stores. The stash-based hook ran them in the user's checkout with HOME set to it, so
+    on POSIX they read the files at home-relative paths there (.git-credentials, .secrets/,
+    .config/), and a relative path in their environment from there: the staged tree's files
+    (the stash had left the index in the working tree) and the ignored ones; and
+    credential_hygiene read the git config that applies to the user's checkout (its branch
+    for includeIf "onbranch:", its paths for "gitdir:" and a relative GIT_CONFIG_GLOBAL).
+    From the worktree, on a detached HEAD at another path, that config can differ either
+    way. So each runs twice, in place of its plain run: with --user-checkout <the named
+    checkout> (the machine), which makes that checkout the home inside the check, after
+    Python has started, takes relative paths in the environment from it, and reads every
+    location where it is (credential_hygiene reads git config as git does there); and with
+    --committed-tree <the gate's checkout> as well (the commit), which looks each of those
+    locations up, and the default home-relative ones whatever the environment names, as the
+    filesystem would in the named checkout with the commit in it (the gate's checkout holds the
+    commit), and reads it where the commit changes what is there (credential_hygiene: every
+    git config file git reads there, and what they include). See tools/user_checkout.py;
+  * check_calibration_evidence takes relative pack roots in HOLDSHORT_CALIBRATION_PACK_ROOTS
+    from the working directory, which the stash-based hook made the user's checkout. It runs
+    once, with --user-checkout <the named checkout> in place of its plain run: relative
+    roots are taken from that checkout, and each manifest under them is also looked up as the
+    filesystem would in that checkout with the commit in it, all as candidates for the
+    manifest the protocol's hash names.
+OUTSIDE_THE_TREE below lists every file a check of the gate runs that reads the environment,
+the home directory or the working directory (tools/test_run_regression.py holds it to the
+code), and what the gate does about it.
+Without the option, every check runs as before.
+
 Note: tools/check_clone_freshness.py itself is deliberately NOT a gate step —
 it can only answer with the remote reachable, and this gate must run offline
 (on every commit). Its hermetic test above is what joins this list; the
@@ -86,7 +125,10 @@ checker itself is the operator's runbook §0 precondition.
 """
 from __future__ import annotations
 
+import argparse
 import importlib.util
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -122,6 +164,7 @@ CHECKS = [
     ("test_run_regression", [sys.executable, "tools/test_run_regression.py"]),
     ("test_install_hooks", [sys.executable, "tools/test_install_hooks.py"]),
     ("test_hook_wiring", [sys.executable, "tools/test_hook_wiring.py"]),
+    ("test_pre_commit_hook", [sys.executable, "tools/test_pre_commit_hook.py"]),
     ("test_strict_canary", [sys.executable, "tools/test_strict_canary.py"]),
     ("test_clone_freshness", [sys.executable, "tools/test_clone_freshness.py"]),
     ("live_fill_sheet_integrity", [sys.executable, "tools/live_fill_tally.py", "--mode", "gate"]),
@@ -179,36 +222,361 @@ CHECKS = [
 ]
 
 
-# Each check runs without config given on a git command line; see tools/git_env.py.
+# The checks that audit local state git does not track, and the arguments that point a copy
+# of each at the checkout named by LOCAL_STATE_OPTION (passed by .githooks/pre-commit).
+LOCAL_STATE_OPTION = "--local-state-root"
+LOCAL_STATE_ARGS = {
+    "live_fill_sheet_integrity": lambda root: ["--sheet", str(root / "tools" / "live_fill_sheet.json")],
+    "message_schema": lambda root: ["--store", str(root / ".local" / "messages.db")],
+}
+
+
+# Git for Windows prints every path as UTF-8 (it converts each to UTF-16 to use it)
+GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
+# the most of git's words a refusal repeats, the cut between their start and their end counted: git's fatal and
+# error lines first
+GIT_SAID_MAX = 1000
+GIT_SAID_CUT = " … "
+
+
+def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | None:
+    """The absolute path `git rev-parse` prints in `cwd`, or None when git fails there; `why`, where given, then gets
+    what failed, in git's own words where git said it (break test of a03f4bb, H3): every line git wrote, its fatal lines
+    first, then its error lines, then the rest, each in git's order (the line git wrote last apart, as said below), at
+    most GIT_SAID_MAX characters, the cut included:
+    their start and their end. The first line alone was kept, which a warning before git's fatal line hid (GPT review of
+    f536b68, R39-F2); then the cut came on top of GIT_SAID_MAX, and a fatal line with as much after it as the end kept
+    fell in the cut (GPT review of 43b032e, R40-F2). git runs untranslated for them (LC_ALL=C, no LANGUAGE), as the
+    credential check asks git for its words (check_credential_hygiene.git_words_env()): under another locale git
+    translates its `fatal: ` and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po), no
+    line was then told for the cause, and with enough lines around it the cause fell in the cut (break test of 4ef0c36,
+    H4). The fatal line comes before the error lines: git writes `error: could not expand include path '<path>'` before
+    its `fatal: bad config line`, and an error line longer than the start the cut keeps pushed the fatal line into the
+    cut (break test of 4ef0c36, H5). Its lines are split where git ends them, at LF: str.splitlines() also ended one
+    at U+2028, U+2029 or U+0085, which git writes as they are, so an include path holding one and then `fatal: `
+    gave a fragment ranked as git's fatal line, and git's own fell in the cut (break test of c89759a, H5). git also
+    writes an LF its message's data holds (usage.c vreportf() keeps LF and TAB; a `\\n` in a quoted config value is
+    one), so a line of the data could still begin `fatal: `, be ranked first and push git's own fatal line into the
+    cut (break test of 46390f2, H1). git dies with one fatal line, in the last message it writes: where more than one
+    line begins `fatal:`, git's own is the last of them where data in an earlier message began the others, and the
+    first where data in the message it died with did. The words then begin with those two, and say so; where all of
+    git's words do not fit, each of the two is cut in its middle, keeping its start and its end, so that both fit in
+    the start the cut keeps. Each was cut at its end, and whether or not git's words fitted: where data in the
+    message git died with began a line, that line ends git's message, and the key, file and reason git died on were
+    lost (break test of 05fd206, H2). The line git wrote last ends the message git died with, and holds the key, file
+    and reason it died on: where that line does not begin `fatal:`, it comes last, so the end the cut keeps is its end;
+    and where git's words do not fit, the lines that begin `fatal:` and come first are cut in their middle, one alone
+    too, so that they fit in the start the cut keeps. Where that line began `error:` and another line came after it in
+    the order (since H5, a line of the data that begins with a TAB and then `fatal:` is one), or git's one fatal line
+    was longer than the start the cut keeps and another line came after it, the key, file and reason git died on fell in
+    the cut (break test of 4171b61, H1). Each of those is cut only by what they exceed that start together, the shorter
+    whole where it fits in half of it: each was cut to half, so a line that would have fitted beside a short one lost
+    its middle (break test of 4171b61, H4). Where data on both sides of it began one, git's own may still fall in the
+    cut: git gives no other account of where its messages end that reaches this (trace2 reads its settings from the
+    global config before it writes an event, and git can die on that config first). git runs with nothing traced, as the
+    credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a trace
+    line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message. The lines
+    are ranked as git wrote them, and the note says only what was observed: a data line beginning with a TAB and then
+    `fatal:` was counted, as its blanks came off first; and a git ended by a signal was told as `git exited -6`, which
+    dies with one fatal line, a line it may never have written (break test of 05fd206, H5).
+
+    Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
+    rest): a GIT_DIR from the caller would name the same repository for any directory. The
+    output is read as bytes, and only git's own line ending comes off: a path may end in
+    spaces, a newline or a carriage return, which text mode would turn into a newline.
+
+    With Git for Windows the bytes are read as strict UTF-8, as git prints them, and a path
+    that is no UTF-8 is None (GPT review of af27f30, R35-F2): os.fsdecode() follows Python's
+    file system encoding, which PYTHONLEGACYWINDOWSFSENCODING makes the ANSI code page's with
+    `replace`. With code page 1252 the git directories `<x>/\u00ca` and `<x>/\u00da` were read
+    as `<x>/\u00c3\u0160` and `<x>/\u00c3\u0161`, which Windows' paths take for one, so an
+    unrelated checkout was taken for one of the gate's repository; and a checkout whose path is
+    not ASCII was refused.
+
+    git's words where it fails are read as its paths are (os.fsdecode(); with Git for Windows as
+    UTF-8, a byte that is no UTF-8 replaced), so a path git names in them is the path Python
+    names, and _say() writes its bytes back where the console does. They were read as UTF-8
+    with `replace`: a byte of a path that is no UTF-8 became U+FFFD, and the `git config
+    --global --add safe.directory '<path>'` git gives for a checkout it refuses as another
+    user's named another directory (break test of 4171b61, H3)."""
+    def failed(reason: str) -> None:
+        if why is not None:
+            why.append(reason)
+
+    env = {name: value for name, value in check_env().items()
+           if name.upper() != "LANGUAGE" and not name.upper().startswith("GIT_TRACE")}
+    env.update(LC_ALL="C", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
+    try:
+        done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", *args],
+                              capture_output=True, env=env, timeout=60)
+    except subprocess.TimeoutExpired:
+        return failed("git gave no answer in 60 s")
+    except (OSError, subprocess.SubprocessError) as e:
+        return failed(f"git could not be run: {e}")
+    out = done.stdout[:-1] if done.stdout.endswith(b"\n") else done.stdout
+    if sys.platform == "win32" and out.endswith(b"\r"):
+        out = out[:-1]  # no Windows path ends in a carriage return
+    if done.returncode != 0:
+        # read as git's paths are, so a path git names is the path Python names (break test of 4171b61, H3)
+        words = done.stderr.decode("utf-8", "replace") if GIT_NAMES_ARE_UTF8 else os.fsdecode(done.stderr)
+        wrote = [line for line in words.split("\n") if line.strip()]  # at LF alone
+        lines = [line.strip() for line in wrote]
+        # ranked as git wrote them: git begins its own `fatal: ` and `error: ` at the line's start, where a line of
+        # its messages' data may begin with blanks (break test of 05fd206, H5)
+        rank = [0 if line.startswith("fatal:") else 1 if line.startswith("error:") else 2 for line in wrote]
+        order = sorted(range(len(lines)), key=lambda n: rank[n])
+        keep = GIT_SAID_MAX - len(GIT_SAID_CUT)
+        died = done.returncode == 128       # die()'s, after its one fatal message
+        told = (f"git exited {done.returncode}" if done.returncode >= 0 else
+                f"git was ended by signal {-done.returncode}")
+        fatal = [n for n in order if rank[n] == 0]
+        lead = [fatal[-1], fatal[0]] if len(fatal) > 1 else fatal
+        if len(fatal) > 1:      # git writes one at most: data in its messages began the rest
+            told += (f" and wrote {len(fatal)} lines that begin `fatal:`, where it dies with one; data in its "
+                     f"messages began the others, so the last and the first of them come first" if died else
+                     f" and wrote {len(fatal)} lines that begin `fatal:`, where it writes one at most; data in its "
+                     f"messages began at least {len(fatal) - 1}, so the last and the first of them come first")
+        # the line git wrote last ends the message it died with (die() writes that message last, and nothing is
+        # traced), and holds the key, file and reason it died on: where that line does not begin `fatal:`, it comes
+        # last, so that the end the cut keeps is its end (break test of 4171b61, H1)
+        last = [len(lines) - 1] if fatal and len(lines) - 1 not in lead else []
+        order = lead + [n for n in order if n not in lead and n not in last] + last
+        said = "; ".join(lines[n] for n in order)
+        if len(said) > GIT_SAID_MAX and len(order) > 1 and lead:
+            room = keep * 3 // 4 - len("; ") * (len(lead) - 1)     # all whole in the start the cut keeps
+            # each cut only by what they exceed it together: the shorter whole where it fits in its share, and the
+            # longer given what the shorter leaves (break test of 4171b61, H4)
+            for i, n in enumerate(sorted(lead, key=lambda n: len(lines[n]))):
+                share = room // (len(lead) - i)
+                if len(lines[n]) > share:                   # its start and its end, as the words' cut keeps
+                    head = (share - len(GIT_SAID_CUT)) // 2
+                    lines[n] = lines[n][:head] + GIT_SAID_CUT + lines[n][-(share - len(GIT_SAID_CUT) - head):]
+                room -= len(lines[n])
+            said = "; ".join(lines[n] for n in order)
+        if len(said) > GIT_SAID_MAX:
+            said = said[:keep * 3 // 4] + GIT_SAID_CUT + said[-(keep - keep * 3 // 4):]
+        return failed(told + (f": {said}" if said else ""))
+    if not out:
+        return failed("git printed no path")
+    if not GIT_NAMES_ARE_UTF8:
+        return Path(os.fsdecode(out)).resolve()
+    try:
+        return Path(out.decode("utf-8")).resolve()
+    except UnicodeDecodeError:
+        return failed("git printed a path that is no UTF-8")
+
+
+def _named(value: str) -> str:
+    """repr() of a name the file system gave, or of a value naming one, with each byte Python decoded as a surrogate
+    left as it is, for _say() to write back where the console does. repr() escapes those surrogates, so under the
+    ASCII locale the refusals and the failure summary named the user's checkout (the one LOCAL_STATE_OPTION names,
+    which the hook passes) as `caf\\udcc3\\udca9`, where the `== name ==` lines wrote its bytes (break test of
+    4171b61, H2). Only where the file system's names are decoded with surrogateescape (POSIX) is such a surrogate a
+    byte; elsewhere repr() stands."""
+    shown = repr(value)
+    if sys.getfilesystemencodeerrors() != "surrogateescape":
+        return shown
+    # an escape repr() wrote follows an even number of backslashes, as repr() doubles each backslash of the name
+    return re.sub(r"(?<!\\)((?:\\\\)*)\\udc([89a-f][0-9a-f])", lambda m: m[1] + chr(0xDC00 + int(m[2], 16)), shown)
+
+
+def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
+    """The checkout named by LOCAL_STATE_OPTION, checked.
+
+    Raises ValueError unless `value` is an absolute path to the top of a checkout of the same
+    repository as `gate_checkout`: an unrelated directory holds no local state, and both
+    redirected checks would pass on it."""
+    root = Path(value)
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)} is not an absolute path to a directory")
+    # Where git gives no answer, the refusal says so, in git's words, and does not say what it could not tell:
+    # "is not the top of a git checkout" was given for a malformed global config (under the hook, a .gitconfig the
+    # commit holds) and for a checkout git refuses as another user's (break test of a03f4bb, H3)
+    why: list[str] = []
+    top = _git_path(root, "--show-toplevel", why=why)
+    if top is None:
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)}: git could not tell whether it is the top of a git "
+                         f"checkout ({why[0]})")
+    # One string too: git takes core.worktree, which may name another directory than `root`, such as its sibling
+    # `Repo` where `root` is `repo`, one to Windows' Path (GPT review of 57a5f91, R37-F1)
+    if str(top) != str(root.resolve()):
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)} is not the top of a git checkout")
+    theirs = _git_path(root, "--git-common-dir", why=why)
+    mine = _git_path(gate_checkout, "--git-common-dir", why=why)
+    if theirs is None or mine is None:
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)}: git could not name the git directory of "
+                         + (_named(value) if theirs is None else f"the gate's checkout ({gate_checkout})")
+                         + f" ({why[0]})")
+    # One git directory only where the resolved names are one string: on Windows Path's equality folds case, while
+    # NTFS lets a directory be case sensitive, so `<x>/Repo.git` and `<x>/repo.git` of two repositories were one
+    # (GPT review of 47e8324, R36-F1). There resolve() gives an existing directory's name as the file system
+    # holds it where it can; where one directory still gives two strings (another name for its volume or share,
+    # a resolution that fails, as resolve() does not require one), the checkout is refused, never taken for
+    # another's (GPT review of 57a5f91, R37-F2). On POSIX the comparison is the one Path made.
+    if str(theirs) != str(mine):
+        raise ValueError(f"{LOCAL_STATE_OPTION} {_named(value)} is not a checkout of the repository "
+                         f"the gate runs in ({gate_checkout})")
+    return root
+
+
+# The checks that audit the user's machine through a home directory and paths in their
+# environment, and, for credential_hygiene, the git config that applies to the user's
+# checkout. With LOCAL_STATE_OPTION each runs on the commit and on that checkout, in place of
+# its plain run (see the top of this file).
+HOME_CHECKS = ("credential_hygiene", "app_db_secrets")
+# The checks that take relative paths in their environment from the user's checkout, in one
+# run in place of their plain one, reading the commit's copy of those inside it too.
+FROM_CHECKOUT = ("check_calibration_evidence",)
+
+# Every file a check of the gate runs (the script of each check that is not a test suite, and
+# the files of this repository it loads) whose code reads the environment, the home directory
+# or the working directory, and what the gate does about it with LOCAL_STATE_OPTION.
+# tools/test_run_regression.py (Inventory) fails when such a file is not here, or one here is
+# not such a file.
+OUTSIDE_THE_TREE = {
+    "tools/check_credential_hygiene.py": "HOME_CHECKS: the OS store, gh's config dir (GH_CONFIG_DIR, "
+        "XDG_CONFIG_HOME, APPDATA on Windows, home), <home>/.git-credentials, .secrets/holdshort and "
+        ".secrets/smart-router, git's global and system config files",
+    "tools/check_app_db_secrets.py": "HOME_CHECKS: the app root (FREEBUFF_APP_DB_DIR, USERPROFILE, HOME)",
+    "tools/check_calibration_evidence.py": "FROM_CHECKOUT: HOLDSHORT_CALIBRATION_PACK_ROOTS",
+    "tools/user_checkout.py": "the mechanism HOME_CHECKS and FROM_CHECKOUT use",
+    "tools/check_custody_acl.py": "USERPROFILE, else HOME, judged only on Windows, where USERPROFILE "
+        "names the real profile under any HOME: runs as without the option",
+    "tools/check_hook_wiring.py": "GITHUB_ACTIONS, whether it runs on CI: not data",
+    "tools/comparison_manifest.py": "HOLDSHORT_PRIVATE_TASKS_DIR, an absolute directory outside the "
+        "repository, read only for a private task set's content: the gate checks the private "
+        "manifest with --structure-only, which does not read it",
+    "tools/host_execution.py": "LC_CTYPE, passed on to a command it builds: not data",
+    "tools/host_keeper.py": "the environment, passed whole to the command it starts, with "
+        "LC_CTYPE as host_execution.py passes it: not data",
+}
+
+
+def commands(root: Path | None = None) -> list:
+    """(name, command) for each check, in order; each runs in the checkout the gate runs in.
+    With a local-state checkout, each local-state check also runs on it, right after the same
+    check on the gate's checkout; each home check runs twice in place of its plain run: on the
+    commit (the gate's checkout, with that checkout's locations), then on that checkout; and
+    each FROM_CHECKOUT check runs once, with that checkout, in place of its plain run."""
+    if root is None:
+        return list(CHECKS)
+    out = []
+    for name, cmd in CHECKS:
+        if name in HOME_CHECKS:
+            out.append((f"{name} (committed tree)",
+                        cmd + ["--user-checkout", str(root), "--committed-tree", str(REPO_ROOT)]))
+            out.append((f"{name} (user's checkout {root})", cmd + ["--user-checkout", str(root)]))
+            continue
+        if name in FROM_CHECKOUT:
+            out.append((f"{name} (paths from {root})", cmd + ["--user-checkout", str(root)]))
+            continue
+        out.append((name, cmd))
+        if name in LOCAL_STATE_ARGS:
+            out.append((f"{name} (local state in {root})", cmd + LOCAL_STATE_ARGS[name](root)))
+    return out
+
+
+# Each check runs without the caller's config from a git command line, with no file system
+# monitor, and finds its repository itself; see tools/git_env.py.
 _spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
 git_env = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(git_env)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding, as main's tools print since #204. Under an ASCII
+    locale with Python's UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and the em dash of the line
+    that refuses a checkout raised UnicodeEncodeError out of print(): the gate still failed, but with a traceback
+    in place of git's words and the reason. Every line main() writes goes through it: the checks' names hold the
+    checkout given with LOCAL_STATE_OPTION, and where Python's name for it holds a character stdout cannot encode
+    (macOS under that locale decodes names as UTF-8 and writes ASCII; Windows writes a pipe in its ANSI code page),
+    `== name ==` raised after every check before it had passed, and the commit was refused with a traceback (break
+    test of 05fd206, H1). A line the stream can hold prints unchanged; one it cannot is written with backslash escapes
+    for what it cannot hold, and only for that: each character is written as itself where the stream writes it as
+    itself, that is where it encodes, or where it is a byte Python decoded as a surrogate and the stream's
+    surrogateescape writes back; each where it stands in the line: tried a character at a time, a character a codec
+    encodes only with the one before it was escaped, such as the mark of \u304b\u309a (U+304B U+309A, one code in
+    euc_jis_2004, shift_jisx0213 and iso2022_jp_3) where another character of the line failed (GPT review of 4171b61,
+    R48-F1; break test of 4171b61, H7). surrogatepass was taken as writing it back too, and writes the surrogate's own
+    code (with UTF-8 ED B3 83 for U+DCC3), neither the byte nor an escape, a surrogate below U+DC80 too (break test of
+    4171b61, H5). Only where the file system's names are decoded with surrogateescape (POSIX) is such a surrogate a
+    byte, as _named() asks: elsewhere (Windows, whose names are decoded with surrogatepass, *unverified*) it is one the
+    name holds, and a stream whose errors are surrogateescape wrote it as the byte it encodes, U+DCC3 as the byte C3
+    under cp1252 (break test of 4171b61, H6). The line was escaped whole: under the ASCII locale, where a path's bytes
+    are such surrogates, the em dash of a refusal had the checkout's name shown as `caf\\udcc3\\udca9` where the stream
+    would have written its bytes (break test of 05fd206, H4). And the stream's own errors decided whether to escape at
+    all, so a stream that replaces (`ascii:replace`) wrote the em dash as `?` (GPT review of 05fd206, F1)."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            errors = getattr(stream, "errors", None)
+            # a surrogate is a byte Python decoded only where names are decoded with surrogateescape (POSIX)
+            byte = errors == "surrogateescape" and sys.getfilesystemencodeerrors() == "surrogateescape"
+            back = "surrogateescape" if byte else "strict"
+
+            def written(ch: str) -> str:
+                try:
+                    ch.encode(encoding, back)
+                    return ch
+                except UnicodeEncodeError:
+                    return ch.encode(encoding, "backslashreplace").decode(encoding)
+
+            shown, rest = [], text
+            while True:     # each character tried where it stands in the line, and what fails there escaped
+                try:
+                    rest.encode(encoding, back)
+                    break
+                except UnicodeEncodeError as e:
+                    end = max(e.end, e.start + 1)
+                    shown += [rest[:e.start], "".join(map(written, rest[e.start:end]))]
+                    rest = rest[end:]
+            text = "".join(shown) + rest
+    print(text, **kw)
+
+
 def check_env(environ=None) -> dict:
-    """The environment each check runs in: the caller's, minus command-line git config."""
-    return git_env.without_command_line_config(environ)
+    """The environment each check runs in: the caller's, minus its command-line git config (in
+    its place, core.fsmonitor off), the variables that point git at a repository and an
+    attribute source (see tools/git_env.py)."""
+    return git_env.isolated_env(environ)
 
 
-def main() -> int:
+def main(argv=()) -> int:
+    parser = argparse.ArgumentParser(description="Run every repository check in order.")
+    parser.add_argument(LOCAL_STATE_OPTION, dest="local_state_root", metavar="CHECKOUT",
+                        help="also audit the local state git does not track in this checkout "
+                             "(passed by .githooks/pre-commit)")
+    args = parser.parse_args(list(argv))
     failures = []
     env = check_env()
-    for name, cmd in CHECKS:
-        print(f"== {name} ==")
+    root = None
+    if args.local_state_root is not None:
+        try:
+            root = local_state_root(args.local_state_root)
+        except ValueError as e:
+            _say(f"REGRESSION GATE: {e} — no check run")
+            return 1
+        _say(f"(local state also audited in {root})")
+    for name, cmd in commands(root):
+        _say(f"== {name} ==")
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
-            print(f"   PASS (exit 0)")
+            _say(f"   PASS (exit 0)")
         else:
-            print(f"   FAIL (exit {proc.returncode})")
+            _say(f"   FAIL (exit {proc.returncode})")
             failures.append((name, proc.returncode))
             break  # fail-fast: report the first failure, don't cascade noise
 
     if failures:
-        print(f"\nREGRESSION GATE: {len(failures)} failure(s): {failures}")
+        listed = ", ".join(f"({_named(name)}, {code})" for name, code in failures)     # as the list's repr()
+        _say(f"\nREGRESSION GATE: {len(failures)} failure(s): [{listed}]")
         return 1
-    print("\nREGRESSION GATE: all checks PASS")
+    _say("\nREGRESSION GATE: all checks PASS")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

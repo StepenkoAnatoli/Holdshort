@@ -90,11 +90,20 @@ class OnboardingPath(unittest.TestCase):
             orig = ih.REPO_ROOT
             ih.REPO_ROOT = c["dst"]
             ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            said = io.StringIO()
             try:
-                rc = ih.main()
+                with redirect_stdout(said):
+                    rc = ih.main()
             finally:
                 ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
             self.assertEqual(rc, 0, "install_hooks must succeed on a fresh clone")
+            # GPT review of bfbd312, R26-F4: the message says what a refused rebase step and one that stopped for
+            # a conflict keep, as the README and the hook's header do.
+            said = " ".join(said.getvalue().split())
+            self.assertIn("`git rebase --continue` then keeps that commit as it is, with its old message, ungated",
+                          said)
+            self.assertIn("a step that stopped for a conflict is committed by `git rebase --continue` ungated too, "
+                          "with the step's own message", said)
             configured = subprocess.run(
                 ["git", "config", "--get", "core.hooksPath"],
                 cwd=c["dst"], env=c["env"], capture_output=True, text=True, check=True
@@ -479,17 +488,21 @@ class HookInterpreter(unittest.TestCase):
         shutil.copy2(REPO / ".githooks" / "pre-commit", repo / ".githooks" / "pre-commit")
         os.chmod(repo / ".githooks" / "pre-commit", 0o755)
         # The stub gate records that it ran, so the test proves the hook executed it
-        # without paying for the real gate's full run.
+        # without paying for the real gate's full run. It runs in the hook's temporary
+        # worktree, so it records outside it.
         (repo / "tools" / "run_regression.py").write_text(
             "import pathlib, sys\n"
-            "pathlib.Path('gate-ran').write_text('ran', encoding='utf-8')\n"
+            f"pathlib.Path({str(tmp / 'gate-ran')!r}).write_text('ran', encoding='utf-8')\n"
             "sys.exit(0)\n", encoding="utf-8")
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
-        needed = ("bash", "sh", "git", "python3", "cat", "rm", "mkdir", "uname",
+        needed = ("bash", "sh", "git", "python3", "cat", "rm", "mkdir", "mktemp", "uname",
                   "sed", "grep", "dirname", "basename", "env", "chmod", "cp", "mv")
         for name in needed:
-            found = shutil.which(name)
+            # The system's own tool where there is one: a wrapper first on PATH (some hosted
+            # shells put an rm guard there) can rely on a later PATH entry this PATH lacks.
+            found = (None if name == "python3" else shutil.which(name, path="/usr/bin:/bin")) \
+                or shutil.which(name)
             if found:
                 (bin_dir / name).symlink_to(found)
         env = dict(os.environ)
@@ -513,7 +526,7 @@ class HookInterpreter(unittest.TestCase):
             done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],  # the hook's text is UTF-8
                                   capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertTrue((c["repo"] / "gate-ran").is_file(),
+            self.assertTrue((c["tmp"] / "gate-ran").is_file(),
                             "the hook must run the gate where only python3 exists")
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
@@ -530,7 +543,7 @@ class HookInterpreter(unittest.TestCase):
                                   capture_output=True, text=True, encoding="utf-8")
             self.assertNotEqual(done.returncode, 0, "a missing interpreter must refuse the commit")
             self.assertIn("no python3 on PATH", done.stdout + done.stderr)
-            self.assertFalse((c["repo"] / "gate-ran").exists())
+            self.assertFalse((c["tmp"] / "gate-ran").exists())
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
 
