@@ -3459,8 +3459,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         print(json.dumps(out))
         sys.exit(0)
 
-    if sys.version_info >= (3, 15):  # every module needed once the guard is armed is imported before it: from Python
-        import ctypes._layout  # 3.15, ctypes imports this one when a Structure is first made (SockFprog, below)
+    if sys.version_info >= (3, 14):  # every module needed once the guard is armed is imported before it: from Python
+        import ctypes._layout  # 3.14, ctypes imports this one when a Structure is first made (SockFprog, below); the
+        # check read 3.15, so on 3.14 the guard refused it and B3 failed (the break test of f92b645, 3.14)
     class NoImports:  # first on sys.meta_path: any module not yet imported is refused, so no child's file is run here
         @staticmethod
         def find_spec(name, path=None, target=None):
