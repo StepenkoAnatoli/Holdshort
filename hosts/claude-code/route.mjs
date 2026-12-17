@@ -902,7 +902,7 @@ function validateUsageWindows(u, fail) {
     // pair of readings can show (an observed coefficient is a utilization change of at most 1 over at least one token); it
     // is refused too, which keeps the projection, utilization + Mtok x coefficient, finite for any total under 1e302 Mtok
     const c = w['utilization-per-mtok'];
-    if (!Number.isFinite(round4(1 / c))) fail(`${at}.utilization-per-mtok ${c} is too small: the headroom it gives, (stop-at - lead-reserve - utilization) / ${c} Mtok, is not a finite number at 4 decimals (JSON writes Infinity as null)`);
+    if (!Number.isFinite(round4(1 / c))) fail(`${at}.utilization-per-mtok ${c} is too small: 1 / ${c} Mtok, the bound on the headroom it gives ((stop-at - lead-reserve - utilization) / ${c} Mtok), is not a finite number at 4 decimals, so the headroom need not be one (JSON writes Infinity as null)`);
     if (c > 1e6) fail(`${at}.utilization-per-mtok ${c} is more than 1e6: it says one token uses more than the whole window, which no pair of readings can show`);
     if (w['ratified-at'] !== undefined && w['ratified-at'] !== null && isoMs(w['ratified-at']) === null) fail(`${at}.ratified-at must be ${ISO_TIME}, when present (the time the current coefficient was ratified; rate considers only observations after it)`);
   }

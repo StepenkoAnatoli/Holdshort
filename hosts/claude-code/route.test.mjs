@@ -11438,7 +11438,7 @@ test('GPT review of #193, round 44 (R44-1): a coefficient or a recorded utilizat
   } catch (e) {
     read.push(`computeDecision with 1e-310: ${e.code} ${e.message}`);
   }
-  const small = (c) => `${c}: 2 invalid policy: usage-windows.windows.five_hour.utilization-per-mtok ${c} is too small: the headroom it gives, (stop-at - lead-reserve - utilization) / ${c} Mtok, is not a finite number at 4 decimals (JSON writes Infinity as null)`;
+  const small = (c) => `${c}: 2 invalid policy: usage-windows.windows.five_hour.utilization-per-mtok ${c} is too small: 1 / ${c} Mtok, the bound on the headroom it gives ((stop-at - lead-reserve - utilization) / ${c} Mtok), is not a finite number at 4 decimals, so the headroom need not be one (JSON writes Infinity as null)`;
   const notReading = (u) => `usage.jsonl utilization ${u}: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (<trace>/usage.jsonl)`;
   assert.deepEqual(read, [
     small(1e-310), small(1e-305),
