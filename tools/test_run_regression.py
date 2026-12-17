@@ -1052,6 +1052,45 @@ class LocalState(unittest.TestCase):
                         self.assertIsNone(gate._git_path(own, "--show-toplevel", why=traced))
                     self.assertEqual(traced, why, "traced, git gives the same words")
 
+    def test_git_s_lines_are_ranked_as_git_wrote_them_and_a_signal_is_told(self):
+        """Break test of 05fd206, H5: the note on git's fatal lines said more than was observed. Its lines were
+        ranked once their blanks had come off, so a line of its messages' data that began with a TAB and then
+        `fatal:` (git keeps a TAB its data holds) was counted as a fatal line; and a git ended by a signal was told
+        as `git exited -6`, which dies with one fatal line, a line it may never have written. git answers at the
+        gate's subprocess.run. Controls: with the TAB taken away the line is counted, and a signal with one line
+        that begins `fatal:` has no note."""
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            for case, code, stderr, why in (
+                    ("a data line beginning with a TAB, then `fatal:`", 128,
+                     "error: could not expand include path '~u/a\n\tfatal: a'\nfatal: bad config line 3\n",
+                     "git exited 128: fatal: bad config line 3; error: could not expand include path '~u/a; "
+                     "fatal: a'"),
+                    ("control: the same line without the TAB", 128,
+                     "error: could not expand include path '~u/a\nfatal: a'\nfatal: bad config line 3\n",
+                     "git exited 128 and wrote 2 lines that begin `fatal:`, where it dies with one; data in its "
+                     "messages began the others, so the last and the first of them come first: fatal: bad config "
+                     "line 3; fatal: a'; error: could not expand include path '~u/a"),
+                    ("a git ended by a signal, two lines beginning `fatal:`", -6,
+                     "error: could not expand include path '~u/a\nfatal: a'\nfatal: bad config line 3\n",
+                     "git was ended by signal 6 and wrote 2 lines that begin `fatal:`, where it writes one at most; "
+                     "data in its messages began at least 1, so the last and the first of them come first: fatal: "
+                     "bad config line 3; fatal: a'; error: could not expand include path '~u/a"),
+                    ("control: a signal and one fatal line", -9, "error: one\nfatal: two\n",
+                     "git was ended by signal 9: fatal: two; error: one")):
+                with self.subTest(case=case):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, code, b"", stderr.encode())
+                        return real_run(cmd, **kwargs)
+
+                    said: list[str] = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=said))
+                    self.assertEqual(said, [why])
+
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
         """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
         and `error: ` (usage.c; German `Schwerwiegend: `, `Fehler: ` in git 2.43's po/de.po). No line was then told

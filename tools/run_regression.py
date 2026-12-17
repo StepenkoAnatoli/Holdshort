@@ -266,6 +266,9 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     global config before it writes an event, and git can die on that config first). git runs with nothing traced, as
     the credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a
     trace line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message.
+    The lines are ranked as git wrote them, and the note says only what was observed: a data line beginning with a
+    TAB and then `fatal:` was counted, as its blanks came off first; and a git ended by a signal was told as `git
+    exited -6`, which dies with one fatal line, a line it may never have written (break test of 05fd206, H5).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -297,17 +300,23 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
     if done.returncode != 0:
-        wrote = done.stderr.decode("utf-8", "replace").split("\n")      # git ends its lines at LF alone
-        lines = [line.strip() for line in wrote if line.strip()]
-        rank = [0 if line.startswith("fatal:") else 1 if line.startswith("error:") else 2 for line in lines]
+        wrote = [line for line in done.stderr.decode("utf-8", "replace").split("\n") if line.strip()]  # at LF alone
+        lines = [line.strip() for line in wrote]
+        # ranked as git wrote them: git begins its own `fatal: ` and `error: ` at the line's start, where a line of
+        # its messages' data may begin with blanks (break test of 05fd206, H5)
+        rank = [0 if line.startswith("fatal:") else 1 if line.startswith("error:") else 2 for line in wrote]
         order = sorted(range(len(lines)), key=lambda n: rank[n])
         keep = GIT_SAID_MAX - len(GIT_SAID_CUT)
-        told = f"git exited {done.returncode}"
+        died = done.returncode == 128       # die()'s, after its one fatal message
+        told = (f"git exited {done.returncode}" if done.returncode >= 0 else
+                f"git was ended by signal {-done.returncode}")
         fatal = [n for n in order if rank[n] == 0]
-        if len(fatal) > 1:      # git dies with one: data in its messages began the rest
+        if len(fatal) > 1:      # git writes one at most: data in its messages began the rest
             order = [fatal[-1], fatal[0]] + [n for n in order if n not in (fatal[-1], fatal[0])]
             told += (f" and wrote {len(fatal)} lines that begin `fatal:`, where it dies with one; data in its "
-                     f"messages began the others, so the last and the first of them come first")
+                     f"messages began the others, so the last and the first of them come first" if died else
+                     f" and wrote {len(fatal)} lines that begin `fatal:`, where it writes one at most; data in its "
+                     f"messages began at least {len(fatal) - 1}, so the last and the first of them come first")
         said = "; ".join(lines[n] for n in order)
         if len(said) > GIT_SAID_MAX and len(fatal) > 1:
             half = (keep * 3 // 4 - len("; ")) // 2        # both whole in the start the cut keeps
