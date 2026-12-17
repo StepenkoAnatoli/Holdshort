@@ -12820,3 +12820,26 @@ test('thirteenth break test of #193 (H12): a resets-at not after the reading ts 
     '{"resets-at":"2026-10-17T22:00:00+02:00"}: exit 0 usage reading recorded: 2026-10-17T19:00:00Z five_hour 0.2 (resets 2026-10-17T22:00:00+02:00), seven_day 0.05 (resets 2026-10-23T19:00:00Z)'
   ]);
 });
+
+// thirteenth break test of #193 (H13): a resetsAt past a double's range, which JSON reads as Infinity, is a number above 0
+// that is no time. It was passed over: a resets-at beside it was recorded instead, and with none the refusal named only
+// resets-at. It is refused, naming resetsAt
+test('thirteenth break test of #193 (H13): a resetsAt that JSON reads as Infinity is refused, not passed over for resets-at', () => {
+  const seven = JSON.stringify({ utilization: 0.05, 'resets-at': isoAt(NOW_MS + 144 * HOUR) });
+  const read = [];
+  for (const five of ['"resetsAt":1e309,"resets-at":"2026-10-17T23:00:00Z"', '"resetsAt":1e309', '"resetsAt":-1e309,"resets-at":"2026-10-17T23:00:00Z"', '"resetsAt":1792278000']) {
+    const file = join(tmp(), 'in.json');
+    writeFileSync(file, `{"windows":{"five_hour":{"utilization":0.2,${five}},"seven_day":${seven}}}`);
+    const trace = tmp();
+    const r = cli(['usage', file, '--trace', trace, '--now', NOW, '--policy', USAGE_POLICY_PATH]);
+    read.push(`${five}: exit ${r.code} ${(r.stderr || r.stdout).trim()}; ${existsSync(join(trace, 'usage.jsonl')) ? 'appended' : 'nothing appended'}`);
+  }
+  assert.deepEqual(read, [
+    '"resetsAt":1e309,"resets-at":"2026-10-17T23:00:00Z": exit 2 route.mjs: invalid usage reading: five_hour resetsAt Infinity is not a finite number of epoch seconds (JSON reads a number past a double\'s range, such as 1e309, as Infinity); nothing appended',
+    '"resetsAt":1e309: exit 2 route.mjs: invalid usage reading: five_hour resetsAt Infinity is not a finite number of epoch seconds (JSON reads a number past a double\'s range, such as 1e309, as Infinity); nothing appended',
+    // a number below 0 is not a time, and the window falls back to resets-at, as for 0 or less
+    '"resetsAt":-1e309,"resets-at":"2026-10-17T23:00:00Z": exit 0 usage reading recorded: 2026-10-17T19:00:00Z five_hour 0.2 (resets 2026-10-17T23:00:00Z), seven_day 0.05 (resets 2026-10-23T19:00:00Z); appended',
+    // control: epoch seconds in range
+    '"resetsAt":1792278000: exit 0 usage reading recorded: 2026-10-17T19:00:00Z five_hour 0.2 (resets 2026-10-17T23:00:00Z), seven_day 0.05 (resets 2026-10-23T19:00:00Z); appended'
+  ]);
+});

@@ -1961,6 +1961,8 @@ as `0 (epoch seconds)`). Exit 2, with nothing appended, when:
 
 - a policy window is missing from the reading;
 - a utilization is not a number in [0, 1];
+- a `resetsAt` is a number past a double's range (JSON reads `1e309` as `Infinity`): it is not passed over for
+  `resets-at` (thirteenth break test of #193: H13; before, a `resets-at` beside it was recorded instead);
 - a `resets-at` is not strictly after `ts`, or is more than one window length (`length-seconds`) after it. A rolling
   window cannot reset later than that, and the check catches epoch milliseconds pasted as seconds;
 - a `resetsAt` in epoch seconds is after 9999-12-31T23:59:59.999Z, the last time `usage.jsonl` can hold (it is written

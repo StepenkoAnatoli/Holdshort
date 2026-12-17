@@ -2233,11 +2233,15 @@ function normaliseReading(raw, cfg, ts) {
     // less, so "9999-12-31T23:59:59-01:00" beside resetsAt 0 was written as "+010000-01-01T00:59:59Z", which usage.jsonl
     // cannot be read back in (exit 4 on every later read), and a resets-at too far out was named as "0 (epoch seconds)"
     let rMs = null;
+    // a resetsAt past a double's range (JSON reads 1e309 as Infinity) is a number above 0 that is no time: it was passed
+    // over for resets-at when one was given, the reading recorded from the other form, and named only as resets-at when
+    // none was (thirteenth break test of #193: H13)
+    if (e.resetsAt === Infinity) fail(`${name} resetsAt ${e.resetsAt} is not a finite number of epoch seconds (JSON reads a number past a double's range, such as 1e309, as Infinity)`);
     const seconds = typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0;
     // at the millisecond isoOf writes, which drops a fraction of one (R45-5): 1792263600.0005 was checked as after the
     // reading ts 2026-10-17T19:00:00Z and recorded equal to it. The milliseconds are counted exactly from the number as
     // written (GPT review of #193, round 48: R48-4): 1.001 * 1000 is 1000.9999999999999 as doubles, so 1.001 s was
-    // stored as 1970-01-01T00:00:01Z. A number past a double's range stays Infinity, as the product was
+    // stored as 1970-01-01T00:00:01Z. A number past a double's range is refused above (H13)
     if (seconds) rMs = Number(scaledFloor(e.resetsAt, 1000n));
     else if (isoMs(e['resets-at']) !== null) rMs = isoMs(e['resets-at']);
     if (rMs === null) fail(`${name} resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${ISO_TIME})`);
