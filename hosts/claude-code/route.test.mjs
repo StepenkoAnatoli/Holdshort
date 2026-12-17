@@ -13082,3 +13082,85 @@ test('thirteenth break test of #193 (F12): computeDecision refuses a policy or a
     'never loaded, as committed: delegate'
   ]);
 });
+
+// GPT review of #193, round 52 (R52-F1): computeDecision checked the readings it was given with forEach, which passes a
+// hole over, so readings new Array(1) passed the check, and latestReading's for...of read the hole as undefined: "TypeError:
+// Cannot read properties of undefined (reading 'ts')". The policy's and the request's checks passed a hole over too
+// (isStrArray's every, the profiles' for...of, the candidates' forEach, acceptanceChecks' every): profiles or evidence with
+// a hole threw a TypeError, qualified-for with a hole was refused as naming category 'undefined', acceptanceChecks with a
+// hole was decided, its Brief holding a null check, and a verification contract's argv with a hole admitted any word
+// there, so `python3 evil.py` met the contract of `python3 tools/run_regression.py` at Gate 3. JSON has no holes; a list
+// a caller builds in code can. A hole is now refused first, by its path, in the readings, the policy and the request,
+// with a RouterError (exit 2)
+test('GPT review of #193, round 52 (R52-F1): computeDecision refuses a list with a hole in the readings, the policy or the request, with a RouterError', () => {
+  const reading = () => ({ ts: NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': FIVE_RESET }, seven_day: { utilization: 0.05, 'resets-at': SEVEN_RESET } } });
+  const loaded = (mutate = () => {}) => { const p = loadPolicy(USAGE_POLICY_PATH); mutate(p); return p; };
+  const opusAt = (p) => p.profiles.findIndex((x) => x.id === 'cc-opus-high');
+  const OPUS = opusAt(loadPolicy(USAGE_POLICY_PATH));
+  const request = (over = {}) => req({ taskId: 'r52', category: 'fix', candidates: ['cc-opus-high'], ...over });
+  // the committed policy's contracts: a fix at T2 whose full-suite check runs python3 evil.py, not tools/run_regression.py
+  const committed = (mutate = () => {}) => { const p = loadPolicy(COMMITTED_POLICY_PATH); mutate(p); return p; };
+  const evil = req({
+    taskId: 'r52c', category: 'fix', candidates: ['cc-opus-high'], difficultyTier: 'T2', now: QUALIFIED_NOW, deadline: QUALIFIED_DEADLINE,
+    acceptanceChecks: [
+      { command: 'node --test hosts/claude-code/route.test.mjs', expect: 'each new test red before its fix, exit 0 after' },
+      { command: 'python3 evil.py', expect: 'REGRESSION GATE: all checks PASS' }
+    ]
+  });
+  const qualified = [{ ts: QUALIFIED_NOW, windows: { five_hour: { utilization: 0.2, 'resets-at': isoAt(Date.parse(QUALIFIED_NOW) + 4 * HOUR) }, seven_day: { utilization: 0.05, 'resets-at': isoAt(Date.parse(QUALIFIED_NOW) + 144 * HOUR) } } }];
+  const suite = (p) => p['verification-contracts']['full-suite comparison vs baseline']['any-of'][0].argv;
+  // controls the walk must finish: a reading that holds itself, and one holding a value nested 100000 deep
+  const self = reading();
+  self.again = self;
+  const deep = reading();
+  let at = (deep.extra = {});
+  for (let i = 0; i < 100000; i += 1) at = (at.next = {});
+  const read = [];
+  for (const [label, policy, r, readings] of [
+    ['readings new Array(1)', loaded(), request(), new Array(1)],
+    ['readings [, r]', loaded(), request(), [, reading()]],
+    ['readings [r, , r]', loaded(), request(), [reading(), , reading()]],
+    ['policy profiles with a hole at 1', loaded((p) => { delete p.profiles[1]; }), request(), [reading()]],
+    ['policy cc-opus-high evidence with a hole at 0', loaded((p) => { delete p.profiles[opusAt(p)].evidence[0]; }), request(), [reading()]],
+    ['policy cc-opus-high qualified-for with a leading hole', loaded((p) => { p.profiles[opusAt(p)]['qualified-for'] = [, ...p.profiles[opusAt(p)]['qualified-for']]; }), request(), [reading()]],
+    ['request candidates [, cc-opus-high]', loaded(), request({ candidates: [, 'cc-opus-high'] }), [reading()]],
+    ['request acceptanceChecks with a leading hole', loaded(), request({ acceptanceChecks: [, ...checksFor('fix')] }), [reading()]],
+    ['request: a credential-shaped key holding [, 1]', loaded(), request({ [SECRET['anthropic-key']]: [, 1] }), [reading()]],
+    ['policy: the full-suite contract argv [python3, <hole>], a check python3 evil.py', committed((p) => { delete suite(p)[1]; }), evil, qualified],
+    // controls: as given, with no hole; a reading that holds itself; a reading holding a value nested 100000 deep
+    ['no hole', loaded(), request(), [reading()]],
+    ['a reading that holds itself', loaded(), request(), [self]],
+    ['a reading nested 100000 deep', loaded(), request(), [deep]],
+    ['the full-suite contract as committed, a check python3 evil.py', committed(), evil, qualified]
+  ]) {
+    try {
+      const d = computeDecision(r, policy, [], {}, { readings });
+      read.push(`${label}: ${d.route}${d.route === 'delegate' ? ` (checks ${JSON.stringify(d.brief.acceptance.checks.map((c) => c?.command ?? null))})` : ` (${d.candidates['cc-opus-high'].reason.split(' (')[0]})`}`);
+    } catch (e) {
+      read.push(`${label}: ${e.constructor.name} ${e.code ?? ''} ${e.message}`);
+    }
+  }
+  const hole = (what, path) => `RouterError 2 invalid ${what}: ${path} is a hole, an index of a list with no entry, which JSON cannot hold`;
+  const checks = `(checks ${JSON.stringify(checksFor('fix').map((c) => c.command))})`;
+  assert.deepEqual(read, [
+    `readings new Array(1): ${hole('usage readings', 'readings[0]')}`,
+    `readings [, r]: ${hole('usage readings', 'readings[0]')}`,
+    `readings [r, , r]: ${hole('usage readings', 'readings[1]')}`,
+    `policy profiles with a hole at 1: ${hole('policy', 'profiles[1]')}`,
+    `policy cc-opus-high evidence with a hole at 0: ${hole('policy', `profiles[${OPUS}].evidence[0]`)}`,
+    `policy cc-opus-high qualified-for with a leading hole: ${hole('policy', `profiles[${OPUS}].qualified-for[0]`)}`,
+    `request candidates [, cc-opus-high]: ${hole('request', 'candidates[0]')}`,
+    `request acceptanceChecks with a leading hole: ${hole('request', 'acceptanceChecks[0]')}`,
+    `request: a credential-shaped key holding [, 1]: ${hole('request', '<key>[0]')}`,
+    `policy: the full-suite contract argv [python3, <hole>], a check python3 evil.py: ${hole('policy', 'verification-contracts.full-suite comparison vs baseline.any-of[0].argv[1]')}`,
+    `no hole: delegate ${checks}`,
+    `a reading that holds itself: delegate ${checks}`,
+    `a reading nested 100000 deep: delegate ${checks}`,
+    'the full-suite contract as committed, a check python3 evil.py: blocked (verification prerequisite missing: full-suite comparison vs baseline)'
+  ]);
+  assert.deepEqual(leaks(read.join('\n')), []);   // the credential-shaped key is named '<key>', never given
+  // the walk names the first hole in the value's order, each list's entries before what follows the list
+  assert.equal(route.holeIn([[, 1], , 2]), '[0][0]');
+  assert.equal(route.holeIn({ a: [1, [2, , 3]], b: [, 1] }), 'a[1][1]');
+  assert.equal(route.holeIn({ a: [1, 2], b: { c: 'x' } }), null);
+});

@@ -120,6 +120,40 @@ const nestedMore = (limit) => `nests objects and arrays more than ${limit} deep`
 function checkInputDepth(value, what) {
   if (nestsDeeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
 }
+// the first hole in a value, an index of a list with no entry, as its path ('profiles[1]', 'readings[0]'), else null.
+// JSON has no holes, so nothing route.mjs parses holds one, but a list built in code can (new Array(1), [, x], delete
+// a[0]): forEach, every, some, filter and map pass a hole over, and for...of and find read it as undefined, so a check
+// passed a list that its use then read otherwise (GPT review of #193, round 52: R52-F1: computeDecision's check of the
+// readings new Array(1) passed, and latestReading threw a TypeError). The first in the value's order; walked without
+// recursion and each object once, so neither depth nor a cycle stops the walk. A credential-shaped key is named '<key>',
+// and a path that is credential-shaped once joined is redacted, as secretFindings names a path
+const HOLE = Symbol('hole');
+export function holeIn(value, root = '') {
+  const seen = new WeakSet();
+  const stack = [[value, null]];
+  const pathOf = (node) => {
+    const parts = [];
+    for (let n = node; n; n = n.up) parts.push(typeof n.at === 'number' ? `[${n.at}]` : `.${secretClassesOf(n.at).length ? '<key>' : n.at}`);
+    return redactText(`${root}${parts.reverse().join('')}`.replace(/^\./, ''));
+  };
+  while (stack.length) {
+    const [v, node] = stack.pop();
+    if (v === HOLE) return pathOf(node);
+    if (v === null || typeof v !== 'object' || seen.has(v)) continue;
+    seen.add(v);
+    if (Array.isArray(v)) {
+      let end = 0;
+      while (end < v.length && Object.hasOwn(v, end)) end += 1;
+      if (end < v.length) stack.push([HOLE, { up: node, at: end }]);
+      for (let i = end - 1; i >= 0; i -= 1) stack.push([v[i], { up: node, at: i }]);
+    } else {
+      const keys = Object.keys(v);
+      for (let i = keys.length - 1; i >= 0; i -= 1) stack.push([v[keys[i]], { up: node, at: keys[i] }]);
+    }
+  }
+  return null;
+}
+const holeText = (at) => `${at} is a hole, an index of a list with no entry, which JSON cannot hold`;
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function briefFingerprint(brief) { return sha256(canonicalJson(brief)); }
 const round4 = (x) => Math.round(x * 1e4) / 1e4;
@@ -506,6 +540,11 @@ function checkPolicyObject(p, baseDir, frozen) {
   // is refused before anything uses it (GPT review of #193, round 4)
   const found = secretFindings(p);
   if (found.length) throw invalid(`invalid policy: credential-shaped value (${findingsText(found)}); the policy's values are printed and written as given (value not shown)`);
+  // a list with a hole, which no policy file holds, before any check reads one: isStrArray's every passed a hole over,
+  // and the profile loop's for...of read it as undefined (R52-F1: profiles[1] a hole threw "Cannot read properties of
+  // undefined (reading 'id')")
+  const hole = holeIn(p);
+  if (hole !== null) throw invalid(`invalid policy: ${holeText(hole)}`);
   validatePolicy(p, baseDir, frozen);
 }
 
@@ -1042,6 +1081,11 @@ function validateLedgerRecord(r) {
 function validateRequest(r, policy) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
+  // a list with a hole, which no request file holds, before any check reads one: the checks below pass a hole over
+  // (isStrArray's every, acceptanceChecks' every, the candidates' forEach), and their uses read it as undefined, so a
+  // Brief was handed on holding a null acceptance check, and candidates [, "cc-opus-high"] threw a TypeError (R52-F1)
+  const hole = holeIn(r);
+  if (hole !== null) fail(holeText(hole));
   if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
   // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
   // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
@@ -3040,9 +3084,13 @@ export function computeDecision(req, policy, records = [], catMap = {}, { probe 
   // utilization of Infinity threw "TypeError: object null is not iterable")
   checkPolicyObject(policy, null, POLICY_FROZEN.has(policy));
   if (!Array.isArray(readings)) throw invalid('invalid usage readings: expected a list of usage readings, as usage.jsonl holds');
-  readings.forEach((r, i) => {
-    if (!usageRecord(r)) throw invalid(`invalid usage readings: reading ${i} is not a usage reading as usage.jsonl holds (a ts, and per window a utilization, a number in [0, 1], and a resets-at; ts and resets-at ${ISO_TIME})`);
-  });
+  // a hole first, then every index: forEach passed a hole over, which latestReading's for...of then read as undefined
+  // (GPT review of #193, round 52: R52-F1: readings new Array(1) threw "Cannot read properties of undefined (reading 'ts')")
+  const gap = holeIn(readings, 'readings');
+  if (gap !== null) throw invalid(`invalid usage readings: ${holeText(gap)}`);
+  for (let i = 0; i < readings.length; i += 1) {
+    if (!usageRecord(readings[i])) throw invalid(`invalid usage readings: reading ${i} is not a usage reading as usage.jsonl holds (a ts, and per window a utilization, a number in [0, 1], and a resets-at; ts and resets-at ${ISO_TIME})`);
+  }
   validateRequest(req, policy);
   const tiering = requestTier(req, policy);
   const optIns = optInsOf(policy, req.hostOptIns);

@@ -672,7 +672,11 @@ the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`
 exported, checks the policy object it is given as `loadPolicy` does, a typed reference by its form only (it is resolved
 against the policy file's directory, which only `loadPolicy` knows), and the readings it is given as `usage.jsonl` is
 read: a policy changed after loading, or never loaded, and a reading `usage.jsonl` could not hold are refused (exit 2)
-with that reason, not met as a TypeError where a value is used (thirteenth break test of #193: F12).
+with that reason, not met as a TypeError where a value is used (thirteenth break test of #193: F12). A list with a
+hole, an index with no entry, which JSON cannot hold but a list built in code can (`new Array(1)`, `[, x]`), is refused
+first (exit 2), named by its path, in the policy, the request and the readings: the checks passed a hole over, and their
+uses read it as undefined, or, in a verification contract's argv, as any word (GPT review of #193, round 52: R52-F1).
+The ledger records and the category map it is given are not checked.
 
 **Supported entries** (E2). Under a policy that carries the top-level key `"evidence": "typed"` (the adopting switch,
 in the shape of revision 5's `"difficulty-tiers"`; any other value is exit 2; absent, the old behaviour, so the
