@@ -430,8 +430,12 @@ def _say(text: str = "", **kw) -> None:
     """print() that cannot crash on the console's encoding, as main's tools print since #204. Under an ASCII
     locale with Python's UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and the em dash of the line
     that refuses a checkout raised UnicodeEncodeError out of print(): the gate still failed, but with a traceback
-    in place of git's words and the reason. A line the stream can hold prints unchanged; one it cannot is written
-    with backslash escapes for what it cannot hold."""
+    in place of git's words and the reason. Every line main() writes goes through it: the checks' names hold the
+    checkout given with LOCAL_STATE_OPTION, and where Python's name for it holds a character stdout cannot encode
+    (macOS under that locale decodes names as UTF-8 and writes ASCII; Windows writes a pipe in its ANSI code page),
+    `== name ==` raised after every check before it had passed, and the commit was refused with a traceback (break
+    test of 05fd206, H1). A line the stream can hold prints unchanged; one it cannot is written with backslash
+    escapes for what it cannot hold."""
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
@@ -466,19 +470,19 @@ def main(argv=()) -> int:
             return 1
         _say(f"(local state also audited in {root})")
     for name, cmd in commands(root):
-        print(f"== {name} ==")
+        _say(f"== {name} ==")
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
-            print(f"   PASS (exit 0)")
+            _say(f"   PASS (exit 0)")
         else:
-            print(f"   FAIL (exit {proc.returncode})")
+            _say(f"   FAIL (exit {proc.returncode})")
             failures.append((name, proc.returncode))
             break  # fail-fast: report the first failure, don't cascade noise
 
     if failures:
-        print(f"\nREGRESSION GATE: {len(failures)} failure(s): {failures}")
+        _say(f"\nREGRESSION GATE: {len(failures)} failure(s): {failures}")
         return 1
-    print("\nREGRESSION GATE: all checks PASS")
+    _say("\nREGRESSION GATE: all checks PASS")
     return 0
 
 

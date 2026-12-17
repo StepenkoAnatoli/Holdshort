@@ -585,6 +585,49 @@ class LocalState(unittest.TestCase):
                         self.assertIn(f" {dash} no check run", out)
                         self.assertNotIn("== ", out, "no check may run")
 
+    def test_the_gate_s_lines_naming_a_checkout_print_on_any_console(self):
+        """Break test of 05fd206, H1: d50e9d6 wrote the line refusing a checkout through _say(), but the gate's
+        other lines still went to print(), and the names of the checks it runs on the checkout given with
+        LOCAL_STATE_OPTION hold that checkout's path. Where Python's name for it holds a character stdout cannot
+        encode, `== name ==` raised UnicodeEncodeError once every check before it had passed, and the gate exited 1
+        with a traceback: on macOS under main's ASCII locale (names decoded as UTF-8, stdout ASCII with
+        surrogateescape), and on Windows writing a pipe in its ANSI code page. The gate runs as a process from this
+        tree with UTF-8 names (PYTHONUTF8=1) and the console PYTHONIOENCODING sets: ascii, ascii with
+        surrogateescape (macOS's), and cp1252 for a name partly outside it. Each check is a trivial command, and the
+        checkout is taken as given (local_state_root() is tested above). Every line is written, what the console
+        cannot hold escaped, and the gate's result is its checks': 0, and 1 where the checkout's copy of a check
+        fails. Control: a UTF-8 console writes the name as it is."""
+        drive = ("import importlib.util, sys\n"
+                 "from pathlib import Path\n"
+                 "spec = importlib.util.spec_from_file_location('rr', sys.argv[1])\n"
+                 "rr = importlib.util.module_from_spec(spec); spec.loader.exec_module(rr)\n"
+                 "rr.local_state_root = lambda value: Path(value)\n"
+                 "fails = \"import sys; sys.exit(3 if '--sheet' in sys.argv and %r == 'fail' else 0)\" % sys.argv[3]\n"
+                 "rr.CHECKS = [('live_fill_sheet_integrity', [sys.executable, '-c', fails]),\n"
+                 "             ('other', [sys.executable, '-c', 'pass'])]\n"
+                 "sys.exit(rr.main([rr.LOCAL_STATE_OPTION, sys.argv[2]]))\n")
+        name = "caf\u00e9-\u0142"
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td).resolve() / os.fsdecode(name.encode("utf-8"))
+            checkout.mkdir()
+            shown_as = {"ascii": "caf\\xe9-\\u0142", "ascii:surrogateescape": "caf\\xe9-\\u0142",
+                        "cp1252": "caf\u00e9-\\u0142", "utf-8": name}
+            for console, shown in shown_as.items():
+                for mode, code in (("pass", 0), ("fail", 1)):
+                    with self.subTest(console=console, checks=mode):
+                        done = subprocess.run([sys.executable, "-c", drive, str(TOOLS / "run_regression.py"),
+                                               str(checkout), mode],
+                                              env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING=console),
+                                              capture_output=True, timeout=120)
+                        out = done.stdout.decode(console.split(":")[0], "replace")
+                        err = done.stderr.decode("utf-8", "replace")
+                        self.assertNotIn("Traceback", err)
+                        self.assertEqual(done.returncode, code, out + err)
+                        self.assertIn(f"== live_fill_sheet_integrity (local state in {Path(td).resolve()}", out)
+                        self.assertIn(f"{shown}) ==", out)
+                        self.assertIn("REGRESSION GATE: all checks PASS" if mode == "pass" else
+                                      "REGRESSION GATE: 1 failure(s)", out)
+
     def test_git_s_paths_are_read_as_git_for_windows_prints_them_whatever_python_s_encoding(self):
         """GPT review of af27f30, R35-F2: with Git for Windows the gate read the paths git prints with
         os.fsdecode(), which follows Python's file system encoding: PYTHONLEGACYWINDOWSFSENCODING makes
