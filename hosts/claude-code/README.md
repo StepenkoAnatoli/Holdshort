@@ -84,7 +84,9 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    dispatch must be linked to its decision as a typed reference checks it (below): its `decision-seq` names an earlier
    decision of the task (or, written before that field, it follows one), and a Brief it carries is that decision's;
    otherwise the Outcome is refused, exit 3, naming what is wrong, so `outcome` stores no Outcome a reference cannot cite
-   (round 49: R49-5).
+   (round 49: R49-5). An Outcome's own `ts`, which §10.3 does not define and this host never writes, must likewise be a
+   time the adapter reads on the day `outcome` writes its record (`--now`): a reference dates the Outcome by it, and
+   `rate` offers the day of its record; any other `ts` is refused, exit 2 (thirteenth break test of #193: H4).
    `actual-spend` is `null` in this host, and `owner-profile`
    is a policy profile id or a whole identity tuple (six fields, none holding a comma or a parenthesis or starting or
    ending with white space) whose id is a policy profile's: anything else, a truncated tuple or `( cc-opus-high, ...)`
@@ -637,7 +639,7 @@ that Brief must be the one its dispatch was handed, so a record and file that ag
 refused as `<path>'s outcome record <task> seq <seq> names another Brief than dispatch seq <d>, the dispatch it
 answers`; round 48: R48-1), have
 been recorded on that day (the Outcome's own `ts`, which must then be a time the adapter reads, else its outcome
-record's; this host's Outcomes carry no `ts`), and the task must have been decided in that
+record's; this host's Outcomes carry no `ts`, and `outcome` refuses one that is not a time on its record's day), and the task must have been decided in that
 category (its decision file under the store's `decisions/`, as `categoryMap()` reads it). The decision behind the
 reference is the one its dispatch names (`decision-seq`, written on every dispatch since that field): it must be an
 earlier decision record of that task in the ledger, the Brief the dispatch carries must be that decision's, and its

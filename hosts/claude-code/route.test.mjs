@@ -12706,3 +12706,39 @@ test('GPT review of #193, round 50 (R50-2): the headroom is computed exactly and
     'five_hour: utilization 0.6, resets 2026-10-17T23:00:00Z, headroom 1.0417 Mtok ((0.9 - 0.05 - 0.6) / 0.24); recorded 1.0417'
   ]);
 });
+
+// thirteenth break test of #193 (H4): outcome stored an Outcome's own ts as given. A typed reference dates the Outcome by
+// it, before its record's, so one no reference reads ("yesterday") left an Outcome no reference could cite, against
+// "outcome stores no Outcome a reference cannot cite" (R49-5), and one on another day than its record's made the reference
+// rate offers for it (dated by the record) unresolvable. A ts, which spec-v2 §10.3 does not define and this host never
+// writes, is now refused unless it is a time the adapter reads on the day the outcome record is written
+test('thirteenth break test of #193 (H4): outcome refuses an Outcome whose own ts is not a time on the day of its record, so every one it stores is cited as rate offers', () => {
+  const read = [];
+  for (const ts of ['yesterday', '2026-10-17T12:00:00Z', 1792263600, '2026-10-18T01:00:00Z', null]) {
+    const store = tmp();
+    const trace = join(store, 'trace');
+    const pol = loadPolicy(HP5_OFF_PATH);
+    const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+    const d = decide(reqFor(pol, 'fix', { taskId: 'h4', difficultyTier: 'T2', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+    dispatch('h4', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+    try {
+      recordOutcome(outcome({ 'task-id': 'h4', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': d.briefFingerprint, ts }), opts);
+    } catch (e) {
+      read.push(`ts ${JSON.stringify(ts)}: exit ${e.code} ${e.message}; stored ${existsSync(join(trace, 'outcomes'))}`);
+      continue;
+    }
+    // stored: the reference rate offers (the record's day) resolves
+    const offered = rate(opts);
+    assert.deepEqual(Object.keys(offered.stats.stats['cc-opus-high']), ['fix@T2']);
+    const line = 'outcome: h4 fix@T2 accepted 2026-10-18 (trace/outcomes/h4-3.json)';
+    try { read.push(`ts ${JSON.stringify(ts)}: stored; cited on 2026-10-18: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`ts ${JSON.stringify(ts)}: stored; cited: exit ${e.code} ${e.message}`); }
+  }
+  const NOT_ON = `is not a time on 2026-10-18, the day its outcome record is written (--now), as ${'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond'}: a typed reference dates an Outcome by its own ts, and rate offers the day of its record`;
+  assert.deepEqual(read, [
+    `ts "yesterday": exit 2 the Outcome's ts "yesterday" ${NOT_ON}; stored false`,
+    `ts "2026-10-17T12:00:00Z": exit 2 the Outcome's ts "2026-10-17T12:00:00Z" ${NOT_ON}; stored false`,
+    `ts 1792263600: exit 2 the Outcome's ts 1792263600 ${NOT_ON}; stored false`,
+    'ts "2026-10-18T01:00:00Z": stored; cited on 2026-10-18: loads host-policy-5',
+    'ts null: stored; cited on 2026-10-18: loads host-policy-5'
+  ]);
+});

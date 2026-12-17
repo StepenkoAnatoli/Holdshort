@@ -3356,6 +3356,14 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   const found = secretFindings(o);
   if (found.length) throw invalid(`credential-shaped value in the Outcome (${findingsText(found)}): its fields are written to the trace as given, so nothing is written (value not shown)`);
   if (isoMs(now) === null) throw invalid(`--now must be ${ISO_TIME}`);
+  // the Outcome's own ts, which spec-v2 §10.3 does not define and this host never writes, is the time a typed reference
+  // dates the Outcome by, before its record's, and rate offers a reference dated by the record's day. outcome stored any
+  // ts: one no reference reads ("yesterday"), so every reference to the Outcome was refused, and one on another day than
+  // its record's, so the reference rate offered for it was refused (thirteenth break test of #193: H4)
+  const day = isoOf(isoMs(now)).slice(0, 10);
+  if (o.ts != null && (isoMs(o.ts) === null || isoOf(isoMs(o.ts)).slice(0, 10) !== day)) {
+    throw invalid(`the Outcome's ts ${redactText(JSON.stringify(o.ts))} is not a time on ${day}, the day its outcome record is written (--now), as ${ISO_TIME}: a typed reference dates an Outcome by its own ts, and rate offers the day of its record`);
+  }
   const policy = loadPolicy(policyPath);
   // read as the request check reads a previous result's owner (R44-2), so an Outcome stored here can be one; it must also
   // name a current policy profile (below), which the request check does not ask of a previous result (R45-3)
