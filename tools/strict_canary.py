@@ -1433,10 +1433,9 @@ class StrictCanary:
             name = f"#{number}" if positive_int(number) else "(number not readable)"
             self._merged_found(name)
             return "settled"
-        # Uniqueness first, then state: a listing with one closed and one open
-        # entry for this run is contradictory, not proof of closing.
-        if len(closed) != 1 or not positive_int(_field(closed[0], "number")) \
-                or _field(closed[0], "state") != "closed":
+        # Uniqueness and a usable number first: they say which pull request
+        # the other entries can be evidence about.
+        if len(closed) != 1 or not positive_int(_field(closed[0], "number")):
             return "unsettled"
         number = closed[0]["number"]
         opened = open_listing if isinstance(open_listing, list) else []
@@ -1444,10 +1443,15 @@ class StrictCanary:
             pull for listing in (opened, pulls)
             for pull in listing if isinstance(pull, dict) and _field(pull, "number") == number
         ]
+        # Merged evidence about that number outranks any state that
+        # disagrees with it, the candidate's own included.
         if any(_merged(pull) for pull in same):
             self._merged_found(f"#{number}")
             return "settled"
-        if any(pull in opened for pull in same) or any(_field(pull, "state") != "closed" for pull in same):
+        # Then state: a listing with one closed and one open entry for this
+        # run is contradictory, not proof of closing.
+        if _field(closed[0], "state") != "closed" or any(pull in opened for pull in same) \
+                or any(_field(pull, "state") != "closed" for pull in same):
             return "unsettled"
         self.cleanup.append(f"PR #{number} was created and is already closed")
         return "settled"

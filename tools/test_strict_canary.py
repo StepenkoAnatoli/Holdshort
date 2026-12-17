@@ -3366,6 +3366,67 @@ class BreakTest2109f16(unittest.TestCase):
         self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
         self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
 
+
+class ReviewRound071af82(unittest.TestCase):
+    """GPT review of 071af82. Each test is red on 071af82."""
+
+    MERGED_AT = "2026-12-16T00:00:00Z"
+
+    def _lost(self, closed_listing, with_status):
+        """A lost PR create (a 2xx whose body was lost, or no answer at
+        all), an empty open listing, and a closed listing whose entries are
+        this run's full matches unless marked raw (incomplete records,
+        passed as they are)."""
+        class Lost(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    self.calls.append((method, path, body))
+                    if with_status:
+                        raise sc.TransportError("POST pulls: HTTP 201, then IncompleteRead", status=201)
+                    raise sc.TransportError("POST pulls: TimeoutError: timed out")
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    if "state=closed" not in path:
+                        return 200, []
+                    ref = path.split("%3A", 1)[-1].split(":", 1)[-1].split("&")[0]
+                    out = []
+                    for pull in closed_listing:
+                        pull = dict(pull)
+                        if not pull.pop("raw", False):
+                            pull.update(title=self.pr_title, head={"ref": ref, "sha": HEAD1},
+                                        base={"ref": "main"})
+                        out.append(pull)
+                    return 200, out
+                return super().call(method, path, body)
+
+        api = Lost()
+        canary, code, _ = run_probe_clocked(api)
+        return api, canary, code
+
+    def _assert_unresolved(self, api, canary, code):
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.merged)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertNotIn("already closed", " ".join(canary.cleanup))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+
+    def test_f1_same_number_merged_evidence_wins_over_the_candidates_state(self):
+        # The one full match (#99) says "open"; an incomplete record of #99
+        # says closed and merged. The state gate returned "unsettled" before
+        # the merged evidence was read: unresolved, no alarm.
+        listing = [{"number": 99, "state": "open", "merged_at": None},
+                   {"raw": True, "number": 99, "state": "closed", "merged_at": self.MERGED_AT}]
+        for with_status in (True, False):
+            with self.subTest(with_status=with_status):
+                api, canary, code = self._lost(listing, with_status)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.merged)
+                self.assertIn("PROTECTION REGRESSED: pull request #99", canary.failure)
+                self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+
+
 class MergeOf202(unittest.TestCase):
     """The read retries layered on #202's final code (merged at c7f3951). The
     reads that only gather evidence of update-branch's provenance are retried
