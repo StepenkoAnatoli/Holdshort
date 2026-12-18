@@ -45,16 +45,22 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
   reported as clashing with itself.
 - **Already conflict with the base on their own:** merging this branch into the
   base alone would conflict, because the base changed the same lines after the
-  branch was cut. Rebase it first. These files are not blamed on any pair.
+  branch was cut. Rebase it first.
 - **Share commits the base lacks, but neither contains the other's tip:** the
   lower branch of a stack moved on or was rewritten after the upper one was cut, or
   both were cut from one unmerged branch. The upper branch still carries the old
   commits. Rebase it onto the lower branch's new tip. For that pair the shared
   commits are left out, because they are one change, not two.
-- **Branch pairs that change the same files:** each pair lists the shared files
-  and git's answer: `merges cleanly`, `CONFLICT in` the shared files that would
-  conflict, or `UNKNOWN` with git's reason. A conflict in a file only one of the
-  two changes comes from the base, and shows in the section above instead. Unknown is never counted as clean.
+- **Branch pairs that change the same files or conflict:** every pair of
+  independent branches is merged, so a pair is listed when it shares a file or
+  when git reports a conflict without one (a file on one side and a directory of
+  the same name on the other, for example). Each pair gives the shared files and
+  git's answer: `merges cleanly`, `CONFLICT in` every path git reports, or
+  `UNKNOWN` with git's reason. A path that also conflicts when one of the two
+  branches merges into the base alone is marked "also conflicts with the base on
+  its own"; rebasing may clear it, but the pair still counts as a conflict. A
+  stacked branch is merged with the branches below it, so a lower branch's
+  conflict can show on the upper one's pairs too. Unknown is never counted as clean.
 - **Files changed by N or more branches:** hot spots, most-shared first. Agree an
   order for these files before more work starts on them.
 
@@ -67,6 +73,9 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
 
 ## Limits
 
+- Paths are compared as bytes, so a name with a carriage return or bytes that are
+  not UTF-8 keeps its identity. The text report shows such characters escaped
+  (`\r`, `\xe9`); `--json` keeps them as Python reads them.
 - It predicts textual merge conflicts only. Two branches that merge cleanly can
   still break each other's tests; the regression gate on the merged result is the
   check for that.
@@ -83,15 +92,15 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
 
 Run on the 14 open PRs against `main` at `606fc7f`:
 
-- 46 pairs of PRs change the same files; 27 of those pairs would conflict in a
-  file both change.
+- 57 pairs of PRs share a file or conflict, and 46 of those pairs would conflict.
+  In 11 of the 46, every conflicting path also conflicts with `main` on its own.
 - #187 and #190 already conflict with `main` in `tools/test_host_watchdog.py`,
   and #214 in `CHANGELOG.md`, before any other PR merges.
 - Seven PR branches change `tools/run_regression.py` (#186, #187, #188, #189,
   #190, #192, #239), and nine of their pairs conflict there. Seven change
   `.github/workflows/regression-gate.yml`; those merge cleanly.
 - `CHANGELOG.md` conflicts between every pair of #193, #214, #237 and #239, and
-  between #179 and #214.
+  between #214 and each of #179 and #282.
 - Several stacks have diverged. #186, #188, #189 and #192 do not contain the
   current tips of the PRs GitHub lists as their bases (#190, #187, #188 and #189),
   and #214 does not contain the current tip of #179. They carry older copies of

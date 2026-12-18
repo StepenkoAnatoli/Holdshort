@@ -17,17 +17,23 @@ For each branch it works out the branch's own changes:
   * any other branch's own changes are the files changed since its merge-base with
     --base.
 
-Then, for every pair of branches that are not in one stack, it reports the files
-both change. Two branches that carry the same unmerged commits without one
+Then it asks git to merge every pair of branches that are not in one stack, and
+reports the pairs that change the same files or would conflict. A pair can conflict
+without sharing a path, for example a file on one side and a directory of the same
+name on the other, so every pair is merged, not only the overlapping ones. Two branches that carry the same unmerged commits without one
 containing the other's tip (a stack whose lower branch moved on, or two branches
 cut from one unmerged branch) are listed as DIVERGED, and for that pair the shared
-commits are left out: they are one change, not two. For each overlapping pair it
-asks git whether merging both would conflict (`git merge-tree --write-tree`, git
-2.38 or later). Only files both branches change count as the pair's clash; a file
-that changed in base since one of them was cut is that branch's own conflict with
-the base, which is checked for every branch on its own. When git cannot answer,
-the result is reported as unknown, never as clean. Files that three or more branches each change are listed as hot spots, where
-merge order matters most.
+commits are left out: they are one change, not two. The merges use
+`git merge-tree --write-tree` (git 2.38 or later). Each branch is also merged into
+the base on its own; a conflicting path that also conflicts there is marked, since
+the base may be the cause, but the pair still counts as conflicting. A result is
+called clean only when git says so; when git cannot answer, it is unknown. Files
+that three or more branches each change are listed as hot spots, where merge order
+matters most.
+
+Paths are read as bytes and decoded like the filesystem does, so a name with a
+carriage return or bytes that are not UTF-8 keeps its identity; the text report
+shows such characters escaped.
 
 What it does not do: it reads no pull request from GitHub (fetch the heads first,
 see docs/PR_OVERLAP.md), it predicts textual conflicts only (two clean merges can
@@ -48,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -85,11 +92,30 @@ class Pair:
     merge: str                        # CLEAN, CONFLICT or UNKNOWN
     conflicted: list[str]
     reason: str = ""
+    also_base: list[str] = field(default_factory=list)  # conflicted paths that also
+    # conflict when either branch alone merges into base
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
-                          text=True, encoding="utf-8", errors="replace")
+def _git(repo: Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess:
+    """Run git. With binary=True stdout stays bytes, for NUL-separated paths: text mode
+    would turn a carriage return in a file name into a newline."""
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    stdout = proc.stdout if binary else proc.stdout.decode("utf-8", "replace")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout,
+                                       proc.stderr.decode("utf-8", "replace"))
+
+
+def _paths(raw: bytes) -> list[str]:
+    """NUL-separated git paths, decoded the way the filesystem decodes names, so two
+    distinct byte names never collapse into one string."""
+    return [os.fsdecode(part) for part in raw.split(b"\0") if part]
+
+
+def shown(path: str) -> str:
+    """A path as printable text: undecodable bytes and control characters escaped."""
+    text = os.fsencode(path).decode("utf-8", "backslashreplace")
+    return "".join(c if c.isprintable() or c == " " else c.encode("unicode_escape").decode()
+                   for c in text)
 
 
 def resolve(repo: Path, ref: str) -> str:
@@ -126,15 +152,21 @@ def merge_base(repo: Path, a: str, b: str) -> str:
 def changed_files(repo: Path, since: str, tip: str) -> list[str]:
     # --no-renames: a rename counts as both of its paths, so a branch that moves a file
     # overlaps a branch that edits it under the old name.
-    proc = _git(repo, "diff", "--name-only", "-z", "--no-renames", since, tip, "--")
+    proc = _git(repo, "diff", "--name-only", "-z", "--no-renames", since, tip, "--",
+                binary=True)
     if proc.returncode != 0:
         raise UsageError(f"cannot diff {since[:12]}..{tip[:12]}: {proc.stderr.strip()}")
-    return sorted(p for p in proc.stdout.split("\0") if p)
+    return sorted(_paths(proc.stdout))
 
 
 def commits_between(repo: Path, older: str, newer: str) -> int:
     proc = _git(repo, "rev-list", "--count", f"{older}..{newer}")
-    return int(proc.stdout.strip() or 0)
+    count = proc.stdout.strip()
+    if proc.returncode != 0 or not count.isdigit():
+        # A wrong depth would pick the wrong branch as the one below in a stack.
+        raise UsageError(f"cannot count commits {older[:12]}..{newer[:12]}: "
+                         f"{proc.stderr.strip() or 'git rev-list gave no count'}")
+    return int(count)
 
 
 def simulate_merge(repo: Path, a: str, b: str) -> tuple[str, list[str], str]:
@@ -143,12 +175,13 @@ def simulate_merge(repo: Path, a: str, b: str) -> tuple[str, list[str], str]:
     git merge-tree exits 1 both for a conflict and for some errors (an object it cannot
     read), so a conflict is believed only when the output starts with the merged tree's
     id. Anything else is UNKNOWN. -z keeps paths unquoted, spaces and all."""
-    proc = _git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b)
-    fields = proc.stdout.split("\0")
-    if proc.returncode in (0, 1) and _OBJECT_ID.fullmatch(fields[0]):
+    proc = _git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
+                a, b, binary=True)
+    tree, _, rest = proc.stdout.partition(b"\0")
+    if proc.returncode in (0, 1) and _OBJECT_ID.fullmatch(tree.decode("ascii", "replace")):
         if proc.returncode == 0:
             return CLEAN, [], ""
-        return CONFLICT, sorted({f for f in fields[1:] if f}), ""
+        return CONFLICT, sorted(set(_paths(rest))), ""
     reason = (proc.stderr.strip().splitlines() or [f"git merge-tree exited {proc.returncode}"])[0]
     return UNKNOWN, [], reason
 
@@ -220,18 +253,16 @@ def analyse(repo: Path, base_ref: str, refs: list[str], merge=simulate_merge) ->
             if closest([y.own_base, fork]) != y.own_base:
                 y_files = changed_files(repo, fork, y.sha)
         shared = sorted(set(x_files) & set(y_files))
-        if not shared:
-            continue
+        # Every pair is merged: a file on one side can clash with a directory of the
+        # same name on the other, and a rename can move a conflict to a new path.
         state, conflicted, reason = merge(repo, x.sha, y.sha)
-        if state == CONFLICT:
-            # merge-tree merges from the two branches' own merge-base, so a file that
-            # changed in base since one of them was cut can conflict too. Only the files
-            # both branches change are this pair's clash; the rest show up as that
-            # branch's conflict with the base.
-            conflicted = [f for f in conflicted if f in shared]
-            if not conflicted:
-                state = CLEAN
-        pairs.append(Pair(x.name, y.name, shared, state, conflicted, reason))
+        if not shared and state == CLEAN:
+            continue
+        # A path that also conflicts when one branch alone merges into base may be the
+        # base's doing, but that is only a hint: the pair is still not clean.
+        from_base = set(x.base_conflicted) | set(y.base_conflicted)
+        also_base = [f for f in conflicted if f in from_base]
+        pairs.append(Pair(x.name, y.name, shared, state, conflicted, reason, also_base))
 
     # A hot spot is a file that several branches each change on their own, so only the
     # overlapping pairs count: a commit two branches merely carry is not two changes.
@@ -249,7 +280,8 @@ def analyse(repo: Path, base_ref: str, refs: list[str], merge=simulate_merge) ->
                       "base_conflicted": b.base_conflicted, "base_reason": b.base_reason}
                      for b in branches],
         "pairs": [{"a": p.a, "b": p.b, "shared": p.shared, "merge": p.merge,
-                   "conflicted": p.conflicted, "reason": p.reason} for p in pairs],
+                   "conflicted": p.conflicted, "reason": p.reason,
+                   "also_base": p.also_base} for p in pairs],
         "diverged": diverged,
         "touched_by": {f: sorted(who, key=order.get) for f, who in sorted(touched.items())},
     }
@@ -291,12 +323,15 @@ def render(report: dict, hot_threshold: int, max_lines: int = 0) -> str:
         out.append("Stacked (merge the lower branch first):")
         out += [f"  {b['name']} is stacked on {b['stacked_on']}" for b in stacked]
 
+    def paths(names: list[str]) -> str:
+        return ", ".join(shown(n) for n in names)
+
     against_base = [b for b in report["branches"] if b["base_merge"] in (CONFLICT, UNKNOWN)]
     if against_base:
         out.append("Already conflict with the base on their own (rebase these first):")
         for b in against_base:
             if b["base_merge"] == CONFLICT:
-                out.append(f"  {b['name']}: CONFLICT in " + ", ".join(b["base_conflicted"]))
+                out.append(f"  {b['name']}: CONFLICT in " + paths(b["base_conflicted"]))
             else:
                 out.append(f"  {b['name']}: merge result UNKNOWN ({b['base_reason']})")
 
@@ -307,29 +342,31 @@ def render(report: dict, hot_threshold: int, max_lines: int = 0) -> str:
 
     pairs = report["pairs"]
     if not pairs:
-        out.append("No two independent branches change the same file.")
+        out.append("No two independent branches change the same file or conflict.")
     else:
         conflicts = sum(p["merge"] == CONFLICT for p in pairs)
         unknown = sum(p["merge"] == UNKNOWN for p in pairs)
-        out.append(f"Branch pairs that change the same files: {len(pairs)} "
+        out.append(f"Branch pairs that change the same files or conflict: {len(pairs)} "
                    f"({conflicts} would conflict, {unknown} unknown)")
         for p in pairs:
             n = len(p["shared"])
             head = f"  {p['a']} + {p['b']}: {n} shared file{'s' if n != 1 else ''}"
             if p["merge"] == CONFLICT:
-                head += " - CONFLICT in " + ", ".join(p["conflicted"] or ["(paths not reported)"])
+                head += " - CONFLICT in " + (paths(p["conflicted"]) or "(paths not reported)")
+                if p["also_base"]:
+                    head += f" (also conflicts with the base on its own: {paths(p['also_base'])})"
             elif p["merge"] == CLEAN:
                 head += " - merges cleanly"
             else:
                 head += f" - merge result UNKNOWN ({p['reason']})"
             out.append(head)
-            out += capped([f"      {f}" for f in p["shared"]], "      ")
+            out += capped([f"      {shown(f)}" for f in p["shared"]], "      ")
 
     hot = hot_files(report, hot_threshold)
     if hot:
         out.append(f"Files changed by {hot_threshold} or more branches:")
         ranked = sorted(hot.items(), key=lambda item: (-len(item[1]), item[0]))
-        out += capped([f"  {f}: {', '.join(who)}" for f, who in ranked], "  ")
+        out += capped([f"  {shown(f)}: {', '.join(who)}" for f, who in ranked], "  ")
     return "\n".join(out)
 
 

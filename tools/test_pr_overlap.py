@@ -8,8 +8,10 @@ commits, so the stacking, diff and merge answers are git's own:
   * two branches that change the same line are a CONFLICT naming that path, and
     --fail-on-conflict exits 1;
   * two branches that change different parts of one file overlap but merge cleanly;
-  * a file that changed in base after a branch was cut is that branch's conflict
-    with the base, not the pair's, and still fails --fail-on-conflict;
+  * a file that changed in base after a branch was cut also conflicts for that
+    branch alone; the pair still counts as a conflict, with that path marked;
+  * a file on one side and a directory of the same name on the other conflict
+    though no path is shared, and a rename on both sides reports the new paths;
   * a branch built on another listed branch is STACKED on it: the pair is not
     reported, and the upper branch's own files leave out the lower branch's;
   * with two listed branches below it, a branch is stacked on the closer one;
@@ -20,7 +22,9 @@ commits, so the stacking, diff and merge answers are git's own:
   * two names at one commit are compared once;
   * a rename counts as both paths;
   * a branch already merged into the base has no changes of its own;
-  * a path with spaces and non-ASCII letters arrives intact;
+  * a path with spaces and non-ASCII letters arrives intact, a carriage return or
+    non-UTF-8 bytes in a name keep its identity, and the text report escapes them;
+  * a failed git rev-list is a usage error, never a depth of 0;
   * when git cannot simulate a merge the pair is UNKNOWN, never clean, and
     --fail-on-conflict exits 2;
   * files changed by three or more branches are listed as hot spots;
@@ -35,6 +39,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -124,7 +129,7 @@ class PrOverlapTests(unittest.TestCase):
         r.branch("b", "main"); r.write("b.txt", "b\n"); r.commit("b"); r.done()
         code, out, _ = run(r.root, "a", "b", "--fail-on-conflict")
         self.assertEqual(code, 0)
-        self.assertIn("No two independent branches change the same file.", out)
+        self.assertIn("No two independent branches change the same file or conflict.", out)
 
     def test_same_line_is_a_conflict(self):
         r = self.repo
@@ -151,7 +156,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("merges cleanly", out)
 
-    def test_a_conflict_with_newer_base_is_the_branch_s_own_not_the_pair_s(self):
+    def test_a_conflict_with_newer_base_is_marked_but_still_counts_for_the_pair(self):
         r = self.repo
         r.branch("old"); r.edit_line("shared.txt", 5, "old"); r.write("both.txt", "1\n2\n3\n4\n5\n")
         r.commit("old")
@@ -159,20 +164,23 @@ class PrOverlapTests(unittest.TestCase):
         r.branch("new"); r.write("both.txt", "1\n2\n3\n4\n5\nsix\n"); r.commit("new"); r.done()
         report = self.report("old", "new")
         pair = report["pairs"][0]
-        self.assertEqual((pair["shared"], pair["merge"], pair["conflicted"]),
-                         (["both.txt"], po.CONFLICT, ["both.txt"]))
+        self.assertEqual((pair["shared"], pair["merge"]), (["both.txt"], po.CONFLICT))
+        # Every path git reports is kept; the one that also conflicts with main alone
+        # is marked, not dropped.
+        self.assertEqual((pair["conflicted"], pair["also_base"]),
+                         (["both.txt", "shared.txt"], ["shared.txt"]))
         old = next(b for b in report["branches"] if b["name"] == "old")
         new = next(b for b in report["branches"] if b["name"] == "new")
         self.assertEqual((old["base_merge"], old["base_conflicted"]), (po.CONFLICT, ["shared.txt"]))
         self.assertEqual((new["base_merge"], new["base_conflicted"]), (po.CLEAN, []))
-        # shared.txt conflicts too when the two branches are merged with each other,
-        # but it is old's clash with main, so it is not listed as theirs.
-        self.assertNotIn("shared.txt", pair["conflicted"])
         out = run(r.root, "old", "new")[1]
         self.assertIn("Already conflict with the base on their own (rebase these first):\n"
                       "  old: CONFLICT in shared.txt", out)
+        self.assertIn("CONFLICT in both.txt, shared.txt (also conflicts with the base on "
+                      "its own: shared.txt)", out)
 
-    def test_base_drift_alone_leaves_the_pair_clean_but_still_fails_the_check(self):
+    def test_a_pair_is_never_called_clean_when_git_reports_a_conflict(self):
+        # The only conflicting path comes from base drift; the pair stays a conflict.
         r = self.repo
         r.branch("old"); r.edit_line("shared.txt", 5, "old"); r.write("both.txt", "a\n" * 10)
         r.commit("old")
@@ -180,8 +188,31 @@ class PrOverlapTests(unittest.TestCase):
         r.branch("new"); r.write("both.txt", "a\n" * 10); r.commit("new"); r.done()
         report = self.report("old", "new")
         pair = report["pairs"][0]
-        self.assertEqual((pair["merge"], pair["conflicted"]), (po.CLEAN, []))
+        self.assertEqual((pair["merge"], pair["conflicted"], pair["also_base"]),
+                         (po.CONFLICT, ["shared.txt"], ["shared.txt"]))
         self.assertEqual(po.exit_code(report, fail_on_conflict=True), po.EXIT_CONFLICT)
+
+    def test_a_file_and_a_directory_of_one_name_conflict_without_a_shared_path(self):
+        r = self.repo
+        r.branch("a"); r.write("d", "a file\n"); r.commit("a")
+        r.branch("b", "main"); r.write("d/inner.txt", "in a dir\n"); r.commit("b"); r.done()
+        report = self.report("a", "b")
+        self.assertEqual([b["base_merge"] for b in report["branches"]], [po.CLEAN, po.CLEAN])
+        pair = report["pairs"][0]
+        self.assertEqual((pair["shared"], pair["merge"]), ([], po.CONFLICT))
+        self.assertTrue(pair["conflicted"])
+        code, out, _ = run(r.root, "a", "b", "--fail-on-conflict")
+        self.assertEqual(code, po.EXIT_CONFLICT)
+        self.assertIn("a + b: 0 shared files - CONFLICT in", out)
+
+    def test_a_rename_on_both_sides_reports_the_new_paths_too(self):
+        r = self.repo
+        r.branch("a"); r.git("mv", "shared.txt", "moved-a.txt"); r.commit("a")
+        r.branch("b", "main"); r.git("mv", "shared.txt", "moved-b.txt"); r.commit("b"); r.done()
+        pair = self.report("a", "b")["pairs"][0]
+        self.assertEqual((pair["shared"], pair["merge"]), (["shared.txt"], po.CONFLICT))
+        self.assertTrue({"moved-a.txt", "moved-b.txt"} <= set(pair["conflicted"]),
+                        pair["conflicted"])
 
     def test_stacked_branch_is_not_a_pair_and_counts_only_its_own_files(self):
         r = self.repo
@@ -284,6 +315,65 @@ class PrOverlapTests(unittest.TestCase):
         r.branch("b", "main"); r.write(name, "b\n"); r.commit("b"); r.done()
         pair = self.report("a", "b")["pairs"][0]
         self.assertEqual((pair["shared"], pair["conflicted"]), ([name], [name]))
+
+    def _write_bytes_name(self, raw: bytes, text: str) -> str:
+        name = os.fsdecode(raw)
+        try:
+            (self.repo.root / name).write_text(text, encoding="utf-8")
+        except (OSError, UnicodeError) as exc:  # e.g. macOS or Windows reject the name
+            self.skipTest(f"this filesystem cannot hold {raw!r}: {exc}")
+        return name
+
+    def test_a_carriage_return_in_a_name_keeps_its_identity(self):
+        r = self.repo
+        r.branch("a"); name = self._write_bytes_name(b"cr\rname.txt", "a\n"); r.commit("a")
+        r.branch("b", "main"); self._write_bytes_name(b"cr\rname.txt", "b\n"); r.commit("b"); r.done()
+        report = self.report("a", "b")
+        pair = report["pairs"][0]
+        self.assertEqual((pair["shared"], pair["conflicted"]), ([name], [name]))
+        self.assertIn("CONFLICT in cr\\rname.txt", po.render(report, 3))
+
+    def test_distinct_non_utf8_names_stay_distinct(self):
+        r = self.repo
+        r.branch("a"); self._write_bytes_name(b"caf\xe9.txt", "a\n"); r.commit("a")
+        r.branch("b", "main"); self._write_bytes_name(b"caf\xe8.txt", "b\n"); r.commit("b")
+        r.done()
+        # With lossy decoding both would read as one name and overlap.
+        self.assertEqual(self.report("a", "b")["pairs"], [])
+
+    def test_one_non_utf8_name_on_both_sides_is_one_shared_path(self):
+        r = self.repo
+        r.branch("a"); name = self._write_bytes_name(b"caf\xe9.txt", "a\n"); r.commit("a")
+        r.branch("b", "main"); self._write_bytes_name(b"caf\xe9.txt", "b\n"); r.commit("b"); r.done()
+        pair = self.report("a", "b")["pairs"][0]
+        self.assertEqual((pair["shared"], pair["conflicted"]), ([name], [name]))
+        code, out, _ = run(r.root, "a", "b")
+        self.assertIn("CONFLICT in caf\\xe9.txt", out)
+        code, out, _ = run(r.root, "a", "b", "--json")
+        self.assertEqual(json.loads(out)["pairs"][0]["shared"], [name])
+
+    def test_a_failed_commit_count_is_a_usage_error_not_zero(self):
+        r = self.repo
+        r.branch("low"); r.write("low.txt", "l\n"); r.commit("low")
+        r.branch("high"); r.write("high.txt", "h\n"); r.commit("high")
+        r.branch("other", "main"); r.write("other2.txt", "o\n"); r.commit("other"); r.done()
+        real = po._git
+
+        def failing_rev_list(repo, *args, **kwargs):
+            if args and args[0] == "rev-list":
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: bad revision")
+            return real(repo, *args, **kwargs)
+
+        po._git = failing_rev_list
+        try:
+            with self.assertRaises(po.UsageError) as caught:
+                po.commits_between(r.root, "main", "high")
+            self.assertIn("cannot count commits", str(caught.exception))
+            code, _, err = run(r.root, "high", "low", "other")
+        finally:
+            po._git = real
+        self.assertEqual(code, po.EXIT_USAGE)
+        self.assertIn("cannot count commits", err)
 
     def test_an_unanswerable_merge_is_unknown_never_clean(self):
         r = self.repo
