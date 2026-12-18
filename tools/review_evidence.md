@@ -1,0 +1,11 @@
+# Check independent review evidence against a pinned SHA
+
+Run `python tools/review_evidence.py PIN LIVE < checks.json`. Supply full SHAs, reading LIVE again immediately before posting. If heads differ stop with SUPERSEDED. Exit 2 means missing evidence. A clean result still requires a human or independent review.
+
+Use an array with one row per check. Each has check, reviewer, sha, passed (boolean) and evidence (a reproduction or log reference). See the adjacent test. First inspect correctness against the requested range. For coverage map the concrete failing input to an assertion. For documentation verify examples against observed behavior. For verification reproduce the result and record skipped checks. The independent reviewer must use a distinct identity, read the actual diff, and reconcile disagreements. Labels alone cannot prove independence.
+
+## Local candidate experiment
+
+Before adding Falcon H1 or OLMo as routing candidates, record model digest, tool support, host hardware, prompt format, time, peak memory and full cost including verification. Compare against a qualified profile on the same unseen coding tasks and a no-delegation control. Report failed builds and unnecessary calls. Leave candidates unqualified when an eligibility check is missing. This companion changes no production policy.
+
+Run the focused test with `cd tools && python -m unittest test_review_evidence`.
