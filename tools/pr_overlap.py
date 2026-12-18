@@ -31,9 +31,10 @@ called clean only when git says so; when git cannot answer, it is unknown. Files
 that three or more branches each change are listed as hot spots, where merge order
 matters most.
 
-Paths are read as bytes and decoded like the filesystem does, so a name with a
-carriage return or bytes that are not UTF-8 keeps its identity; the text report
-shows such characters escaped.
+Paths are read as bytes and decoded as UTF-8, with bytes that are not UTF-8 kept
+as escapes, so a name with a carriage return or such bytes keeps its identity
+whatever the locale. The text report shows such characters escaped, and output is
+escaped further where the console cannot show a character.
 
 What it does not do: it reads no pull request from GitHub (fetch the heads first,
 see docs/PR_OVERLAP.md), it predicts textual conflicts only (two clean merges can
@@ -54,7 +55,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -106,14 +106,15 @@ def _git(repo: Path, *args: str, binary: bool = False) -> subprocess.CompletedPr
 
 
 def _paths(raw: bytes) -> list[str]:
-    """NUL-separated git paths, decoded the way the filesystem decodes names, so two
-    distinct byte names never collapse into one string."""
-    return [os.fsdecode(part) for part in raw.split(b"\0") if part]
+    """NUL-separated git paths as UTF-8, the encoding git stores names in, with any byte
+    that is not UTF-8 kept as a surrogate escape. Two distinct byte names never collapse
+    into one string, and the result does not depend on the console's locale."""
+    return [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
 
 
 def shown(path: str) -> str:
     """A path as printable text: undecodable bytes and control characters escaped."""
-    text = os.fsencode(path).decode("utf-8", "backslashreplace")
+    text = path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
     return "".join(c if c.isprintable() or c == " " else c.encode("unicode_escape").decode()
                    for c in text)
 
@@ -370,6 +371,22 @@ def render(report: dict, hot_threshold: int, max_lines: int = 0) -> str:
     return "\n".join(out)
 
 
+def _say(text: str, file=None) -> None:
+    """print() that cannot crash on the console's encoding, as in check_clone_freshness.py.
+    Under an ASCII locale (LC_ALL=C, PYTHONUTF8=0, or PYTHONIOENCODING=ascii) a
+    non-ASCII file name raised UnicodeEncodeError out of print(), so the tool died with
+    a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = file or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, file=stream)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("refs", nargs="*", help="branches or commits to compare")
@@ -396,13 +413,13 @@ def main(argv: list[str] | None = None) -> int:
             refs += expand_glob(repo, pattern)
         report = analyse(repo, args.base, refs)
     except UsageError as exc:
-        print(f"pr_overlap: {exc}", file=sys.stderr)
+        _say(f"pr_overlap: {exc}", file=sys.stderr)
         return EXIT_USAGE
     if args.json:
         report["hot"] = hot_files(report, args.hot)
-        print(json.dumps(report, indent=2))
+        _say(json.dumps(report, indent=2))
     else:
-        print(render(report, args.hot, args.max_lines))
+        _say(render(report, args.hot, args.max_lines))
     return exit_code(report, args.fail_on_conflict)
 
 

@@ -75,7 +75,9 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
 
 - Paths are compared as bytes, so a name with a carriage return or bytes that are
   not UTF-8 keeps its identity. The text report shows such characters escaped
-  (`\r`, `\xe9`); `--json` keeps them as Python reads them.
+  (`\r`, `\xe9`), and on a console that cannot show a character, such as an ASCII
+  locale, that character is escaped too. `--json` keeps names as UTF-8, with bytes
+  that are not UTF-8 as `\udcXX` escapes.
 - It predicts textual merge conflicts only. Two branches that merge cleanly can
   still break each other's tests; the regression gate on the merged result is the
   check for that.

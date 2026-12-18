@@ -25,6 +25,7 @@ commits, so the stacking, diff and merge answers are git's own:
   * a path with spaces and non-ASCII letters arrives intact, a carriage return or
     non-UTF-8 bytes in a name keep its identity, and the text report escapes them;
   * a failed git rev-list is a usage error, never a depth of 0;
+  * on an ASCII console a non-ASCII name is escaped and the exit code still holds;
   * when git cannot simulate a merge the pair is UNKNOWN, never clean, and
     --fail-on-conflict exits 2;
   * files changed by three or more branches are listed as hot spots;
@@ -351,6 +352,38 @@ class PrOverlapTests(unittest.TestCase):
         self.assertIn("CONFLICT in caf\\xe9.txt", out)
         code, out, _ = run(r.root, "a", "b", "--json")
         self.assertEqual(json.loads(out)["pairs"][0]["shared"], [name])
+
+    def test_an_ascii_console_gets_escaped_names_and_the_right_exit_code(self):
+        r = self.repo
+        name = "caf\u00e9.txt"
+        r.write(name, LINES); r.commit("add a non-ASCII name")
+        r.branch("a"); r.edit_line(name, 2, "a"); r.commit("a")
+        r.branch("b", "main"); r.edit_line(name, 18, "b"); r.commit("b")
+        r.branch("c", "main"); r.edit_line(name, 2, "c"); r.commit("c"); r.done()
+        env = dict(os.environ, PYTHONIOENCODING="ascii:strict", PYTHONUTF8="0", LC_ALL="C")
+
+        def tool(*argv: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
+                                   str(r.root), "--base", "main", *argv],
+                                  capture_output=True, env=env)
+
+        clean = tool("a", "b", "--fail-on-conflict")
+        self.assertEqual(clean.returncode, po.EXIT_OK, clean.stderr)
+        self.assertIn(b"caf\\xe9.txt", clean.stdout)
+        self.assertIn(b"merges cleanly", clean.stdout)
+        conflict = tool("a", "c", "--fail-on-conflict")
+        self.assertEqual(conflict.returncode, po.EXIT_CONFLICT, conflict.stderr)
+        self.assertIn(b"CONFLICT in caf\\xe9.txt", conflict.stdout)
+        self.assertEqual(conflict.stderr, b"")
+        usage = tool("a", "n\u00f6-such-branch")
+        self.assertEqual(usage.returncode, po.EXIT_USAGE)
+        # Under LC_ALL=C Python reads the argument's UTF-8 bytes as escapes; either
+        # way the message names the ref and the stream can hold it.
+        self.assertIn(b"-such-branch", usage.stderr)
+        self.assertNotIn(b"Traceback", usage.stderr)
+        as_json = tool("a", "c", "--json")
+        self.assertEqual(as_json.returncode, po.EXIT_OK, as_json.stderr)
+        self.assertEqual(json.loads(as_json.stdout)["pairs"][0]["conflicted"], [name])
 
     def test_a_failed_commit_count_is_a_usage_error_not_zero(self):
         r = self.repo
