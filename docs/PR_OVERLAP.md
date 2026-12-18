@@ -1,0 +1,100 @@
+# Branch clash check
+
+`tools/pr_overlap.py` shows which open branches change the same files, and asks
+git whether merging them would conflict. Use it before you start a new branch,
+before you push to a busy PR, and before you choose a merge order.
+
+Holdshort is built by many coding agents at once, one branch or worktree each.
+Each agent sees only its own branch, so two agents can edit the same file for days
+and find out only when the second PR merges. Multi-agent tools such as
+[Orca](https://github.com/stablyai/orca) (MIT) avoid this by showing every agent's
+changes side by side. This tool takes that idea and applies it to plain git
+branches. No code from those projects is included.
+
+## Run it
+
+The tool reads local refs only. Fetch the open PR heads first, with enough history
+for git to find where each branch started:
+
+```bash
+git fetch --depth=400 origin '+refs/heads/main:refs/remotes/origin/main' \
+  '+refs/pull/*/head:refs/remotes/pr/*'
+python tools/pr_overlap.py --base origin/main --glob 'refs/remotes/pr/*'
+```
+
+That fetches every PR head GitHub keeps, closed ones included. To check only the
+open ones, fetch them by number (`+refs/pull/239/head:refs/remotes/pr/239` and so
+on), or name branches directly:
+
+```bash
+python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
+```
+
+| Option | Effect |
+| --- | --- |
+| `--glob PATTERN` | Add every ref matching a `git for-each-ref` pattern. Repeatable. |
+| `--hot N` | List files that at least N branches each change (default 3). |
+| `--max-lines N` | Show at most N files per list in the text report; `0` shows all (default 10). |
+| `--json` | Print the whole report as JSON, with no list capped. |
+| `--fail-on-conflict` | Exit 1 on any conflict, 2 when a merge could not be checked. |
+
+## Read the report
+
+- **Stacked:** the branch contains another listed branch's tip. Merge the lower
+  branch first. Its own changes are counted from that tip, so a stack is not
+  reported as clashing with itself.
+- **Already conflict with the base on their own:** merging this branch into the
+  base alone would conflict, because the base changed the same lines after the
+  branch was cut. Rebase it first. These files are not blamed on any pair.
+- **Share commits the base lacks, but neither contains the other's tip:** the
+  lower branch of a stack moved on or was rewritten after the upper one was cut, or
+  both were cut from one unmerged branch. The upper branch still carries the old
+  commits. Rebase it onto the lower branch's new tip. For that pair the shared
+  commits are left out, because they are one change, not two.
+- **Branch pairs that change the same files:** each pair lists the shared files
+  and git's answer: `merges cleanly`, `CONFLICT in` the shared files that would
+  conflict, or `UNKNOWN` with git's reason. A conflict in a file only one of the
+  two changes comes from the base, and shows in the section above instead. Unknown is never counted as clean.
+- **Files changed by N or more branches:** hot spots, most-shared first. Agree an
+  order for these files before more work starts on them.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Report printed. With `--fail-on-conflict`, also no conflict and nothing unknown. |
+| `1` | `--fail-on-conflict` and a pair, or a branch with the base, conflicts. |
+| `2` | `--fail-on-conflict`, no known conflict, but a merge could not be checked. |
+| `3` | Not a git repository, an unknown ref, fewer than two branches, or no merge-base (fetch deeper). |
+
+## Limits
+
+- It predicts textual merge conflicts only. Two branches that merge cleanly can
+  still break each other's tests; the regression gate on the merged result is the
+  check for that.
+- It decides no merge order and changes nothing. It moves no ref and touches no
+  worktree or index. `git merge-tree` may store the merged trees' objects in the
+  object database, unreferenced; `git gc` removes them.
+- The conflict check needs git 2.38 or later. With an older git every overlapping
+  pair is reported as unknown.
+- It is not part of the regression gate: whether open branches clash is a fact
+  about the remote at one moment, not about the commit being tested.
+  `tools/test_pr_overlap.py` tests the tool itself.
+
+## Snapshot, 18 December 2026
+
+Run on the 14 open PRs against `main` at `606fc7f`:
+
+- 46 pairs of PRs change the same files; 27 of those pairs would conflict in a
+  file both change.
+- #187 and #190 already conflict with `main` in `tools/test_host_watchdog.py`,
+  and #214 in `CHANGELOG.md`, before any other PR merges.
+- Seven PR branches change `tools/run_regression.py` (#186, #187, #188, #189,
+  #190, #192, #239), and nine of their pairs conflict there. Seven change
+  `.github/workflows/regression-gate.yml`; those merge cleanly.
+- `CHANGELOG.md` conflicts between every pair of #193, #214, #237 and #239, and
+  between #179 and #214.
+- Several stacks have diverged. #186, #188, #189 and #192 do not contain the
+  current tips of the PRs GitHub lists as their bases (#190, #187, #188 and #189),
+  and #214 does not contain the current tip of #179. They carry older copies of
+  those commits.
+
+These figures describe that moment only. Run the tool again for the current state.
