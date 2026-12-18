@@ -1,5 +1,8 @@
 import unittest
-from review_evidence import CHECKS,gaps
+if __package__:
+    from .review_evidence import CHECKS,gaps
+else:
+    from review_evidence import CHECKS,gaps
 
 
 class Record(unittest.TestCase):
