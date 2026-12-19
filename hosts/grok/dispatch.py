@@ -982,6 +982,22 @@ def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
     return issued_decisions <= reserved
 
 
+def _pair_mode_preflight(path: Path, real: bool):
+    """Why _reserve would refuse this mode on the pair as it is now, read before any network call (the live price
+    fetch included), or None (the break test of 60e2917 on #187, R2: a real dispatch on a mock pair fetched the live
+    prices before its reservation refused). Read-only: it never creates a name, and a pair with a file missing, or an
+    empty pair, is left to _reserve, which decides under both locks. The check under the locks in every writer stays the
+    guarantee; this only moves a refusal it would make ahead of the network."""
+    auth_path = _auth_ledger(path)
+    if not (os.path.lexists(path) and os.path.lexists(auth_path)):
+        return None
+    with _flocked(path, auth_path, create=False) as (ledger_fd, auth_fd):
+        pair = _read_pair(path, ledger_fd, auth_fd)
+    if pair is None or (real and not pair.reserved and not pair.real_format):  # _reserve marks such a pair real
+        return None
+    return _mode_problem(pair, real, path)
+
+
 def _reserve(path: Path, h: str, job: str, real: bool = False):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
@@ -2292,6 +2308,8 @@ def main(argv=None) -> int:
         if why is None:
             brief, dec, why = verify(args)
         body = price = None
+        if why is None and args.real_openrouter:  # before real_plan's live price fetch (break test of 60e2917, R2)
+            why = _pair_mode_preflight(args.ledger, real=True)
         if why is None and args.real_openrouter:
             body, price, why = real_plan(args, brief, dec)
         elif why is None:

@@ -6475,9 +6475,38 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
 
 
 class BT29_BreakTestOf60e2917(Base):
-    """The break test of 60e2917 on #187: a mode refusal said "nothing reserved" beside a reservation (F1)."""
+    """The break test of 60e2917 on #187: a mode refusal said "nothing reserved" beside a reservation (F1); a real dispatch on a mock
+    pair reached the network for live prices before it refused (R2)."""
 
     fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
+
+    def test_r2_a_real_dispatch_on_a_mock_pair_refuses_before_any_network_call(self):
+        # a mock pair at real mode's fixed path: the mode is read before the live price fetch, so the refusal makes
+        # no request of any kind (prices included) and leaves the pair byte-identical
+        self.fresh()
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        load("dispatch.py")._reserve(self.used, "a" * 64, "mock-task")
+        auth = self.used.with_name(self.used.name + ".auth")
+        before = (self.used.read_bytes(), auth.read_bytes())
+        fetched = []
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                    live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+        self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+        self.assertEqual(fetched, [], "the live prices were fetched before the mode refusal")
+        self.assertIn("start a fresh ledger pair for real mode", self.out.lower())
+        self.assertEqual((self.used.read_bytes(), auth.read_bytes()), before)
+        # the control: a fresh pair's dispatch fetches the live prices once and sends
+        self.fresh()
+        fetched.clear()
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                    live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+        self.assertEqual((rc, len(rec.calls), len(fetched)), (0, 1, 1), self.out)
 
     def test_f1_a_mode_refusal_says_what_the_pair_holds(self):
         # the refused writer appends nothing; the pair's own reservations are named, never "nothing reserved"
