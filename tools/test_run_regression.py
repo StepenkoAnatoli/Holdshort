@@ -716,6 +716,30 @@ class LocalState(unittest.TestCase):
                 self.assertEqual(written[0], b"caf+3MPcqQ-\n")
                 self.assertEqual(written[0], written[1])
 
+    def test_say_writes_a_byte_back_only_where_it_is_read_apart_from_what_follows(self):
+        """Break test of 0e2efff, H4: in a codec whose lead byte takes the byte after it as a pair (gb18030, big5),
+        a byte _say() wrote back before a backslash escape was read as one character with the backslash: _named()
+        of `x\\udcc3` and a newline wrote `'x`, C3, `\\n'`, which gb18030 reads as `'x\\u80bbn'`, the escape lost. Such a
+        byte is escaped now. Controls: the same byte before a space; shift_jis, which reads C3 alone, and euc_jp,
+        which takes no backslash after it, keep the byte before the escape; and UTF-8 and ASCII keep a name's two
+        bytes together, before an escape too."""
+        for encoding, said, written in (
+                ("gb18030", gate._named("x\udcc3\n"), b"'x\\udcc3\\n'\n"),
+                ("big5", gate._named("x\udcc3\n"), b"'x\\udcc3\\n'\n"),
+                ("gb18030", "x\udcc3\\n", b"x\\udcc3\\n\n"),
+                ("gb18030", gate._named("x\udcc3 y"), b"'x\xc3 y'\n"),
+                ("shift_jis", gate._named("x\udcc3\n"), b"'x\xc3\\n'\n"),
+                ("euc_jp", gate._named("x\udcc3\n"), b"'x\xc3\\n'\n"),
+                ("utf-8", gate._named("caf\udcc3\udca9\n"), b"'caf\xc3\xa9\\n'\n"),
+                ("ascii", gate._named("caf\udcc3\udca9 \u2014\n"), b"'caf\xc3\xa9 \\u2014\\n'\n")):
+            with self.subTest(stream=f"{encoding}:surrogateescape", said=said):
+                raw = io.BytesIO()
+                stream = io.TextIOWrapper(raw, encoding=encoding, errors="surrogateescape", newline="\n")
+                with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
+                    gate._say(said, file=stream)
+                stream.flush()
+                self.assertEqual(raw.getvalue(), written)
+
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
     def test_a_refusal_names_the_gate_s_checkout_by_its_bytes_under_the_ascii_locale(self):

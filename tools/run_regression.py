@@ -524,7 +524,10 @@ def _say(text: str = "", **kw) -> None:
     for the codecs a console's stream takes (ASCII, UTF-8, a single-byte or ANSI code page, a CJK locale's codec),
     none of which encodes a surrogate itself. utf-7 does (PYTHONIOENCODING=utf-7): a line with such a surrogate is one
     the stream can hold, and prints unchanged, the surrogate as its own code (`caf+3MPcqQ-` for caf\\udcc3\\udca9),
-    neither the byte nor an escape, as print() writes it (break test of 0e2efff, H4)."""
+    neither the byte nor an escape, as print() writes it (break test of 0e2efff, H4). A byte is written back only where
+    the stream's codec reads it apart from what follows it: in one whose lead byte takes the byte after it as a pair
+    (gb18030, big5), a byte written back before a backslash escape (repr()'s or this one's) was read as one character
+    with the backslash, `'x` C3 `\\n'` as `'x\\u80bbn'`, and such a byte is escaped (break test of 0e2efff, H4)."""
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
@@ -553,6 +556,14 @@ def _say(text: str = "", **kw) -> None:
                     shown += [rest[:e.start], "".join(map(written, rest[e.start:end]))]
                     rest = rest[end:]
             text = "".join(shown) + rest
+            if byte:
+                def apart(m: re.Match) -> str:     # bytes written back where the codec reads them apart, else escaped
+                    run, after = (part.encode(encoding, back) for part in (m[0], m.string[m.end():]))
+                    if (run + after).decode(encoding, back) == "".join(b.decode(encoding, back) for b in (run, after)):
+                        return m[0]
+                    return m[0].encode(encoding, "backslashreplace").decode(encoding)
+
+                text = re.sub("[\udc80-\udcff]+", apart, text)
     print(text, **kw)
 
 
