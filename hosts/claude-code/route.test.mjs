@@ -13512,3 +13512,33 @@ test('fourteenth break test of #193 (H5): candidates with equal exact all-in bou
     '$0.1 and $0.11 at 3000 tokens: cc-fable-xhigh (direct); cc-fable-xhigh 0.0003, cc-haiku-high 0.0004'
   ]);
 });
+
+// H6: computeDecision checked that a request is an object before its holes and its depth, and decide (checkInputDepth)
+// after them, so a request that is a list was "not an object" to the one and its hole or its depth to the other. Both now
+// check a request in decide's order
+test('fourteenth break test of #193 (H6): a request that is a list is refused for the same reason by computeDecision and by decide', () => {
+  const said = (f) => { try { f(); return 'accepted'; } catch (e) { return `exit ${e.code} ${e.message}`; } };
+  let deepList = [];
+  for (let i = 0; i < 64; i += 1) deepList = [deepList];
+  const itself = [];
+  itself.push(itself);
+  let deepObject = {};
+  for (let i = 0; i < 64; i += 1) deepObject = { a: deepObject };
+  const store = tmp();
+  const read = [];
+  for (const [label, request] of [['a list with a hole', new Array(1)], ['a list 65 deep', deepList], ['a list that holds itself', itself], ['a list', []], ['an object 66 deep', { ...req({ taskId: 'h6' }), extra: deepObject }]]) {
+    const computed = said(() => computeDecision(request, loadPolicy(POLICY_PATH), []));
+    const decided = said(() => decide(request, { traceDir: join(store, 'trace'), policyPath: POLICY_PATH }));
+    read.push(`${label}: ${computed === decided ? computed : `computeDecision ${computed}; decide ${decided}`}`);
+  }
+  assert.deepEqual(read, [
+    'a list with a hole: exit 2 invalid request: [0] is a hole, an index of a list with no entry, which JSON cannot hold',
+    'a list 65 deep: exit 2 the request nests objects and arrays more than 64 deep, so nothing is read from it or written',
+    'a list that holds itself: exit 2 the request nests objects and arrays more than 64 deep, so nothing is read from it or written',
+    // controls: a list with nothing wrong but its shape, and an object too deep
+    'a list: exit 2 invalid request: not an object',
+    'an object 66 deep: exit 2 the request nests objects and arrays more than 64 deep, so nothing is read from it or written'
+  ]);
+  // and nothing was written
+  assert.equal(existsSync(join(store, 'trace')), false);
+});

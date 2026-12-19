@@ -680,7 +680,9 @@ reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON
 loading, or never loaded, and a reading or a request its reader would refuse are refused (exit 2) with the reader's
 reason: not met as a TypeError where a value is used (thirteenth break test of #193: F12), nor decided where the reader
 refuses it (GPT review of #193, round 53: R53-F1: a reading 129 deep and a request 65 deep were decided, and a request
-100000 deep threw a RangeError). The dispatch recheck reads the request a decision file stored, the project-stop state
+100000 deep threw a RangeError). A request that is a list is refused for its hole or its depth first, then as not an
+object, in that order in both (fourteenth break test of #193: H6; before, `computeDecision` called it not an object
+where `decide` named its hole or its depth). The dispatch recheck reads the request a decision file stored, the project-stop state
 added to it, to 127 deep, the bound that file's read already holds it to. The values it checks are JSON-shaped, what
 `JSON.parse` returns: objects, lists, strings, numbers, booleans and null. Two things no JSON text holds are refused
 anyway: a value that holds itself, as nesting without end, and a list with a hole, an index with no entry (`new

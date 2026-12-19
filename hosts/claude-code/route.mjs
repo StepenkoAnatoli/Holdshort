@@ -1106,7 +1106,6 @@ function validateLedgerRecord(r) {
 
 function validateRequest(r, policy, depth) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
-  if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
   // a list with a hole, which no request file holds, before any check reads one: the checks below pass a hole over
   // (isStrArray's every, acceptanceChecks' every, the candidates' forEach), and their uses read it as undefined, so a
   // Brief was handed on holding a null acceptance check, and candidates [, "cc-opus-high"] threw a TypeError (R52-F1)
@@ -1116,6 +1115,9 @@ function validateRequest(r, policy, depth) {
   // recursion: computeDecision decided a request nested 65 deep that decide refuses, and one nested 100000 deep, or one
   // that holds itself, threw "RangeError: Maximum call stack size exceeded" (GPT review of #193, round 53: R53-F1)
   if (nestsDeeper(r, depth)) throw invalid(`the request ${nestedMore(depth)}, so nothing is read from it or written`);
+  // and only then its shape, as decide checks a request (checkInputDepth, then this): a request that is a list was "not an
+  // object" here and its hole or its depth to decide (fourteenth break test of #193: H6)
+  if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
   if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
   // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
   // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
