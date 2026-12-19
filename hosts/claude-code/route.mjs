@@ -112,7 +112,12 @@ export const MAX_TRACE_JSON_DEPTH = 2 * MAX_JSON_DEPTH;
 // each index up to the list's nominal length, 2^32 - 1 of them for new Array(2 ** 32 - 1) (GPT review of #193, round
 // 53: R53-F2)
 export function nestsDeeper(value, limit) {
-  const deepest = new Map();
+  return deeperThan(value, limit, new Map());
+}
+// nestsDeeper with its memo given, the depth at which each object was walked: values walked with one memo share it, so an
+// object they hold in common is walked once for each depth it is met at across them. A memo for each of the usage
+// readings walked a reading that k indices hold k times, 1.8 s for 40 (fourteenth break test of #193: H4)
+function deeperThan(value, limit, deepest) {
   const stack = [[value, 0]];
   while (stack.length) {
     const [v, above] = stack.pop();
@@ -3162,9 +3167,11 @@ function decision(req, policy, records, catMap, { probe = null, readings = [] } 
   // (GPT review of #193, round 52: R52-F1: readings new Array(1) threw "Cannot read properties of undefined (reading 'ts')")
   const gap = holeIn(readings, 'readings');
   if (gap !== null) throw invalid(`invalid usage readings: ${holeText(gap)}`);
+  // one memo for every reading, each walked from its own top as usageAt walks a line (H4)
+  const walked = new Map();
   for (let i = 0; i < readings.length; i += 1) {
     // as usageAt reads a line: its depth (R53-F1), then its shape
-    if (nestsDeeper(readings[i], MAX_TRACE_JSON_DEPTH)) throw invalid(`invalid usage readings: reading ${i} ${nestedMore(MAX_TRACE_JSON_DEPTH)}, as usage.jsonl's reader refuses a line that does (a value that holds itself nests without end)`);
+    if (deeperThan(readings[i], MAX_TRACE_JSON_DEPTH, walked)) throw invalid(`invalid usage readings: reading ${i} ${nestedMore(MAX_TRACE_JSON_DEPTH)}, as usage.jsonl's reader refuses a line that does (a value that holds itself nests without end)`);
     if (!usageRecord(readings[i])) throw invalid(`invalid usage readings: reading ${i} is not a usage reading as usage.jsonl holds (a ts, and per window a utilization, a number in [0, 1], and a resets-at; ts and resets-at ${ISO_TIME})`);
   }
   validateRequest(req, policy, requestDepth);

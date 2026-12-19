@@ -694,7 +694,9 @@ nominal length, holes included, so an unused `new Array(2 ** 32 - 1)` in a polic
 (round 53: R53-F2). The depth walk now also stops at a list's first hole. Anything else no JSON text gives (an accessor,
 a symbol or non-enumerable key, a Proxy, a Map or a Set, a function, a BigInt, `undefined`) is outside that contract: no
 check looks for it, and it is read as JavaScript reads it. An object a value holds in more than one place, which no JSON
-text gives either, is walked by the depth check once for each depth it is met at, not once for each path to it; the
+text gives either, is walked by the depth check once for each depth it is met at, not once for each path to it, and
+the usage readings computeDecision is given are walked with one memo, so an object several readings hold is walked once
+for each depth too (fourteenth break test of #193: H4; before, once for each reading that holds it); the
 credential scans of the request (Gate 1) and of the policy walk it once for each path. The ledger records and the
 category map it is given are not checked. In a policy file or object alike, a category or a profile that is not an
 object (`null`, a number, a string, a boolean, a list) is refused by its name or its index, exit 2: a `null` one was

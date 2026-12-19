@@ -13542,3 +13542,22 @@ test('fourteenth break test of #193 (H6): a request that is a list is refused fo
   // and nothing was written
   assert.equal(existsSync(join(store, 'trace')), false);
 });
+
+// H4: each usage reading given to computeDecision was depth-walked with a memo of its own, so an object that k readings
+// share was walked k times: one reading held at 40 indices took 1.8 s where one walk takes 45 ms. The readings share one
+// memo now, so the object is walked once for each depth it is met at, as one value's walk meets it
+test('fourteenth break test of #193 (H4): usage readings that share an object are depth-walked once, not once per reading', () => {
+  const listed = (k) => {
+    let n = 0;
+    const shared = new Proxy({ a: { b: 1 } }, { ownKeys(target) { n += 1; return Reflect.ownKeys(target); } });
+    const reading = { ts: '2026-12-17T18:59:00Z', windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-12-17T22:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-12-20T19:00:00Z' } }, extra: shared };
+    computeDecision(req({ taskId: 'h4', category: 'fix' }), loadPolicy(POLICY_PATH), [], {}, { readings: new Array(k).fill(reading) });
+    return `${k} indices holding one reading: its shared object's keys listed ${n} times`;
+  };
+  // once by the hole check, once by the depth walk
+  assert.deepEqual([listed(1), listed(2), listed(10)], [
+    '1 indices holding one reading: its shared object\'s keys listed 2 times',
+    '2 indices holding one reading: its shared object\'s keys listed 2 times',
+    '10 indices holding one reading: its shared object\'s keys listed 2 times'
+  ]);
+});
