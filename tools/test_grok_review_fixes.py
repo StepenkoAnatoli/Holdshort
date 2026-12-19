@@ -6474,5 +6474,41 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
         self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published another dispatch's reply")
 
 
+class BT29_BreakTestOf60e2917(Base):
+    """The break test of 60e2917 on #187: a mode refusal said "nothing reserved" beside a reservation (F1)."""
+
+    fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
+
+    def test_f1_a_mode_refusal_says_what_the_pair_holds(self):
+        # the refused writer appends nothing; the pair's own reservations are named, never "nothing reserved"
+        D = load("dispatch.py")
+        for real in (True, False):
+            with self.subTest(pair="real" if real else "mock"):
+                L = self.dir / f"f1-{real}" / "ledger.txt"
+                L.parent.mkdir()
+                gen = D._reserve(L, "a" * 64, "task-a", real=True) if real else D._reserve(L, "a" * 64, "task-a")
+                writers = [lambda: D._reserve(L, "b" * 64, "task-b", real=not real),
+                           lambda: D._record_issued(L, gen, "1" * 32, "a" * 64, "2" * 64, real=not real)]
+                for write in writers:
+                    with self.assertRaises(OSError) as cm:
+                        write()
+                    msg = str(cm.exception)
+                    self.assertNotIn("nothing reserved", msg)
+                    self.assertIn("this writer appended nothing", msg)
+                    self.assertIn("the pair holds 1 reservation", msg)
+                # the generation records alone: nothing is reserved, and the message says so
+                M = self.dir / f"f1-empty-{real}" / "ledger.txt"
+                M.parent.mkdir()
+                g = "5" * 32
+                for f, b in ((M, f"generation {g}\n" + ("" if real else "format real-2\n")),
+                             (M.with_name(M.name + ".auth"), f"generation {g}\n")):
+                    f.write_text(b)
+                    f.chmod(0o600)
+                if real:  # real mode marks a generation-only pair: no refusal to read
+                    continue
+                with self.assertRaises(OSError) as cm:
+                    D._reserve(M, "b" * 64, "task-b")
+                self.assertIn("the pair holds no reservation", str(cm.exception))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

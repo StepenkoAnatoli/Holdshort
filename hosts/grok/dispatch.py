@@ -142,13 +142,23 @@ def _mode_problem(pair, real: bool, path: Path):
                 "\"completed\" lines cannot be trusted to reset a task's repair count, or mock mode made it. Start a "
                 "fresh ledger pair for real mode: stop every dispatcher using this one, move both files aside together "
                 "and keep them as the record of its dispatches (spend stays in the spend ledger), and follow \"Real "
-                "mode's ledger pairs\" in hosts/grok/README.md first; nothing reserved, issued or sent; refusing")
+                f"mode's ledger pairs\" in hosts/grok/README.md first; {_holds(pair)}; nothing sent; refusing")
     if not real and pair.real_format:
         return (f"ledger pair {path.name} and {_auth_ledger(path).name} is real mode's (it carries "
                 f"{REAL_FORMAT_RECORD!r}): mock dispatch never writes to it, since mixed-mode histories are not "
                 "supported (a mock completion settles nothing); use a separate ledger for mock dispatch (--ledger); "
-                "nothing reserved, issued, consumed or recorded; refusing")
+                f"{_holds(pair)}; refusing")
     return None
+
+
+def _holds(pair) -> str:
+    """What a refused writer reports about the pair: that it appended nothing, and how many reservations the pair
+    already holds (the break test of 60e2917 on #187, F1: "nothing reserved" was printed beside a reservation)."""
+    n = len(pair.reserved)
+    held = "no reservation" if n == 0 else f"{n} reservation{'' if n == 1 else 's'}, unchanged"
+    return f"this writer appended nothing; the pair holds {held}"
+
+
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
