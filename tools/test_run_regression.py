@@ -722,16 +722,18 @@ class LocalState(unittest.TestCase):
         of `x\\udcc3` and a newline wrote `'x`, C3, `\\n'`, which gb18030 reads as `'x\\u80bbn'`, the escape lost. Such a
         byte is escaped now. Controls: the same byte before a space; shift_jis, which reads C3 alone, and euc_jp,
         which takes no backslash after it, keep the byte before the escape; and UTF-8 and ASCII keep a name's two
-        bytes together, before an escape too."""
-        for encoding, said, written in (
-                ("gb18030", gate._named("x\udcc3\n"), b"'x\\udcc3\\n'\n"),
-                ("big5", gate._named("x\udcc3\n"), b"'x\\udcc3\\n'\n"),
-                ("gb18030", "x\udcc3\\n", b"x\\udcc3\\n\n"),
-                ("gb18030", gate._named("x\udcc3 y"), b"'x\xc3 y'\n"),
-                ("shift_jis", gate._named("x\udcc3\n"), b"'x\xc3\\n'\n"),
-                ("euc_jp", gate._named("x\udcc3\n"), b"'x\xc3\\n'\n"),
-                ("utf-8", gate._named("caf\udcc3\udca9\n"), b"'caf\xc3\xa9\\n'\n"),
-                ("ascii", gate._named("caf\udcc3\udca9 \u2014\n"), b"'caf\xc3\xa9 \\u2014\\n'\n")):
+        bytes together, before an escape too. The names are quoted under the same POSIX file system as _say() writes
+        them under: on Windows, whose names are decoded with surrogatepass, _named() leaves repr() (CI on c7ff324)."""
+        with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
+            cases = (("gb18030", gate._named("x\udcc3\n"), b"'x\\udcc3\\n'\n"),
+                     ("big5", gate._named("x\udcc3\n"), b"'x\\udcc3\\n'\n"),
+                     ("gb18030", "x\udcc3\\n", b"x\\udcc3\\n\n"),
+                     ("gb18030", gate._named("x\udcc3 y"), b"'x\xc3 y'\n"),
+                     ("shift_jis", gate._named("x\udcc3\n"), b"'x\xc3\\n'\n"),
+                     ("euc_jp", gate._named("x\udcc3\n"), b"'x\xc3\\n'\n"),
+                     ("utf-8", gate._named("caf\udcc3\udca9\n"), b"'caf\xc3\xa9\\n'\n"),
+                     ("ascii", gate._named("caf\udcc3\udca9 \u2014\n"), b"'caf\xc3\xa9 \\u2014\\n'\n"))
+        for encoding, said, written in cases:
             with self.subTest(stream=f"{encoding}:surrogateescape", said=said):
                 raw = io.BytesIO()
                 stream = io.TextIOWrapper(raw, encoding=encoding, errors="surrogateescape", newline="\n")
