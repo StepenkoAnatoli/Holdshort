@@ -1852,7 +1852,8 @@ median; it was `cc-opus-high`, $4.18, through host-policy-3). Work of at most 15
 output-rate bound of $0.06 there (120000 x the output rate / 1e6), plus $1.00 of brief overhead at the lead's rate:
 $1.06 all-in. No reviewer is added, because `pin-tests` names no review: every pin is verified mechanically (red before
 the fix, green with it, the guard-removal proof, lint) and the lead reads the diff. The three profiles of that model
-share the $1.06 bound, so Gate 5 ranks equal bounds by the lower output rate, then the **lower effort**, then the id:
+share the $1.06 bound, so Gate 5 ranks equal bounds (equal exactly, as they are shown, not as their doubles: fourteenth
+break test of #193, H5) by the lower output rate, then the **lower effort**, then the id:
 calibration-1 measured fewer tokens at the lower effort for every model on every task (12 model-task pairs).
 `cc-sonnet-low` (114k) is qualified, but its headroom is below a default pin, so a pin that size fails it at Gate 2.
 

@@ -13494,3 +13494,21 @@ test('fourteenth break test of #193 (H2): a candidate\'s work, review and overhe
     'cc-haiku-high at 2900 tokens: delegate all-in 0.0015 work 0.0015 review 0 overhead 0'
   ]);
 });
+
+// H5: candidates were ranked by their all-in bounds as doubles, so two equal exact bounds, a direct $0.0003 (3000 tokens at
+// $0.1 per million) and a delegate's $0.00027 + $0.00003 (the double 0.00030000000000000003), went to the direct one, the
+// higher output rate, though both showed 0.0003 and Gate 5 ranks equal bounds by the lower rate. They are now compared
+// exactly
+test('fourteenth break test of #193 (H5): candidates with equal exact all-in bounds are ranked by the lower output rate, whatever their doubles', () => {
+  const chosen = (lead, haiku, tokens) => {
+    const d = computeDecision(tieRequest(tokens), tiePolicy(lead, haiku, tokens, 300), []);
+    return `$${lead} and $${haiku} at ${tokens} tokens: ${d.profile} (${d.route}); cc-fable-xhigh ${d.candidates['cc-fable-xhigh']['all-in-bound-usd']}, cc-haiku-high ${d.candidates['cc-haiku-high']['all-in-bound-usd']}`;
+  };
+  assert.deepEqual([chosen(0.1, 0.09, 3000), chosen(0.1, 0.07, 1000), chosen(0.1, 0.11, 3000)], [
+    '$0.1 and $0.09 at 3000 tokens: cc-haiku-high (delegate); cc-fable-xhigh 0.0003, cc-haiku-high 0.0003',
+    // control: an exact tie the delegate's double already won (0.00007 + 0.00003 is 0.00009999999999999999)
+    '$0.1 and $0.07 at 1000 tokens: cc-haiku-high (delegate); cc-fable-xhigh 0.0001, cc-haiku-high 0.0001',
+    // control: no tie
+    '$0.1 and $0.11 at 3000 tokens: cc-fable-xhigh (direct); cc-fable-xhigh 0.0003, cc-haiku-high 0.0004'
+  ]);
+});

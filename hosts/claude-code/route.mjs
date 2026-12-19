@@ -3108,7 +3108,10 @@ function effortRank(effort) {
   const i = EFFORTS.indexOf(effort);
   return i === -1 ? EFFORTS.length : i;
 }
-const byEconomics = (a, b) => a._allIn - b._allIn || a._rate - b._rate || a._effort - b._effort || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+// The bounds are compared exactly, as they are shown: their doubles ranked a direct $0.0003 (3000 tokens at $0.1 per
+// million) above a delegate's equal $0.00027 + $0.00003, whose double sum is 0.00030000000000000003, so the higher output
+// rate won a tie both showed as 0.0003 (fourteenth break test of #193: H5)
+const byEconomics = (a, b) => compareRatio(a._allInExact, b._allInExact) || a._rate - b._rate || a._effort - b._effort || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 // gates.md: the gates apply to every profile under consideration, the reviewer included. The required reviewer is
 // drawn from the request's candidates (never the lead-direct profile) and walked through Gate 1 and Gate 2 for the
