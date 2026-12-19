@@ -12973,7 +12973,7 @@ test('thirteenth break test of #193 (F9): an outcome whose dispatch\'s decision 
 test('thirteenth break test of #193 (F8): the headroom shown and recorded is rounded down at 4 decimals, never more than Gate 4 admits', () => {
   const unit = usagePolicy((u) => { Object.assign(u.windows.five_hour, { 'utilization-per-mtok': 1 }); });
   const read = [];
-  for (const [five, policy] of [[0.79505, USAGE_POLICY_PATH], [0.795, USAGE_POLICY_PATH], [0.85001, USAGE_POLICY_PATH], [0.85005, unit], [0.85, USAGE_POLICY_PATH]]) {
+  for (const [five, policy] of [[0.79505, USAGE_POLICY_PATH], [0.795, USAGE_POLICY_PATH], [0.85001, USAGE_POLICY_PATH], [0.85005, unit], [0.85, USAGE_POLICY_PATH], [0.849999, USAGE_POLICY_PATH]]) {
     const trace = tmp();
     assert.equal(usageCli(trace, rateLimitInfo(NOW, { five }), NOW, policy).code, 0);
     const s = cli(['usage', '--trace', trace, '--now', NOW, '--policy', policy]);
@@ -12991,7 +12991,10 @@ test('thirteenth break test of #193 (F8): the headroom shown and recorded is rou
     // an exact half past the limit, at 1 per Mtok: -0.00005 reads -0.0001, not 0
     'five_hour: utilization 0.85005, headroom -0.0001 Mtok ((0.9 - 0.05 - 0.85005) / 1); recorded -0.0001; cc-opus-high gate 4: usage window five_hour: projected 1.0791 > 0.85 (stop-at 0.9 - lead-reserve 0.05)',
     // control: at the limit exactly, 0
-    'five_hour: utilization 0.85, headroom 0 Mtok ((0.9 - 0.05 - 0.85) / 0.24); recorded 0; cc-opus-high gate 4: usage window five_hour: projected 0.905 > 0.85 (stop-at 0.9 - lead-reserve 0.05)'
+    'five_hour: utilization 0.85, headroom 0 Mtok ((0.9 - 0.05 - 0.85) / 0.24); recorded 0; cc-opus-high gate 4: usage window five_hour: projected 0.905 > 0.85 (stop-at 0.9 - lead-reserve 0.05)',
+    // under the limit by less than 0.0001 Mtok, 0.000001 / 0.24: 0 as well, as the README says (fourteenth break test of
+    // #193: H3)
+    'five_hour: utilization 0.849999, headroom 0 Mtok ((0.9 - 0.05 - 0.849999) / 0.24); recorded 0; cc-opus-high gate 4: usage window five_hour: projected 0.905 > 0.85 (stop-at 0.9 - lead-reserve 0.05)'
   ]);
 });
 
