@@ -3006,17 +3006,23 @@ function bounds(ctx, pr, kind) {
   // on (GPT review of #193, round 48:
   // R48-6): the part is named, and Gate 4 refuses it. A price of 0 is a bound of 0, as written
   const lost = (part, tokens, r, v, whose) => (tokens > 0 && r > 0 && v === 0 ? { part, tokens, rate: r, whose } : null);
-  // the bound exactly, from the counts and the prices as written, which the cash handed on is rounded up from (F11)
+  // the bound exactly, from the counts and the prices as written, which the cash handed on is rounded up from (F11), and
+  // each part exactly, which the part shown is rounded from: a part shown from its double was rounded apart from the
+  // all-in, so a direct candidate's one part, $0.00015 at 3000 tokens and $0.05 per million, showed work 0.0001 beside an
+  // all-in of 0.0002 (fourteenth break test of #193: H2)
   const workExact = tokensAt(ctx.tokens, rate);
-  if (kind === 'direct') return { work, review: 0, overhead: 0, allIn: work, rate, underflow: lost('work', ctx.tokens, rate, work, pr.model), allInExact: workExact };
+  const none = [0n, 1n];
+  if (kind === 'direct') return { work, review: 0, overhead: 0, allIn: work, rate, underflow: lost('work', ctx.tokens, rate, work, pr.model), allInExact: workExact, workExact, reviewExact: none, overheadExact: none };
   const review = ctx.reviewer ? ctx.reviewer.bound : 0;
   const overheadTokens = ctx.policy.economics['delegate-overhead-tokens'];
   const overhead = (overheadTokens * ctx.leadRate) / 1e6;
   const underflow = lost('work', ctx.tokens, rate, work, pr.model)
     ?? (ctx.reviewer ? lost('review', ctx.reviewer.tokens, ctx.reviewer.rate, review, `the reviewer ${ctx.reviewer.id}`) : null)
     ?? lost('overhead', overheadTokens, ctx.leadRate, overhead, `the lead ${ctx.policy.economics['lead-direct-profile']}`);
-  const allInExact = addRatio(addRatio(workExact, ctx.reviewer ? tokensAt(ctx.reviewer.tokens, ctx.reviewer.rate) : [0n, 1n]), tokensAt(overheadTokens, ctx.leadRate));
-  return { work, review, overhead, allIn: work + review + overhead, rate, underflow, allInExact };
+  const reviewExact = ctx.reviewer ? tokensAt(ctx.reviewer.tokens, ctx.reviewer.rate) : none;
+  const overheadExact = tokensAt(overheadTokens, ctx.leadRate);
+  const allInExact = addRatio(addRatio(workExact, reviewExact), overheadExact);
+  return { work, review, overhead, allIn: work + review + overhead, rate, underflow, allInExact, workExact, reviewExact, overheadExact };
 }
 
 function isRepair(ctx, pr) {
@@ -3088,8 +3094,8 @@ function evaluate(ctx, id, kind) {
   if (fail) return { id, kind, eligible: false, 'first-failing-gate': fail.gate, reason: fail.reason, walkthrough };
   const b = out.bounds;
   return {
-    id, kind, eligible: true, 'all-in-bound-usd': ratioRounded(b.allInExact, 4), 'work-bound-usd': round4(b.work),
-    'review-bound-usd': round4(b.review), 'overhead-bound-usd': round4(b.overhead), walkthrough, _allIn: b.allIn, _allInExact: b.allInExact, _rate: b.rate,
+    id, kind, eligible: true, 'all-in-bound-usd': ratioRounded(b.allInExact, 4), 'work-bound-usd': ratioRounded(b.workExact, 4),
+    'review-bound-usd': ratioRounded(b.reviewExact, 4), 'overhead-bound-usd': ratioRounded(b.overheadExact, 4), walkthrough, _allIn: b.allIn, _allInExact: b.allInExact, _rate: b.rate,
     _effort: effortRank(pr.effort), _usage: out.usage ?? null
   };
 }

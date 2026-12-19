@@ -13457,3 +13457,40 @@ test('fourteenth break test of #193 (H7): computeDecision reads each ledger reco
     assert.ok(large < small * 1.5, `${filed ? 'with' : 'without'} decision files: ${small.toFixed(1)} reads per record at 300 records, ${large.toFixed(1)} at 1200`);
   }
 });
+
+// a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
+// tokens at the given output rates per million, with `overhead` tokens of brief overhead (H2, H5)
+const tiePolicy = (lead, haiku, tokens, overhead) => {
+  const p = structuredClone(COMMITTED_POLICY);
+  delete p['usage-windows'];
+  delete p.evidence;
+  p['verification-contracts'] = { unit: { kind: 'command', 'any-of': [{ argv: ['npm', 'test'], expect: 'exit 0', 'extra-args': 'none' }] } };
+  p.categories = { ...p.categories, tie: { verification: ['unit'], 'required-tools': [], 'median-tokens': tokens, risk: 'low' } };
+  p.prices['claude-fable-5-2'].output_rate_per_mtok = lead;
+  p.prices['claude-haiku-5-5'].output_rate_per_mtok = haiku;
+  p.economics['delegate-overhead-tokens'] = overhead;
+  for (const pr of p.profiles) if (pr.id === 'cc-fable-xhigh' || pr.id === 'cc-haiku-high') pr['qualified-for'] = [...pr['qualified-for'], 'tie@T3'];
+  return p;
+};
+const tieRequest = (tokens) => ({ ...req({ taskId: 'tie-1', category: 'fix', candidates: ['cc-fable-xhigh', 'cc-haiku-high'], estimatedTokens: tokens, now: '2026-12-17T19:00:00Z', deadline: '2026-12-18T01:00:00Z' }), category: 'tie', acceptanceChecks: [{ command: 'npm test', expect: 'exit 0' }] });
+const tieBounds = (c) => `${c.kind} all-in ${c['all-in-bound-usd']} work ${c['work-bound-usd']} review ${c['review-bound-usd']} overhead ${c['overhead-bound-usd']}`;
+
+// H2: a candidate's parts were rounded from their doubles and its all-in bound from the exact value, so a direct
+// candidate's one part, $0.00015 at 3000 tokens and $0.05 per million (the double 1.4999999999999999e-4), showed work 0.0001
+// beside an all-in of 0.0002, and a delegate's work at a half-step showed less than the half-up rule gives. Each part is now
+// rounded from its exact value, a half up, as the all-in is
+test('fourteenth break test of #193 (H2): a candidate\'s work, review and overhead bounds are rounded from their exact values, as its all-in bound is', () => {
+  const shown = (lead, haiku, tokens, id) => `${id} at ${tokens} tokens: ${tieBounds(computeDecision(tieRequest(tokens), tiePolicy(lead, haiku, tokens, 300), []).candidates[id])}`;
+  assert.deepEqual([
+    shown(0.05, 0.09, 3000, 'cc-fable-xhigh'),
+    shown(0.05, 0.09, 4000, 'cc-fable-xhigh'),
+    shown(0.05, 0.09, 1000, 'cc-fable-xhigh'),
+    // a delegate: $0.00145 of work (the double 0.0014499999999999999) and $0.000015 of overhead
+    shown(0.05, 0.5, 2900, 'cc-haiku-high')
+  ], [
+    'cc-fable-xhigh at 3000 tokens: direct all-in 0.0002 work 0.0002 review 0 overhead 0',
+    'cc-fable-xhigh at 4000 tokens: direct all-in 0.0002 work 0.0002 review 0 overhead 0',
+    'cc-fable-xhigh at 1000 tokens: direct all-in 0.0001 work 0.0001 review 0 overhead 0',
+    'cc-haiku-high at 2900 tokens: delegate all-in 0.0015 work 0.0015 review 0 overhead 0'
+  ]);
+});
