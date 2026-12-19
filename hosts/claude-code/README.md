@@ -85,8 +85,10 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    decision of the task (or, written before that field, it follows one), and a Brief it carries is that decision's;
    otherwise the Outcome is refused, exit 3, naming what is wrong, so `outcome` stores no Outcome a reference cannot cite
    (round 49: R49-5). An Outcome's own `ts`, which §10.3 does not define and this host never writes, must likewise be a
-   time the adapter reads on the day `outcome` writes its record (`--now`): a reference dates the Outcome by it, and
-   `rate` offers the day of its record; any other `ts` is refused, exit 2 (thirteenth break test of #193: H4).
+   time the adapter reads on the day, in UTC, that `outcome` writes its record (`--now`, read in UTC: a `--now` of
+   `2026-12-17T23:30:00-05:00` is on 2026-12-18): a reference dates the Outcome by it, and `rate` offers the day of its
+   record; any other `ts` is refused, exit 2 (thirteenth break test of #193: H4; fourteenth break test of #193: H9, the
+   day in UTC, as the refusal now says).
    `actual-spend` is `null` in this host, and `owner-profile`
    is a policy profile id or a whole identity tuple (six fields, none holding a comma or a parenthesis or starting or
    ending with white space) whose id is a policy profile's: anything else, a truncated tuple or `( cc-opus-high, ...)`

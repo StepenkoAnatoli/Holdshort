@@ -3587,7 +3587,10 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   // its record's, so the reference rate offered for it was refused (thirteenth break test of #193: H4)
   const day = isoOf(isoMs(now)).slice(0, 10);
   if (o.ts != null && (isoMs(o.ts) === null || isoOf(isoMs(o.ts)).slice(0, 10) !== day)) {
-    throw invalid(`the Outcome's ts ${redactText(JSON.stringify(o.ts))} is not a time on ${day}, the day its outcome record is written (--now), as ${ISO_TIME}: a typed reference dates an Outcome by its own ts, and rate offers the day of its record`);
+    // the day in UTC, as the record's ts is written and rate dates a reference by it: --now 2026-12-17T23:30:00-05:00 is on
+    // 2026-12-18, which the message named as "the day its outcome record is written" with no word of UTC (fourteenth break
+    // test of #193: H9)
+    throw invalid(`the Outcome's ts ${redactText(JSON.stringify(o.ts))} is not a time on ${day} in UTC, the day its outcome record is written (--now, read in UTC), as ${ISO_TIME}: a typed reference dates an Outcome by its own ts, and rate offers the day of its record`);
   }
   const policy = loadPolicy(policyPath);
   // read as the request check reads a previous result's owner (R44-2), so an Outcome stored here can be one; it must also

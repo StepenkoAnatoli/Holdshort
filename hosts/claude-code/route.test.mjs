@@ -12753,7 +12753,7 @@ test('thirteenth break test of #193 (H4): outcome refuses an Outcome whose own t
     const line = 'outcome: h4 fix@T2 accepted 2026-10-18 (trace/outcomes/h4-3.json)';
     try { read.push(`ts ${JSON.stringify(ts)}: stored; cited on 2026-10-18: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`ts ${JSON.stringify(ts)}: stored; cited: exit ${e.code} ${e.message}`); }
   }
-  const NOT_ON = `is not a time on 2026-10-18, the day its outcome record is written (--now), as ${'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond'}: a typed reference dates an Outcome by its own ts, and rate offers the day of its record`;
+  const NOT_ON = `is not a time on 2026-10-18 in UTC, the day its outcome record is written (--now, read in UTC), as ${'ISO-8601, a time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z in UTC, with no nonzero digit past the millisecond'}: a typed reference dates an Outcome by its own ts, and rate offers the day of its record`;
   assert.deepEqual(read, [
     `ts "yesterday": exit 2 the Outcome's ts "yesterday" ${NOT_ON}; stored false`,
     `ts "2026-10-17T12:00:00Z": exit 2 the Outcome's ts "2026-10-17T12:00:00Z" ${NOT_ON}; stored false`,
@@ -13559,5 +13559,22 @@ test('fourteenth break test of #193 (H4): usage readings that share an object ar
     '1 indices holding one reading: its shared object\'s keys listed 2 times',
     '2 indices holding one reading: its shared object\'s keys listed 2 times',
     '10 indices holding one reading: its shared object\'s keys listed 2 times'
+  ]);
+});
+
+// H9: an Outcome's ts is checked against the day of --now in UTC, as its record's ts is written and rate dates a reference,
+// but the refusal named that day as "the day its outcome record is written (--now)": ts 2026-12-17T10:00:00-05:00 under
+// --now 2026-12-17T23:30:00-05:00 was "not a time on 2026-12-18", a day neither value names. It now says UTC
+test('fourteenth break test of #193 (H9): an Outcome ts on another day than --now in UTC is refused naming the day in UTC', () => {
+  const said = (ts, now) => {
+    try { recordOutcome(outcome({ 'task-id': 'h9', ts }), { traceDir: join(tmp(), 'trace'), policyPath: POLICY_PATH, now }); return 'recorded'; } catch (e) { return `exit ${e.code} ${e.message.split(', as ')[0]}`; }
+  };
+  assert.deepEqual([
+    said('2026-12-17T10:00:00-05:00', '2026-12-17T23:30:00-05:00'),
+    // control: both on 2026-12-17 in UTC, so the day check passes and the task's ledger is read
+    said('2026-12-17T10:00:00-05:00', '2026-12-17T18:30:00-05:00')
+  ], [
+    'exit 2 the Outcome\'s ts "2026-12-17T10:00:00-05:00" is not a time on 2026-12-18 in UTC, the day its outcome record is written (--now, read in UTC)',
+    'exit 3 unknown task h9: no ledger records'
   ]);
 });
