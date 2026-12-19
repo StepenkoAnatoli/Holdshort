@@ -679,15 +679,17 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // the tier of the decision the outcome's dispatch was made under, from that decision's own file, whose Brief is the
   // ledger decision's (R48-2). A dispatch written before decision-seq was made under the task's decision before it, read
   // from its file as well when it has one; a hand-walked decision has none (its file names no ledger seq), and that file
-  // stands for it only when it is the task's one decision and no file of the task names a ledger seq, so that the file is
-  // that decision's. The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was
+  // stands for it only when it is the task's one decision with no file at its ledger seq, so that the file is that
+  // decision's (H1). The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was
   // cited at a later decision's T3 (GPT review of #193, round 49: R49-3)
   // learn reads the same file (decisionFileOf), so an outcome is counted only where it can be cited (F9)
   const decFile = decisionFileOf(store.records, m, disp);
   if (!decFile && bySeq) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
   if (!decFile) {
-    const n = store.records.filter((r) => r.kind === 'decision' && r['task-id'] === ref.task).length;
-    return `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}; the task's other decision files do not tell its tier (${ref.task} has ${n} decision${n === 1 ? '' : 's'} in ${ledgerPath(dir)}, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`;
+    const made = `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}`;
+    if (!m.hand) return `${made}, and ${ref.task} has no hand-walked file (one that names no ledger seq) to stand for it: the task's other decision files do not tell its tier`;
+    const n = unfiledDecisions(store.records, ref.task, (seq) => Object.hasOwn(m.declared, seq));
+    return `${made}; the task's hand-walked file stands for a decision only when it is the task's one decision with no file at its ledger seq, and ${ref.task} has ${n} in ${ledgerPath(dir)}`;
   }
   if (decFile.filed && decFile.brief !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
   // the category of that decision, as its tier: the task's latest category was checked, so a fix's outcome was cited as a
@@ -2606,20 +2608,25 @@ const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf
 
 // the decision file that tells the category and tier of the decision a dispatch was made under, from its task's
 // categoryMap entry, or null when none does: the file at that decision's ledger seq; for a dispatch written before
-// decision-seq whose decision has none (a hand-walked decision, whose file names no ledger seq), the task's file when that
-// decision is the task's one decision in the ledger and no file of the task names a ledger seq, so that the file is that
-// decision's (R49-3). The reference check and learn read it alike: learn fell back to the task's latest decision file
-// wherever the decision had no file at its seq, so an outcome whose citation is refused as untold was counted at a later
-// decision's tier (thirteenth break test of #193: F9)
+// decision-seq whose decision has none (a hand-walked decision, whose file names no ledger seq), the task's hand-walked
+// file when that decision is the task's one decision with no file at its ledger seq, so that the file is that decision's
+// (R49-3). The task's one decision in the ledger was required, so one decide of a task whose hand-walked outcome a
+// policy cites, sr-host-review, made that reference unresolvable and every later command exit 2: a decision recorded
+// after the dispatch changed which file was read, though its own file tells its own tier (fourteenth break test of #193:
+// H1). The reference check and learn read it alike: learn fell back to the task's latest decision file wherever the
+// decision had no file at its seq, so an outcome whose citation is refused as untold was counted at a later decision's
+// tier (thirteenth break test of #193: F9)
 function decisionFileOf(records, entry, disp) {
   const dec = decisionOf(records, disp);
   if (!entry || typeof entry !== 'object' || !dec) return null;
-  if (entry.declared && Object.hasOwn(entry.declared, dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
-  if (Object.hasOwn(disp, 'decision-seq')) return null;
-  const n = records.filter((r) => r.kind === 'decision' && r['task-id'] === disp['task-id']).length;
-  if (n !== 1 || entry.latestSeq !== 0) return null;
-  return { dec, filed: false, category: entry.category, tier: entry.tier, declared: entry.latestDeclared, brief: null };
+  const filed = (seq) => entry.declared && Object.hasOwn(entry.declared, seq);
+  if (filed(dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
+  if (Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
+  if (unfiledDecisions(records, disp['task-id'], filed) !== 1) return null;
+  return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: null };
 }
+// how many decisions of a task have no file at their ledger seq: a hand-walked file can stand for one of them only
+const unfiledDecisions = (records, task, filed) => records.filter((r) => r.kind === 'decision' && r['task-id'] === task && !filed(r.seq)).length;
 
 function taskState(records, taskId, policy) {
   const recs = records.filter((r) => r['task-id'] === taskId);
@@ -2681,7 +2688,7 @@ function categoryMap(traceDir) {
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
-    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1 });
+    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null });
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
@@ -2704,6 +2711,9 @@ function categoryMap(traceDir) {
       // the tier as the decision declares it, null for none (E1: a reference's tier is checked against a declared one only)
       entry.latestDeclared = t ?? null;
     }
+    // a hand-walked file, kept apart from the task's latest: it tells its own decision when the task is decided again, a
+    // decision whose file names its ledger seq (fourteenth break test of #193: H1)
+    if (seq === 0) entry.hand ??= { category: j.request.category, tier, declared: t ?? null };
     if (isInt(j['ledger-seq'], 1)) {
       entry.tiers[j['ledger-seq']] = tier;
       entry.declared[j['ledger-seq']] = t ?? null;

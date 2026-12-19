@@ -12596,7 +12596,7 @@ test('GPT review of #193, round 49 (R49-3): a dispatch written before decision-s
     'both decisions filed: rate counts fix@T2 accepted 1',
     'both decisions filed, cited at T2: loads host-policy-5',
     'both decisions filed, cited at T3: exit 2 invalid policy: r493 was decided at T2, not T3',
-    `the first decision's file gone, cited at T3: exit 2 invalid policy: trace/outcomes/r493-3.json's dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in ${DECISIONS}; the task's other decision files do not tell its tier (r493 has 2 decisions in <store>/trace/ledger.jsonl, and a file stands for a dispatch's decision only when it is the task's one decision, hand-walked)`,
+    `the first decision's file gone, cited at T3: exit 2 invalid policy: trace/outcomes/r493-3.json's dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in ${DECISIONS}, and r493 has no hand-walked file (one that names no ledger seq) to stand for it: the task's other decision files do not tell its tier`,
     'one hand-walked decision, cited at T2: loads host-policy-5'
   ]);
 });
@@ -12926,8 +12926,9 @@ test('thirteenth break test of #193 (F9): an outcome whose dispatch\'s decision 
   };
   // control: both decisions filed
   counts(build(true), 'without decision-seq, both decisions filed');
-  // the first decision hand-walked (its file names no ledger seq), or its file gone: the task's other file, the T3
-  // decision's, does not tell it
+  // the first decision hand-walked (its file names no ledger seq): that file tells it, the task's one decision with no
+  // file at its ledger seq (fourteenth break test of #193: H1); its file gone: the task's other file, the T3 decision's,
+  // does not tell it
   const hand = build(true);
   const file = join(hand, 'decisions', 'f9-1.json');
   const { 'ledger-seq': _, ...walked } = JSON.parse(readFileSync(file, 'utf8'));
@@ -12957,7 +12958,7 @@ test('thirteenth break test of #193 (F9): an outcome whose dispatch\'s decision 
   counts(once, 'without decision-seq, the task\'s one decision hand-walked');
   assert.deepEqual(read, [
     'without decision-seq, both decisions filed: rate counts fix@T2 accepted 1',
-    'without decision-seq, the first decision hand-walked: rate counts unknown accepted 1',
+    'without decision-seq, the first decision hand-walked: rate counts fix@T2 accepted 1',
     'without decision-seq, the first decision\'s file gone: rate counts unknown accepted 1',
     'with decision-seq, its decision\'s file gone: rate counts unknown accepted 1',
     'an outcome naming no dispatch: rate counts unknown accepted 1',
@@ -13382,4 +13383,41 @@ test('GPT review of #193, round 53 (R53-F2): each input is checked for a hole be
   // a list with entries before its first hole is walked up to it: its depth is still read there
   assert.equal(route.nestsDeeper([deep(64), , 'x'], route.MAX_JSON_DEPTH), true);
   assert.equal(route.nestsDeeper([deep(63), , 'x'], route.MAX_JSON_DEPTH), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// fourteenth break test of #193 (contract probes of 18f138b, hypotheses from a fresh reviewer)
+
+// H1: a hand-walked decision's file stood for its dispatch only while the task had that one decision in the ledger, so
+// one decide of a task whose hand-walked outcome the policy cites (sr-host-review, by cc-opus-high's evidence) made that
+// reference unresolvable: every later command, on any task, exited 2. The hand-walked file now stands for the task's one
+// decision with no file at its ledger seq; a decision decided after it has its own file, which tells its own tier
+test('fourteenth break test of #193 (H1): a task whose hand-walked outcome the policy cites, decided again, leaves the policy loadable and that outcome counted where it was', () => {
+  const store = tmp();
+  const trace = join(store, 'trace');
+  cpSync(join(HERE, 'trace'), trace, { recursive: true });
+  const pol = join(store, 'host-policy.json');
+  cpSync(COMMITTED_POLICY_PATH, pol);
+  const opts = { traceDir: trace, policyPath: pol };
+  const read = [];
+  const look = (label) => {
+    try {
+      const s = rate({ ...opts, now: '2026-12-17T19:00:00Z' }).stats.stats['cc-opus-high'];
+      read.push(`${label}: loads; rate counts ${Object.entries(s).filter(([k]) => k.startsWith('review')).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}; status ${status('sr-host-review', opts).taskId ?? 'read'}`);
+    } catch (e) { read.push(`${label}: exit ${e.code} ${e.message.replaceAll(store, '<store>').replace(/^.*cannot be resolved: /, '')}`); }
+  };
+  look('as committed');
+  const d = decide(reqFor(COMMITTED_POLICY, 'review', { taskId: 'sr-host-review', unit: 'a second review', now: '2026-12-17T19:00:00Z', deadline: '2026-12-18T01:00:00Z' }), opts);
+  read.push(`decided again: ${d.decision.route}, decision seq ${JSON.parse(readFileSync(d.decisionPath, 'utf8'))['ledger-seq']}`);
+  look('decided again');
+  // control: with the new decision's file gone, the task has two decisions with no file at their seq, and the hand-walked
+  // file cannot tell which it is: refused, as before (R49-3)
+  rmSync(d.decisionPath);
+  look('the new decision\'s file gone');
+  assert.deepEqual(read, [
+    'as committed: loads; rate counts review@T1 accepted 3; status read',
+    'decided again: blocked, decision seq 4',
+    'decided again: loads; rate counts review@T1 accepted 3; status read',
+    'the new decision\'s file gone: exit 2 trace/outcomes/sr-host-review-3.json\'s dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in <store>/trace/decisions; the task\'s hand-walked file stands for a decision only when it is the task\'s one decision with no file at its ledger seq, and sr-host-review has 2 in <store>/trace/ledger.jsonl'
+  ]);
 });
