@@ -25,7 +25,8 @@ commits, so the stacking, diff and merge answers are git's own:
   * a path with spaces and non-ASCII letters arrives intact, a carriage return or
     non-UTF-8 bytes in a name keep its identity, and the text report escapes them;
   * a failed git rev-list is a usage error, never a depth of 0;
-  * on an ASCII console a non-ASCII name is escaped and the exit code still holds;
+  * on an ASCII console a non-ASCII name is escaped and the exit code still holds,
+    and a non-ASCII branch found by --glob is passed back to git intact;
   * when git cannot simulate a merge the pair is UNKNOWN, never clean, and
     --fail-on-conflict exits 2;
   * files changed by three or more branches are listed as hot spots;
@@ -384,6 +385,31 @@ class PrOverlapTests(unittest.TestCase):
         as_json = tool("a", "c", "--json")
         self.assertEqual(as_json.returncode, po.EXIT_OK, as_json.stderr)
         self.assertEqual(json.loads(as_json.stdout)["pairs"][0]["conflicted"], [name])
+
+    def test_a_non_ascii_branch_found_by_glob_works_on_an_ascii_locale(self):
+        r = self.repo
+        r.branch("caf\u00e9"); r.edit_line("shared.txt", 5, "from cafe"); r.commit("cafe")
+        r.branch("b", "main"); r.edit_line("shared.txt", 5, "from b"); r.commit("b"); r.done()
+        env = dict(os.environ, PYTHONIOENCODING="ascii:strict", PYTHONUTF8="0", LC_ALL="C")
+
+        def tool(*argv: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
+                                   str(r.root), "--base", "main", "--glob", "refs/heads/*",
+                                   *argv], capture_output=True, env=env)
+
+        as_json = tool("--json", "--fail-on-conflict")
+        # A traceback also exits 1, so the empty stderr is what proves it ran through.
+        self.assertEqual(as_json.stderr, b"")
+        self.assertEqual(as_json.returncode, po.EXIT_CONFLICT)
+        report = json.loads(as_json.stdout)
+        # Reported as git stores it, though argv under this locale held it as escapes.
+        self.assertEqual(sorted(b["name"] for b in report["branches"]), ["b", "caf\u00e9", "main"])
+        self.assertEqual([(p["a"], p["b"], p["merge"]) for p in report["pairs"]],
+                         [("b", "caf\u00e9", po.CONFLICT)])
+        text = tool("--fail-on-conflict")
+        self.assertEqual(text.returncode, po.EXIT_CONFLICT, text.stderr)
+        self.assertIn(b"b + caf\\xe9: 1 shared file - CONFLICT in shared.txt", text.stdout)
+        self.assertEqual(text.stderr, b"")
 
     def test_a_failed_commit_count_is_a_usage_error_not_zero(self):
         r = self.repo

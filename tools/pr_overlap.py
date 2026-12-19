@@ -31,7 +31,8 @@ called clean only when git says so; when git cannot answer, it is unknown. Files
 that three or more branches each change are listed as hot spots, where merge order
 matters most.
 
-Paths are read as bytes and decoded as UTF-8, with bytes that are not UTF-8 kept
+Ref names are passed back to git exactly as the locale gave them, and reported as
+git stores them. Paths are read as bytes and decoded as UTF-8, with bytes that are not UTF-8 kept
 as escapes, so a name with a carriage return or such bytes keeps its identity
 whatever the locale. The text report shows such characters escaped, and output is
 escaped further where the console cannot show a character.
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -128,10 +130,18 @@ def resolve(repo: Path, ref: str) -> str:
 
 
 def expand_glob(repo: Path, pattern: str) -> list[str]:
-    proc = _git(repo, "for-each-ref", "--format=%(refname:short)", pattern)
+    """Ref names in the form a command-line argument takes (filesystem encoding with
+    surrogate escapes), so each one can be passed back to git under any locale."""
+    proc = _git(repo, "for-each-ref", "--format=%(refname:short)", pattern, binary=True)
     if proc.returncode != 0:
         raise UsageError(f"cannot list refs matching {pattern!r}: {proc.stderr.strip()}")
-    return [line for line in proc.stdout.splitlines() if line]
+    return [os.fsdecode(line) for line in proc.stdout.split(b"\n") if line]
+
+
+def ref_label(ref: str) -> str:
+    """A ref as argv holds it, turned into the name git stores (UTF-8), for the report.
+    Under an ASCII locale argv holds a UTF-8 name as escapes; this gives it back."""
+    return os.fsencode(ref).decode("utf-8", "surrogateescape")
 
 
 def is_ancestor(repo: Path, older: str, newer: str) -> bool:
@@ -194,7 +204,8 @@ def analyse(repo: Path, base_ref: str, refs: list[str], merge=simulate_merge) ->
     names = list(dict.fromkeys(refs))  # keep order, drop repeats
     if len(names) < 2:
         raise UsageError("give at least two branches to compare")
-    branches = [Branch(name=n, sha=resolve(repo, n)) for n in names]
+    # The report names each branch as git stores it; git itself gets the argv form.
+    branches = [Branch(name=ref_label(n), sha=resolve(repo, n)) for n in names]
 
     first_at = {}
     for b in branches:
@@ -274,7 +285,7 @@ def analyse(repo: Path, base_ref: str, refs: list[str], merge=simulate_merge) ->
     order = {b.name: i for i, b in enumerate(branches)}
 
     return {
-        "base": {"ref": base_ref, "sha": base},
+        "base": {"ref": ref_label(base_ref), "sha": base},
         "branches": [{"name": b.name, "sha": b.sha, "stacked_on": b.stacked_on,
                       "same_as": b.same_as, "files": b.files,
                       "base_merge": None if b.same_as else b.base_merge,
