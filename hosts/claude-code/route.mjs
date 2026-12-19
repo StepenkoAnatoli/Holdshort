@@ -687,7 +687,11 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // stands for it only when it is the task's one decision with no file at its ledger seq, so that the file is that
   // decision's (H1). The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was
   // cited at a later decision's T3 (GPT review of #193, round 49: R49-3)
-  // learn reads the same file (decisionFileOf), so an outcome is counted only where it can be cited (F9)
+  // learn reads the same file (decisionFileOf), so an outcome is counted at the decision a reference to it names, and as
+  // unknown where no file tells that decision (F9). The checks around it are the reference's alone: an outcome whose
+  // decision file names another Brief than its ledger decision, whose dispatch's link to its decision is wrong, or whose
+  // seqs are out of order, none of which a trace route.mjs wrote holds, is counted by learn and refused here (fourteenth
+  // break test of #193: H10; this said an outcome is counted only where it can be cited)
   const decFile = decisionFileOf(store.records, m, disp);
   if (!decFile && bySeq) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
   if (!decFile) {
