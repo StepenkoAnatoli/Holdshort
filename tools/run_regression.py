@@ -385,7 +385,9 @@ def _named(value: str) -> str:
     ASCII locale the refusals and the failure summary named the user's checkout (the one LOCAL_STATE_OPTION names,
     which the hook passes) as `caf\\udcc3\\udca9`, where the `== name ==` lines wrote its bytes (break test of
     4171b61, H2). Only where the file system's names are decoded with surrogateescape (POSIX) is such a surrogate a
-    byte; elsewhere repr() stands."""
+    byte; elsewhere repr() stands. Only those surrogates are left: a character the locale decoded stays as repr()
+    shows it, so a name's character repr() escapes (a no-break space, a control, a bidi mark) is shown escaped, where
+    the `== name ==` lines write its bytes (break test of 0e2efff, H2)."""
     shown = repr(value)
     if sys.getfilesystemencodeerrors() != "surrogateescape":
         return shown

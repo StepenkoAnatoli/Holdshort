@@ -725,13 +725,16 @@ class LocalState(unittest.TestCase):
         """Break test of 4171b61, H2: _named() is repr() with each byte Python decoded as a surrogate left as it is,
         where the file system's names are decoded with surrogateescape, for _say() to write back. Controls: a
         backslash of the name followed by `udcc3` stays doubled, a surrogate below U+DC80 (no byte) stays escaped,
-        and where the file system's names are decoded otherwise (Windows: surrogatepass) repr() stands."""
+        and where the file system's names are decoded otherwise (Windows: surrogatepass) repr() stands. Break test of
+        0e2efff, H2: a character the locale decoded stays as repr() shows it, a no-break space and a bidi mark
+        escaped, as the docstring and the CHANGELOG now say."""
         for value, named in (("plain 'quote'", "\"plain 'quote'\""),
                              ("caf\udcc3\udca9", "'caf\udcc3\udca9'"),
                              ("a\\udcc3 \udcc3", "'a\\\\udcc3 \udcc3'"),
                              ("a\\\udcc3", "'a\\\\\udcc3'"),
                              ("below \udc41", "'below \\udc41'"),
-                             ("line\nend\udcff", "'line\\nend\udcff'")):
+                             ("line\nend\udcff", "'line\\nend\udcff'"),
+                             ("a\u00a0b \u202ec\udcc3", "'a\\xa0b \\u202ec\udcc3'")):
             with self.subTest(value=value):
                 with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
                     self.assertEqual(gate._named(value), named)
