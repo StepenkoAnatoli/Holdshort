@@ -630,6 +630,16 @@ def _ledger_entry(raw: bytes, path: Path) -> list[str]:
         raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
 
 
+def _torn_line_problem(path: Path) -> str:
+    """The refusal for a pair file whose last line has no newline: an interrupted write left it, and nothing is ever
+    appended after it, so the pair is started afresh. It gives the steps the mode refusal gives (the break test of
+    60e2917 on #187, R4: it said only "an interrupted write?")."""
+    return (f"ledger {path.name} ends without a newline (an interrupted write?), so its pair is never appended to "
+            "again. Start a fresh ledger pair: stop every dispatcher using this one, move both files aside together "
+            "and keep them as the record of its dispatches (in real mode, spend stays in the spend ledger), and "
+            "follow \"Real mode's ledger pairs\" in hosts/grok/README.md first; nothing appended; refusing")
+
+
 def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | None = None, exact: bool = False) -> int:
     """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
     (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
@@ -680,7 +690,7 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | Non
             if len(pending) > LEDGER_LINE_MAX:  # a line still growing past the bound: stop reading
                 raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
         if terminated and pending:
-            raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+            raise OSError(_torn_line_problem(path))
         if pending:  # the end of the file is not a line of its own
             entry(pending)
     finally:
@@ -709,7 +719,7 @@ def _append_line(path: Path, line: str, fd: int) -> None:
     if st.st_size + len(data) > LEDGER_MAX_BYTES:
         raise OSError(f"ledger {path.name} is full ({st.st_size} bytes; the bound is {LEDGER_MAX_BYTES}); refusing")
     if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
-        raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+        raise OSError(_torn_line_problem(path))
     view = memoryview(data)
     while view:  # O_APPEND: each write goes to the end of the locked file
         view = view[os.write(fd, view):]

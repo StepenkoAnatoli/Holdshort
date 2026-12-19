@@ -6476,7 +6476,8 @@ class Coord31_EvidenceBoundOf8a8320f(Base):
 
 class BT29_BreakTestOf60e2917(Base):
     """The break test of 60e2917 on #187: a mode refusal said "nothing reserved" beside a reservation (F1); a real dispatch on a mock
-    pair reached the network for live prices before it refused (R2)."""
+    pair reached the network for live prices before it refused (R2); the torn-line refusal did not say how to start
+    afresh (R4)."""
 
     fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
 
@@ -6538,6 +6539,25 @@ class BT29_BreakTestOf60e2917(Base):
                 with self.assertRaises(OSError) as cm:
                     D._reserve(M, "b" * 64, "task-b")
                 self.assertIn("the pair holds no reservation", str(cm.exception))
+
+    def test_r4_a_torn_line_refusal_gives_the_fresh_pair_steps(self):
+        # the interrupted write left "format r": every dispatch on the pair is refused, and the refusal says how to
+        # start afresh, as the mode refusal does
+        self.fresh()
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        g = "4" * 32
+        for f, b in ((self.used, f"generation {g}\nformat r"), (self.used.with_name(self.used.name + ".auth"),
+                                                                f"generation {g}\n")):
+            f.write_text(b)
+            f.chmod(0o600)
+        bp, pp, dp, dec = self.decided()
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec)
+        self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+        self.assertIn("ends without a newline (an interrupted write?)", self.out)
+        self.assertIn("stop every dispatcher using this one, move both files aside together", self.out)
+        self.assertIn("keep them as the record of its dispatches", self.out)
+        self.assertIn("hosts/grok/README.md", self.out)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
