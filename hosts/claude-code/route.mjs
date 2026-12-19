@@ -684,9 +684,9 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // the tier of the decision the outcome's dispatch was made under, from that decision's own file, whose Brief is the
   // ledger decision's (R48-2). A dispatch written before decision-seq was made under the task's decision before it, read
   // from its file as well when it has one; a hand-walked decision has none (its file names no ledger seq), and that file
-  // stands for it only when it is the task's one decision with no file at its ledger seq, so that the file is that
-  // decision's (H1). The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was
-  // cited at a later decision's T3 (GPT review of #193, round 49: R49-3)
+  // stands for it only when it is the task's first decision and its one decision with no file at its ledger seq (H1,
+  // R55-F1). The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was cited at
+  // a later decision's T3 (GPT review of #193, round 49: R49-3)
   // learn reads the same file (decisionFileOf), so an outcome is counted at the decision a reference to it names, and as
   // unknown where no file tells that decision (F9). The checks around it are the reference's alone: an outcome whose
   // decision file names another Brief than its ledger decision, whose dispatch's link to its decision is wrong, or whose
@@ -697,8 +697,10 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   if (!decFile) {
     const made = `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}`;
     if (!m.hand) return `${made}, and ${ref.task} has no hand-walked file (one that names no ledger seq) to stand for it: the task's other decision files do not tell its tier`;
+    const firstSeq = firstDecision(store.records, ref.task).seq;
+    if (firstSeq !== dec.seq) return `${made}; the task's hand-walked file stands only for its first decision, seq ${firstSeq}, and decision seq ${dec.seq} is a later one`;
     const n = unfiledDecisions(store.records, ref.task, (seq) => Object.hasOwn(m.declared, seq));
-    return `${made}; the task's hand-walked file stands for a decision only when it is the task's one decision with no file at its ledger seq, and ${ref.task} has ${n} in ${ledgerPath(dir)}`;
+    return `${made}; the task's hand-walked file stands for its first decision only when that is the task's one decision with no file at its ledger seq, and ${ref.task} has ${n} in ${ledgerPath(dir)}`;
   }
   if (decFile.filed && decFile.brief !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
   // the category of that decision, as its tier: the task's latest category was checked, so a fix's outcome was cited as a
@@ -2635,13 +2637,17 @@ const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf
 // the decision file that tells the category and tier of the decision a dispatch was made under, from its task's
 // categoryMap entry, or null when none does: the file at that decision's ledger seq; for a dispatch written before
 // decision-seq whose decision has none (a hand-walked decision, whose file names no ledger seq), the task's hand-walked
-// file when that decision is the task's one decision with no file at its ledger seq, so that the file is that decision's
-// (R49-3). The task's one decision in the ledger was required, so one decide of a task whose hand-walked outcome a
-// policy cites, sr-host-review, made that reference unresolvable and every later command exit 2: a decision recorded
-// after the dispatch changed which file was read, though its own file tells its own tier (fourteenth break test of #193:
-// H1). The reference check and learn read it alike: learn fell back to the task's latest decision file wherever the
-// decision had no file at its seq, so an outcome whose citation is refused as untold was counted at a later decision's
-// tier (thirteenth break test of #193: F9)
+// file when that decision is the task's first decision and its one decision with no file at its ledger seq (R49-3). The
+// hand walks predate the adapter, so a hand-walked file is its task's first decision's; that a decision is the task's one
+// without a file says which files are there, not which decision the hand-walked file is. The task's one decision in the
+// ledger was required, so one decide of a task whose hand-walked outcome a policy cites, sr-host-review, made that
+// reference unresolvable and every later command exit 2: a decision recorded after the dispatch changed which file was
+// read, though its own file tells its own tier (fourteenth break test of #193: H1). The fix then let the hand-walked file
+// stand for any decision that was the task's one without a file, so with the first decision filed and hand-walked alike,
+// a later decision whose file went missing took the first decision's tier: its outcome counted, and was cited, at T2,
+// and was refused at its own T3 (GPT review of #193, round 55: R55-F1). The reference check and learn read it alike:
+// learn fell back to the task's latest decision file wherever the decision had no file at its seq, so an outcome whose
+// citation is refused as untold was counted at a later decision's tier (thirteenth break test of #193: F9)
 function decisionFileOf(records, entry, disp, byTask = null) {
   if (!entry || typeof entry !== 'object') return null;
   const dec = decisionOf(records, disp, byTask);
@@ -2649,9 +2655,12 @@ function decisionFileOf(records, entry, disp, byTask = null) {
   const filed = (seq) => entry.declared && Object.hasOwn(entry.declared, seq);
   if (filed(dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
   if (Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
+  if (firstDecision(records, disp['task-id'], byTask) !== dec) return null;
   if (unfiledDecisions(records, disp['task-id'], filed, byTask) !== 1) return null;
   return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: null };
 }
+// a task's first decision in ledger order, the one decision its hand-walked file can stand for (R55-F1)
+const firstDecision = (records, task, byTask = null) => decisionsOfTask(records, task, byTask)[0] ?? null;
 // how many decisions of a task have no file at their ledger seq: a hand-walked file can stand for one of them only
 const unfiledDecisions = (records, task, filed, byTask = null) => decisionsOfTask(records, task, byTask).filter((r) => !filed(r.seq)).length;
 
