@@ -699,7 +699,7 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
     if (!m.hand) return `${made}, and ${ref.task} has no hand-walked file (one that names no ledger seq) to stand for it: the task's other decision files do not tell its tier`;
     const firstSeq = firstDecision(store.records, ref.task).seq;
     if (firstSeq !== dec.seq) return `${made}; the task's hand-walked file stands only for its first decision, seq ${firstSeq}, and decision seq ${dec.seq} is a later one`;
-    const n = unfiledDecisions(store.records, ref.task, (seq) => Object.hasOwn(m.declared, seq));
+    const n = unfiledDecisions(store.records, ref.task, m);
     return `${made}; the task's hand-walked file stands for its first decision only when that is the task's one decision with no file at its ledger seq, and ${ref.task} has ${n} in ${ledgerPath(dir)}`;
   }
   if (decFile.filed && decFile.brief !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
@@ -2596,8 +2596,29 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
 }
 
 // the decision a dispatch was made under: the earlier decision of its task that its decision-seq names; a record without
-// one (written before the field) was made under the task's latest decision before it
+// one (written before the field) was made under the task's latest decision before it. With `byTask` (decisionsByTask),
+// the one its decision-seq names is looked up by seq, and the latest before it is found by bisection where the task's
+// decision seqs rise, as the ledger reader requires; elsewhere (records computeDecision is given, which are not checked)
+// the task's decisions are read as before, with the same answer (GPT review of #193, round 55: R55-F2)
 function decisionOf(records, disp, byTask = null) {
+  if (byTask) {
+    const t = byTask.get(disp['task-id']);
+    if (!t) return null;
+    const seq = disp.seq;
+    if (Object.hasOwn(disp, 'decision-seq')) {
+      const dec = t.bySeq.get(disp['decision-seq']);
+      return dec !== undefined && dec.seq < seq ? dec : null;
+    }
+    if (t.rising && Number.isSafeInteger(seq)) {
+      let lo = 0;
+      let hi = t.list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (t.list[mid].seq < seq) lo = mid + 1; else hi = mid;
+      }
+      return lo > 0 ? t.list[lo - 1] : null;
+    }
+  }
   const earlier = decisionsOfTask(records, disp['task-id'], byTask).filter((r) => r.seq < disp.seq);
   return Object.hasOwn(disp, 'decision-seq') ? earlier.find((r) => r.seq === disp['decision-seq']) ?? null : earlier.at(-1) ?? null;
 }
@@ -2607,17 +2628,24 @@ function decisionOf(records, disp, byTask = null) {
 // Brief against the dispatch's alone, so it recorded an Outcome for a dispatch whose decision-seq named no decision,
 // which no reference to it could then resolve (GPT review of #193, round 49: R49-5). `where` names the ledger
 // a task's decision records in ledger order, from `byTask` (decisionsByTask) when given, else from the ledger
-const decisionsOfTask = (records, task, byTask = null) => (byTask ? byTask.get(task) ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task));
-// every task's decision records, in ledger order, read once: learn found the decision behind each outcome by reading the
-// whole ledger, so it grew with the square of the ledger, and so did decide, the dispatch recheck and rate (24000
-// records took 1.2 to 2 s in computeDecision, 25 ms before the thirteenth break test's F7; fourteenth break test of
-// #193: H7)
+const decisionsOfTask = (records, task, byTask = null) => (byTask ? byTask.get(task)?.list ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task));
+// every task's decision records, read once: in ledger order (`list`), by seq (`bySeq`, the first at each), and whether
+// their seqs rise (`rising`). learn found the decision behind each outcome by reading the whole ledger, so it grew with
+// the square of the ledger, and so did decide, the dispatch recheck and rate (24000 records took 1.2 to 2 s in
+// computeDecision, 25 ms before the thirteenth break test's F7; fourteenth break test of #193: H7). The list alone then
+// read every decision of the outcome's task for each outcome, so one task decided and dispatched many times grew with
+// the square of its decisions (400 cycles: 201.8 reads of a decision's seq per ledger record; R55-F2)
 function decisionsByTask(records) {
   const byTask = new Map();
   for (const r of records) {
     if (r.kind !== 'decision') continue;
-    const list = byTask.get(r['task-id']);
-    if (list) list.push(r); else byTask.set(r['task-id'], [r]);
+    const task = r['task-id'];
+    let t = byTask.get(task);
+    if (!t) byTask.set(task, (t = { list: [], bySeq: new Map(), rising: true, last: 0, unfiled: null }));
+    const seq = r.seq;
+    t.list.push(r);
+    if (!t.bySeq.has(seq)) t.bySeq.set(seq, r);
+    if (t.rising && Number.isSafeInteger(seq) && seq > t.last) t.last = seq; else t.rising = false;
   }
   return byTask;
 }
@@ -2656,13 +2684,20 @@ function decisionFileOf(records, entry, disp, byTask = null) {
   if (filed(dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
   if (Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
   if (firstDecision(records, disp['task-id'], byTask) !== dec) return null;
-  if (unfiledDecisions(records, disp['task-id'], filed, byTask) !== 1) return null;
+  if (unfiledDecisions(records, disp['task-id'], entry, byTask) !== 1) return null;
   return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: null };
 }
 // a task's first decision in ledger order, the one decision its hand-walked file can stand for (R55-F1)
 const firstDecision = (records, task, byTask = null) => decisionsOfTask(records, task, byTask)[0] ?? null;
-// how many decisions of a task have no file at their ledger seq: a hand-walked file can stand for one of them only
-const unfiledDecisions = (records, task, filed, byTask = null) => decisionsOfTask(records, task, byTask).filter((r) => !filed(r.seq)).length;
+// how many decisions of a task have no file at their ledger seq in its categoryMap entry: a hand-walked file can stand
+// for one of them only. With `byTask`, counted once per task and entry, not once per outcome (R55-F2)
+function unfiledDecisions(records, task, entry, byTask = null) {
+  const count = () => decisionsOfTask(records, task, byTask).filter((r) => !(entry.declared && Object.hasOwn(entry.declared, r.seq))).length;
+  const t = byTask?.get(task);
+  if (!t) return count();
+  if (t.unfiled?.entry !== entry) t.unfiled = { entry, n: count() };
+  return t.unfiled.n;
+}
 
 function taskState(records, taskId, policy) {
   const recs = records.filter((r) => r['task-id'] === taskId);

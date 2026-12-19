@@ -13490,37 +13490,68 @@ test('GPT review of #193, round 55 (R55-F1): a hand-walked file stands only for 
 // H7: learn found the decision behind each outcome by reading the whole ledger (decisionFileOf's decisionOf, and its count
 // of the task's unfiled decisions), so computeDecision, decide, the recheck at dispatch and rate grew with the square of
 // the ledger: 24000 records took 1.2 to 2 s in computeDecision, 25 ms before the thirteenth break test's F7. Each task's
-// decisions are now read once, and a task with no decision file reads none
-test('fourteenth break test of #193 (H7): computeDecision reads each ledger record a bounded number of times, however many outcomes the ledger holds', () => {
+// decisions are now read once, and a task with no decision file reads none. R55-F2: the H7 index still read every
+// decision of the outcome's task for each outcome, so one task decided and dispatched many times grew with the square of
+// its decisions (at 100 cycles, 51.8 reads of a decision's seq per ledger record; at 400, 201.8), which the count of
+// reads of the ledger's own indices did not see. Decisions are now indexed by task and seq: a dispatch's decision-seq is
+// looked up, a legacy dispatch's decision before it is found by bisection, and a task's count of decisions without a
+// file is counted once per task
+test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each ledger record, and each record\'s fields, a bounded number of times, however many outcomes the ledger or one task holds', () => {
   const tuple = '(cc-opus-high, claude-code-workflow-subagent, anthropic, claude-opus-5-5, high, workflow-subagent/structured-output@1)';
-  // reads of a ledger record per record, for a ledger of `tasks` tasks, each decided, dispatched and accepted once; with
-  // `filed`, each task has its decision's file in the category map
-  const reads = (tasks, filed) => {
+  const at = (m) => `2026-12-01T00:${String(m % 60).padStart(2, '0')}:00Z`;
+  // a ledger of `n` cycles (a decision, a dispatch, an accepted outcome answering it), shaped as `shape` says:
+  // - 'tasks': n tasks, each decided, dispatched (with decision-seq) and accepted once;
+  // - 'one task': one task decided, dispatched and accepted n times;
+  // - 'one task, legacy': one task whose first decision is hand-walked (no file at its seq) and dispatched n times
+  //   before decision-seq, then decided n more times, each dispatched before decision-seq
+  // with `filed`, each decision but a hand-walked one has its file in the category map. Returns the reads per record of
+  // the ledger's indices and of the records' fields
+  const reads = (shape, n, filed) => {
     const records = [];
     const catMap = {};
-    let seq = 0;
-    for (let i = 0; i < tasks; i += 1) {
-      const task = `h7-${i}`;
-      const ds = ++seq;
-      records.push({ 'task-id': task, seq: ds, kind: 'decision', ts: '2026-12-01T00:00:00Z', profile: tuple, detail: 'route delegate' });
-      const sp = ++seq;
-      records.push({ 'task-id': task, seq: sp, kind: 'dispatch', ts: '2026-12-01T00:01:00Z', profile: tuple, detail: 'dispatch', 'decision-seq': ds });
-      records.push({ 'task-id': task, seq: ++seq, kind: 'outcome', ts: '2026-12-01T00:02:00Z', profile: tuple, detail: `outcome accepted (dispatch seq ${sp})`, 'dispatch-seq': sp });
-      if (filed) catMap[task] = { categories: { [ds]: 'fix' }, tiers: { [ds]: 'T1' }, declared: { [ds]: null }, briefs: { [ds]: null }, hand: null };
+    const seqs = new Map();
+    const next = (task) => { const s = (seqs.get(task) ?? 0) + 1; seqs.set(task, s); return s; };
+    const entry = (task) => (catMap[task] ??= { categories: {}, tiers: {}, declared: {}, briefs: {}, hand: null });
+    const decision = (task, hand = false) => {
+      const ds = next(task);
+      records.push({ 'task-id': task, seq: ds, kind: 'decision', ts: at(records.length), profile: tuple, detail: 'route delegate' });
+      if (hand) entry(task).hand = { category: 'fix', tier: 'T1', declared: null };
+      else if (filed) Object.assign(entry(task), { categories: { ...entry(task).categories, [ds]: 'fix' }, tiers: { ...entry(task).tiers, [ds]: 'T1' }, declared: { ...entry(task).declared, [ds]: null }, briefs: { ...entry(task).briefs, [ds]: null } });
+      return ds;
+    };
+    const dispatched = (task, ds) => {
+      const sp = next(task);
+      records.push({ 'task-id': task, seq: sp, kind: 'dispatch', ts: at(records.length), profile: tuple, detail: 'dispatch', ...(ds === null ? {} : { 'decision-seq': ds }) });
+      records.push({ 'task-id': task, seq: next(task), kind: 'outcome', ts: at(records.length), profile: tuple, detail: `outcome accepted (dispatch seq ${sp})`, 'dispatch-seq': sp });
+    };
+    if (shape === 'tasks') for (let i = 0; i < n; i += 1) dispatched(`h7-${i}`, decision(`h7-${i}`));
+    if (shape === 'one task') for (let i = 0; i < n; i += 1) dispatched('h7-one', decision('h7-one'));
+    if (shape === 'one task, legacy') {
+      decision('h7-legacy', true);
+      for (let i = 0; i < n; i += 1) dispatched('h7-legacy', null);
+      for (let i = 0; i < n; i += 1) { decision('h7-legacy'); dispatched('h7-legacy', null); }
     }
-    let n = 0;
-    const ledger = new Proxy(records, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) n += 1; return Reflect.get(target, key, receiver); } });
+    let indices = 0;
+    let fields = 0;
+    const watched = records.map((r) => new Proxy(r, { get(target, key, receiver) { fields += 1; return Reflect.get(target, key, receiver); } }));
+    const ledger = new Proxy(watched, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) indices += 1; return Reflect.get(target, key, receiver); } });
     const d = computeDecision(req({ taskId: 'h7-new', category: 'fix' }), loadPolicy(POLICY_PATH), ledger, catMap);
     assert.equal(typeof d.route, 'string');
-    return n / records.length;
+    return { indices: indices / records.length, fields: fields / records.length };
   };
-  for (const filed of [false, true]) {
-    const small = reads(100, filed);
-    const large = reads(400, filed);
-    // a bounded number of reads per record stays the same at four times the ledger; one read of the ledger per outcome
-    // makes it four times as many
-    assert.ok(large < small * 1.5, `${filed ? 'with' : 'without'} decision files: ${small.toFixed(1)} reads per record at 300 records, ${large.toFixed(1)} at 1200`);
+  const grew = [];
+  for (const shape of ['tasks', 'one task', 'one task, legacy']) {
+    for (const filed of [false, true]) {
+      const small = reads(shape, 100, filed);
+      const large = reads(shape, 400, filed);
+      // a bounded number of reads per record stays the same at four times the ledger; one read of the task's decisions
+      // per outcome makes it about four times as many
+      for (const what of ['indices', 'fields']) {
+        if (!(large[what] < small[what] * 1.5)) grew.push(`${shape}, ${filed ? 'with' : 'without'} decision files: ${small[what].toFixed(1)} reads of ${what} per record at 100 cycles, ${large[what].toFixed(1)} at 400`);
+      }
+    }
   }
+  assert.deepEqual(grew, []);
 });
 
 // a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
