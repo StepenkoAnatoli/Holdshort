@@ -2584,8 +2584,8 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
 
 // the decision a dispatch was made under: the earlier decision of its task that its decision-seq names; a record without
 // one (written before the field) was made under the task's latest decision before it
-function decisionOf(records, disp) {
-  const earlier = records.filter((r) => r.kind === 'decision' && r['task-id'] === disp['task-id'] && r.seq < disp.seq);
+function decisionOf(records, disp, byTask = null) {
+  const earlier = decisionsOfTask(records, disp['task-id'], byTask).filter((r) => r.seq < disp.seq);
   return Object.hasOwn(disp, 'decision-seq') ? earlier.find((r) => r.seq === disp['decision-seq']) ?? null : earlier.at(-1) ?? null;
 }
 // what is wrong with a dispatch's link to its decision, null when nothing is: the decision its decision-seq names must
@@ -2593,6 +2593,21 @@ function decisionOf(records, disp) {
 // a Brief it carries must be that decision's. outcome and a reference check it alike: outcome checked the Outcome's
 // Brief against the dispatch's alone, so it recorded an Outcome for a dispatch whose decision-seq named no decision,
 // which no reference to it could then resolve (GPT review of #193, round 49: R49-5). `where` names the ledger
+// a task's decision records in ledger order, from `byTask` (decisionsByTask) when given, else from the ledger
+const decisionsOfTask = (records, task, byTask = null) => (byTask ? byTask.get(task) ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task));
+// every task's decision records, in ledger order, read once: learn found the decision behind each outcome by reading the
+// whole ledger, so it grew with the square of the ledger, and so did decide, the dispatch recheck and rate (24000
+// records took 1.2 to 2 s in computeDecision, 25 ms before the thirteenth break test's F7; fourteenth break test of
+// #193: H7)
+function decisionsByTask(records) {
+  const byTask = new Map();
+  for (const r of records) {
+    if (r.kind !== 'decision') continue;
+    const list = byTask.get(r['task-id']);
+    if (list) list.push(r); else byTask.set(r['task-id'], [r]);
+  }
+  return byTask;
+}
 function dispatchLink(records, disp, where = '') {
   const dec = decisionOf(records, disp);
   const task = disp['task-id'];
@@ -2616,17 +2631,18 @@ const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf
 // H1). The reference check and learn read it alike: learn fell back to the task's latest decision file wherever the
 // decision had no file at its seq, so an outcome whose citation is refused as untold was counted at a later decision's
 // tier (thirteenth break test of #193: F9)
-function decisionFileOf(records, entry, disp) {
-  const dec = decisionOf(records, disp);
-  if (!entry || typeof entry !== 'object' || !dec) return null;
+function decisionFileOf(records, entry, disp, byTask = null) {
+  if (!entry || typeof entry !== 'object') return null;
+  const dec = decisionOf(records, disp, byTask);
+  if (!dec) return null;
   const filed = (seq) => entry.declared && Object.hasOwn(entry.declared, seq);
   if (filed(dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
   if (Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
-  if (unfiledDecisions(records, disp['task-id'], filed) !== 1) return null;
+  if (unfiledDecisions(records, disp['task-id'], filed, byTask) !== 1) return null;
   return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: null };
 }
 // how many decisions of a task have no file at their ledger seq: a hand-walked file can stand for one of them only
-const unfiledDecisions = (records, task, filed) => records.filter((r) => r.kind === 'decision' && r['task-id'] === task && !filed(r.seq)).length;
+const unfiledDecisions = (records, task, filed, byTask = null) => decisionsOfTask(records, task, byTask).filter((r) => !filed(r.seq)).length;
 
 function taskState(records, taskId, policy) {
   const recs = records.filter((r) => r['task-id'] === taskId);
@@ -2780,6 +2796,8 @@ function learn(policy, records, catMap, reference = () => null) {
   const stats = {};
   const streams = {};
   const dispatchBySeq = new Map(records.filter((r) => r.kind === 'dispatch').map((r) => [`${r['task-id']}#${r.seq}`, r]));
+  // each task's decisions, read once (H7)
+  const byTask = decisionsByTask(records);
   for (const r of latestOutcomes(records)) {
     const value = outcomeValue(r);
     const pid = tupleId(r.profile);
@@ -2795,7 +2813,7 @@ function learn(policy, records, catMap, reference = () => null) {
     // tier it declares, null for none (a typed reference to this outcome carries it, or none: E1, E7). A map entry that is
     // a bare category (a caller's own map) is that category at T1. With no file that tells it, the outcome is unknown, as
     // one without a decision file is: it falls back to no other decision's (F9)
-    const file = typeof m === 'string' ? { category: m, tier: 'T1', declared: null } : d ? decisionFileOf(records, m, d) : null;
+    const file = typeof m === 'string' ? { category: m, tier: 'T1', declared: null } : d ? decisionFileOf(records, m, d, byTask) : null;
     const cat = file?.category ?? 'unknown';
     const tier = file?.tier ?? 'T1';
     const declared = file?.declared ?? null;

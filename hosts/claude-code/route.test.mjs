@@ -13421,3 +13421,39 @@ test('fourteenth break test of #193 (H1): a task whose hand-walked outcome the p
     'the new decision\'s file gone: exit 2 trace/outcomes/sr-host-review-3.json\'s dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in <store>/trace/decisions; the task\'s hand-walked file stands for a decision only when it is the task\'s one decision with no file at its ledger seq, and sr-host-review has 2 in <store>/trace/ledger.jsonl'
   ]);
 });
+
+// H7: learn found the decision behind each outcome by reading the whole ledger (decisionFileOf's decisionOf, and its count
+// of the task's unfiled decisions), so computeDecision, decide, the recheck at dispatch and rate grew with the square of
+// the ledger: 24000 records took 1.2 to 2 s in computeDecision, 25 ms before the thirteenth break test's F7. Each task's
+// decisions are now read once, and a task with no decision file reads none
+test('fourteenth break test of #193 (H7): computeDecision reads each ledger record a bounded number of times, however many outcomes the ledger holds', () => {
+  const tuple = '(cc-opus-high, claude-code-workflow-subagent, anthropic, claude-opus-5-5, high, workflow-subagent/structured-output@1)';
+  // reads of a ledger record per record, for a ledger of `tasks` tasks, each decided, dispatched and accepted once; with
+  // `filed`, each task has its decision's file in the category map
+  const reads = (tasks, filed) => {
+    const records = [];
+    const catMap = {};
+    let seq = 0;
+    for (let i = 0; i < tasks; i += 1) {
+      const task = `h7-${i}`;
+      const ds = ++seq;
+      records.push({ 'task-id': task, seq: ds, kind: 'decision', ts: '2026-12-01T00:00:00Z', profile: tuple, detail: 'route delegate' });
+      const sp = ++seq;
+      records.push({ 'task-id': task, seq: sp, kind: 'dispatch', ts: '2026-12-01T00:01:00Z', profile: tuple, detail: 'dispatch', 'decision-seq': ds });
+      records.push({ 'task-id': task, seq: ++seq, kind: 'outcome', ts: '2026-12-01T00:02:00Z', profile: tuple, detail: `outcome accepted (dispatch seq ${sp})`, 'dispatch-seq': sp });
+      if (filed) catMap[task] = { categories: { [ds]: 'fix' }, tiers: { [ds]: 'T1' }, declared: { [ds]: null }, briefs: { [ds]: null }, hand: null };
+    }
+    let n = 0;
+    const ledger = new Proxy(records, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) n += 1; return Reflect.get(target, key, receiver); } });
+    const d = computeDecision(req({ taskId: 'h7-new', category: 'fix' }), loadPolicy(POLICY_PATH), ledger, catMap);
+    assert.equal(typeof d.route, 'string');
+    return n / records.length;
+  };
+  for (const filed of [false, true]) {
+    const small = reads(100, filed);
+    const large = reads(400, filed);
+    // a bounded number of reads per record stays the same at four times the ledger; one read of the ledger per outcome
+    // makes it four times as many
+    assert.ok(large < small * 1.5, `${filed ? 'with' : 'without'} decision files: ${small.toFixed(1)} reads per record at 300 records, ${large.toFixed(1)} at 1200`);
+  }
+});
