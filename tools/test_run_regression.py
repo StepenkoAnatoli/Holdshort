@@ -1326,7 +1326,9 @@ class LocalState(unittest.TestCase):
         refuses as another user's named another directory. They are now read as git's paths are: os.fsdecode(), and
         UTF-8 with Git for Windows. git answers at the gate's subprocess.run; then, on Linux as root, real git refuses
         a checkout another user owns. Control: a UTF-8 path, read as before where Python's file system encoding is
-        UTF-8."""
+        UTF-8. Break test of 0e2efff, H5: root that cannot give the checkout to another user skips that part, as a
+        user other than root does: in a user namespace that maps uid 0 alone (`unshare -r`, a rootless container)
+        os.lchown() raised EINVAL, the test failed, and with it the gate on every commit there."""
         def named(path: bytes) -> str:
             return path.decode("utf-8", "replace") if gate.GIT_NAMES_ARE_UTF8 else os.fsdecode(path)
 
@@ -1360,9 +1362,13 @@ class LocalState(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             theirs = os.fsencode(str(Path(td).resolve())) + b"/lat\xe9"
             _git("init", "-q", os.fsdecode(theirs), cwd=Path(td))
-            for top, dirs, files in os.walk(theirs):
-                for entry in [top] + [os.path.join(top, n) for n in dirs + files]:
-                    os.lchown(entry, 54321, 54321)
+            try:
+                for top, dirs, files in os.walk(theirs):
+                    for entry in [top] + [os.path.join(top, n) for n in dirs + files]:
+                        os.lchown(entry, 54321, 54321)
+            except OSError as e:
+                # root in a user namespace that maps uid 0 alone gets EINVAL, root on NFS with root_squash EPERM
+                self.skipTest(f"root here cannot give a checkout to another user ({e.strerror})")
             why = []
             if gate._git_path(Path(os.fsdecode(theirs)), "--show-toplevel", why=why) is not None:
                 self.skipTest("git here does not refuse a checkout another user owns (safe.directory)")
