@@ -11439,7 +11439,7 @@ test('GPT review of #193, round 44 (R44-1): a coefficient or a recorded utilizat
     read.push(`computeDecision with 1e-310: ${e.code} ${e.message}`);
   }
   const small = (c) => `${c}: 2 invalid policy: usage-windows.windows.five_hour.utilization-per-mtok ${c} is too small: 1 / ${c} Mtok, the bound on the headroom it gives ((stop-at - lead-reserve - utilization) / ${c} Mtok), is not a finite number at 4 decimals, so the headroom need not be one (JSON writes Infinity as null)`;
-  const notReading = (u) => `usage.jsonl utilization ${u}: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (<trace>/usage.jsonl)`;
+  const notReading = (u) => `usage.jsonl utilization ${u}: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (${join('<trace>', 'usage.jsonl')})`;
   assert.deepEqual(read, [
     small(1e-310), small(1e-305),
     '1e-300: loads; delegate, five_hour headroom-mtok about 6.5e299',
@@ -12094,7 +12094,7 @@ test('GPT review of #193, round 47 (R47-2): a time with a nonzero digit past the
     `now .100000: decided, deadline ${DEADLINE}`,
     `usage resets-at 2026-10-17T23:00:00.0009Z: exit 2 route.mjs: invalid usage reading: five_hour resets-at missing or not a time (resetsAt in epoch seconds, or resets-at ${RANGE})`,
     'usage resets-at 2026-10-17T23:00:00.000Z: exit 0',
-    'usage.jsonl resets-at .0001: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (<trace>/usage.jsonl)'
+    `usage.jsonl resets-at .0001: exit 4 route.mjs: usage.jsonl line 1 is not a usage reading; refusing to read or append (${join('<trace>', 'usage.jsonl')})`
   ]);
 });
 
@@ -13269,7 +13269,8 @@ test('GPT review of #193, round 53 (R53-F1): computeDecision refuses a reading, 
   read.push(`a reading that holds itself: computeDecision: ${outcome(() => computeDecision(fix(), usagePolicy, [], {}, { readings: [selfReading] }))}`);
   read.push(`a request that holds itself: computeDecision: ${outcome(() => computeDecision(selfRequest, loadPolicy(POLICY_PATH), []))}`);
   read.push(`a policy that holds itself: computeDecision: ${outcome(() => computeDecision(fix(), selfPolicy, []))}`);
-  const reader = 'RouterError 4 usage.jsonl line 1 nests objects and arrays more than 128 deep; refusing to read or append (<trace>/usage.jsonl)';
+  // the path as usagePath joins it, which is <trace>\usage.jsonl on Windows (GPT review of #193, round 54: P3)
+  const reader = `RouterError 4 usage.jsonl line 1 nests objects and arrays more than 128 deep; refusing to read or append (${join('<trace>', 'usage.jsonl')})`;
   const readings = "RouterError 2 invalid usage readings: reading 0 nests objects and arrays more than 128 deep, as usage.jsonl's reader refuses a line that does (a value that holds itself nests without end)";
   const request = 'RouterError 2 the request nests objects and arrays more than 64 deep, so nothing is read from it or written';
   const policy = 'RouterError 2 the policy nests objects and arrays more than 64 deep, so nothing is read from it or written';
