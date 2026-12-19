@@ -1275,6 +1275,57 @@ class LocalState(unittest.TestCase):
                 self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
                 checked(why, value)
 
+    def test_the_words_say_where_git_may_have_cut_the_message_it_died_with(self):
+        """Break test of 0e2efff, H3: git writes at most 4095 bytes of a message and then its LF (usage.c vreportf()),
+        so of a longer message it died with, git cut the end, and the key, file and reason it died on with it. The
+        words then ended in the message's data and did not say that git had cut it; they now say so where that
+        message reached 4095 bytes. Real git answers, from the data in a repository's config, then git answers at the
+        gate's subprocess.run. Controls: a message that does not reach it, from real git and one byte short of it; the
+        same bytes from a git that did not die (exit 1); and 4096 bytes before the end beginning `fatal: ` inside a
+        line, not at its start."""
+        limit = 4095    # git's usage.c vreportf(): `char msg[4096]`, its NUL, then an LF in its place
+        note = f"git exited 128; the message it died with reached the {limit} bytes git writes of one"
+        for case, length, cut in (("real git, a message git cut", 5000, True),
+                                  ("real git, control: a message that does not reach it", 1100, False)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                own = Path(td).resolve() / "checkout"
+                _git("init", "-q", str(own), cwd=Path(td))
+                with open(own / ".git" / "config", "a", encoding="utf-8") as f:
+                    f.write(f'[core]\n\tabbrev = "x\\nerror: {"A" * length}"\n')
+                why: list[str] = []
+                self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                self.assertEqual(len(why), 1, why)
+                if cut:
+                    self.assertTrue(why[0].startswith(note + ", so git may have cut its end: fatal: "), why[0][:300])
+                else:
+                    self.assertTrue(why[0].startswith("git exited 128: fatal: "), why[0][:300])
+                    self.assertIn("' for 'core.abbrev'", why[0])
+
+        message = "fatal: bad numeric config value 'x\nerror: "
+        whole = message + "A" * (limit - len(message))
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td).resolve() / "checkout"
+            _git("init", "-q", str(own), cwd=Path(td))
+            real_run = subprocess.run
+            for case, stderr, status, told in (
+                    ("a message git cut, after a warning", f"warning: {'w' * 300}\n{whole}\n", 128, True),
+                    ("control: one byte short of it", f"warning: {'w' * 300}\n{whole[:-1]}\n", 128, False),
+                    ("control: a git that did not die", f"warning: {'w' * 300}\n{whole}\n", 1, False),
+                    ("control: `fatal: ` 4096 bytes before the end, inside a line",
+                     f"warning: {'w' * 300}{whole}\n", 128, False)):
+                with self.subTest(case=case):
+                    def run(cmd, **kwargs):
+                        if cmd[:3] == ["git", "-C", str(own)]:
+                            return subprocess.CompletedProcess(cmd, status, b"", stderr.encode())
+                        return real_run(cmd, **kwargs)
+
+                    why = []
+                    with mock.patch.object(gate.subprocess, "run", side_effect=run):
+                        self.assertIsNone(gate._git_path(own, "--show-toplevel", why=why))
+                    self.assertEqual(len(why), 1, why)
+                    self.assertEqual(why[0].startswith(note.replace("128", str(status))), told, why[0][:300])
+                    self.assertEqual("may have cut" in why[0], told, why[0][:300])
+
     def test_the_fatal_lines_that_come_first_are_cut_only_by_what_they_exceed_together(self):
         """Break test of 4171b61, H4: where git's words did not fit, each of the fatal lines that come first was cut
         to half of the start the cut keeps, so a line that would have fitted beside a short one lost its middle. Each

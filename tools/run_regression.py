@@ -237,6 +237,8 @@ GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
 # error lines first
 GIT_SAID_MAX = 1000
 GIT_SAID_CUT = " … "
+# the most of a message git writes, its LF apart (usage.c vreportf(): `char msg[4096]`, its NUL then LF)
+GIT_MESSAGE_MAX = 4095
 
 
 def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | None:
@@ -263,22 +265,26 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     git's words do not fit, each of the two is cut in its middle, keeping its start and its end, so that both fit in
     the start the cut keeps. Each was cut at its end, and whether or not git's words fitted: where data in the
     message git died with began a line, that line ends git's message, and the key, file and reason git died on were
-    lost (break test of 05fd206, H2). The line git wrote last ends the message git died with, and holds the key, file
-    and reason it died on: where that line does not begin `fatal:`, it comes last, so the end the cut keeps is its end;
-    and where git's words do not fit, the lines that begin `fatal:` and come first are cut in their middle, one alone
-    too, so that they fit in the start the cut keeps. Where that line began `error:` and another line came after it in
-    the order (since H5, a line of the data that begins with a TAB and then `fatal:` is one), or git's one fatal line
-    was longer than the start the cut keeps and another line came after it, the key, file and reason git died on fell in
-    the cut (break test of 4171b61, H1). Each of those is cut only by what they exceed that start together, the shorter
-    whole where it fits in half of it: each was cut to half, so a line that would have fitted beside a short one lost
-    its middle (break test of 4171b61, H4). Where data on both sides of it began one, git's own may still fall in the
-    cut: git gives no other account of where its messages end that reaches this (trace2 reads its settings from the
-    global config before it writes an event, and git can die on that config first). git runs with nothing traced, as the
-    credential check asks git for its words (every GIT_TRACE* variable dropped, trace2's three targets off): a trace
-    line holds data too (GIT_TRACE2 writes the path `-C` names), and trace2 writes after git's last message. The lines
-    are ranked as git wrote them, and the note says only what was observed: a data line beginning with a TAB and then
-    `fatal:` was counted, as its blanks came off first; and a git ended by a signal was told as `git exited -6`, which
-    dies with one fatal line, a line it may never have written (break test of 05fd206, H5).
+    lost (break test of 05fd206, H2). The line git wrote last ends the message git died with, and, where git wrote that
+    message whole, holds the key, file and reason it died on: where that line does not begin `fatal:`, it comes last, so
+    the end the cut keeps is its end; and where git's words do not fit, the lines that begin `fatal:` and come first are
+    cut in their middle, one alone too, so that they fit in the start the cut keeps. Where that line began `error:` and
+    another line came after it in the order (since H5, a line of the data that begins with a TAB and then `fatal:` is
+    one), or git's one fatal line was longer than the start the cut keeps and another line came after it, the key, file
+    and reason git died on fell in the cut (break test of 4171b61, H1). Each of those is cut only by what they exceed
+    that start together, the shorter whole where it fits in half of it: each was cut to half, so a line that would have
+    fitted beside a short one lost its middle (break test of 4171b61, H4). git writes at most GIT_MESSAGE_MAX bytes of a
+    message, and then its LF (usage.c vreportf(); git 2.43 here wrote 4096 bytes for a longer one): where the message
+    git died with reached that, git may have cut its end, and the key, file and reason with it, which nothing kept here
+    gives back; the words then say so, where they ended in the message's data and did not (break test of 0e2efff, H3).
+    Where data on both sides of it began one, git's own may still fall in the cut: git gives no other account of where
+    its messages end that reaches this (trace2 reads its settings from the global config before it writes an event, and
+    git can die on that config first). git runs with nothing traced, as the credential check asks git for its words
+    (every GIT_TRACE* variable dropped, trace2's three targets off): a trace line holds data too (GIT_TRACE2 writes the
+    path `-C` names), and trace2 writes after git's last message. The lines are ranked as git wrote them, and the note
+    says only what was observed: a data line beginning with a TAB and then `fatal:` was counted, as its blanks came off
+    first; and a git ended by a signal was told as `git exited -6`, which dies with one fatal line, a line it may never
+    have written (break test of 05fd206, H5).
 
     Git finds the repository from `cwd` alone (check_env() drops the caller's GIT_DIR and the
     rest): a GIT_DIR from the caller would name the same repository for any directory. The
@@ -336,6 +342,13 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
                      f"messages began the others, so the last and the first of them come first" if died else
                      f" and wrote {len(fatal)} lines that begin `fatal:`, where it writes one at most; data in its "
                      f"messages began at least {len(fatal) - 1}, so the last and the first of them come first")
+        # the message git died with, written last, holds at most GIT_MESSAGE_MAX bytes and its LF: where it reached
+        # that, git may have cut its end, the key, file and reason with it (break test of 0e2efff, H3)
+        at = len(done.stderr) - GIT_MESSAGE_MAX - 1
+        if (died and at >= 0 and done.stderr.endswith(b"\n") and done.stderr.startswith(b"fatal: ", at)
+                and done.stderr[max(at - 1, 0):at] in (b"", b"\n")):
+            told += (f"; the message it died with reached the {GIT_MESSAGE_MAX} bytes git writes of one, so git may "
+                     f"have cut its end")
         # the line git wrote last ends the message it died with (die() writes that message last, and nothing is
         # traced), and holds the key, file and reason it died on: where that line does not begin `fatal:`, it comes
         # last, so that the end the cut keeps is its end (break test of 4171b61, H1)
