@@ -694,6 +694,28 @@ class LocalState(unittest.TestCase):
                     stream.flush()
                     self.assertEqual(raw.getvalue(), written)
 
+    def test_say_s_guarantee_holds_for_the_codecs_a_console_takes(self):
+        """Break test of 0e2efff, H4: _say() writes a surrogate back as its byte or escapes it only where the stream's
+        codec refuses a surrogate itself, as the codecs a console takes do. utf-7 encodes one as its own code, so a
+        line holding one is one the stream can hold, and prints unchanged, as print() writes it: the docstring and the
+        CHANGELOG say so. The console codecs refuse it; utf-7 writes `caf+3MPcqQ-`, print()'s bytes."""
+        for codec in ("ascii", "utf-8", "latin-1", "cp1252", "cp1251", "cp437", "cp850", "cp932", "cp936", "cp949",
+                      "cp950", "gb18030", "big5", "shift_jis", "euc_jp", "euc_kr"):
+            with self.subTest(codec=codec):
+                self.assertRaises(UnicodeEncodeError, "\udcc3".encode, codec)
+        for errors in ("strict", "surrogateescape"):
+            with self.subTest(stream=f"utf-7:{errors}"):
+                written = []
+                for say in (gate._say, print):
+                    raw = io.BytesIO()
+                    stream = io.TextIOWrapper(raw, encoding="utf-7", errors=errors, newline="\n")
+                    with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
+                        say("caf\udcc3\udca9", file=stream)
+                    stream.flush()
+                    written.append(raw.getvalue())
+                self.assertEqual(written[0], b"caf+3MPcqQ-\n")
+                self.assertEqual(written[0], written[1])
+
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
     def test_a_refusal_names_the_gate_s_checkout_by_its_bytes_under_the_ascii_locale(self):

@@ -520,7 +520,11 @@ def _say(text: str = "", **kw) -> None:
     under cp1252 (break test of 4171b61, H6). The line was escaped whole: under the ASCII locale, where a path's bytes
     are such surrogates, the em dash of a refusal had the checkout's name shown as `caf\\udcc3\\udca9` where the stream
     would have written its bytes (break test of 05fd206, H4). And the stream's own errors decided whether to escape at
-    all, so a stream that replaces (`ascii:replace`) wrote the em dash as `?` (GPT review of 05fd206, F1)."""
+    all, so a stream that replaces (`ascii:replace`) wrote the em dash as `?` (GPT review of 05fd206, F1). This holds
+    for the codecs a console's stream takes (ASCII, UTF-8, a single-byte or ANSI code page, a CJK locale's codec),
+    none of which encodes a surrogate itself. utf-7 does (PYTHONIOENCODING=utf-7): a line with such a surrogate is one
+    the stream can hold, and prints unchanged, the surrogate as its own code (`caf+3MPcqQ-` for caf\\udcc3\\udca9),
+    neither the byte nor an escape, as print() writes it (break test of 0e2efff, H4)."""
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
