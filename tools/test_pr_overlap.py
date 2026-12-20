@@ -422,13 +422,16 @@ class PrOverlapTests(unittest.TestCase):
                         PermissionError(errno.EACCES, "Permission denied"),
                         PermissionError(errno.EPERM, "Operation not permitted"),
                         OSError(errno.EROFS, "Read-only file system"),
-                        OSError(errno.EIO, "Input/output error")):
+                        OSError(errno.EIO, "Input/output error"),
+                        FileNotFoundError(errno.ENOENT, "No such file or directory"),
+                        FileExistsError(errno.EEXIST, "File exists"),
+                        ValueError("embedded null byte")):  # not a UnicodeError
             with self.subTest(failure=failure):
                 try:
                     attempt(failure)
                 except unittest.SkipTest as skip:  # caught here, or it would skip this test
                     self.fail(f"{failure!r} was skipped: {skip}")
-                except OSError as exc:
+                except Exception as exc:
                     self.assertIs(exc, failure)
                 else:
                     self.fail(f"{failure!r} was swallowed")
@@ -445,26 +448,35 @@ class PrOverlapTests(unittest.TestCase):
 
         writers = {name for name, method in vars(PrOverlapTests).items()
                    if name.startswith("test_") and calls_writer(method)}
+        self.assertTrue(writers, "no test calls self._write_bytes_name directly")
         self.assertEqual(writers, set(self.RAW_NAME_TESTS))
 
     # The child asserts its own file system encoding before it runs anything: the probe
     # runs in another process, and a child that drifted to UTF-8 or ASCII would pass. It
-    # reports each test's outcome as one JSON line on stdout, so the verdict does not rest
-    # on unittest's verbose log, whose lines colour (FORCE_COLOR on Python 3.14+), a
-    # warning or a docstring can change.
+    # reports the tests it started and each one's outcome as one JSON line on stdout, after
+    # a sentinel and on a line of its own, so the verdict rests neither on unittest's
+    # verbose log, whose lines colour (FORCE_COLOR on Python 3.14+), a warning or a
+    # docstring can change, nor on what a test may have written to stdout before it.
     _LATIN1_CHILD = (
         "import json, runpy, sys, unittest\n"
+        "REPORT = 'LATIN1-CHILD-REPORT '\n"
         "enc = sys.getfilesystemencoding()\n"
         "if enc != 'iso8859-1':\n"
         "    sys.exit(f'child file system encoding is {enc!r}, not iso8859-1')\n"
         "path, names = sys.argv[1], sys.argv[2:]\n"
         "tests = runpy.run_path(path, run_name='latin1_child')['PrOverlapTests']\n"
-        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(\n"
+        "started = []\n"
+        "class Result(unittest.TextTestResult):\n"
+        "    def startTest(self, test):\n"
+        "        started.append(test._testMethodName)\n"
+        "        super().startTest(test)\n"
+        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2,\n"
+        "                                 resultclass=Result).run(\n"
         "    unittest.TestSuite(tests(name) for name in names))\n"
         "def name(test):\n"
         "    return getattr(test, 'test_case', test)._testMethodName  # a subTest's own test\n"
-        "print(json.dumps({\n"
-        "    'run': result.testsRun,\n"
+        "print('\\n' + REPORT + json.dumps({\n"
+        "    'started': started,\n"
         "    'failed': sorted({name(t) for t, _ in result.failures + result.errors}),\n"
         "    'skipped': {name(t): str(why) for t, why in result.skipped},\n"
         "    'other': sorted({name(t) for t, _ in result.expectedFailures}\n"
@@ -509,13 +521,17 @@ class PrOverlapTests(unittest.TestCase):
                                 str(TOOLS / "test_pr_overlap.py"), *self.RAW_NAME_TESTS],
                                capture_output=True, env=env)
         log = child.stderr.decode("latin-1")
-        lines = child.stdout.decode("ascii", "replace").strip().splitlines()
+        sentinel = "LATIN1-CHILD-REPORT "
+        reports = [line[len(sentinel):] for line in
+                   child.stdout.decode("ascii", "replace").splitlines()
+                   if line.startswith(sentinel)]
         try:
-            report = json.loads(lines[-1])
+            report = json.loads(reports[-1])
         except (IndexError, ValueError):
             self.fail(f"the Latin-1 child gave no report (exit {child.returncode}): {log[-3000:]}")
-        self.assertEqual((report["run"], report["failed"], report["other"]),
-                         (len(self.RAW_NAME_TESTS), [], []), log[-3000:])
+        # Each named test started exactly once, and none failed or ended otherwise.
+        self.assertEqual((sorted(report["started"]), report["failed"], report["other"]),
+                         (sorted(self.RAW_NAME_TESTS), [], []), log[-3000:])
         if report["skipped"]:  # the file system refused the names, as it would elsewhere
             self._no_latin1(f"the raw-name tests skipped under Latin-1: {report['skipped']}")
         self.assertEqual(child.returncode, 0, log[-3000:])
