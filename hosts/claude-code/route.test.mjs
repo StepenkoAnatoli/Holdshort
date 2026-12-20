@@ -13926,7 +13926,10 @@ test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is no
 // dispatch-seq was not a positive integer by `<task>#record-<seq>`, so in records computeDecision is given an outcome of
 // task r562 whose seq was "x#2" (with dispatch-seq [2], or none) had the key of task "r562#record-x"'s outcome of
 // dispatch 2 and superseded it: one of that task's two failures was left, and no demotion was proposed. An outcome whose
-// dispatch-seq is not a positive integer now stands alone, as one whose task id is not a string does
+// dispatch-seq is not a positive integer now stands alone, as one whose task id is not a string does. The rows for a
+// dispatch-seq that is a number but no positive safe integer (0, -1, 1.5, NaN, 2**53) fail a guard that takes any number,
+// any integer, or 0: with [2] and none alone, each of those passed this test while the acceptance superseded the failure
+// again (seventeenth break test of #193: H2)
 test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is not a positive integer supersedes no other outcome', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
@@ -13952,12 +13955,15 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
     // GPT's counterexample, and the same outcome with no dispatch-seq
     proposed('an acceptance of task r562 with seq "x#2" and dispatch-seq [2] between', accepted('x#2', [2])),
     proposed('an acceptance of task r562 with seq "x#2" and no dispatch-seq between', accepted('x#2')),
+    // a dispatch-seq that is a number but no positive safe integer (H2)
+    ...[0, -1, 1.5, NaN, 2 ** 53].map((ds) => proposed(`an acceptance of task r562 with seq "x#2" and dispatch-seq ${ds} between`, accepted('x#2', ds))),
     // controls
     proposed('no acceptance between'),
     proposed('an acceptance of task r562 with seq "y#2" and dispatch-seq [2] between', accepted('y#2', [2]))
   ], [
     `an acceptance of task r562 with seq "x#2" and dispatch-seq [2] between: ${demote}`,
     `an acceptance of task r562 with seq "x#2" and no dispatch-seq between: ${demote}`,
+    ...['0', '-1', '1.5', 'NaN', '9007199254740992'].map((ds) => `an acceptance of task r562 with seq "x#2" and dispatch-seq ${ds} between: ${demote}`),
     `no acceptance between: ${demote}`,
     `an acceptance of task r562 with seq "y#2" and dispatch-seq [2] between: ${demote}`
   ]);
