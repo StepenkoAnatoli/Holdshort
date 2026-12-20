@@ -2100,7 +2100,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
     A path given relative to a directory's descriptor (dir_fd), and a descriptor given as the path (a
     listing by descriptor, as os.fwalk makes), are read as the file that descriptor names, its /proc/self/fd link read
     with the real os.readlink (the break test of e40e7c2, H1: they were read as relative to the working directory, or
-    as no name, so a sweep that opened /proc through a descriptor of / saw the owner). Each kind of read is shown
+    as no name, so a sweep that opened /proc through a descriptor of / saw the owner). A descriptor is taken as
+    CPython takes one, an object with __index__ included, and a dir_fd of AT_FDCWD (-100) as the working directory
+    (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). Each kind of read
+    is shown
     answered so before the sweep, os.open's and those relative to a descriptor included, and outside the PID view each
     listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
     review), or the sweeper exits non-zero and its row fails. It is Python-level, and covers only the calls named here
@@ -2134,6 +2137,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
     namespace row."""
     import builtins
     import io
+    import operator
     import pathlib
     refused = mode == "hidden"
     names = {str(owner), str(owner).encode()}
@@ -2144,6 +2148,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
     real_lstat = os.lstat  # the real one too: whether a part of a name is a link
     real_open = os.open  # the real one too: the preflight's directories opened
     by_path = getattr(os, "O_PATH", 0) | getattr(os, "O_DIRECTORY", 0)  # a directory opened only to name it
+    at_cwd = -100  # Linux's AT_FDCWD: a dir_fd that names the working directory
     exe = os.path.realpath(sys.executable)  # each asked before any stand-in
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
     links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
@@ -2204,13 +2209,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
         ends at."""
         if path is None:  # no path given: a listing reads the working directory
             path = "." if listing else ""
+        if not isinstance(path, (str, bytes, os.PathLike)) and hasattr(type(path), "__index__"):
+            path = operator.index(path)  # a descriptor as CPython takes one: an int, or any object with __index__
+        if dir_fd is not None and hasattr(type(dir_fd), "__index__"):
+            dir_fd = operator.index(dir_fd)
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
             return (walked(name, True)[0] if name.startswith("/") else set()), name
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
-        if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else the working
-            # directory (each asked only then); where that file cannot be read, no name
-            base = described(dir_fd) if isinstance(dir_fd, int) else os.getcwd()
+        if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else (or for
+            # AT_FDCWD) the working directory, each asked only then; where that file cannot be read, no name
+            base = described(dir_fd) if isinstance(dir_fd, int) and dir_fd != at_cwd else os.getcwd()
             name = os.path.join(base, name) if base else ""
         if not name:
             return set(), ""
@@ -2316,12 +2325,22 @@ def hide_from_proc(mode: str, owner: int) -> None:
     def relative(read):  # READ given a descriptor of /
         read(root)
 
+    class Index:  # a descriptor as an object with __index__, which CPython's calls take as one (H2)
+        def __init__(self, fd):
+            self.fd = fd
+
+        def __index__(self):
+            return self.fd
+
     reads_of = [opened, lambda: pathlib.Path(f"{target}/stat").read_text(),
                 lambda: os.close(os.open(f"{target}/stat", os.O_RDONLY)),
                 lambda: os.stat(target), lambda: os.lstat(target), lambda: os.readlink(f"{target}/exe"),
                 lambda: os.listdir(f"{target}/fd"), lambda: os.scandir(f"{target}/fd"),
                 lambda: relative(lambda root: os.close(os.open(f"{target[1:]}/stat", os.O_RDONLY, dir_fd=root))),
-                lambda: relative(lambda root: os.stat(target[1:], dir_fd=root))]
+                lambda: relative(lambda root: os.stat(target[1:], dir_fd=root)),
+                # by an __index__ dir_fd, and relative to AT_FDCWD (the break test of 15e763d, H2)
+                lambda: relative(lambda root: os.stat(target[1:], dir_fd=Index(root))),
+                lambda: os.stat(os.path.relpath(target), dir_fd=at_cwd)]
     if refused:
         reads_of += [lambda: os.listdir("/proc"), lambda: os.scandir("/proc"),
                      lambda: os.close(os.open("/proc", directory)),
@@ -2362,12 +2381,14 @@ def hide_from_proc(mode: str, owner: int) -> None:
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): a read outside /proc was refused: {e!r}")
     if refused:  # relative to a descriptor of /proc the real os.open opened: refused (the break test of 722941b, H3)
-        try:
-            os.stat("self", dir_fd=proc_dir)
-        except PermissionError:
-            pass
-        else:
-            raise SystemExit(f"hide_from_proc({mode!r}): a read relative to a descriptor of /proc was not refused")
+        for read in (lambda: os.stat("self", dir_fd=proc_dir), lambda: os.stat("self", dir_fd=Index(proc_dir)),
+                     lambda: os.stat(Index(proc_dir))):  # also by an __index__ object (the break test of 15e763d, H2)
+            try:
+                read()
+            except PermissionError:
+                continue
+            raise SystemExit(f"hide_from_proc({mode!r}): a read by or relative to a descriptor of /proc was not "
+                             "refused")
     if os.access(target, os.F_OK):
         raise SystemExit(f"hide_from_proc({mode!r}): os.access found {target}")
     if not refused:
@@ -2407,6 +2428,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
             os.close(proc)
         listings = {"listdir": os.listdir("/proc"), "scandir": scanned("/proc"),
                     "listdir by descriptor": by_descriptor(os.listdir), "scandir by descriptor": by_descriptor(scanned),
+                    "listdir by an __index__ descriptor": by_descriptor(lambda fd: os.listdir(Index(fd))),
                     "listdir through /proc/self/root": os.listdir("/proc/self/root/proc")}
         for how, listed in listings.items():
             if str(owner) in listed or str(os.getpid()) not in listed:
