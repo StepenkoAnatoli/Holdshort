@@ -91,7 +91,10 @@ def probe_merge_tree(git: str = "git") -> tuple[bool | None, str]:
     0a24e32, F2, the class of GPT's F1 there)."""
     import shutil as _shutil
     tmp = tempfile.mkdtemp()
-    env = dict(os.environ, LC_ALL="C", LANGUAGE="")  # untranslated errors
+    # no GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or the like from the caller: the probe's init and commit go to its own
+    # temp repository, never to one those name (break test of 715b753, H4). The config isolation stays
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+    env.update(LC_ALL="C", LANGUAGE="")  # untranslated errors
     try:
         def run(*args: str) -> subprocess.CompletedProcess:
             return subprocess.run([git, "-C", tmp, *args], env=env, capture_output=True, text=True, errors="replace",
@@ -589,6 +592,25 @@ class PrOverlapTests(unittest.TestCase):
         self.assertTrue(merge_tree_verdict(None, "x", {}).startswith("fail: "))
         self.assertTrue(merge_tree_verdict(False, "x", {}).startswith("skip: "))
         self.assertTrue(merge_tree_verdict(False, "x", {"HOLDSHORT_REQUIRE_MERGE_TREE": "1"}).startswith("fail: "))
+
+    def test_the_merge_tree_probe_writes_to_no_repository_the_caller_names(self):
+        # break test of 715b753, H4: the probe inherited GIT_DIR, so `GIT_DIR=<a repository> python
+        # tools/test_pr_overlap.py` made its "probe" commit on that repository's branch
+        import unittest.mock as mock
+        r = self.repo
+        r.branch("a"); r.edit_line("shared.txt", 2, "a"); r.commit("a"); r.done()
+        git_dir = str(r.root / ".git")
+
+        def state() -> str:
+            return subprocess.run(["git", "--git-dir", git_dir, "for-each-ref", "--format=%(refname) %(objectname)"],
+                                  capture_output=True, text=True, check=True).stdout
+        before = state()
+        self.assertIn("refs/heads/a ", before)
+        with mock.patch.dict(os.environ, {"GIT_DIR": git_dir, "GIT_WORK_TREE": str(r.root),
+                                          "GIT_INDEX_FILE": str(r.root / ".git" / "index")}):
+            found, why = probe_merge_tree()
+        self.assertEqual(found, MERGE_TREE, why)
+        self.assertEqual(state(), before)
 
     def test_a_failed_merge_tree_probe_fails_a_real_merge_test_never_skips_it(self):
         # break test of 715b753, H3: the fake gits above check what the probe answers and what merge_tree_verdict makes
