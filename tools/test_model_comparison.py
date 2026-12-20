@@ -53,6 +53,7 @@ import shutil
 import statistics
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -791,6 +792,48 @@ class Failures(Temp):
         self.assertEqual(summary["status_counts"]["truncated"], 40)
         self.assertTrue(all(c["score"] is None and c["sent"] for c in fx.cells()))
         self.assertEqual(len(fx.records()), 40)
+
+    def test_an_adapter_document_too_deep_is_a_malformed_response_on_every_interpreter(self):
+        # Anthropic's and Gemini's documents come parsed from their adapters, which read the whole body with
+        # json.loads. One nested past MAX_JSON_DEPTH is refused as the HTTP transports' is, so the raw file's
+        # json.dumps never meets it; one too deep for json.loads here (RecursionError in the adapter) is the same
+        # malformed response, not a transport error or "malformed-usage", as it is where a bigger stack lets
+        # json.loads take it. The documents are otherwise whole, so each adapter's own checks pass on any stack.
+        def too_deep(doc) -> bytes:  # doc's JSON with an "extra" array 100000 deep, written without json.dumps
+            return json.dumps(doc)[:-1].encode() + b', "extra": ' + deep_body(100000) + b"}"
+        def one_past_the_bound(fx):  # Gemini's answer set on fx; Anthropic's returned, for anthropic_post
+            fx.http["gemini"].respond = lambda body: {**gemini_doc(), "extra": nested(ct.MAX_JSON_DEPTH)}
+            return lambda payload: {**anthropic_doc(), "extra": nested(ct.MAX_JSON_DEPTH)}
+
+        def too_deep_for_json_loads_here(fx):
+            fx.http["gemini"] = RawBody(too_deep(gemini_doc()))
+            return lambda payload: json.loads(too_deep(anthropic_doc()))  # as dispatch_adapter._post reads it
+        for answers in (one_past_the_bound, too_deep_for_json_loads_here):
+            with self.subTest(answers.__name__):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+                with fx.anthropic_post(answers(fx)):
+                    fx.runner().run()
+                cells = fx.cells()
+                adapters = [c for c in cells if c["provider"] in ("anthropic", "gemini")]
+                self.assertEqual(len(adapters), 20)
+                self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response"
+                                    and c["sent"] and c["spend"]["basis"] == "reservation-kept-usage-unknown"
+                                    for c in adapters), sorted({(c["provider"], c["reason_code"]) for c in adapters}))
+                self.assertTrue(all(c["status"] == "completed" for c in cells if c not in adapters))
+                kept = {r["cell_id"]: r["response"] for r in
+                        (json.loads(p.read_text()) for p in fx.private.rglob("raw/*.json"))}
+                self.assertTrue(all(kept[c["cell_id"]] is None for c in adapters))
+
+    def test_a_parsed_document_too_deep_to_write_back_does_not_end_the_run(self):
+        # newer-python (3.14), 2026-12-20: where the stack let json.loads take a 100000-deep body, the raw file's
+        # json.dumps raised RecursionError after the paid call and the run ended. The document as an adapter that
+        # parsed it hands it over:
+        fx = self.fixture()
+        with fx.anthropic_post(lambda payload: {**anthropic_doc(), "extra": nested(100000)}):
+            fx.runner().run()
+        claude = [c for c in fx.cells() if c["provider"] == "anthropic"]
+        self.assertEqual(len(claude), 10)
+        self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response" for c in claude))
 
     def test_http_errors_are_failures_with_unknown_usage_and_no_body(self):
         fx = self.fixture()
@@ -2992,6 +3035,42 @@ class RawBody:
         return Body()
 
 
+def nested(depth: int) -> list:
+    """A JSON array `depth` containers deep (`[]` is 1 deep), the innermost empty; built without recursion."""
+    doc = []
+    for _ in range(depth - 1):
+        doc = [doc]
+    return doc
+
+
+def deep_body(depth: int) -> bytes:
+    return b"[" * depth + b"]" * depth
+
+
+def on_a_big_stack(fn, size: int = 256 * 1024 * 1024):
+    """fn()'s value, computed in a thread with a `size`-byte stack; an exception fn raises is raised here. From
+    Python 3.14 json's nesting limit follows the C stack, and on a big one a body too deep for the main thread's
+    parses (3.10 to 3.13 count instead, so there it changes nothing). Keep what fn returns shallow: the caller's
+    stack is the small one."""
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except BaseException as error:  # noqa: BLE001 - raised again in the caller's thread
+            out["error"] = error
+    previous = threading.stack_size(size)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    thread.join()
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
 class ResponseBodies(Temp):
     """R5: an unparsable paid body is kept privately, never exported. R6: the body size is bounded."""
 
@@ -3016,6 +3095,48 @@ class ResponseBodies(Temp):
                     self.assertTrue(all(CANARY in r["response"]["unparsed_body"] for r in raws))
                 exported = "".join(p.read_text() for p in fx.evidence.iterdir())
                 self.assertNotIn(CANARY, exported)
+
+    def test_a_body_nested_past_the_depth_bound_is_kept_unparsed_on_every_interpreter(self):
+        # Python's own json limit is no bound. To 3.13 it is a count (about 990 on 3.10, 9998 on 3.13), and json.dumps
+        # stops a little sooner than json.loads, so a body json.loads took could fail to go back into the raw file
+        # with its wrapping: RecursionError after the paid call, the run ended. From 3.14 both follow the C stack,
+        # so the same body parses on one machine and not on another (the 100000-deep body above parsed on GitHub's
+        # runner, newer-python (3.14), 2026-12-20). MAX_JSON_DEPTH is the bound everywhere.
+        depth = ct.MAX_JSON_DEPTH
+        answer = {**openai_doc(model="gpt-6-luna"), "extra": nested(depth)}  # one past it, inside an answer
+        for name, body, refused in (("an array at the bound", deep_body(depth), False),
+                                    ("an array one past it", deep_body(depth + 1), True),
+                                    ("an answer holding an array at it", json.dumps(answer).encode(), True)):
+            with self.subTest(name):
+                fx = arena_fx(self)
+                fx.http["arena"] = RawBody(body)
+                fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+                cells, raws = fx.cells(), self.raw_files(fx)
+                self.assertEqual((len(cells), len(raws)), (10, 10))
+                if refused:
+                    self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response"
+                                        and c["sent"] and c["spend"]["basis"] == "reservation-kept-usage-unknown"
+                                        for c in cells))
+                    self.assertTrue(all(r["response"]["unparsed_body_bytes"] == len(body) for r in raws))
+                else:
+                    self.assertTrue(all(set(r["response"]) == {"unexpected_document"} for r in raws))
+
+    def test_a_body_too_deep_for_the_main_thread_is_unparsed_on_a_big_stack_too(self):
+        # the 100000-deep body of test_an_unparsable_paid_body_is_kept_in_the_private_raw_file, where Python 3.14+
+        # parses it: it is still a malformed response kept as its bytes, not a document
+        body = deep_body(100000)
+        profile = arena_profile()
+        call = ct.arena_transport(profile["model"], profile["settings"], key="k", timeout_s=30, opener=RawBody(body))
+
+        def outcome():
+            try:
+                call("the prompt")
+            except ct.TransportFailure as failure:
+                raw = failure.raw if isinstance(failure.raw, dict) else {}
+                return failure.reason, sorted(raw), raw.get("unparsed_body_bytes")
+            return "no failure", [], None
+        self.assertEqual(on_a_big_stack(outcome),
+                         ("malformed-response", ["unparsed_body", "unparsed_body_bytes"], len(body)))
 
     def test_a_json_document_that_is_not_an_object_is_kept(self):
         fx = arena_fx(self)

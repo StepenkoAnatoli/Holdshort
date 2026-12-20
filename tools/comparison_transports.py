@@ -114,6 +114,34 @@ LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 # A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
 # usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# The deepest a provider document may nest, in containers (`[]` is 1 deep): far above what a provider sends (its
+# documents nest under ten deep) and far below the least json limit of the interpreters this runs on (about 990 on
+# Python 3.10, less the caller's frames). Python's own limit is no bound. It differs between versions and between
+# json.loads and json.dumps, and from 3.14 it follows the C stack, so a body json.loads took could raise
+# RecursionError when the runner wrote the document back to its raw file after the paid call, and the run ended
+# (newer-python (3.14), 2026-12-20). A document nested deeper is a malformed response on every interpreter.
+MAX_JSON_DEPTH = 256
+TOO_DEEP = f"provider response nests deeper than {MAX_JSON_DEPTH} containers; usage is unknown"
+
+
+def nested_deeper_than(doc, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether parsed JSON `doc` nests its objects and arrays more than `limit` deep. It keeps one iterator per open
+    container, so it never recurses and holds at most `limit` of them, however deep or wide `doc` is."""
+    if not isinstance(doc, (dict, list)):
+        return False
+    open_containers = [iter(doc.values() if isinstance(doc, dict) else doc)]
+    while open_containers:
+        for child in open_containers[-1]:
+            if isinstance(child, (dict, list)):
+                if len(open_containers) >= limit:
+                    return True
+                open_containers.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            open_containers.pop()
+    return False
+
+
 # Sent on every request `_post_json` makes (OpenAI, Arena, local). Arena's edge refuses urllib's default
 # `Python-urllib/3.x` agent with HTTP 403 (Cloudflare error 1010), which would stop the provider at its first cell.
 USER_AGENT = "holdshort-model-comparison/1"
@@ -393,7 +421,10 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
         if len(body) > MAX_RESPONSE_BYTES:
             raise TransportFailure(f"provider response exceeds {MAX_RESPONSE_BYTES} bytes; it is not parsed or "
                                    "kept, and usage is unknown", reason="response-too-large", sent=True)
-        return json.loads(body.decode("utf-8"))
+        doc = json.loads(body.decode("utf-8"))
+        if nested_deeper_than(doc):  # paid for, so kept as its bytes, as a body json.loads refuses is
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True, raw=unparsed_body(body))
+        return doc
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
@@ -958,8 +989,12 @@ def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeo
         except da.DispatchRefused as error:
             raise TransportFailure(f"dispatch_adapter refused: {error}", reason="adapter-refused",
                                    sent=True) from None
+        except RecursionError:  # the adapter's json.loads, on a body too deep for this stack (a RuntimeError, so first)
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
         except RuntimeError as error:  # the adapter's missing/invalid usage
             raise TransportFailure(f"dispatch_adapter: {error}", reason="malformed-usage", sent=True) from None
+        if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         return parse_anthropic(doc)
     return call
 
@@ -1004,6 +1039,10 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received
             raise refused(error, {}) from None
+        except RecursionError:  # the adapter's json.loads, on a body too deep for this stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
+        if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         try:
             result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"])
         except ga.GeminiRefused as error:  # a received, paid-for document the adapter will not accept
