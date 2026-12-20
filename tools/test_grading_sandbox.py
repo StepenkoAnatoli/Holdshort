@@ -2273,5 +2273,45 @@ class S42_GptReviewOf324b5de(unittest.TestCase):
         self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
 
 
+class S43_SharedContainersSyncExactly(unittest.TestCase):
+    """Codex on b52502d (P2): _apply_sync skipped a shared container whose new contents compared equal, but dict
+    equality ignores insertion order: after the executor's `d['a'] = d.pop('a')` on {'a': 1, 'b': 2} it held
+    ['b', 'a'] while the runner still saw ['a', 'b'], so a correct in-place reordering could fail (or a wrong one
+    pass). The same == also hid a value or member that changed type (1 -> True, 1.0 -> 1). Dicts and sets now always
+    take the other side's contents, as lists already did. In process (CI has no bubblewrap)."""
+
+    def trip(self, make, mutate):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        d = make()
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        mutate(x)
+        r.apply_sync(e.sync_state())
+        return d, x
+
+    def test_a_reordered_dict_reaches_the_runner_in_its_new_order(self):
+        d, x = self.trip(lambda: {"a": 1, "b": 2}, lambda x: x.__setitem__("a", x.pop("a")))
+        self.assertEqual(list(x), ["b", "a"])
+        self.assertEqual(list(d), ["b", "a"])
+
+    def test_a_value_or_member_that_changed_type_reaches_the_runner(self):
+        d, _ = self.trip(lambda: {"a": 1}, lambda x: x.__setitem__("a", True))
+        self.assertIs(d["a"], True)
+        d, _ = self.trip(lambda: {"a": 1.0}, lambda x: x.__setitem__("a", 1))
+        self.assertIs(type(d["a"]), int)
+        d, _ = self.trip(lambda: {1}, lambda x: (x.clear(), x.add(True)))
+        self.assertEqual([type(m) for m in d], [bool])
+
+    def test_unchanged_containers_are_unchanged(self):
+        for make in (lambda: {"a": 1, "b": [2]}, lambda: {1, 2}, lambda: [1, {"k": 2}], lambda: bytearray(b"xy")):
+            with self.subTest(make=make()):
+                d, x = self.trip(make, lambda x: None)
+                self.assertEqual(d, make())
+                self.assertEqual(list(d) if not isinstance(d, (set, bytearray)) else d, list(x) if not isinstance(
+                    x, (set, bytearray)) else x)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

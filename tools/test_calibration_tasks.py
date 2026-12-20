@@ -2161,6 +2161,36 @@ class T22_ThePolicyIsBuiltFromTheShippedProtocol(unittest.TestCase):
         self.assertEqual(int(m.group(1)), proto["request"]["max-tokens"])
 
 
+class T23_AliasAnalysisConverges(unittest.TestCase):
+    """Codex on b52502d (P2): banned_uses()'s alias propagation kept one alias per name, so `x = os; x = sys` flipped
+    aliases['x'] on every pass and the validator hung on ordinary reassignment (run_task() calls it on hidden tests,
+    starting files and references, with no timeout). A name now holds every import it may refer to: a later
+    assignment never launders an earlier banned alias, and the analysis always ends."""
+
+    def banned(self, src, within=10.0):
+        import threading
+        out = {}
+        th = threading.Thread(target=lambda: out.setdefault("hits", V.banned_uses(src)), daemon=True)
+        th.start()
+        th.join(within)
+        self.assertFalse(th.is_alive(), f"banned_uses() did not return within {within} s: {src!r}")
+        return out["hits"]
+
+    def test_reassigning_a_name_to_another_import_ends_and_stays_clean(self):
+        self.assertEqual(self.banned("import json\nimport collections\nx = json\nx = collections\nx.OrderedDict()\n"), [])
+        self.assertEqual(self.banned("import os\nimport sys\nx = os\nx = sys\n"), V.banned_uses("import os\nimport sys\n"))
+
+    def test_a_later_assignment_never_launders_an_earlier_banned_alias(self):
+        hits = self.banned("import json\nimport os\nx = os\nx = json\nx.system('true')\n")
+        self.assertIn("uses os.system", hits)
+        hits = self.banned("import json\nimport os\nx = json\nx = os\nf = x.popen\n")
+        self.assertIn("uses os.popen", hits)
+
+    def test_a_self_referential_alias_chain_ends(self):
+        self.banned("import json\nx = json\nx = x.decoder\n")
+        self.banned("import json\nx = json\ny = x\nx = y.decoder\ny = x.scanner\n")
+
+
 def C_probe_problems(rec):
     return load("cal_probe_t21", GROK / "openrouter_calibrate.py").probe_problems(rec)
 

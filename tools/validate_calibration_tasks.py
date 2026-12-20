@@ -110,15 +110,20 @@ def count_assertions(src: str) -> int:
     return n
 
 
-def _qualname(node, aliases: dict) -> str | None:
-    """`a.b.c` with `a` resolved through the module aliases ('os', 'os.path', 'os.system' ...), else None."""
+MAX_ALIAS_PARTS = 8   # a qualified name deeper than this is not followed: the source is refused (alias propagation)
+
+
+def _qualnames(node, aliases: dict) -> set[str]:
+    """Every `a.b.c` the expression may name, with `a` resolved through the module aliases (each name holds every
+    module or member it may refer to: 'os', 'os.path', 'os.system' ...); empty when it names no import."""
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
     if not isinstance(node, ast.Name) or node.id not in aliases:
-        return None
-    return ".".join([aliases[node.id]] + parts[::-1])
+        return set()
+    tail = parts[::-1]
+    return {".".join([base] + tail) for base in aliases[node.id]}
 
 
 def banned_uses(src: str) -> list[str]:
@@ -130,7 +135,9 @@ def banned_uses(src: str) -> list[str]:
     non-literal name or on a module; process-control and interpreter-internals names such as os.system,
     os.popen, os.exec*, os.spawn*, os.fork, sys.modules, referenced directly or through any chain of aliases
     (`o = os; o.system`, `from os import popen as p`, `f = os.system`); .now()/.today(), time.* and random.*
-    calls. Module aliases propagate through plain assignments until nothing changes.
+    calls. Module aliases propagate through plain assignments until nothing changes: a name holds every import it
+    may refer to (a later assignment never replaces an earlier banned alias), so the propagation only grows and
+    always ends (Codex on b52502d); an alias chain deeper than MAX_ALIAS_PARTS is refused.
 
     Review 4 F-04 (reflection hidden in strings): a string constant that is exactly a non-allowlisted dunder
     name ("__base__", "__subclasses__", "__globals__", "__builtins__", "__import__" ...) or an introspection
@@ -149,7 +156,7 @@ def banned_uses(src: str) -> list[str]:
         if isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".")[0]
-                aliases[a.asname or top] = a.name if a.asname else top
+                aliases.setdefault(a.asname or top, set()).add(a.name if a.asname else top)
                 if top in BANNED_MODULES:
                     hits.append(f"imports {top}")
         elif isinstance(node, ast.ImportFrom):
@@ -158,22 +165,27 @@ def banned_uses(src: str) -> list[str]:
                 if top in BANNED_MODULES:
                     hits.append(f"imports {top}")
                 for a in node.names:
-                    aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+                    aliases.setdefault(a.asname or a.name, set()).add(f"{node.module}.{a.name}")
                     if a.name in BANNED_NAMES:
                         hits.append(f"imports {a.name}")
-    changed = True
+    changed, too_deep = True, set()
     while changed:                       # alias propagation: m = os; f = m.system; g = f
-        changed = False
+        changed = False                  # monotone: names only gain members, finitely many below MAX_ALIAS_PARTS
         for node in nodes:
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-                q = _qualname(node.value, aliases)
-                if q is None:
+                qs = _qualnames(node.value, aliases)
+                deep = {q for q in qs if q.count(".") + 1 > MAX_ALIAS_PARTS}
+                too_deep |= deep
+                qs -= deep
+                if not qs:
                     continue
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for t in targets:
-                    if isinstance(t, ast.Name) and aliases.get(t.id) != q:
-                        aliases[t.id] = q
+                    if isinstance(t, ast.Name) and not qs <= aliases.get(t.id, set()):
+                        aliases.setdefault(t.id, set()).update(qs)
                         changed = True
+    if too_deep:
+        hits.append(f"an alias chain deeper than {MAX_ALIAS_PARTS} attributes")
     call_funcs = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
     for node in nodes:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -183,37 +195,38 @@ def banned_uses(src: str) -> list[str]:
         if isinstance(node, ast.Name) and node.id in ATTR_FUNCS and id(node) not in call_funcs:
             hits.append(f"uses {node.id} as a value")
         if isinstance(node, (ast.Name, ast.Attribute)) and id(node) not in call_funcs:
-            q = aliases.get(node.id) if isinstance(node, ast.Name) else _qualname(node, aliases)
-            if q in REFLECT_FUNCS:
-                hits.append(f"uses {q} as a value")
+            for q in (aliases.get(node.id, set()) if isinstance(node, ast.Name) else _qualnames(node, aliases)):
+                if q in REFLECT_FUNCS:
+                    hits.append(f"uses {q} as a value")
         if isinstance(node, ast.Name) and node.id in BANNED_NAMES:
             hits.append(f"uses {node.id}")
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in DUNDER_OK:
                 hits.append(f"accesses .{node.attr}")
-            q = _qualname(node, aliases)
-            if q and q.startswith(BANNED_QUALIFIED):
-                hits.append(f"uses {q}")
+            for q in _qualnames(node, aliases):
+                if q.startswith(BANNED_QUALIFIED):
+                    hits.append(f"uses {q}")
         # (a banned module always needs an import of it in the same source, which is reported above)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases:
-            q = aliases[node.id]
-            if q.startswith(BANNED_QUALIFIED) or q.split(".")[-1] in BANNED_NAMES:
-                hits.append(f"uses {q}")
+            for q in aliases[node.id]:
+                if q.startswith(BANNED_QUALIFIED) or q.split(".")[-1] in BANNED_NAMES:
+                    hits.append(f"uses {q}")
         if not isinstance(node, ast.Call):
             continue
         f = node.func
         if isinstance(f, ast.Name) and f.id in ATTR_FUNCS:
             if len(node.args) >= 2 and not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
                 hits.append(f"{f.id}() with a computed attribute name")
-            if node.args and (_qualname(node.args[0], aliases) is not None
+            if node.args and (_qualnames(node.args[0], aliases)
                               or (isinstance(node.args[0], ast.Name) and node.args[0].id in BANNED_NAMES)):
                 hits.append(f"{f.id}() on a module")
         if isinstance(f, ast.Name) and f.id in ATTR_FUNCS and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
                 and isinstance(node.args[1].value, str) and node.args[1].value.startswith("_") \
                 and node.args[1].value not in DUNDER_OK:
             hits.append(f"{f.id}() with the private name {node.args[1].value}")
-        fq = aliases.get(f.id) if isinstance(f, ast.Name) else _qualname(f, aliases)
-        if fq in REFLECT_FUNCS:
+        for fq in (aliases.get(f.id, set()) if isinstance(f, ast.Name) else _qualnames(f, aliases)):
+            if fq not in REFLECT_FUNCS:
+                continue
             for arg in list(node.args) + [k.value for k in node.keywords]:
                 if fq == "operator.methodcaller" and arg is not node.args[0]:
                     continue
@@ -226,11 +239,11 @@ def banned_uses(src: str) -> list[str]:
             hits.append("imports dynamically")
         if isinstance(f, ast.Attribute) and f.attr in BANNED_ATTR_CALLS:
             hits.append(f"calls .{f.attr}()")
-        q = _qualname(f, aliases)
-        if q and (q.startswith("time.") and q.split(".")[1] in ("time", "sleep", "monotonic", "perf_counter")):
-            hits.append(f"calls {q}()")
-        if q and q.startswith("random."):
-            hits.append(f"calls {q}()")
+        for q in _qualnames(f, aliases):
+            if q.startswith("time.") and q.split(".")[1] in ("time", "sleep", "monotonic", "perf_counter"):
+                hits.append(f"calls {q}()")
+            if q.startswith("random."):
+                hits.append(f"calls {q}()")
     return sorted(set(hits))
 
 

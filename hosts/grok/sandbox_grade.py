@@ -414,18 +414,18 @@ class Codec:
         for k, v in state.items():
             obj = self.tracked[int(k)]
             new = self.dec_contents(v)
-            if obj == new and type(obj) is not list:
-                continue
+            # every container takes the other side's contents: == ignores a dict's order and the type of a value
+            # or member (1 == True == 1.0), so an equality shortcut lost a reordering or a changed type (Codex on
+            # b52502d); only a bytearray compares exactly, byte for byte
             if isinstance(obj, list):
                 obj[:] = new
             elif isinstance(obj, dict):
-                if list(obj.items()) != list(new.items()):
-                    obj.clear()
-                    obj.update(new)
+                obj.clear()
+                obj.update(new)
             elif isinstance(obj, set):
                 obj.clear()
                 obj.update(new)
-            else:
+            elif obj != new:
                 obj[:] = new
 
     def _items(self, v, d):
