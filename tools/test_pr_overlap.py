@@ -463,6 +463,7 @@ class PrOverlapTests(unittest.TestCase):
         writers.discard("test_raw_name_writes_skip_only_when_the_name_is_refused")
         self.assertTrue(writers, "no test refers to self._write_bytes_name")
         self.assertEqual(writers, set(self.RAW_NAME_TESTS))
+        self.assertEqual(len(self.RAW_NAME_TESTS), len(writers), "a test is listed twice")
 
     # The child asserts its own file system encoding before it runs anything: the probe
     # runs in another process, and a child that drifted to UTF-8 or ASCII would pass. It
@@ -520,13 +521,17 @@ class PrOverlapTests(unittest.TestCase):
             # is judged below by the encoding a child gets, not by its exit code.
             built = subprocess.run(["localedef", "-i", "en_US", "-f", "ISO-8859-1",
                                     str(loc / locale_name)], capture_output=True, timeout=300)
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             self._no_latin1(f"localedef cannot run: {exc}")
+        # PYTHONIOENCODING is pinned so an inherited one (utf-16, utf-8-sig) cannot garble
+        # the probe's answer or the report; both run in the test's own temp dir, because
+        # `python -c` imports from its working directory first (a random.py there broke it).
         env = dict(os.environ, LOCPATH=str(loc), LC_ALL=locale_name, PYTHONUTF8="0",
-                   PYTHONCOERCECLOCALE="0")
+                   PYTHONCOERCECLOCALE="0", PYTHONIOENCODING="utf-8")
+        workdir = self._tmp.name
         probe = subprocess.run([sys.executable, "-c",
                                 "import sys; print(sys.getfilesystemencoding())"],
-                               capture_output=True, env=env, timeout=120)
+                               capture_output=True, env=env, cwd=workdir, timeout=120)
         encoding = probe.stdout.decode("ascii", "replace").strip()
         if encoding != "iso8859-1":
             # A locale glibc cannot load falls back to C, an ASCII run.
@@ -535,7 +540,7 @@ class PrOverlapTests(unittest.TestCase):
                             f"{built.stderr.decode('utf-8', 'replace').strip()[-300:]}")
         child = subprocess.run([sys.executable, "-c", self._LATIN1_CHILD,
                                 str(TOOLS / "test_pr_overlap.py"), *self.RAW_NAME_TESTS],
-                               capture_output=True, env=env, timeout=900)
+                               capture_output=True, env=env, cwd=workdir, timeout=900)
         log = child.stderr.decode("latin-1")
         sentinel = "LATIN1-CHILD-REPORT "
         reports = [line[len(sentinel):] for line in
