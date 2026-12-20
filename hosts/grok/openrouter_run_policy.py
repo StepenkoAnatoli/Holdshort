@@ -148,6 +148,15 @@ def build(args) -> dict:
         raise SystemExit("refusing: results.json and protocol.json execution-path-sha256 differ")
     verify_execution_path(res_pins)
     rule = protocol["pass-rule"]
+    # the request settings the calibration used: PROTOCOL-66 keeps them under "request" (temperature with them); an
+    # older protocol kept reasoning in its pass-rule and sent temperature 0 (Codex on ba7a119, P2)
+    request = protocol.get("request")
+    if isinstance(request, dict) and "reasoning" in request:
+        req_params = {"reasoning": request["reasoning"], "temperature": request.get("temperature", 0)}
+    elif "reasoning" in rule:
+        req_params = {"reasoning": rule["reasoning"], "temperature": 0}
+    else:
+        raise SystemExit("refusing: protocol.json names no reasoning setting (request.reasoning or pass-rule.reasoning)")
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
     if args.lead_model in models:
@@ -163,7 +172,7 @@ def build(args) -> dict:
             and r.get("reported-models") == [mid] and r.get("identity-ok") is True
         level = "smoke-qualified" if smoke else "not-qualified"
         pid = "openrouter-" + mid.replace("/", "-")
-        params = {"reasoning": rule["reasoning"], "temperature": 0}
+        params = dict(req_params)
         profiles.append({
             "id": pid,
             "provider": "xai",

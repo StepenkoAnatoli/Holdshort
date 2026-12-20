@@ -21,6 +21,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -2100,6 +2101,64 @@ class T21_AnErrorOnAnyChoiceIsNeverGraded(unittest.TestCase):
             with self.subTest(body=body):
                 if C.OR.provider_error(body):
                     self.assertTrue(C._provider_error({"response": body}))
+
+
+class T22_ThePolicyIsBuiltFromTheShippedProtocol(unittest.TestCase):
+    """Codex on ba7a119 (P2): the run-policy generator read protocol["pass-rule"]["reasoning"], but PROTOCOL-66 keeps
+    the request settings under "request", so building a policy from any completed 66-task calibration raised
+    KeyError: 'reasoning'. T14's fixtures used a made-up protocol with pass-rule.reasoning and no model, which hid it.
+    Here: the shipped PROTOCOL-66.json, one model result shaped as main() writes it, and the profile's request-params
+    taken from the protocol's request block. And calibration sends exactly the request the protocol declares, so the
+    policy never claims settings the calibration did not use."""
+
+    MID = "x-ai/grok-test"
+
+    def _cal(self, td, proto_raw):
+        cal = Path(td) / "cal"
+        cal.mkdir()
+        (cal / "protocol.json").write_bytes(proto_raw)
+        proto = json.loads(proto_raw)
+        model = {"label": "smoke-qualified", "status": "smoke-qualified", "passed": 60, "total": 66,
+                 "by-category": {"general-coding": "60/66"}, "repeat-matching": 12, "repeat-total": 12,
+                 "identity-ok": True, "complete": True, "reasons": [], "reported-models": [self.MID],
+                 "headroom": {"passed": True, "prompt-tokens": 100, "completion-tokens": 20},
+                 "cost-usd": 0.5, "tokens": 1000, "attempts": [], "repeats": []}
+        (cal / "results.json").write_text(json.dumps({
+            "protocol-sha256": hashlib.sha256(proto_raw).hexdigest(),
+            "execution-path-sha256": proto["execution-path-sha256"],
+            "finished-at": "2026-12-05T10:00:00Z", "models": {self.MID: model}}))
+        return cal
+
+    def test_a_policy_builds_from_the_shipped_protocol_with_a_model_result(self):
+        G = load("grok_run_policy_t22", GROK / "openrouter_run_policy.py")
+        raw = (TASKS / "PROTOCOL-66.json").read_bytes()
+        proto = json.loads(raw)
+        with tempfile.TemporaryDirectory() as td:
+            cal = self._cal(td, raw)
+            args = T14_RunPolicyHashesActualFilesAndProviderLimit._args(None, cal, td)
+            with mock.patch.object(G.OR, "live_prices", return_value={
+                    self.MID: {"input-per-mtok": 1.0, "output-per-mtok": 2.0}}):
+                doc = G.build(args)
+        prof = [p for p in doc["profiles"] if p.get("model") == self.MID]
+        self.assertEqual(len(prof), 1, doc["profiles"])
+        self.assertEqual(prof[0]["qualified-for"], [proto["pass-rule"]["category"]])
+        self.assertEqual(prof[0]["request-params"], {"reasoning": proto["request"]["reasoning"],
+                                                     "temperature": proto["request"]["temperature"]})
+
+    def test_calibration_sends_the_request_the_protocol_declares(self):
+        C = load("cal_request_t22", GROK / "openrouter_calibrate.py")
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_bytes())
+        sent = []
+        args = type("A", (), {"ledger": None, "request_log": None, "stop_at": 1.0})()
+        with mock.patch.object(C.OR, "chat", side_effect=lambda body, *a, **k: sent.append(body) or {}):
+            C.call(self.MID, [{"role": "user", "content": "x"}], 1, args, "t", {self.MID: {}})
+        self.assertEqual(sent[0]["reasoning"], proto["request"]["reasoning"])
+        self.assertEqual(sent[0]["temperature"], proto["request"]["temperature"])
+        # main()'s --max-tokens default (it has no parser function to ask): the protocol's max-tokens
+        m = re.search(r'add_argument\("--max-tokens", type=int, default=(\d+)\)',
+                      (GROK / "openrouter_calibrate.py").read_text(encoding="utf-8"))
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), proto["request"]["max-tokens"])
 
 
 def C_probe_problems(rec):
