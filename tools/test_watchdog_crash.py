@@ -205,6 +205,7 @@ class Crash(unittest.TestCase):
         self.state = self.dir / "state.json"
         self.pids: list[int] = []
         self.procs: list[subprocess.Popen] = []
+        self.outs: list = []
 
     def tearDown(self):
         for p in self.procs:
@@ -213,11 +214,13 @@ class Crash(unittest.TestCase):
                 p.wait(timeout=30)
         for pid in self.pids:
             kill_quietly(pid)
+        for out in self.outs:  # before rmtree: Windows cannot delete an open file (an addCleanup runs too late)
+            out.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def start(self, task: str, timeout: float, cmd: list[str], name: str = "first") -> subprocess.Popen:
         out = open(self.dir / f"{name}.out", "wb")
-        self.addCleanup(out.close)
+        self.outs.append(out)
         p = subprocess.Popen([sys.executable, str(TOOL), "--task-id", task, "--state", str(self.state), "--timeout", str(timeout),
                               "--escalation-out", str(self.dir / f"{name}.esc.json"), "--", *cmd], stdout=out, stderr=subprocess.STDOUT)
         self.procs.append(p)
