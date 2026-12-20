@@ -362,8 +362,10 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual((pair["shared"], pair["conflicted"]), ([name], [name]))
 
     def _write_bytes_name(self, raw: bytes, text: str) -> str:
-        name = os.fsdecode(raw)
         try:
+            # Inside the try: on Windows os.fsdecode is strict UTF-8, so a name that is not UTF-8 raises here, not
+            # at the write, and an NTFS name cannot hold it at all.
+            name = os.fsdecode(raw)
             (self.repo.root / name).write_text(text, encoding="utf-8")
         except (OSError, UnicodeError) as exc:  # e.g. macOS or Windows reject the name
             self.skipTest(f"this filesystem cannot hold {raw!r}: {exc}")
