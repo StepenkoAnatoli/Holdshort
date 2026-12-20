@@ -2130,8 +2130,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
     short name through a link to a directory that deep reached the owner). The preflight reads through links it
     makes, which must be answered so: one to /proc (followed, and passed through with ".."), one to the hidden entry
     (by os.lstat, os.readlink, follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and
-    "/.."), a relative one whose target, pipe:[1], is a link to /proc, and one to a directory of 4094 characters that
-    holds a link to /proc; and it reads the first two as links (os.lstat, os.readlink,
+    "/.."), a relative one whose target, pipe:[1], is a link to /proc, and one to a directory of 4094 bytes (its name
+    as os.fsencode gives it to the kernel, which counts bytes: Codex's eighty-ninth review, characters were counted,
+    so under a multibyte TMPDIR the fixture passed PATH_MAX and could not be made) that holds a link to /proc; and it
+    reads the first two as links (os.lstat, os.readlink,
     follow_symlinks=False, O_NOFOLLOW), which must not be refused. Outside the PID view it reads two pids
     relative to a descriptor of /proc (the owner not found, this process found), and in the "hidden" row one relative
     to a descriptor of /proc that the real os.open opened must be refused, so a stand-in that read such a path from
@@ -2162,7 +2164,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
     # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
     to_proc, to_entry, bracketed, alias, to_deep = (os.path.join(links, name)
                                                     for name in ("proc", "entry", "pipe:[1]", "alias", "deep"))
-    deep = [links]  # the directories down to one of 4094 characters (H3): with one more part, a name past PATH_MAX
+    deep = [links]  # the directories down to one of 4094 bytes (H3): with one more part, a name past PATH_MAX
 
     def unlinked():  # at the sweeper's exit (os.unlink and os.rmdir are not stood in for); a sweeper killed skips
         # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5)
@@ -2184,8 +2186,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
         for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
                            (bracketed, "/proc"), (alias, "pipe:[1]")):
             os.symlink(text, link)
-        while len(deep[-1]) < 4094:  # parts of 1 to 200 characters, never one of none
-            more = 4094 - len(deep[-1])
+        while len(os.fsencode(deep[-1])) < 4094:  # in bytes, as the kernel counts; parts of 1 to 200 ("d"s)
+            more = 4094 - len(os.fsencode(deep[-1]))
             deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
             os.mkdir(deep[-1])
         os.symlink(deep[-1], to_deep)
