@@ -146,7 +146,10 @@
 # staged content.
 #
 # Paths are read from git whole: a checkout's path may end in a newline or a
-# carriage return.
+# carriage return. No refusal names one: a path can hold what a terminal takes
+# for a control (a bidi override such as U+202E, CSI as C2 9B), and the escaping
+# the gate gives such a name is Python's (tools/run_regression.py, _shown()).
+# Each refusal says which condition failed instead (break test of a324284, H1).
 set -u
 
 refuse() {
@@ -180,7 +183,8 @@ case "$IDX" in
 esac
 git_path rev-parse --show-toplevel || refuse "cannot find the working tree's root"
 REPO_ROOT="$GOT"
-cd "$REPO_ROOT" || refuse "cannot enter $REPO_ROOT"
+# bash's own complaint names the path: it is not shown.
+cd "$REPO_ROOT" 2>/dev/null || refuse "cannot enter the working tree's root"
 git_path rev-parse --absolute-git-dir || refuse "cannot find the repository's git directory"
 OWN_GIT_DIR="$GOT"
 git_path rev-parse --path-format=absolute --git-common-dir \
@@ -245,12 +249,22 @@ if git_path rev-parse --absolute-git-dir; then
   FOUND_GIT_DIR="$GOT"
   git_path rev-parse --path-format=absolute --git-common-dir && FOUND_COMMON_DIR="$GOT"
 fi
-[ -n "$FOUND_GIT_DIR" ] && [ "$FOUND_GIT_DIR" = "$OWN_GIT_DIR" ] \
-  && [ -n "$FOUND_COMMON_DIR" ] && [ "$FOUND_COMMON_DIR" = "$OWN_COMMON_DIR" ] \
-  || refuse "the checkout $REPO_ROOT does not lead git to the repository this commit uses" \
-       "(git directory $OWN_GIT_DIR, common directory $OWN_COMMON_DIR): it is named from" \
-       "outside the checkout (GIT_DIR, GIT_COMMON_DIR, --git-dir or core.worktree); commit" \
-       "with git finding it from the checkout's own .git"
+if [ -z "$FOUND_GIT_DIR" ]; then
+  WHY="from the checkout git finds no repository"
+elif [ "$FOUND_GIT_DIR" != "$OWN_GIT_DIR" ]; then
+  WHY="from the checkout git finds another git directory"
+elif [ -z "$FOUND_COMMON_DIR" ]; then
+  WHY="from the checkout git cannot find the common git directory"
+elif [ "$FOUND_COMMON_DIR" != "$OWN_COMMON_DIR" ]; then
+  WHY="from the checkout git finds another common git directory"
+else
+  WHY=""
+fi
+[ -z "$WHY" ] \
+  || refuse "the checkout does not lead git to the repository this commit uses ($WHY):" \
+       "its git directory or common git directory is named from outside the checkout" \
+       "(GIT_DIR, GIT_COMMON_DIR, --git-dir or core.worktree); commit with git finding" \
+       "it from the checkout's own .git"
 
 PARENT=""
 WT=""

@@ -1477,6 +1477,40 @@ class FailClosed(HookCase):
         self.assert_dirt_untouched(s, "untracked")
         self.assertEqual(len(s.worktrees()), 1)
 
+    def test_a_working_tree_root_the_hook_cannot_enter_refuses_naming_no_path(self):
+        """Break test of a324284, H1: the hook refused with "cannot enter <the root>", the path
+        raw, so a root whose name holds E2 80 AE (U+202E, a bidi override) or C2 9B (CSI)
+        reached the terminal as those bytes, under any locale. git cannot be made to name a root
+        the hook cannot enter through `git commit` (git puts its own exec-path first on a hook's
+        PATH), so the hook runs as git runs it, from the checkout, with a git first on PATH that
+        names such a root, one that is not there, and is the real git for every other command.
+        The refusal says what failed and names no path."""
+        if sys.platform == "win32":
+            self.skipTest("a POSIX shell script stands in for git")
+        s = self.scratch()
+        real_git = shutil.which("git", path=s.env["PATH"])
+        self.assertIsNotNone(real_git, "precondition: git is installed")
+        bin_dir = s.root / "bin"
+        bin_dir.mkdir()
+        gone = os.fsencode(str(s.root)) + b"/gone\xe2\x80\xae\xc2\x9b"
+        (bin_dir / "git").write_bytes(
+            b"#!/bin/sh\n"
+            b'if [ "$1 $2" = "rev-parse --show-toplevel" ]; then printf \'%s\\n\' \'' + gone + b"'; exit 0; fi\n"
+            b'exec \'' + os.fsencode(real_git) + b'\' "$@"\n')
+        (bin_dir / "git").chmod(0o755)
+        env = dict(s.env, PATH=str(bin_dir) + os.pathsep + s.env["PATH"])
+        found = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=s.repo, env=env,
+                               capture_output=True, timeout=60)
+        self.assertEqual(found.stdout, gone + b"\n", "precondition: the stand-in names that root")
+        done = subprocess.run(["bash", str(s.repo / ".githooks" / "pre-commit")], cwd=s.repo, env=env,
+                              capture_output=True, timeout=120)
+        output = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 1, output)
+        self.assertIn(b"pre-commit: cannot enter the working tree's root \xe2\x80\x94 commit refused", output)
+        self.assertNotIn(os.fsencode(str(s.root)), output, "the refusal names no path")
+        self.assertNotIn(b"\xe2\x80\xae", output)
+        self.assertFalse(s.record.exists(), "the gate must not run")
+
     def test_a_tool_that_cannot_run_refuses_the_commit(self):
         # With only git, bash, python3 (for the gate), mktemp, cp and rm on PATH, the hook
         # commits, and no command it runs is missing: it uses nothing else. Without any one
@@ -1570,9 +1604,12 @@ class FailClosed(HookCase):
         # With no .git in the checkout, git finds the repository only through GIT_DIR (or
         # --git-dir), and the gate, which finds it from the checkout, could not: the hook
         # refuses before it makes anything. Inside another repository, the checkout would lead
-        # git to that one.
-        for case in ("GIT_DIR and core.worktree", "--git-dir and --work-tree",
-                     "inside another repository"):
+        # git to that one. The refusal says which, and names no path: it named the checkout and
+        # the git directory raw, controls and all (break test of a324284, H1).
+        for case, why in (("GIT_DIR and core.worktree", "from the checkout git finds no repository"),
+                          ("--git-dir and --work-tree", "from the checkout git finds no repository"),
+                          ("inside another repository",
+                           "from the checkout git finds another git directory")):
             with self.subTest(case=case):
                 s = self.scratch()
                 gitdir = s.root / "separate.git"
@@ -1601,7 +1638,8 @@ class FailClosed(HookCase):
                                       text=True, encoding="utf-8", timeout=300)
                 output = done.stdout + done.stderr
                 self.assertNotEqual(done.returncode, 0, output)
-                self.assertIn("does not lead git to the repository this commit uses", output)
+                self.assertIn(f"does not lead git to the repository this commit uses ({why})", output)
+                self.assertNotIn(str(s.root), output, "the refusal names no path")
                 self.assertFalse(s.record.exists(), "the gate must not run")
                 self.assertEqual(read("rev-parse", "HEAD"), head)
                 self.assertEqual(read("ls-files", "-s"), staged)
@@ -1815,8 +1853,9 @@ class RepositoryEnvironment(HookCase):
 
     def test_a_common_directory_of_another_repository_refuses(self):
         # With GIT_COMMON_DIR naming another repository, git from the checkout finds a
-        # different one than the commit uses: refused before anything is made. The other one is
-        # a clone that also runs .githooks, so that `git commit` gets as far as the hook.
+        # different one than the commit uses: refused before anything is made, saying so and
+        # naming no path (break test of a324284, H1). The other one is a clone that also runs
+        # .githooks, so that `git commit` gets as far as the hook.
         s = self.scratch()
         other = s.root / "other"
         s.git("clone", "-q", "--no-local", str(s.repo), str(other), cwd=s.root)
@@ -1838,7 +1877,9 @@ class RepositoryEnvironment(HookCase):
             del s.env["GIT_COMMON_DIR"]
         output = done.stdout + done.stderr
         self.assertNotEqual(done.returncode, 0, output)
-        self.assertIn("does not lead git to the repository this commit uses", output)
+        self.assertIn("does not lead git to the repository this commit uses (from the checkout git finds "
+                      "another common git directory)", output)
+        self.assertNotIn(str(s.root), output, "the refusal names no path")
         self.assertFalse(s.record.exists(), "the gate must not run")
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         self.assertEqual(s.out("ls-files", "-s"), staged)
