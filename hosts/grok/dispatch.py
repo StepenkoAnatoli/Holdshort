@@ -1019,20 +1019,26 @@ def _pair_mode_preflight(path: Path, real: bool):
     present = [p for p in (path, auth_path) if os.path.lexists(p)]
     if len(present) == 1:  # a half pair: _reserve always refuses it when the file it has holds records (H2)
         try:
-            held = os.lstat(present[0]).st_size
+            held = os.lstat(present[0])
         except FileNotFoundError:  # moved aside since: _reserve decides
             return None
-        if not held:  # an empty file beside a missing one: _reserve makes the pair
+        if not held.st_size:  # an empty file beside a missing one: _reserve makes the pair
             return None
         missing = [p for p in (path, auth_path) if p not in present]
         # the two lexists() results were taken apart: a dispatcher may have created and filled the whole pair between
         # them (Codex on 8a2da9c, P2). A writer creates both names before it writes a record, so a partner still
         # missing after the records were seen is a real half pair; one that has appeared is read under the locks below.
-        # The held file is rechecked too: moved aside since, the pair is left to _reserve (break test of 0c40bf0, H1's
-        # class)
-        if not os.path.lexists(present[0]):
-            return None
         if not any(os.path.lexists(p) for p in missing):
+            # the held file is rechecked last, by identity and size: moved aside, or swapped for another file (an empty
+            # one is a new pair to _reserve), since it was seen, the pair is left to _reserve (the break tests of
+            # 0c40bf0 and 0f1d29b). A lock-free snapshot: an operator's move after this last check still meets the
+            # refusal, which the README's steps (stop every dispatcher first) rule out, and nothing is sent either way
+            try:
+                again = os.lstat(present[0])
+            except FileNotFoundError:
+                return None
+            if (again.st_dev, again.st_ino) != (held.st_dev, held.st_ino) or not again.st_size:
+                return None
             return _incomplete_pair_problem((path, auth_path), missing, present)
     elif not present:
         return None

@@ -6768,5 +6768,63 @@ class BT31_BreakTestOf0c40bf0(Base):
         self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # a new pair now
 
 
+
+class BT32_BreakTestOf0f1d29b(Base):
+    """The break test of 0f1d29b on #187: the half-pair refusal rechecked the held file by name, before the partner. A
+    held file swapped for an empty one (H2), or moved aside while the partner was rechecked (H1), was refused as half,
+    which _reserve then accepts as a new pair. The held file is now rechecked last, by identity and size."""
+
+    def half_pair(self, name):
+        D = load("dispatch.py")
+        L = self.dir / name / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        L.unlink()  # the auth ledger holds records, the ledger is missing
+        return D, L, A
+
+    def test_h2_a_held_file_swapped_for_an_empty_one_is_left_to_the_reservation(self):
+        D, L, A = self.half_pair("swapped")
+        real_lstat, seen = os.lstat, []
+
+        def lstat(p, *a, **k):
+            r = real_lstat(p, *a, **k)
+            if str(p) == str(A):
+                seen.append(1)
+                if len(seen) == 2:  # right after the preflight's size read (the first lstat is inside lexists)
+                    A.rename(A.with_name(A.name + ".aside"))
+                    A.write_bytes(b"")
+                    A.chmod(0o600)
+            return r
+        os.lstat = lstat
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.lstat = real_lstat
+        self.assertTrue(A.exists() and A.read_bytes() == b"", "the held file was not swapped for an empty one")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # one empty file: a new pair
+
+    def test_h1_a_held_file_moved_aside_while_the_partner_is_rechecked_is_left_to_the_reservation(self):
+        D, L, A = self.half_pair("moved-late")
+        real_lexists, seen = os.path.lexists, []
+
+        def lexists(p):
+            r = real_lexists(p)
+            if str(p) == str(L):
+                seen.append(1)
+                if len(seen) == 2:  # the partner's recheck: the held file goes while it runs
+                    A.rename(A.with_name(A.name + ".aside"))
+            return r
+        os.path.lexists = lexists
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.path.lexists = real_lexists
+        self.assertFalse(A.exists(), "the held file was not moved aside during the partner's recheck")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # both gone: a new pair
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
