@@ -223,6 +223,16 @@ if mode == "lock-parent":
 if mode == "lock-tmpdir":
     # The TMPDIR the hook made its temporary directory in; the gate inherits it.
     pathlib.Path(os.environ["TMPDIR"]).chmod(0)
+if mode == "lock-entry":
+    # The worktree is no longer one (break-gitfile), and a directory in it cannot be emptied: git
+    # cannot remove it, nor can rm, so its entry in the repository's git directory stays.
+    with open(".git", "r+", encoding="utf-8", newline="") as gitfile:
+        gitfile.truncate()
+        gitfile.write("gitdir: /nonexistent\n")
+    locked = pathlib.Path("locked")
+    locked.mkdir()
+    (locked / "f").write_text("x", encoding="utf-8")
+    locked.chmod(0o500)
 sys.exit(1 if mode in ("fail", "scratch-config fail") or any(MARKER in t for t in contents.values())
          else 0)
 '''
@@ -1686,6 +1696,8 @@ class FailClosed(HookCase):
             done = s.through_hook("commit", "-m", "x")
             self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit")
             self.assertIn("was not removed — commit refused", done.stdout + done.stderr)
+            self.assertNotIn(str(s.repo), done.stdout + done.stderr,
+                             "the refusal names no path in the checkout")
             self.assertEqual(s.out("rev-parse", "HEAD"), head)
         finally:
             for locked in s.tmpdir.glob("*/locked"):
@@ -1709,12 +1721,41 @@ class FailClosed(HookCase):
         self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
         self.assertIn("could not remove the gate's temporary worktree", output)
         self.assertIn("was not removed — commit refused", output)
+        self.assertNotIn(str(s.repo), output, "the refusal names no path in the checkout")
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         self.assertEqual(s.out("ls-files", "-s"), staged)
         left = os.listdir(s.tmpdir)
         self.assertEqual(len(left), 1, "the temporary directory was really left behind")
         self.assertIn(str(s.tmpdir / left[0]), output, "the message names what is left")
         shutil.rmtree(s.tmpdir / left[0])
+        s.git("worktree", "prune")
+        self.assert_no_leftovers(s)
+
+    def test_a_worktree_entry_left_behind_is_named_by_its_name(self):
+        """Break test of a324284, H1 (a): the entry of a worktree the hook cannot remove is in the
+        repository's git directory, here in the checkout, and the refusal named it by its path,
+        the checkout's name and all. It names it by its name now."""
+        self.skip_unless_permissions_bind()
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        s.set_gate("lock-entry")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            for locked in s.tmpdir.glob("*/*/locked"):
+                locked.chmod(0o700)
+        output = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
+        self.assertIn("was not removed — commit refused", output)
+        entries = os.listdir(s.repo / ".git" / "worktrees")
+        self.assertEqual(len(entries), 1, "precondition: the worktree's entry is left behind")
+        self.assertNotIn(str(s.repo), output, "the refusal names no path in the checkout")
+        self.assertIn(f"its entry worktrees/{entries[0]} in the repository's git directory", output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        for left in os.listdir(s.tmpdir):
+            shutil.rmtree(s.tmpdir / left)
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
 

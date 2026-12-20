@@ -146,10 +146,13 @@
 # staged content.
 #
 # Paths are read from git whole: a checkout's path may end in a newline or a
-# carriage return. No refusal names one: a path can hold what a terminal takes
-# for a control (a bidi override such as U+202E, CSI as C2 9B), and the escaping
-# the gate gives such a name is Python's (tools/run_regression.py, _shown()).
-# Each refusal says which condition failed instead (break test of a324284, H1).
+# carriage return. No refusal names one, or a path in the repository's git
+# directory: a path can hold what a terminal takes for a control (a bidi
+# override such as U+202E, CSI as C2 9B), and the escaping the gate gives such a
+# name is Python's (tools/run_regression.py, _shown()). Each refusal says which
+# condition failed instead; a temporary worktree left behind is named under
+# $TMPDIR, and its entry in the git directory by its name (break test of
+# a324284, H1).
 set -u
 
 refuse() {
@@ -300,10 +303,15 @@ cleanup() {
   if [ "$REMOVE_EXIT" -ne 0 ] || { [ -n "$PARENT" ] && [ -e "$PARENT" ]; }; then
     CLEANUP_FAILED=" $PARENT"
   fi
-  if [ -n "$ADMIN" ] && [ -e "$ADMIN" ]; then CLEANUP_FAILED="$CLEANUP_FAILED $ADMIN"; fi
+  # The worktree's entry is in the repository's git directory, which can be in the
+  # checkout: it is named by its name, not its path (see the header).
+  if [ -n "$ADMIN" ] && [ -e "$ADMIN" ]; then
+    CLEANUP_FAILED="$CLEANUP_FAILED${CLEANUP_FAILED:+,} its entry worktrees/${ADMIN##*/}"
+    CLEANUP_FAILED="$CLEANUP_FAILED in the repository's git directory"
+  fi
   if [ -n "$CLEANUP_FAILED" ]; then
     echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
-         "(remove it with: git worktree remove --force $WT; rm -rf $PARENT)" >&2
+         "(remove it with: git worktree remove --force $WT; rm -rf $PARENT; git worktree prune)" >&2
   fi
   PARENT=""; WT=""; ADMIN=""
   trap 'exit 129' HUP
