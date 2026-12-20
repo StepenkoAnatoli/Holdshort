@@ -219,6 +219,7 @@ CHECKS = [
     ("test_watch_app_db_secrets", [sys.executable, "tools/test_watch_app_db_secrets.py"]),
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
+    ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
 ]
 
 
