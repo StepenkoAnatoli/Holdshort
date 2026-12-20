@@ -872,19 +872,20 @@ class LocalState(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
-    def test_a_checkout_s_controls_are_escaped_in_every_line_that_names_it(self):
+    def test_a_checkout_s_controls_are_escaped_in_every_line_the_gate_writes_naming_it(self):
         """Owner's decision on known limit 2, "Escape them": under the ASCII locale the refusals and the failure summary
         wrote the bytes of the checkout's name raw (since 4171b61's H2), and the `== name ==` lines and the line naming
         the checkout audited wrote it raw under any locale, so a name holding E2 80 AE (U+202E, a bidi override) or C2
-        9B (CSI) reached the terminal as those bytes, or as those characters. Each line that names the checkout now
-        escapes them, as repr() escapes them: `\\udce2\\udc80\\udcae` and `\\udcc2\\udc9b` under the ASCII locale on
-        Linux, `\\u202e` and `\\x9b` under a UTF-8 one (C.UTF-8) and where Python decodes names as UTF-8 under the ASCII
-        locale, as on macOS: a stand-in here, UTF-8 mode with an ASCII stdout (break test of a324284, H5). ESC is
-        escaped too, under an iso2022_jp console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). A
-        lone 9B after the bytes of a printable character is escaped and they are written back, under either locale (GPT
-        review of a324284). U+015B (C5 9B), a printable character whose 9B a console reading 8-bit C1 controls takes for
-        CSI, is written as its bytes under either locale (break test of a324284, H2: a known limit). The gate refuses a
-        checkout at each name; then a driver runs it on one, with a home check that fails there. Controls:
+        9B (CSI) reached the terminal as those bytes, or as those characters. Each line the gate itself writes that
+        names the checkout now escapes them, as repr() escapes them: `\\udce2\\udc80\\udcae` and `\\udcc2\\udc9b` under
+        the ASCII locale on Linux, `\\u202e` and `\\x9b` under a UTF-8 one (C.UTF-8) and where Python decodes names as
+        UTF-8 under the ASCII locale, as on macOS: a stand-in here, UTF-8 mode with an ASCII stdout (break test of
+        a324284, H5). ESC is escaped too, under an iso2022_jp console, beside a byte apart() writes back (GPT review of
+        6d82ef5, R50-F1). A lone 9B after the bytes of a printable character is escaped and they are written back, under
+        either locale (GPT review of a324284). U+015B (C5 9B), a printable character whose 9B a console reading 8-bit C1
+        controls takes for CSI, is written as its bytes under either locale (break test of a324284, H2: a known limit).
+        The gate refuses a checkout at each name; then a driver runs it on one, with a home check that fails there and
+        prints nothing: the checks' own lines are not covered (break test of a324284, H1: a known limit). Controls:
         `caf\\xc3\\xa9` and `lat\\xe9`, whose bytes read as printable characters, are written as their bytes, as before."""
         drive = ("import importlib.util, sys\n"
                  "from pathlib import Path\n"
