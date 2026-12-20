@@ -2075,23 +2075,42 @@ def hide_from_proc(mode: str, owner: int) -> None:
     included, reads as it is. It answered ENOENT for all of /proc before, so a pid sweep that asks first whether /proc
     shows its own view (as alive() and production do), or that looks for the lock's holder in /proc/<pid>/fd, fell back
     to the lock and passed both hidden rows (the break test of 5b74ae4, H1 and H2). os.access answers False, as the
-    call does. Each kind of read is shown answered so before the sweep, or the sweeper exits non-zero and its row fails.
-    It is Python-level, and covers only the calls named here as builtins, io, os and 3.10's pathlib accessor bind them
-    when it is made: not a copy bound elsewhere before it (glob's, from 3.13), a native call, another process (ps) or a
-    read relative to a /proc descriptor already open (GPT's eighty-second review). The real case is the test's PID
-    namespace row."""
+    call does. A path given relative to a directory's descriptor (dir_fd), and a descriptor given as the path (a
+    listing by descriptor, as os.fwalk makes), are read as the file that descriptor names, its /proc/self/fd link read
+    with the real os.readlink (the break test of e40e7c2, H1: they were read as relative to the working directory, or
+    as no name, so a sweep that opened /proc through a descriptor of / saw the owner). Each kind of read is shown
+    answered so before the sweep, os.open's and those relative to a descriptor included, and outside the PID view each
+    listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
+    review), or the sweeper exits non-zero and its row fails. It is Python-level, and covers only the calls named here
+    as builtins, io, os and 3.10's pathlib accessor bind them when it is made: not a copy bound elsewhere before it
+    (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
+    view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
+    (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
+    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). The real case is
+    the test's PID namespace row."""
     import builtins
     import io
     import pathlib
     refused = mode == "hidden"
     names = {str(owner), str(owner).encode()}
+    readlink = os.readlink  # the real one, taken before any stand-in: the file a descriptor names
 
-    def absolute(path: object, listing: bool) -> str:
+    def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
+        try:
+            return readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return ""
+
+    def absolute(path: object, listing: bool, dir_fd: object = None) -> str:
         if path is None:  # no path given: a listing reads the working directory
             path = "." if listing else ""
-        name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""  # a descriptor: not by name
-        if name and not name.startswith("/"):  # a relative path, from the working directory (asked only then)
-            name = os.path.join(os.getcwd(), name)
+        if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
+            return described(path)
+        name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
+        if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else the working
+            # directory (each asked only then); where that file cannot be read, no name
+            base = described(dir_fd) if isinstance(dir_fd, int) else os.getcwd()
+            name = os.path.join(base, name) if base else ""
         return "/" + os.path.normpath(name).lstrip("/") if name else ""  # //proc and /proc/../proc too
 
     def hidden(name: str) -> bool:
@@ -2126,7 +2145,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
         access, scandir = real is os.access, real is os.scandir
 
         def call(*args, **kwargs):
-            name = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")), listing)
+            name = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")), listing, kwargs.get("dir_fd"))
             if hidden(name):
                 if access:
                     return False
@@ -2160,15 +2179,29 @@ def hide_from_proc(mode: str, owner: int) -> None:
     # owner left out of /proc's listing while the sweeper's own /proc reads as it is
     target = "/proc/self" if refused else f"/proc/{owner}"
     answered = PermissionError if refused else FileNotFoundError
+    directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+
     def opened():
         with open(f"{target}/stat"):
             pass
 
+    def relative(read):  # READ given a descriptor of /, which is closed after it
+        root = os.open("/", directory)
+        try:
+            read(root)
+        finally:
+            os.close(root)
+
     reads_of = [opened, lambda: pathlib.Path(f"{target}/stat").read_text(),
+                lambda: os.close(os.open(f"{target}/stat", os.O_RDONLY)),
                 lambda: os.stat(target), lambda: os.lstat(target), lambda: os.readlink(f"{target}/exe"),
-                lambda: os.listdir(f"{target}/fd"), lambda: os.scandir(f"{target}/fd")]
+                lambda: os.listdir(f"{target}/fd"), lambda: os.scandir(f"{target}/fd"),
+                lambda: relative(lambda root: os.close(os.open(f"{target[1:]}/stat", os.O_RDONLY, dir_fd=root))),
+                lambda: relative(lambda root: os.stat(target[1:], dir_fd=root))]
     if refused:
-        reads_of += [lambda: os.listdir("/proc"), lambda: os.scandir("/proc")]
+        reads_of += [lambda: os.listdir("/proc"), lambda: os.scandir("/proc"),
+                     lambda: os.close(os.open("/proc", directory)),
+                     lambda: relative(lambda root: os.close(os.open("proc", directory, dir_fd=root)))]
     for number, read in enumerate(reads_of):
         try:
             read()
@@ -2185,10 +2218,26 @@ def hide_from_proc(mode: str, owner: int) -> None:
             except ProcessLookupError:
                 continue
             raise SystemExit(f"hide_from_proc({mode!r}): pid {owner} was found by kill or pidfd_open")
-        with os.scandir("/proc") as entries:
-            listed = [e.name for e in entries]
-        if str(owner) in os.listdir("/proc") or str(owner) in listed or str(os.getpid()) not in listed:
-            raise SystemExit(f"hide_from_proc({mode!r}): /proc's listing shows the owner, or not this process")
+        def by_descriptor(read):  # READ given a descriptor of /proc, opened through one of / (as os.fwalk opens it)
+            listings = []
+            relative(lambda root: listings.append(at(read, os.open("proc", directory, dir_fd=root))))
+            return listings[0]
+
+        def at(read, fd):
+            try:
+                return read(fd)
+            finally:
+                os.close(fd)
+
+        def scanned(where):
+            with os.scandir(where) as entries:
+                return [e.name for e in entries]
+        listings = {"listdir": os.listdir("/proc"), "scandir": scanned("/proc"),
+                    "listdir by descriptor": by_descriptor(os.listdir), "scandir by descriptor": by_descriptor(scanned)}
+        for how, listed in listings.items():
+            if str(owner) in listed or str(os.getpid()) not in listed:
+                raise SystemExit(f"hide_from_proc({mode!r}): /proc's listing ({how}) shows the owner, or not this "
+                                 "process")
         pathlib.Path("/proc/self/status").read_text()  # its own view as it is: raises if not
 
 
