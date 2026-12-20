@@ -13649,6 +13649,36 @@ test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each led
   assert.deepEqual(grew, []);
 });
 
+// R56-F2: the decision index (R55-F2) keys each task's decisions by its id in a Map, which matches NaN with NaN, where the
+// ledger scan beside it compares ids with ===, which does not: in records computeDecision is given, which nothing checks
+// (the ledger reader requires a task id to be a string), two dispatches of a task whose id is NaN found their decision
+// through the index, though the scan finds none, so their failures proposed a demotion. A dispatch's decision is now
+// looked up only for a task id that is a string, by the index and the scan alike; one whose id is an object, which both
+// found by reference, has none either
+test('GPT review of #193, round 56 (R56-F2): a dispatch whose task id is not a string has no decision, through the decision index as through the ledger scan', () => {
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  const proposed = (label, task) => {
+    // a decision, then two dispatches made under it (by decision-seq), each verification-failed, the decision filed as a fix
+    const records = [
+      { 'task-id': task, seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
+      { 'task-id': task, seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': task, seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': 2 },
+      { 'task-id': task, seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': task, seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
+    ];
+    const catMap = { [task]: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
+  };
+  const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
+  assert.deepEqual([proposed('task id NaN', NaN), proposed('task id an object', {}), proposed('task id a string', 'r562')], [
+    'task id NaN: cc-opus-high, no proposal',
+    'task id an object: cc-opus-high, no proposal',
+    // control: a string id, as the ledger reader requires
+    'task id a string: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
+  ]);
+});
+
 // a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
 // tokens at the given output rates per million, with `overhead` tokens of brief overhead (H2, H5)
 const tiePolicy = (lead, haiku, tokens, overhead) => {

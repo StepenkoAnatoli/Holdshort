@@ -2599,8 +2599,12 @@ function usageSummaryLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TR
 // one (written before the field) was made under the task's latest decision before it. With `byTask` (decisionsByTask),
 // the one its decision-seq names is looked up by seq, and the latest before it is found by bisection where the task's
 // decision seqs rise, as the ledger reader requires; elsewhere (records computeDecision is given, which are not checked)
-// the task's decisions are read as before, with the same answer (GPT review of #193, round 55: R55-F2)
+// the task's decisions are read as before, with the same answer (GPT review of #193, round 55: R55-F2). A dispatch whose
+// task id is not a string, which the ledger reader refuses, has none: the index is a Map, which matches NaN with NaN, and
+// the scan compares ids with ===, which does not, so in records computeDecision is given a dispatch of task NaN found its
+// decision through the index and none through the scan (GPT review of #193, round 56: R56-F2)
 function decisionOf(records, disp, byTask = null) {
+  if (typeof disp['task-id'] !== 'string') return null;
   if (byTask) {
     const t = byTask.get(disp['task-id']);
     if (!t) return null;
@@ -2627,8 +2631,9 @@ function decisionOf(records, disp, byTask = null) {
 // a Brief it carries must be that decision's. outcome and a reference check it alike: outcome checked the Outcome's
 // Brief against the dispatch's alone, so it recorded an Outcome for a dispatch whose decision-seq named no decision,
 // which no reference to it could then resolve (GPT review of #193, round 49: R49-5). `where` names the ledger
-// a task's decision records in ledger order, from `byTask` (decisionsByTask) when given, else from the ledger
-const decisionsOfTask = (records, task, byTask = null) => (byTask ? byTask.get(task)?.list ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task));
+// a task's decision records in ledger order, from `byTask` (decisionsByTask) when given, else from the ledger; none for a
+// task id that is not a string, by either (R56-F2)
+const decisionsOfTask = (records, task, byTask = null) => (typeof task !== 'string' ? [] : byTask ? byTask.get(task)?.list ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task));
 // every task's decision records, read once: in ledger order (`list`), by seq (`bySeq`, the first at each), and whether
 // their seqs rise (`rising`). learn found the decision behind each outcome by reading the whole ledger, so it grew with
 // the square of the ledger, and so did decide, the dispatch recheck and rate (24000 records took 1.2 to 2 s in
