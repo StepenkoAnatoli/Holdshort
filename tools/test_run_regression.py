@@ -750,7 +750,7 @@ class LocalState(unittest.TestCase):
     def test_say_escapes_a_byte_before_what_its_codec_cannot_read(self):
         """GPT review of 6d82ef5, R50-F1: to see whether the codec reads a byte apart from what follows it, _say()
         decoded the bytes after it, and an iso2022 codec reads no ESC `$` X, under surrogateescape too: for
-        `x\\udcc3` and ESC `$` X, as a checkout's name can be in main's raw `== name ==` line, _say() raised
+        `x\\udcc3` and ESC `$` X, as a checkout's name was in main's `== name ==` line, raw, _say() raised
         UnicodeDecodeError and the line was never written. Such a byte is escaped now and the line completed, in each
         iso2022 codec. Controls: a byte between two Japanese characters, or before a space, which the codec reads
         apart, is written back as before and reads as the line."""
@@ -804,14 +804,20 @@ class LocalState(unittest.TestCase):
         backslash of the name followed by `udcc3` stays doubled, a surrogate below U+DC80 (no byte) stays escaped,
         and where the file system's names are decoded otherwise (Windows: surrogatepass) repr() stands. Break test of
         0e2efff, H2: a character the locale decoded stays as repr() shows it, a no-break space and a bidi mark
-        escaped, as the docstring and the CHANGELOG now say."""
+        escaped, as the docstring and the CHANGELOG now say. Owner's decision on known limit 2, "Escape them": the
+        bytes of a character a terminal would not show as text are escaped too, U+202E (E2 80 AE) and CSI (C2 9B, or a
+        lone 9B), where those of a printable one (C3 A9, a lone E9, E2 82 AC) are left as they are."""
         for value, named in (("plain 'quote'", "\"plain 'quote'\""),
                              ("caf\udcc3\udca9", "'caf\udcc3\udca9'"),
                              ("a\\udcc3 \udcc3", "'a\\\\udcc3 \udcc3'"),
                              ("a\\\udcc3", "'a\\\\\udcc3'"),
                              ("below \udc41", "'below \\udc41'"),
                              ("line\nend\udcff", "'line\\nend\udcff'"),
-                             ("a\u00a0b \u202ec\udcc3", "'a\\xa0b \\u202ec\udcc3'")):
+                             ("a\u00a0b \u202ec\udcc3", "'a\\xa0b \\u202ec\udcc3'"),
+                             ("bidi \udce2\udc80\udcae csi \udcc2\udc9b \udc9b",
+                              "'bidi \\udce2\\udc80\\udcae csi \\udcc2\\udc9b \\udc9b'"),
+                             ("text \udcc3\udca9\udce9\udce2\udc82\udcac",
+                              "'text \udcc3\udca9\udce9\udce2\udc82\udcac'")):
             with self.subTest(value=value):
                 with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
                     self.assertEqual(gate._named(value), named)
@@ -861,6 +867,66 @@ class LocalState(unittest.TestCase):
                     self.assertNotIn(b"Traceback", done.stderr)
                     self.assertIn(said, done.stdout)
                     self.assertNotIn(b"\\udc", done.stdout)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
+    def test_a_checkout_s_controls_are_escaped_in_every_line_that_names_it(self):
+        """Owner's decision on known limit 2, "Escape them": under the ASCII locale the refusals and the failure
+        summary wrote the bytes of the checkout's name raw (since 4171b61's H2), and the `== name ==` lines and the
+        line naming the checkout audited wrote it raw under any locale, so a name holding E2 80 AE (U+202E, a bidi
+        override) or C2 9B (CSI) reached the terminal as those bytes, or as those characters. Each line that names the
+        checkout now escapes them, as repr() escapes them: `\\udce2\\udc80\\udcae` and `\\udcc2\\udc9b` under the
+        ASCII locale, `\\u202e` and `\\x9b` under a UTF-8 one (C.UTF-8). ESC is escaped too, under an iso2022_jp
+        console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). The gate refuses a checkout at
+        each name; then a driver runs it on one, with a home check that fails there. Controls: `caf\\xc3\\xa9` and
+        `lat\\xe9`, whose bytes read as printable characters, are written as their bytes, as before."""
+        drive = ("import importlib.util, sys\n"
+                 "from pathlib import Path\n"
+                 "spec = importlib.util.spec_from_file_location('rr', sys.argv[1])\n"
+                 "rr = importlib.util.module_from_spec(spec); spec.loader.exec_module(rr)\n"
+                 "rr.local_state_root = lambda value: Path(value)\n"
+                 "fails = \"import sys; sys.exit(0 if '--committed-tree' in sys.argv else 3)\"\n"
+                 "rr.CHECKS = [('credential_hygiene', [sys.executable, '-c', fails])]\n"
+                 "sys.exit(rr.main([rr.LOCAL_STATE_OPTION, sys.argv[2]]))\n")
+        ascii_locale = dict(LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+        utf8_locale = dict(LC_ALL="C.UTF-8", LANG="C.UTF-8", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+        iso2022 = dict(ascii_locale, PYTHONIOENCODING="iso2022_jp:surrogateescape")
+        risky = b"a\xe2\x80\xaeb\xc2\x9bc"
+        cases = (("ASCII", ascii_locale, risky, b"a\\udce2\\udc80\\udcaeb\\udcc2\\udc9bc"),
+                 ("UTF-8", utf8_locale, risky, b"a\\u202eb\\x9bc"),
+                 ("ASCII, iso2022_jp", iso2022, risky, b"a\\udce2\\udc80\\udcaeb\\udcc2\\udc9bc"),
+                 ("ASCII, iso2022_jp", iso2022, b"x\xc3\x1b$X", b"x\xc3\\x1b$X"),
+                 ("ASCII, control", ascii_locale, b"caf\xc3\xa9", b"caf\xc3\xa9"),
+                 ("UTF-8, control", utf8_locale, b"caf\xc3\xa9", b"caf\xc3\xa9"),
+                 ("ASCII, control", ascii_locale, b"lat\xe9", b"lat\xe9"),
+                 ("UTF-8, control", utf8_locale, b"lat\xe9", b"lat\xe9"))
+        with tempfile.TemporaryDirectory() as td:
+            top = os.fsencode(str(Path(td).resolve()))
+            for case, locale, name, shown in cases:
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+                env.update(locale)
+                with self.subTest(case=case, name=name):
+                    if locale is utf8_locale:
+                        codecs = subprocess.run([sys.executable, "-c", "import sys; print(sys.getfilesystemencoding(), "
+                                                 "sys.stdout.errors)"], env=env, capture_output=True, text=True)
+                        if codecs.stdout.split() != ["utf-8", "surrogateescape"]:
+                            self.skipTest(f"C.UTF-8 here gives Python {codecs.stdout.strip()!r}")
+                    path = top + b"/" + name
+                    said = {"a refusal": [b"REGRESSION GATE: " + gate.LOCAL_STATE_OPTION.encode() + b" '" + top +
+                                          b"/" + shown + b"' is not an absolute path to a directory"],
+                            "the driver": [b"(local state also audited in " + top + b"/" + shown + b")",
+                                           b"== credential_hygiene (user's checkout " + top + b"/" + shown + b") ==",
+                                           b"REGRESSION GATE: 1 failure(s): [(\"credential_hygiene (user's checkout "
+                                           + top + b"/" + shown + b")\", 3)]"]}
+                    for run, cmd in (("a refusal", [str(TOOLS / "run_regression.py"), gate.LOCAL_STATE_OPTION, path]),
+                                     ("the driver", ["-c", drive, str(TOOLS / "run_regression.py"), path])):
+                        done = subprocess.run([sys.executable, *cmd], env=env, capture_output=True, timeout=120)
+                        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                        self.assertNotIn(b"Traceback", done.stderr)
+                        for line in said[run]:
+                            self.assertIn(line, done.stdout, (run, done.stdout))
+                        for raw in (b"\xe2\x80\xae", b"\xc2\x9b", b"\x1b"):
+                            self.assertNotIn(raw, done.stdout, run)
 
     def test_git_s_paths_are_read_as_git_for_windows_prints_them_whatever_python_s_encoding(self):
         """GPT review of af27f30, R35-F2: with Git for Windows the gate read the paths git prints with

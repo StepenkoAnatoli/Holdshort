@@ -389,13 +389,58 @@ def _named(value: str) -> str:
     which the hook passes) as `caf\\udcc3\\udca9`, where the `== name ==` lines wrote its bytes (break test of
     4171b61, H2). Only where the file system's names are decoded with surrogateescape (POSIX) is such a surrogate a
     byte; elsewhere repr() stands. Only those surrogates are left: a character the locale decoded stays as repr()
-    shows it, so a name's character repr() escapes (a no-break space, a control, a bidi mark) is shown escaped, where
-    the `== name ==` lines write its bytes (break test of 0e2efff, H2)."""
+    shows it, so a name's character repr() escapes (a no-break space, a control, a bidi mark) is shown escaped (break
+    test of 0e2efff, H2). And only those of bytes that read as printable characters (_readable()): under the ASCII
+    locale the bytes of such a character were written raw, E2 80 AE (U+202E, a bidi override) and C2 9B (CSI) as
+    themselves, where under a UTF-8 locale repr() escapes them (owner's decision on known limit 2: "Escape them")."""
     shown = repr(value)
     if sys.getfilesystemencodeerrors() != "surrogateescape":
         return shown
     # an escape repr() wrote follows an even number of backslashes, as repr() doubles each backslash of the name
-    return re.sub(r"(?<!\\)((?:\\\\)*)\\udc([89a-f][0-9a-f])", lambda m: m[1] + chr(0xDC00 + int(m[2], 16)), shown)
+    shown = re.sub(r"(?<!\\)((?:\\\\)*)\\udc([89a-f][0-9a-f])", lambda m: m[1] + chr(0xDC00 + int(m[2], 16)), shown)
+    return re.sub("[\udc80-\udcff]+", lambda m: _readable(m[0]), shown)
+
+
+def _readable(run: str) -> str:
+    """A run of bytes Python decoded as surrogates, each left as it is where the bytes it is one of read as a
+    printable character, and else escaped as repr() escapes it (`\\udce2`): read as UTF-8 where they are UTF-8, and a
+    byte that is none as Latin-1, whose 80-9F are the C1 controls. A terminal takes the bytes of a control, format or
+    bidi character for what they mean, not as text: E2 80 AE (U+202E) turns what follows it around, and C2 9B or a
+    lone 9B begins a control sequence (owner's decision on known limit 2: "Escape them"). A byte of a printable
+    character is written back as before: C3 A9 (U+00E9), and E9 alone, which is no UTF-8 (`lat\\xe9`)."""
+    data = run.encode("utf-8", "surrogateescape")
+    shown, at = [], 0
+    while at < len(data):
+        for size in (2, 3, 4, 1):     # a lead byte says how many bytes its character takes; else one, as Latin-1
+            try:
+                ch = data[at:at + size].decode("utf-8" if size > 1 else "latin-1")
+            except UnicodeDecodeError:
+                continue
+            if len(ch) == 1:
+                break
+        part = run[at:at + size]
+        shown.append(part if ch.isprintable() else part.encode("ascii", "backslashreplace").decode("ascii"))
+        at += size
+    return "".join(shown)
+
+
+def _shown(text: str) -> str:
+    """text as a line of the gate shows it: each character a terminal would not show as text (a control, a format or
+    bidi character, a line break; str.isprintable()) escaped as repr() escapes it, and each run of bytes Python
+    decoded as surrogates as _readable() leaves it, where the file system's names are decoded with surrogateescape.
+    The `== name ==` lines and the line that names the checkout audited wrote the checkout's name raw under any
+    locale, and the refusals and the failure summary under the ASCII locale wrote the bytes _named() left, so a name
+    holding U+202E or U+009B reached the terminal as those characters or their bytes (owner's decision on known limit
+    2: "Escape them"). A refusal is shown so whole: git's words in it can quote the checkout too. A name that reads
+    as text is shown as before."""
+    byte = sys.getfilesystemencodeerrors() == "surrogateescape"
+    shown = []
+    for run in re.split("([\udc80-\udcff]+)", text) if byte else [text]:
+        if byte and run[:1] and "\udc80" <= run[0] <= "\udcff":
+            shown.append(_readable(run))
+        else:
+            shown.append("".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in run))
+    return "".join(shown)
 
 
 def local_state_root(value: str, gate_checkout: Path = REPO_ROOT) -> Path:
@@ -598,11 +643,11 @@ def main(argv=()) -> int:
         try:
             root = local_state_root(args.local_state_root)
         except ValueError as e:
-            _say(f"REGRESSION GATE: {e} — no check run")
+            _say(_shown(f"REGRESSION GATE: {e} — no check run"))
             return 1
-        _say(f"(local state also audited in {root})")
+        _say(_shown(f"(local state also audited in {root})"))
     for name, cmd in commands(root):
-        _say(f"== {name} ==")
+        _say(f"== {_shown(name)} ==")
         proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
         if proc.returncode == 0:
             _say(f"   PASS (exit 0)")
