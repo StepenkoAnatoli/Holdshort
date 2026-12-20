@@ -305,9 +305,12 @@ EXITING=""
 # removal ignores HUP, INT and TERM. The hook itself records a signal that
 # arrives meanwhile, and the caller refuses the commit for it.
 # The removal decides by exit status: `rm -rf` exits 0 only when its path is
-# gone, and `git worktree remove` fails when it cannot delete the worktree (it
-# still drops the worktree's entry under .git/worktrees). `[ -e ]` alone would
-# not do: it is false for a path that exists where the hook may not look.
+# gone, and the directory it removes holds the worktree. `git worktree remove`'s
+# status is no proof that the worktree is gone: it exits 0 without deleting a
+# worktree it cannot look up, taking it for one already gone and dropping only its
+# entry (break test of b4d4afe, H2), and it fails when it cannot delete the
+# worktree, though it still drops the entry. `[ -e ]` alone would not do: it is
+# false for a path that exists where the hook may not look.
 cleanup() {
   CLEANING=1
   # bash starts a `( )` subshell with the signals the shell traps back at their

@@ -636,6 +636,25 @@ class HookCase(unittest.TestCase):
                     pass
                 proc.communicate(timeout=60)
 
+    @staticmethod
+    def trace2_exits(trace: Path, *words) -> list:
+        """The exit codes of the git processes a GIT_TRACE2_EVENT log shows running `words` (the
+        first words of their arguments that are not options), in the order they started."""
+        starts, exits = [], {}
+        lines = trace.read_text(encoding="utf-8", errors="replace").splitlines() if trace.exists() else []
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("event") == "start":
+                argv = [a for a in event.get("argv", [])[1:] if not a.startswith("-")]
+                if argv[:len(words)] == list(words):
+                    starts.append(event["sid"])
+            elif event.get("event") == "exit":
+                exits[event["sid"]] = event.get("code")
+        return [exits.get(sid) for sid in starts]
+
     def assert_no_leftovers(self, s: Scratch, worktrees=1):
         self.assertEqual(len(s.worktrees()), worktrees,
                          f"the gate's temporary worktree must be removed: {s.worktrees()}")
@@ -1777,11 +1796,19 @@ class FailClosed(HookCase):
         s.git("add", "f.txt")
         head, staged = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s")
         s.set_gate("lock-tmpdir")
+        trace = s.root / "trace2.json"
+        s.env["GIT_TRACE2_EVENT"] = str(trace)  # the hook's git commands inherit it
         try:
             done = s.through_hook("commit", "-m", "x")
         finally:
             s.tmpdir.chmod(0o700)
+            del s.env["GIT_TRACE2_EVENT"]
         output = done.stdout + done.stderr
+        # Break test of b4d4afe, H2: git cannot look the worktree up, takes it for one already
+        # gone, drops its entry and exits 0, as the hook's comment says; the refusal rests on
+        # rm's status, not git's.
+        self.assertEqual(self.trace2_exits(trace, "worktree", "remove")[:1], [0],
+                         "the hook's comment says `git worktree remove` exits 0 here")
         self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
         self.assertIn("could not remove the gate's temporary worktree", output)
         self.assertIn("was not removed — commit refused", output)
