@@ -425,30 +425,43 @@ class PrOverlapTests(unittest.TestCase):
                         OSError(errno.EIO, "Input/output error"),
                         FileNotFoundError(errno.ENOENT, "No such file or directory"),
                         FileExistsError(errno.EEXIST, "File exists"),
+                        OSError("no errno"),  # errno None
                         ValueError("embedded null byte")):  # not a UnicodeError
             with self.subTest(failure=failure):
-                try:
-                    attempt(failure)
-                except unittest.SkipTest as skip:  # caught here, or it would skip this test
-                    self.fail(f"{failure!r} was skipped: {skip}")
-                except Exception as exc:
-                    self.assertIs(exc, failure)
-                else:
-                    self.fail(f"{failure!r} was swallowed")
+                self.assertEqual(self._outcome_of(attempt, failure), "raised")
+        # Every other errno this platform defines propagates too, not only those above:
+        # only EILSEQ and EINVAL mean the file system refused the name.
+        wrong = {errno.errorcode[code]: outcome for code in sorted(errno.errorcode)
+                 if code not in (errno.EILSEQ, errno.EINVAL)
+                 for outcome in [self._outcome_of(attempt, OSError(code, "x"))]
+                 if outcome != "raised"}
+        self.assertEqual(wrong, {})
+
+    def _outcome_of(self, attempt, failure: BaseException) -> str:
+        """"raised" if `failure` itself came out of attempt(failure), else what happened."""
+        try:
+            attempt(failure)
+        except unittest.SkipTest as skip:  # caught here, or it would skip the test
+            return f"skipped: {skip}"
+        except Exception as exc:
+            return "raised" if exc is failure else f"raised another error: {exc!r}"
+        return "swallowed"
 
     def test_every_raw_name_test_is_rerun_under_latin1(self):
         """RAW_NAME_TESTS lists every test that writes a raw-byte name, so none is left
-        out of the Latin-1 rerun."""
-        def calls_writer(method) -> bool:
+        out of the Latin-1 rerun. A test counts as a writer if its source refers to
+        ._write_bytes_name at all, called directly or through an alias; the skip-policy
+        test, which only mocks the write, is the one known exception. A writer reached by
+        getattr with a string, or from a helper method, is not seen."""
+        def refers_to_writer(method) -> bool:
             tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
-            return any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                       and node.func.attr == "_write_bytes_name"
-                       and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+            return any(isinstance(node, ast.Attribute) and node.attr == "_write_bytes_name"
                        for node in ast.walk(tree))
 
         writers = {name for name, method in vars(PrOverlapTests).items()
-                   if name.startswith("test_") and calls_writer(method)}
-        self.assertTrue(writers, "no test calls self._write_bytes_name directly")
+                   if name.startswith("test_") and refers_to_writer(method)}
+        writers.discard("test_raw_name_writes_skip_only_when_the_name_is_refused")
+        self.assertTrue(writers, "no test refers to self._write_bytes_name")
         self.assertEqual(writers, set(self.RAW_NAME_TESTS))
 
     # The child asserts its own file system encoding before it runs anything: the probe
@@ -473,15 +486,18 @@ class PrOverlapTests(unittest.TestCase):
         "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2,\n"
         "                                 resultclass=Result).run(\n"
         "    unittest.TestSuite(tests(name) for name in names))\n"
-        "def name(test):\n"
-        "    return getattr(test, 'test_case', test)._testMethodName  # a subTest's own test\n"
+        "def name(test):  # a subTest's own test; a class fixture error by its description\n"
+        "    test = getattr(test, 'test_case', test)\n"
+        "    return getattr(test, '_testMethodName', str(test))\n"
         "print('\\n' + REPORT + json.dumps({\n"
         "    'started': started,\n"
         "    'failed': sorted({name(t) for t, _ in result.failures + result.errors}),\n"
         "    'skipped': {name(t): str(why) for t, why in result.skipped},\n"
         "    'other': sorted({name(t) for t, _ in result.expectedFailures}\n"
         "                    | {name(t) for t in result.unexpectedSuccesses})}))\n"
-        "sys.exit(0 if result.wasSuccessful() else 1)\n")
+        "# unittest counts a skip as success; a skip is not a pass here, so the exit status\n"
+        "# says so too, and a second, forged report line cannot hide it.\n"
+        "sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)\n")
 
     @needs_merge_tree
     def test_raw_byte_names_hold_under_a_latin1_locale(self):
@@ -503,14 +519,14 @@ class PrOverlapTests(unittest.TestCase):
             # localedef can exit 1 for warnings and still write the locale, so its result
             # is judged below by the encoding a child gets, not by its exit code.
             built = subprocess.run(["localedef", "-i", "en_US", "-f", "ISO-8859-1",
-                                    str(loc / locale_name)], capture_output=True)
+                                    str(loc / locale_name)], capture_output=True, timeout=300)
         except OSError as exc:
             self._no_latin1(f"localedef cannot run: {exc}")
         env = dict(os.environ, LOCPATH=str(loc), LC_ALL=locale_name, PYTHONUTF8="0",
                    PYTHONCOERCECLOCALE="0")
         probe = subprocess.run([sys.executable, "-c",
                                 "import sys; print(sys.getfilesystemencoding())"],
-                               capture_output=True, env=env)
+                               capture_output=True, env=env, timeout=120)
         encoding = probe.stdout.decode("ascii", "replace").strip()
         if encoding != "iso8859-1":
             # A locale glibc cannot load falls back to C, an ASCII run.
@@ -519,7 +535,7 @@ class PrOverlapTests(unittest.TestCase):
                             f"{built.stderr.decode('utf-8', 'replace').strip()[-300:]}")
         child = subprocess.run([sys.executable, "-c", self._LATIN1_CHILD,
                                 str(TOOLS / "test_pr_overlap.py"), *self.RAW_NAME_TESTS],
-                               capture_output=True, env=env)
+                               capture_output=True, env=env, timeout=900)
         log = child.stderr.decode("latin-1")
         sentinel = "LATIN1-CHILD-REPORT "
         reports = [line[len(sentinel):] for line in
