@@ -4,17 +4,20 @@ import re
 import sys
 
 CHECKS = ("correctness", "coverage", "documentation", "verification", "independent")
+USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
 
 
 def gaps(pin, live, rows):
     for sha in (pin,live):
-        if not re.fullmatch("[0-9a-f]{40}",sha):
+        if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{40}",sha):
             raise ValueError("Supply the full lowercase SHA")
-    if live!=pin:
-        return ["SUPERSEDED"]
+    if not isinstance(rows,list):
+        raise ValueError("Supply an array of rows")
     by = {}
     issues = []
     for row in rows:
+        if not isinstance(row,dict) or "check" not in row:
+            raise ValueError("Each row must be an object with a check")
         name = row["check"]
         if name not in CHECKS or name in by:
             raise ValueError("Duplicate or unknown check")
@@ -29,10 +32,23 @@ def gaps(pin, live, rows):
         same = by["independent"].get("reviewer")
         if any(r.get("reviewer")==same for k,r in by.items() if k!="independent"):
             issues.append("independent reviewer reused")
-    return issues
+    # Last, so refused input is refused whatever LIVE says.
+    return ["SUPERSEDED"] if live!=pin else issues
+
+
+def main(argv, stdin, stdout):
+    """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1)."""
+    if len(argv)!=2:
+        raise SystemExit(USAGE)
+    if stdin.isatty():  # a file named as an argument would otherwise wait on the terminal
+        raise SystemExit("pipe the rows on stdin: "+USAGE)
+    found = gaps(argv[0],argv[1],json.load(stdin))
+    try:
+        print(json.dumps({"gaps":found}),file=stdout,flush=True)
+    except OSError:
+        pass  # the reader went away (a closed pipe); the exit status still reports the result
+    return 2 if found else 0
 
 
 if __name__=="__main__":
-    missing = gaps(sys.argv[1],sys.argv[2],json.load(sys.stdin))
-    print(json.dumps({"gaps":missing}))
-    sys.exit(2 if missing else 0)
+    sys.exit(main(sys.argv[1:],sys.stdin,sys.stdout))

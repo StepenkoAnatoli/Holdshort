@@ -1,8 +1,31 @@
+import io
+import json
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 if __package__:
-    from .review_evidence import CHECKS,gaps
+    from .review_evidence import CHECKS,gaps,main
 else:
-    from review_evidence import CHECKS,gaps
+    from review_evidence import CHECKS,gaps,main
+
+TOOL = Path(__file__).resolve().parent / "review_evidence.py"
+PIN = "a"*40
+
+
+def good_rows():
+    return [dict(sha=PIN,check=k,reviewer=k,passed=True,evidence="test log") for k in CHECKS]
+
+
+def with_row(rows, check, **fields):
+    """rows with the row for `check` changed; a field set to ... is removed."""
+    out = []
+    for r in rows:
+        if r["check"]==check:
+            r = {k:v for k,v in dict(r,**fields).items() if v is not ...}
+        out.append(r)
+    return out
 
 
 class Record(unittest.TestCase):
@@ -11,6 +34,7 @@ class Record(unittest.TestCase):
         rows=[dict(sha=pin,check=k,reviewer=k,passed=True,evidence="test log") for k in CHECKS]
         self.assertEqual(gaps(pin,pin,rows),[])
         self.assertEqual(gaps(pin,"b"*40,rows),["SUPERSEDED"])
+        self.assertEqual(gaps(pin,"b"*40,rows[1:]),["SUPERSEDED"])  # only SUPERSEDED, not the stale rows' gaps too
         self.assertTrue(gaps(pin,pin,rows[1:]))
         with self.assertRaises(ValueError):
             gaps(pin,pin,rows+rows)
@@ -30,13 +54,126 @@ class Record(unittest.TestCase):
             self.assertEqual(gaps(pin,pin,[dict(rows[0],**{k:v})]+rows[1:]),[want])
         with self.assertRaises(ValueError):
             gaps(pin,pin,rows+[dict(rows[0],check="style")])
-        for bad in ("A"*40,"a"*7,"a"*40+"\n",""):
+        for bad in ("A"*40,"a"*7,"a"*40+"\n","","a"*41,"g"*40,"a"*64," "+"a"*40,None):
             with self.assertRaises(ValueError):
                 gaps(bad,bad,rows)
             with self.assertRaises(ValueError):  # the same commit spelled otherwise is not SUPERSEDED
                 gaps(pin,bad,rows)
             with self.assertRaises(ValueError):  # a malformed PIN is refused on its own (Codex on 7237b79, P3)
                 gaps(bad,pin,rows)
+
+    def test_every_row_is_checked(self):
+        # Each rule on each check's row, not only the first, so no row can be skipped.
+        for k in CHECKS:
+            for fields,want in [(dict(passed=False),k+" failed or stale"),
+                                (dict(sha="b"*40),k+" failed or stale"),
+                                (dict(evidence=" "),k+" missing evidence"),
+                                (dict(evidence=...),k+" missing evidence"),
+                                (dict(reviewer=None),k+" missing reviewer"),
+                                (dict(reviewer=...),k+" missing reviewer")]:
+                with self.subTest(check=k,fields=fields):
+                    self.assertEqual(gaps(PIN,PIN,with_row(good_rows(),k,**fields)),[want])
+
+    def test_one_row_reports_every_problem(self):
+        # A stale row is still checked for missing fields, and every missing field is named.
+        rows = with_row(good_rows(),"coverage",sha=...,passed=...,evidence=...,reviewer=...)
+        self.assertEqual(gaps(PIN,PIN,rows),
+                         ["coverage failed or stale","coverage missing evidence","coverage missing reviewer"])
+
+    def test_gaps_keep_their_order(self):
+        # Row gaps in row order, then missing checks, then reuse: a re-sort would change this.
+        rows = with_row([r for r in good_rows() if r["check"]!="documentation"],"verification",passed=False)
+        rows = with_row(rows,"coverage",reviewer="independent")
+        self.assertEqual(gaps(PIN,PIN,rows),
+                         ["verification failed or stale","missing documentation","independent reviewer reused"])
+
+    def test_reuse_is_found_on_any_other_check(self):
+        for k in CHECKS[:-1]:
+            with self.subTest(check=k):
+                self.assertEqual(gaps(PIN,PIN,with_row(good_rows(),k,reviewer="independent")),
+                                 ["independent reviewer reused"])
+        # alongside another gap too
+        rows = with_row(with_row(good_rows(),"documentation",reviewer="independent"),"coverage",passed=False)
+        self.assertEqual(gaps(PIN,PIN,rows),["coverage failed or stale","independent reviewer reused"])
+
+    def test_input_that_is_not_an_array_of_check_objects_is_refused(self):
+        for rows in ({},"",None,5,{"check":"coverage"},["correctness"],[None],[{}],[{"reviewer":"x"}]):
+            with self.subTest(rows=rows):
+                with self.assertRaises(ValueError):
+                    gaps(PIN,PIN,rows)
+                with self.assertRaises(ValueError):  # refused, not SUPERSEDED, when LIVE differs
+                    gaps(PIN,"b"*40,rows)
+
+
+class Stdin(io.StringIO):
+    def __init__(self, text, tty=False):
+        super().__init__(text)
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+class ClosedPipe(io.StringIO):
+    def write(self, s):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+class Cli(unittest.TestCase):
+    def run_main(self, argv, rows, stdout=None):
+        stdout = io.StringIO() if stdout is None else stdout
+        return main(argv,Stdin(json.dumps(rows)),stdout), stdout
+
+    def test_exit_status_and_report(self):
+        code, out = self.run_main([PIN,PIN],good_rows())
+        self.assertEqual((code,json.loads(out.getvalue())),(0,{"gaps":[]}))
+        code, out = self.run_main([PIN,PIN],good_rows()[1:])
+        self.assertEqual((code,json.loads(out.getvalue())),(2,{"gaps":["missing correctness"]}))
+        code, out = self.run_main([PIN,"b"*40],good_rows())
+        self.assertEqual((code,json.loads(out.getvalue())),(2,{"gaps":["SUPERSEDED"]}))
+
+    def test_wrong_argument_count_is_refused(self):
+        for argv in ([],[PIN],[PIN,PIN,"checks.json"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as stop:
+                self.run_main(argv,good_rows())
+            self.assertIn("usage:",str(stop.exception.code))  # a message, so exit status 1
+
+    def test_terminal_on_stdin_is_refused_not_awaited(self):
+        with self.assertRaises(SystemExit) as stop:
+            main([PIN,PIN],Stdin("",tty=True),io.StringIO())
+        self.assertIn("pipe the rows on stdin",str(stop.exception.code))
+
+    def test_a_closed_output_keeps_the_exit_status(self):
+        for rows,live,want in [(good_rows(),PIN,0),(good_rows()[1:],PIN,2),(good_rows(),"b"*40,2)]:
+            with self.subTest(want=want,live=live):
+                self.assertEqual(self.run_main([PIN,live],rows,ClosedPipe())[0],want)
+
+    def test_the_command_line_exit_codes(self):
+        # The README's exit codes, through the real interpreter: 0, 2, and 1 with a message.
+        def run(argv, data, **kw):
+            return subprocess.run([sys.executable,str(TOOL),*argv],input=data,capture_output=True,**kw)
+        clean = json.dumps(good_rows()).encode()
+        self.assertEqual(run([PIN,PIN],clean).returncode,0)
+        self.assertEqual(run([PIN,"b"*40],clean).returncode,2)
+        for argv,data in [([PIN],clean),([PIN,PIN,"x"],clean),([PIN,PIN],b"{}"),([PIN,PIN],b"not json"),
+                          (["A"*40,"A"*40],clean)]:
+            with self.subTest(argv=argv,data=data[:20]):
+                done = run(argv,data)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+                self.assertTrue(done.stderr.strip())
+
+    @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
+    def test_a_broken_pipe_on_the_command_line_keeps_the_exit_status(self):
+        for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+            with self.subTest(want=want):
+                read, write = os.pipe()
+                os.close(read)  # the reader is gone before the report is written
+                try:
+                    done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
+                                          stdout=write,stderr=subprocess.PIPE)
+                finally:
+                    os.close(write)
+                self.assertEqual((done.returncode,done.stderr),(want,b""))
 
 
 if __name__ == "__main__":
