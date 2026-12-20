@@ -13650,7 +13650,9 @@ test('GPT review of #193, round 56 (the class of R56-F1): learn counts an outcom
 // - 'one task': one task decided, dispatched and accepted n times;
 // - 'one task, legacy': one task whose first decision is hand-walked (no file at its seq) and dispatched n times
 //   before decision-seq, then decided n more times, each dispatched before decision-seq
-// with `filed`, each decision but a hand-walked one has its file in the category map, in `category` (H7, R55-F2)
+// with `filed`, each decision but a hand-walked one has its file in the category map, in `category`, or in category(k)
+// for the task's k-th decision from 0 (the hand-walked one's too) where `category` is a function (H7, R55-F2; fifteenth
+// break test of #193: H1)
 const h7Ledger = (shape, n, filed, category = 'fix') => {
   const tuple = '(cc-opus-high, claude-code-workflow-subagent, anthropic, claude-opus-5-5, high, workflow-subagent/structured-output@1)';
   const at = (m) => `2026-12-01T00:${String(m % 60).padStart(2, '0')}:00Z`;
@@ -13659,11 +13661,15 @@ const h7Ledger = (shape, n, filed, category = 'fix') => {
   const seqs = new Map();
   const next = (task) => { const s = (seqs.get(task) ?? 0) + 1; seqs.set(task, s); return s; };
   const entry = (task) => (catMap[task] ??= { categories: {}, tiers: {}, declared: {}, briefs: {}, hand: null });
+  const nth = new Map();
   const decision = (task, hand = false) => {
     const ds = next(task);
+    const k = nth.get(task) ?? 0;
+    nth.set(task, k + 1);
+    const cat = typeof category === 'function' ? category(k) : category;
     records.push({ 'task-id': task, seq: ds, kind: 'decision', ts: at(records.length), profile: tuple, detail: 'route delegate' });
-    if (hand) entry(task).hand = { category, tier: 'T1', declared: null };
-    else if (filed) Object.assign(entry(task), { categories: { ...entry(task).categories, [ds]: category }, tiers: { ...entry(task).tiers, [ds]: 'T1' }, declared: { ...entry(task).declared, [ds]: null }, briefs: { ...entry(task).briefs, [ds]: null } });
+    if (hand) entry(task).hand = { category: cat, tier: 'T1', declared: null };
+    else if (filed) Object.assign(entry(task), { categories: { ...entry(task).categories, [ds]: cat }, tiers: { ...entry(task).tiers, [ds]: 'T1' }, declared: { ...entry(task).declared, [ds]: null }, briefs: { ...entry(task).briefs, [ds]: null } });
     return ds;
   };
   const dispatched = (task, ds) => {
@@ -13708,27 +13714,49 @@ test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each led
 });
 
 // the H7 test counts reads, which learn skipped altogether would also keep bounded (GPT review of #193, round 56): what
-// learn makes of the same ledgers is pinned here. Their decisions filed in a category cc-opus-high does not hold
-// (docs-mechanical, under host-policy-1), every outcome accepted is a deviation, and the qualify proposal cc-opus-high's
-// decision carries names how many and whose; without decision files they are unknown and propose nothing. The legacy
-// task's dispatches before its second decision count at its hand-walked first decision (its one decision without a file,
-// neither naming a Brief), those after at the decision before each
+// learn makes of ledgers h7Ledger builds is pinned here, at 5 cycles and at the H7 test's 100 and 400. Each task's
+// decisions are filed in turn in a category cc-opus-high does not hold (docs-mechanical, under host-policy-1) and in one
+// it holds (fix), starting with its first: an accepted outcome counted in docs-mechanical is a deviation, and the qualify
+// proposal cc-opus-high's decision carries says how many and whose; one counted in fix proposes nothing; without
+// decision files they are unknown and propose nothing. So the count says which decision each outcome counted under, not
+// only that it counted (fifteenth break test of #193: H1: with every decision in one category, a decisionOf that gave
+// every legacy dispatch its task's latest decision, or its first, passed). The legacy task's n dispatches before its
+// second decision count at its hand-walked first decision (its one decision without a file, neither naming a Brief),
+// those after at the decision before each: n in docs-mechanical and then every second one, where the task's latest
+// decision would give none (n of 5: fix) and its first all 2n
 test('fourteenth break test of #193 (H7): what learn proposes from the ledgers the H7 test counts reads of', () => {
   const read = [];
-  for (const shape of ['tasks', 'one task', 'one task, legacy']) {
-    for (const filed of [false, true]) {
-      const { records, catMap } = h7Ledger(shape, 3, filed, 'docs-mechanical');
-      const d = computeDecision(req({ taskId: 'h7-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
-      read.push(`${shape}, ${filed ? 'with' : 'without'} decision files: ${d.profile}, ${d['pending-proposals'].map((p) => `${p.kind} ${p.profile} for ${p.category}: ${p.reason}`).join('; ') || 'no proposal'}`);
+  const turn = (k) => (k % 2 === 0 ? 'docs-mechanical' : 'fix');
+  for (const n of [5, 100, 400]) {
+    for (const shape of ['tasks', 'one task', 'one task, legacy']) {
+      for (const filed of [false, true]) {
+        const { records, catMap } = h7Ledger(shape, n, filed, turn);
+        const d = computeDecision(req({ taskId: 'h7-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+        // at 100 and 400, how many accepted outcomes and of which tasks, not each name
+        const reason = (p) => (n === 5 ? p.reason : p.reason.replace(/\(host deviations: (.*)\)$/, (_, names) => `(host deviations: ${[...new Set(names.split(', '))].join(', ')} ${names.split(', ').length} times)`));
+        read.push(`${n} cycles, ${shape}, ${filed ? 'with' : 'without'} decision files: ${d.profile}, ${d['pending-proposals'].map((p) => `${p.kind} ${p.profile} for ${p.category}: ${reason(p)}`).join('; ') || 'no proposal'}`);
+      }
     }
   }
+  const many = (n, shape, task, count) => [
+    `${n} cycles, ${shape}, without decision files: cc-opus-high, no proposal`,
+    `${n} cycles, ${shape}, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: ${count} accepted while unqualified (host deviations: ${task} ${count} times)`
+  ];
   assert.deepEqual(read, [
-    'tasks, without decision files: cc-opus-high, no proposal',
-    'tasks, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 3 accepted while unqualified (host deviations: h7-0, h7-1, h7-2)',
-    'one task, without decision files: cc-opus-high, no proposal',
-    'one task, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 3 accepted while unqualified (host deviations: h7-one, h7-one, h7-one)',
-    'one task, legacy, without decision files: cc-opus-high, no proposal',
-    'one task, legacy, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 6 accepted while unqualified (host deviations: h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy)'
+    '5 cycles, tasks, without decision files: cc-opus-high, no proposal',
+    '5 cycles, tasks, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 5 accepted while unqualified (host deviations: h7-0, h7-1, h7-2, h7-3, h7-4)',
+    '5 cycles, one task, without decision files: cc-opus-high, no proposal',
+    '5 cycles, one task, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 3 accepted while unqualified (host deviations: h7-one, h7-one, h7-one)',
+    '5 cycles, one task, legacy, without decision files: cc-opus-high, no proposal',
+    '5 cycles, one task, legacy, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 7 accepted while unqualified (host deviations: h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy)',
+    `100 cycles, tasks, without decision files: cc-opus-high, no proposal`,
+    `100 cycles, tasks, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 100 accepted while unqualified (host deviations: ${Array.from({ length: 100 }, (_, i) => `h7-${i}`).join(', ')} 100 times)`,
+    ...many(100, 'one task', 'h7-one', 50),
+    ...many(100, 'one task, legacy', 'h7-legacy', 150),
+    `400 cycles, tasks, without decision files: cc-opus-high, no proposal`,
+    `400 cycles, tasks, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 400 accepted while unqualified (host deviations: ${Array.from({ length: 400 }, (_, i) => `h7-${i}`).join(', ')} 400 times)`,
+    ...many(400, 'one task', 'h7-one', 200),
+    ...many(400, 'one task, legacy', 'h7-legacy', 600)
   ]);
 });
 
