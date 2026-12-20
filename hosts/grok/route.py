@@ -59,9 +59,12 @@ def run_policy_check() -> int:
         return 1
 
 
-def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30, hold_fd: int | None = None) -> int:
-    """Run a bounded command under the local supervisor (no model call). hold_fd: a descriptor the watchdog and its
-    keeper keep open until the command's tree has ended (host_watchdog --hold-fd); the command never gets it."""
+def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30,
+              repair_exit_codes: tuple[int, ...] = (), hold_fd: int | None = None) -> int:
+    """Run a bounded command under the local supervisor (no model call). repair_exit_codes: opt in to the supervisor's
+    --repair-exit-code, once per code (only those exits make a failed attempt repairable; host_watchdog.py). hold_fd: a
+    descriptor the watchdog and its keeper keep open until the command's tree has ended (host_watchdog --hold-fd); the
+    command never gets it."""
     if sys.stdout is not None:  # None with no stdout at all (pythonw, or fd 1 closed at start)
         sys.stdout.flush()  # the supervisor writes to the same stdout: what was printed before it must come out first
     hold = [] if hold_fd is None else ["--hold-fd", str(hold_fd)]
@@ -76,6 +79,7 @@ def supervise(command: list[str], task_id: str, state: Path, timeout: int = 30, 
             "--timeout",
             str(timeout),
             "--cleanup-on-exit",
+            *[arg for code in repair_exit_codes for arg in ("--repair-exit-code", str(code))],
             *hold,
             "--",
             *command,

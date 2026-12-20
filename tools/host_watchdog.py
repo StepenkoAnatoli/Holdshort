@@ -28,10 +28,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -261,7 +263,19 @@ def _read_regular_text(path) -> str:
         return f.read()
 
 
-SIBLING_PREFIX, SIBLING_SUFFIX = ".hs-", ".tmp"  # _new_sibling's names: SIBLING_PREFIX + 16 hex + SIBLING_SUFFIX
+SIBLING_PREFIX, SIBLING_HEX, SIBLING_SUFFIX = ".hs-", 16, ".tmp"  # _new_sibling's names: prefix, 16 hex, suffix
+NAME_MAX = 255  # bytes in one file name where the directory does not say (ext4, APFS; NTFS: 255 UTF-16 units)
+
+
+def _attempt(step) -> BaseException | None:
+    """Run one cleanup step once: what it raised, or None. Cleanups run in a row through this, each attempted whatever
+    the others raised, and the caller raises what must not be swallowed after all of them (GPT on c5e4566, F6: a close
+    that failed, or an interruption during a flush, skipped the removal after it)."""
+    try:
+        step()
+    except BaseException as e:  # an interruption too: raised by the caller once every cleanup was attempted
+        return e
+    return None
 
 
 def _new_sibling(path: Path) -> tuple[int, Path]:
@@ -272,7 +286,7 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
     path's own name fits (GPT on a723774, F3: the pid and 16 hex appended to a 240-byte state name exceeded the 255-byte
     limit of a name). It is created owner-only (0600, narrowed further by the umask), so what is written there is
     never readable by others, even before the rename (GPT on a723774, F1)."""
-    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(8).hex()}{SIBLING_SUFFIX}")
+    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(SIBLING_HEX // 2).hex()}{SIBLING_SUFFIX}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     return os.open(tmp, flags, 0o600), tmp
 
@@ -300,13 +314,17 @@ def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     after it. The new file is owner-only (0600 at most) and no more open than the regular file it replaces (GPT on
     a723774, F1: an owner-only report became 0644 under umask 022); before, a save kept whatever mode the fixed
     temporary file was created with (the umask's), and the report kept its own. The sibling is removed if anything
-    before the rename fails."""
+    before the rename fails.
+    Known limit on Windows (owner decision, 2026-12-08; a follow-up fixes it): Windows has no POSIX modes, and the new
+    file takes the directory's inherited access-control list, so a replaced report that had a narrower one can become
+    as readable as the directory. The Grok dispatch host never reaches this on Windows: its ledger lock needs
+    fcntl.flock (hosts/grok/dispatch.py _flocked), so it refuses before the supervisor runs."""
     fd, tmp = _new_sibling(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        os.unlink(tmp)
+    except BaseException:  # both cleanups attempted, then the original error (GPT on c5e4566, F6)
+        _attempt(lambda: os.close(fd))
+        _attempt(lambda: os.unlink(tmp))
         raise
     try:
         with f:
@@ -335,10 +353,12 @@ def state_write_problem(path: Path) -> str | None:
     check before they commit to a run (hosts/grok/dispatch.py supervisor_problem): the supervisor saves its state (the
     in_flight mark) before every launch, so a failure there comes after whatever the dispatcher committed.
 
-    save_state creates a new sibling (_new_sibling), writes and flushes it, renames it over the state and, on POSIX,
-    flushes the directory. Checked here, with the same function where one exists: the directory exists; the state is
-    not a directory (the rename would fail); in a sticky directory (POSIX, not root) the caller owns the directory or
-    the state (the rename needs one of them); a new sibling is created as save_state creates it, flushed and removed;
+    save_state creates a new sibling (_new_sibling), writes it, narrows its mode to the state's (_narrow_to), flushes
+    it, renames it over the state and, on POSIX, flushes the directory. Checked here, with the same function where one
+    exists: the directory exists; the state is not a directory (the rename would fail); in a sticky directory (POSIX,
+    not root) the caller owns the directory or the state (the rename needs one of them); a new sibling is created as
+    save_state creates it, narrowed as save_state narrows it (GPT on 26570ad, 4: fchmod can be denied), flushed and
+    removed;
     and, on POSIX, the directory is opened and flushed (GPT on d081534, F2: a filesystem can refuse a directory
     fsync although the directory opens; an fsync changes no content). Like save_state, the check opens no file that
     already exists, so nothing at any path can block it or be written through. Not checked: the rename itself
@@ -361,17 +381,30 @@ def state_write_problem(path: Path) -> str | None:
         fd, tmp = _new_sibling(path)
     except OSError as e:
         return f"a new file cannot be created beside {path} ({e.strerror or e})"
-    unflushed = None
+    unflushed, interrupted = None, None
     try:
-        os.fsync(fd)
-    except OSError as e:
-        unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
-    finally:
-        os.close(fd)
-    try:
-        os.unlink(tmp)
-    except OSError as e:
-        return f"{tmp} was created by this check and cannot be removed ({e.strerror or e})"
+        try:
+            _narrow_to(fd, path)  # as save_state narrows its sibling to the state's mode (GPT on 26570ad, 4)
+        except OSError as e:
+            unflushed = f"a new file beside {path} cannot be given the state's mode ({e.strerror or e})"
+        else:
+            try:
+                os.fsync(fd)
+            except OSError as e:
+                unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
+    except BaseException as e:  # an interruption: the close and the removal below still run (GPT on c5e4566, F6)
+        interrupted = e
+    # each attempted once, whatever happened above or to the other: after a close error the number may belong to
+    # another file, and the removal is still attempted (GPT on cf46401, 7)
+    closed = _attempt(lambda: os.close(fd))
+    removed = _attempt(lambda: os.unlink(tmp))
+    for e in (interrupted, closed, removed):  # the first that is not an I/O error is raised, after the cleanups
+        if e is not None and not isinstance(e, OSError):
+            raise e
+    if removed is not None:
+        return f"{tmp} was created by this check and cannot be removed ({removed.strerror or removed})"
+    if closed is not None:
+        unflushed = unflushed or f"a new file beside {path} cannot be closed ({closed.strerror or closed})"
     if unflushed:
         return unflushed
     if os.name != "nt":
@@ -379,12 +412,20 @@ def state_write_problem(path: Path) -> str | None:
             fd = os.open(parent, os.O_RDONLY)
         except OSError as e:
             return f"{parent} cannot be opened to flush the state ({e.strerror or e})"
+        problem = None
         try:
-            os.fsync(fd)
-        except OSError as e:
-            return f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
-        finally:
-            os.close(fd)
+            try:
+                os.fsync(fd)
+            except OSError as e:
+                problem = f"{parent} cannot be flushed ({e.strerror or e}); save_state flushes it after every write"
+        finally:  # closed once, also when the flush is interrupted; the interruption still propagates (GPT on
+            # bd4bff0, F11)
+            try:
+                os.close(fd)
+            except OSError as e:
+                problem = problem or f"{parent} cannot be closed after its flush ({e.strerror or e})"
+        if problem:
+            return problem
     return None
 
 
@@ -456,7 +497,10 @@ class _TaskLock:
             # or a dispatcher's preflight (GPT on 1d5ac28, F3). Never through a link (GPT on a723774, F4: O_CREAT
             # through a dangling symbolic link created its target): O_NOFOLLOW where the platform has it, and an lstat
             # first everywhere, which is the only check on Windows (no O_NOFOLLOW there), refusing a symbolic link or
-            # any reparse point. On Windows a link made between that lstat and the open is still followed.
+            # any reparse point. On Windows a link made between that lstat and the open is still followed: a known limit
+            # (owner decision, 2026-12-08; a follow-up opens the lock with FILE_FLAG_OPEN_REPARSE_POINT and checks the
+            # handle). The Grok dispatch host takes this lock in its preflight on Windows too, then refuses at its
+            # ledger lock (fcntl.flock, hosts/grok/dispatch.py _flocked) before the supervisor runs.
             try:
                 st = os.lstat(self.path)
             except FileNotFoundError:
@@ -545,6 +589,10 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--nongoal-violation", default="")
     ap.add_argument("--high-risk", default="")
     ap.add_argument("--escalation-out", type=Path, default=None, help="where to write the terminal JSON package")
+    ap.add_argument("--repair-exit-code", type=int, action="append", default=None,
+                    help="opt in, once per code: an exit code (1-255) whose failure may be repaired; every other "
+                         "failure is then terminal (owner decision 2026-12-08; hosts/grok/dispatch.py uses it). "
+                         "Without it, any failure may be repaired as before")
     ap.add_argument("--cleanup-on-exit", action="store_true",
                     help="after the command exits normally, end what it left running and report what was found and "
                          "verified (ADR-0006; off by default, so background processes it starts keep running)")
@@ -588,6 +636,13 @@ def main(argv: list[str] | None = None) -> int:
     if not _nonnegative_finite(args.cash_spent) or (
             args.cash_cap is not None and not _nonnegative_finite(args.cash_cap)):
         safe_print("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative", file=sys.stderr)
+        return 3
+    name_refused = state_name_problem(args.state, default_reports=args.escalation_out is None)
+    if name_refused:  # refused before the lock, so nothing is created
+        safe_print(f"host_watchdog: FAIL-CLOSED — {name_refused}; nothing launched", file=sys.stderr)
+        return 3
+    if args.repair_exit_code is not None and not all(1 <= c <= 255 for c in args.repair_exit_code):
+        safe_print("host_watchdog: FAIL-CLOSED — --repair-exit-code must be 1 to 255", file=sys.stderr)
         return 3
     if args.state.is_dir():  # refused before the lock, so nothing is created beside a directory
         safe_print(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
@@ -703,7 +758,21 @@ def _run_locked(args, cmd: list[str]) -> int:
               f"(attempt {state['attempts']})")
         return 0
 
-    # Failed attempt: apply the post-failure policy (progress, then the one-repair cap).
+    # Failed attempt. Opted in (--repair-exit-code), only the named code shows the command sent nothing; any other
+    # failure (another code, a signal, a crash) may have sent, so it is terminal: no repair (owner decision
+    # 2026-12-08, option c). Without the option, the post-failure policy below applies as before.
+    if args.repair_exit_code is not None and proc.returncode not in args.repair_exit_code:
+        tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
+        state["attempts"] += 1
+        state["history"].append({"ts": time.time(), "outcome": "failed", "elapsed_s": round(elapsed, 2),
+                                 "failing_tests": [s for s in args.failing_tests.split(",") if s],
+                                 "diff_hash": args.diff_hash, "error": args.error, "log_tail": tail[-1000:]})
+        save_state(args.state, state)
+        codes = ", ".join(str(c) for c in sorted(set(args.repair_exit_code)))
+        return _escalate(args, state, f"outcome unknown: the command exited {proc.returncode}, not {codes} (the exits "
+                                      "the caller marked repairable); no repair",
+                         log_tail=tail)
+    # Apply the post-failure policy (progress, then the one-repair cap).
     curr = {"failing_tests": [s for s in args.failing_tests.split(",") if s],
             "diff_hash": args.diff_hash, "error": args.error}
     prev = state["history"][-1] if state["history"] else None
@@ -727,23 +796,89 @@ def _run_locked(args, cmd: list[str]) -> int:
     state["repairs_used"] += 1
     state["repair_pending"] = True
     save_state(args.state, state)
+    # opted in, the grant is conditional: the caller's own record of the attempt decides (owner decision 2026-12-08;
+    # hosts/grok/dispatch.py admits a repair only when its ledger holds a valid terminal outcome for the earlier nonce)
+    conditional = ("; conditional: the caller admits the repair only if its own record holds a valid terminal outcome "
+                   "for this attempt") if args.repair_exit_code is not None else ""
     safe_print(f"host_watchdog: attempt failed ({reason}); repair "
-          f"{state['repairs_used']}/{args.allowance} consumed — caller may retry once",
+          f"{state['repairs_used']}/{args.allowance} consumed — caller may retry once{conditional}",
           file=sys.stderr)
     return 1
 
 
+def _name_max(directory: Path) -> int:
+    """The longest file name, in bytes, that directory allows: os.pathconf's PC_NAME_MAX for it (or for its nearest
+    existing ancestor), else NAME_MAX where the platform does not report one (Windows has no pathconf)."""
+    d = directory
+    while True:
+        try:
+            limit = int(os.pathconf(d, "PC_NAME_MAX"))
+        except FileNotFoundError:
+            if d.parent == d:
+                return NAME_MAX
+            d = d.parent
+            continue
+        except (AttributeError, ValueError, OSError):
+            return NAME_MAX
+        return limit if limit > 0 else NAME_MAX
+
+
 def package_path(state: Path, status: str) -> Path:
-    """Where the escalation package goes without --escalation-out: beside the state, named for its stem and status."""
-    return state.with_name(f"{state.stem}.{status}.json")
+    """Where the escalation package goes without --escalation-out: beside the state, named
+    "<stem>.<status>.<16 hex>.json", the hex being the sha256 of the state's full file name, so two distinct states
+    never share a report (GPT on cf46401, 2: "work.json" and "work.state" shared one, and a long state's shortened name
+    could be a shorter state's plain one; the later report replaced the earlier task's). The stem is shortened, a
+    whole character at a time, until the name fits the directory's own limit (_name_max; GPT on cf46401, 6: a
+    143-byte limit). Before this the name was "<stem>.<status>.json". A ValueError when even no stem fits (GPT on
+    c5e4566, F5: at a 32-byte limit the needs-human suffix alone is 34 bytes); state_name_problem refuses such a
+    directory before the supervisor runs anything."""
+    tail = f".{status}.{hashlib.sha256(os.fsencode(state.name)).hexdigest()[:16]}.json"
+    limit = _name_max(state.parent)
+    if len(os.fsencode(tail)) > limit:
+        raise ValueError(f"the {status} report's name needs {len(os.fsencode(tail))} bytes; {state.parent} allows "
+                         f"{limit}")
+    stem = state.stem
+    while stem and len(os.fsencode(stem + tail)) > limit:
+        stem = stem[:-1]
+    return state.with_name(stem + tail)
+
+
+REPORT_STATUSES = ("blocked", "needs-human")
+_REPORT_TAIL = re.compile(r"\.(?:blocked|needs-human)\.[0-9a-f]{16}\.json\Z")  # package_path's suffix, case folded
+
+
+def state_name_problem(state: Path, default_reports: bool = True) -> str | None:
+    """Why the supervisor refuses this state's name, or None. Default reports are a reserved name space: every name
+    package_path gives ends ".<status>.<16 hex>.json", and a state named so (compared after NFD normalization and case
+    folding, as a case-insensitive filesystem compares names) is refused before its lock is taken, so a state is never
+    a path another task's escalation replaces holding only its own lock (GPT on c5e4566, F4: "work.json"'s blocked
+    report "work.blocked.c35b8a9e4d122e8c.json" was a valid state name). Shared with dispatchers that check before they
+    commit to a run (hosts/grok/dispatch.py supervisor_problem).
+    With default_reports (no --escalation-out), also a directory whose name limit cannot hold a default report of
+    either status, even with no stem (package_path's ValueError): refused before the command runs, not after it,
+    when the report is written (GPT on c5e4566, F5). The smallest limit accepted is 34 bytes, the length of
+    ".needs-human.<16 hex>.json"; the state, its lock and the 24-byte sibling must fit too, and are checked where
+    they are made."""
+    if _REPORT_TAIL.search(unicodedata.normalize("NFD", state.name).casefold()):
+        return (f"state file {state} is named like a default escalation report (<stem>.<status>.<16 hex>.json, "
+                "reserved for reports, which replace what is there): choose another name")
+    if default_reports:
+        for status in REPORT_STATUSES:
+            try:
+                package_path(state, status)
+            except ValueError as e:
+                return (f"the directory of state file {state} is too short for its default escalation report ({e}); "
+                        "use a directory that allows longer names, or --escalation-out")
+    return None
 
 
 def supervisor_paths(state: Path) -> list[Path]:
     """The fixed paths the supervisor creates or replaces for this state: the state, its lock and the default
-    escalation packages (status "blocked" or "needs-human"). Its other files are new siblings named SIBLING_PREFIX +
-    16 hex + SIBLING_SUFFIX in the state's directory, created exclusively. For a dispatcher that must keep its own
-    files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT on a723774, F2)."""
-    return [state, _TaskLock(state).path, package_path(state, "blocked"), package_path(state, "needs-human")]
+    escalation packages (status "blocked" or "needs-human", named by package_path). Its other files are new siblings
+    named SIBLING_PREFIX + SIBLING_HEX hex digits + SIBLING_SUFFIX in the state's directory, created exclusively.
+    For a dispatcher that must keep its own files apart from these (hosts/grok/dispatch.py supervisor_problem; GPT
+    on a723774, F2)."""
+    return [state, _TaskLock(state).path, *(package_path(state, status) for status in REPORT_STATUSES)]
 
 
 def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:

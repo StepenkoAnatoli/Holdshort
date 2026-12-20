@@ -549,6 +549,18 @@ def _own_dir_problem(d: Path, private: bool):
     return None
 
 
+def _fsync_dir(path: Path) -> None:
+    """Flush a directory, so the names created or replaced in it survive a lost machine (POSIX; Windows opens no
+    directory for reading, and its rename is not flushed this way)."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _mkdirs_private(path: Path) -> None:
     """mkdir -p, each directory it creates 0700 whatever the umask: a 002 umask would otherwise make a fresh state root
     group-writable and the ancestor check would then refuse it on every run (break test of 5f57d23, H7)."""
@@ -562,6 +574,7 @@ def _mkdirs_private(path: Path) -> None:
         except FileExistsError:
             continue
         os.chmod(p, 0o700)
+        _fsync_dir(p.parent)  # the new name, durable in its parent (F3)
 
 
 def ensure_state_dir() -> Path:
@@ -587,6 +600,7 @@ def ensure_state_dir() -> Path:
             try:
                 os.mkdir(p, 0o700)
                 os.chmod(p, 0o700)
+                _fsync_dir(p.parent)  # the new name, durable in its parent (F3)
             except FileExistsError:
                 pass
             prob = _own_dir_problem(p, private)
@@ -688,6 +702,65 @@ def _head_path(ledger: Path) -> Path:
     return ledger.with_name(ledger.name + ".head")
 
 
+LOCK_ATTEMPTS = 8  # the lock file replaced between its open and its flock: taken again on the file its name now names
+
+
+def _lock_file_problem(st, path: Path):
+    """Why the spend ledger's lock file is not trusted, or None: a regular file of this user that group and others
+    cannot write (#185's _ledger_file_problem, for the replay ledgers)."""
+    if not stat.S_ISREG(st.st_mode):
+        return f"spend ledger lock {path} is not a regular file"
+    if (hasattr(os, "getuid") and st.st_uid != os.getuid()) or st.st_mode & 0o022:
+        return (f"spend ledger lock {path} is not this user's own file, or group or others can write it (owner uid "
+                f"{st.st_uid}, mode {stat.S_IMODE(st.st_mode):o})")
+    return None
+
+
+def _lock_fd(path: Path, fcntl, deadline_at):
+    """The lock file's descriptor, locked: opened without following a link or blocking (a FIFO), checked before any
+    flock, and after the flock still the file the name names (else taken again), as #185's _flocked does for the
+    replay ledgers (GPT round 14 on #185 at 2a5f51f, F1, in real mode)."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for _ in range(LOCK_ATTEMPTS):
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise LedgerError(_diag(f"spend ledger lock {path} cannot be opened ({exc.strerror or exc}): a link, a "
+                                    "directory or an unreadable file; real mode fails closed")) from exc
+        try:
+            prob = _lock_file_problem(os.fstat(fd), path)
+            if prob:
+                raise LedgerError(_diag(f"{prob}; real mode fails closed"))
+            if deadline_at is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                if time.monotonic() >= deadline_at:  # a free lock past the deadline is not taken either (GPT round 16)
+                    raise RecheckRefused("the call's deadline had passed before the spend ledger was locked; nothing "
+                                         "reserved or sent")
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline_at:
+                            raise RecheckRefused("the spend ledger stayed locked past the call's deadline; nothing "
+                                                 "reserved or sent") from None
+                        time.sleep(0.02)
+            st = os.fstat(fd)
+            try:
+                now = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                now = None
+            if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+                return fd
+        except BaseException:
+            os.close(fd)  # closing drops any flock taken on it
+            raise
+        os.close(fd)
+    raise LedgerError(_diag(f"spend ledger lock {path} kept being replaced while it was locked ({LOCK_ATTEMPTS} "
+                            "attempts); real mode fails closed"))
+
+
 @contextlib.contextmanager
 def locked(ledger: Path, deadline_at: float | None = None):
     """The ledger's exclusive lock. With deadline_at (time.monotonic()), the wait for it ends there: a call never waits
@@ -697,23 +770,8 @@ def locked(ledger: Path, deadline_at: float | None = None):
     except ImportError as exc:
         raise LedgerError("cross-process locking (fcntl.flock) is unavailable; real mode fails closed") from exc
     ensure_parent(ledger)
-    fd = os.open(ledger.with_name(ledger.name + ".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = _lock_fd(ledger.with_name(ledger.name + ".lock"), fcntl, deadline_at)
     try:
-        if deadline_at is None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        else:
-            if time.monotonic() >= deadline_at:  # a free lock past the deadline is not taken either (GPT round 16)
-                raise RecheckRefused("the call's deadline had passed before the spend ledger was locked; nothing "
-                                     "reserved or sent")
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline_at:
-                        raise RecheckRefused("the spend ledger stayed locked past the call's deadline; nothing "
-                                             "reserved or sent") from None
-                    time.sleep(0.02)
         yield
     finally:
         try:
@@ -798,6 +856,9 @@ def _append(ledger: Path, entries: list[dict], entry: dict) -> dict:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, head)
+        # the ledger's and its head's names, made durable with their directory: a crash must not lose a reservation
+        # for a paid call (GPT round 12 on #185 at bd4bff0, F3, in real mode)
+        _fsync_dir(ledger.parent)
     except BaseException:
         try:  # no stray temp file; the ledger line is written but the head is not, so every reader now fails closed
             os.unlink(tmp)
@@ -959,11 +1020,27 @@ def _proven_cost(parsed: dict, price: dict):
     return computed, "tokens x bound price (usage.cost was lower)", complete
 
 
+PROVIDER_ERROR_FINISH = "error"  # OpenRouter's normalised finish_reason for a provider failure
+
+
 def choice_error(reply) -> bool:
-    """True when any choice of the reply carries an "error" that is not null, even an empty one. OpenRouter reports a
-    provider failure inside a 200 reply this way, next to partial content (the coordinator on 5ae13ae)."""
+    """True when any choice of the reply carries an "error" that is not null, even an empty one, or finishes with
+    finish_reason "error" (OpenRouter's normalised value for a provider failure, with or without an error object;
+    #188 on 2bae03c), or its message carries an "error" or a role other than "assistant" (_message_problem). OpenRouter reports a provider failure inside a 200 reply this way, next to partial content (the
+    coordinator on 5ae13ae). Other finishes that are not "stop" ("length", "content_filter") are not provider errors:
+    never a success, but settled by their usage."""
     choices = reply.get("choices") if isinstance(reply, dict) else None
-    return isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") is not None for c in choices)
+    return isinstance(choices, list) and any(
+        isinstance(c, dict) and (c.get("error") is not None or c.get("finish_reason") == PROVIDER_ERROR_FINISH
+                                 or _message_problem(c.get("message")))
+        for c in choices)
+
+
+def _message_problem(message) -> bool:
+    """A choice's message that carries an "error" (even empty), or names a role other than "assistant": a provider
+    error as well (GPT round 12 on #185 at bd4bff0, F1, in real mode). A message without a role is not refused."""
+    return isinstance(message, dict) and ("error" in message
+                                          or ("role" in message and message["role"] != "assistant"))
 
 
 def provider_error(reply) -> bool:
@@ -1266,7 +1343,7 @@ def _prepare_send(body, ledger, log_fd, kind, label, timeout, worst, deadline_at
 
 def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, est, mt, worst, call_id, req, call,
           timer) -> dict:
-    status, parsed, error, evidence, dup_evidence = None, None, None, None, None
+    status, parsed, error, evidence, dup_evidence, rejection = None, None, None, None, None, None
     try:
         with OPENER_FACTORY().open(req, timeout=timeout) as resp:
             status = resp.status
@@ -1276,7 +1353,9 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             # round 15, N1). When the whole document cannot be decoded (an absurd integer, a body cut inside a later
             # field), the top-level "usage" object alone is read structurally (GPT round 16, R16-3)
             try:
-                candidate, decode_error = json.loads(data), None
+                # strictly: a NaN or Infinity, or a duplicate member anywhere, is a malformed reply; its usage is still
+                # read structurally below, never below any readable copy (GPT round 12 on #185, F2, in real mode)
+                candidate, decode_error = strict_loads(data), None
             except (ValueError, RecursionError) as exc:
                 candidate, decode_error = None, exc
             evidence = _billing_evidence(candidate) if candidate is not None else _usage_evidence(data)
@@ -1300,6 +1379,9 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             left = getattr(resp, "length", None)
             if isinstance(left, int) and not isinstance(left, bool) and left > 0:
                 raise ValueError(f"incomplete reply: {left} bytes of the declared Content-Length never arrived")
+            framing = _framing_problem(getattr(resp, "headers", None))
+            if framing:  # the evidence above is kept; the reply is not
+                raise ValueError(f"contradictory framing: {framing}")
             if decode_error is not None:
                 raise decode_error
             parsed = candidate
@@ -1308,9 +1390,19 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         # through the same partial-read helper as a reply: an error body cut short (IncompleteRead) or failing after
         # some bytes keeps what arrived, so its billing evidence still counts (GPT round 23, F1)
         try:
-            raw, _ = _read_body(exc, ERROR_READ_BYTES)
+            raw, raw_error = _read_body(exc, ERROR_READ_BYTES)
+        except Exception as read_exc:  # noqa: BLE001
+            raw, raw_error = b"", read_exc
+        # an explicit provider rejection: the whole error body, decoded as an error object (the coordinator on
+        # 31ce96a); anything less is not evidence that the request ended
+        try:
+            # whole and consistently framed, as a reply must be (GPT round 25 on #187, F1): contradictory framing or a
+            # body shorter than its Content-Length is no evidence that the request ended. The usage read below counts
+            # either way
+            whole = _error_body_problem(exc, raw) is None
+            rejection = _rejection(exc.code, raw, raw_error) if whole else None
         except Exception:  # noqa: BLE001
-            raw = b""
+            rejection = None
         try:
             # read past the cut, redact, then cut: a key straddling the cut never leaks a prefix (break test of 4addb7d)
             error = _error_text(exc, raw) if raw else f"HTTP {exc.code}"
@@ -1331,6 +1423,8 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         _CALL.deadline = None
         call_expired = call.expired or time.monotonic() >= call.at
         call.close()
+    if call_expired:
+        rejection = None  # the call did not end inside its deadline: nothing about it is known to have ended
     if call_expired and (parsed is None or error):
         parsed = None
         error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
@@ -1358,6 +1452,13 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         dup_cost, _ = settlement(status, {"usage": dup_evidence}, price, worst, mt, False)
         if dup_cost > cost:
             cost, source = dup_cost, "duplicate usage keys: the highest readable copy, at least the worst case"
+    # the cost is known only when complete usage on a kept reply with the right identity and no provider error proves
+    # it, and it is what was settled; anything else is unknown, and the spend ledger keeps the conservative settlement
+    # (the coordinator on 31ce96a: never read an error as proof of a cost)
+    cost_known = False
+    if status == 200 and identity_ok and isinstance(parsed, dict) and not dup_evidence and not provider_error(parsed):
+        proven, _, complete = _proven_cost(parsed, price)
+        cost_known = complete and proven == cost
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
     meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _reported(p.get("model")),
@@ -1391,12 +1492,90 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
             "cost-micro": cost,
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est,
-            **{k: meta[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
-                                    "reasoning-tokens")}}
+            "cost-known": bool(cost_known and settled), "rejection": rejection,
+            **{k: meta[k] for k in ("model-reported", "provider-reported", "generation-id", "prompt-tokens",
+                                    "completion-tokens", "reasoning-tokens")}}
 
 
 ERROR_KEEP_CHARS = 4096
 ERROR_READ_BYTES = 4096 + 8192
+
+
+def _no_duplicates(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("a duplicate object member")
+    return obj
+
+
+def _no_constant(name):
+    raise ValueError(f"a non-JSON constant {name}")
+
+
+def strict_loads(data):
+    """json.loads, refusing what JSON does not allow and Python's decoder accepts: NaN, Infinity and -Infinity, and a
+    duplicate member in any object (the decoder keeps the last one silently, so a contradictory reply could lose an
+    explicit null; GPT round 12 on #185 at bd4bff0, F2). A ValueError, like any other malformed document."""
+    return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+
+
+def _framing_problem(headers):
+    """Why a reply's framing contradicts itself, or None: two different Content-Length values, or a Content-Length
+    beside a Transfer-Encoding (GPT round 12 on #185, F7, in real mode). http.client reads only the first value."""
+    get_all = getattr(headers, "get_all", None)
+    if get_all is None:
+        return None
+    lengths = {str(v).strip() for v in (get_all("Content-Length") or [])}
+    if len(lengths) > 1:
+        return f"conflicting Content-Length values {sorted(lengths)}"
+    if lengths and get_all("Transfer-Encoding"):
+        return "a Content-Length beside a Transfer-Encoding"
+    return None
+
+
+def _error_body_problem(exc, raw: bytes):
+    """Why an HTTP error body is not a whole, consistently framed document, or None: the reply's own framing rule
+    (_framing_problem), declared bytes still unread on the response, or a single Content-Length other than the bytes
+    read (GPT round 25 on #187, F1)."""
+    headers = getattr(exc, "headers", None)
+    framing = _framing_problem(headers)
+    if framing:
+        return f"contradictory framing: {framing}"
+    left = getattr(getattr(exc, "fp", None), "length", None)
+    if isinstance(left, int) and not isinstance(left, bool) and left > 0:
+        return f"{left} bytes of the declared Content-Length never arrived"
+    get_all = getattr(headers, "get_all", None)
+    declared = list(get_all("Content-Length") or []) if get_all is not None else []
+    if declared:
+        text = str(declared[0]).strip()
+        if not text.isdigit() or int(text) != len(raw):
+            return f"Content-Length {text[:32]!r} for {len(raw)} bytes read"
+    return None
+
+
+REJECTION_STATUSES = (400, 401, 402, 403, 404, 413, 422, 429)  # OpenRouter's explicit refusals (errors-and-debugging)
+ERROR_TYPE_CHARS = 64
+
+
+def _rejection(status: int, raw: bytes, read_error) -> dict | None:
+    """An explicit provider rejection, or None: a status in REJECTION_STATUSES whose error body was read whole (no read
+    error, under ERROR_READ_BYTES) and decodes as a JSON object with an "error" object. OpenRouter documents these
+    statuses as the request's end (bad request, credentials, credits, forbidden or flagged, not found, too large,
+    unprocessable, rate limited); a 400 or 403 can also end a generation that had started, so a rejection says the
+    request ended, never that nothing was spent (the coordinator on 31ce96a). 408 and every 5xx are not rejections."""
+    if status not in REJECTION_STATUSES or read_error is not None or not raw or len(raw) >= ERROR_READ_BYTES:
+        return None
+    try:
+        doc = strict_loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    err = doc.get("error") if isinstance(doc, dict) else None
+    if not isinstance(err, dict):
+        return None
+    meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
+    etype = meta.get("error_type")
+    return {"status": status,
+            "error-type": etype if isinstance(etype, str) and 0 < len(etype) <= ERROR_TYPE_CHARS else None}
 
 
 def _error_text(exc, raw: bytes | None = None) -> str:

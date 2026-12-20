@@ -129,9 +129,84 @@ class FakeResp:
         return False
 
 
+# a blocker in the deadline tests lasts until the test releases it, at most BLOCK_S; the call must return within
+# BOUND_S: far below the blocker, far above any stop of the test process (the coordinator on 26b66c3)
+BLOCK_S = 30.0
+BOUND_S = 10.0
+
+
+def contended_flock(fcntl, lock_path, flag=None):
+    """A spy on fcntl.flock that counts this process's non-blocking attempts on lock_path refused because another
+    holder had it (the handshake that a lock wait really happened; #185 round 20, F4). With flag (a list), only
+    attempts made while flag is non-empty count."""
+    real, refused = fcntl.flock, []
+
+    def flock(fd, op):
+        try:
+            return real(fd, op)
+        except BlockingIOError:
+            if op & fcntl.LOCK_NB and (flag is None or flag) and os.path.realpath(f"/proc/self/fd/{fd}") == lock_path:
+                refused.append(op)
+            raise
+    return flock, refused
+
+
+class LateByClock:
+    """A transport clock the test moves, and an opener that answers "late" by it: the clock stands still (so nothing
+    before the send, such as the request-log write, can race it, nor a stopped test process) until the reply is
+    produced, and then jumps past the call's deadline. Install with install(OR); the deadline is OR's own, computed
+    from this clock (the coordinator on 2bae03c: the late-reply tests depended on the wall clock)."""
+
+    def __init__(self, payload, jump=3600.0):
+        self.now, self.jump, self.calls = 1000.0, jump, []
+        self.payload = payload
+        self.jumped, self.read_late = False, 0  # the handshake: the transport read the clock after it jumped
+
+    def monotonic(self):
+        if self.jumped:
+            self.read_late += 1
+        return self.now
+
+    def install(self, OR):
+        OR.time = SimpleNamespace(monotonic=self.monotonic, sleep=time.sleep)
+        OR.OPENER_FACTORY = self.factory
+
+    def factory(self):
+        return self
+
+    def open(self, req, timeout=None):
+        self.calls.append(SimpleNamespace(url=req.full_url, data=req.data))
+        self.now += self.jump  # the reply completes long after the deadline, by the transport's clock
+        self.jumped = True
+        return FakeResp(200, self.payload)
+
+
+class StillClock:
+    """A transport clock that stands still until the test jumps it (the coordinator on GPT round 25 on #187, F5: a real
+    short deadline failed, or passed without its witness, when the test process was stopped before the step under
+    test). install(OR) replaces the transport's time module; jump() moves the clock past every deadline set before."""
+
+    def __init__(self):
+        self.now, self.jumped, self.late_reads = 1000.0, False, 0
+
+    def monotonic(self):
+        self.late_reads += self.jumped
+        return self.now
+
+    def install(self, OR):
+        OR.time = SimpleNamespace(monotonic=self.monotonic, sleep=time.sleep)
+        return self
+
+    def jump_past(self, deadline):
+        """Just past deadline (by 1 s): inside the release's cleanup margin, so a refused call still releases."""
+        self.now = deadline + 1.0
+        self.jumped = True
+
+
 class Recorder:
     def __init__(self, status=200, payload=None, error=None, delay=0.0):
         self.calls, self.status, self.payload, self.error, self.delay = [], status, payload, error, delay
+        self.emitted = []  # what this fake provider actually emitted: a witness for the reply-fault tests
 
     def factory(self):
         return self
@@ -141,8 +216,11 @@ class Recorder:
         if self.delay:
             time.sleep(self.delay)
         if self.error:
+            self.emitted.append(("raised", type(self.error).__name__))
             raise self.error
-        return FakeResp(self.status, self.payload)
+        resp = FakeResp(self.status, self.payload)
+        self.emitted.append(("reply", self.status, resp._data))
+        return resp
 
 
 class ForwardToMock:
@@ -159,6 +237,9 @@ class ForwardToMock:
                                      headers={"Content-Type": "application/json"}, method="POST")
         return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(fwd, timeout=10)
 
+
+RATE_LIMITED = json.dumps({"error": {"code": 429, "message": "slow down"}}).encode()
+BAD_REQUEST = json.dumps({"error": {"code": 400, "message": "bad"}}).encode()
 
 def reply(model=MODEL, provider="xAI", usage="default", content="=== FILE: txncli/a.py ===\nx = 1\n=== END FILE ==="):
     if usage == "default":
@@ -247,7 +328,7 @@ class Base(unittest.TestCase):
         snapshot = json.loads(pp.read_text())["prices"]
         OR.live_prices = live or (lambda ids: {**snapshot, "fetched-at": now_iso()})
 
-        def fake_supervise(cmd, task_id, state, timeout=30):
+        def fake_supervise(cmd, task_id, state, timeout=30, **kw):  # #185: repair_exit_codes=
             if mutate:
                 mutate(cmd)
             try:
@@ -3322,12 +3403,17 @@ class GPT13_ReviewOf849d164(Base):
             def cancel(self):
                 pass
         OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
-        OR.OPENER_FACTORY = Recorder(payload=reply(), delay=0.3).factory
+        # late by the transport's own clock, as in GPT15's n1: no wall-clock race before the send (the coordinator on
+        # 2bae03c)
+        late = LateByClock(reply())
+        late.install(OR)
         try:
             r = OR.chat({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, PRICE,
-                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=0.05)
+                        ledger=self.spend, request_log=self.log, kind="t", label="t", timeout=60)
         finally:
-            OR.threading = _th
+            OR.threading, OR.time = _th, time
+        self.assertEqual(len(late.calls), 1, "the request was not sent")
+        self.assertGreater(late.read_late, 0, "the transport never read the clock after the reply made it late")
         self.assertIsNone(r["response"], "a reply that completed after the deadline was kept")
         # the worst case, or the readable usage.cost ($0.0123) when higher: a refused body still
         # proves its readable charge (GPT round 15, N1)
@@ -3506,13 +3592,18 @@ class GPT15_ReviewOf30c998f(Base):
             def cancel(self):
                 pass
         OR.threading = SimpleNamespace(Timer=LateTimer, Lock=_th.Lock, Thread=_th.Thread, local=_th.local)
-        OR.OPENER_FACTORY = Recorder(payload=reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0}),
-                                     delay=0.3).factory
+        # the body arrives late by the transport's own clock, which stands still until the reply: no wall-clock race
+        # with the work before the send (gate-older-toolchain on 2bae03c refused at a 0.05 s real deadline before
+        # sending), and a stopped test process cannot move it (the coordinator on 2bae03c)
+        late = LateByClock(reply(usage={"prompt_tokens": 10, "completion_tokens": 10, "cost": 3.0}))
+        late.install(OR)
         try:
             r = OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                        timeout=0.05)
+                        timeout=60)
         finally:
-            OR.threading = _th
+            OR.threading, OR.time = _th, time
+        self.assertEqual(len(late.calls), 1, "the request was not sent")
+        self.assertGreater(late.read_late, 0, "the transport never read the clock after the reply made it late")
         self.assertIsNone(r["response"])
         self.assertGreaterEqual(r["cost-micro"], 3_000_000, "the readable $3 charge was lost with the late body")
 
@@ -3520,30 +3611,65 @@ class GPT15_ReviewOf30c998f(Base):
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        called = []
+        entered, returned, waited, release = threading.Event(), threading.Event(), [], threading.Event()
+
+        def recheck():  # the hold: entered, then held until the test releases it (at most BLOCK_S)
+            entered.set()
+            waited.append(release.wait(BLOCK_S))
+            returned.set()
+        # the handshake (#185 round 20, F4), not a sampled state: the recheck entered its hold before the call gave up
+        # on it, the call returned while the hold was still held, and the held wait itself returned on the release.
+        # The deadline (2 s) is above any stop of the test process (the break test stops it for up to 1.5 s), so the
+        # recheck always runs: one declared case, no branch on what happened
         t0 = time.monotonic()
-        with self.assertRaises(OR.BudgetError):
-            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                    deadline_at=time.monotonic() + 0.3, recheck=lambda: called.append(1) or time.sleep(3))
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5, f"the recheck held the call {elapsed:.1f} s past its 0.3 s deadline")
+        try:
+            with self.assertRaises(OR.RecheckRefused) as cm:
+                OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                        deadline_at=time.monotonic() + 2.0, recheck=recheck)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(entered.is_set(), "the recheck never entered its hold")
+            self.assertEqual(waited, [], "the hold ended before the call returned")
+        finally:
+            release.set()
+            returned.wait(BLOCK_S)
+        self.assertEqual(waited, [True], "the held wait did not return on the release")
+        self.assertLess(elapsed, BOUND_S, f"the recheck held the call {elapsed:.1f} s past its 2 s deadline")
+        msg = str(cm.exception)
+        self.assertIn("the recheck before sending did not finish before the call's deadline", msg)
+        self.assertIn("nothing", msg)  # "nothing sent" / "nothing reserved or sent"
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
     def test_n2_no_recheck_runs_once_the_deadline_has_passed(self):
+        # on a transport clock the test moves (GPT round 25 on #187, F5: a real 0.2 s deadline failed when the test
+        # process was stopped before the reservation): the clock stands still until the real reservation has
+        # returned, then jumps past the deadline, so the deadline passes exactly while reserving, however the test
+        # process is scheduled
         OR = load("openrouter.py")
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        called = []
+        clock = SimpleNamespace(now=1000.0, late_reads=0, jumped=False)
+
+        def monotonic():
+            clock.late_reads += clock.jumped
+            return clock.now
+        OR.time = SimpleNamespace(monotonic=monotonic, sleep=time.sleep)
+        called, after = [], []
         real_reserve = OR.reserve
+        deadline = clock.now + 600
 
         def slow_reserve(*a, **k):  # the deadline passes while reserving
             out = real_reserve(*a, **k)
-            time.sleep(0.4)
+            clock.now = deadline + 1  # after the reservation completed: the deadline has now passed
+            clock.jumped = True
+            after.append(clock.now)  # the witness: the pause really outlasted the deadline
             return out
         OR.reserve = slow_reserve
         with self.assertRaises(OR.BudgetError):
             OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                    deadline_at=time.monotonic() + 0.2, recheck=lambda: called.append(1))
+                    deadline_at=deadline, recheck=lambda: called.append(1))
+        self.assertEqual(len(after), 1, "the reservation's pause never ran")
+        self.assertGreaterEqual(after[0], deadline, "the pause ended before the deadline")
+        self.assertGreater(clock.late_reads, 0, "the transport never read its clock after the deadline passed")
         self.assertEqual(called, [], "the recheck ran after the deadline had already passed")
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
@@ -3552,19 +3678,34 @@ class GPT15_ReviewOf30c998f(Base):
         import threading as _th
         OR = load("openrouter.py")
         OR.ensure_parent(self.spend)
-        lock = os.open(str(self.spend) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _th.Timer(3.0, lambda: (fcntl.flock(lock, fcntl.LOCK_UN), os.close(lock))).start()
+        lock_path = os.path.realpath(str(self.spend) + ".lock")
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)  # the hold is taken before the call starts
+        release, waited = _th.Event(), []
+        holder = _th.Thread(target=lambda: (waited.append(release.wait(BLOCK_S)), fcntl.flock(lock, fcntl.LOCK_UN),
+                                            os.close(lock)), daemon=True)
+        holder.start()
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
+        flock, refused = contended_flock(fcntl, lock_path)
+        # the handshake (#185 round 20, F4): the call met the held lock (a non-blocking attempt refused), returned
+        # while it was still held, and the holder's wait returned on the release. The deadline (2 s) is above any stop
+        # of the test process, so the call always reaches the lock
         t0 = time.monotonic()
-        with self.assertRaises(OR.BudgetError):
-            OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
-                    timeout=0.3)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5, f"waited {elapsed:.1f} s for the ledger lock past a 0.3 s deadline")
+        try:
+            with mock.patch.object(fcntl, "flock", flock), self.assertRaises(OR.BudgetError) as cm:
+                OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t",
+                        timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(waited, [], "the holder let go before the call returned")
+        finally:
+            release.set()
+            holder.join(BLOCK_S)  # the holder releases before cleanup
+        self.assertGreater(len(refused), 0, "the call never met the held lock")
+        self.assertEqual(waited, [True], "the holder's wait did not return on the release")
+        self.assertIn("stayed locked past the call's deadline", str(cm.exception))
+        self.assertLess(elapsed, BOUND_S, f"waited {elapsed:.1f} s for the ledger lock past a 2 s deadline")
         self.assertEqual(rec.calls, [])
-        time.sleep(3.0)  # let the holder release before cleanup
 
     def test_n6_a_refusal_after_the_waits_is_a_child_refusal_exit_3(self):
         bp, pp, dp, _ = self.decided()
@@ -3624,22 +3765,39 @@ class GPT16_ReviewOf7587d98(Base):
         OR.CLEANUP_MARGIN_S = 0.3
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
-        holder = []
+        holder, release, waited, held = [], _th.Event(), [], []
+        lock_path = os.path.realpath(str(self.spend) + ".lock")
 
         def recheck():  # another process takes the ledger lock, then the gates fail
-            fd = os.open(str(self.spend) + ".lock", os.O_RDWR)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            holder.append(fd)
-            _th.Timer(3.0, lambda: (fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd))).start()
+            fd = os.open(lock_path, os.O_RDWR)
+            real_flock(fd, fcntl.LOCK_EX)
+            held.append(True)  # from here on the release must meet the held lock
+            t = _th.Thread(target=lambda: (waited.append(release.wait(BLOCK_S)), real_flock(fd, fcntl.LOCK_UN),
+                                           os.close(fd)), daemon=True)
+            t.start()
+            holder.append(t)
             return "brief deadline passed"
+        real_flock = fcntl.flock
+        flock, refused = contended_flock(fcntl, lock_path, flag=held)
+        # the handshake (#185 round 20, F4): the hold was taken in the recheck, the release met it (a non-blocking
+        # attempt refused after the hold), the call returned while it was still held, and the holder's wait returned
+        # on the release
         t0 = time.monotonic()
-        with self.assertRaises(OR.BudgetError) as cm:
-            self._chat(OR, deadline_at=time.monotonic() + 0.5, recheck=recheck)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 2.0, f"the release waited {elapsed:.1f} s on the ledger lock")
+        try:
+            with mock.patch.object(fcntl, "flock", flock), self.assertRaises(OR.BudgetError) as cm:
+                self._chat(OR, deadline_at=time.monotonic() + 2.0, recheck=recheck)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(waited, [], "the holder let go before the call returned")
+        finally:
+            release.set()
+            for t in holder:
+                t.join(BLOCK_S)
+        self.assertEqual(held, [True], "the recheck never took the lock")
+        self.assertGreater(len(refused), 0, "the release never met the held lock")
+        self.assertEqual(waited, [True], "the holder's wait did not return on the release")
+        self.assertLess(elapsed, BOUND_S, f"the release waited {elapsed:.1f} s on the ledger lock")
         self.assertEqual(rec.calls, [])
         self.assertIn("stays charged", str(cm.exception))
-        time.sleep(3.0)
         self.assertGreater(OR.spent_micro(self.spend), 0, "fail closed: the unreleased reservation still counts")
 
     def test_r16_1_a_failed_release_is_reported_with_its_call_id(self):
@@ -3680,23 +3838,35 @@ class GPT16_ReviewOf7587d98(Base):
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
         real = OR._write_log
-        n = []
+        n, release, done, entered, waited = [], threading.Event(), threading.Event(), threading.Event(), []
 
         def slow(fd, entry):
             n.append(1)
             if len(n) == 1:
-                time.sleep(2.0)
+                entered.set()
+                waited.append(release.wait(BLOCK_S))
+                try:
+                    return real(fd, entry)
+                finally:
+                    done.set()
             return real(fd, entry)
         OR._write_log = slow
+        # the handshake (#185 round 20, F4): the write entered its hold, the call returned while it was still held,
+        # and the held wait returned on the release. The deadline (2 s) is above any stop of the test process
         t0 = time.monotonic()
         try:
             with self.assertRaises(OR.BudgetError):
-                self._chat(OR, deadline_at=time.monotonic() + 0.3)
+                self._chat(OR, deadline_at=time.monotonic() + 2.0)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(entered.is_set(), "the pre-send log write never entered its hold")
+            self.assertEqual(waited, [], "the hold ended before the call returned")
         finally:
+            release.set()
+            done.wait(BLOCK_S)  # the abandoned write finishes before cleanup
             OR._write_log = real
-        self.assertLess(time.monotonic() - t0, 1.5, "the pre-send log write held the call past its deadline")
+        self.assertEqual(waited, [True], "the held write did not return on the release")
+        self.assertLess(elapsed, BOUND_S, "the pre-send log write held the call past its deadline")
         self.assertEqual(rec.calls, [])
-        time.sleep(2.0)  # let the abandoned write finish before cleanup
         self.assertEqual(OR.spent_micro(self.spend), 0)
 
     def test_r16_2_time_spent_building_the_request_counts(self):
@@ -3705,16 +3875,22 @@ class GPT16_ReviewOf7587d98(Base):
         rec = Recorder(payload=reply())
         OR.OPENER_FACTORY = rec.factory
         real = _ur.Request
+        clock = StillClock().install(OR)  # the deadline passes exactly while the request is built (F5's class)
+        built, deadline = [], clock.now + 600
 
         def slow_request(*a, **k):
-            time.sleep(0.3)
-            return real(*a, **k)
+            out = real(*a, **k)
+            clock.jump_past(deadline)
+            built.append(1)
+            return out
         _ur.Request = slow_request
         try:
             with self.assertRaises(OR.RecheckRefused):
-                self._chat(OR, deadline_at=time.monotonic() + 0.15)
+                self._chat(OR, deadline_at=deadline)
         finally:
             _ur.Request = real
+        self.assertEqual(built, [1], "the request was never built")
+        self.assertGreater(clock.late_reads, 0, "the transport never read its clock after the deadline passed")
         self.assertEqual((rec.calls, OR.spent_micro(self.spend)), ([], 0))
 
     # R16-3: readable billing evidence survives a reply that cannot be decoded as a whole
@@ -3804,27 +3980,82 @@ class GPT17_ReviewOf722752b(Base):
         return OR.chat(dict(self.BODY), self.PRICE5, ledger=self.spend, request_log=self.log, kind="t", label="t", **kw)
 
     def test_r17_1_an_abandoned_log_write_never_lands_in_a_recycled_descriptor(self):
+        # GPT round 26 on #187, F3: the clock used to jump inside the log worker while _bounded computed its wait on
+        # the caller's thread, so by scheduling the caller could wait for the worker to finish and the test passed
+        # without an abandoned write. Now no step depends on scheduling: the pre-send log write is held in its worker
+        # until the test releases it; the transport's starter returns only when its worker has ended or is that held
+        # write, and then moves the clock past the deadline before _bounded computes its wait, which therefore has
+        # nothing left. The write is still pending at the refusal, and is released only after unrelated descriptors
+        # have taken the freed numbers
         OR = load("openrouter.py")
         OR.OPENER_FACTORY = Recorder(payload=reply()).factory
         real = OR._write_log
-        n = []
+        clock = StillClock().install(OR)
+        deadline = clock.now + 600
+        release, changed = threading.Event(), threading.Event()
+        log_worker, late, call_fd = [], [], []
+        real_open = OR._open_log
 
-        def slow(fd, entry):
-            n.append(1)
-            if len(n) == 1:
-                time.sleep(1.0)
+        def opened(path, *a, **k):  # the call's own request-log descriptor: the number this test needs recycled
+            fd = real_open(path, *a, **k)
+            if path == self.log:
+                call_fd.append(fd)
+            return fd
+
+        def held(fd, entry):
+            if not log_worker:  # the first log write, before the send
+                log_worker.append(threading.current_thread())
+                changed.set()
+                if not release.wait(10):
+                    raise AssertionError("the held log write was never released")
+                late.append(fd)  # it runs only now, after the caller abandoned it
             return real(fd, entry)
-        OR._write_log = slow
+
+        class Watched(threading.Thread):
+            def start(self):
+                target, done = self._target, threading.Event()
+
+                def run(*a, **k):
+                    try:
+                        target(*a, **k)
+                    finally:
+                        done.set()
+                        changed.set()
+                self._target = run
+                super().start()
+                while not done.is_set() and not (log_worker and log_worker[0] is self):
+                    if not changed.wait(30):
+                        raise AssertionError("a transport worker neither ended nor reached the held write")
+                    changed.clear()
+                if log_worker and log_worker[0] is self and not done.is_set():
+                    clock.jump_past(deadline)  # on the caller's thread, before _bounded reads the clock
+        OR.threading = SimpleNamespace(**{k: getattr(threading, k) for k in dir(threading) if not k.startswith("__")})
+        OR.threading.Thread = Watched
+        OR._write_log, OR._open_log = held, opened
+        other = self.dir / "unrelated.txt"
         try:
             with self.assertRaises(OR.BudgetError):
-                self._chat(OR, deadline_at=time.monotonic() + 0.3)
-            other = self.dir / "unrelated.txt"
+                self._chat(OR, deadline_at=deadline)
+            self.assertEqual(len(log_worker), 1, "the pre-send log write never started")
+            self.assertTrue(log_worker[0].is_alive(), "the log write was not pending when the call was refused")
+            self.assertEqual(late, [], "the log write ran before it was released")
             fds = [os.open(other, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) for _ in range(4)]  # reuse fd numbers
-            time.sleep(1.5)
-            for fd in fds:
-                os.close(fd)
+            try:
+                # GPT round 27 on #187, R27-F2: the call's own log descriptor, closed when the call was refused, is
+                # one of the numbers now held by the unrelated file, so the late write is tested against a recycled
+                # number (the worker's private duplicate stays open until it ends, and is not required to be reused)
+                self.assertEqual(len(call_fd), 1, "the call opened no request log, or more than one")
+                self.assertIn(call_fd[0], fds, "the call's log descriptor was not recycled by the unrelated file")
+                release.set()
+                log_worker[0].join(30)
+                self.assertFalse(log_worker[0].is_alive(), "the released log write never ended")
+                self.assertEqual(len(late), 1, "the abandoned write did not run after its release")
+            finally:
+                for fd in fds:
+                    os.close(fd)
         finally:
-            OR._write_log = real
+            release.set()
+            OR._write_log, OR.threading, OR._open_log = real, threading, real_open
         self.assertEqual(other.read_text(encoding="utf-8"), "", "the late log line went into an unrelated file")
 
     def test_r17_2_a_failure_while_building_the_request_releases_and_names_the_reservation(self):
@@ -4530,6 +4761,10 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
             d["error"] = {"code": 502, "message": "upstream provider error"}
         elif error_at == "choice":
             d["choices"][0]["error"] = {"code": 502, "message": "upstream provider error"}
+        elif error_at == "finish-first":  # OpenRouter's normalised finish_reason "error", no error object (#188 on 2bae03c)
+            d["choices"][0]["finish_reason"] = "error"
+        elif error_at == "finish-later":
+            d["choices"].append({"message": {"content": "partial"}, "finish_reason": "error"})
         if usage is not None:
             d = {"usage": usage, **d}  # usage first, so a cut after it leaves it complete
         return json.dumps(d).encode()
@@ -4615,6 +4850,10 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
                 yield f"200 provider error on {where}, usage {u}", 200, [self._doc(self.USAGE[u], where)], None, None, u
             yield f"200 provider error on {where}, another model, usage low", 200, \
                 [self._doc(self.USAGE["low"], where, model="other-model")], None, None, "low"
+        # finish_reason "error" without an error object, on the first choice or a later one (#188 on 2bae03c)
+        for where in ("finish-first", "finish-later"):
+            for u in ("low", "exact", "high"):
+                yield f"200 provider error as {where}, usage {u}", 200, [self._doc(self.USAGE[u], where)], None, None, u
 
     record = GPT11_ReviewOf7d7e519.record
     attempt = GPT11_ReviewOf7d7e519.attempt
@@ -4663,7 +4902,7 @@ class Invariant_NoFailedReplyIsSuccessOrUnderbilled(Base):
                 rc, published, out = self._verdict(i, r)
                 self.assertNotEqual(rc, 0, f"dispatch reported a success: {out}")
                 self.assertFalse(published, f"a content file was published: {out}")
-        self.assertEqual(n, 57)  # every shape above ran
+        self.assertEqual(n, 63)  # every shape above ran
 
 
 class Coord24_IntegrationOf49553a3(Base):
@@ -4763,6 +5002,26 @@ class GPT24_ReviewOf6060cfb(Base):
         self.assertTrue(OR.provider_error(dict(ok, error={})))
         self.assertFalse(OR.provider_error(ok))
 
+    def test_f1_finish_reason_error_is_a_provider_error_and_other_finishes_are_not(self):
+        # #188 on 2bae03c: finish_reason "error" (OpenRouter's normalised value) with no error object settled at its
+        # usage (70 against 12,750); content_filter and length stay not-a-success, settled by usage
+        OR = load("openrouter.py")
+        one = lambda f: {"choices": [{"message": {"content": "x"}, "finish_reason": f}]}
+        self.assertTrue(OR.provider_error(one("error")))
+        self.assertTrue(OR.choice_error({"choices": [one("stop")["choices"][0], one("error")["choices"][0]]}))
+        for f in ("stop", "length", "content_filter", "tool_calls", None):
+            self.assertFalse(OR.provider_error(one(f)), f)
+        self.use_state_root(self.dir / "f1-finish")
+        # loaded again under the new state root: since the F3 line (#188), chat() itself refuses a ledger other than
+        # this user's one, which load() binds to the state root current when it runs
+        OR = load("openrouter.py")
+        doc = reply(usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.00007})
+        doc["choices"][0]["finish_reason"] = "error"
+        OR.OPENER_FACTORY = Recorder(payload=doc).factory
+        r = self._chat(OR)
+        self.assertTrue(r["identity-ok"])
+        self.assertEqual(r["cost-micro"], r["worst-case-micro"], "settled at the low usage")
+
     def test_f1_a_provider_error_with_low_complete_usage_settles_at_the_worst_case(self):
         for where in ("top", "choice"):
             with self.subTest(where):
@@ -4859,6 +5118,17 @@ class GPT24_ReviewOf6060cfb(Base):
         self.assertEqual(rc, D.REFUSED, out)
         self.assertIn("cannot load openrouter.py", out)
 
+    def test_f6_a_transport_price_margin_that_is_not_finite_is_refused(self):
+        # GPT round 25 on #187, F6: the margin feeds exact Fraction arithmetic; infinity and NaN are not usable
+        for i, value in enumerate(('float("inf")', 'Decimal("Infinity")', 'Decimal("NaN")', 'float("nan")', "0",
+                                   'Decimal("-1.25")', "True")):
+            with self.subTest(value=value):
+                D = self._grok_copy(lambda t, v=value: t.replace('PRICE_MARGIN = Decimal("1.25")', f"PRICE_MARGIN = {v}"),
+                                    name=f"copy-margin-{i}")
+                with self.assertRaises(OSError) as cm:
+                    D._load("grok_openrouter", "openrouter.py")
+                self.assertIn("PRICE_MARGIN", str(cm.exception))
+
     def test_f3_the_transport_interface_is_checked_at_load(self):
         for attr in ("chat", "content_of", "provider_error", "worst_case_micro", "EXPECTED_PROVIDER", "BudgetError"):
             with self.subTest(attr):
@@ -4914,13 +5184,33 @@ class Coord25_IntegrationOf26570ad(Base):
 
     def test_a_request_log_at_a_supervisor_file_is_refused_before_the_decision_is_used(self):
         st = self.dir / "state"
-        for name in ("watchdog-state.json", "watchdog-state.json.lock", "watchdog-state.blocked.json",
-                     "watchdog-state.needs-human.json", ".hs-0123456789abcdef.tmp", "WATCHDOG-STATE.JSON"):
+        D = load("dispatch.py")
+        wd = D._load("host_watchdog", D.WATCHDOG_FILE)
+        # the escalation reports are named by the watchdog's package_path (#185's c5e4566 line, GPT on cf46401, 2:
+        # "<stem>.<status>.<16 hex>.json")
+        reports = [wd.package_path(st / D.WATCHDOG_STATE, status).name for status in ("blocked", "needs-human")]
+        for name in ("watchdog-state.json", "watchdog-state.json.lock", *reports, ".hs-0123456789abcdef.tmp",
+                     "WATCHDOG-STATE.JSON"):
             with self.subTest(name):
                 shutil.rmtree(st, ignore_errors=True)  # each case: a fresh state directory and replay-ledger pair
                 for f in (self.used, self.used.with_name(self.used.name + ".auth")):
                     f.unlink(missing_ok=True)
                 self._refused(st / name)
+
+    def test_a_request_log_only_resembling_a_temporary_name_is_used(self):
+        # #185 (GPT on 26570ad, 9) refuses only the supervisor's exact temporary names, .hs-<SIBLING_HEX hex>.tmp; real
+        # mode's own files follow the same rule (the coordinator on the merge of cf46401)
+        for name in (".hs-requests.tmp", ".hs-0123456789abcde.tmp", ".hs-0123456789abcdefg.tmp", ".hs-0123456789ABCDEZ.tmp",
+                     # the reports' names before #185's c5e4566 line: no longer the supervisor's
+                     "watchdog-state.blocked.json", "watchdog-state.needs-human.json"):
+            with self.subTest(name):
+                shutil.rmtree(self.dir / "state", ignore_errors=True)
+                for f in (self.used, self.used.with_name(self.used.name + ".auth")):
+                    f.unlink(missing_ok=True)
+                self.log = self.dir / "state" / name
+                bp, pp, dp, _ = self.decided()
+                rc, rec, _, _ = self.dispatch(bp, pp, dp)
+                self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
 
     def test_control_a_request_log_elsewhere_in_the_state_directory_is_used(self):
         self.log = self.dir / "state" / "requests.jsonl"
@@ -4934,6 +5224,1752 @@ class Coord25_IntegrationOf26570ad(Base):
         st = self.dir / "state" / D.WATCHDOG_STATE
         self.assertIsNone(D._real_files_clash(wd, st, [self.spend, self.log]))
         self.assertIn("supervisor", D._real_files_clash(wd, st, [self.spend, st.with_name(st.name + ".lock")]))
+
+
+def _fire(self, tag):
+    """Record that an injected fault fired (the coordinator on #185 round 17, F2: a stub whose arity drifted never
+    fired, and the test still passed)."""
+    self.__dict__.setdefault("fired", []).append(tag)
+
+
+def _assert_fired(self, *tags):
+    for tag in tags:
+        self.assertIn(tag, self.__dict__.get("fired", []), f"the injected fault {tag!r} never fired")
+
+
+class Coord26_RealOutcomes(Base):
+    """#185's job identity (31ce96a): a task id is released only by a terminal outcome record. #187 classifies real
+    provider replies (the owner's decision, via the coordinator): completed, length, unverified and an explicit provider
+    rejection (rejected) release; a 200 with any provider error, 408 and 5xx, a truncated or malformed body and a lost
+    connection block. The record carries the generation id, and the cost only when complete usage proves it."""
+
+    fire, assertFired = _fire, _assert_fired
+
+    def _raising(self, tag, make):
+        """A stand-in that records it fired, then raises make()."""
+        def raise_(*a, **k):
+            self.fire(tag)
+            raise make()
+        return raise_
+    OK_USAGE = {"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.0123,
+                "completion_tokens_details": {"reasoning_tokens": 400}}
+
+    def _http(self, code, body: bytes, cut=False, headers=()):
+        import email.message
+        emitted = []  # what this fake provider actually emitted
+        hdrs = email.message.Message()
+        for k, v in headers:
+            hdrs[k] = v
+
+        class Fp:
+            def __init__(self):
+                self.done = False
+
+            def read(self, n=-1):
+                if cut:
+                    emitted.append(("cut", body[: len(body) // 2]))
+                    raise http.client.IncompleteRead(body[: len(body) // 2])
+                if self.done:
+                    return b""
+                self.done = True
+                emitted.append(("body", body))
+                return body
+
+            def close(self):
+                pass
+
+        class Opener:
+            calls = []
+
+            def factory(self):
+                return self
+
+            def open(self, req, timeout=None):
+                Opener.calls.append(req.full_url)
+                emitted.append(("status", code))
+                if headers:
+                    emitted.append(("headers", tuple(headers)))
+                raise urllib.error.HTTPError(req.full_url, code, "err", hdrs, Fp())
+        o = Opener()
+        o.calls = Opener.calls = []
+        o.emitted = emitted
+        return o
+
+    def _raw200(self, pieces, end_error=None, headers=()):
+        import email.message
+        emitted = []  # what this fake provider actually emitted
+        hdrs = email.message.Message()
+        for k, v in headers:
+            hdrs[k] = v
+
+        class Resp:
+            status, length = 200, None
+
+            def __init__(self):
+                self._p = list(pieces)
+                self.headers = hdrs
+
+            def read1(self, n):
+                if self._p:
+                    piece = self._p.pop(0)
+                    emitted.append(("bytes", piece))
+                    return piece
+                if end_error is not None:
+                    emitted.append(("raised", type(end_error).__name__))
+                    raise end_error
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Opener:
+            calls = []
+
+            def factory(self):
+                return self
+
+            def open(self, req, timeout=None):
+                Opener.calls.append(req.full_url)
+                emitted.append(("headers", [tuple(h) for h in headers]))
+                return Resp()
+        o = Opener()
+        o.calls = Opener.calls = []
+        o.emitted = emitted
+        return o
+
+    def outcomes(self):
+        a = self.used.with_name(self.used.name + ".auth")
+        return [ln.split() for ln in a.read_text().splitlines() if ln.startswith("outcome ")] if a.exists() else []
+
+    def run_one(self, rec, prepare=None):
+        child = []
+
+        def prep(D, OR):
+            real = D.send_child
+
+            def spy(argv):
+                rc = real(argv)
+                child.append(rc)
+                return rc
+            D.send_child = spy
+            if prepare:
+                prepare(D, OR)
+        bp, pp, dp, dec = self.decided()
+        rc, rec, D, OR = self.dispatch(bp, pp, dp, rec=rec, prepare=prep)
+        return rc, (child[0] if child else None), dec, D, OR
+
+    def again(self):
+        """A fresh decision (a new hash) for the same task id, answered by a good reply: (rc, output)."""
+        bp, pp, dp, dec = self.decided(brief=self.brief(estimatedTokens=15000))
+        rc, _, _, _ = self.dispatch(bp, pp, dp, rec=Recorder(payload=reply()))
+        return rc, self.out, dec
+
+    def released(self, dec1):
+        rc, out, dec2 = self.again()
+        self.assertNotEqual(dec2["decision-sha256"], dec1["decision-sha256"])
+        self.assertEqual(dec2["task-id"], dec1["task-id"])
+        return rc, out
+
+    TERMINAL = [
+        # name, opener builder, class, status, parent rc, child rc, request id, cost
+        ("completed", lambda s: Recorder(payload=reply()), "completed", "200", 0, 0, "gen-test", "12300"),
+        ("length", lambda s: Recorder(payload=dict(reply(), choices=[{"message": {"content": "part"},
+                                                                       "finish_reason": "length"}])),
+         "length", "200", 7, 7, "gen-test", "12300"),
+        ("another model", lambda s: Recorder(payload=reply(model="other-model")), "unverified", "200", 5, 7,
+         "gen-test", "-"),
+        ("402 payment required", lambda s: s._http(402, json.dumps({"error": {"code": 402, "message": "no credits",
+                                                    "metadata": {"error_type": "payment_required"}}}).encode()),
+         "rejected", "402", 5, 8, "-", "-"),
+        ("429 rate limited", lambda s: s._http(429, json.dumps({"error": {"code": 429, "message": "slow down"}}).encode()),
+         "rejected", "429", 5, 7, "-", "-"),
+        ("400 invalid", lambda s: s._http(400, json.dumps({"error": {"code": 400, "message": "bad"}}).encode()),
+         "rejected", "400", 5, 8, "-", "-"),
+        ("401 credentials", lambda s: s._http(401, json.dumps({"error": {"code": 401, "message": "bad key",
+                                                 "metadata": {"error_type": "authentication"}}}).encode()),
+         "rejected", "401", 5, 8, "-", "-"),
+        # a generation that had started: the usage proves a cost, never written as the outcome's cost (only "-"),
+        # and the spend ledger settles at no less than it
+        ("400 max_tokens_exceeded with usage", lambda s: s._http(400, json.dumps({
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.5},
+            "error": {"code": 400, "message": "cut", "metadata": {"error_type": "max_tokens_exceeded"}}}).encode()),
+         "rejected", "400", 5, 8, "-", "-"),
+        ("403 output flagged", lambda s: s._http(403, json.dumps({"error": {"code": 403, "message": "flagged",
+                                                 "metadata": {"error_type": "content_policy_violation"}}}).encode()),
+         "rejected", "403", 5, 8, "-", "-"),
+    ]
+
+    def test_a_terminal_real_reply_records_its_outcome_and_releases_the_task(self):
+        for name, build, cls, status, prc, crc, rid, cost in self.TERMINAL:
+            with self.subTest(name):
+                self.fresh()
+                rc, child, dec, D, OR = self.run_one(build(self))
+                self.assertEqual((rc, child), (prc, crc), self.out)
+                out = self.outcomes()
+                self.assertEqual(len(out), 1, out)
+                o = out[0]
+                self.assertEqual((o[3], o[4], o[5], o[8], o[9]), (dec["task-id"], cls, status, rid, cost), o)
+                resp = sorted((self.dir / "state").glob("dispatch-*/response.json"))[-1]
+                self.assertEqual((o[6], o[7]), (hashlib.sha256(resp.read_bytes()).hexdigest(),
+                                                str(resp.stat().st_size)))
+                if cost == "-":
+                    self.assertGreater(OR.spent_micro(self.spend), 0, "an unknown cost was booked as zero")
+                if "with usage" in name:
+                    self.assertGreaterEqual(OR.spent_micro(self.spend), 500_000, "settled below the proven usage")
+                rc2, out2 = self.released(dec)
+                self.assertEqual(rc2, 0, out2)
+
+    BLOCKING = [
+        # name, the faulty reply, and the witness of what the fake provider emitted (a valid reply emits none of these)
+        ("200 with a top-level error", lambda s: Recorder(payload=dict(reply(), error={"code": 502})),
+         lambda e: e[-1][:2] == ("reply", 200) and b'"error": {"code": 502}' in e[-1][2]),
+        ("200 with a choice error", lambda s: Recorder(payload=dict(reply(), choices=[
+            {"message": {"content": "x"}, "finish_reason": "stop", "error": {"code": 502}}])),
+         lambda e: e[-1][:2] == ("reply", 200) and b'"error": {"code": 502}' in e[-1][2]),
+        ("200 with finish_reason error", lambda s: Recorder(payload=dict(reply(), choices=[
+            {"message": {"content": "x"}, "finish_reason": "error"}])),
+         lambda e: e[-1][:2] == ("reply", 200) and b'"finish_reason": "error"' in e[-1][2]),
+        ("502 with a whole error body", lambda s: s._http(502, json.dumps({"error": {"code": 502}}).encode()),
+         lambda e: ("status", 502) in e),
+        ("503", lambda s: s._http(503, json.dumps({"error": {"code": 503}}).encode()), lambda e: ("status", 503) in e),
+        ("504", lambda s: s._http(504, json.dumps({"error": {"code": 504}}).encode()), lambda e: ("status", 504) in e),
+        ("500", lambda s: s._http(500, json.dumps({"error": {"code": 500}}).encode()), lambda e: ("status", 500) in e),
+        ("408", lambda s: s._http(408, json.dumps({"error": {"code": 408}}).encode()), lambda e: ("status", 408) in e),
+        ("402 body cut short", lambda s: s._http(402, json.dumps({"error": {"code": 402, "message": "x" * 50}}).encode(),
+                                                 cut=True),
+         lambda e: ("status", 402) in e and any(x[0] == "cut" for x in e)),
+        ("402 body not JSON", lambda s: s._http(402, b"<html>payment required</html>"),
+         lambda e: ("body", b"<html>payment required</html>") in e),
+        # GPT round 25 on #187, F1: a rejection is terminal only when its framing is whole and consistent, as a reply's
+        ("429 conflicting Content-Length", lambda s: s._http(429, RATE_LIMITED, headers=(
+            ("Content-Length", str(len(RATE_LIMITED))), ("Content-Length", str(len(RATE_LIMITED) + 1)))),
+         lambda e: ("status", 429) in e and any(x[0] == "headers" and len(x[1]) == 2 for x in e)),
+        ("400 Content-Length beside Transfer-Encoding", lambda s: s._http(400, BAD_REQUEST, headers=(
+            ("Content-Length", str(len(BAD_REQUEST))), ("Transfer-Encoding", "chunked"))),
+         lambda e: ("status", 400) in e and any(x[0] == "headers" and ("Transfer-Encoding", "chunked") in x[1]
+                                                for x in e)),
+        ("429 shorter than its Content-Length", lambda s: s._http(429, RATE_LIMITED, headers=(
+            ("Content-Length", str(len(RATE_LIMITED) + 7)),)),
+         lambda e: ("status", 429) in e and ("body", RATE_LIMITED) in e
+         and any(x[0] == "headers" and x[1] == (("Content-Length", str(len(RATE_LIMITED) + 7)),) for x in e)),
+        ("200 body truncated", lambda s: s._raw200([json.dumps(reply()).encode()[:40]],
+                                                   http.client.IncompleteRead(b"")),
+         lambda e: ("raised", "IncompleteRead") in e and sum(len(x[1]) for x in e if x[0] == "bytes") == 40),
+        ("200 body malformed", lambda s: s._raw200([b'{"choices": nonsense}']),
+         lambda e: ("bytes", b'{"choices": nonsense}') in e),
+        ("connection reset", lambda s: Recorder(payload=reply(), error=ConnectionResetError(104, "reset")),
+         lambda e: ("raised", "ConnectionResetError") in e),
+    ]
+
+    def test_an_ambiguous_real_reply_records_nothing_and_blocks_the_task(self):
+        for name, build, witness in self.BLOCKING:
+            with self.subTest(name):
+                self.fresh()
+                opener = build(self)
+                rc, child, dec, D, OR = self.run_one(opener)
+                self.assertTrue(witness(opener.emitted), f"the fake did not emit the fault: {opener.emitted!r}"[:400])
+                self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertEqual(self.outcomes(), [])
+                self.assertIn("outcome is unknown", self.out)
+                self.assertGreater(OR.spent_micro(self.spend), 0, "an unresolved call was booked as zero")
+                rc2, out2 = self.released(dec)
+                self.assertEqual(rc2, 3, out2)
+                self.assertIn("job blocked", out2)
+
+    def test_a_child_that_refuses_before_any_request_closes_and_releases(self):
+        cases = [
+            ("budget refusal", lambda D, OR: setattr(OR, "reserve", self._raising(
+                "budget refusal", lambda: OR.BudgetError("worst case over the allowance"))), 6),
+            ("recheck refusal", lambda D, OR: setattr(OR, "chat", self._raising(
+                "recheck refusal", lambda: OR.RecheckRefused("Gate 3 failed at the real time; nothing sent"))), 3),
+        ]
+        for name, prep, prc in cases:
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=reply())
+                rc, child, dec, D, OR = self.run_one(rec, prepare=prep)
+                self.assertFired(name)
+                self.assertEqual((rc, child, rec.calls), (prc, D.CLOSED_BEFORE_SEND, []), self.out)
+                self.assertEqual([o[4] for o in self.outcomes()], ["closed"])
+                rc2, out2 = self.released(dec)
+                self.assertEqual(rc2, 0, out2)
+
+    def test_only_a_rate_limit_rejection_is_repair_eligible(self):
+        # the coordinator on the plan: a repair resends the same request; only 429 (transient by definition) can then
+        # succeed. Every other rejection is terminal at the supervisor (REJECTED_FINAL, not a repair exit)
+        D = load("dispatch.py")
+        self.assertNotIn(D.REJECTED_FINAL, (D.CLOSED_BEFORE_SEND, D.RESPONSE_UNVERIFIED, 0, D.SEND_UNRESOLVED))
+        for status, want in (("429", D.RESPONSE_UNVERIFIED), ("400", D.REJECTED_FINAL), ("401", D.REJECTED_FINAL),
+                             ("402", D.REJECTED_FINAL), ("403", D.REJECTED_FINAL), ("404", D.REJECTED_FINAL),
+                             ("413", D.REJECTED_FINAL), ("422", D.REJECTED_FINAL)):
+            with self.subTest(status=status):
+                self.assertEqual(D.child_exit("rejected", status), want)
+
+    def test_a_publication_failure_is_resolved_never_repaired(self):
+        # the coordinator on the plan: a verified, settled reply that only fails to be published is a local failure;
+        # its outcome stays "completed" (the child exits 0: no repair, no second paid send), the parent exits 9 and
+        # names the persisted reply
+        self.fresh()
+        rec = Recorder(payload=reply())
+        def unpublished(*a, **k):
+            self.fire("publication failure")
+            return None, "the disk is full"
+        rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(D, "_publish_bundle", unpublished))
+        self.assertFired("publication failure")
+        self.assertEqual((rc, child, len(rec.calls)), (D.PUBLISH_FAILED, 0, 1), self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["completed"])
+        self.assertIn("response.json", self.out)
+        self.assertIn("could not be published", self.out)
+
+    def test_a_failed_settlement_is_resolved_never_repaired(self):
+        # the coordinator on the plan: settlement is local bookkeeping after a complete reply; a ledger failure there
+        # must not pay for a second send. The outcome keeps the reply's class, its cost "-" (the reservation stays at
+        # its worst case), and the parent reports the failure, never a success. The child never exits with a repair
+        # exit: a class the supervisor would repair (length, unverified) exits REJECTED_FINAL instead, released but
+        # never repaired (GPT round 25 on #187, F2: "length" exited 7, a repair exit)
+        D0 = load("dispatch.py")
+        for name, payload, cls, crc in (
+                ("stop", reply(), "unsettled", D0.REJECTED_FINAL),  # GPT round 26 on #187, F1: never "completed"
+                ("length", dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]),
+                 "length", D0.REJECTED_FINAL),
+                ("content_filter", dict(reply(), choices=[{"message": {"content": "part"},
+                                                           "finish_reason": "content_filter"}]),
+                 "content_filtered", D0.REJECTED_FINAL),
+                ("another model", reply(model="other-model"), "unverified", D0.REJECTED_FINAL)):
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=payload)
+                rc, child, dec, D, OR = self.run_one(rec, prepare=lambda D, OR: setattr(OR, "settle", self._raising(
+                    "settlement failure", lambda: OSError(28, "No space left on device"))))
+                self.assertFired("settlement failure")
+                self.assertEqual((child, len(rec.calls)), (crc, 1), self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertIn("NOT settled", self.out)
+                o = self.outcomes()
+                self.assertEqual([(x[4], x[9]) for x in o], [(cls, "-")], o)
+
+    # the owner's decision of 2026-12-12 (via the coordinator, after GPT's design answer, option A): a complete,
+    # identity-verified 200 reply whose one choice finishes "content_filter" is "content_filtered": final. It
+    # releases nothing for a retry: the child exits REJECTED_FINAL (never repaired), and the task id is refused any
+    # further dispatch before any reservation or request, whatever its repair allowance; a retry needs a new task id
+    @staticmethod
+    def filtered(usage="default"):
+        doc = reply(usage=usage) if usage != "default" else reply()
+        doc["choices"] = [{"message": {"content": "", "refusal": "declined"}, "finish_reason": "content_filter"}]
+        return doc
+
+    FILTERED = [
+        # name, usage, whether complete usage proves the cost (the outcome then records the settled cost; else "-",
+        # the spend ledger keeping its conservative settlement, as for any reply)
+        ("output generated, nonzero cost", {"prompt_tokens": 700, "completion_tokens": 40, "cost": 0.0011}, True),
+        ("no output, prompt charged", {"prompt_tokens": 700, "completion_tokens": 0, "cost": 0.0007}, True),
+        ("no output, zero cost", {"prompt_tokens": 700, "completion_tokens": 0, "cost": 0}, True),
+        ("no usage at all", None, False),
+    ]
+
+    def assertRefusedBeforeReservation(self, dec):
+        """A fresh decision for the same task id is refused before any reservation or request."""
+        spent = None
+        try:
+            spent = load("openrouter.py").spent_micro(self.spend)
+        except Exception:  # noqa: BLE001 - no spend ledger yet
+            pass
+        self._fresh_n = getattr(self, "_fresh_n", 0) + 1  # a new decision hash each time: never a replay
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=17000 + self._fresh_n))
+        self.assertEqual(dec2["task-id"], dec["task-id"])
+        rec2 = Recorder(payload=reply())
+        rc, _, D, OR = self.dispatch(bp, pp, dp, rec=rec2)
+        self.assertEqual((rc, rec2.calls), (D.REFUSED, []), self.out)
+        self.assertIn("content-filtered", self.out)
+        self.assertIn("No chat request sent", self.out)  # refused by _reserve, after the live price fetch
+        if spent is not None:
+            self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
+        a = self.used.with_name(self.used.name + ".auth")
+        self.assertNotIn(dec2["decision-sha256"], self.used.read_text() + a.read_text(), "the refusal reserved it")
+
+    def test_a_content_filtered_reply_is_final_and_its_task_is_refused_again(self):
+        D0 = load("dispatch.py")
+        for name, usage, proven in self.FILTERED:
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=self.filtered(usage))
+                rc, child, dec, D, OR = self.run_one(rec)
+                self.assertEqual((child, len(rec.calls)), (D0.REJECTED_FINAL, 1), self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                spent = OR.spent_micro(self.spend)  # one call: the ledger holds its settlement
+                self.assertGreater(spent, 0)
+                cost = str(spent) if proven else "-"
+                self.assertEqual([(o[4], o[5], o[9]) for o in self.outcomes()], [("content_filtered", "200", cost)])
+                self.assertIn("stopped by a content filter: that outcome is final", self.out)
+                self.assertFalse((self.dir / "state" / "response-content.txt").exists())
+                self.assertRefusedBeforeReservation(dec)
+                # again, after a supervisor restart (a fresh watchdog state): the ledger still refuses it
+                for f in (self.dir / "state").glob("watchdog-state.json*"):
+                    f.unlink()
+                self.assertRefusedBeforeReservation(dec)
+
+    def test_a_content_filtered_reply_on_the_repair_after_a_rate_limit_is_final(self):
+        # two dispatches of one task id: the first is rate limited (429, released, its one repair allowed); the repair,
+        # a fresh decision, gets a filtered reply and is final (exit 8); a third is refused before any reservation
+        self.fresh()
+        first = self._http(429, RATE_LIMITED)
+        rc1, child1, dec1, D, OR = self.run_one(first)
+        self.assertEqual((child1, len(first.calls)), (D.RESPONSE_UNVERIFIED, 1), self.out)
+        child = []
+
+        def spy(D, OR):
+            real = D.send_child
+            D.send_child = lambda argv: child.append(real(argv)) or child[-1]
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=15000))
+        self.assertEqual(dec2["task-id"], dec1["task-id"])
+        rec = Recorder(payload=self.filtered())
+        rc2, _, D, OR = self.dispatch(bp, pp, dp, rec=rec, prepare=spy)
+        self.assertEqual((child, len(rec.calls)), ([D.REJECTED_FINAL], 1), self.out)
+        self.assertNotEqual(rc2, 0, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["rejected", "content_filtered"])
+        self.assertRefusedBeforeReservation(dec2)
+
+    def test_another_model_stays_unverified_and_repairable(self):
+        # only the content filter moved: a complete reply from another model or provider is "unverified", as before
+        self.fresh()
+        doc = reply(model="other-model")
+        doc["choices"][0]["finish_reason"] = "content_filter"
+        rec = Recorder(payload=doc)
+        rc, child, dec, D, OR = self.run_one(rec)
+        self.assertEqual(child, D.RESPONSE_UNVERIFIED, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()][:1], ["unverified"])
+
+    def test_a_content_filtered_outcome_that_cannot_be_recorded_blocks(self):
+        # the outcome write fails: nothing is recorded, the dispatch stays unresolved (blocked), never a success
+        self.fresh()
+        rec = Recorder(payload=self.filtered())
+
+        def broken(D, OR):
+            def fail(*a, **k):
+                self.fire("outcome write")
+                raise OSError(28, "No space left on device")
+            D._record_outcome = fail
+        rc, child, dec, D, OR = self.run_one(rec, prepare=broken)
+        self.assertFired("outcome write")
+        self.assertEqual(self.outcomes(), [])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(len(rec.calls), 1, self.out)
+        # GPT round 26 on #187, F4: never reported final when its outcome is not recorded
+        self.assertNotIn("final", self.out)
+        rc2, out2, _ = self.again()
+        self.assertNotEqual(rc2, 0, out2)
+        self.assertIn("job blocked", out2)
+
+    def test_a_filtered_reply_is_reported_final_only_when_classified_and_recorded(self):
+        # GPT round 26 on #187, F4: report_real said "that outcome is final" from the finish_reason and identity alone.
+        # A filter finish whose message has no string content is no recognised completion (classify_real: None), and a
+        # content_filtered outcome whose write fails is not recorded: either way the task stays unresolved, and the
+        # report must not call the outcome final (it said so, then "the outcome is unknown")
+        unrecognised = self.filtered()
+        unrecognised["choices"][0]["message"] = {"refusal": "declined"}
+
+        def unwritten(D, OR):
+            real = D._record_outcome
+
+            def fail(*a, **k):
+                if "content_filtered" in a:
+                    self.fire("filtered outcome write")
+                    raise OSError(28, "No space left on device")
+                return real(*a, **k)
+            D._record_outcome = fail
+        for name, payload, prepare in (("no string content", unrecognised, None),
+                                       ("its outcome write fails", self.filtered(), unwritten)):
+            with self.subTest(name):
+                self.fresh()
+                rec = Recorder(payload=payload)
+                rc, child, dec, D, OR = self.run_one(rec, prepare=prepare)
+                if prepare is not None:
+                    self.assertFired("filtered outcome write")
+                self.assertEqual(len(rec.calls), 1, self.out)
+                self.assertEqual(self.outcomes(), [])
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertNotIn("final", self.out)
+                self.assertIn("unknown", self.out)
+
+    def test_content_filtered_is_a_valid_outcome_line_and_never_admits_its_task(self):
+        D = load("dispatch.py")
+        # its minimum recorded length is a reply classify_real() takes as content_filtered (as #185 pins its own)
+        minimal = {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}
+        self.assertEqual(D.MIN_RESPONSE_BYTES["content_filtered"], len(json.dumps(minimal, separators=(",", ":"))))
+        self.fresh()
+        self.run_one(Recorder(payload=self.filtered()))  # a real child's record, with the minimal reply in it
+        record = json.loads(sorted((self.dir / "state").glob("dispatch-*/response.json"))[-1].read_text())
+        self.assertEqual(D.classify_real(record)[0], "content_filtered")
+        self.assertEqual(D.classify_real(dict(record, response=minimal))[0], "content_filtered")
+        self.assertIn("content_filtered", D.OUTCOME_CLASSES)
+        self.assertEqual(D.child_exit("content_filtered"), D.REJECTED_FINAL)
+        self.assertEqual(D.child_exit("content_filtered", "200", repairable=False), D.REJECTED_FINAL)
+        longest = max(len(c) for c in D.OUTCOME_CLASSES)
+        line = D._outcome_line("a" * 32, "b" * 64, "t" * 128, "content_filtered", "200", "c" * 64,
+                               str(D.REAL_RECORD_MAX_BYTES), "r" * 128, "9" * D.COST_DIGITS)
+        self.assertLessEqual(len(line) + 1, D.OUTCOME_LINE_BYTES)  # the capacity accounting holds the longest class
+        self.assertGreaterEqual(D.OUTCOME_LINE_BYTES, len(line.replace("content_filtered", "x" * longest)) + 1)
+
+    def test_unsettled_is_a_valid_outcome_line_with_no_cost_and_exits_final(self):
+        # GPT round 26 on #187, F1: the class a verified "stop" reply takes when its settlement failed
+        D = load("dispatch.py")
+        minimal = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+        self.assertEqual(D.MIN_RESPONSE_BYTES["unsettled"], len(json.dumps(minimal, separators=(",", ":"))))
+        self.fresh()
+        self.run_one(Recorder(payload=reply()))  # a real child's record of a verified, settled reply
+        record = json.loads(sorted((self.dir / "state").glob("dispatch-*/response.json"))[-1].read_text())
+        self.assertEqual(D.classify_real(record)[0], "completed")
+        for name, broken in (("not settled", dict(record, settled=False)),
+                             ("an error noted", dict(record, error="settlement failed after the call")),
+                             ("minimal reply", dict(record, response=minimal, settled=False))):
+            with self.subTest(name):
+                self.assertEqual(D.classify_real(broken)[0::4], ("unsettled", "-"))
+        self.assertEqual(D.child_exit("unsettled"), D.REJECTED_FINAL)
+        self.assertEqual(D.child_exit("unsettled", "200", repairable=False), D.REJECTED_FINAL)
+        self.assertGreaterEqual(max(map(len, D.OUTCOME_CLASSES)), len("unsettled"))
+        # an unsettled outcome line never carries a cost: its settlement failed
+        nonce, decision = "a" * 32, "b" * 64
+        issued, consumed = {nonce: (decision,)}, {nonce}
+        for cost, ok in (("-", True), ("1700", False)):
+            with self.subTest(cost=cost):
+                parts = D._outcome_line(nonce, decision, "task", "unsettled", "200", "c" * 64, "900", "-",
+                                        cost).split(" ")
+                self.assertIs(D._outcome_ok(parts, issued, consumed, {}), ok)
+
+    def test_a_failed_settlement_never_restores_the_repair_allowance(self):
+        # GPT round 26 on #187, F1: a complete, verified "stop" reply whose settlement failed was recorded "completed",
+        # and _job_problem counts the repair allowance from the last "completed" outcome: the failed settlement reset
+        # it. Its own class, "unsettled", resolves the dispatch (released, never repaired) and resets nothing: after a
+        # cut-off reply (one repair allowed) and that repair, a third dispatch of the task is refused before any
+        # reservation or request
+        self.fresh()
+        cut = Recorder(payload=dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]))
+        rc1, child1, dec1, D, OR = self.run_one(cut)
+        self.assertEqual((child1, len(cut.calls)), (D.RESPONSE_UNVERIFIED, 1), self.out)
+        child = []
+
+        def unsettled(D, OR):
+            real = D.send_child
+            D.send_child = lambda argv: child.append(real(argv)) or child[-1]
+            OR.settle = self._raising("settlement failure", lambda: OSError(28, "No space left on device"))
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=15000))
+        self.assertEqual(dec2["task-id"], dec1["task-id"])
+        rec = Recorder(payload=reply())
+        rc2, _, D, OR = self.dispatch(bp, pp, dp, rec=rec, prepare=unsettled)
+        self.assertFired("settlement failure")
+        self.assertEqual((child, len(rec.calls)), ([D.REJECTED_FINAL], 1), self.out)
+        self.assertNotEqual(rc2, 0, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["length", "unsettled"])
+        self.assertEqual(self.outcomes()[1][9], "-")  # its cost unknown: the reservation stays at its worst case
+        bp, pp, dp, dec3 = self.decided(brief=self.brief(estimatedTokens=17000))
+        self.assertEqual(dec3["task-id"], dec1["task-id"])
+        spent = OR.spent_micro(self.spend)
+        rec3 = Recorder(payload=reply())
+        rc3, _, D, OR = self.dispatch(bp, pp, dp, rec=rec3)
+        self.assertEqual((rc3, rec3.calls), (D.REFUSED, []), self.out)
+        self.assertIn("used its repair allowance", self.out)
+        self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
+        a = self.used.with_name(self.used.name + ".auth")
+        self.assertNotIn(dec3["decision-sha256"], self.used.read_text() + a.read_text(), "the refusal reserved it")
+
+    def test_a_ledger_pair_from_before_the_unsettled_class_is_refused_in_real_mode(self):
+        # GPT round 27 on #187, R27-F1: a pair written before "unsettled" may record a verified reply whose settlement
+        # failed as "completed" (cost "-"), which resets the repair count; the reader cannot tell it from a settled one.
+        # Real mode therefore uses only pairs it marked when it created them (the "format real-2" record) and refuses
+        # any other before any reservation or request, without reinterpreting old lines. Here: a cut-off reply, then
+        # its repair recorded "completed" with cost "-" and no marker, as the old writer left it; a third decision
+        self.fresh()
+        cut = Recorder(payload=dict(reply(), choices=[{"message": {"content": "part"}, "finish_reason": "length"}]))
+        _, child1, dec1, D, OR = self.run_one(cut)
+        self.assertEqual(child1, D.RESPONSE_UNVERIFIED, self.out)
+        bp, pp, dp, dec2 = self.decided(brief=self.brief(estimatedTokens=15000))
+        rc2, _, D, OR = self.dispatch(bp, pp, dp, rec=Recorder(payload=reply()))
+        self.assertEqual(rc2, 0, self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["length", "completed"])
+        auth = self.used.with_name(self.used.name + ".auth")
+        old = [ln for ln in self.used.read_text().splitlines() if not ln.startswith("format ")]
+        self.used.write_text("".join(ln + "\n" for ln in old))  # no marker, as the old writer left the pair
+        lines = auth.read_text().splitlines()
+        lines = [" ".join(ln.split()[:9] + ["-"]) if ln.startswith("outcome ") and ln.split()[4] == "completed"
+                 else ln for ln in lines]  # its settlement failed: cost "-"
+        auth.write_text("".join(ln + "\n" for ln in lines))
+        spent = OR.spent_micro(self.spend)
+        bp, pp, dp, dec3 = self.decided(brief=self.brief(estimatedTokens=17000))
+        self.assertEqual(dec3["task-id"], dec1["task-id"])
+        rec3 = Recorder(payload=reply())
+        rc3, _, D, OR = self.dispatch(bp, pp, dp, rec=rec3)
+        self.assertEqual((rc3, rec3.calls), (D.REFUSED, []), self.out)
+        self.assertIn("Start a fresh ledger pair", self.out)
+        self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
+        self.assertNotIn(dec3["decision-sha256"], self.used.read_text() + auth.read_text(), "the refusal reserved it")
+
+    def test_real_mode_marks_the_pairs_it_creates_and_mock_mode_never_needs_the_mark(self):
+        # GPT round 27 on #187, R27-F1: the marker is written with a new pair (or added to a pair holding nothing but
+        # its generation records, an interrupted start), right after the ledger's generation record; mock mode writes
+        # none and accepts pairs with or without it
+        self.fresh()
+        rc, child, dec, D, OR = self.run_one(Recorder(payload=reply()))
+        self.assertEqual((rc, child), (0, 0), self.out)
+        lines = self.used.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("generation "), lines)
+        self.assertEqual(lines[1], D.REAL_FORMAT_RECORD, lines)
+        self.assertEqual(sum(ln == D.REAL_FORMAT_RECORD for ln in lines), 1, lines)
+        auth = self.used.with_name(self.used.name + ".auth")
+        self.assertNotIn("format ", auth.read_text())
+        # an interrupted start: only the generation records; real mode adds its marker and proceeds
+        self.fresh()
+        gen, auth = "0" * 32, self.used.with_name(self.used.name + ".auth")
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        for f in (self.used, auth):
+            f.write_text(f"generation {gen}\n")
+            f.chmod(0o600)  # as the dispatcher creates them
+        rc, child, dec, D, OR = self.run_one(Recorder(payload=reply()))
+        self.assertEqual((rc, child), (0, 0), self.out)
+        self.assertEqual(self.used.read_text().splitlines()[:2], [f"generation {gen}", D.REAL_FORMAT_RECORD])
+        # the reader takes the marker only right after the generation record, once
+        with D._flocked(self.used, auth) as (lfd, afd):
+            self.assertTrue(D._read_pair(self.used, lfd, afd).real_format)
+        text = self.used.read_text()
+        for name, bad in (("twice", text + D.REAL_FORMAT_RECORD + "\n"),
+                          ("after a reservation", text.replace(D.REAL_FORMAT_RECORD + "\n", "")
+                           + D.REAL_FORMAT_RECORD + "\n"),
+                          ("another version", text.replace(D.REAL_FORMAT_RECORD, "format real-9"))):
+            with self.subTest(name):
+                self.used.write_text(bad)
+                with D._flocked(self.used, auth) as (lfd, afd), self.assertRaises(OSError):
+                    D._read_pair(self.used, lfd, afd)
+        self.used.write_text(text)
+        # only the ledger holds it: the auth ledger, after its generation record, never does
+        atext = auth.read_text()
+        first, rest = atext.split("\n", 1)
+        with self.subTest("in the auth ledger"):
+            auth.write_text(f"{first}\n{D.REAL_FORMAT_RECORD}\n{rest}")
+            with D._flocked(self.used, auth) as (lfd, afd), self.assertRaises(OSError):
+                D._read_pair(self.used, lfd, afd)
+        auth.write_text(atext)
+
+    def test_real_mode_refuses_a_pair_mock_mode_made(self):
+        # GPT round 27 on #187, R27-F1 (the coordinator): a pair mock mode created and reserved in carries no marker;
+        # real mode refuses it before any reservation or request, as it does a pair from before the unsettled class
+        self.fresh()
+        D = load("dispatch.py")
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        self.assertIsNotNone(D._reserve(self.used, "a" * 64, "mock-task"))  # mock mode's call: no real=
+        self.assertNotIn("format ", self.used.read_text())
+        before = (self.used.read_text(), self.used.with_name(self.used.name + ".auth").read_text())
+        bp, pp, dp, dec = self.decided()
+        rec = Recorder(payload=reply())
+        rc, _, D, OR = self.dispatch(bp, pp, dp, rec=rec)
+        self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+        self.assertIn("start a fresh ledger pair for real mode", self.out.lower())
+        self.assertIn("keep them as the record of its dispatches", self.out)
+        self.assertEqual((self.used.read_text(), self.used.with_name(self.used.name + ".auth").read_text()), before,
+                         "the refused pair was changed")
+
+    def test_the_two_modes_never_write_to_one_pair(self):
+        # GPT round 28 on #187, R28-F1: mixed-mode histories are not supported. A mock completion settles nothing, yet
+        # in a real pair it would count as a completed dispatch. Every writer of the pair checks its own mode against
+        # the pair's marker, under both locks, before it appends: the reservation, the issued record, the child's
+        # consumption and the outcome (the parent's and the child's closure, and every reply's). A mismatch is
+        # refused and leaves both files byte-identical; the ordinary unmarked mock path is the control
+        D = load("dispatch.py")
+        nonce, sha, made = "1" * 32, "2" * 64, []
+
+        def snapshot(L):
+            return L.read_bytes(), L.with_name(L.name + ".auth").read_bytes()
+
+        def pair_with(real, stage):
+            """A pair one mode wrote, its first dispatch taken to stage: reserved, issued or consumed."""
+            made.append(1)
+            L = self.dir / f"mode-{len(made)}-{real}-{stage}" / "ledger.txt"
+            L.parent.mkdir()
+            gen = D._reserve(L, "a" * 64, "task-a", real=True) if real else D._reserve(L, "a" * 64, "task-a")
+            if stage in ("issued", "consumed"):
+                D._record_issued(L, gen, nonce, "a" * 64, sha, real=real)
+            if stage == "consumed":
+                self.assertIsNone(D._consume(L, gen, nonce, "a" * 64, sha, real=real))
+            return L, gen
+
+        for real in (True, False):
+            other = not real
+            with self.subTest(pair="real" if real else "mock", writer="reservation"):
+                L, gen = pair_with(real, "reserved")
+                before = snapshot(L)
+                with self.assertRaises(OSError) as cm:
+                    D._reserve(L, "b" * 64, "task-b", real=other)
+                self.assertIn("separate ledger for mock dispatch" if real else "fresh ledger pair", str(cm.exception))
+                self.assertEqual(snapshot(L), before)
+            with self.subTest(pair="real" if real else "mock", writer="issued record"):
+                L, gen = pair_with(real, "reserved")
+                before = snapshot(L)
+                with self.assertRaises(OSError):
+                    D._record_issued(L, gen, nonce, "a" * 64, sha, real=other)
+                self.assertEqual(snapshot(L), before)
+            with self.subTest(pair="real" if real else "mock", writer="consumption"):
+                L, gen = pair_with(real, "issued")
+                before = snapshot(L)
+                self.assertIsNotNone(D._consume(L, gen, nonce, "a" * 64, sha, real=other))
+                self.assertEqual(snapshot(L), before)
+            for cls, stage, kw in (("closed", "issued", {}), ("closed", "consumed", {"consumed_here": True}),
+                                   ("completed", "consumed", {})):
+                with self.subTest(pair="real" if real else "mock", writer=f"outcome {cls} after {stage}"):
+                    L, gen = pair_with(real, stage)
+                    before = snapshot(L)
+                    args = (cls,) if cls == "closed" else (cls, "200", "c" * 64, "900")
+                    with self.assertRaises(OSError):
+                        D._record_outcome(L, gen, nonce, "a" * 64, sha, *args, real=other, **kw)
+                    self.assertEqual(snapshot(L), before)
+        with self.subTest("control: the ordinary unmarked mock path"):
+            L, gen = pair_with(False, "consumed")
+            self.assertNotIn(D.REAL_FORMAT_RECORD, L.read_text())
+            self.assertTrue(D._record_outcome(L, gen, nonce, "a" * 64, sha, "completed", "200", "c" * 64, "900"))
+        with self.subTest("control: real mode on its own pair"):
+            L, gen = pair_with(True, "consumed")
+            self.assertTrue(D._record_outcome(L, gen, nonce, "a" * 64, sha, "completed", "200", "c" * 64, "900",
+                                              real=True))
+
+    def test_a_rate_limit_whose_settlement_failed_is_never_repaired(self):
+        # GPT round 25 on #187, F2: the one repairable rejection (429) is withheld its repair too when the spend ledger
+        # could not settle it; it stays "rejected" (released), the child exits REJECTED_FINAL, nothing is sent again
+        self.fresh()
+        opener = self._http(429, RATE_LIMITED)
+        rc, child, dec, D, OR = self.run_one(opener, prepare=lambda D, OR: setattr(OR, "settle", self._raising(
+            "settlement failure", lambda: OSError(28, "No space left on device"))))
+        self.assertFired("settlement failure")
+        self.assertEqual((child, len(opener.calls)), (D.REJECTED_FINAL, 1), self.out)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual([(x[4], x[5], x[9]) for x in self.outcomes()], [("rejected", "429", "-")])
+
+    def test_the_parent_records_only_after_the_childs_completion_signal(self):
+        # #185 (GPT on 31ce96a, F2), real mode too: the child writes its record, flushes it with its directory, then
+        # its completion signal (response-evidence.json, the record's sha256); without that signal the parent records
+        # no outcome and the task stays blocked
+        self.fresh()
+        rec = Recorder(payload=reply())
+        rc, child, dec, D, OR = self.run_one(rec)
+        self.assertEqual((rc, child), (0, 0), self.out)
+        priv = sorted((self.dir / "state").glob("dispatch-*"))[-1]
+        signal = json.loads((priv / D.EVIDENCE_FILE).read_text())
+        auth_bytes = (priv / "auth.json").read_bytes()  # the signal names its authorization (#185 on 8a8320f, F1)
+        self.assertEqual(signal, {"response-sha256": hashlib.sha256((priv / "response.json").read_bytes()).hexdigest(),
+                                  "nonce": json.loads(auth_bytes)["nonce"],
+                                  "authorization-sha256": hashlib.sha256(auth_bytes).hexdigest()})
+        self.fresh()
+        rec = Recorder(payload=reply())
+
+        def no_signal(D, OR):
+            real = D._write_private
+
+            def write(path, data):
+                if Path(path).name == D.EVIDENCE_FILE:
+                    self.fire("no signal")
+                    raise OSError(28, "No space left on device")
+                return real(path, data)
+            D._write_private = write
+        rc, child, dec, D, OR = self.run_one(rec, prepare=no_signal)
+        self.assertFired("no signal")
+        self.assertEqual((child, len(rec.calls)), (D.SEND_UNRESOLVED, 1), self.out)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(self.outcomes(), [])
+        self.assertIn("outcome is unknown", self.out)
+        self.assertNotIn("Apply with:", self.out)  # never a success without the outcome record
+
+    def test_the_request_id_is_kept_only_when_it_is_a_short_plain_token(self):
+        for rid, want in (("gen-1712345678-AbCdEf", "gen-1712345678-AbCdEf"), ("gen with space", "-"),
+                          ("x" * 129, "-"), ("", "-")):
+            with self.subTest(rid=rid):
+                self.fresh()
+                rc, child, dec, D, OR = self.run_one(Recorder(payload=dict(reply(), id=rid)))
+                self.assertEqual(rc, 0, self.out)
+                self.assertEqual(self.outcomes()[0][8], want)
+
+    def fresh(self):
+        self.__dict__.pop("fired", None)  # each case proves its own fault fired
+        shutil.rmtree(self.dir / "state", ignore_errors=True)
+        for f in (self.used, self.used.with_name(self.used.name + ".auth")):
+            f.unlink(missing_ok=True)
+        self.use_state_root(self.dir / f"root-{time.monotonic_ns()}")
+
+
+class Coord27_RealGapsOfBd4bff0(Base):
+    """GPT round 12 on #185 at bd4bff0 (F1, F2, F7, F3), checked in #187's real mode (the coordinator): a message
+    carrying an error or a non-assistant role, a reply with NaN or a duplicate member, a reply with conflicting
+    framing, and the spend ledger's names made durable."""
+
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    _raw200 = Coord26_RealOutcomes._raw200
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+
+    def _doc(self, **choice_over):
+        choice = {"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop", **choice_over}
+        return {"id": "gen-1", "model": MODEL, "provider": "xAI", "usage": dict(self.OK_USAGE), "choices": [choice]}
+
+    def blocked(self, rec, witness):
+        rc, child, dec, D, OR = self.run_one(rec)
+        # what the fake provider actually emitted: a witness a valid reply cannot give
+        self.assertTrue(witness(rec.emitted), f"the fake did not emit the fault: {rec.emitted!r}"[:400])
+        self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(self.outcomes(), [])
+        self.assertIn("outcome is unknown", self.out)
+        self.assertGreaterEqual(OR.spent_micro(self.spend), 12300, "billed below the readable usage")
+
+    def test_f1_a_message_with_an_error_or_another_role_blocks(self):
+        for name, message in (("error in the message", {"role": "assistant", "content": "x", "error": {"code": 500}}),
+                              ("role user", {"role": "user", "content": "x"}),
+                              ("role system", {"role": "system", "content": "x"})):
+            with self.subTest(name):
+                self.fresh()
+                self.blocked(Recorder(payload=self._doc(message=message)),
+                             lambda e, m=message: e[-1][:2] == ("reply", 200) and json.dumps(m).encode() in e[-1][2])
+        self.fresh()  # control: the assistant's message, and one without a role (OpenRouter always names it)
+        rc, child, _, _, _ = self.run_one(Recorder(payload=self._doc()))
+        self.assertEqual((rc, child), (0, 0), self.out)
+
+    def test_f2_nan_or_a_duplicate_member_in_the_reply_blocks(self):
+        good = json.dumps(self._doc()).encode()
+        for name, raw in (
+                ("NaN", good.replace(b'"cost": 0.0123', b'"cost": NaN')),
+                ("Infinity", good.replace(b'"reasoning_tokens": 400', b'"reasoning_tokens": Infinity')),
+                ("duplicate finish_reason (null hidden)", good.replace(b'"finish_reason": "stop"',
+                                                                       b'"finish_reason": null, "finish_reason": "stop"')),
+                ("duplicate model", good.replace(b'"provider": "xAI"', b'"provider": "xAI", "model": "other"'))):
+            with self.subTest(name):
+                self.assertNotEqual(raw, good)
+                self.fresh()
+                self.blocked(self._raw200([raw]), lambda e, r=raw: ("bytes", r) in e)
+        self.fresh()  # control: the same bytes without the defect
+        rc, child, _, _, _ = self.run_one(self._raw200([good]))
+        self.assertEqual((rc, child), (0, 0), self.out)
+
+    def test_f7_conflicting_framing_blocks(self):
+        good = json.dumps(self._doc()).encode()
+        n = str(len(good))
+        for name, headers in (("two Content-Length values", (("Content-Length", n), ("Content-Length", "1")),),
+                              ("Content-Length and Transfer-Encoding", (("Content-Length", n),
+                                                                        ("Transfer-Encoding", "chunked")))):
+            with self.subTest(name):
+                self.fresh()
+                self.blocked(self._raw200([good], headers=headers),
+                             lambda e, h=headers: ("headers", [tuple(x) for x in h]) in e)
+        for name, headers in (("one Content-Length", (("Content-Length", n),)),
+                              ("the same Content-Length twice", (("Content-Length", n), ("Content-Length", n)))):
+            with self.subTest(name):
+                self.fresh()
+                rc, child, _, _, _ = self.run_one(self._raw200([good], headers=headers))
+                self.assertEqual((rc, child), (0, 0), self.out)
+
+    def test_f3_the_spend_ledger_and_its_head_are_named_durably(self):
+        # a ledger line and its head are flushed, but their names in the directory were not: a lost machine could lose
+        # a reservation for a paid call. The directory is flushed after the head's replace, every append
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        events, real_fsync, real_replace = [], os.fsync, os.replace
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                events.append(("dir", os.path.realpath(f"/proc/self/fd/{fd}")))
+            return real_fsync(fd)
+
+        def replace(a, b, **k):
+            events.append(("replace", str(b)))
+            return real_replace(a, b, **k)
+        with mock.patch.object(OR.os, "fsync", fsync), mock.patch.object(OR.os, "replace", replace):
+            OR.reserve(self.spend, 1000, 4.5, {"kind": "t", "label": "t"})
+        head = str(OR._head_path(self.spend))
+        i = events.index(("replace", head))
+        self.assertIn(("dir", os.path.realpath(self.spend.parent)), events[i:], events)
+
+
+class Coord28_RealCompletionPointOfEe48513(Base):
+    """#185 at ee48513 (GPT on bd4bff0, F4 and F6), aligned in #187's real mode (the coordinator): the child's exit and
+    the parent's outcome record follow one completion point, the signalled record, decoded strictly; and an outcome
+    whose flush failed is reported as what the ledger now holds, read again, never as unknown when it is committed."""
+
+    fire, assertFired = _fire, _assert_fired
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+
+    def _good(self):
+        return Recorder(payload={"id": "gen-1", "model": MODEL, "provider": "xAI", "usage": dict(self.OK_USAGE),
+                                 "choices": [{"message": {"role": "assistant", "content": "x"},
+                                              "finish_reason": "stop"}]})
+
+    def test_f4_a_failed_flush_after_the_signal_does_not_undo_it(self):
+        # the signal was written and matches; only the final directory flush failed. The parent records the outcome,
+        # so the child's exit must say the same (it said "unresolved" and the supervisor could repair a released task)
+        def prepare(D, OR):
+            real = D._sync_dir
+
+            def sync(d):
+                if (Path(d) / D.EVIDENCE_FILE).exists():
+                    self.fire("final flush")
+                    raise OSError(5, "flush failed")
+                return real(d)
+            D._sync_dir = sync
+            real_child = D.send_child
+
+            def child(argv):
+                in_child.append(True)
+                try:
+                    return real_child(argv)
+                finally:
+                    in_child.clear()
+            D.send_child = child
+        # the witness: the child's own directory flushes of the hand-off directory, counted at os.fsync (the record's,
+        # then the signal's): a fault-free child makes two, this one only the first
+        in_child, flushed, real_fsync = [], [], os.fsync
+
+        def fsync(fd):
+            if in_child and stat.S_ISDIR(os.fstat(fd).st_mode):
+                flushed.append(os.path.realpath(f"/proc/self/fd/{fd}"))
+            return real_fsync(fd)
+        with mock.patch.object(os, "fsync", fsync):
+            rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("final flush")
+        priv = os.path.realpath(next((self.dir / "state").rglob(D.EVIDENCE_FILE)).parent)
+        self.assertEqual(flushed.count(priv), 1, "the signal's directory flush was not the one that failed")
+        self.assertEqual([o[4] for o in self.outcomes()], ["completed"], self.out)
+        self.assertEqual(child, 0, self.out)
+
+    def _signal(self, make):
+        def prepare(D, OR):
+            real = D._write_private
+
+            def write(path, data):
+                if Path(path).name == D.EVIDENCE_FILE:
+                    done = real(path, make(Path(path).parent, data))
+                    self.fire("signal")  # after the altered signal is on disk
+                    return done
+                return real(path, data)
+            D._write_private = write
+        return self.run_one(self._good(), prepare=prepare)
+
+    def test_f4_a_torn_or_ambiguous_signal_is_no_completion_point_for_either(self):
+        def torn(priv, data):
+            return data[:len(data) // 2]
+
+        def duplicated(priv, data):  # the first member is wrong; Python's decoder keeps the last, which matches
+            return b'{"response-sha256": "' + b"0" * 64 + b'", ' + data[1:]
+        for name, make in (("torn", torn), ("a member named twice", duplicated)):
+            with self.subTest(name):
+                self.fresh()
+                rc, child, _, D, _ = self._signal(make)
+                self.assertFired("signal")
+                self.assertEqual(child, D.SEND_UNRESOLVED, self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertEqual(self.outcomes(), [], self.out)
+                self.assertIn("outcome is unknown", self.out)
+
+    def test_f6_a_committed_outcome_whose_flush_failed_is_reported_as_recorded(self):
+        def prepare(D, OR):
+            real = D._record_outcome
+
+            def record(*a, **k):
+                done = real(*a, **k)
+                if a[5] != "closed":
+                    self.fire("outcome flush")
+                    raise OSError(5, "flush failed")
+                return done
+            D._record_outcome = record
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("outcome flush")
+        self.assertEqual([o[4] for o in self.outcomes()], ["completed"])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertNotIn("outcome is unknown", self.out)
+        self.assertIn("ledger now records it as completed", self.out)
+        # #185 at 2a5f51f (GPT on ee48513, F2): the ledger's own job checks, never "admitted again" as such
+        self.assertNotIn("admitted again", self.out)
+        self.assertIn(f"task {dec['task-id']} passes the ledger's job checks for a fresh decision", self.out)
+        # the diagnostic names the record, not a reply defect it does not have
+        self.assertIn("the reply is verified, but its outcome is not durably recorded", self.out)
+        self.assertNotIn("no message object", self.out)
+        self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without a durable outcome")
+
+    def _flush_fails(self, D):
+        real = D._record_outcome
+
+        def record(*a, **k):
+            done = real(*a, **k)
+            if a[5] != "closed":
+                self.fire("outcome flush")
+                raise OSError(5, "flush failed")
+            return done
+        D._record_outcome = record
+
+    def test_f2_a_committed_outcome_reports_the_ledgers_job_verdict(self):
+        # GPT on ee48513, F2, in real mode: a committed outcome does not by itself admit the task (the repair
+        # allowance may be spent); the report says what the ledger's job checks say, from the same snapshot
+        def prepare(D, OR):
+            self._flush_fails(D)
+            real = D._job_problem
+
+            def job_problem(pair, task, ledger):  # spent once this dispatch's outcome is in the ledger
+                if any(o.task == task and o.cls != "closed" for o in pair.outcomes.values()):
+                    self.fire("allowance spent")
+                    return f"task {task} has used its repair allowance"
+                return real(pair, task, ledger)
+            D._job_problem = job_problem
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("outcome flush", "allowance spent")
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn("ledger now records it as completed", self.out)
+        self.assertIn(f"task {dec['task-id']} is not admitted again: task {dec['task-id']} has used its repair "
+                      "allowance", self.out)
+        self.assertNotIn("passes the ledger's job checks", self.out)
+
+    def test_f2_an_unreadable_pair_after_the_failure_is_not_known(self):
+        def prepare(D, OR):
+            self._flush_fails(D)
+            def unreadable(*a, **k):
+                self.fire("unreadable pair")
+
+            D._ledger_state = unreadable
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("outcome flush", "unreadable pair")
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn(f"whether task {dec['task-id']} is resolved is not known", self.out)
+        self.assertNotIn("admitted again", self.out)
+        self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without a durable outcome")
+
+    def test_f6_an_outcome_never_written_stays_unknown(self):
+        def prepare(D, OR):
+            real = D._record_outcome
+
+            def record(*a, **k):
+                if a[5] != "closed":
+                    self.fire("no space")
+                    raise OSError(28, "no space")
+                return real(*a, **k)
+            D._record_outcome = record
+        rc, child, _, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("no space")
+        self.assertEqual(self.outcomes(), [])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn("outcome is unknown", self.out)
+        self.assertIn("could not be recorded", self.out)
+
+    def test_round14_a_malformed_nonce_after_a_paid_send_is_reported_not_raised(self):
+        # GPT round 14 on #185 at 2a5f51f, F2, in real mode: auth.json changed after the child sent (a nonce that is a
+        # list, an object, a number), so the parent's closure and outcome code gets a non-string; never a traceback
+        # after a paid call: the outcome is reported as unknown and the task stays blocked
+        for name, bad in (("a list", ["0" * 32]), ("an object", {"n": 1}), ("a number", 7)):
+            with self.subTest(name):
+                self.fresh()
+
+                def prepare(D, OR, bad=bad):
+                    real = D.send_child
+
+                    def child(argv):
+                        rc = real(argv)
+                        a = Path(argv[1])
+                        doc = json.loads(a.read_text())
+                        doc["nonce"] = bad
+                        a.write_text(json.dumps(doc))
+                        self.fire("nonce changed")
+                        return rc
+                    D.send_child = child
+                try:
+                    rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+                except Exception as exc:  # noqa: BLE001 - the claim is that nothing escapes
+                    self.fail(f"{type(exc).__name__} escaped the parent: {exc}")
+                self.assertFired("nonce changed")
+                self.assertEqual(child, 0, self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertNotIn("Traceback", self.out)
+                self.assertEqual(self.outcomes(), [], self.out)
+                self.assertIn(dec["task-id"], self.out)
+                self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published without an outcome")
+
+    def test_one_strict_decoder_in_each_module_agree(self):
+        # dispatch.py's _strict_json (#185) and openrouter.py's strict_loads (#187) are one rule in two modules (the
+        # mock path loads no openrouter.py): they accept and refuse the same documents
+        D, OR = load("dispatch.py"), load("openrouter.py")
+        for doc in ('{"a": 1}', '[1, 2.5, "x", null]', '{"a": NaN}', '{"a": Infinity}', '[-Infinity]',
+                    '{"a": 1, "a": 1}', '{"x": {"b": 1, "b": 2}}', '{"a": 1', '1e400'):
+            with self.subTest(doc):
+                got = []
+                for f in (D._strict_json, OR.strict_loads):
+                    try:
+                        got.append(("ok", f(doc)))
+                    except ValueError:
+                        got.append(("refused", None))
+                self.assertEqual(got[0], got[1])
+
+
+class Coord29_RecheckAndSpendLockOf2a5f51f(Base):
+    """GPT round 14 on #185 at 2a5f51f, checked in #187's real mode (the coordinator): a malformed auth.json read by
+    the real recheck is a refusal before any request; and the spend ledger's lock file is opened without blocking and
+    checked (a regular file, this user's own, not writable by group or others) before it is locked, and after the lock
+    the path must still name it, as #185's replay-ledger locks are."""
+
+    fire, assertFired = _fire, _assert_fired
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+    _good = Coord28_RealCompletionPointOfEe48513._good
+
+    def test_a_malformed_authorization_at_the_recheck_is_refused_before_sending(self):
+        # the recheck reads the lifetime of the authorization the child consumed (child_verify's identity, never a new
+        # read of auth.json: #185's F1 on e7a606e); a malformed or missing one is a refusal before any request
+        for name, field, bad in (("created-at a word", "created_at", "soon"), ("ttl-s a list", "ttl_s", [1]),
+                                 ("created-at missing", "created_at", None)):
+            with self.subTest(name):
+                self.fresh()
+
+                def prepare(D, OR, field=field, bad=bad):
+                    real = D.child_verify
+
+                    def verify(auth_path):
+                        out = real(auth_path)
+                        setattr(out[-1], field, bad)
+                        self.fire("lifetime")
+                        return out
+                    D.child_verify = verify
+                rec = self._good()
+                rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+                self.assertFired("lifetime")
+                self.assertEqual(rec.calls, [], self.out)
+                self.assertNotEqual(rc, 0, self.out)
+                self.assertIn("recheck before sending failed", self.out)
+                self.assertNotIn("Traceback", self.out)
+
+    def _reserve_in(self, OR, seconds=5.0):
+        """reserve() in a thread: (exception or None, finished within seconds)."""
+        box = {}
+
+        def run():
+            try:
+                OR.reserve(self.spend, 1000, 4.5, {"kind": "t", "label": "t"})
+                box["exc"] = None
+            except BaseException as exc:  # noqa: BLE001 - reported to the test
+                box["exc"] = exc
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(seconds)
+        return box.get("exc"), not t.is_alive()
+
+    def _or(self):
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        OR.ensure_parent(self.spend)
+        return OR, self.spend.with_name(self.spend.name + ".lock")
+
+    def test_a_fifo_a_link_or_a_shared_file_at_the_lock_is_refused_promptly(self):
+        def fifo(lock):
+            os.mkfifo(lock, 0o600)
+
+        def link(lock):
+            target = lock.with_name("elsewhere")
+            target.write_bytes(b"")
+            os.chmod(target, 0o600)
+            os.symlink(target, lock)
+
+        def writable(lock):
+            lock.write_bytes(b"")
+            os.chmod(lock, 0o666)
+
+        def directory(lock):
+            lock.mkdir(mode=0o700)
+        for name, make in (("a FIFO", fifo), ("a symlink", link), ("group- and other-writable", writable),
+                           ("a directory", directory)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / f"root-{time.monotonic_ns()}")
+                OR, lock = self._or()
+                make(lock)
+                exc, done = self._reserve_in(OR)
+                self.assertTrue(done, "reserve() blocked at the lock")
+                self.assertIsInstance(exc, OR.LedgerError, repr(exc))
+                self.assertIn("lock", str(exc))
+                self.assertFalse(self.spend.exists() and self.spend.read_bytes(), "reserved behind a refused lock")
+
+    def test_a_lock_file_replaced_before_the_flock_is_locked_again_by_its_name(self):
+        OR, lock = self._or()
+        real_open, opened = os.open, []
+
+        def open_(path, flags, *a, **k):
+            fd = real_open(path, flags, *a, **k)
+            if str(path) == str(lock):
+                opened.append(os.fstat(fd).st_ino)
+                if len(opened) == 1:  # another process rotates the lock file between this open and the flock
+                    tmp = lock.with_name("rotated")
+                    tmp.write_bytes(b"")
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, lock)
+            return fd
+        with mock.patch.object(OR.os, "open", open_):
+            exc, done = self._reserve_in(OR)
+        self.assertTrue(done)
+        self.assertIsNone(exc)
+        self.assertGreaterEqual(len(opened), 2, "the replaced lock file was kept")
+        self.assertEqual(opened[-1], os.stat(lock).st_ino)
+
+    def test_a_private_lock_file_still_works(self):
+        OR, lock = self._or()
+        exc, done = self._reserve_in(OR)
+        self.assertTrue(done)
+        self.assertIsNone(exc)
+        st = os.stat(lock, follow_symlinks=False)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode) & 0o077, 0)
+
+
+class Coord30_ConsumedIdentityOfE7a606e(Base):
+    """GPT round 15 on #185 at e7a606e (P1, P2), checked in #187's real mode (the coordinator): after the child consumed
+    its authorization, nothing it does reads auth.json again. A file swapped in after the consumption (another nonce,
+    another lifetime) neither moves the closure onto another authorization nor changes the recheck."""
+
+    fire, assertFired = _fire, _assert_fired
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+    _good = Coord28_RealCompletionPointOfEe48513._good
+
+    def _swap_after_consumption(self, change, also=None):
+        seen = {}
+
+        def prepare(D, OR):
+            real = D.child_verify
+
+            def verify(auth_path):
+                out = real(auth_path)
+                doc = json.loads(Path(auth_path).read_text())
+                seen["nonce"] = doc["nonce"]
+                change(doc)
+                Path(auth_path).write_text(json.dumps(doc))
+                self.fire("swap")
+                return out
+            D.child_verify = verify
+            if also:
+                also(D, OR)
+        return seen, prepare
+
+    def test_p1_a_refusal_after_consumption_closes_the_consumed_authorization(self):
+        # a budget refusal in chat() (nothing sent): the child closes the authorization it consumed, never the one a
+        # file swapped in afterwards names
+        def other(doc):
+            doc["nonce"] = "f" * 32
+
+        def refuse(D, OR):
+            def chat(*a, **k):
+                self.fire("budget refusal")
+                raise OR.BudgetError("over the allowance (test)")
+            OR.chat = chat
+        seen, prepare = self._swap_after_consumption(other, refuse)
+        rc, child, dec, D, _ = self.run_one(self._good(), prepare=prepare)
+        self.assertFired("swap", "budget refusal")
+        # the witness: the file on disk names the other nonce, which no fault-free dispatch writes
+        self.assertEqual(json.loads(next((self.dir / "state").rglob("auth.json")).read_text())["nonce"], "f" * 32)
+        self.assertEqual(child, D.CLOSED_BEFORE_SEND, self.out)
+        self.assertEqual([(o[1], o[4]) for o in self.outcomes()], [(seen["nonce"], "closed")], self.out)
+
+    def test_p1_the_recheck_uses_the_consumed_authorizations_lifetime(self):
+        # the recheck's lifetime is the consumed authorization's: a file swapped in with another age is not read
+        def aged(doc):
+            doc["created-at"] = 0
+
+        rec = self._good()
+        seen, prepare = self._swap_after_consumption(aged)
+        rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+        self.assertFired("swap")
+        self.assertEqual(len(rec.calls), 1, self.out)  # the recheck passed on the consumed lifetime: the send went out
+        self.assertEqual(child, 0, self.out)
+        # the parent then finds auth.json changed since issuance: #185's read-only report (GPT on 8a8320f, F2), nothing
+        # written from the changed file, never a success
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertIn("could not be read as issued", self.out)
+        self.assertEqual(self.outcomes(), [], self.out)
+
+    def test_p2_a_swapped_file_nested_past_the_decoder_is_no_traceback(self):
+        # auth.json replaced by an array nested past the decoder's limit, after the consumption
+        def refuse(D, OR):
+            def chat(*a, **k):
+                self.fire("budget refusal")
+                raise OR.BudgetError("over the allowance (test)")
+            OR.chat = chat
+            real = D.child_verify
+
+            def verify(auth_path):
+                out = real(auth_path)
+                Path(auth_path).write_text("[" * 100000 + "]" * 100000)
+                self.fire("nested")
+                return out
+            D.child_verify = verify
+        try:
+            rc, child, dec, D, _ = self.run_one(self._good(), prepare=refuse)
+        except RecursionError as exc:
+            self.fail(f"RecursionError escaped: {exc}")
+        self.assertFired("nested", "budget refusal")
+        # the witness: auth.json on disk is the nested array, which no fault-free dispatch writes
+        self.assertTrue(next((self.dir / "state").rglob("auth.json")).read_text().startswith("[" * 1000))
+        self.assertIn(child, (D.CLOSED_BEFORE_SEND,), self.out)
+        self.assertEqual([o[4] for o in self.outcomes()], ["closed"], self.out)
+
+
+class Coord31_EvidenceBoundOf8a8320f(Base):
+    """GPT round 16 on #185 at 8a8320f (P1), checked in #187's real mode (the coordinator): a genuine real-mode record
+    and its completion signal from another dispatch, misfiled into this dispatch's directory, are no evidence for this
+    dispatch: the signal names the authorization it was produced under."""
+
+    fire, assertFired = _fire, _assert_fired
+    OK_USAGE = Coord26_RealOutcomes.OK_USAGE
+    outcomes = Coord26_RealOutcomes.outcomes
+    run_one = Coord26_RealOutcomes.run_one
+    fresh = Coord26_RealOutcomes.fresh
+    _good = Coord28_RealCompletionPointOfEe48513._good
+
+    def test_p1_another_dispatchs_genuine_record_is_not_this_ones(self):
+        rc, child, _, D, _ = self.run_one(self._good())  # dispatch B: a genuine, completed real record
+        self.assertEqual((rc, child), (0, 0), self.out)
+        ev = next((self.dir / "state").rglob(D.EVIDENCE_FILE))
+        theirs = {n: (ev.parent / n).read_bytes() for n in ("response.json", D.EVIDENCE_FILE)}
+        self.fresh()
+
+        def prepare(D, OR):
+            def child(argv):  # dispatch A's child consumes, sends nothing, and B's files land in A's directory
+                auth_path = Path(argv[1])
+                *_, why, consumed = D.child_verify(auth_path)
+                assert why is None and consumed is not None, why
+                for n, data in theirs.items():
+                    D._write_private(auth_path.parent / n, data)
+                self.fire("misfiled")
+                return 0
+            D.send_child = child
+        rec = self._good()
+        rc, child, dec, D, _ = self.run_one(rec, prepare=prepare)
+        self.assertFired("misfiled")
+        # the witness: this dispatch's directory holds B's exact record and signal, which A never produced (A sent
+        # nothing)
+        priv = next((self.dir / "state").rglob("auth.json")).parent
+        self.assertEqual({n: (priv / n).read_bytes() if (priv / n).is_file() else None for n in theirs}, theirs)
+        self.assertEqual(rec.calls, [])
+        self.assertNotEqual(rc, 0, self.out)
+        self.assertEqual(self.outcomes(), [], "another dispatch's record was recorded as this one's outcome")
+        self.assertIn("outcome is unknown", self.out)
+        self.assertFalse(list((self.dir / "state").rglob("reply.txt")), "published another dispatch's reply")
+
+
+class BT29_BreakTestOf60e2917(Base):
+    """The break test of 60e2917 on #187: a mode refusal said "nothing reserved" beside a reservation (F1); a real dispatch on a mock
+    pair reached the network for live prices before it refused (R2); the torn-line refusal did not say how to start
+    afresh (R4)."""
+
+    fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
+
+    def test_r2_a_real_dispatch_on_a_mock_pair_refuses_before_any_network_call(self):
+        # a mock pair at real mode's fixed path: the mode is read before the live price fetch, so the refusal makes
+        # no request of any kind (prices included) and leaves the pair byte-identical
+        self.fresh()
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        load("dispatch.py")._reserve(self.used, "a" * 64, "mock-task")
+        auth = self.used.with_name(self.used.name + ".auth")
+        before = (self.used.read_bytes(), auth.read_bytes())
+        fetched = []
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                    live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+        self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+        self.assertEqual(fetched, [], "the live prices were fetched before the mode refusal")
+        self.assertIn("start a fresh ledger pair for real mode", self.out.lower())
+        self.assertEqual((self.used.read_bytes(), auth.read_bytes()), before)
+        # the control: a fresh pair's dispatch fetches the live prices once and sends
+        self.fresh()
+        fetched.clear()
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                    live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+        self.assertEqual((rc, len(rec.calls), len(fetched)), (0, 1, 1), self.out)
+
+    def test_f1_a_mode_refusal_says_what_the_pair_holds(self):
+        # the refused writer appends nothing; the pair's own reservations are named, never "nothing reserved"
+        D = load("dispatch.py")
+        for real in (True, False):
+            with self.subTest(pair="real" if real else "mock"):
+                L = self.dir / f"f1-{real}" / "ledger.txt"
+                L.parent.mkdir()
+                gen = D._reserve(L, "a" * 64, "task-a", real=True) if real else D._reserve(L, "a" * 64, "task-a")
+                writers = [lambda: D._reserve(L, "b" * 64, "task-b", real=not real),
+                           lambda: D._record_issued(L, gen, "1" * 32, "a" * 64, "2" * 64, real=not real)]
+                for write in writers:
+                    with self.assertRaises(OSError) as cm:
+                        write()
+                    msg = str(cm.exception)
+                    self.assertNotIn("nothing reserved", msg)
+                    # scoped to the observation (GPT round 30, P3 2): another writer may append after the locks go
+                    self.assertIn("at the mode check, the pair held 1 reservation; this writer appended nothing", msg)
+                    self.assertNotIn("unchanged", msg)
+                # the generation records alone: nothing is reserved, and the message says so
+                M = self.dir / f"f1-empty-{real}" / "ledger.txt"
+                M.parent.mkdir()
+                g = "5" * 32
+                for f, b in ((M, f"generation {g}\n" + ("" if real else "format real-2\n")),
+                             (M.with_name(M.name + ".auth"), f"generation {g}\n")):
+                    f.write_text(b)
+                    f.chmod(0o600)
+                if real:  # real mode marks a generation-only pair: no refusal to read
+                    continue
+                with self.assertRaises(OSError) as cm:
+                    D._reserve(M, "b" * 64, "task-b")
+                self.assertIn("at the mode check, the pair held no reservation; this writer appended nothing",
+                              str(cm.exception))
+
+    def test_r4_a_torn_line_refusal_gives_the_fresh_pair_steps(self):
+        # the interrupted write left "format r": every dispatch on the pair is refused, and the refusal says how to
+        # start afresh, as the mode refusal does
+        self.fresh()
+        self.used.parent.mkdir(parents=True, exist_ok=True)
+        g = "4" * 32
+        for f, b in ((self.used, f"generation {g}\nformat r"), (self.used.with_name(self.used.name + ".auth"),
+                                                                f"generation {g}\n")):
+            f.write_text(b)
+            f.chmod(0o600)
+        bp, pp, dp, dec = self.decided()
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec)
+        self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+        self.assertIn("ends without a newline (an interrupted write?)", self.out)
+        self.assertIn("stop every dispatcher using this one, move both files aside together", self.out)
+        self.assertIn("keep them as the record of its dispatches", self.out)
+        self.assertIn("hosts/grok/README.md", self.out)
+
+class BT30_BreakTestOf2f5da00(Base):
+    """The break test of 2f5da00 on #187 (and GPT round 30's P3s): the real preflight refused a pair moved aside
+    between its existence check and its open with a read-only report's wording (H1); a half pair holding records
+    reached the live price fetch before _reserve refused it (H2); a refusal after the live price fetch said "No
+    request sent" (GPT round 30, P3 1); and the claims GPT round 30 found without a direct test."""
+
+    fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
+
+    def test_h1_a_pair_moved_aside_during_the_preflight_is_left_to_the_reservation(self):
+        # both files exist when the preflight looks; an operator moves them aside before it opens them. The preflight
+        # decides nothing then (None); _reserve decides under its own locks, as it would have without the preflight
+        D = load("dispatch.py")
+        for moved in ("both", "auth"):
+            with self.subTest(moved=moved):
+                L = self.dir / f"h1-{moved}" / "ledger.txt"
+                L.parent.mkdir()
+                D._reserve(L, "a" * 64, "t")  # a mock pair: without the move the preflight refuses it for its mode
+                A = L.with_name(L.name + ".auth")
+                real_flocked, gone = D._flocked, (L, A) if moved == "both" else (A,)
+
+                def flocked(*paths, **kw):
+                    for f in gone:
+                        f.rename(f.with_name(f.name + ".aside"))
+                    return real_flocked(*paths, **kw)
+                D._flocked = flocked
+                try:
+                    pre = D._pair_mode_preflight(L, real=True)
+                finally:
+                    D._flocked = real_flocked
+                self.assertIsNone(pre)
+                self.assertEqual([f.exists() for f in gone], [False] * len(gone), "the files were not moved aside")
+                if moved == "both":  # a fresh pair now: _reserve makes it
+                    self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+                else:  # a half pair: _reserve refuses it, as without the preflight
+                    with self.assertRaisesRegex(OSError, "not a complete pair"):
+                        D._reserve(L, "b" * 64, "task-b", real=True)
+
+
+    def test_h2_a_half_pair_with_records_is_refused_before_any_network_call(self):
+        # one file holds records and its partner is missing: _reserve always refuses it ("not a complete pair"), so the
+        # preflight refuses it first, by stat alone, and no request of any kind is made (prices included)
+        for half in ("auth", "ledger"):
+            with self.subTest(missing=half):
+                self.fresh()
+                self.used.parent.mkdir(parents=True, exist_ok=True)
+                load("dispatch.py")._reserve(self.used, "a" * 64, "t", real=True)
+                auth = self.used.with_name(self.used.name + ".auth")
+                kept, gone = (self.used, auth) if half == "auth" else (auth, self.used)
+                gone.unlink()
+                before = kept.read_bytes()
+                fetched = []
+                bp, pp, dp, dec = self.decided()
+                snapshot = json.loads(pp.read_text())["prices"]
+                rec = Recorder(payload=reply())
+                rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                            live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+                self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+                self.assertEqual(fetched, [], "the live prices were fetched before the half-pair refusal")
+                self.assertIn("are not a complete pair", self.out)
+                self.assertIn("No request sent; no process started.", self.out)
+                self.assertEqual((kept.read_bytes(), gone.exists()), (before, False))
+        # the control: a fresh pair fetches the live prices once and sends
+        self.fresh()
+        fetched = []
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                    live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+        self.assertEqual((rc, len(rec.calls), len(fetched)), (0, 1, 1), self.out)
+
+
+    def test_p3_1_a_pair_that_becomes_mock_after_the_preflight_says_no_chat_request_was_sent(self):
+        # GPT round 30, P3 1: the preflight is a snapshot. A mock dispatcher reserving after it and before the live
+        # price fetch gets the fetch through; _reserve then refuses under the locks, before any authorization. The
+        # refusal says what holds: no chat request sent (the live prices may have been fetched), never "No request
+        # sent". Nothing is issued or consumed and the mock reservation stays
+        self.fresh()
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        fetched = []
+
+        def live(ids):
+            fetched.append(ids)
+            self.used.parent.mkdir(parents=True, exist_ok=True)
+            load("dispatch.py")._reserve(self.used, "c" * 64, "mock-task")  # the concurrent mock dispatcher
+            return {**snapshot, "fetched-at": now_iso()}
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec, live=live)
+        auth = self.used.with_name(self.used.name + ".auth").read_text()
+        self.assertEqual((rc, rec.calls, len(fetched)), (D.REFUSED, [], 1), self.out)
+        self.assertIn("was not written by this real mode", self.out)
+        self.assertIn("No chat request sent (the live prices may have been fetched); no process started.", self.out)
+        self.assertNotIn("No request sent", self.out)
+        self.assertEqual((auth.count("issued "), auth.count("consumed ")), (0, 0))
+        self.assertEqual(self.used.read_text().count("mock-task"), 1)
+        self.assertEqual(list((self.dir / "state").glob("dispatch-*")), [])
+
+
+    def test_the_preflight_reads_the_pair_shapes_it_leaves_to_the_reservation_without_changing_them(self):
+        # GPT round 30's untested claims: on a generation-only unmarked pair, a missing half beside an empty file and an
+        # empty pair the preflight decides nothing (None), creates no name and changes no byte, mode or mtime; and
+        # _reserve then accepts each, so the preflight refused nothing it would accept
+        D = load("dispatch.py")
+        g = "6" * 32
+        shapes = {"generation only, unmarked": (f"generation {g}\n", f"generation {g}\n"),
+                  "an empty ledger, its auth ledger missing": ("", None),
+                  "an empty auth ledger, its ledger missing": (None, ""),
+                  "an empty pair": ("", "")}
+
+        def tree(d):
+            return {p.name: (p.lstat().st_mode, p.lstat().st_mtime_ns, p.read_bytes()) for p in sorted(d.iterdir())}
+        for n, (label, (ledger, auth)) in enumerate(shapes.items()):
+            for real in (True, False):
+                with self.subTest(label, real=real):
+                    L = self.dir / f"shape-{n}-{real}" / "ledger.txt"
+                    L.parent.mkdir()
+                    for f, text in ((L, ledger), (L.with_name(L.name + ".auth"), auth)):
+                        if text is not None:
+                            f.write_text(text)
+                            f.chmod(0o600)
+                    before = tree(L.parent)
+                    self.assertIsNone(D._pair_mode_preflight(L, real=real))
+                    self.assertEqual(tree(L.parent), before, "the preflight created or changed a file")
+                    gen = D._reserve(L, "b" * 64, "task-b", real=True) if real else D._reserve(L, "b" * 64, "task-b")
+                    self.assertIsNotNone(gen)
+
+    def test_append_line_refuses_a_torn_last_byte_with_the_fresh_pair_steps(self):
+        # the direct append branch (GPT round 30: only the strict scan's branch had a test): nothing is joined to the
+        # torn line, the file is unchanged, and the refusal gives the fresh-pair steps
+        D = load("dispatch.py")
+        L = self.dir / "torn" / "ledger.txt"
+        L.parent.mkdir()
+        torn = b"generation " + b"7" * 32 + b"\nformat r"
+        L.write_bytes(torn)
+        L.chmod(0o600)
+        with self.assertRaises(OSError) as cm, D._flocked(L) as fd:
+            D._append_line(L, "x", fd)
+        msg = str(cm.exception)
+        self.assertIn("ends without a newline (an interrupted write?)", msg)
+        self.assertIn("stop every dispatcher using this one, move both files aside together", msg)
+        self.assertIn("hosts/grok/README.md", msg)
+        self.assertEqual(L.read_bytes(), torn)
+
+
+class Codex_ReviewOf8a2da9c(Base):
+    """Codex's review of 8a2da9c on #187 (P2): the half-pair refusal rested on two lexists() results taken apart. A
+    pair another dispatcher created and filled between them was refused as incomplete."""
+
+    def test_a_pair_created_between_the_existence_checks_is_not_refused_as_half(self):
+        # Codex's interleaving: no pair when the preflight looks at the ledger; another real dispatcher then creates and
+        # fills both files before it looks at the auth ledger. The preflight must not refuse the complete pair, and
+        # _reserve then accepts a different task on it
+        D = load("dispatch.py")
+        L = self.dir / "race" / "ledger.txt"
+        L.parent.mkdir()
+        real_lexists, state = os.path.lexists, {"armed": True}
+
+        def lexists(p):
+            seen = real_lexists(p)
+            if state["armed"] and str(p) == str(L):
+                state["armed"] = False
+                D._reserve(L, "a" * 64, "task-a", real=True)  # the other dispatcher, after this observation
+            return seen
+        os.path.lexists = lexists
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.path.lexists = real_lexists
+        self.assertTrue(L.exists() and "task-a" in L.read_text(),
+                        "the other dispatcher's pair was not made between the checks")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+
+
+
+class BT31_BreakTestOf0c40bf0(Base):
+    """The break test of 0c40bf0 on #187: the half-pair refusal rechecked the missing partner but not the file it had
+    seen holding records, so a pair moved aside during the check was refused as half, which _reserve then accepts as a
+    new pair (H1's class: a pair moved aside during the preflight is left to _reserve)."""
+
+    def test_a_half_pair_whose_held_file_is_moved_aside_during_the_check_is_left_to_the_reservation(self):
+        D = load("dispatch.py")
+        L = self.dir / "held-gone" / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        L.unlink()  # a half pair: the auth ledger holds records, the ledger is missing
+        real_lstat, seen = os.lstat, []
+
+        def lstat(p, *a, **k):
+            r = real_lstat(p, *a, **k)
+            if str(p) == str(A):
+                seen.append(1)
+                if len(seen) == 2:  # the preflight's size read (the first lstat is inside lexists)
+                    A.rename(A.with_name(A.name + ".aside"))
+            return r
+        os.lstat = lstat
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.lstat = real_lstat
+        self.assertFalse(A.exists(), "the held file was not moved aside during the check")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # a new pair now
+
+
+
+class BT32_BreakTestOf0f1d29b(Base):
+    """The break test of 0f1d29b on #187: the half-pair refusal rechecked the held file by name, before the partner. A
+    held file swapped for an empty one (H2), or moved aside while the partner was rechecked (H1), was refused as half,
+    which _reserve then accepts as a new pair. The held file is now rechecked last, by identity and size."""
+
+    def half_pair(self, name):
+        D = load("dispatch.py")
+        L = self.dir / name / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        L.unlink()  # the auth ledger holds records, the ledger is missing
+        return D, L, A
+
+    def test_h2_a_held_file_swapped_for_an_empty_one_is_left_to_the_reservation(self):
+        D, L, A = self.half_pair("swapped")
+        real_lstat, seen = os.lstat, []
+
+        def lstat(p, *a, **k):
+            r = real_lstat(p, *a, **k)
+            if str(p) == str(A):
+                seen.append(1)
+                if len(seen) == 2:  # right after the preflight's size read (the first lstat is inside lexists)
+                    A.rename(A.with_name(A.name + ".aside"))
+                    A.write_bytes(b"")
+                    A.chmod(0o600)
+            return r
+        os.lstat = lstat
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.lstat = real_lstat
+        self.assertTrue(A.exists() and A.read_bytes() == b"", "the held file was not swapped for an empty one")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # one empty file: a new pair
+
+    def test_h1_a_held_file_moved_aside_while_the_partner_is_rechecked_is_left_to_the_reservation(self):
+        D, L, A = self.half_pair("moved-late")
+        real_lexists, seen = os.path.lexists, []
+
+        def lexists(p):
+            r = real_lexists(p)
+            if str(p) == str(L):
+                seen.append(1)
+                if len(seen) == 2:  # the partner's recheck: the held file goes while it runs
+                    A.rename(A.with_name(A.name + ".aside"))
+            return r
+        os.path.lexists = lexists
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.path.lexists = real_lexists
+        self.assertFalse(A.exists(), "the held file was not moved aside during the partner's recheck")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # both gone: a new pair
+
+
+
+class BT33_BreakTestOf_db90366(Base):
+    """The break test of db90366 on #187: the held file's last recheck compares identity and size, and each condition
+    had no test of its own (a test swapped in a new empty file, which fails both)."""
+
+    def test_a_held_file_truncated_in_place_is_left_to_the_reservation(self):
+        # the size condition alone: same inode, now empty. An empty file beside a missing one is a new pair to _reserve
+        D = load("dispatch.py")
+        L = self.dir / "truncated" / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        L.unlink()  # the auth ledger holds records, the ledger is missing
+        ino = os.lstat(A).st_ino
+        real_lstat, seen = os.lstat, []
+
+        def lstat(p, *a, **k):
+            r = real_lstat(p, *a, **k)
+            if str(p) == str(A):
+                seen.append(1)
+                if len(seen) == 2:  # right after the preflight's size read (the first lstat is inside lexists)
+                    os.truncate(A, 0)
+            return r
+        os.lstat = lstat
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.lstat = real_lstat
+        self.assertEqual((real_lstat(A).st_ino, real_lstat(A).st_size), (ino, 0), "the held file was not truncated")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+
+    def test_a_held_file_replaced_by_a_new_pair_after_the_partner_check_is_left_to_the_reservation(self):
+        # the identity condition alone: the held ledger is moved aside and another dispatcher makes a whole new pair
+        # after the partner's recheck. The ledger is then a different, non-empty file, and _reserve accepts the pair
+        D = load("dispatch.py")
+        L = self.dir / "replaced" / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        A.unlink()  # the ledger holds records, the auth ledger is missing
+        real_lexists, seen = os.path.lexists, []
+
+        def lexists(p):
+            r = real_lexists(p)
+            if str(p) == str(A) and len(seen) < 2:
+                seen.append(1)
+                if len(seen) == 2:  # the partner's recheck has looked: now the pair is replaced
+                    L.rename(L.with_name(L.name + ".aside"))
+                    D._reserve(L, "c" * 64, "task-c", real=True)
+            return r
+        os.path.lexists = lexists
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.path.lexists = real_lexists
+        self.assertTrue(A.exists() and "task-c" in L.read_text(), "no new pair was made after the partner's recheck")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
 
 
 if __name__ == "__main__":

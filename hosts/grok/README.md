@@ -56,7 +56,11 @@ opt-in OpenRouter real mode described below.
   partly written (every later read then refuses until it is repaired). A
   reservation that cannot be written refuses with a ledger error, nothing
   sent. A request log that is not a regular file (a FIFO, say) refuses at once
-  instead of blocking. Before the decision is used, a spend ledger file or a
+  instead of blocking, and so does a spend ledger lock file (`<ledger>.lock`)
+  that is a link, a FIFO, a directory or anything but a regular file of this
+  user that group and others cannot write: it is opened without blocking and
+  checked before the flock, and after the flock its name must still name it
+  (else it is taken again), as #185's replay-ledger locks are. Before the decision is used, a spend ledger file or a
   request log that is one of the supervisor's files in `--state-dir` (its
   state, lock, escalation packages, or a name like its temporary files) is
   refused, as #185 refuses it for the replay ledger. A transport failure of any type settles the call at
@@ -144,9 +148,12 @@ opt-in OpenRouter real mode described below.
     `RecheckRefused`) leaves the transport's public functions through one
     boundary that normalises its whole message, keeping both ends. An HTTP
     error body cut short keeps its billing evidence too. A 200 reply that
-    carries a provider error (at the top level or on a choice) settles at no
-    less than the worst case, whatever its usage says: settlement and the
-    dispatch verdict use the same predicate (`provider_error()`). Token costs,
+    carries a provider error (an error object at the top level or on a
+    choice, or a choice with `finish_reason: "error"`) settles at no less than
+    the worst case, whatever its usage says: settlement and the dispatch
+    verdict use the same predicate (`provider_error()`). Other finishes that
+    are not `"stop"` (`"length"`, `"content_filter"`) are not provider errors:
+    never a success, settled by their usage. Token costs,
     the per-request fee and the worst-case reservation are computed exactly
     (integers and fractions) and rounded up, and `max_tokens_within()` returns
     exactly the largest `max_tokens` whose worst case fits; only a short string `id`, `model` and
@@ -788,7 +795,8 @@ opt-in OpenRouter real mode described below.
   --base-url http://127.0.0.1:$(cat port) --ledger ledger.txt --state-dir st`
   — one MOCK request. Refusals print `REFUSED: …`, exit 3, and start no
   process. Replay protection holds at the child boundary, not only in the
-  parent. The parent reserves the decision hash in `--ledger` and then
+  parent. The parent reserves the decision hash, with the decision's task
+  id, in `--ledger` and then
   issues an authorization: a random nonce, the decision hash and the hashes
   of brief, policy and payload, in a fresh private directory (0700; files
   `O_EXCL`, 0600), recorded as issued in `<ledger>.auth`. The child accepts
@@ -817,13 +825,282 @@ opt-in OpenRouter real mode described below.
   Ledger capacity: `--ledger` and `<ledger>.auth` are read in chunks and
   never past 16 MiB, and no append takes either past that. Each reservation
   is a line in `--ledger`; the reservation counts, under both ledger locks,
-  the `issued`/`consumed` lines that earlier reservations will still write,
+  the `issued`/`consumed`/`closed` lines that earlier reservations will still
+  write,
   and a new dispatch is refused before anything is recorded
   (`REFUSED: OSError: ledger … is full for new dispatches`) if its own would
   not then fit. A dispatch once reserved never fails for room; one that never
   completes keeps its claim. A ledger whose last line has no newline (an
-  interrupted write) is refused, never appended to. When a ledger is full,
-  start a new file and keep the old one: a new file does not know its hashes.
+  interrupted write) is refused, never appended to. `--ledger` and
+  `<ledger>.auth` are one pair: a new pair's two files begin with the same
+  random generation record, written with the files and their directory
+  flushed, and each directory on the way to it published in its parent
+  (up to a mount point or a directory the dispatcher cannot write), so a
+  directory `--state-dir` created for the ledger keeps its name. A reservation is admitted under that generation, and its
+  issuance and the child's consumption require the pair to still hold it,
+  under both locks. A half pair (one file moved aside) or two files of
+  different generations are refused: nothing is reserved, issued or sent.
+  A missing file of the pair is created only for a new pair, when the
+  other is missing too or empty; beside a file that holds records it is
+  refused and left missing, before the pair is read (legacy pairs too),
+  once the populated file's lock confirms it: a file another dispatch
+  created meanwhile, with its partner, is opened as part of the pair.
+  When a ledger is full, follow "Legacy and full ledgers" below: a new pair
+  does not know the old hashes, and nothing reserved or issued in the old
+  pair is issued or sent from the new one. A pair holding nothing but its
+  generation records is flushed again, files and directory, before its first
+  reservation, so a retry after a failed flush does not skip it. An
+  interrupted start of a new pair (the auth ledger written, the ledger not)
+  leaves `<ledger>.auth` holding only its generation record and `--ledger`
+  empty; this is refused as a half pair. If no file of the pair was moved
+  aside, neither holds a record: remove both and dispatch again. If one was
+  moved aside, put it back instead.
+- Job identity and resolution (owner decisions 2026-12-08). Within a
+  ledger pair a task id has at most one unresolved dispatch. The task id is
+  reserved with the decision hash, under both ledger locks, before anything
+  is issued; it is admitted again only after the earlier dispatch has a
+  terminal outcome record, and with a fresh, independently authorized
+  decision. Decision hashes and authorization nonces stay used for good;
+  releasing a task id never releases them. The pair is permanent, and the
+  outcome records stay as the history.
+  - Terminal outcomes (`outcome <nonce> <decision> <task id> <class> <http
+    status> <response sha256> <length> <request id> <cost>` in
+    `<ledger>.auth`, appended and flushed under both locks, never removed;
+    it counts only once its commit marker `committed <nonce>` follows it,
+    appended after the outcome's own flush succeeded, because a line whose
+    flush failed can stay visible and a later flush that succeeds proves
+    nothing (Linux "fsyncgate"); an outcome without its marker leaves the
+    dispatch unresolved for manual recovery):
+    `closed` (the authorization closed for good before any request: by the
+    child that used it and refused, or by the parent for one no child used),
+    `completed` (HTTP 200, the whole body framed by exactly one
+    Content-Length and no Transfer-Encoding, a valid chat completion, marked
+    MOCK), `unverified` (the same, failing that local verification) and
+    `length` (a valid completion cut at its token limit). Mock mode records
+    no request id or cost (`-`); #187 adds provider classification, request
+    ids and cost.
+  - A completion has exactly one choice, whose message is the assistant's
+    (role `assistant` or absent), and none of the reply, the choice or the
+    message carries an `error`; anything else (no choices, two, an error at
+    any level, another role) leaves the dispatch unresolved. finish_reason is a closed
+    set: `stop` or absent is a completion (`completed` or `unverified`),
+    `length` is `length`, and every other value (an explicit `null`,
+    `error`, `content_filter`, `tool_calls`, anything unknown) leaves the
+    dispatch unresolved, as does a body nested past the JSON decoder's limit,
+    a bare `NaN` or `Infinity`, or an object with two members of one name.
+    In mock mode a complete reply naming another model than the decision's
+    is `unverified` (#187).
+  - Real mode (`--real-openrouter`, #187) classifies the provider's reply
+    from the child's record, the same way in the child (its exit code) and
+    the parent (the outcome record):
+    - `completed`: HTTP 200, the reply kept whole, no provider error, one
+      choice finishing `stop` with string content, the decision's model and
+      provider, settled in the spend ledger; `length` the same, finishing
+      `length`.
+    - `unverified`: such a complete completion from another model or
+      provider.
+    - `content_filtered` (the owner's decision of 2026-12-12): such a
+      complete completion from the decision's model and provider whose one
+      choice finishes `content_filter`. It is final: the child exits 8
+      (never repaired), and the task id is refused any further dispatch,
+      under both locks and before any reservation or request, whatever
+      repair allowance is left; a deliberate retry needs a new task id. Its
+      spend is settled as for any reply (the actual charge kept). OpenRouter
+      normalises provider finishes, and `content_filter` also carries a
+      model's refusal (`message.refusal`); prompt processing may be charged
+      even when no content is generated, so a repair would likely pay again
+      for the same filtered result. Mock mode leaves the filter unresolved.
+      Records written before this decision keep their class (an earlier
+      `unverified` outcome is not reinterpreted).
+    - A failed settlement is local bookkeeping: the reply keeps its own class
+      (`length`, `unverified`, `content_filtered` or `rejected`) with cost
+      `-`, the reservation stays at its worst case, the parent reports the
+      failure, and nothing is repaired: a class that would be repair-eligible
+      exits 8 instead of 7 (released, never repaired).
+    - `unsettled`: what would be `completed`, but its settlement failed or
+      its record notes an error. Its cost is `-` (the reservation stays at
+      its worst case), the child exits 8 (released, never repaired), and it
+      never resets the repair count: only `completed` starts a new run (GPT
+      round 26 on #187, F1: it was recorded `completed`, which did).
+    - `rejected`: an explicit provider rejection, HTTP 400, 401, 402, 403,
+      404, 413, 422 or 429 with its whole error body an error object
+      (OpenRouter's documented refusals), read whole and consistently framed
+      (a contradictory Content-Length, one beside a Transfer-Encoding, or a
+      body shorter than its Content-Length leaves the task blocked, as for a
+      reply). It says the request ended, not that
+      nothing was spent: a 400 or 403 can end a generation that had started.
+      Only 429 (rate limited, transient) is repair-eligible (the child's exit
+      7); every other rejection releases the task but is terminal at the
+      supervisor (exit 8), since a repair would resend the same request and
+      fail the same way. A design choice for review, like `length`.
+    - `closed`: the child refused before any request (the recheck at the
+      real time, or the spend allowance), and closed the authorization.
+    - Everything else leaves the task blocked: a 200 carrying any provider
+      error, 408, every 5xx (502, 503 and 504 included), a truncated,
+      malformed or dropped body, a timeout or lost connection, an
+      unrecognised finish, or a record that cannot be read.
+    - The child writes its record (`response.json`), flushes it with its
+      directory, then writes its completion signal (`response-evidence.json`,
+      the record's sha256 and the nonce and digest of the authorization it
+      consumed) and flushes again, as in mock mode; the parent records an
+      outcome only when that signal is there and matches the record and the
+      authorization it issued, so another dispatch's genuine record placed
+      in this directory is no evidence for this one. The
+      child's exit follows the same completion point (#185's F4): a flush
+      that fails after the signal is written does not undo it, and a torn
+      signal, or a signal or record with a bare `NaN` or a member named
+      twice, never reaches it, for either process.
+    - When writing the outcome fails partway, the parent reads the ledger
+      again under its locks and reports what it now holds, as in mock mode
+      (#185's F6 and F2, `_recorded_report`): a committed outcome with the
+      ledger's own job verdict for the task (a committed outcome does not by
+      itself admit it: the repair allowance may be spent), an unreadable
+      pair as not known, anything else as unresolved; none is reported as a
+      success, and nothing is published.
+    - The outcome record carries the HTTP status, the sha256 and length of
+      the child's `response.json`, the reply's generation id when it is a
+      short plain token, and the cost in microdollars only when complete
+      usage proved it; otherwise `-`, and the spend ledger keeps its
+      conservative settlement (an error is never read as a cost of zero).
+      The parent records the outcome before publishing anything.
+  - Design choices for review (#187, not owner decisions): only a 429
+    rejection is repair-eligible; `length` is repair-eligible (#185's own
+    choice). A content-filtered reply is final (the owner's decision above).
+  - Everything else leaves the dispatch unresolved and its task id blocked:
+    a lost connection, a timeout, a killed child, a truncated or malformed
+    body, a 200 carrying an error, any other status (502 and 504 included),
+    a response artifact that cannot be read, or a completion record that
+    could not be written. The parent then reports
+    `Supervised send failed: rc=…; the outcome is unknown …`, never that
+    nothing was sent. When recording fails partway (a flush or the lock
+    release), for a response or for the parent's closure of an
+    authorization no child used, the parent reads the pair again under both
+    locks and reports,
+    from that one snapshot, what it holds and whether the job checks (an
+    unresolved dispatch, the repair allowance) would refuse a fresh
+    decision; a pair it cannot read again is reported as such, neither
+    resolved nor unresolved. The parent keeps the identity it issued
+    (nonce, decision, authorization digest) for every ledger lookup and
+    write; if the hand-off's `auth.json` changed after issuance, its report
+    is read-only: what the ledger holds for that identity, nothing written
+    and no ledger file created (a pair moved aside stays moved aside).
+  - Order: the child sends only after the reservation, issuance and its
+    own consumption are durable; it writes the response and its metadata
+    (`response.json`, `response-meta.json`), each flushed, then the
+    directory, and only then its completion signal
+    (`response-evidence.json`, both files' sha256 and the nonce and
+    digest of the authorization it consumed), flushed with the directory;
+    the parent requires that signal, its digests and the authorization it
+    issued (another dispatch's genuine files never verify here; the
+    refusal note names its authorization the same way), re-reads
+    both files, checks them against each other, classifies the response as
+    the child did, and appends the outcome under both locks. Files that look
+    complete without the signal record nothing. The signal there and
+    matching is the one completion point for both: the child's exit follows
+    the same check, so a failure after it (the signal's own flush, the final
+    directory flush) leaves both reporting the response, and one before it,
+    or a torn signal, leaves both reporting an unknown outcome. A parent that stops after the response is saved and before
+    the record is durable leaves the task blocked: recovery may reconcile it
+    by hand, never by sending again.
+  - Repairs: after a `closed`, `unverified` or `length` outcome one repair
+    may follow (a fresh decision); the ledger counts these since the task's
+    last `completed` outcome (an `unsettled` one counts like any other), so a
+    new watchdog state directory never restores the allowance, and a later
+    rerun after a `completed` outcome starts a new run. After a `content_filtered` outcome (real mode) the
+    task id is never admitted again. The child exits 0 (completed), 7
+    (unverified, length or a 429 rejection), 8 (any other rejection, a
+    content-filtered or unsettled reply, or a repair-eligible reply whose
+    settlement failed: released, never repaired), 6 (closed before sending) or 5
+    (anything else), and the
+    supervisor is invoked with `--repair-exit-code 6 --repair-exit-code 7`:
+    any other exit is terminal there. The exit code alone never admits a
+    repair: the dispatcher admits one only under both locks, from the
+    ledger's record.
+  - The supervisor's repair grant on exit 6 or 7 is conditional (owner
+    decision 2026-12-08): it reports so, and the dispatcher admits a repair
+    only under both ledger locks, when the earlier nonce has a valid terminal
+    outcome and the allowance has room. Treating `length` like `unverified`
+    (repair-eligible) is this dispatcher's design choice, open to review.
+  - Recovering an unresolved dispatch: this dispatcher never reconciles one
+    by itself and never sends again for it. Its refusal names the task, the
+    decision and the nonce. The child's evidence, if it got that far, is in
+    `<state-dir>/dispatch-<nonce>/` (`response.json`, `response-meta.json`,
+    `child-refusal.json`); the endpoint's own records may show whether the
+    request arrived. Do not edit or truncate either ledger file to release
+    the task (an edit is refused, or is the restore hazard below). To do the
+    work again, use a new task id; the blocked one stays blocked, with its
+    reservation as the record.
+  - A durable dispatch id, assigned when a job is admitted, comes later
+    with a real admission record (the learning-loop follow-up binds the
+    policy at queue admission). A caller's own id may be logged, but never
+    replaces the task-id guard, and nothing (a date, a policy hash, a model,
+    a process id) scopes the guard.
+  - This guarantees client-side admission and replay safety within the
+    authoritative ledger, not exactly-once execution at the provider.
+- What the ledger guarantees (owner decision 2026-12-08): at most one send
+  attempt per decision, and at most one unresolved dispatch per task id,
+  while the pair's reservation history is intact. A crash after the consumption can mean no send at all,
+  and a lost response leaves the delivery unknown. Use one active ledger
+  pair for all dispatchers that must share replay protection. Its
+  reservation and consumption records must only grow. Backups are suitable
+  for inspection. Restoring either file at its active path can make a
+  previously used decision or authorization appear unused, even when the
+  generation matches. If a restore is known or suspected, stop dispatch,
+  wait for all sending processes to exit, and follow the fresh-pair
+  procedure below. Treat an interrupted send with no response as having an
+  unknown outcome.
+- Legacy and full ledgers (owner decision 2026-12-08: refused, not
+  migrated). A pair written before ledger generations (no `generation`
+  record; a ledger of bare hashes) is refused for every dispatch, with both
+  paths named, and neither file is changed; a full pair refuses new
+  dispatches. For a legacy or full ledger, stop all dispatchers using the
+  pair and wait for their children to exit. Move both files aside together
+  and retain them. A fresh pair rejects old handoffs, but a parent can
+  reserve a still-eligible old decision again. Before resuming, ensure that
+  all potentially attempted decisions have expired, or exclude them and any
+  queued work or inputs that can recreate them. If you cannot establish
+  either condition, keep dispatch paused and preserve the reservation
+  history. A decision stays eligible until the live gates block it (its
+  brief's deadline, its profile's expiry or its fingerprint's maximum age,
+  whichever comes first), not for a fixed time: waiting out the 10-minute
+  authorization lifetime is not enough. A pair that is
+  incomplete (a half pair), mixes generations or holds a record this
+  dispatcher does not write is refused as damaged, not as legacy.
+- Real mode's ledger pairs (GPT round 27 on #187, R27-F1). Real mode writes
+  a `format real-2` record in the ledger, right after its generation record,
+  when it creates a pair (or finds one holding nothing but its generation
+  records), and uses no pair without it: any other pair is refused before
+  anything is reserved, issued or sent. A pair written before the
+  `unsettled` class may record a verified reply whose settlement failed as
+  `completed` (cost `-`), which would reset its task's repair count, and no
+  reader can tell that line from a settled one, so old lines are never
+  reinterpreted. Real mode has run through OpenRouter, so such pairs may
+  exist; the owner accepts that real mode needs a fresh pair after this
+  change (2026-12-17). Mock mode neither writes nor needs the record; a mock
+  pair is unchanged. Mixed-mode histories are not supported (GPT round 28
+  on #187, R28-F1): a mock completion settles nothing, yet in a real pair it
+  would count as a completed dispatch. So the two modes never share a pair:
+  real mode refuses a pair mock mode made, mock mode refuses a pair real
+  mode marked (use a separate ledger for mock dispatch, `--ledger`), and
+  every writer of the pair (the reservation, the issued record, the child's
+  consumption, and every outcome, closures included) checks its own mode
+  against the marker under both locks before it appends, so a mismatch
+  leaves both files unchanged.
+  What starting fresh costs: every spend bound (STOP_AT_USD, HARD_CAP_USD,
+  and every reservation still charged at its worst case) lives in the spend
+  ledger, `spend.jsonl`, which is a separate file and stays: no spend limit
+  loses history. The replay pair's own history is what a fresh pair
+  forgets: (a) which decisions were used, so an old decision that is still
+  eligible could be reserved and sent again; (b) tasks blocked by an
+  unresolved dispatch (whose request may have run); (c) each task's repair
+  count; (d) content-filtered tasks, final in the old pair. Before starting
+  one: stop every dispatcher using the pair, move both files aside together
+  and keep them as the record of its dispatches; for (a), follow the steps
+  for a legacy or full ledger above (resume only when every potentially
+  attempted decision has expired, or is excluded with any queued work that
+  can recreate it); for (b) to (d), reconcile the old pair's blocked,
+  repaired and content-filtered task ids by hand, or exclude them from
+  dispatch.
 - `python3 tools/test_grok_host.py` — gate attribution per fixture brief,
   Gates 2–5 by policy variants, exactly one mock request for the general task,
   and no request and no process for blocked, tampered, substituted, replayed
